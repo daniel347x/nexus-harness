@@ -18,6 +18,21 @@
       const f=fixtures[device]={requests:[],provider:[],operations:new Map(),complete:false,fail:false,clean:'Cleaned Echelon question.',
         questionRows:Array.from({length:36},(_,i)=>({runId:'old-'+i,question:'Question '+i+' about Echelon',askedAt:1800000000-i*100,
           answeredAt:1800000050-i*100,asker:{kind:i%2?'worker':'unknown'},partial:false})),audio:0};
+      const castRows={
+        ordinary:[
+          {agent:'quick-alpha-xhigh',model:'anthropic/claude-opus-5-5',level:'high',nonChinese:true},
+          {agent:'quick-opus55-xhigh',model:'anthropic/claude-opus-5-5',level:'xhigh',nonChinese:true},
+          {agent:'quick-beta-max',model:'zai-coding-plan/glm-5.3',level:'max',nonChinese:false},
+          {agent:'quick-grok-xhigh',model:'xai/grok-4.7',level:'xhigh',nonChinese:true},
+          {agent:'quick-glm53-openrouter-flashx',model:'openrouter/z-ai/glm-5.3-flashx',level:null,nonChinese:false}],
+        company:[
+          {agent:'quick-alpha-xhigh',model:'anthropic/claude-opus-5-5',level:'high',nonChinese:true},
+          {agent:'quick-opus55-xhigh',model:'anthropic/claude-opus-5-5',level:'xhigh',nonChinese:true},
+          {agent:'quick-grok-xhigh',model:'xai/grok-4.7',level:'xhigh',nonChinese:true}]};
+      const castFor=handle=>({schemaVersion:1,status:'ok',mode:'cast',handle,companyFacing:handle==='[ap:SWSMP1]',
+        entries:handle==='[ap:SWSMP1]'?castRows.company:castRows.ordinary,
+        defaults:{answerer:{agent:'quick-opus55-xhigh',model:'anthropic/claude-opus-5-5',level:'xhigh',nonChinese:true,runnable:true,reason:null},
+                  gatherer:{agent:'quick-grok-xhigh',model:'xai/grok-4.7',level:'xhigh',nonChinese:true,runnable:true,reason:null}}});
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       f.fetch=async(url,options={})=>{
         const u=new URL(String(url),location.href),body=options.body&&typeof options.body==='string'?JSON.parse(options.body):null;
@@ -32,6 +47,7 @@
           if(body.mode==='list')return json({...structuredClone(E.list),servedAt:NOW});
           if(body.mode==='program')return json(baseProgram());
           if(body.mode==='questions')return json({schemaVersion:1,status:'ok',questions:f.questionRows});
+          if(body.mode==='cast')return json(castFor(body.handle));
           if(body.mode==='answer')return json({schemaVersion:1,status:'ok',record:{...f.questionRows.find(row=>row.runId===body.run),
             answer:'## Exact stored answer\n\n'+Array.from({length:520},(_,i)=>'Line '+i+' 😀').join('\n')+'\nLAST STORED LINE'}});
           if(body.mode==='ask'||body.mode==='rebuild'){f.operations.set(body.operationId,body);return json({operationId:body.operationId,state:'running'},202);}
@@ -95,6 +111,21 @@
       B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
       await until(()=>d.querySelector('.boom-question'),'question editor');
       const Q=selector=>d.querySelector('.boom-question '+selector),box=Q('textarea');
+      const castSel=name=>Q('.boom-question-cast-select[aria-label^="'+name+'"]');
+      const answerSel=castSel('Answering'),gatherSel=castSel('Question gatherer');
+      check(device+': the window offers the server’s cast, grouped by model, Default preselected with its resolved default',
+        !!answerSel&&!!gatherSel&&answerSel.value===''&&gatherSel.value===''&&
+        answerSel.options[0].textContent==='Default · anthropic/claude-opus-5-5 xhigh'&&
+        [...answerSel.querySelectorAll('optgroup')].map(g=>g.label).join(',')==='anthropic/claude-opus-5-5,zai-coding-plan/glm-5.3,xai/grok-4.7,openrouter/z-ai/glm-5.3-flashx'&&
+        answerSel.options[1].textContent==='high'&&answerSel.options[5].textContent==='provider default');
+      check(device+': the pickers offer exactly the permitted entries — no GPT-6.2 or retired alias, agent names as values',
+        [...answerSel.options].map(o=>o.value).join()===''+',quick-alpha-xhigh,quick-opus55-xhigh,quick-beta-max,quick-grok-xhigh,quick-glm53-openrouter-flashx'&&
+        [...gatherSel.options].map(o=>o.value).join()===[...answerSel.options].map(o=>o.value).join()&&
+        ![...answerSel.options,...gatherSel.options].some(o=>/sol62|astra62|glm53-flashx/.test(o.value)));
+      check(device+': the window explains what the choices apply to',
+        Q('.boom-question-cast-note').textContent.includes('Choices apply when this starts a new question boom')&&
+        Q('.boom-question-cast-note').textContent.includes('returns its original agents')&&
+        Q('.boom-question-cast-note').textContent.includes('reopening a stored answer or a running boom never changes them'));
       check(device+': the outer host uses the standard text box and, on phone, the existing microphone',
         box.classList.contains('opc-note-text')&&(device==='desktop'||!!Q('.boom-question-mic'))&&Q('.opc-note-where').textContent.includes('[ap:ABC123]'));
       box.value='Before.\n\nraw question\n\nAfter.';box.dispatchEvent(new w.Event('input'));box.setSelectionRange(9,21);
@@ -104,12 +135,15 @@
         box.value==='Before.\n\nCleaned Echelon question.\n\nAfter.');
       Q('.boom-question-undo').click();check(device+': standard Undo keeps the full original',box.value==='Before.\n\nraw question\n\nAfter.');
       Q('.boom-question-close').click();B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
+      await until(()=>d.querySelector('.boom-question'),'question editor again');
       check(device+': Close and reopen keep unsent words on this device',Q('textarea').value==='Before.\n\nraw question\n\nAfter.');
       Q('textarea').value='My direct question';Q('textarea').dispatchEvent(new w.Event('input'));
       Q('textarea').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
       Q('.boom-question-send')?.click();await until(()=>!d.querySelector('.boom-question'),'question accepted');
       check(device+': one question goes directly to its program, never to the Manager',f.requests.filter(body=>body.mode==='ask').length===1&&
         f.requests.find(body=>body.mode==='ask').handle==='[ap:ABC123]'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT'&&w.managerTarget.id==='MAIN_MANAGER_TARGET'&&w.mainSends===0);
+      check(device+': Default sends no cast flags at all',
+        !('answerAgent'in f.requests.find(body=>body.mode==='ask'))&&!('researchAgent'in f.requests.find(body=>body.mode==='ask')));
       const model=api.boom().model,op=[...model.state.operations.values()][0];
       await until(()=>!op.polling,'initial operation observation');f.complete=true;await model.pollOperation(op);
       await until(()=>B('.boom-answer-title')?.textContent==='My direct question','new answer in the list');
@@ -120,18 +154,38 @@
       check(device+': deliberate rebuild has its own operation and never re-asks the question',f.requests.filter(body=>body.mode==='rebuild').length===1&&f.requests.filter(body=>body.mode==='ask').length===1);
       check(device+': a failed rebuild is named while the previous answer remains readable',B('.boom-error')?.textContent.includes('Gatherer failed')&&!!B('.boom-answer'));
       f.fail=false;
+      B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
+      await until(()=>d.querySelector('.boom-question'),'question editor, second send');
+      castSel('Answering').value='quick-alpha-xhigh';castSel('Question gatherer').value='quick-grok-xhigh';
+      Q('textarea').value='Second direct question';Q('textarea').dispatchEvent(new w.Event('input'));
+      Q('.boom-question-send').click();await until(()=>!d.querySelector('.boom-question'),'second question accepted');
+      const castAsk=f.requests.filter(body=>body.mode==='ask').at(-1);
+      check(device+': chosen agents ride the ask as exactly their two fields, cast part of the request',
+        castAsk.question==='Second direct question'&&castAsk.answerAgent==='quick-alpha-xhigh'&&castAsk.researchAgent==='quick-grok-xhigh');
       if(device==='phone') {
         f.complete=false;B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
+        await until(()=>d.querySelector('.boom-question'),'question editor, dictated send');
         check('phone: acknowledged question words do not return on reopening',Q('textarea').value==='');
         Q('.boom-question-mic').click();await until(()=>Q('.boom-question-mic').dataset.state==='recording','microphone');
         Q('.boom-question-mic').click();await until(()=>f.audio===1&&Q('.boom-question-refine').textContent==='Refine'&&Q('textarea').value.includes('Cleaned Echelon'),'dictated chunk');
-        Q('.boom-question-chunk').click();await until(()=>f.requests.filter(body=>body.mode==='ask').length===2,'dictated Send');
+        Q('.boom-question-chunk').click();await until(()=>f.requests.filter(body=>body.mode==='ask').length===3,'dictated Send');
         check('phone: unchanged dictation recorder transcribes, Refines with program context and sends through Boom only',f.audio===1&&
-          f.requests.filter(body=>body.mode==='ask')[1].question==='Cleaned Echelon question.'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT');
+          f.requests.filter(body=>body.mode==='ask').at(-1).question==='Cleaned Echelon question.'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT');
       }
       check(device+': controls remain within the visible box and the page has no sideways overflow',
         d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&vd.documentElement.scrollWidth<=vd.documentElement.clientWidth+1);
       check(device+': no script errors in the shared question host',w.errors.length===0);
+      // A company-facing program: the pickers offer no Chinese-provider entry, and the window says why.
+      const bm=api.boom().model;
+      await bm.select('[ap:SWSMP1]');await until(()=>B('.boom-question-select')&&bm.state.selected==='[ap:SWSMP1]','company program selected');
+      B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
+      await until(()=>d.querySelector('.boom-question'),'company question editor');
+      const companySel=castSel('Answering');
+      check(device+': a company-facing program is offered no Chinese-provider entry and says so',
+        [...companySel.options].every(o=>o.value!=='quick-beta-max'&&o.value!=='quick-glm53-openrouter-flashx')&&
+        companySel.value===''&&!Q('.boom-question-cast').textContent.includes('zai-coding-plan')&&
+        Q('.boom-question-cast').textContent.includes('Company-facing program'));
+      Q('.boom-question-close').click();
       frame.remove();
     }
   }catch(error){checks.push({name:error.stack||String(error),passed:false});}

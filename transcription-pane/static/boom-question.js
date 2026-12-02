@@ -100,7 +100,7 @@
   //   id=opc-pane@submitBoomQuestion,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Submit one question to its captured program callback, never the Manager. An already finishing recording drains its own chunks before submission. One in-flight submission and a stable operation id let a lost reply be joined without starting a second request. Acknowledgement clears only the unchanged question buffer; later edits and failed submissions keep their words.,
+  //   comment=Submit one question and its cast to the captured program callback, never the Manager; omitted roles send no cast field, so the boom's own defaults decide. The window's pickers are read at send time. An already finishing recording drains its own chunks before submission. One in-flight submission and a stable operation id — bound to the words and the cast together, so a changed picker is a new request — let a lost reply be joined without starting a second request. Acknowledgement clears only the unchanged question buffer; later edits, cast changes and failed submissions keep their words.,
   // ]
   async function send(r) {
     sync(r);
@@ -115,9 +115,12 @@
       }
       if (!r.text.trim()) { say(r, 'Dictate or type a question first.'); return; }
       const submitted = r.text;
-      r.operation = r.operation?.text === submitted ? r.operation : { id: crypto.randomUUID(), text: submitted };
+      const cast = view?.buffer === r ? { answer: view.answerSelect?.value || '', research: view.gatherSelect?.value || '' }
+        : { answer: '', research: '' };
+      r.operation = r.operation?.text === submitted && r.operation.answer === cast.answer && r.operation.research === cast.research
+        ? r.operation : { id: crypto.randomUUID(), text: submitted, answer: cast.answer, research: cast.research };
       say(r, 'Sending this question directly to ' + r.handle + '…');
-      await r.submit(submitted, r.operation.id);
+      await r.submit(submitted, r.operation.id, { answerAgent: r.operation.answer, researchAgent: r.operation.research });
       sync(r);
       if (r.text === submitted) {
         keep(r, { text: '', original: null, parked: null });
@@ -184,13 +187,53 @@
   }
   function combinedPlayback() { return Promise.all([previousPlayback?.(), questionPlayback?.()]); }
 
+  // The cast block: one native select per role, options grouped by model, each option one level with the agent name
+  // as its value, Default preselected. The offered entries and the resolved defaults come from the server (the
+  // bridge's cast mode, built from the CLI's own registry); nothing is kept here between requests.
+  function castBlock(cast) {
+    const box = el('div', 'boom-question-cast');
+    box.append(el('p', 'boom-question-cast-note',
+      'Choices apply when this starts a new question boom. The same question answered within the hour, or one already building, returns its original agents; reopening a stored answer or a running boom never changes them.'));
+    const out = {box, answerSelect: null, gatherSelect: null};
+    if (cast?.error) {
+      box.append(el('p', 'boom-question-cast-note', 'Model choices are unavailable right now (' + cast.error + '); the boom’s defaults will answer.'));
+      return out;
+    }
+    if (!cast?.entries) return out;
+    const makeSelect = (role, label) => {
+      const select = el('select', 'boom-question-cast-select');
+      select.setAttribute('aria-label', label);
+      const d = cast.defaults?.[role];
+      const def = el('option', null, d ? (d.runnable === false ? 'Default — not runnable: ' + d.reason
+        : 'Default · ' + [d.model, d.level].filter(Boolean).join(' ')) : 'Default');
+      def.value = '';
+      if (d?.runnable === false) def.disabled = true;
+      select.append(def);
+      let group = null, model = null;
+      for (const row of cast.entries) {
+        if (row.model !== model) { model = row.model; group = document.createElement('optgroup'); group.label = model; select.append(group); }
+        const opt = el('option', null, row.level || 'provider default');
+        opt.value = row.agent; opt.title = row.agent; group.append(opt);
+      }
+      return select;
+    };
+    const answerLabel = el('label', 'boom-question-cast-role', 'Answering agent');
+    const gatherLabel = el('label', 'boom-question-cast-role', 'Question gatherer');
+    out.answerSelect = makeSelect('answerer', 'Answering agent model and thinking level');
+    out.gatherSelect = makeSelect('gatherer', 'Question gatherer model and thinking level');
+    answerLabel.append(out.answerSelect); gatherLabel.append(out.gatherSelect);
+    box.append(answerLabel, gatherLabel);
+    if (cast.companyFacing) box.append(el('p', 'boom-question-cast-note', 'Company-facing program: only non-Chinese models are offered.'));
+    return out;
+  }
+
   // @beacon[
   //   id=opc-pane@openBoomQuestion,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Open a program-only question composer using the existing note editor's textEntry and visual shell, shared Refine settings and provider core, and the unchanged phone dictation recorder. It owns only its program buffer and submit callback; no Manager target or Send adapter is called. Close keeps unsent words through the existing edit-record owner. Send shortcuts are captured inside this window and submit only to Boom.,
+  //   comment=Open a program-only question composer using the existing note editor's textEntry and visual shell, shared Refine settings and provider core, and the unchanged phone dictation recorder. It owns only its program buffer and submit callback; no Manager target or Send adapter is called. The window's cast block offers a model and thinking level per role from the server's fresh cast list, Default preselected, and explains that choices apply only to a new question boom. Close keeps unsent words through the existing edit-record owner. Send shortcuts are captured inside this window and submit only to Boom.,
   // ]
-  function open({ handle, title = handle, submit, sheet = false } = {}) {
+  function open({ handle, title = handle, submit, sheet = false, cast = null } = {}) {
     if (typeof submit !== 'function') return false;
     if (view) close();
     const r = buffer(handle); r.submit = submit;
@@ -222,7 +265,14 @@
     const closeButton = button('Close', 'boom-question-close', close);
     top.append(heading, closeButton);
     const actions = el('div', 'opc-note-actions'); actions.append(refineButton, after, undo, sendButton);
-    panel.append(top, el('p', 'opc-note-where', title + ' · ' + handle + ' · bypasses the Manager'), entry.node, status, actions);
+    panel.append(top, el('p', 'opc-note-where', title + ' · ' + handle + ' · bypasses the Manager'));
+    let answerSelect = null, gatherSelect = null;
+    if (cast !== null) {
+      const built = castBlock(cast);
+      panel.append(built.box);
+      answerSelect = built.answerSelect; gatherSelect = built.gatherSelect;
+    }
+    panel.append(entry.node, status, actions);
     layer.append(panel);
     const onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); close(); }
@@ -230,7 +280,8 @@
         event.preventDefault(); event.stopImmediatePropagation(); sendButton.click();
       } else if (engine().refineKey(event)) { event.preventDefault(); event.stopImmediatePropagation(); refineButton.click(); }
     };
-    view = { buffer: r, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey, opener: document.activeElement };
+    view = { buffer: r, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey,
+      opener: document.activeElement, answerSelect, gatherSelect };
     box.addEventListener('input', () => keep(r, { text: box.value }));
     window.addEventListener('keydown', onKey, true);
     document.body.classList.add('opc-note-open'); document.body.append(layer);

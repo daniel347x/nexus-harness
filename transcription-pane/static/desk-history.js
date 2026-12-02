@@ -15,7 +15,9 @@ const opcDeskHistory = (() => {
   const OUTCOMES = [
     ['settled', 'Settled', 'ruled for Dan and sent to the program'],
     ['going-ahead', 'Going ahead', 'provisional: sent, and Dan asked whether it still holds'],
+    ['decided', 'Decided', 'the Desk\'s own call as the Manager: no words of Dan\'s needed'],
     ['to-dan', 'Card for Dan', 'the question waits on Dan, with a recommended answer'],
+    ['to-manager', 'To the Manager', 'passed up to the Manager, at the Desk\'s discretion; Dan sees it either way'],
     ['parked', 'Parked', 'nothing sent: a notice needing no answer, or held for the primary\'s own word'],
     ['returned', 'Returned', 'handed back to the asker: the lookup or the decision is its own'],
   ];

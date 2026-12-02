@@ -16,7 +16,14 @@ from zoneinfo import ZoneInfo
 
 from memory import formats, quote
 
-OUTCOMES = ("settled", "going-ahead", "to-dan", "parked", "returned")
+OUTCOMES = ("settled", "going-ahead", "decided", "to-dan", "to-manager", "parked", "returned")
+# Sent to the asking program, in the ruling voice (--rules --under the permission page) or, returned, as a message.
+TO_PROGRAM = ("settled", "going-ahead", "decided", "returned")
+# Open until closed: what waits on Dan, and what the Desk passed up to the Manager.
+CARDS = ("to-dan", "to-manager")
+# Settled without Dan, as `oc.sh desk settled` lists them.
+WITHOUT_DAN = ("settled", "going-ahead", "decided")
+MANAGER_BOUND = 1300   # a to-manager message's body; oc_steer adds its head and tail under the 1,500 limit
 DEFAULT_MODES = {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}}
 EASTERN = ZoneInfo("America/New_York")
 
@@ -67,7 +74,9 @@ def validate_draft(draft) -> list[str]:
         if key not in draft:
             reasons.append(f"missing draft field: {key}")
     if draft.get("outcome") not in OUTCOMES:
-        reasons.append("outcome must be settled, going-ahead, to-dan, parked or returned")
+        reasons.append("outcome must be settled, going-ahead, decided, to-dan, to-manager, parked or returned")
+    if "show_dan" in draft and type(draft["show_dan"]) is not bool:
+        reasons.append("show_dan must be true or false")
     gate = draft.get("gate1") or {}
     if not isinstance(gate, dict):
         reasons.append("gate1 must be a mapping")
@@ -113,8 +122,14 @@ class Evaluation:
     grill_mode: str = "auto"
 
 
+# @beacon[
+#   id=opc-memory@resolve_quote,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Resolves exact cited spans and grants L1 only after class-aware location in Dan's said words; a neighbouring said ref never authenticates pasted agent text.,
+# ]
 def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
-    """Resolve one cited span without treating an earlier ruling as evidence."""
+    """Resolve source exactness separately from class-aware authority and never use case law."""
     ref, text = note["ref"], note["quote"]
     if ref.startswith(("ruling:", "note:")):
         return {"error": "a ruling may never rest on another ruling"}
@@ -126,32 +141,35 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
         return {"error": "a ruling may never rest on another ruling"}
     if not quote.check(text, store.doc_text(ref)):
         return {"error": f"quotation did not verify against {ref}"}
-    original = quote.find(store, text, source_ref=ref, classes=("said",)) if level == 1 and row.get(
-        "class") == "said" else quote.find(store, text, classes=("said",))
+    original = (quote.find(store, text, source_ref=ref, classes=("said",))
+                if level == 1 and row.get("class") != "relayed"
+                else quote.find(store, text, classes=("said",)))
     meta = row.get("meta") or {}
     effective = level
     claim_ok = True
     if level == 1:
-        effective = 1 if row.get("class") == "said" or (
-            row.get("class") == "relayed" and original.found) else 3
+        effective = 1 if original.found else 3
     elif level in (2, 3, 6):
         effective = 1 if original.found else level
     elif level == 4:
         claim_ok = (row.get("state") == "active" and not meta.get("unverified")
                     and not (meta.get("holds_until") and millis(meta["holds_until"]) < now_ms))
-        # Only a claim's quoted words climb, not its agent-written heading.
-        quoted_span = any(quote.check(text, q.get("text", "")) for q in meta.get("quotes", []))
-        effective = 1 if claim_ok and (original.found or quoted_span) else 4
+        # Declared quote metadata alone is not evidence that Dan said these words.
+        effective = 1 if claim_ok and original.found else 4
     ts = original.turn_ts if original.found and effective == 1 else row["event_ts"]
-    age = max(0, (now_ms - millis(ts)) / 86400000)
-    current = age <= fresh_days and claim_ok
+    undated = (original.turn_ts is None if original.found and effective == 1
+               else bool(meta.get("date_unknown")))
+    age = None if undated else max(0, (now_ms - millis(ts)) / 86400000)
+    current = (age is None or age <= fresh_days) and claim_ok
     citation = original.ref if original.found and effective == 1 else ref
     session = original.session if original.found and effective == 1 else row.get("session")
     return {"ref": ref, "level": level, "effective_level": effective,
             "climbs_to": original.ref if original.found and effective == 1 and original.ref != ref else None,
-            "said_at": iso(ts), "age_days": round(age, 4), "current": current, "verified": True,
+            "said_at": None if undated else iso(ts), "age_days": None if age is None else round(age, 4),
+            "current": current, "verified": True,
             "at_bar": effective in bar, "citation": citation, "session": session,
-            "date_text": date_text(ts, session, citation), "class": row.get("class"),
+            "date_text": ("date unknown · ref " + citation) if undated else date_text(ts, session, citation),
+            "class": row.get("class"),
             "lead": original.lead, "stale": not claim_ok}
 
 
@@ -159,10 +177,11 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
 #   id=opc-memory@desk_evaluate,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Checks every cited quotation and computes effective levels freshness the program bar rests_on and the exact outcome rules; refuses case law and settled drafts without current load-bearing words at the bar.,
+#   comment=Checks every cited quotation and computes effective levels freshness the program bar rests_on and the exact outcome rules; refuses case law, settled drafts without current load-bearing words at the bar, anything but to-dan when all three gate-1 answers are true, and decided or to-manager drafts without their ruling (and to-manager's recommendation). A decided draft, the Desk's own call as the Manager, needs no words at the bar.,
 # ]
 def evaluate(draft, store, modes) -> Evaluation:
-    """Compute §8.4; no model-supplied bar, bar_met or rests_on is trusted."""
+    """Compute §8.4; no model-supplied bar, bar_met or rests_on is trusted. ``decided`` is the Desk's own call in
+    the Manager's place: it claims no words of Dan's, so it needs none at the bar; its quotations are still checked."""
     result = Evaluation(reasons=validate_draft(draft))
     if result.reasons:
         return result
@@ -212,6 +231,10 @@ def evaluate(draft, store, modes) -> Evaluation:
         result.reasons.append("to-dan requires the open question in ruling and a recommended answer")
     if outcome == "returned" and not draft.get("ruling"):
         result.reasons.append("returned requires a message in ruling")
+    if outcome == "decided" and not draft.get("ruling"):
+        result.reasons.append("decided requires the decision in ruling")
+    if outcome == "to-manager" and (not draft.get("ruling") or not draft.get("recommend")):
+        result.reasons.append("to-manager requires the matter in ruling and a recommendation for the Manager")
     result.allowed = not result.reasons
     return result
 
@@ -226,18 +249,40 @@ def build_ruling(draft, evaluation, item, *, ruling_id, desk, run, session, now=
         "notes": evaluation.notes, "see_also": draft.get("see_also", []),
         "grill": {"used": False, "proxy_session": None, "rounds": 0,
                   **(draft.get("grill") or {}), "mode": evaluation.grill_mode},
-        "sent": {"state": "sending" if draft["outcome"] in ("settled", "going-ahead", "returned") else "none",
+        "sent": {"state": "sending" if draft["outcome"] in (*TO_PROGRAM, "to-manager") else "none",
                  "at": at, "to": to, "label": label, "via": "desk-voice"},
         "fate": {"answered_by": None, "confirmed_by": None, "overruled_by": None, "wiped": None, "note": None},
         "written": {"by": "desk " + session, "desk": desk, "run": run, "at": at}}
 
 
+OPENINGS = {
+    "settled": "A proxy ruling for Dan, by the Desk. Not Dan. Level 5.",
+    "going-ahead": "Going ahead, provisional: a proxy ruling for Dan, by the Desk. Not Dan. Level 5.",
+    "decided": "Decided by the Desk, acting as the Manager. Not Dan. Level 5.",
+    "returned": "Returned by the Desk (not Dan):",
+    "to-manager": "Passed up to the Manager by the Desk, at its discretion. Not Dan. Level 5.",
+}
+
+
 def compose_message(ruling) -> str:
-    """Compose the stamped body only; oc_steer supplies its sender head and tail."""
+    """Compose the stamped body only; oc_steer supplies its sender head and tail. A to-manager message goes to the
+    primary and stays under MANAGER_BOUND: its whole text is the card (`oc.sh desk cards --open`)."""
     rid, outcome = ruling["id"], ruling["outcome"]
-    opening = ("Going ahead, provisional: a proxy ruling for Dan, by the Desk. Not Dan. Level 5."
-               if outcome == "going-ahead" else "Returned by the Desk (not Dan):"
-               if outcome == "returned" else "A proxy ruling for Dan, by the Desk. Not Dan. Level 5.")
+    opening = OPENINGS.get(outcome, OPENINGS["settled"])
+    if outcome == "to-manager":
+        item = ruling.get("item") or {}
+        tail = [f"Recommended: {ruling.get('recommend')}",
+                "Dan sees this either way, even if you act on it.",
+                f"From {item.get('from') or 'its sender'} on {item.get('program') or 'no program'} ({item.get('ref')}). "
+                f"Whole card: oc.sh desk cards --open · when done: oc.sh desk close {rid} --note \"…\"",
+                f"[/desk:{rid}]"]
+        head = f"[desk:{rid}] {opening}\n"
+        room = MANAGER_BOUND - len(head) - len("\n".join(tail)) - 1
+        matter = str(ruling["ruling"]).strip()
+        if len(matter) > room:
+            matter = matter[:max(0, room - 1)].rstrip() + "…"
+        body = head + matter + "\n" + "\n".join(tail)
+        return body if len(body) <= MANAGER_BOUND else body[:MANAGER_BOUND - len(tail[-1]) - 2] + "…\n" + tail[-1]
     lines = [f"[desk:{rid}] {opening}", ruling["ruling"]]
     for note in ruling.get("notes", []):
         if note["basis"] == "quoted" and note.get("load_bearing"):
@@ -278,6 +323,16 @@ def batch_from_inbox(batch, events) -> dict:
 
 def card_text(ruling) -> str:
     item = ruling["item"]
+    if ruling.get("outcome") == "to-manager":
+        lines = [f"{ruling['id']} · for the Manager, passed up by the Desk · {ruling['question']}",
+                 f"Program: {item.get('program') or item.get('from') or 'none'}",
+                 f"Waiting: {ruling.get('waiting', {}).get('what', 'not stated')}", str(ruling["ruling"]).strip(),
+                 "What the Desk found:"]
+        lines += [formats.render_grill_note(n) for n in ruling.get("notes", [])]
+        lines += [f"Recommended to the Manager: {ruling.get('recommend')}",
+                  "Dan sees this either way, even if the Manager acts on it. "
+                  f"When done: oc.sh desk close {ruling['id']} --note \"…\""]
+        return "\n".join(lines)
     lines = [f"{ruling['id']} · {ruling['question']}", f"Program: {item.get('program') or item.get('from') or 'none'}",
              f"Waiting: {ruling.get('waiting', {}).get('what', 'not stated')}", "His words so far and settled premises:"]
     lines += [formats.render_grill_note(n) for n in ruling.get("notes", [])]
@@ -286,13 +341,22 @@ def card_text(ruling) -> str:
     return "\n".join(lines)
 
 
-def card_notice(run, cards, settled=0) -> str:
-    """One Manager notice, below the transport's 1,500-character bound."""
-    head = f"🃏 {len(cards)} cards for Dan from batch {run['batch']} ({settled} settled without him):\n"
-    tail = "\nWhole cards: oc.sh desk cards --open · what was settled without him: oc.sh desk settled --since 24h"
-    rows = [f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} "
-            f"Recommended: {r.get('recommend') or r['ruling']} (yes accepts)." for r in cards]
-    # The notice is a pointer, not a second card; whole cards are never cropped.
+def card_notice(run, cards, settled=0, shown=()) -> str:
+    """One Manager notice per run, below the transport's 1,500-character bound: the run's cards for Dan, then what
+    the Desk did itself that Dan should see (show_dan). A pointer, never a second card: whole cards are not cropped."""
+    head = (f"🃏 From {run.get('desk') or 'the Desk'}, batch {run.get('batch')} "
+            f"({settled} settled or decided without Dan):\n")
+    tail = ("\nWhole cards: oc.sh desk cards --open · everything settled or decided without him: "
+            "oc.sh desk settled --since 24h")
+    rows = []
+    if cards:
+        rows.append(f"For Dan to decide ({len(cards)}):")
+        rows += [f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} "
+                 f"Recommended: {r.get('recommend') or r['ruling']} (yes accepts)." for r in cards]
+    if shown:
+        rows.append(f"Done by the Desk; Dan should see ({len(shown)}):")
+        rows += [f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} · {r['outcome']}: "
+                 f"{' '.join(str(r.get('ruling') or '').split())}" for r in shown]
     budget = 1499 - len(head) - len(tail)
     body = "\n".join(rows)
     if len(body) > budget:

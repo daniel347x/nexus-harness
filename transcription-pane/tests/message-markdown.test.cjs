@@ -44,3 +44,19 @@ test('images are alt text only, dependencies are pinned local assets with licens
   const html=fs.readFileSync(path.join(root,'sessions.html'),'utf8');assert.match(html,/vendor\/marked.umd.js.*vendor\/purify.min.js.*message-markdown.js.*sessions.js/s);assert.doesNotMatch(html,/<script src="https?:/);
   for(const name of ['marked-LICENSE','DOMPurify-LICENSE','DOMPurify-LICENSE-MPL'])assert.ok(fs.statSync(path.join(root,'vendor',name)).size>100);
 });
+test('note displays hide only the reserved checksum envelope and retain exact source identity',()=>{
+  const body="**Dan's words:**\nMy own words stay visible.\n\n**Topic summary:**\nThe agent summary.";
+  const header='<!-- app-note-parts:v1 sha256='+'a'.repeat(64)+' -->\n',source=header+body;
+  const f=setup();f.render(f.node,source,true,{breaks:true});
+  assert.doesNotMatch(f.stats().html,/app-note-parts|sha256/);
+  assert.match(f.stats().html,/Dan&#39;s words|Dan's words/);assert.match(f.stats().html,/agent summary/);
+  assert.equal(f.node._messageSource,source);
+  for(const options of [{libraries:false},{fail:true}]){
+    const fallback=setup(options);fallback.render(fallback.node,source,true,{breaks:true});
+    assert.equal(fallback.node.textContent,body);assert.equal(fallback.node._messageSource,source);
+  }
+  const ordinary=setup();ordinary.render(ordinary.node,source,true);
+  assert.match(ordinary.stats().html,/&lt;!-- app-note-parts/);
+  const other=setup();other.render(other.node,'<!-- ordinary source comment -->\n'+body,true,{breaks:true});
+  assert.match(other.stats().html,/&lt;!-- ordinary source comment/);
+});

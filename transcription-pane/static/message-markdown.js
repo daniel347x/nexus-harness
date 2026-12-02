@@ -96,13 +96,16 @@
   //   id=opc-pane@renderMessageMarkdown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Final user and assistant prose (and Dan's notes, with options.breaks: a single newline breaks the line) only: local GFM, escaped HTML, allow-list sanitization and safe links, then game-board fences (```fen) drawn as boards; unchanged bodies and streaming text bypass parsing.,
+  //   comment=Renders final prose and notes through local GFM with escaped HTML sanitized links and game boards; note displays hide only their reserved checksum header while retaining the exact source for identity and copying.,
   // ]
   function render(node, source, markdown, options = {}) {
     const available = globalThis.marked?.Marked && globalThis.DOMPurify?.isSupported;
     const mode = markdown && available ? 'markdown' : 'text', breaks = options?.breaks === true;
     if (node._messageSource === source && node.dataset.rendering === mode && !!node._messageBreaks === breaks) return;
     node._messageBreaks = breaks;
+    // This one reserved note envelope is metadata, not source HTML to render.
+    // Keep the original source for cache identity and the caller's exact Copy.
+    const visible = breaks ? String(source ?? '').replace(/^<!-- app-note-parts:v1 sha256=[a-f0-9]{64} -->\n/, '') : source;
     if (mode === 'markdown') {
       try {
         const make = lineBreaks => new marked.Marked({gfm:true, breaks:lineBreaks, async:false, renderer:{
@@ -112,7 +115,7 @@
           image: token => escape(token.text || '')
         }});
         const chosen = breaks ? (noteParser ||= make(true)) : (parser ||= make(false));
-        const fragment = DOMPurify.sanitize(chosen.parse(source), {
+        const fragment = DOMPurify.sanitize(chosen.parse(visible), {
           ALLOWED_TAGS:tags, ALLOWED_ATTR:['href','title','start','align','class'],
           ALLOW_DATA_ATTR:false, ALLOW_ARIA_ATTR:false, RETURN_DOM_FRAGMENT:true
         });
@@ -130,13 +133,13 @@
         node.replaceChildren(fragment);
       } catch (_) {
         // A library/load failure cannot lose a message or insert unsanitized HTML.
-        node.textContent = source;
+        node.textContent = visible;
         node.dataset.rendering = 'text';
         node.title = 'Markdown unavailable; complete source text shown.';
         node._messageSource = source;
         return;
       }
-    } else node.textContent = source;
+    } else node.textContent = visible;
     node.dataset.rendering = mode;
     node.title = markdown && !available ? 'Markdown unavailable; complete source text shown.' : '';
     node._messageSource = source;

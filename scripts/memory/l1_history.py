@@ -2,8 +2,8 @@
 
 ingest(args, cfg) -> counts dictionary; args.store is the already opened Index.
 live_turns(index, hours=6) -> transient document dictionaries with chunks/edges.
-classify_turn returns Verdict(kind, reason, text, replies_to). A reply wrapper
-without User says is kept, but reason reply:unsure makes every paragraph unsure.
+classify_turn returns Verdict(kind, reason, text, replies_to, reply_sections).
+Every Reply prefix is kept only in an L3 companion, never among Dan's words.
 """
 from __future__ import annotations
 
@@ -23,10 +23,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
 from usage_db_turns import RECOVERY_RX
-from memory import chunking, edges
-from memory.store import digest, get_meta, set_meta, delete_doc
+from memory import chunking, edges, refs
+from memory.store import digest, get_meta, set_meta
 
 NY = ZoneInfo("America/New_York")
+FILTER_VERSION = "2"
+# Historical cross-Manager coordination used this explicit authorship marker
+# instead of oc_steer's normal sender label. It is not a turn written by Dan.
+MANAGER_COORDINATION = re.compile(r"Manager factual coordination\b[^\n]*\bnot a new Dan ruling\b", re.I)
 
 # Each pattern is start-anchored after optional whitespace. Keep the sender here.
 SCRIPTED_HEADS = (
@@ -49,11 +53,57 @@ SCRIPTED_HEADS = (
     ("batch", re.compile(r"(?:(?:📦 Batch|⚡ Urgent) B\d{4}|📥\d+ · )")),  # oc_inbox_agent.py
     ("halt", re.compile(r"(?:MESSAGE FOR DAN|RTM question · halt)")),  # program halt messages
     ("desk", re.compile(r"Desk-\d{3,} (?:writes|asks|rules)\b")),  # oc_desk.py, before SENDER_PATTERN gains Desk
+    ("manager-coordination", MANAGER_COORDINATION),  # Historical Manager-to-Manager factual handoffs
 )
 REPLY = re.compile(r"^\*\*↩ REPLY TO AN EARLIER (?:MESSAGE|TOOL CALL)\.\*\*")
+USER_SAYS = re.compile(r"(?m)^\*\*User says:\*\*[ \t]*")
+REPLY_BREAK = "\n\n---\n\n"  # transcription-pane/static/reply.js: BREAK and section()
+REPLY_VERSION = "2"
 ADDS = re.compile(re.escape(ADDS_LABEL).replace(re.escape("{nnn}"), r"\S+"))
 TERMINAL = re.compile(r'^\s*(?:\$ |daniel347x@|Traceback|  File "|[A-Za-z]+Error:|\d{2}:\d{2}:\d{2}\b)')
 FIRST_PERSON = re.compile(r"\b(?:I|I'm|I'll|I've|me|my|we|let's|you)\b", re.I)
+
+
+@dataclass
+class ReplySection:
+    prefix: str
+    text: str
+    item_key: str | None = None
+
+
+# @beacon[
+#   id=opc-memory@parse_replies,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Extracts every App Reply pill at its section boundary into the complete agent-written prefix and only the words after User says; fenced examples do not start sections.,
+# ]
+def parse_replies(text: str) -> tuple[ReplySection, ...]:
+    """The App joins complete sections with REPLY_BREAK; a missing delimiter has no Dan span."""
+    if not REPLY.match(text):
+        return ()
+    starts, fence = [], None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        opening = chunking.FENCE_OPEN.match(line.rstrip("\r\n"))
+        if fence:
+            closing = chunking.FENCE_CLOSE.match(line.rstrip("\r\n"))
+            if closing and closing[1][0] == fence[0] and len(closing[1]) >= len(fence):
+                fence = None
+        elif opening:
+            fence = opening[1]
+        elif REPLY.match(line) and (offset == 0 or text[:offset].endswith(REPLY_BREAK)):
+            starts.append(offset)
+        offset += len(line)
+    sections = []
+    for n, start in enumerate(starts):
+        end = starts[n + 1] - len(REPLY_BREAK) if n + 1 < len(starts) else len(text)
+        section = text[start:end]
+        says = USER_SAYS.search(section)
+        prefix = section[:says.end()] if says else section
+        target = re.search(r"(?m)^Turn id:\s*`([^`]+)`", prefix)
+        sections.append(ReplySection(prefix.strip(), section[says.end():].strip() if says else "",
+                                     target[1] if target else None))
+    return tuple(sections)
 
 
 @dataclass
@@ -62,13 +112,14 @@ class Verdict:
     reason: str
     text: str
     replies_to: str | None = None
+    reply_sections: tuple[ReplySection, ...] = ()
 
 
 # @beacon[
 #   id=opc-memory@classify_turn,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies History turns by the eight ordered rules; drops known script heads including copied Send record JSON and strips relay additions and reply wrappers without promoting agent text.,
+#   comment=Classifies turns by their declared origin and sender including historical Manager coordination markers; every Reply prefix is separate and only words after each User says enter Dan's turn.,
 # ]
 def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
     """First matching rule wins, including known diagnostic reports; prior assistant text is context only."""
@@ -101,11 +152,10 @@ def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
         if pattern.match(text):
             return Verdict("drop", "head:" + name, "")
     if REPLY.match(text):
-        target = re.search(r"Turn id:\s*`([^`]+)`", text)
-        says = re.search(r"(?m)^\*\*User says:\*\*[ \t]*", text)
-        return Verdict("dan", "reply" if says else "reply:unsure",
-                       text[says.end():].strip() if says else text,
-                       target.group(1) if target else None)
+        sections = parse_replies(text)
+        return Verdict("dan", "reply" if all(USER_SAYS.search(s.prefix) for s in sections) else "reply:unsure",
+                       "\n\n".join(s.text for s in sections if s.text),
+                       sections[0].item_key if sections else None, sections)
     return Verdict("dan", "default", text)
 
 
@@ -119,7 +169,8 @@ def paragraph_class(text: str) -> str:
             return "pasted"
     except ValueError:
         pass
-    if LABEL_HEAD.match(text.lstrip()) or re.search(r"\(from .+?, not Dan", text):
+    if (LABEL_HEAD.match(text.lstrip()) or MANAGER_COORDINATION.match(text.lstrip())
+            or re.search(r"\(from .+?, not Dan", text)):
         return "pasted"
     if lines and sum(bool(TERMINAL.match(line)) for line in lines) * 2 >= len(lines):
         return "pasted"
@@ -130,44 +181,111 @@ def paragraph_class(text: str) -> str:
     return "said"
 
 
-def make_doc(session: dict, turn: dict, previous: dict | None = None) -> dict | None:
-    """Build the same labelled page for archive and live reads."""
+def reply_source(item_key: str | None, session_key: str) -> dict:
+    """Canonical App identity names its source session, never the destination session."""
+    if not item_key:
+        return {}
+    if item_key.startswith("item:"):
+        try:
+            return refs.item_target(item_key)
+        except ValueError:
+            return {"item_key": item_key}
+    if item_key.startswith("h:"):
+        source, message = refs.history_parts(item_key)
+        return {"ref": item_key, "history_key": source, "message_id": message, "call_id": None}
+    return {"ref": refs.history_ref(session_key, item_key), "history_key": session_key,
+            "message_id": item_key, "call_id": None}
+
+
+def reply_document(session, turn, section, number, source, original=None):
+    """The full App prefix is agent-written local context, not a quotation of Dan."""
+    ident = turn.get("id") or "s" + str(turn["seq"])
+    key = refs.reply_ref(session["key"], ident, number)
+    ts = int(turn.get("ts") or session.get("created_at") or 0)
+    name = session.get("chosen_name") or session.get("title") or session.get("id")
+    meta = {"history_key": session["key"], "turn_id": ident, "section": number, **source,
+            "source_ts": (original or {}).get("ts"), "source_role": (original or {}).get("role")}
+    context = f"Agent-written Reply context, not Dan · {name} · source {source.get('ref') or 'unknown'}"
+    chunks = [{"seq": 0, "text": context, "class": "context", "retrievable": 0}]
+    chunks += [{"seq": n, **c} for n, c in enumerate(chunking.paragraphs(section.prefix), 1)]
+    linked = ([{"src": key, "rel": "summarizes", "dst": source["ref"], "src_level": 3,
+                "how": "mechanical", "ts": ts, "meta_json": source}] if source.get("ref") else [])
+    for chunk in chunks[1:]:
+        linked += edges.mentions(chunk["text"], f"{key}¶{chunk['seq']}", 3, ts)
+    fingerprint = json.dumps({"chunks": chunks, "meta": meta, "ts": ts, "edges": linked},
+                             ensure_ascii=False, sort_keys=True)
+    return {"key": key, "level": 3, "kind": "reply-context", "author": "program-agent",
+            "session": name, "title": f"Reply context · turn {ident[:8]} · section {number}",
+            "event_ts": ts, "meta_json": meta, "content_sha": digest(fingerprint),
+            "page_sha": digest("\n\n".join(c["text"] for c in chunks)), "chunks": chunks, "edges": linked}
+
+
+# @beacon[
+#   id=opc-memory@make_doc,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Builds Dan's L1 words plus separate L3 Reply companions and explicit source edges; named-source context replaces adjacency while a plain turn labels its predecessor only as the message before his.,
+# ]
+def make_doc(session: dict, turn: dict, previous: dict | None = None, *, lookup=None) -> dict | None:
+    """Archive and live reads share authorship, source identity, context and companion construction."""
     previous = previous or {}
     verdict = classify_turn(turn, previous.get("text", ""))
     if verdict.kind == "drop":
         return None
-    key = f"h:{session['key']}#{turn.get('id') or 's' + str(turn['seq'])}"
+    key = refs.history_ref(session["key"], turn.get("id") or "s" + str(turn["seq"]))
     text, stamp_edges = edges.cut_stamps(verdict.text, key, 1)
     ts = int(turn.get("ts") or session.get("created_at") or 0)
     name = session.get("chosen_name") or session.get("title") or session.get("id")
-    opening = f"Dan, {name}, {datetime.fromtimestamp(ts / 1000, NY):%Y-%m-%d %H:%M %Z}, answering the Manager:"
-    cls = "relayed" if verdict.kind == "relayed" else "unsure" if verdict.reason == "reply:unsure" else None
+    relation = "reply to the named message" if verdict.reply_sections else "the message before his"
+    opening = f"Dan, {name}, {datetime.fromtimestamp(ts / 1000, NY):%Y-%m-%d %H:%M %Z} · {relation}:"
+    cls = "relayed" if verdict.kind == "relayed" else None
     paragraphs = chunking.paragraphs(text, classify=(lambda _: cls) if cls else paragraph_class,
                                      default_class=cls or "said")
+    targets, companions, contexts = [], [], []
+    for number, section in enumerate(verdict.reply_sections, 1):
+        source = reply_source(section.item_key, session["key"])
+        target = source.get("ref")
+        original = lookup(target) if lookup and target else None
+        if not original and target == refs.history_ref(session["key"], previous.get("id") or
+                                                       "s" + str(previous.get("seq", 0))):
+            original = previous
+        if target:
+            targets.append(source)
+        companion = reply_document(session, turn, section, number, source, original)
+        companions.append(companion)
+        contexts.append((target, (original or {}).get("text", "")[-2400:]))
+    context = ("\n\n".join(f"{target or 'source unknown'}\n{body}" for target, body in contexts)
+               if len(contexts) > 1 else contexts[0][1] if contexts else previous.get("text", "")[-2400:])
     chunks = [{"text": opening, "class": "context", "retrievable": 0},
-              {"text": previous.get("text", "")[-2400:], "class": "context", "retrievable": 0}, *paragraphs]
+              {"text": context, "class": "context", "retrievable": 0}, *paragraphs]
     for seq, chunk in enumerate(chunks):
         chunk["seq"] = seq
-    target = verdict.replies_to
-    if target and not target.startswith("h:"):
-        target = f"h:{session['key']}#{target}"
-    if not target and previous:
-        target = f"h:{session['key']}#{previous.get('id') or 's' + str(previous.get('seq', 0))}"
-    linked = stamp_edges + edges.replies_to(key, target)
+    linked = list(stamp_edges)
+    if verdict.reply_sections:
+        for source in targets:
+            linked += [{**edge, "ts": ts, "meta_json": source} for edge in
+                       edges.replies_to(key, source["ref"], how="explicit")]
+        linked += [{"src": key, "rel": "reply_context", "dst": companion["key"], "src_level": 1,
+                    "dst_level": 3, "how": "mechanical", "ts": ts} for companion in companions]
+    elif previous:
+        linked += edges.replies_to(key, refs.history_ref(session["key"], previous.get("id") or
+                                                        "s" + str(previous.get("seq", 0))))
     for chunk in chunks[2:]:
         ref = f"{key}¶{chunk['seq']}"
         linked += edges.mentions(chunk["text"], ref, 1, ts)
         linked += edges.fate_edges(chunk["text"], ref, 1, ts)
     heading = re.search(r"(?m)^#{1,6}\s+(.+)", text)
     meta = {"verdict": verdict.kind, "origin": turn.get("origin"), "history_key": session["key"],
-            "turn_seq": turn["seq"]}
-    fingerprint = json.dumps({"text": text, "chunks": chunks, "meta": meta, "ts": ts},
+            "turn_seq": turn["seq"], "context_relation": "explicit" if verdict.reply_sections else "mechanical"}
+    if verdict.reply_sections:
+        meta.update(reply_targets=targets, reply_sections=len(companions), reply_version=REPLY_VERSION)
+    fingerprint = json.dumps({"text": text, "chunks": chunks, "meta": meta, "ts": ts, "edges": linked},
                              ensure_ascii=False, sort_keys=True)
     return {"key": key, "level": 1, "author": "dan", "kind": "turn", "session": name,
             "event_ts": ts, "title": heading.group(1) if heading else None,
             "meta_json": meta, "content_sha": digest(fingerprint),
             "page_sha": digest("\n\n".join(c["text"] for c in chunks)),
-            "chunks": chunks, "edges": linked}
+            "chunks": chunks, "edges": linked, "companions": companions}
 
 
 def excluded_source(session: dict) -> bool:
@@ -214,51 +332,100 @@ def session_turns(row: dict) -> list[dict]:
     return fixture if isinstance(fixture, list) else decode_turns(row)
 
 
-def documents(session: dict, turns: list[dict]):
+def documents(session: dict, turns: list[dict], *, lookup=None):
+    local = {refs.history_ref(session["key"], t.get("id") or "s" + str(t["seq"])): t for t in turns}
+    def source(ref):
+        return local.get(ref) or (lookup(ref) if lookup else None)
     previous = None
     for turn in turns:
         if turn.get("role") == "assistant":
             previous = turn
         elif turn.get("role") == "user":
-            doc = make_doc(session, turn, previous)
+            doc = make_doc(session, turn, previous, lookup=source)
             if doc:
                 yield doc
 
 
+class HistoryLookup:
+    """Reuse the conversation reader only for cross-session Reply sources, caching each body once."""
+    def __init__(self, archive_path=None):
+        self.archive_path, self.sessions = archive_path, {}
+
+    def __call__(self, ref):
+        session, message = refs.history_parts(ref)
+        if session not in self.sessions:
+            from memory.manager_turns import history_turns
+            self.sessions[session] = {t.get("id") or "s" + str(t["seq"]): t
+                                      for t in history_turns(session, archive_path=self.archive_path)}
+        return self.sessions[session].get(message)
+
+
 def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
-    """Incremental archive ingest. Live turns are observed but never written here."""
+    """Incremental archive ingest plus the bounded versioned Reply migration; History is never written."""
+    from memory.l1_migration import remove_doc, replace_doc
     db = args.store
-    after = 0 if getattr(args, "full", False) else int(get_meta(db, "l1_archived_at", 0))
-    sessions = history_rows(after=after, archive_path=archive_path) if sessions is None else sessions
-    counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {}}
+    full = bool(getattr(args, "full", False))
+    after = 0 if full else int(get_meta(db, "l1_archived_at", 0))
+    filter_migrate = get_meta(db, "l1_filter_version") != FILTER_VERSION
+    migrate = filter_migrate or get_meta(db, "l1_reply_version") != REPLY_VERSION or bool(
+        json.loads(get_meta(db, "l1_reply_pending", "[]")))
+    sessions = history_rows(after=0 if migrate else after, archive_path=archive_path) if sessions is None else sessions
+    lookup = HistoryLookup(archive_path)
+    counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {},
+              "reply_turns": 0, "reply_sections": 0, "companions_changed": 0, "deleted": 0, "removed_turns": [],
+              "migration": {"remapped": 0, "reverified": 0, "invalidated": 0, "copies_rebuilt": 0, "pending": []}}
     reasons = collections.Counter()
     watermark = after
     for session in sessions:
         turns = session_turns(session)
+        lookup.sessions[session["key"]] = {t.get("id") or "s" + str(t["seq"]): t for t in turns}
         counts["sessions"] += 1
         expected = set()
+        dropped_by_key = {}
+        only_replies = migrate and not full and int(session.get("archived_at") or 0) <= after
         for turn in turns:
             if turn.get("role") == "user":
                 counts["user_turns"] += 1
                 verdict = classify_turn(turn)
                 if verdict.kind == "drop":
                     reasons[verdict.reason] += 1
-        for doc in documents(session, turns):
+                    dropped_by_key[refs.history_ref(session["key"], turn.get("id") or "s" + str(turn["seq"]))] = verdict.reason
+        for doc in documents(session, turns, lookup=lookup):
             expected.add(doc["key"])
+            if only_replies and not doc["companions"]:
+                continue
             counts["kept"] += 1
             counts["chunks"] += len(doc["chunks"])
-            counts["changed"] += db.upsert_doc(doc, doc["chunks"], doc["edges"])
+            if doc["companions"]:
+                counts["reply_turns"] += 1
+                counts["reply_sections"] += len(doc["companions"])
+            changed, migrated = replace_doc(db, doc)
+            counts["changed"] += changed
+            for key, value in migrated.items():
+                if key == "pending":
+                    counts["migration"][key].extend(value)
+                else:
+                    counts["migration"][key] += value
+            for companion in doc["companions"]:
+                counts["companions_changed"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
         # A corrected filter must remove a turn that a previous version kept.
         prefix = f"h:{session['key']}#"
         for row in db.execute("SELECT key FROM docs WHERE level=1 AND substr(key,1,?)=?",
                               (len(prefix), prefix)).fetchall():
-            if row[0] not in expected:
-                delete_doc(db, row[0])
+            if (not only_replies or filter_migrate) and row[0] not in expected:
+                removed = remove_doc(db, row[0])
+                counts["deleted"] += 1
+                counts["removed_turns"].append({"ref": row[0], "reason": dropped_by_key.get(row[0], "no longer kept")})
+                for field, value in removed.items():
+                    counts["migration"][field] += value
         watermark = max(watermark, int(session.get("archived_at") or 0))
         db.commit()
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
     set_meta(db, "l1_archived_at", watermark)
+    set_meta(db, "l1_filter_version", FILTER_VERSION)
+    set_meta(db, "l1_reply_version", REPLY_VERSION)
+    set_meta(db, "l1_reply_pending", json.dumps(counts["migration"]["pending"]))
     set_meta(db, "last_l1_ingest", json.dumps(counts))
     db.commit()
     live_turns(db, hours=cfg.get("live_read_hours", 6))
@@ -269,7 +436,7 @@ def ingest(args, cfg, *, sessions=None, archive_path=None) -> dict:
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads recent Manager transcripts through History's reducer after an observer host role check, returning only unindexed filtered turns as transient pages; an unavailable host only disables the live footer.,
+#   comment=Reads recent Manager transcripts through History's reducer and host role check; transient Reply context uses its named local or cross-session source and an unavailable host only disables the live footer.,
 # ]
 def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None) -> list[dict]:
     """Read live Manager words without writing them; injectable external seams for tests."""
@@ -306,7 +473,7 @@ def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=
                 continue
             session = by_id.get(eid, {"key": "claude:" + eid, "id": eid,
                                      "chosen_name": record.get("chosen_name") or record.get("title")})
-            for doc in documents(session, reducer(path).turns):
+            for doc in documents(session, reducer(path).turns, lookup=HistoryLookup()):
                 if db.execute("SELECT 1 FROM docs WHERE key=?", (doc["key"],)).fetchone() is None:
                     doc["live"] = True
                     result.append(doc)

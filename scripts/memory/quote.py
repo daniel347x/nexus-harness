@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import json
 import sqlite3
 import sys
 import unicodedata
@@ -120,7 +121,7 @@ class QuoteResult:
                 "session": self.session, "class": self.class_, "lead": self.lead}
 
 
-_CANDIDATE_SQL = """SELECT d.doc_id, d.key AS doc_key, d.level, d.event_ts, d.session, c.seq
+_CANDIDATE_SQL = """SELECT d.doc_id, d.key AS doc_key, d.level, d.event_ts, d.session, d.meta_json, c.seq
                    FROM fts_l1 JOIN chunks c ON c.chunk_id = fts_l1.rowid
                    JOIN docs d ON d.doc_id = c.doc_id
                    WHERE fts_l1 MATCH ? AND d.level = 1"""
@@ -128,7 +129,7 @@ _CANDIDATE_SQL = """SELECT d.doc_id, d.key AS doc_key, d.level, d.event_ts, d.se
 _TURN_SQL = """SELECT seq, class, text FROM chunks
               WHERE doc_id = ? AND class <> 'context' ORDER BY seq"""
 
-_DOC_SQL = "SELECT doc_id, key, level, event_ts, session FROM docs WHERE key = ?"
+_DOC_SQL = "SELECT doc_id, key, level, event_ts, session, meta_json FROM docs WHERE key = ?"
 
 
 def _ref_of(key: str, seq: int) -> str:
@@ -172,7 +173,7 @@ def _candidates(store, parts: Sequence[str], *, session: str | None = None,
             continue
         seen.add(row["doc_id"])
         picked.append({"doc_id": row["doc_id"], "key": row["doc_key"], "event_ts": row["event_ts"],
-                       "session": row["session"], "seq": row["seq"]})
+                       "session": row["session"], "seq": row["seq"], "meta_json": row["meta_json"]})
         if len(picked) >= CANDIDATE_LIMIT:
             break
     return picked
@@ -243,7 +244,8 @@ def _scan(store, parts: Sequence[str], candidates: Sequence[dict],
         row, ref = located
         ts = cand["event_ts"] or 0
         if best is None or ts > (best.turn_ts or 0):
-            best = QuoteResult(True, ref=ref, doc=cand["key"], turn_ts=cand["event_ts"],
+            best = QuoteResult(True, ref=ref, doc=cand["key"], turn_ts=(
+                None if json.loads(cand.get("meta_json") or "{}").get("date_unknown") else cand["event_ts"]),
                                session=cand["session"], class_=row["class"])
     if best is not None:
         return best
@@ -274,7 +276,8 @@ def _find_in_ref(store, parts: Sequence[str], source_ref: str,
                            turn_ts=doc["event_ts"], session=doc["session"],
                            class_=located[0]["class"] if located else None)
     row, ref = located
-    return QuoteResult(True, ref=ref, doc=doc["key"], turn_ts=doc["event_ts"],
+    return QuoteResult(True, ref=ref, doc=doc["key"], turn_ts=(
+        None if json.loads(doc["meta_json"] or "{}").get("date_unknown") else doc["event_ts"]),
                        session=doc["session"], class_=row["class"])
 
 
@@ -282,7 +285,7 @@ def _find_in_ref(store, parts: Sequence[str], source_ref: str,
 #   id=memory-quote@find,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Finds the newest level-1 turn holding every exact piece in order, checking every paragraph each piece touches so pasted text cannot enter through an ellipsis; source_ref tests one turn and session searches locally before all of L1.,
+#   comment=Finds exact L1 words with every touched paragraph class checked; source refs scope a whole source and legacy notes retain an unknown quotation date instead of the epoch sentinel.,
 # ]
 def find(store, quote: str, *, source_ref: str | None = None, session: str | None = None,
          classes: tuple[str, ...] = ("said", "relayed")) -> QuoteResult:

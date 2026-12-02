@@ -3624,8 +3624,9 @@ Refine or Save it as ever. The prompt is a fixed default, not an editable part: 
 beside the other Refine prompts (framing · conversation · the subject · what followed · the existing text · the task). Short
 mode is that prompt plus one addition, never a copy (`writerRequest` with `mode: 'short'`): `NOTE_WRITER_SHORT_ADDITION` ends the
 system prompt and `NOTE_WRITER_SHORT_REMINDER` follows the task as one last part; it changes only how much a block holds, and Dan's
-own words asking for a *full summary* still win. Full mode sends the request byte for byte as before short mode existed
-(`tests/note-writer.test.cjs` holds its golden, `tests/fixtures/note-writer-golden.json`, recorded from main). **What the
+own words asking for a *full summary* still win. Full mode sends the base request without the short-mode addition
+(`tests/note-writer.test.cjs` holds its golden, `tests/fixtures/note-writer-golden.json`, re-recorded only when the full
+prompt deliberately changes). **What the
 subject is** (`subjectKind`, from the context it reads: the server's `kind` and its head line) changes only what is said about it,
 in both modes: an assistant's message is that golden, byte for byte; **Dan's own message** adds one section
 (`NOTE_WRITER_USER_ADDITION`: each block says what Dan said, never as the assistant's words); a **tool call** adds its own
@@ -3635,6 +3636,23 @@ pins; no conversation goes, and the status line says *with the call's input and 
 (`NOTE_WRITER_CALL_REMINDER` after the task); should several come back, the sheet still holds one, joined in order. The
 page splits the reply on lines that are exactly `<<<NOTE-BLOCK>>>` (`parseBlocks`); a reply without one is one block, never an
 error.
+
+**The parts' fixed labels.** Every part of a written note begins with one of exactly three stand-alone label lines, and
+they stay in the saved note: **Dan's words:** (his own commentary, verbatim; only the dictation cleanup of an existing
+note's own words applies), **Topic summary:** (the writer's summary of one topic; a `###` heading, when it has one, comes
+after this line, never above a label) and **Opening overview:** (the note's opening summary, the writer's too). There is
+no other label and no best-effort one: everything in a note is one of the three, and a reply's blocks are not notes (they
+carry none). Existing note text is not blanket Dan: a part under `**Topic summary:**` or `**Opening overview:**` stays a
+summary, an earlier generated note's material is never relabelled as his, and only his own commentary is his. Short mode
+shortens summaries only, never a label line or his words. When every block of the saved note begins with one of the three
+(`strictNoteParts`, sealed by `sealNoteBody`; ✍️ then Save's `writerNoteText`), the note is saved with one non-visible header line,
+`<!-- app-note-parts:v1 sha256=HEX -->`, where HEX is the SHA-256 of the UTF-8 bytes of the exact body after it: by the
+picker's **OK** and by ✍️ then Save alike. The memory ingest splits a freshly generated note on exactly these three labels
+(skipping label lines and `---` separators, and requiring no non-whitespace before the first label) and can tell it from
+one edited by hand since (the body no longer matches the hash). A legacy or unlabelled writer reply is accepted as before,
+with no envelope and no warning. The picker stays up, its Save disabled, until the chosen text is ready (a note's hash
+included), so Save cannot take the old note meanwhile; **Cancel** while the hash runs closes it and the late result is
+abandoned.
 
 **The call** (`note_writer.py`, `Handler._note_writer_route`): one sealed, one-shot run of the pinned Claude Code CLI
 (`claude_headless.launch.CLI`) in print mode, the prompt on stdin, with `--no-session-persistence` (no transcript, so it is
@@ -4514,6 +4532,18 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
   runs a tool question on this program, bypassing the Manager; the Manager's draft and target stay untouched. The
   answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
+  The window also offers, before Send, a **model and thinking level** for the boom's **answering agent** and its
+  **question gatherer**: one select per role, options grouped by model with the agent name as each value, **Default**
+  preselected and labelled with the default the CLI would resolve right now. The offered entries and the defaults come
+  from the server's read-only `cast` mode, built from the CLI's own registry and standing rulings: GPT-6.2 aliases
+  (Dan's ruling [ap:TP7NN2]) and retired agent files are neither offered nor accepted on any program, and a
+  restricted/company-facing program (rule:no_chinese) is offered no Chinese-provider model. Choosing nothing sends no cast flags, so
+  the CLI's own defaults and environment overrides decide, exactly as before; a forbidden or retired environment
+  default is refused with its explanation before any child starts, and an explicit permitted choice still works. A
+  choice is never silently dropped or swapped. It applies to a new question only: the same words answered within the
+  hour, a question already building, or a `--wait-on` re-attach keeps its original cast, as the window says beside the
+  pickers; the same words with a different cast are a new operation, never a silent recast of the old one. Stored
+  answers carry no agent fields, so reopening one shows none.
 - **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
   program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
   without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
@@ -4535,7 +4565,10 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No server-side poller,
   durable store or child deadline; the browser never names a flag, path or model. Additive `questions` and `answer` modes wrap the CLI's
   `--asked --limit 0 --json` array and program-scoped `--answer RUN --json` record. `ask` and `rebuild` take a stable
-  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`.
+  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`,
+  and may carry `answerAgent` / `researchAgent`, each validated (as is each role's resolved Default) against the CLI's
+  registry and standing rulings before any child starts. The read-only `cast` mode answers one program's permitted
+  agents and each role's resolved default, computed fresh per request, with no child and no reuse.
   The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
   without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
   account was ready. Company-facing builds use the CLI's own identity predicate and carry `--no-chinese`; history reads
@@ -4555,7 +4588,9 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
 Read-only: nothing in it changes a ruling.
 - **Filters:** the window (**Hour · 6 h · Day · Week · All**, by when the Desk ruled; Day at first), the outcome chips with
-  their counts (**Settled · Going ahead · Card for Dan · Parked · Returned**; none pressed is every outcome), and under
+  their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
+  every outcome; **Decided** is the Desk's own call as the Manager, needing no words of Dan's, and **To the Manager** is its
+  pass-up, with its recommendation, which Dan sees either way), and under
   **More** (open on the desktop, folded on a phone) the state (active, answered, confirmed, overruled, wiped), the
   program, the evidence (*rests on Dan's own words (L1)*, *quoted words below L1 only*, *no quoted words*) and words in
   the question, ruling or notes; **Clear filters**. The filters are kept in this browser. A narrower window shows at
@@ -6602,11 +6637,13 @@ These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or
 
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop; a selection made after → Send still sends to the Manager selected at the tap); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
 `reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! saying how it ended, reopening as if he had stayed (by the ↩ chip too) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its status line saying so, and a real tap where the note used to lie reaching the pill.
-`note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
+`note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, byte for byte (re-recorded only when the full prompt deliberately changes); short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `note-parts.test.cjs` (Node, no page) holds the three fixed labels the prompt asks for and the saved note's checksum envelope: the strict check (every block begins with one exact label line; a heading above one is not strict), the one header `<!-- app-note-parts:v1 sha256=HEX -->` over the exact body's UTF-8 bytes, a later edit no longer matching it, the picker's `---` join and a tool call's blank-line join sealed alike, a legacy unlabelled reply unchanged with no envelope, and the labels kept through `parseBlocks`. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read afresh for every job, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
 reminder, ✍️ Full as it always was), the window read-only with Stop Claude on the button tapped and the mode named meanwhile,
 on the sheet and after OK, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
+a strictly labelled reply keeping its label lines and the heading after **Topic summary:**, its envelope header and hash, the picker
+held (its Save disabled) while the hash runs and a Save tap there saving nothing, Cancel while it runs abandoning the late result,
 Undo and Redo, Cancel and Escape changing nothing, a reply with no (or a malformed) marker as one block, Stop, a refusal, an
 unreadable item sending nothing, closing mid-call, the per-device settings and the phone sheet; `test_note_writer.py` holds the
 call with a fake CLI (the sealed argument vector, the prompt on stdin, the selected login's environment with every API key and

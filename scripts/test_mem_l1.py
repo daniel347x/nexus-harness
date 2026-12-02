@@ -50,6 +50,22 @@ def test_genuine_commentary_about_send_record_is_kept():
     assert v.kind == "dan"
 
 
+@pytest.mark.parametrize("text", [
+    "Manager factual coordination—not a new Dan ruling. An agent's coordination update.",
+    "Manager factual coordination from 217-e, not a new Dan ruling: a handoff.",
+])
+def test_historical_manager_coordination_marker_is_not_dan(text):
+    verdict = l1.classify_turn({"role": "user", "text": text})
+    assert verdict.kind == "drop" and verdict.reason == "head:manager-coordination"
+    assert l1.paragraph_class(text) == "pasted"
+
+
+def test_commentary_about_manager_coordination_is_still_dans():
+    text = "I want Manager factual coordination kept separate from my words."
+    assert l1.classify_turn({"role": "user", "text": text}).kind == "dan"
+    assert l1.paragraph_class(text) == "said"
+
+
 def test_relay_strips_tail_and_managers_addition():
     v = l1.classify_turn({"role": "user", "text": 'Dan rules: "Just bring the whole thing live."\n\n'
         "Manager-Session-351 adds (its reading, not Dan's): An agent's opinion.\n"
@@ -110,6 +126,31 @@ def test_ingest_fakes_and_removes_newly_dropped_turn(tmp_path, monkeypatch):
     session["turns"][0]["text"] = "WATCH COVERAGE NOTICE"
     l1.ingest(args, {}, sessions=[session])
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
+    db.close()
+
+
+def test_filter_revision_removes_a_historical_coordination_doc_and_its_false_quote(tmp_path, monkeypatch):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    key = f"h:{SESSION['key']}#coordination"
+    text = "Manager factual coordination—not a new Dan ruling. The Manager's own update."
+    db.upsert_doc({"key": key, "level": 1, "kind": "turn", "author": "dan", "event_ts": 1000},
+                  [{"text": text, "class": "said"}])
+    db.upsert_doc({"key": "wf:quoted", "level": 2, "kind": "anchor-point", "author": "manager",
+                   "event_ts": 2000, "meta_json": {"quotes": {"spans": 1, "verified": 1}}},
+                  [{"text": text, "class": "manager"}],
+                  [{"src": "wf:quoted¶0", "rel": "quotes", "dst": key + "¶0", "how": "verified",
+                    "meta_json": {"quote": "not a new Dan ruling"}}])
+    store.set_meta(db, "l1_archived_at", 99999)
+    store.set_meta(db, "l1_reply_version", l1.REPLY_VERSION)
+    result = l1.ingest(SimpleNamespace(store=db, full=False), {}, sessions=[{**SESSION, "turns": [
+        {"seq": 0, "id": "coordination", "role": "user", "text": text}]}])
+    assert result["deleted"] == 1
+    assert result["removed_turns"] == [{"ref": key, "reason": "head:manager-coordination"}]
+    assert db.chunk_by_ref(key) is None
+    assert not db.execute("SELECT 1 FROM edges WHERE rel='quotes'").fetchone()
+    assert db.chunk_by_ref("wf:quoted")["meta"]["quotes"]["verified"] == 0
+    assert store.get_meta(db, "l1_filter_version") == l1.FILTER_VERSION
     db.close()
 
 

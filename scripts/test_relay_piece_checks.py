@@ -707,3 +707,73 @@ def test_prescreen_carries_the_piece_check_summary(process_fixture, tmp_path, mo
                                 "ruling": "[ap:DECISION]"}]
     assert len(rows["attempts"]) == 2 and rows["unresolved"] == []
     assert "## Piece checks" in runtime.notes[result["handle"]]
+
+
+# The incident shape, the probe's input: its first eight lines leave the ```yaml fence open.
+CUT = ("# Program title\n\nFull program on Dan's go: mission prose.\n\nSkyView [ap:SKY] · Brief [ap:B]\n\n"
+       "```yaml\nprogram_interface:\n  state: x\n```\n\nLater prose.\n")
+SHELL = "```bash\ngit diff a..b\n```\n\nno finding\n\n```bash\nbash scripts/run_tests.sh scripts/test_x.py\n```\n\n"
+QUOTED = "```bash\necho quoted\nPIECE CHECK · P1 · contract · quoted\n```\n\n"
+REAL = "PIECE CHECK · P1 · accept · real terminal line"
+NOTES = {"forward": SHELL + REAL, "quoted": QUOTED + REAL,
+         "doubled": SHELL + "PIECE CHECK · P1 · accept · one\nPIECE CHECK · P1 · accept · two"}
+# Test 3's contract window: lines 1–2 open a ```text block that line 3 closes.
+SPEC_OPEN = "```text\nContract window line two.\n```\nContract window line three.\n"
+
+
+@pytest.mark.parametrize("case", ["forward", "quoted", "doubled"])
+def test_cut_purpose_fence_keeps_the_checker_verdict(process_fixture, case):
+    runtime = CheckRuntime(heads=process_fixture, check_notes=[NOTES[case]])
+    runtime.notes["[ap:PROG]"] = CUT
+    result = R.start(check_args(), runtime=runtime)
+    state = R.SeriesStore("[ap:SERIES]").read()
+    if case == "doubled":
+        assert result == 3
+        assert state["outcome"]["reason"] == "check_due"
+        assert len(runtime.follow_ups) == 1 and "doubled" in runtime.follow_ups[0]
+        assert "PIECE CHECK · " in runtime.follow_ups[0]
+        assert state["piece_checks"][0]["phase"] == "escalated"
+        assert runtime.check_started and len(runtime.started) == 1  # no repair, no dependant
+        return
+    assert result == 0 and state["outcome"]["reason"] == "series_done"
+    verdict = state["piece_checks"][0]["verdict"]
+    assert verdict["verdict"] == "accept" and verdict["reason"] == "real terminal line"
+    packet = next(c[2] for c in runtime.captures if c[1].startswith("🔎 Piece check"))
+    assert "mission prose" in packet and "SkyView [ap:SKY]" in packet and "[ap:PROG]" in packet
+    assert "```" not in packet
+
+
+def test_already_armed_purpose_renders_without_fences(process_fixture):
+    runtime = CheckRuntime(heads=process_fixture)
+    assert R.start(check_args(), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    leg = next(l for l in state["legs"] if l["leg"] == 1)
+    # What a series armed before the repair holds: the raw eight-line cut, fence open.
+    state["piece_check"]["purpose"]["text"] = "\n".join(CUT.splitlines()[:8])
+    packet = PC.piece_check_packet(state, leg, "P1", 1)
+    assert "```" not in packet["note"] and "mission prose" in packet["note"]
+    assert state["piece_check"]["purpose"]["text"].endswith("program_interface:")
+    parsed = PC.parse_piece_check(packet["note"] + "\n## Check\n\n" + NOTES["forward"], piece="P1")
+    assert parsed["verdict"] == "accept" and parsed["reason"] == "real terminal line"
+
+
+def test_exact_excerpt_left_open_is_closed_in_the_packet(process_fixture):
+    runtime = CheckRuntime(heads=process_fixture, check_notes=[NOTES["forward"]])
+    runtime.notes["[ap:SPEC]"] = SPEC_OPEN
+    assert R.start(check_args(), runtime=runtime) == 0
+    state = R.SeriesStore("[ap:SERIES]").read()
+    window = state["piece_check"]["sources"]["P1"]["contract"][0]
+    assert window["text"] == "```text\nContract window line two."
+    assert window["sha256"] == R.prompt_sha256("```text\nContract window line two.")
+    assert state["piece_checks"][0]["verdict"]["reason"] == "real terminal line"
+    packet = next(c[2] for c in runtime.captures if c[1].startswith("🔎 Piece check"))
+    assert "```text\nContract window line two.\n```\n" in packet
+
+
+def test_fence_free_purpose_is_unchanged(process_fixture):
+    runtime = CheckRuntime(heads=process_fixture)
+    assert R.start(check_args(), runtime=runtime) == 0
+    record = R.SeriesStore("[ap:SERIES]").read()["piece_checks"][0]
+    packet = runtime.notes[record["socket"]]
+    assert ("Program purpose [ap:PROG]: Keep the relay cheap while judgment stays"
+            " with the Conductor.\n") in packet

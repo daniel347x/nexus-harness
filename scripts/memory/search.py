@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from memory import labels, vectors
+from memory import edges, labels, vectors
 from memory.quote import normalize
 from memory.store import JOINED, chunk_by_ref, get_meta, row_dict
 
@@ -161,11 +161,13 @@ def is_stale(hit: dict, now_ms: int) -> bool:
 def passes(hit: dict, query: Query, cfg, now_ms: int) -> bool:
     level, ts = hit["level"], hit["event_ts"]
     since, until = date_bound(query.since, now_ms), date_bound(query.until, now_ms, end=True)
-    if since is not None and ts < since or until is not None and ts >= until:
+    if not hit.get("meta", {}).get("date_unknown") and (
+            since is not None and ts < since or until is not None and ts >= until):
         return False
     if query.program and level in (3, 5) and hit.get("program") != query.program:
         return False
-    if query.session and level in (1, 2):
+    if query.session and (level in (1, 2) or hit.get("kind") in (
+            "assistant-turn", "reply-context", "note-summary")):
         wanted = query.session if query.session.startswith("Manager-Session-") else "Manager-Session-" + query.session
         if hit.get("session") != wanted:
             return False
@@ -223,11 +225,35 @@ def climb(db, hit: dict) -> list[dict]:
                 found[row["ref"]] = {"ref": row["ref"], "level": 1, "text": row["text"],
                     "date": labels.hit_json(row)["date"], "via": edge["rel"],
                     "event_ts": row["event_ts"], "session": row.get("session"),
-                    "verified": edge["how"] == "verified", "class": row["class"]}
+                    "verified": edge["how"] == "verified", "class": row["class"],
+                    "date_unknown": bool(row.get("meta", {}).get("date_unknown"))}
             else:
                 next_refs.extend(edge_scope(db, target))
         refs = next_refs
+    # Named context is navigation to Dan's related words, not quotation authority.
+    scope = edge_scope(db, hit["ref"])
+    for edge in context_edges(db, scope):
+        target = edge["src"] if edge["dst"] in scope else edge["dst"]
+        row = chunk_by_ref(db, target)
+        if row and row["level"] == 1 and row["ref"] not in found:
+            found[row["ref"]] = {"ref": row["ref"], "level": 1, "text": row["text"],
+                "date": labels.hit_json(row)["date"], "via": edge["rel"],
+                "event_ts": row["event_ts"], "session": row.get("session"),
+                "verified": False, "class": row["class"],
+                "date_unknown": bool(row.get("meta", {}).get("date_unknown"))}
     return sorted(found.values(), key=lambda r: r["event_ts"], reverse=True)[:3]
+
+
+def context_edges(db, scope):
+    """Only named sources propagate retrieval relevance; a predecessor edge never does."""
+    result = {}
+    for ref in dict.fromkeys(scope):
+        for row in db.execute("""SELECT * FROM edges WHERE (src=? OR dst=?) AND
+            ((rel='replies_to' AND how='explicit') OR
+             rel IN ('reply_context','summarizes','annotates','note_summary'))""", (ref, ref)):
+            edge = dict(row)
+            result[(edge["src"], edge["rel"], edge["dst"])] = edge
+    return list(result.values())
 
 
 def carried_into(db, hit):
@@ -245,6 +271,12 @@ def attach_context(db, hit, now_ms):
         row = db.execute("SELECT text FROM chunks WHERE doc_id=? AND seq=1 AND class='context'",
                          (hit["doc_id"],)).fetchone() if hit.get("doc_id") else None
         hit["answering"] = row[0] if row else hit.get("answering")
+        hit["context_relation"] = hit.get("meta", {}).get("context_relation") or (
+            "annotates" if hit.get("kind") == "note" else "mechanical")
+        if hit.get("answering"):
+            wording = ("reply to the named message" if hit["context_relation"] == "explicit" else
+                       "annotated message" if hit["context_relation"] == "annotates" else "the message before his")
+            hit["answering"] = wording + ": " + hit["answering"]
         hit["carried_into"] = carried_into(db, hit)
         targets = [r[0] for r in db.execute("SELECT dst FROM edges WHERE src=? AND rel='mentions'", (hit["ref"],))]
         # Claims are few, and their declared topic/program links plus quoted sessions
@@ -285,7 +317,7 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Searches each authority level with protected RRF winners, copies, recency and evidence climbs; exact full-question matches lead by the Conductor's ruling, text notices preserve locked JSON hits, and the footer reports vector availability honestly.,
+#   comment=Searches labelled levels with RRF copies evidence and explicit source context; named Reply and note links propagate relevance without authority while mechanical adjacency has no ranking meaning and undated notes have no age discount.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Keyword search works even when piece B, its provider, or the live host is absent."""
@@ -340,6 +372,21 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
                         protected.add(cid)
                     if rank >= depth:
                         break
+    # A named source and the words attached to it are one retrieval neighbourhood.
+    # Reuse the matched hit's score, without inventing a similarity edge or a boost.
+    for cid, hit in list(rows.items()):
+        scope = [hit["ref"], hit["doc_key"]]
+        for edge in context_edges(db, scope):
+            target = edge["dst"] if edge["src"] in scope else edge["src"]
+            linked = chunk_by_ref(db, target)
+            if linked is None or linked["level"] not in levels or not passes(linked, query, cfg, now_ms):
+                continue
+            if query.exact and not live_keyword_score(linked["text"], query.exact, query.exact):
+                continue
+            other = linked["chunk_id"]
+            rows.setdefault(other, linked)
+            scores[other] = max(scores.get(other, 0), scores[cid])
+            ranks.setdefault(other, {"keyword": None, "meaning": None, "live": False})
     collapsed = {}
     for cid, hit in rows.items():
         canonical = hit.get("canonical_ref") or hit["ref"]
@@ -360,7 +407,8 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
         if hit["copies"] > 1:
             hit["score"] *= 1 + 0.1 * min(hit["copies"], 5)
         age = max(0, (now_ms - hit["event_ts"]) / 86400000)
-        hit["time_weight"] = time_weight(hit["level"], age, cfg, query.history)
+        hit["time_weight"] = (1.0 if hit.get("meta", {}).get("date_unknown") else
+                              time_weight(hit["level"], age, cfg, query.history))
         hit["score"] *= hit["time_weight"]
         if query.program and hit["level"] in (1, 2) and db.execute(
                 "SELECT 1 FROM edges WHERE src=? AND rel='mentions' AND dst=?",
@@ -396,7 +444,8 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
             state = (0 if hit.get("state") in (None, "active") and not hit["stale"] else
                      1 if hit["stale"] else 2) if level == 4 else 0
             exact = bool(exact_question and exact_question in normalize(hit["text"]))
-            return not exact, state, -hit["score"], -hit["event_ts"], hit["ref"]
+            event = now_ms if hit.get("meta", {}).get("date_unknown") else hit["event_ts"]
+            return not exact, state, -hit["score"], -event, hit["ref"]
         candidates.sort(key=ordering)
         selected = candidates[:top]
         for winner in (h for h in candidates if h["protected"] and h not in selected):
@@ -420,7 +469,7 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
         at_bar = [h for h in all_hits if h.get("effective_level", h["level"]) in bar and not h.get("stale")
                   and not (h["level"] == 1 and h["class"] not in ("said", "relayed"))]
         joined = ", ".join(str(n) for n in bar)
-        newest = max((h["date"][:10] for h in at_bar), default=None)
+        newest = max((h["date"][:10] for h in at_bar if h["date"]), default="date unknown")
         claim_count = sum(h["level"] == 4 and h.get("state") == "active" for h in at_bar)
         if at_bar:
             line = f"AT THE BAR (levels {joined}): {len(at_bar)} hits, newest {newest} · {claim_count} claim active"
@@ -435,7 +484,7 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
               "meaning_reason": None if meaning_lists else reason,
               "embed_mode": (meaning or {}).get("mode") or get_meta(db, "embed_mode", "not built yet"),
               "live": live_info, "index": {key: get_meta(db, key) for key in (
-                  "l1_archived_at", "l2_scan_at", "l3_commit", "l45_commit")},
+                  "l1_archived_at", "l2_scan_at", "l3_commit", "l3_history_archived_at", "l45_commit")},
               "elapsed_s": round(time.monotonic() - started, 3)}
     answer = Answer(query={**asdict(query), "levels": levels}, levels=blocks, bar=bar_result, footer=footer)
     answer._headers = headers
@@ -459,9 +508,13 @@ def render_text(answer: Answer) -> str:
             lines.extend("   " + line for line in hit["text"].splitlines())
             extras = []
             if hit.get("answering"):
-                extras.append("answering the Manager: " + json.dumps(hit["answering"][:300], ensure_ascii=False))
+                relation, separator, context = hit["answering"].partition(": ")
+                extras.append((relation + ": " if separator else "") + json.dumps(
+                    (context if separator else hit["answering"])[:300], ensure_ascii=False))
             for item in detail.get("climbs_to", []):
-                extras.append(f"rests on L1 {item['date']} {item.get('session') or ''}: "
+                wording = ("related Dan words at" if item.get("via") in (
+                    "replies_to", "reply_context", "annotates", "note_summary") else "rests on")
+                extras.append(f"{wording} L1 {item['date'] or 'date unknown'} {item.get('session') or ''}: "
                               + json.dumps(item["text"][:160], ensure_ascii=False))
             carried = detail.get("carried_into") or []
             if carried:
@@ -485,7 +538,11 @@ def render_text(answer: Answer) -> str:
                  "live: off" + (f" ({live['reason']})" if live.get("reason") else ""))
     watermark = f["index"].get("l1_archived_at")
     l1 = datetime.fromtimestamp(int(watermark) / 1000, NY).strftime("%Y-%m-%d %H:%M") if watermark else "not filled"
+    history_watermark = f["index"].get("l3_history_archived_at")
+    history = datetime.fromtimestamp(int(history_watermark) / 1000, NY).strftime(
+        "%Y-%m-%d %H:%M") if history_watermark else "not filled"
     lines.append(f"searched {searched} · keyword ✓ · {meaning} · {live_text} · "
-                 f"index: L1 through {l1}, L3 through nexus-data {f['index'].get('l3_commit') or 'not filled'} · "
+                 f"index: L1 through {l1}, L3 through nexus-data {f['index'].get('l3_commit') or 'not filled'}, "
+                 f"Manager History through {history} · "
                  f"{f['elapsed_s']:.3f} s")
     return "\n".join(lines)

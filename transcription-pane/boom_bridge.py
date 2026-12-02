@@ -6,7 +6,15 @@ The existing list and program snapshot bodies remain unchanged. Additive modes r
 (`questions`, --asked --limit 0 --json), one whole stored answer (`answer`, --answer RUN with its program),
 or start a program's `rebuild` / `ask` with an operationId. `operation` observes that request without resending:
 the first child returns without --wait; later children re-observe update.runId with --wait-on, never the selector.
-An ask pipes its question to --hint-file -. Company-facing builds use the CLI's own identity rule and --no-chinese.
+An ask pipes its question to --hint-file -, with optional `answerAgent` / `researchAgent` choices; a role left on
+Default sends no flag, so the CLI's own defaults and environment overrides decide, exactly as before. The read-only
+`cast` mode answers one program's permitted question-boom cast, computed fresh per request from the CLI's own registry
+and Dan's standing model rulings — never a browser-supplied model: every registered quick agent that is neither
+GPT-6.2 ([ap:TP7NN2], through gpt62_launch_guard.gpt61_twin) nor retired (its own description markers), with its
+provider/model, thinking level and non-Chinese flag (Chinese-provider entries left out for a company-facing program),
+plus each role's environment-aware resolved default and whether it may run. Every choice and every resolved default
+passes the same permitted-agent predicate before any child starts; a forbidden or retired one is refused in plain
+words, never silently swapped. Company-facing builds use the CLI's own identity rule and --no-chinese.
 The bridge maps each body to fixed argv through this checkout's own scripts/oc.sh, never a browser path,
 flag, provider or model, and runs it on a worker thread as a child in its own process group: every CLI and Workflowy
 read stays in that child, never in a request thread. The child's one JSON object comes back unchanged, with servedAt
@@ -52,8 +60,86 @@ class BoomError(Exception):
         self.code = code
 
 
+def _description_pointer(path):
+    """The agent file's `description:` front-matter value, quotes stripped, or None. Those markers are the only
+    machine-readable record of retirement: `[NOT FOR USE …` (Dan's GPT-6.2 ruling) or `retired: …` (the file's
+    own replacement pointer)."""
+    try:
+        text = path.read_text(encoding='utf-8')[:2000]
+    except OSError:
+        return None
+    match = re.search(r'^description:\s*(.+)$', text, re.M)
+    return match[1].strip().strip('"\'').strip() if match else None
+
+
+def _cast_problem(agent, *, chinese_ok):
+    """Why this registered quick agent may not run in the question boom, or None when it may. Only Dan's standing
+    model rulings refuse anything: GPT-6.2 for every role ([ap:TP7NN2], named by gpt62_launch_guard.gpt61_twin —
+    the guard's own function, never a re-derived pattern), retired agent files (their own description markers),
+    and — on a company-facing program — a Chinese-provider model. Nothing else is filtered and there is no second
+    approval list; one predicate serves the offered entries and the resolved defaults alike."""
+    import oc_seat as seat
+    from gpt62_launch_guard import gpt61_twin
+    from oc_view_research import _registered_quick, non_chinese_agent
+    if not _registered_quick(agent):
+        return f'{agent} is not a registered quick agent.'
+    try:
+        model = seat.agent_model(agent)
+    except SystemExit as error:
+        return f'{agent} cannot be started: {error}'
+    twin = gpt61_twin(model)
+    if twin is not None:
+        return (f"{agent} runs GPT-6.2 ({model}): Dan's ruling [ap:TP7NN2] is “We're not going to be using GPT-6.2 "
+                f'under any circumstances, for any role, period.” Use its permitted twin {twin}.')
+    described = _description_pointer(seat.REPO / 'agents' / 'agent' / f'{agent}.md')
+    if described:
+        if described.startswith('[NOT FOR USE'):
+            return f'{agent} is marked not for use in its agent file: {described[:200]}'
+        if described.startswith('retired:'):
+            return f'{agent} is retired — its agent file says: {described.split(". ", 1)[0]}.'
+    if not chinese_ok and not non_chinese_agent(agent):
+        return (f'{agent} runs a Chinese-provider model ({model}); a company-facing program never runs one '
+                '(the no-Chinese rule).')
+    return None
+
+
+def _cast_pair(field, agent):
+    """The ask's one argv pair for a chosen role: the receipt's own field names, the CLI's own flags."""
+    return ['--answer-agent' if field == 'answerAgent' else '--research-agent', agent]
+
+
+def _ask_agent(body, field, handle):
+    """Validate one ask's optional cast choice — or, when the role is omitted, its resolved Default — and return the
+    CLI's flag pair, or None when the role keeps the boom's own default. A choice is never silently dropped or
+    swapped: a forbidden or retired name is refused in plain words before any child, and so is a Default that
+    resolves to one (the environment override is not launched; Dan picks a permitted entry instead)."""
+    from oc_view_answer import answer_agent_choice
+    from oc_view_research import company_facing, research_agent_choice
+    role = 'answering agent' if field == 'answerAgent' else 'question gatherer'
+    company = company_facing(None, handle)
+    if field not in body:  # absent means Default: the boom's own default, resolved and checked, sends no flag
+        if field == 'answerAgent':
+            agent = answer_agent_choice(None, no_chinese=company)
+        else:
+            agent = research_agent_choice(None, no_chinese=company, tools=True)
+        problem = _cast_problem(agent, chinese_ok=not company)
+        if problem:
+            raise BoomError(400, f'The {role} default resolves to {agent}, which is not permitted: {problem} '
+                                 'No question was started; pick a permitted agent for it in the question window.')
+        return None
+    value = body[field]
+    if not isinstance(value, str) or not value.strip():
+        raise BoomError(400, f'{field} is a registered quick agent name, or leave it out for the boom default')
+    agent = value.strip()
+    problem = _cast_problem(agent, chinese_ok=not company)
+    if problem:
+        raise BoomError(400, f'The {role} {agent} is not permitted for this question boom: {problem}')
+    return _cast_pair(field, agent)
+
+
 def plan(body):
-    """Map one typed Boom request to the existing CLI, never a browser-supplied command or model."""
+    """Map one typed Boom request to the existing CLI: fixed argv only, agent names chosen from the CLI's own
+    registry against Dan's standing model rulings — never a browser-supplied command or model."""
     if not isinstance(body, dict) or type(body.get('schemaVersion')) is not int or body['schemaVersion'] != SCHEMA:
         raise BoomError(400, 'Boom takes schemaVersion 1')
     mode, refresh = body.get('mode'), body.get('refresh', False)
@@ -76,15 +162,19 @@ def plan(body):
             raise BoomError(400, 'a Boom program handle is [ap:CORE]')
         handle = f'[ap:{match[1].upper()}]'
         return ('program', handle), ['view', '--json', '-v', handle], mode, refresh
-    if mode in ('questions', 'answer', 'ask', 'rebuild', 'operation'):
+    if mode in ('questions', 'answer', 'ask', 'rebuild', 'operation', 'cast'):
         allowed = {'schemaVersion', 'mode', 'handle'}
-        allowed |= {'run'} if mode == 'answer' else {'question', 'operationId'} if mode == 'ask' else {'operationId'} if mode in ('rebuild', 'operation') else set()
+        allowed |= {'run'} if mode == 'answer' else \
+            {'question', 'operationId', 'answerAgent', 'researchAgent'} if mode == 'ask' else \
+            {'operationId'} if mode in ('rebuild', 'operation') else set()
         if set(body) - allowed:
             raise BoomError(400, 'unexpected fields for a Boom ' + mode + ' request')
         match = PROGRAM.fullmatch(str(body.get('handle', '')).strip())
         if not match:
             raise BoomError(400, 'a Boom program handle is [ap:CORE]')
         handle = f'[ap:{match[1].upper()}]'
+        if mode == 'cast':
+            return ('cast', handle), [], mode, False
         if mode == 'questions':
             return (mode, handle), ['view', handle, '--asked', '--limit', '0', '--json'], mode, False
         if mode == 'answer':
@@ -101,7 +191,9 @@ def plan(body):
         if mode == 'ask':
             if not isinstance(body.get('question'), str) or not body['question'].strip():
                 raise BoomError(400, 'a question needs some words')
-            args += ['--hint-file', '-']
+            answer_pair = _ask_agent(body, 'answerAgent', handle)
+            research_pair = _ask_agent(body, 'researchAgent', handle)
+            args += (answer_pair or []) + (research_pair or []) + ['--hint-file', '-']
         else:
             args += ['--refresh']
         return (mode, handle, operation), args, mode, True
@@ -138,7 +230,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv. Stable operation ids join the same request and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
+#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv, with optional answer/research agent choices validated against the CLI's registry and Dan's standing model rulings; the read-only cast mode lists the permitted agents and the environment-aware defaults, computed fresh per request. Stable operation ids join the same request, cast included, and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -230,6 +322,44 @@ class BoomBridge:
             payload['result'] = result
         return (200 if mode == 'operation' else 202), self._served(payload, False)
 
+    def _cast(self, handle):
+        """One program's permitted question-boom cast, computed fresh per request in its worker thread: the CLI's
+        own registry read through the same predicates that guard a start, each role's environment-aware default
+        resolved through the same choice functions an ask uses, and nothing kept between requests."""
+        import oc_seat as seat
+        from oc_view_answer import answer_agent_choice
+        from oc_view_research import _registered_quick, company_facing, non_chinese_agent, research_agent_choice
+        company = company_facing(None, handle)
+        entries = []
+        for path in sorted((seat.REPO / 'agents' / 'agent').glob('quick-*.md')):
+            agent = path.stem
+            if not _registered_quick(agent) or _cast_problem(agent, chinese_ok=True):
+                continue
+            try:
+                model, level = seat.agent_model(agent), seat.agent_variant(agent)
+            except SystemExit:
+                continue
+            allowed = non_chinese_agent(agent)
+            if company and not allowed:
+                continue  # a company-facing program is offered no Chinese-provider entry at all
+            entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': allowed})
+        entries.sort(key=lambda row: (row['model'], row['level'] or '', row['agent']))
+        defaults = {}
+        for role, field in (('answerer', 'answerAgent'), ('gatherer', 'researchAgent')):
+            if field == 'answerAgent':
+                agent = answer_agent_choice(None, no_chinese=company)
+            else:
+                agent = research_agent_choice(None, no_chinese=company, tools=True)
+            problem = _cast_problem(agent, chinese_ok=not company)
+            row = {'agent': agent, 'model': None, 'level': None, 'nonChinese': None,
+                   'runnable': problem is None, 'reason': problem}
+            if problem is None:
+                row['model'], row['level'] = seat.agent_model(agent), seat.agent_variant(agent)
+                row['nonChinese'] = non_chinese_agent(agent)
+            defaults[role] = row
+        return {'schemaVersion': SCHEMA, 'mode': 'cast', 'status': 'ok', 'handle': handle,
+                'companyFacing': company, 'entries': entries, 'defaults': defaults}
+
     def _served(self, payload, hit):
         return {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
 
@@ -239,18 +369,24 @@ class BoomBridge:
             if self.activity is not None:
                 self.activity.begin(ACTIVITY)
             try:
-                if mode in ('program', 'ask', 'rebuild'):
-                    # Reuse the CLI's company-facing identity rule, not a title match or a second program list.
-                    from oc_view_research import company_facing
-                    if company_facing(None, key[1]):
-                        argv = [*argv, '--no-chinese']
-                code, out, err = self.runner(argv, self.cwd, input_text) if input_text is not None else self.runner(argv, self.cwd)
+                if mode == 'cast':
+                    # The one mode with no child: the permitted cast, computed fresh in this worker thread.
+                    reply = (200, self._cast(key[1]))
+                else:
+                    if mode in ('program', 'ask', 'rebuild'):
+                        # Reuse the CLI's company-facing identity rule, not a title match or a second program list.
+                        from oc_view_research import company_facing
+                        if company_facing(None, key[1]):
+                            argv = [*argv, '--no-chinese']
+                    code, out, err = self.runner(argv, self.cwd, input_text) if input_text is not None else self.runner(argv, self.cwd)
             finally:
                 if self.activity is not None:
                     self.activity.end(ACTIVITY)
-            reply = self._judge('program' if mode in ('ask', 'rebuild', 'observe') else mode, code, out, err)
+            if mode != 'cast':
+                reply = self._judge('program' if mode in ('ask', 'rebuild', 'observe') else mode, code, out, err)
         except Exception as error:  # noqa: BLE001 — a failed child is answered, never kept
-            reply = (502, self._failure(mode, f'Boom could not run oc.sh view: {error}'))
+            what = 'Boom could not build the agent list' if mode == 'cast' else 'Boom could not run oc.sh view'
+            reply = (502, self._failure(mode, f'{what}: {error}'))
         finally:
             with self.lock:
                 if reply and reply[0] == 200 and mode == 'program':

@@ -12,6 +12,66 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+## Words, replies and source context
+
+Level 1 contains Dan's turn words and his own App-note spans. Every Reply pill
+is split at `User says`: only the words after it enter his turn. Its complete
+header, opening excerpt, item key and generated summary become a level-3
+`reply-context` document, labelled agent-written, not Dan. His turn links to
+the context block and to the exact source message, using the source conversation's
+identity; the block links to the message it summarizes.
+Explicitly labelled Manager coordination stays out of level 1 even when the
+transport stored it as a user message.
+
+The Manager's assistant messages are also searchable at level 3 as
+`assistant-turn`, author `manager`, one document per native History message.
+Only prose is indexed, including prose on a turn that also made tool calls.
+The independent History watermark is shown beside level 3's Git watermark.
+These records do not meet the Desk's default level-1-and-2 bar.
+
+A named Reply edge means what Dan replied to. An automatic predecessor edge
+means only “the message before his”; it carries no relevance or evidence
+weight. Named Reply and note links bring their related words into retrieval
+and the climb as context, without upgrading the agent's text to Dan's.
+`mem show` and `mem walk` keep that distinction.
+
+The Desk grants level-1 authority only when the exact quoted span is located
+in `said` words, never because a neighbouring reference is labelled `said`.
+Legacy notes without a note date print `date unknown`, return a null JSON
+date, and receive no recency discount or invented star date.
+
+Reply backfill rechecks incoming quotations and rebuilds exact-copy links.
+An unclear reference migration is reported in the ingest receipt; the safe
+context and source-edge corrections still land without guessing a new target.
+
+## The Desk acts as the Manager
+
+The Desk may do whatever the Manager may do, except what must go to Dan. Its
+permission page holds his words and the doctrine; `agents/memory/desk.md`
+carries the same doctrine into every run. Beside the proxy rulings that rest on
+his words (`settled`, `going-ahead`), the Desk has two more outcomes and one flag:
+
+- `decided`: the Desk's own call in the Manager's place. It needs no words of
+  Dan's and its stamp says so. Its quotations are still checked, and it is
+  refused when all three gate-1 answers are true.
+- `to-manager`: a pass-up at the Desk's discretion. It goes at once to the
+  current primary with a recommendation and stays open in `desk cards --open`
+  until closed. Dan sees it either way.
+- `show_dan: true` on a ruling the Desk made itself puts it in the run's one
+  finish notice to the primary.
+
+Every run's first message carries Dan's recent conversation with the Manager as
+text: his words and the Manager's replies, never tool calls; other messages
+show only who sent them. It also carries the Manager's recent turns naming each
+program in the batch. A copy is saved as `conversation.md` in the run folder.
+`oc.sh desk conversation [--program "[ap:X]"] [--chars N] [--sessions N]
+[--per-turn N] [--json]` reads more.
+
+The reader is `scripts/memory/manager_turns.py`. It reads History's archive,
+and a Claude Manager's live transcript when that is newer. Its budgets default
+to 60,000 characters over two conversations, and 12,000 per program (48,000 for
+all programs); set `desk_feed` in the settings overlay to change them.
+
 ## Where things live
 
 - Index and derived cache: `~/.cache/opencode-companion/memory/`.
@@ -22,6 +82,42 @@ The Slice Catalog topic is `opc-memory`.
 Only levels 4 and 5 live under `memory/`; the other four levels are indexed in
 place. Its README describes the levels and who writes each file. Agent-written
 claims and rulings are not Dan's words; their quotations are checked against his turns.
+
+## Notes from the App
+
+The normal ingest also reads the App's item notes (starred and retained after
+unstar), saved-view notes, Recent-root notes and session notes. Their paths come
+from `oc_history_settings`; their stores remain read-only. Coverage is by each
+note's content hash, independently of History capture, so a new or changed note
+enters at the next ingest without a manual run.
+
+`memory.note_parts` classifies older or edited notes with one sealed Claude
+Code call on Max, Opus 5.5 high, using the App note writer's route with no session
+kept. The pass returns exact spans typed as Dan's words, summary or overview.
+The script checks exact substrings and complete coverage before admitting any
+own words. A failed partition is retried once; a second failure keeps the whole
+note at L3 and names it in the ingest report. No words are guessed into L1.
+The report includes notes classified, own spans admitted, agent parts and flags.
+
+Dan's spans use the existing L1 paragraph classes and quotation check, kind
+`note`, author `dan`. Summaries and overviews are L3 `note-summary`, author
+`program-agent`, visibly agent-written, not Dan. Both use the note's `noted`
+date; a legacy note without it stays undated, never dated by its star.
+Refs are `app-note:<item key>#dan` and `#summary`, with `view:<root key>` or
+`session:<key>` for the other stores. Recent-root copies retain a `view:recent:`
+identity because they and saved-view notes can change independently.
+Both copies retain their store path and original root key in metadata, with
+separate documents and annotation edges even when their words are identical.
+`annotates` links his words to the source message, View root or session;
+`note_summary` links his words to the agent part; `summarizes` links that part
+back to the source.
+
+New notes from the App's writer retain the visible labels **Dan's words:**,
+**Topic summary:** and **Opening overview:**. A hidden checksum covers the
+selected note, so an unchanged labelled note splits by script without a model
+call; a later edit or unlabelled note goes through the pass. Reloading the
+desktop App and `/m` activates the writer labels and the Desk's `decided` and
+`to-manager` outcome filters. No pane-server restart is needed.
 
 ## The two timers
 

@@ -1234,8 +1234,9 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
   an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
   spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
-  (`B0141.2`), the head saying how many went to the Desk. An urgent item and an item a standing role answers are never
-  offered, and a Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
+  the Desk answers what it takes. An item a standing role answers is never
+  offered. A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The

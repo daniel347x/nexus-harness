@@ -270,3 +270,75 @@ def test_selftest_bad_claim_uses_exit_code_not_error_wording(db, tmp_path, monke
     args = SimpleNamespace(store=db, l1_day=None, json=False)
     oc_mem.cmd_selftest(args, {"cache_dir": str(tmp_path / "cache")})
     assert "PASS · changed quotation claim dry-run refused" in capsys.readouterr().out
+
+
+def test_explicit_reply_links_retrieve_related_words_but_mechanical_links_do_not(db, capsys):
+    assistant = add(db, "h:session#assistant", "Which dropdown answerer should we use?", level=3)
+    explicit = add(db, "h:session#explicit", "I prefer a choice of model and thinking level.")
+    mechanical = add(db, "h:session#mechanical", "I want to discuss a different subject.")
+    db.add_edges([
+        {"src": explicit["doc_key"], "rel": "replies_to", "dst": assistant["doc_key"], "how": "explicit"},
+        {"src": mechanical["doc_key"], "rel": "replies_to", "dst": assistant["doc_key"], "how": "mechanical"}])
+    answer = search.search(db, search.Query("dropdown", levels=[1, 3], no_vectors=True, now_ms=NOW))
+    assert {h["doc"] for h in answer.levels["1"]} == {explicit["doc_key"]}
+    manager_hit = next(h for h in answer.levels["3"] if h["doc"] == assistant["doc_key"])
+    assert manager_hit["effective_level"] == 3
+    assert manager_hit["climbs_to"][0]["ref"] == explicit["ref"]
+    exact = search.search(db, search.Query("dropdown", levels=[1, 3], exact=["dropdown"],
+                                           no_vectors=True, now_ms=NOW))
+    assert exact.levels["1"] == []
+    walked = oc_mem.walk_data(db, mechanical["ref"], depth=1)
+    assert walked[0]["label"] == "the message before his"
+    assert "answering" not in walked[0]["label"]
+
+
+def test_undated_note_keeps_null_dates_and_neutral_recency_in_every_view(db, tmp_path, capsys, monkeypatch):
+    from memory import desk_records, quote
+    words = "I want this exact note remembered without an invented date."
+    key = "app-note:view:legacy#dan"
+    db.upsert_doc({"key": key, "level": 1, "author": "dan", "kind": "note", "event_ts": 0,
+                   "meta_json": {"date_unknown": True}},
+                  [{"text": words, "class": "said"}])
+    summary = add(db, "app-note:view:legacy#summary", "An agent summary of the remembered note.", level=3)
+    db.add_edges([{"src": summary["ref"], "rel": "quotes", "dst": key + "¶0", "how": "verified"}])
+    answer = search.search(db, search.Query("remembered", levels=[1, 3], no_vectors=True, now_ms=NOW, since="7d"),
+                           {**CFG, "half_life_days": {"1": 21, "3": 30}, "time_floor": 0.35})
+    note = next(h for h in answer.levels["1"] if h["doc"] == key)
+    assert note["date"] is None and note["age_days"] is None and note["time_weight"] == 1
+    climbed = next(h for h in answer.levels["3"] if h["doc"] == summary["doc_key"])["climbs_to"][0]
+    assert climbed["date"] is None
+    rendered = search.render_text(answer)
+    assert "date unknown" in rendered and "1969" not in rendered
+    assert quote.find(db, words, source_ref=key, classes=("said",)).turn_ts is None
+    resolved = desk_records.resolve_quote({"ref": key, "quote": words}, db, [1, 2], now_ms=NOW)
+    assert resolved["said_at"] is None and resolved["age_days"] is None and "date unknown" in resolved["date_text"]
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=key, around=2, json=True), {}) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["hit"]["date"] is None and shown["chunks"][0]["date"] is None
+    assert oc_mem.cmd_verify(SimpleNamespace(store=db, quotation=words, source=key, session=None, json=False), {}) == 0
+    assert "date unknown" in capsys.readouterr().out
+
+
+def test_json_and_text_call_a_mechanical_predecessor_only_the_message_before_his(db, capsys, monkeypatch):
+    from memory import l1_history, manager_turns
+    session = {"key": "claude:cc-fixture", "chosen_name": "Manager-Session-352"}
+    previous = {"seq": 1, "id": "previous", "role": "assistant",
+                "text": "A different topic from the Manager.\n\nAnother paragraph, still not Dan."}
+    turn = {"seq": 2, "id": "own", "role": "user", "text": "My own new subject is a dropdown.", "ts": NOW}
+    doc = l1_history.make_doc(session, turn, previous)
+    db.upsert_doc(doc, doc["chunks"], doc["edges"])
+    answer = search.search(db, search.Query("dropdown", levels=[1], no_vectors=True, now_ms=NOW))
+    assert answer.levels["1"][0]["answering"].startswith("the message before his: ")
+    assert "answering the Manager" not in search.render_text(answer)
+    assert "\\n\\nAnother paragraph" in search.render_text(answer)
+    assert "\n\nAnother paragraph" not in search.render_text(answer)
+    monkeypatch.setattr(manager_turns, "history_turns", lambda key: [previous, turn])
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["answering_sources"][0]["relation"] == "the message before his"
+    db.execute("UPDATE chunks SET text='Dan, old generated opening, answering the Manager:' "
+               "WHERE doc_id=? AND seq=0", (db.chunk_by_ref(doc["key"])["doc_id"],))
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
+    legacy = json.loads(capsys.readouterr().out)
+    assert "the message before his:" in legacy["chunks"][0]["text"]
+    assert "answering the Manager:" not in legacy["chunks"][0]["text"]

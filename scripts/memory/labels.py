@@ -36,7 +36,7 @@ UTC = timezone.utc
 LEVELS = {
     1: "Dan's own words",
     2: "The Manager's Anchor Points",
-    3: "Program records, HTML reports, and the root of the Manager stream",
+    3: "Program records, reports, Manager replies and agent-written context",
     4: "Claims",
     5: "Proxy decisions and their grill notes",
     6: "Dan's Anchor Docks",
@@ -50,11 +50,12 @@ AUTHORS = {
     6: "human-curated",
 }
 KINDS = {
-    1: ("turn",),
+    1: ("turn", "note"),
     2: ("anchor-point", "forklift", "sub-session"),
     3: ("card", "for-human", "skyview", "decision", "steer", "result", "spec",
         "detail", "boom-answer", "recon", "job", "state", "root", "html-report",
-        "residue", "field-notes", "board", "sub-session-page", "other"),
+        "residue", "field-notes", "board", "sub-session-page", "other",
+        "assistant-turn", "note-summary", "reply-context"),
     4: ("claim",),
     5: ("ruling",),
     6: ("dock-page",),
@@ -68,6 +69,11 @@ CLASSES = {
     6: ("curated",),
 }
 CONTEXT = "context"
+# AUTHORS remains the default per level, not an exclusive level-to-author map.
+AUTHOR_VALUES = frozenset(AUTHORS.values())
+KIND_AUTHORS = {"note": "dan", "assistant-turn": "manager",
+                "note-summary": "program-agent", "reply-context": "program-agent"}
+AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
@@ -297,6 +303,8 @@ def _ref(hit: dict) -> str | None:
 
 
 def _event_ts(hit: dict, meta: dict) -> int | None:
+    if meta.get("date_unknown"):
+        return None
     written = meta.get("written") if isinstance(meta.get("written"), dict) else {}
     for value in (hit.get("event_ts"), hit.get("ts"), meta.get("said_at"),
                   meta.get("written_at"), written.get("at"), hit.get("modified_ts"),
@@ -477,7 +485,7 @@ def _rest_short(entry) -> str | None:
         found = re.search(r"DR-\d{8}-\d{3}", text)
         if found:
             return found.group(0)
-    if text.startswith("h:") or level == 1:
+    if level == 1:
         short = _turn_short(text)
         return f"L1 turn {short}" if short else _clean(text)
     return _clean(text)
@@ -511,6 +519,9 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
         session = _clean(hit.get("session"))
         if session:
             parts.append(session)
+        if hit.get("kind") == "note":
+            place = _ap_title(hit, meta) or _clean(hit.get("path")) or _doc(hit)
+            return parts + ([place] if place else [])
         turn, seq = _turn_short(hit), _seq(hit)
         if turn:
             parts.append(f"turn {turn}" + (f" ¶{seq}" if seq is not None else ""))
@@ -527,6 +538,9 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
             parts.append(place)
         return parts
     if level == 3:
+        if hit.get("kind") in ("assistant-turn", "reply-context", "note-summary"):
+            return [part for part in (_clean(hit.get("session")), _ap_title(hit, meta),
+                                      _doc(hit)) if part]
         if _stream_root(hit, meta):
             place = _ap_title(hit, meta) or _clean(hit.get("path"))
             return [place] if place else []
@@ -607,7 +621,7 @@ def _rank_line(hit: dict) -> str:
 #   id=opc-memory@label,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Preserves an already rendered JSON label or renders the locked level label without brackets: L1 class, L2 manager with verified-quote counts, L3 kind and verified relay mark, L4 and L5 metadata, L6 dock.,
+#   comment=Renders the locked level and kind labels; note words stay L1 and assistant turns and agent-written note or Reply context stay visibly distinct at L3.,
 # ]
 def label(hit: dict) -> str:
     """The bracketed label's content; hit_header wraps it and hit_json keeps it bare."""
@@ -617,7 +631,7 @@ def label(hit: dict) -> str:
     meta = _meta(hit)
     if level == 1:
         cls = hit.get("class") or hit.get("class_") or CLASSES[1][0]
-        return f"L1·{cls}"
+        return f"L1·note·{cls}" if hit.get("kind") == "note" else f"L1·{cls}"
     if level == 2:
         text = "L2·manager"
         counts = _quote_counts(hit, meta)
@@ -631,6 +645,10 @@ def label(hit: dict) -> str:
         kind = hit.get("kind") or kind_of_title(hit.get("title") or "",
                                                 hit.get("tags") or (), hit.get("path"))
         text = f"L3·{kind}"
+        if kind in AGENT_CONTEXT_KINDS:
+            text += " · agent-written, not Dan"
+        elif kind == "assistant-turn":
+            text += " · the Manager, not Dan"
         if (hit.get("class") or hit.get("class_") or meta.get("class")) == "relayed":
             relay = _relayed(hit, meta)
             short = _turn_short(relay[0]) if relay else None
@@ -657,7 +675,7 @@ def label(hit: dict) -> str:
 #   id=opc-memory@hit_header,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Prints one hit's text header: bracketed label, America/New_York date and age in days, where it lives, and the keyword, meaning and live ranks that brought it.,
+#   comment=Prints every hit with level kind author date age location and ranks; legacy undated notes say date unknown and agent-written context is never labelled as Dan.,
 # ]
 def hit_header(hit: dict, now_ms: int | None = None) -> str:
     """The one-line text header for one hit; search prints the text and ref below it."""
@@ -671,6 +689,8 @@ def hit_header(hit: dict, now_ms: int | None = None) -> str:
         first += " " + when[0]
     pieces.append(first)
     pieces.extend(when[1:])
+    pieces.append("author " + str(hit.get("author") or KIND_AUTHORS.get(hit.get("kind")) or AUTHORS.get(level)))
+    pieces.append("kind " + str(hit.get("kind") or KINDS.get(level, ("other",))[0]))
     pieces.extend(_location(hit, meta, level))
     ranks = _rank_line(hit)
     if ranks:
@@ -734,7 +754,7 @@ def _climbs(items) -> list[dict]:
         entry = {"ref": item.get("ref"), "level": _num(item.get("level")),
                  "text": item.get("text") or "", "date": item.get("date"),
                  "via": item.get("via") or "quotes"}
-        if not entry["date"]:
+        if not entry["date"] and not item.get("date_unknown"):
             ts = _int_ts(item.get("event_ts") if item.get("event_ts") is not None
                          else item.get("ts"))
             if ts is not None:
@@ -757,7 +777,7 @@ def _carried(items) -> list[dict]:
 #   id=opc-memory@hit_json,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds the complete §2.1 JSON hit object with date, age, ranks and refs; preserves computed effective levels and never promotes a claim merely because its file declares quotations.,
+#   comment=Builds the complete JSON hit object with source-aware authorship and authority; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
 # ]
 def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     """The JSON hit object §2.1 locks: every key present, unset values null."""
@@ -780,7 +800,7 @@ def hit_json(hit: dict, now_ms: int | None = None) -> dict:
         "level": level,
         "label": label(hit),
         "class": cls,
-        "author": hit.get("author") or AUTHORS.get(level),
+        "author": hit.get("author") or KIND_AUTHORS.get(kind) or AUTHORS.get(level),
         "kind": kind,
         "doc": _doc(hit),
         "seq": _seq(hit),

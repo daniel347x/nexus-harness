@@ -61,6 +61,22 @@ test('the filters: outcomes (none = all), state, program, evidence level and wor
   assert.equal(d.matches(byId('DR-20270115-003'),{outcomes:['settled'],state:'',program:'',evidence:'any',text:''},'outcome'),true,'skip: the outcome filter left out');
 });
 
+test('the Desk\'s own call and a pass-up: two more outcomes on the same mechanism, filtered and labelled like the rest',()=>{
+  const d=load();
+  assert.deepEqual(copy(d.OUTCOMES.map(([outcome,label,what])=>[outcome,label])),[['settled','Settled'],['going-ahead','Going ahead'],['decided','Decided'],
+    ['to-dan','Card for Dan'],['to-manager','To the Manager'],['parked','Parked'],['returned','Returned']],'the server\'s order, natural labels');
+  assert.ok(d.OUTCOMES.every(([,,what])=>typeof what==='string'&&what.length>10),'each chip says what the outcome is');
+  const f=extra=>({outcomes:[],state:'',program:'',evidence:'any',text:'',...extra});
+  const decided={...byId('DR-20270115-003'),id:'DR-20270116-001',outcome:'decided'};
+  const passed={...byId('DR-20270115-002'),id:'DR-20270116-002',outcome:'to-manager'};
+  assert.equal(d.matches(decided,f({outcomes:['decided']})),true);
+  assert.equal(d.matches(decided,f({outcomes:['to-manager']})),false);
+  assert.equal(d.matches(passed,f({outcomes:['to-manager']})),true);
+  assert.equal(d.matches(passed,f({outcomes:['decided','to-manager']})),true,'either chip, both outcomes');
+  assert.equal(d.matches(decided,f({})),true,'none pressed: every outcome, the two included');
+  assert.deepEqual(copy(d.OUTCOMES.map(([outcome])=>outcome)).filter(outcome=>['decided','to-manager'].includes(outcome)),['decided','to-manager']);
+});
+
 test('the requests: the window only, refresh only from ↻; a window change asks its own window; no path, flag or command',async()=>{
   const d=load(),t=deferred(),m=d.createModel({transport:t.transport,clock:()=>NOW});
   m.load();m.load({refresh:true});m.set({since:'7d'});m.set({outcomes:['settled']});m.set({since:'all'});
