@@ -474,3 +474,51 @@ def test_wire_chunk_count_limit_even_with_tiny_chunks(db):
     packed = list(embed.batches(db, documents, {}, "contextual"))
     assert len(packed) == 2
     assert all(sum(len(page.texts) for page in batch) <= 16000 for batch in packed)
+
+
+def test_empty_context_wire_label_preserves_source(db, cfg, monkeypatch):
+    rows = add(db, texts=[{"text": "Opening", "class": "context"},
+                         {"text": "", "class": "context"},
+                         {"text": "Original words", "class": "said"}])
+    client = FakeClient()
+    monkeypatch.setattr(embed, "make_client", lambda *a: client)
+    assert embed.embed_pending(args(db), cfg)["chunks"] == 1
+    assert client.calls[1][0][0] == ["Opening", "[Empty context row.]", "Original words"]
+    assert db.execute("SELECT text FROM chunks WHERE chunk_id=?", (rows[1]["chunk_id"],)).fetchone()[0] == ""
+    assert [r[0] for r in db.execute("SELECT chunk_id FROM vec")] == [rows[2]["chunk_id"]]
+
+
+def test_local_runner_serves_json_lines_and_sanitizes_all_output():
+    from memory import embed_local
+    class Model:
+        config = SimpleNamespace(document_prefix="document: ", boundary_marker="\n",
+                                 query_prefix="query: ", embedding_dim=1024)
+        tokenizer = staticmethod(lambda text, **kw: {"input_ids": list(text)})
+        def encode(self, pages, **kw):
+            if pages[0][0] == "fail":
+                raise RuntimeError(SENTINEL)
+            return [np.array([[1.0] + [0.0] * 1023 for _ in page]) for page in pages]
+        def encode_queries(self, pages, **kw):
+            return self.encode(pages, **kw)
+    requests = [
+        {"input_type": "document", "input": [["first", "second"], ["third"]]},
+        {"input_type": "query", "input": ["one query", "another query"]},
+        {"input_type": "document", "input": [["fail"]]},
+        {"input_type": "query", "input": ["still works"]}]
+    stream = io.StringIO("\n".join(json.dumps(req) for req in requests) + "\n")
+    out, log = io.StringIO(), io.StringIO()
+    embed_local.serve(stream, out, model=Model(), model_name=embed.LOCAL_MODEL, log=log)
+    responses = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert len(responses) == 4
+    assert [(r["document_index"], r["chunk_index"]) for r in responses[0]["data"]] == [
+        (0, 0), (0, 1), (1, 0)]
+    assert [r["index"] for r in responses[1]["data"]] == [0, 1]
+    assert responses[2] == {"error": {"type": "RuntimeError"}} and responses[3]["data"]
+    assert SENTINEL not in out.getvalue() + log.getvalue()
+    assert all(len(row["embedding"]) == 1024 for row in responses[0]["data"])
+
+
+def test_local_runner_internal_batches_preserve_query_order():
+    from memory import embed_local
+    assert embed_local._plan_batches([100, 200, 300], max_tokens=350) == [[0, 1], [2]]
+    assert embed_local._plan_batches([1] * 40) == [list(range(32)), list(range(32, 40))]

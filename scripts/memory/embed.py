@@ -240,7 +240,10 @@ def document_pages(db, doc_id, wanted, settings, mode):
     wire_chars = max(1, int(max_tokens * 3.6) - len(opening) - 302)
     page, previous = Page(), ""
     for row in rows:
-        text = row["text"]
+        # OpenRouter rejects empty input strings. Keep the source bytes untouched;
+        # a missing context paragraph gets an explicit, non-retrievable wire label.
+        text = row["text"] or ("[Empty context row.]" if row["class"] == "context"
+                               else "[Empty source paragraph.]")
         cut = min(4000, wire_chars) if re.match(r"^\s*(```|~~~)", text) else wire_chars
         parts = [text[i:i + cut] for i in range(0, len(text), cut)] or [""]
         target = (Target(row["chunk_id"], doc["key"], doc["page_sha"], row["norm_sha"], len(parts))
@@ -464,9 +467,10 @@ class LocalClient:
         self._lock = threading.Lock()
         self._process = None
         self._popen = popen or subprocess.Popen
+        runner_path = Path(__file__).with_name("embed_local.py")
         self._command = runner or [str(Path(cfg["cache_dir"]) / "venv/bin/python"),
-                                  "-u", str(Path(__file__).with_name("embed_local.py"))]
-        if runner is None and not all(Path(p).is_file() for p in (self._command[0], self._command[-1])):
+                                  "-u", str(runner_path), "--model", self.model]
+        if runner is None and not all(Path(p).is_file() for p in (self._command[0], runner_path)):
             raise EmbeddingError("local embedder venv or runner is missing")
 
     def embed(self, pages, *, input_type="document", mode="contextual"):
