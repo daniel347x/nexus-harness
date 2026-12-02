@@ -211,4 +211,45 @@ function connect(e, f, {bridge = true} = {}) {
   return {work, async settled() { await drain(); await Promise.all(work); await drain(); }};
 }
 
-module.exports = {editor, frame, connect, manager, authority, intentOf, response, deferred, drain, turn, copy};
+// T49 shares the piece check's real draft store and structure lane between both acceptance files.
+function withDrafts(f) {
+  vm.runInContext(readAsset('edit-records.js') + '\n' + readAsset('drafts.js'), f.ctx);
+  f.box.style.setProperty = (key, value) => { f.box.style[key] = value; };
+  vm.runInContext(`
+    drafts = opcDrafts.create({prefix:'pane_drafts_v1', page:state.pageEpoch});
+    shownDraft = drafts.load($('transcript').value).id;
+    this.u41Drafts = drafts;
+  `, f.ctx);
+  return f.ctx.u41Drafts;
+}
+
+function backgroundStructure(f) {
+  const {messageEvents, streamResponse} = require('./pane-fixture.cjs');
+  const provider = deferred(), entered = deferred(), fetch = f.ctx.fetch;
+  const emptyPass = () => streamResponse(messageEvents({
+    stop_reason:'end_turn', content:[{type:'text', text:'[]'}]}));
+  f.ctx.fetch = async (input, options) => {
+    if (String(input) === 'https://api.anthropic.com/v1/messages') {
+      entered.resolve(); return provider.promise;
+    }
+    return fetch(input, options);
+  };
+  vm.runInContext(readAsset('structure-pass.js'), f.ctx);
+  f.ctx.u41StructureClock = 0;
+  vm.runInContext(`
+    startStructure({now:() => u41StructureClock});
+    this.u41StructureTest = {send:sendWithStructure, gate:sendGate, lane:structure};
+  `, f.ctx);
+  const owners = f.ctx.u41StructureTest;
+  return {entered:entered.promise, release:() => provider.resolve(emptyPass()),
+    send:owners.send, gate:owners.gate, lane:owners.lane,
+    start(id) {
+      owners.lane.landed(id);
+      f.ctx.u41StructureClock = 9001;
+      owners.lane.tick();
+      assert.equal(owners.lane.running()?.final, false, 'This is the ordinary idle background pass');
+    }};
+}
+
+module.exports = {editor, frame, connect, manager, authority, intentOf, response, deferred, drain, turn, copy,
+  withDrafts, backgroundStructure};

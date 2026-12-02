@@ -1318,6 +1318,195 @@ test('U41 P5 · the older-Manager move sends through the bound wait', async t =>
   });
 });
 
+// T49 drives the actual button/key owner across the real background structure pass.
+// Correct product passes each red by retaining the press's destination, not by refusing a healthy pending choice.
+test('U41 P5 · a Send pressed under pending B stops when C is chosen during the structure wait', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411), C = U41.manager('C', 412);
+  const f = U41.editor(t, {records:[A, B, C]}), drafts = U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  Send pressed for B must not silently become a Send to C 雪.\nKeep this paragraph Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.intent(B), true);
+  const heldB = f.hold(request => u41TargetRead(request, B));
+  const selectingB = f.receive(f.targetMessage(B)); await heldB.entered;
+  const sending = structure.send(); // The real sendWithStructure used by the button and keys.
+  await U41.drain();
+  assert.equal(f.posts.length, 0);
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  assert.equal(f.intent(C, 2), true);
+  await f.receive(f.targetMessage(C));
+  assert.equal(f.api.state.claudeTarget?.targetRef, C.targetRef);
+  assert.equal(f.posts.length, 0, 'Publishing C does not itself dispatch the waiting words');
+  structure.release();
+  const outcome = await sending;
+  heldB.release(); await selectingB;
+  t.diagnostic(JSON.stringify({pressedChoice:B.targetRef, finalAuthority:f.api.state.claudeTarget?.targetRef,
+    posts:f.posts.map(request => ({targetRef:request.body.targetRef, original:request.body.original})),
+    outcome, draft:f.box.value, status:f.el('status').textContent}));
+  // Ruling 3 (a), (b): the captured B choice was replaced, so this Send stops and keeps its words.
+  assert.equal(f.posts.length, 0, 'A newer choice must stop this Send, not silently retarget it');
+  assert.equal(outcome?.reason, 'The Manager choice changed; check it and Send again · draft retained');
+  assert.equal(f.box.value, words);
+  assert.equal(f.el('status').textContent, 'The Manager choice changed; check it and Send again · draft retained');
+});
+
+test('U41 P5 · a Send pressed under pending B stays stopped when B fails during the structure wait and a retry validates it', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]}), drafts = U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  A failed choice keeps these words and stops this Send 雪.\nKeep this paragraph Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.intent(B), true);
+  const choice = f.api.state.pendingTarget, heldB = f.hold(request => u41TargetRead(request, B));
+  const selecting = f.receive(f.targetMessage(B, {automatic:true})); await heldB.entered;
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  heldB.release(U41.response({error:'The inert B validation failed'}, 503));
+  await selecting;
+  const failure = choice.failed;
+  assert.ok(failure, 'The bound B choice really failed before its automatic retry');
+  assert.equal(f.posts.length, 0); assert.equal(f.box.value, words);
+  await f.api.pollClaudeManager();
+  assert.equal(f.api.state.claudeTarget?.targetRef, B.targetRef);
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.posts.length, 0, 'The retry itself remains read-only');
+  structure.release();
+  const outcome = await sending;
+  t.diagnostic(JSON.stringify({failure,
+    posts:f.posts.map(request => ({targetRef:request.body.targetRef, original:request.body.original})),
+    outcome, draft:f.box.value, status:f.el('status').textContent}));
+  // Ruling 3 (b): remembering that this choice failed stops the old Send even after a successful retry.
+  assert.equal(f.posts.length, 0, 'A later retry must not resurrect the Send pressed under the failed choice');
+  const reason = 'Not sent: the selected Manager is not confirmed (' + failure + ') · draft retained';
+  assert.equal(outcome?.reason, reason);
+  assert.equal(f.box.value, words);
+  assert.equal(f.el('status').textContent, reason);
+});
+
+test('U41 P5 · a Send pressed under pending B with no structure pass goes to B', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  const words = '  The ordinary pending B control 雪.\nEvery word goes once Ω.  ';
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  assert.equal(structure.lane.running(), null, 'No structure pass is running in this control');
+  assert.equal(f.intent(B), true);
+  const heldB = f.hold(request => u41TargetRead(request, B));
+  const selecting = f.receive(f.targetMessage(B)); await heldB.entered;
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(f.posts.length, 0, 'The Send waits for B to validate, with no structure pass needed');
+  assert.equal(f.box.value, words);
+  heldB.release(); await selecting; await sending;
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.posts[0].body.targetRef, B.targetRef);
+  assert.equal(f.posts[0].body.original, words);
+  assert.equal(f.posts[0].body.submitted, words.trim());
+  assert.equal(f.box.value, '');
+});
+
+test("U41 P5 · a Send pressed under A's authority stops when B is chosen during the structure wait", async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]}), drafts = U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  These words were sent under A’s authority, not a later B choice 雪.\nKeep this paragraph Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.api.state.claudeTarget?.targetRef, A.targetRef);
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  assert.equal(f.posts.length, 0);
+  assert.equal(f.intent(B), true);
+  await f.receive(f.targetMessage(B));
+  assert.equal(f.api.state.claudeTarget?.targetRef, B.targetRef);
+  assert.equal(f.posts.length, 0);
+  structure.release();
+  const outcome = await sending;
+  t.diagnostic(JSON.stringify({pressedAuthority:A.targetRef, finalAuthority:f.api.state.claudeTarget?.targetRef,
+    posts:f.posts.map(request => ({targetRef:request.body.targetRef, original:request.body.original})),
+    outcome, draft:f.box.value, status:f.el('status').textContent}));
+  // Ruling 3 (a), (b): capturing A at the press and observing B's choice permits neither destination.
+  assert.equal(f.posts.length, 0, 'A Send pressed for A must reach neither A nor B after B is chosen');
+  assert.equal(outcome?.reason, 'The Manager choice changed; check it and Send again · draft retained');
+  assert.equal(f.box.value, words);
+  assert.equal(f.el('status').textContent, 'The Manager choice changed; check it and Send again · draft retained');
+});
+
+test('U41 P5 · a Send pressed under pending B goes to B when B validates during the structure wait', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]}), drafts = U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  B validating while the pass runs still receives these exact words 雪.\nSend them once Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.intent(B), true);
+  const heldB = f.hold(request => u41TargetRead(request, B));
+  const selecting = f.receive(f.targetMessage(B)); await heldB.entered;
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  assert.equal(f.posts.length, 0);
+  heldB.release(); await selecting;
+  assert.equal(f.api.state.claudeTarget?.targetRef, B.targetRef);
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.posts.length, 0, 'Validation alone does not skip the running structure pass');
+  structure.release(); await sending;
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.posts[0].body.targetRef, B.targetRef);
+  assert.equal(f.posts[0].body.original, words);
+  assert.equal(f.posts[0].body.submitted, words.trim());
+  assert.equal(f.box.value, '');
+});
+
+test("U41 P5 · a Send pressed under A's authority goes to A after a same-Manager choice of A during the structure wait", async t => {
+  const A = U41.manager('A', 410), f = U41.editor(t, {records:[A]}), drafts = U41.withDrafts(f);
+  await f.api.acceptClaudeTarget(A.targetRef, 0, () => true);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  A same-Manager choice is still A, not a different destination 雪.\nSend these words once Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.api.state.pendingTarget, null);
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  assert.equal(f.intent(A), true);
+  assert.equal(f.api.state.claudeTarget?.targetRef, A.targetRef, 'SD1b keeps the same Manager’s authority');
+  const heldA = f.hold(request => u41TargetRead(request, A));
+  const selecting = f.receive(f.targetMessage(A)); await heldA.entered;
+  assert.equal(f.posts.length, 0);
+  heldA.release(); await selecting;
+  assert.equal(f.api.state.claudeTarget?.targetRef, A.targetRef);
+  assert.equal(f.posts.length, 0, 'The reselect validates without bypassing the structure wait');
+  structure.release(); await sending;
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.posts[0].body.targetRef, A.targetRef);
+  assert.equal(f.posts[0].body.original, words);
+  assert.equal(f.posts[0].body.submitted, words.trim());
+  assert.equal(f.box.value, '');
+});
+
 test('U41 P7 · MN1 resolved target choices leave zero eligible slots and protected records survive', async t => {
   const A = U41.manager('A', 410), B = U41.manager('B', 411);
   const O = {backend:'opencode', sessionId:'ses_u41retirement001',

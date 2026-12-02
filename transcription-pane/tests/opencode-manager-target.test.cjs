@@ -1529,3 +1529,36 @@ test('U41 P5 · an OpenCode B validates by GET and the waiting Send goes to B',a
   assert.equal(requests.filter(r=>r.url==='/api/opencode/intent').at(-1).body.target.sessionId,B);
   assert.equal(editor.api.state.ocManagerTarget.sessionId,B);
 });
+
+test('U41 P5 · a Send pressed under an OpenCode Manager stops when a Claude B is chosen during the structure wait', async t => {
+  const A = u41OpenCodeTarget(), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]}), drafts = U41.withDrafts(f);
+  u41OpeningSendReplies(f); // Existing inert journal replies also record any forbidden OpenCode dispatch.
+  await f.api.acceptOpenCodeManager(A.sessionId);
+  f.storage.set(f.api.K.nativeNoContext, 'true');
+  const words = '  These words were sent under the OpenCode Manager’s authority 雪.\nA later Claude choice cannot take them Ω.  '.repeat(5);
+  f.box.value = words; f.api.draftChanged();
+  const structure = U41.backgroundStructure(f);
+  t.after(structure.release);
+  structure.start(drafts.activeId()); await structure.entered;
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.api.state.ocManagerTarget?.sessionId, A.sessionId);
+  const sending = structure.send();
+  await U41.drain();
+  assert.equal(structure.gate.pending()?.phase, 'structure');
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 0);
+  assert.equal(f.intent(B), true);
+  await f.receive(f.targetMessage(B));
+  assert.equal(f.api.state.claudeTarget?.targetRef, B.targetRef);
+  assert.equal(f.api.state.ocManagerTarget, null);
+  structure.release();
+  const outcome = await sending;
+  const posts = f.requests.filter(request => request.method === 'POST');
+  t.diagnostic(JSON.stringify({pressedAuthority:U41.intentOf(A), finalAuthority:U41.intentOf(f.api.state.claudeTarget),
+    posts, outcome, draft:f.box.value, status:f.el('status').textContent}));
+  // Ruling 3 (a), (b): the bound OpenCode Manager and the newer Claude choice differ, so no backend may send.
+  assert.equal(posts.length, 0, 'A later Claude choice must not receive a Send pressed for the OpenCode Manager');
+  assert.equal(outcome?.reason, 'The Manager choice changed; check it and Send again · draft retained');
+  assert.equal(f.box.value, words);
+  assert.equal(f.el('status').textContent, 'The Manager choice changed; check it and Send again · draft retained');
+});
