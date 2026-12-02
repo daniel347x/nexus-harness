@@ -170,6 +170,16 @@ def test_default_holds_until_runs_from_said_at_not_written_at(env):
     assert "stale" not in contents(env)[0]
 
 
+def test_quote_dates_preserve_level_one_milliseconds(env):
+    stamp = NOW.replace(microsecond=123000)
+    ref = add_turn(env.db, "h:claude:cc-fixture#millisecond-time", at=stamp)
+    assert add(env, draft(kind="priority", quotes=[{"ref": ref, "text": WORDS}])) == 0
+    claim = contents(env)[0]
+    assert claim["said_at"] == "2026-12-02T12:00:00.123Z"
+    assert claim["quotes"][0]["said_at"] == "2026-12-02T12:00:00.123Z"
+    assert claim["holds_until"] == "2026-12-09T12:00:00.123Z"
+
+
 @pytest.mark.parametrize("category", ["proxy", "desk", "manager", "other", "terminal", "claim-writer"])
 def test_caller_categories_and_dry_run(env, category, capsys):
     if category != "terminal":
