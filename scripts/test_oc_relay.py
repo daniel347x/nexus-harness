@@ -2116,6 +2116,7 @@ def tool(command, *, ident="tool", sid="ses_main", kind="other", code=0, start=1
 @pytest.mark.parametrize("command,positive", [
     ("rm -rf /outside", True), ("rm -rf ./temporary", False),
     ("rm -r -f /scratch/program/cache", False), ("rm -rf ../../outside", True),
+    ("rm -r /outside", True), ("rm -R /outside", True), ("rm -r ./temporary", False), ("rm -f /outside", False),
     ("git reset --hard HEAD", True), ("git reset --soft HEAD", False),
     ("git push --force origin topic", True), ("git push origin topic", False),
     ("git -C /outside branch -D old", True), ("git branch -D old", False),

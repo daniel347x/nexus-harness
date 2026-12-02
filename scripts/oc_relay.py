@@ -624,9 +624,8 @@ def destructive_scan(tools: list[dict], sessions: set[str], worktree: str, scrat
             label = f"{tool['id']}: " + " ".join(words)
             if name == "rm":
                 flags = "".join(word[1:] for word in args if word.startswith("-") and not word.startswith("--"))
-                recursive = "r" in flags.lower() or "--recursive" in args
-                force = "f" in flags or "--force" in args
-                if recursive and force:
+                # Recursive, with or without -f: with no terminal, rm -r never prompts and deletes as rm -rf does.
+                if "r" in flags.lower() or "--recursive" in args:
                     for target in (word for word in args if not word.startswith("-")):
                         if not under(normalize_path(target, directory), roots):
                             findings.append(label)
