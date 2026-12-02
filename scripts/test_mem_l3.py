@@ -183,6 +183,20 @@ def test_git_dates_reuse_first_fill_log_and_incremental_range(tmp_path):
     assert log[-3:] == l3.ROOTS and path not in log
 
 
+def test_export_card_frontmatter_keeps_colons_and_literal_title_text(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    path = "programs/2026/12/01--ROOTAP--fixture/CARD.md"
+    title = "A program: two parallel specification paths # with literal punctuation"
+    text = ("---\nprogram: ROOTAP\ntitle: " + title +
+            "\nkind: full\ncreated: 2026-12-01\nnode: fixture\n---\n\n## Purpose\n\nThe card's purpose.")
+    commit(repo, {path: text})
+    assert l3.ingest(args(db), config(repo), wf=FakeWF([]))["documents"] == 1
+    doc = db.execute("SELECT title,kind FROM docs").fetchone()
+    assert tuple(doc) == (title, "card")
+    db.close()
+
+
 # levels 4 and 5
 
 from memory import formats, l45_files as l45

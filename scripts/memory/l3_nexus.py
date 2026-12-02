@@ -11,8 +11,6 @@ import re
 import subprocess
 import time
 
-import yaml
-
 from memory import edges, labels, store
 from memory import l2_sessions as pages
 
@@ -118,11 +116,17 @@ def first_since(args, cfg):
 
 
 def frontmatter(text):
+    """Read the export's flat identity fields, including unescaped card titles."""
     match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
     if not match:
         return {}, text
-    # BaseLoader preserves date spellings: all the export's fields are scalars.
-    meta = yaml.load(match[1], Loader=yaml.BaseLoader) or {}
+    # oc_export_layout.card_text writes titles literally, including ": " and "#".
+    # These identity fields are flat scalars, not general YAML documents.
+    meta = {}
+    for line in match[1].splitlines():
+        key, separator, value = line.partition(":")
+        if separator:
+            meta[key.strip()] = value.strip()
     return meta, text[match.end():].lstrip("\r\n")
 
 
@@ -150,14 +154,15 @@ def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
 #   id=opc-memory@l3_split_records,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Splits a nexus-data book at AP-ID or Card headings outside code fences and Desk stamps; chapters remain one record and book records retain nearest shallower parents plus ROOT and CARD keys.,
+#   comment=Splits books at AP-ID or Card headings outside code fences and Desk stamps with ROOT CARD and parent keys; chapters stay one record and card titles retain the export's literal punctuation.,
 # ]
 def split_records(text, path="PROGRAM.md"):
     """Return ordered record dictionaries; only PROGRAM.md is a book."""
     meta, body = frontmatter(text)
     if Path(path).name != "PROGRAM.md":
         heading = re.search(r"(?m)^#{1,6} (.*)$", body)
-        raw_title = heading[1] if heading else meta.get("title") or Path(path).stem
+        raw_title = (meta.get("title") if Path(path).name == "CARD.md" else None) or (
+            heading[1] if heading else meta.get("title") or Path(path).stem)
         result = record(raw_title, body, meta)
         result["ap"] = result["ap"] or ap_core(meta.get("ap"))
         return [result]
