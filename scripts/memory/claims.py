@@ -48,7 +48,9 @@ def _instant(value) -> datetime:
 
 
 def _iso(value) -> str:
-    return _instant(value).isoformat(timespec="seconds").replace("+00:00", "Z")
+    stamp = _instant(value)
+    precision = "milliseconds" if stamp.microsecond else "seconds"
+    return stamp.isoformat(timespec=precision).replace("+00:00", "Z")
 
 
 def _milliseconds(value) -> int:
