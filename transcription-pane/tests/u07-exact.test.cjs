@@ -9,6 +9,13 @@ const { webcrypto } = require('node:crypto');
 
 const recordsSrc = fs.readFileSync(path.join(__dirname, '../static/edit-records.js'), 'utf8');
 const draftsSrc = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
+// These historical multi-original cases exercise old stored lines and their exact settlement, not the new
+// latest-tuple retention policy. Seed them as a pre-Leg 7 writer would: no latest-tuple marker on a new draft.
+// The production settlement, adoption, read-failure and foreign-version code below is otherwise unmodified.
+// draft-storage-pressure.test.cjs and phone-draft-storage-migration cover current retention and the real migration.
+const legacyDraftsSrc = draftsSrc
+  .replace('d.historyReady = true;\n      drafts.set', 'd.historyReady = false;\n      drafts.set')
+  .replace('function retirePast(d) {', 'function retirePast(d) { return; // The legacy writer did not run this collector.');
 
 function memory(map = new Map()) {
   const fail = { write: 0, read: 0, remove: 0 };
@@ -30,7 +37,7 @@ function memory(map = new Map()) {
 function open(storage, page) {
   const ctx = vm.createContext({ crypto: webcrypto, TextEncoder, setTimeout: fn => fn && 0 });
   vm.runInContext(recordsSrc, ctx);
-  vm.runInContext(draftsSrc, ctx);
+  vm.runInContext(legacyDraftsSrc, ctx);
   let n = 0;
   const s = ctx.opcDrafts.create({ prefix: 'pane_drafts_v1', storage, page, tabId: page, now: () => 1_700_000_000_000 + n,
     random: () => String(++n).padStart(12, 'a') });
