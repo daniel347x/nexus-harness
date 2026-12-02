@@ -868,6 +868,59 @@ test('U41 P1 · an OpenCode launch opening never reaches A after a newer choice'
   assert.ok(settled.notSelected.trim());
 });
 
+// T44 observes launch settlement and a standing own-Manager choice through the real journal.
+const u41PublishedState = f => {
+  const {authority, revision, words} = u41TargetSnapshot(f);
+  return {authority, revision, words};
+};
+
+test('U41 P1 · an OpenCode launch is settled while a newer choice of another Manager is still pending', async t => {
+  const {A, B, f, api, record, receipt} = await u41OpenCodeLaunchFixture(t);
+  const held = f.hold(request => request.path === '/api/opencode/receipt' &&
+    request.query.operationId === record.operationId);
+  const adoption = f.api.adoptOpenCodeLaunch();
+  await held.entered;
+  assert.equal(f.intent(B, 2), true);
+  const before = u41PublishedState(f);
+  held.release(U41.response(receipt));
+  await adoption;
+  const whilePending = u41PublishedState(f), settledWhilePending = U41.copy(api.entries('launch')[0]);
+  assert.equal(f.intent(null, 2), true);
+  await f.api.adoptOpenCodeLaunch();
+  const afterPoll = u41PublishedState(f), settled = api.entries('launch')[0];
+  const browses = f.messages.map(message => message.data)
+    .filter(message => message.type === 'browse-opencode' && message.sessionId === A.sessionId);
+  t.diagnostic(JSON.stringify({before, whilePending, settledWhilePending, afterPoll,
+    browses, settled:U41.copy(settled)}));
+  assert.deepEqual(whilePending, before);
+  assert.equal(settledWhilePending.adopted, true, 'The older launch is settled while B is still pending');
+  assert.equal(typeof settledWhilePending.notSelected, 'string');
+  assert.ok(settledWhilePending.notSelected.trim());
+  assert.deepEqual(afterPoll, before, 'The next adoption attempt cannot revive the older launch');
+  assert.deepEqual(browses, []);
+  assert.equal(settled.adopted, true);
+  assert.equal(typeof settled.notSelected, 'string');
+  assert.ok(settled.notSelected.trim());
+});
+
+test('U41 P1 · a choice of the launched Manager itself does not stop its OpenCode adoption', async t => {
+  const {A, f, api, record, receipt} = await u41OpenCodeLaunchFixture(t);
+  const before = u41PublishedState(f);
+  const held = f.hold(request => request.path === '/api/opencode/receipt' &&
+    request.query.operationId === record.operationId);
+  const adoption = f.api.adoptOpenCodeLaunch();
+  await held.entered;
+  assert.equal(f.intent(A, 2), true);
+  held.release(U41.response(receipt));
+  await adoption;
+  const after = u41PublishedState(f), settled = api.entries('launch')[0];
+  assert.deepEqual(after.authority, U41.intentOf(A));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(settled.adopted, true);
+  assert.ok(f.messages.some(message => message.data.type === 'browse-opencode' && message.data.sessionId === A.sessionId));
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});

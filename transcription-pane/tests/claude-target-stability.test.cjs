@@ -694,6 +694,113 @@ test('U41 P1 · a Claude launch opening never reaches A after a newer choice', a
   }
 });
 
+// T44 observes the real poll and adoption owners without depending on the retry's storage layout.
+const u41PublishedState = f => {
+  const {authority, revision, words} = u41TargetSnapshot(f);
+  return {authority, revision, words};
+};
+
+test('U41 P1 · an automatic Claude retry begun before a choice stays discarded after its withdrawal', async t => {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  f.api.state.backend = 'claude';
+  f.box.value = '  Keep the automatic retry words 雪.  ';
+  const held = f.hold(request => u41TargetRead(request, A));
+  const selecting = f.receive(f.targetMessage(A, {automatic:true}));
+  await held.entered;
+  held.reject(Error('A is not ready yet'));
+  await selecting;
+  assert.equal(f.intent(B, 2), true);
+  assert.equal(f.intent(null, 2), true);
+  const before = u41PublishedState(f);
+  assert.equal(before.authority, null);
+  await f.api.pollClaudeManager();
+  const after = u41PublishedState(f);
+  await f.api.pollClaudeManager();
+  const afterPoll = u41PublishedState(f);
+  const browses = f.messages.map(message => message.data)
+    .filter(message => message.type === 'browse-session' && message.uuid === A.uuid);
+  t.diagnostic(JSON.stringify({before, after, afterPoll, browses}));
+  assert.deepEqual(after, before, 'The real poll must not publish the older automatic choice after B');
+  assert.deepEqual(afterPoll, before, 'A further poll must leave the discarded automatic choice unpublished');
+  assert.deepEqual(browses, []);
+});
+
+test('U41 P1 · a Claude launch is settled while a newer choice of another Manager is still pending', async t => {
+  const {A, B, f} = await u41ClaudeLaunchFixture(t);
+  const held = f.hold(u41EarlyClaudeRead('authority', A));
+  const adoption = f.api.adoptLaunchedManager();
+  await held.entered;
+  assert.equal(f.intent(B, 2), true);
+  const before = u41PublishedState(f);
+  held.release();
+  await adoption;
+  const whilePending = u41PublishedState(f);
+  const launchClearedWhilePending = f.api.state.claudeLaunch === null;
+  const savedClearedWhilePending = !f.storage.has(f.api.K.claudeLaunch);
+  // Preserve the pending-choice observation, then expose any later adoption after B is withdrawn.
+  assert.equal(f.intent(null, 2), true);
+  await f.api.adoptLaunchedManager();
+  const afterPoll = u41PublishedState(f);
+  const browses = f.messages.map(message => message.data)
+    .filter(message => message.type === 'browse-session' && message.uuid === A.uuid);
+  t.diagnostic(JSON.stringify({before, whilePending, launchClearedWhilePending,
+    savedClearedWhilePending, afterPoll, browses}));
+  assert.deepEqual(whilePending, before);
+  assert.equal(launchClearedWhilePending, true, 'The older launch is settled while B is still pending');
+  assert.equal(savedClearedWhilePending, true, 'The saved launch is cleared while B is still pending');
+  assert.deepEqual(afterPoll, before, 'The next adoption attempt cannot revive the older launch');
+  assert.deepEqual(browses, []);
+  assert.equal(f.api.state.claudeLaunch, null);
+  assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+});
+
+test('U41 P1 · a choice of the launched Manager itself does not stop its Claude adoption', async t => {
+  const {A, f} = await u41ClaudeLaunchFixture(t), before = u41PublishedState(f);
+  const held = f.hold(u41EarlyClaudeRead('authority', A));
+  const adoption = f.api.adoptLaunchedManager();
+  await held.entered;
+  assert.equal(f.intent(A, 2), true);
+  held.release();
+  await adoption;
+  const after = u41PublishedState(f);
+  assert.deepEqual(after.authority, U41.intentOf(A));
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.words, before.words);
+  assert.equal(f.api.state.claudeLaunch, null);
+  assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+  assert.ok(f.messages.some(message => message.data.type === 'browse-session' && message.data.uuid === A.uuid));
+});
+
+test('U41 P1 · a Claude Send reconnect rebind begun before a choice stays discarded after its withdrawal', async t => {
+  const A = {...U41.manager('A', 410), lifecycle:'sleeping', state:'collected',
+    capabilities:{history:true, nativeInput:false, controls:false, reconnect:true}};
+  const ready = {...A, targetRef:'R'.repeat(32), generation:2, lifecycle:'live', state:'ready',
+    capabilities:{history:true, nativeInput:true, controls:true, reconnect:true}};
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[A, ready, B]});
+  await f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true);
+  f.box.value = '  The reconnect uses the ordinary Send entry 雪.  ';
+  const reconnect = f.hold(request => request.path === '/api/claude/reconnect');
+  reconnect.release(U41.response({...ready, previousGeneration:A.generation}));
+  const rebind = f.hold(request => u41TargetRead(request, ready));
+  const sending = f.api.send();
+  await rebind.entered;
+  const fromChoice = f.requests.length;
+  assert.equal(f.intent(B, 2), true);
+  assert.equal(f.intent(null, 2), true);
+  const revision = f.api.state.targetRevision;
+  rebind.release();
+  await sending;
+  const authority = u41TargetSnapshot(f).authority;
+  const sendsToA = f.requests.slice(fromChoice).filter(request =>
+    request.path === '/api/claude/send' && request.body.executionId === A.executionId);
+  t.diagnostic(JSON.stringify({authority, revisionBefore:revision,
+    revisionAfter:f.api.state.targetRevision, sendsToA}));
+  assert.equal(authority, null, 'The old reconnect rebind cannot publish A after B’s choice');
+  assert.equal(f.api.state.targetRevision, revision);
+  assert.deepEqual(sendsToA, []);
+});
+
 test('U41 P2 · a target from an older choice after a newer press is refused as superseded', async t => {
   const A = U41.manager('A', 410), B = U41.manager('B', 411);
   const f = U41.editor(t, {records:[A, B]});
