@@ -30,15 +30,15 @@
       const oc=(id,title,extra={})=>({id,title,backend:'opencode',kind:'manager',role:'Manager',manager:true,program:null,agent:'manager-gpt',model:'openai/gpt-fixture#xhigh',createdAt:now-100,busy:false,...extra});
       const newest=cc(1,'Manager-Session-247',{liveState:{state:'ready',primary_turn_open:true,background_tasks:{},activity:{state:'busy',lastEventAt:now-5}}});
       const closedSub=oc('ses_manager247a','Manager-Session-247-a'),older=cc(2,'Manager-Session-246'),olderSub=oc('ses_manager246a','Manager-Session-246-a'),oldest=cc(3,'Manager-Session-245');
-      const kid=oc('ses_managerkid01','Existing OpenCode child',{kind:'subagent',role:'subagent',manager:false,parentId:olderSub.id});
+      const kid=oc('ses_managerkid01','Existing OpenCode child',{parent:olderSub.id,kind:'subagent',role:'subagent',manager:false,parentId:olderSub.id});
       const native={uuid:U(20),sessionRef:'ref20',parentUuid:older.uuid,role:'subagent',agentId:'a20',agentType:'manager-quick',description:'Native helper',source:'native',title:'Native helper',
         scopes:[{label:'main',scopeRef:'main'}],createdAt:now-50,generation:1};
-      const worker=oc('ses_workerrow001','Quick worker row',{kind:'seat',role:undefined,manager:false,backend:undefined,quick:true}),helper=oc('ses_helperrow001','Helper row',{kind:'helper',role:undefined,manager:false,backend:undefined,parentSeat:worker.id});
+      const worker=oc('ses_workerrow001','Quick worker row',{kind:'seat',role:undefined,manager:false,backend:undefined,quick:true}),helper=oc('ses_helperrow001','Helper row',{parent:worker.id,kind:'helper',role:undefined,manager:false,backend:undefined,parentSeat:worker.id});
       const hist=(key,over)=>({storeRef:'history',sessionRef:'h_'+key.replace(/[^a-z0-9]/g,''),targetRef:null,fileEpoch:'h_e1',scopes:[{label:'main',scopeRef:'h_main'}],lifecycle:'ended',liveState:null,lastContext:null,
         successor:null,capabilities:{history:true,nativeInput:false,controls:false},archived:{key,archivedAt:now,prunedAt:null},telemetry:null,...over});
       const historyClaude=hist('claude:cc-'+U(30),{source:'host',uuid:U(30),executionId:'cc-'+U(30),generation:1,state:'exited',role:'manager',displayRole:'manager',title:'Manager-Session-100',sessionLabel:'Manager-Session-100',cwd:'/fixture/manager-sessions',createdAt:now-900});
       const historyOc=hist('opencode:ses_history0000',{id:'ses_history0000',backend:'opencode',kind:'manager',role:'Manager',manager:true,program:null,busy:false,title:'Manager-Session-099',createdAt:now-800,updatedAt:now-700});
-      const historyKid=hist('opencode:ses_historykid0',{id:'ses_historykid0',kind:'subagent',manager:false,parentId:historyOc.id,program:null,busy:false,title:'History child',createdAt:now-790,updatedAt:now-700});
+      const historyKid=hist('opencode:ses_historykid0',{parent:historyOc.id,id:'ses_historykid0',kind:'subagent',manager:false,parentId:historyOc.id,program:null,busy:false,title:'History child',createdAt:now-790,updatedAt:now-700});
       window.rows={newest,closedSub,older,olderSub,oldest,kid,native,worker,helper,historyClaude,historyOc,cc,oc,claude:[newest,older,oldest,native],oc:[olderSub,kid,worker,helper],family:[olderSub,closedSub],closedClaude:[]};
       const env=x=>({schemaVersion:1,backend:'claude',...x}),hv=x=>({schemaVersion:1,backend:'history',...x});
       window.fetch=async(url,opts={})=>{fixture.calls.push([String(url),opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('read-only fixture');

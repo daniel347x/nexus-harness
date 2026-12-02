@@ -77,6 +77,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
   GET  /api/program-cards/progress?cores=A,B  the listed programs' progress lines from local cards (the Running strip); local-only
+  GET  /api/program-shape?program=CORE  Meta's program(p, shape=True).shape for a pinned Running card (program_shape.py):
+                                  read-only, from Meta's index; one per tap, never polled; 404 unknown, 413 past 1 MiB
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
   GET  /api/program-seal           the seal queue (paused, every queued, running and recent entry) and the last
@@ -194,6 +196,7 @@ import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
 import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
+import program_shape  # noqa: E402  (a pinned Running card's program shape: Meta's answer, read-only)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -3458,6 +3461,40 @@ class Handler(BaseHTTPRequestHandler):
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
 
+    # @beacon[
+    #   id=opc-pane@_program_shape_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/program-shape?program=CORE (spec VXED27 §25 MA, on Conversation view's terms WYIEQK): one program's shape for a pinned Running card, Meta's program(p, shape=True).shape through program_shape.read (the server's program_shape in tests); same origin, GET only, one six-character core; 404 no such program, 413 past its bound (never cropped), 503 Meta unreadable. Read-only: no store write, no timer, no inventory walk.,
+    # ]
+    def _program_shape_route(self, query):
+        """A pinned Running card's program shape: Meta's answer for one program core, read-only (program_shape)."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "the program shape is GET only")
+            try:
+                q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=1) if query else {}
+            except ValueError:
+                q = None
+            core = (q or {}).get("program") or []
+            if not q or set(q) != {"program"} or len(core) != 1 or not re.fullmatch(r"[A-Z0-9]{6}", core[0]):
+                raise ToolError(400, "the program shape takes one program=CORE (six capitals or digits)")
+            from engine.meta import NoSuchProgram
+            reader = getattr(self.server, "program_shape", None) or program_shape.read
+            try:
+                shape = reader(core[0])
+            except NoSuchProgram as error:
+                return self._json(404, {"schemaVersion": 1, "status": "missing", "error": str(error)})
+            except program_shape.TooLarge as error:
+                return self._json(413, {"schemaVersion": 1, "status": "response-limit", "error": str(error)})
+            except Exception as error:  # noqa: BLE001 — Meta unreadable: said, never an empty shape
+                return self._json(503, {"schemaVersion": 1, "status": "unavailable",
+                                        "error": f"Meta could not answer: {type(error).__name__}"})
+            return self._json(200, shape)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "status": "error", "error": str(error)})
+
     def _client_gone(self):
         """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
         try:
@@ -5067,6 +5104,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
             return self._program_seal_route(parsed.query)
+        if parsed.path == '/api/program-shape':
+            return self._program_shape_route(parsed.query)
         if parsed.path == "/api/view/roots":
             return self._view_roots_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
@@ -5226,6 +5265,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/program-seal':
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'the seal queue grants no cross-origin preflight'})
+        if path == '/api/program-shape':
+            return self._json(403, {'schemaVersion': 1, 'status': 'origin',
+                                    'error': 'the program shape grants no cross-origin preflight'})
         if path == "/api/view/roots":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "recent roots grant no cross-origin preflight"})
@@ -5262,6 +5304,10 @@ def main() -> int:
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
+    # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
+    # that imports this module never opens the live store.
+    import oc_meta
+    _opencode_programs.places = _claude_reader.places = oc_meta.places
     global _seal_queue, _seal_scan
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes

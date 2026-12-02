@@ -137,6 +137,27 @@ def lines(ids, *, meta=None) -> dict:
     return {sid: view.line for sid, view in views.items() if view.line}
 
 
+# @beacon[
+#   id=oc-meta@places,
+#   slice_labels=opc-engine,opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Where each of these sessions sits in a program's tree, for a display reader (spec VXED27 §5 M13, §25 MA: the App's tree): Meta's session(s).program, conductor_n (its Conductor's registry number, rules.conductor_number) and started_by (rules.started_by, the tree's parent) from one batch read of its index (sessions(ids)), never a fresh read. → {id: {program, conductor_n, parent}}; an id the index does not hold, or Meta unreadable, is absent (the reader keeps the stamp's own reading, never a guess).,
+# ]
+def places(ids, *, meta=None) -> dict:
+    """{session id: {``program``, ``conductor_n``, ``parent``}} for each of ``ids`` Meta's index holds, from ``meta``
+    (default: ``open_meta()``) in one batch; none asked, none read; Meta unreadable → {}."""
+    wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
+    if not wanted:
+        return {}
+    try:
+        from engine.meta import NOT_INDEXED
+        views = (meta or open_meta()).sessions(wanted)
+    except Exception:  # noqa: BLE001 — Meta unreadable: these places are unknown, never guessed
+        return {}
+    return {sid: {"program": view.program, "conductor_n": view.conductor_n, "parent": view.started_by}
+            for sid, view in views.items() if (view.coverage or {}).get("index") != NOT_INDEXED}
+
+
 def _gather(handles, meta, question: str) -> tuple[set, list]:
     """One of Meta's questions (``program`` → its members, ``socket`` → its sessions) for each handle, off any running
     event loop (Meta's records reads run loops of their own): (the ids, the handles it could not answer whole)."""

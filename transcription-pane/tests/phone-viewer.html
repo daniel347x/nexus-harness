@@ -59,7 +59,7 @@
       const C=host('c',{role:'conductor',displayRole:'conductor',title:'[ap:VIEW01]-001 · ⚡ Phone viewer',liveState:{primary_turn_open:true},
         lineage:{program:'VIEW01',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'196',title:'[ap:VIEW01]-001 · ⚡ Phone viewer'}});
       const W=host('e',{role:'worker',displayRole:'quick-worker',title:'[ap:VIEW01]-001 ▸ ⚡ quick worker · the Read chips',capabilities:{subagents:true},
-        lineage:{program:'VIEW01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid('c'),title:'[ap:VIEW01]-001 ▸ ⚡ quick worker · the Read chips'}});
+        lineage:{parent:'cc-'+uuid('c'),program:'VIEW01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid('c'),title:'[ap:VIEW01]-001 ▸ ⚡ quick worker · the Read chips'}});
       const S={source:'host',role:'subagent',uuid:uuid('f'),sessionRef:'session-f',parentUuid:uuid('e'),agentId:'agent-7',agentType:'researcher',
         description:'Read the sidebar renderer',scopes:[{label:'main',scopeRef:'main-f'}],title:'Session f',createdAt:now+30,lifecycle:'live'};
       const O={id:'ses_viewoc0001',program:null,kind:'worker',quick:true,title:'[ap:FREE02]-001 ▸ ⚡ quick worker · an OpenCode worker',busy:true,

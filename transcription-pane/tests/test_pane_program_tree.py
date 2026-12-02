@@ -73,7 +73,7 @@ class Lineage(unittest.TestCase):
                   'model_ref': 'anthropic/claude-opus-5-5'}
         got = ClaudeFacade._lineage(record('worker', labels, forked_from=COND))
         self.assertEqual(got, {'program': CORE, 'kind': 'seat', 'conductorFork': True, 'conductorN': 4,
-                               'conductorId': COND, 'title': title})
+                               'conductorId': COND, 'parent': COND, 'title': title})   # parent: its base, by id
         # No stamped number: none from the title either; its base is still found by conductor_id.
         note = ClaudeFacade._lineage(record('worker', {**labels, 'conductor_n': None, 'returns': '',
                                                         'title': f'[ap:{CORE}]-004 ▸ 🍴 Conductor fork · note'}))
@@ -98,7 +98,7 @@ class Lineage(unittest.TestCase):
         self.assertEqual(worker, {'kind': 'seat', 'quick': True, 'managerSession': '193', 'title': '▸ ⚡ quick worker · t'})
         helper = ClaudeFacade._lineage(record('helper', {'kind': 'helper', 'quick': True, 'parent_seat': 'ses_fswork1xxx'},
                                               program=None, parent='ses_fswork1xxx'))
-        self.assertEqual(helper, {'kind': 'helper', 'parentSeat': 'ses_fswork1xxx', 'quick': True})
+        self.assertEqual(helper, {'kind': 'helper', 'parentSeat': 'ses_fswork1xxx', 'parent': 'ses_fswork1xxx', 'quick': True})
         # Only a quick seat with no program at all: a Manager, an unlabelled worker or a malformed program has none.
         self.assertIsNone(ClaudeFacade._lineage(record('Manager', {'kind': 'seat', 'quick': True}, program=None)))
         self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat'}, program=None)))

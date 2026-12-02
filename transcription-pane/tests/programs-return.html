@@ -26,7 +26,7 @@
         lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,title:core}});
       const c=conductor(2,'AWAY01'),pinned=conductor(3,'PIN001'),lead=host(4,{role:'worker',displayRole:'worker',title:'lead',
         lineage:{program:'AWAY01',kind:'seat',conductorN:1}}),helper=host(5,{role:'helper',displayRole:'helper',title:'helper',
-        lineage:{program:'AWAY01',kind:'helper',parentSeat:lead.executionId}});
+        lineage:{parent:lead.executionId,program:'AWAY01',kind:'helper',parentSeat:lead.executionId}});
       const fx=window.returnFixture={now,errors:[],calls:[],side:null,outerApi:null,rows:[manager,c,pinned,lead,helper],managers:[manager],stores:{outer:new Map(),inner:new Map([
         ['pane_lineage_open',JSON.stringify([['p:AWAY01',true],['s:'+c.executionId,false],['heading:p:AWAY01',true]])],
         ['pane_program_auto','["p:AWAY01"]'],['pane_sidebar_sections','{"collapsed":[],"activeOnly":["programs:quick"]}'],['pane_sidebar_pinned_open','true']])}};

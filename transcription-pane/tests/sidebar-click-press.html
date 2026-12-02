@@ -33,7 +33,7 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
         title:'[ap:CLICK9]-'+pad(n)+' · 🖱 Click check',cwd:'/home/dan',createdAt:now-400+n*60,lifecycle:n===2?'live':'ended',state:n===2?'ready':'exited',
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false,background_tasks:{}},
         lineage:{program:'CLICK9',kind:'conductor',conductorN:n,quickProgram:true,managerSession:'231',title:'[ap:CLICK9]-'+pad(n)+' · 🖱 Click check'}});
-      const worker={id:'ses_clkw01abcdef',program:'CLICK9',kind:'seat',quick:true,conductorN:2,conductorId:'cc-'+U(2),managerSession:'231',
+      const worker={parent:'cc-'+U(2),id:'ses_clkw01abcdef',program:'CLICK9',kind:'seat',quick:true,conductorN:2,conductorId:'cc-'+U(2),managerSession:'231',
         title:'[ap:CLICK9]-002 ▸ ⚡ quick worker · [ap:CLKW01] · click worker',agent:'quick-sol61-fast-xhigh',model:'openai/gpt-6.1-sol-fast#xhigh',
         cost:0.01,outcome:'succeeded',createdAt:now-100,busy:true};
       const conductors=[conductor(1),conductor(2)],manager={...conductor(3),role:'manager',displayRole:'manager',lineage:null,

@@ -22,13 +22,13 @@ const host=(n,lineage,over={})=>row('claude:cc-'+U(n),{source:'host',uuid:U(n),e
   title:lineage.title,cwd:'/r/quick-worker',createdAt:1792000000+n,lineage,turnFacts:facts,telemetry:tele('cc-'+U(n)),...over});
 const TITLE='[ap:HISTRY]-001 · ⚡ archived program';
 const cond=host(1,{program:'HISTRY',kind:'conductor',conductorN:1,quickProgram:true,title:TITLE},{role:'conductor',displayRole:'conductor'});
-const seat=host(2,{program:'HISTRY',kind:'seat',conductorN:1,conductorId:'cc-'+U(1),quick:true,title:'[ap:HISTRY]-001 ▸ ⚡ quick worker · the seat'},{capabilities:{...CAPS,subagents:true}});
+const seat=host(2,{program:'HISTRY',kind:'seat',conductorN:1,conductorId:'cc-'+U(1),parent:'cc-'+U(1),quick:true,title:'[ap:HISTRY]-001 ▸ ⚡ quick worker · the seat'},{capabilities:{...CAPS,subagents:true}});
 const sub=row('claude:cc-'+U(2)+'/agent-a1',{source:'native',uuid:U(2),parentUuid:U(2),agentId:'a1',role:'subagent',title:'seat ▸ Explore',status:'complete',state:'unmanaged-history',executionId:null,generation:null,cwd:'/r',createdAt:1792000010});
 const oc=(id,over)=>row('opencode:'+id,{id,busy:false,createdAt:1792000100,updatedAt:1792000200,turnFacts:{status:'complete',firstAt:1792000100,lastAt:1792000200},...over});
-const helper=oc('ses_helper0000001',{kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),title:'helper',telemetry:tele('ses_helper0000001')});
-const child=oc('ses_child00000001',{kind:'subagent',program:'HISTRY',parentId:'ses_helper0000001',title:'a subagent'});
-const plain=oc('ses_plainroot0001',{kind:'seat',title:'a plain session'}),plainKid=oc('ses_plainkid00001',{kind:'subagent',parentId:'ses_plainroot0001',title:'its child'});
-const orphan=oc('ses_orphankid0001',{kind:'subagent',parentId:'ses_goneparent0001',title:'orphan'});
+const helper=oc('ses_helper0000001',{kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),parent:'cc-'+U(2),title:'helper',telemetry:tele('ses_helper0000001')});
+const child=oc('ses_child00000001',{kind:'subagent',program:'HISTRY',parentId:'ses_helper0000001',parent:'ses_helper0000001',title:'a subagent'});
+const plain=oc('ses_plainroot0001',{kind:'seat',title:'a plain session'}),plainKid=oc('ses_plainkid00001',{kind:'subagent',parentId:'ses_plainroot0001',parent:'ses_plainroot0001',title:'its child'});
+const orphan=oc('ses_orphankid0001',{kind:'subagent',parentId:'ses_goneparent0001',parent:'ses_goneparent0001',title:'orphan'});
 const unit=(key,sessions)=>({unit:key,kind:key.split(':')[0],program:key.startsWith('program:')?key.slice(8):null,firstAt:1792000000,lastAt:1792000500,sessions,sealedAt:null,costUsd:null,telemetry:null});
 const page=(units,claude,opencode,next=null)=>({schemaVersion:1,backend:'history',status:'complete',units,claude,opencode,hasMore:!!next,nextBefore:next,total:{units:4,sessions:9},archive:{lastSweepAt:1792002000}});
 const PAGE1=page([unit('session:opencode:ses_goneparent0001',1),unit('session:opencode:ses_plainroot0001',2),unit('program:HISTRY',5)],[cond,seat,sub],[helper,child,plain,plainKid,orphan],'cursor2');

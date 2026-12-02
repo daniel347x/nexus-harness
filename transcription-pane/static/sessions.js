@@ -1194,6 +1194,16 @@
       const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
     }
     // @beacon[
+    //   id=opc-pane@programShape,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A program's shape for the Running strip's pinned card (spec VXED27 §25 MA, Conversation view's terms WYIEQK): one GET /api/program-shape for one core, Meta's answer, read when the card is pinned (opcSidebar.programShape); no timer, no cache, no walk, never a conversation path.,
+    // ]
+    function programShape(core) {
+      if(!/^[A-Z0-9]{6}$/.test(core || ''))return Promise.reject(new Error('no program core'));
+      return json('/api/program-shape?program='+core,{budgetMs:8000},1024*1024+4096);
+    }
+    // @beacon[
     //   id=opc-pane@programReports,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -2577,7 +2587,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots; a Conductor fork (lin.conductorFork) sits beneath its base by conductorN/conductorId, never in a slot and never naming the program. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots, nested by three facts the server's adapters take from Meta (spec VXED27 §5 M13; without Meta, the stamp by Meta's rules): program, conductorN (a Conductor's slot) and parent (who started it: lead, native parent, else its Conductor); with no listed parent and no number a row sits at its program's level, said, never placed by a guess. A Conductor fork (lin.conductorFork) sits beneath its base by its parent or number, never in a slot and never naming the program. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
@@ -2604,19 +2614,16 @@
       }
       for(const it of nodes) {
         if(it.lin.kind==='conductor')continue;
-        const lin=it.lin,p=it.home,pid=lin.parentSeat || lin.parentId;let note=null;
-        // The only direct-id edge: a helper's lead (or an OpenCode child's parent).
-        if(pid){const lead=byId.get(pid);if(lead && lead!==it && lead.home===p){it.parent=lead;continue;}note='started by '+short(pid)+', not listed';}
-        if(p.forest){it.note=note;continue;} // outside a program there are no Conductor edges
-        let n=number(lin.conductorN);
-        if(!n && lin.conductorId){const c=byId.get(lin.conductorId);if(c?.lin.kind==='conductor')n=number(c.lin.conductorN);}
-        if(n){const slot=p.slots.get(n);if(slot)it.parent=slot;else note=note || 'started by '+label(n)+(lin.conductorId?' ('+short(lin.conductorId)+')':'')+', not listed';it.note=note;continue;}
-        if(lin.conductorId){it.note=note || 'started by '+short(lin.conductorId)+', not listed';continue;}
-        // oc_quick starts a program's first worker before its Conductor (older launches stamped no
-        // number): that worker belongs to row 001, never to a later Conductor.
-        const first=p.slots.get(1);
-        if(first && lin.quick===true && !(it.created && first.created && it.created>first.created+120)){it.parent=first;it.note=note;continue;}
-        it.note=note || 'Conductor number not recorded';
+        const lin=it.lin,p=it.home,pid=lin.parent;
+        // The direct-id edge: who started it (Meta's answer, else its stamp by Meta's rule): its lead, its native
+        // parent, else the Conductor its start named.
+        if(pid){const up=byId.get(pid);if(up && up!==it && up.home===p){it.parent=up;continue;}}
+        const unlisted=pid?'started by '+short(pid)+', not listed':null;
+        if(p.forest){it.note=unlisted;continue;} // outside a program there are no Conductor edges
+        // Else its Conductor's slot by number; none known: at its program's level, said, never placed by a guess.
+        const n=number(lin.conductorN),slot=n?p.slots.get(n):null;
+        if(slot){it.parent=slot;it.note=unlisted;continue;}
+        it.note=n?'started by '+label(n)+(pid?' ('+short(pid)+')':'')+', not listed':unlisted || 'Conductor number not recorded';
       }
       // A chain must end at its program: a loop (never stamped by the scripts) is cut, not followed.
       for(const it of nodes){let at=it.parent,steps=0;while(at && at!==it && steps<12){at=at.parent;steps++;}if(at){it.parent=null;it.note='lineage loop: shown at program level';}}
@@ -7534,7 +7541,7 @@
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
-      openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),
+      openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
       selectMode,bulkPlan,bulkRun};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
@@ -7549,7 +7556,7 @@
     // and opens one entry's conversation (openRunning).
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection,openReports:history.openReports});
+      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection,openReports:history.openReports,programShape:history.programShape});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

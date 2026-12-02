@@ -12,6 +12,7 @@ The authority table (§4), and the function that decides each row:
 | its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it (R9 as amended, [ap:S0QDQS]; a sealed program's none arrives with M1-seal) | ``conductor_now`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
+| a session's Conductor number | its own tenure, its stamp's ``conductor_n``, its stamped Conductor's tenure, a Conductor title | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
 | its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
@@ -601,6 +602,45 @@ def tenures(rows: list[dict], live=None) -> list[dict]:
             item["live"] = live(session)
         out.append(item)
     return out
+
+
+# @beacon[
+#   id=engine-meta@started_by,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Who started a session (spec VXED27 §4 who started it), the one rule behind SessionView.started_by and the App's tree edge (§5 M13): the session that launched it (a Conductor's launched_by), else its parent link: the seat that started it (parent_seat: a helper's lead), its native parent (parentID: an OpenCode child), the Conductor its start named (conductor_sid). Pure over the session's facts; None when none is named.,
+# ]
+def started_by(session, launched_by=None) -> str | None:
+    """Who started a session (§4 *who started it*): ``launched_by`` (the session that launched a Conductor), else its
+    parent link in order: ``parent_seat`` (the seat that started it), ``parentID`` (its native parent), ``conductor_sid``
+    (the Conductor its start named); None when none is named."""
+    md = metadata(session)
+    for value in (launched_by, md.get("parent_seat"), session.get("parentID"), md.get("conductor_sid")):
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+# @beacon[
+#   id=engine-meta@conductor_number,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The registry number of a session's Conductor (spec VXED27 §4 its Conductors in order, read for one session; §5 M13: the App's tree nests by it): its own tenure when the registry binds it (a program's Conductor), else the number its start stamped (conductor_n), else the tenure of the Conductor its start named, else a Conductor title's own [ap:P]-NNN. Pure over the facts and the program's tenures; None when none is known, never a guess from times.,
+# ]
+def conductor_number(session, tenures=(), conductor=None) -> int | None:
+    """The number of this session's Conductor: its own registry tenure (``tenures``, its program's), else its start's
+    stamped ``conductor_n``, else the tenure of ``conductor`` (the Conductor its start named), else its own Conductor
+    title's number (``[ap:P]-NNN``); None when none is known."""
+    bound = {t.get("session"): t.get("number") for t in tenures or () if t.get("session")}
+    for value in (bound.get(session.get("id")), metadata(session).get("conductor_n"), bound.get(conductor),
+                  parse_title(session.get("title")).get("number")):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= number <= 999:
+            return number
+    return None
 
 
 # ------------------------------------------------------------------------------ an input's cause (moved: the watches)

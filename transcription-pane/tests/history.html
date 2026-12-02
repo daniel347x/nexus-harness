@@ -56,7 +56,7 @@
         createdAt:now-1000+n,lineage,turnFacts:facts,...over});
       const TITLE='[ap:HISTRY]-001 · ⚡ archived program',SEAT='[ap:HISTRY]-001 ▸ ⚡ quick worker · the archived seat';
       const COND=host(1,{program:'HISTRY',kind:'conductor',conductorN:1,quickProgram:true,title:TITLE},{role:'conductor',displayRole:'conductor'});
-      const SEATROW=host(2,{program:'HISTRY',kind:'seat',conductorN:1,conductorId:'cc-'+U(1),quick:true,title:SEAT},{role:'worker',displayRole:'quick-worker'});
+      const SEATROW=host(2,{parent:'cc-'+U(1),program:'HISTRY',kind:'seat',conductorN:1,conductorId:'cc-'+U(1),quick:true,title:SEAT},{role:'worker',displayRole:'quick-worker'});
       const OLD=host(3,{program:'OLDONE',kind:'conductor',conductorN:1,quickProgram:true,title:'[ap:OLDONE]-001 · ⚡ not seen live'},{role:'conductor',displayRole:'conductor'});
       const LIVE_COND={...COND,archived:undefined,sessionRef:'live-1',title:'[ap:HISTRY]-001 · ⚡ live counterpart',lineage:{...COND.lineage,title:'[ap:HISTRY]-001 · ⚡ live counterpart'}};
       const FREE=host(60,{program:null,kind:'seat',quick:true,title:'freestanding archive Claude'},{role:'worker',displayRole:'quick-worker'});
@@ -64,7 +64,7 @@
       const FREE_OC=row('opencode:ses_free00000001',{id:'ses_free00000001',program:null,kind:'worker',quick:true,title:'freestanding archive OpenCode',createdAt:now-800,updatedAt:now-700,busy:false});
       const LIVE_OC={...FREE_OC,archived:undefined,title:'freestanding live OpenCode'};
       const CHILDKEY='opencode:ses_child00000001';
-      const CHILD=row(CHILDKEY,{id:'ses_child00000001',busy:false,kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),title:'ARCHIVED_HELPER',createdAt:now-800,updatedAt:now-700,
+      const CHILD=row(CHILDKEY,{parent:'cc-'+U(2),id:'ses_child00000001',busy:false,kind:'helper',program:'HISTRY',parentSeat:'cc-'+U(2),title:'ARCHIVED_HELPER',createdAt:now-800,updatedAt:now-700,
         turnFacts:{status:'complete',firstAt:now-800,lastAt:now-700}});
       fx.keys={seat:'claude:cc-'+U(2),child:CHILDKEY,seatRef:SEATROW.sessionRef,seatScope:SEATROW.scopes[0].scopeRef};
       const PREVIEW={schemaVersion:1,status:'available',value:{kind:'object',entries:[['description',{kind:'string',characters:9,jsonCharacters:11,head:'scan code',tail:'scan code'}]]}};

@@ -430,7 +430,8 @@ class Meta:
                 plan.events.append(("seat.started", now, {**who, "backend": row["backend"], "place": row["place"],
                                                           "role": row.get("role"), "session_kind": row.get("kind"),
                                                           "parent": row.get("parent"), "title": row.get("title"),
-                                                          "launched_by": row.get("launched_by")}))
+                                                          "launched_by": row.get("launched_by"),
+                                                          "line": row.get("line")}))   # the stamped line (§4)
             took = False
             seen = (old or {}).get("last_input")
             after = None
@@ -841,10 +842,10 @@ class Meta:
             rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
         if fresh:
             coverage = {**coverage, **self._busy_now(wanted, rows)}
-        out = {}
+        out, tenures = {}, {}
         for sid in wanted:
             row = rows.get(sid)
-            out[sid] = self._session_view(row, holds.get(sid), coverage) if row else SessionView(
+            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures) if row else SessionView(
                 sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
                 None, None, _holding(holds.get(sid)), (), {**coverage, "index": NOT_INDEXED})
         return out
@@ -969,20 +970,25 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
-    def _session_view(self, row: dict, holds: str | None, coverage: dict) -> SessionView:
+    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None) -> SessionView:
+        """One indexed (or cold-read) row as question 1's answer. ``tenures`` ({program: its tenures}): a batch's cache,
+        so its Conductor number reads each program's tenures once (``sessions``)."""
         facts = row.get("facts") or {}
-        md = rules.metadata(facts)
         leg = index.leg(self.store, f"[ap:{row['socket']}]") if row.get("socket") else None
         title = rules.parse_title(facts.get("title"))
-        started_by = row.get("launched_by") or md.get("parent_seat") or facts.get("parentID") or md.get("conductor_sid")
+        program = row.get("program")
+        if program and tenures is not None and program not in tenures:
+            tenures[program] = index.tenures(self.store, program)
+        bound = (tenures.get(program) if tenures is not None else index.tenures(self.store, program)) if program else ()
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
-                           row.get("program"), row.get("conductor"), started_by,
+                           program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
                            f"[ap:{row['socket']}]" if row.get("socket") else None,
                            # §4: the stamped line (its start's, or a later follow-up's) first, else its socket's title
                            row.get("line") or (leg or {}).get("line") or title["line"],
                            (leg or {}).get("leg") or row.get("leg") or title["leg"], _state(row, coverage),
                            row.get("created"), row.get("launched_by"), _holding(holds),
-                           tuple(row.get("problems") or ()), coverage)
+                           tuple(row.get("problems") or ()), coverage,
+                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")))
 
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
@@ -1010,13 +1016,17 @@ class Meta:
                          "state": _state(c, coverage).value if c else UNKNOWN}
         lines: dict[str, list] = {}
         running = []
+        # §4 a leg's line: the line its newest session's start (or follow-up) stamped first, else its socket's title
+        stamped = {m["socket"]: m["line"] for m in sorted(members, key=lambda m: m.get("created") or 0)
+                   if m.get("socket") and m.get("line")}
         for leg in legs:
-            lines.setdefault(leg.get("line") or "(no line)", []).append(
+            line = stamped.get(_core(leg["socket"])) or leg.get("line")
+            lines.setdefault(line or "(no line)", []).append(
                 {"socket": leg["socket"], "leg": leg.get("leg"), "status": leg.get("status"),
                  "worker": leg.get("worker"), "dispatched": leg.get("dispatched_at"),
                  "started": leg.get("started_at"), "landed": leg.get("landed_at")})
             if leg.get("status") in OPEN_LEGS:
-                running.append(RunningLeg(leg.get("line"), leg.get("leg"), leg["socket"], leg.get("worker"),
+                running.append(RunningLeg(line, leg.get("leg"), leg["socket"], leg.get("worker"),
                                           leg.get("started_at") or leg.get("dispatched_at")))
         on_legs = {_core(leg["socket"]) for leg in legs}
         support = tuple(m["id"] for m in members if m["id"] != row.get("conductor") and m["id"] not in registry

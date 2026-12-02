@@ -818,11 +818,15 @@ test('rename from the sidebar: the pencil turns the name into an input; Enter wr
 
 // ---------------------------------------------------------------- round 7: programs nested, role first, OpenCode rows
 const cc=n=>'cc-'+String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+// The server's adapters send each row's `parent` (who started it: Meta's answer, else the stamp by Meta's rule,
+// engine.meta.rules.started_by): a Conductor's launcher, else its lead, its native parent, then the Conductor its start
+// named. A fixture written with the stamp's edge fields gets it the same way; an explicit `parent` key is kept as given.
+const edged=lin=>{if(!lin || 'parent' in lin)return lin;const p=lin.kind==='conductor'?lin.launchedBy:lin.parentSeat || lin.parentId || lin.conductorId;return p?{...lin,parent:p}:lin;};
 const seat=(n,lineage,over={})=>({...host,sessionRef:'h'+n,uuid:U(100+n),executionId:cc(n),role:'worker',displayRole:'quick-worker',roleSource:'host',
-  state:'exited',lifecycle:'ended',cwd:'/r/quick-worker',createdAt:1000+n,title:lineage.title || 'seat '+n,lineage,...over});
+  state:'exited',lifecycle:'ended',cwd:'/r/quick-worker',createdAt:1000+n,title:lineage.title || 'seat '+n,lineage:edged(lineage),...over});
 const cond=(n,core,number,{lineage:extra={},...over}={})=>seat(n,{program:core,kind:'conductor',conductorN:number,quickProgram:true,managerSession:'184',
   title:`[ap:${core}]-${String(number).padStart(3,'0')} · ⚡ Pane round 7: programs`,...extra},{role:'conductor',displayRole:'conductor',cwd:'/home/dan',...over});
-const ocRow=(id,over)=>({id:'ses_'+id.padEnd(10,'x'),program:'UHZREM',kind:'helper',title:'[ap:UHZREM]-001 ▸ ⚡ quick helper · [ap:WB93JF]',busy:false,outcome:'succeeded',
+const ocRow=(id,over)=>edged({id:'ses_'+id.padEnd(10,'x'),program:'UHZREM',kind:'helper',title:'[ap:UHZREM]-001 ▸ ⚡ quick helper · [ap:WB93JF]',busy:false,outcome:'succeeded',
   model:'openrouter/deepseek/deepseek-v4.1-flash#max',cost:0.0012,createdAt:1500,...over});
 const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',sessions});
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
@@ -1422,22 +1426,26 @@ test('U12.13 sections: only top-level h3s receive the new heading style; whole-h
   assert.equal(groups().find(g=>headingLabel(g.children[0])==='Running now').children[0].children[0].getAttribute('aria-expanded'),'true');
 });
 
-test('lineageTree: program → Conductors by number (handoff -001/-002) → seats by number → helpers by their lead; an unlisted parent puts the row one level up with a note',async()=>{
+test('lineageTree: program → Conductors by number (handoff -001/-002) → each row under who started it, else its Conductor by number; an unlisted parent puts the row one level up with a note, and with neither it sits at the program level, never guessed (MA)',async()=>{
   const f=fixture();
   const c1=cond(1,'UF5GX3',1),c2=cond(2,'UF5GX3',2,{lineage:{entryAction:'resume'}});
-  const pre=seat(3,{program:'UF5GX3',kind:'seat',quick:true,title:'[ap:UF5GX3] ▸ ⚡ quick worker · the job'},{createdAt:990}); // oc_quick's worker, before its Conductor
+  const pre=seat(3,{program:'UF5GX3',kind:'seat',quick:true,title:'[ap:UF5GX3] ▸ ⚡ quick worker · the job'},{createdAt:990}); // an older oc_quick worker: nothing stamped
   const s2=seat(4,{program:'UF5GX3',kind:'seat',quick:true,conductorN:2,conductorId:c2.executionId,title:'[ap:UF5GX3]-002 ▸ ⚡ quick worker · second'});
   const helper=seat(5,{program:'UF5GX3',kind:'helper',quick:true,conductorN:2,parentSeat:s2.executionId,title:'[ap:UF5GX3]-002 ▸ ⚡ quick helper · [ap:HHHHHH]'},{role:'helper',displayRole:'helper'});
   const orphan=seat(6,{program:'UF5GX3',kind:'helper',quick:true,conductorN:1,parentSeat:'ses_gonegonegone',title:'h'},{role:'helper',displayRole:'helper'});
   const lost=seat(7,{program:'UF5GX3',kind:'seat',quick:true,conductorN:3,conductorId:cc(99),title:'[ap:UF5GX3]-003 ▸ ⚡ quick worker · lost'});
-  const tree=f.api.lineageTree([c1,c2,pre,s2,helper,orphan,lost]),p=tree.programs[0],byId=tree.byId;
-  assert.equal(tree.programs.length,1);assert.deepEqual(Array.from(p.top,x=>x.id),[c1.executionId,c2.executionId,lost.executionId]);
-  assert.equal(byId.get(pre.executionId).parent.id,c1.executionId);          // no number, started before -001: row 001's
-  assert.equal(byId.get(s2.executionId).parent.id,c2.executionId);
+  const placed=seat(8,{program:'UF5GX3',kind:'seat',quick:true,parent:c1.executionId,title:'[ap:UF5GX3] ▸ ⚡ quick worker · placed'}); // Meta's parent alone
+  const numbered=seat(9,{program:'UF5GX3',kind:'seat',conductorN:2,parent:undefined,title:'numbered'});                   // Meta's number alone
+  const tree=f.api.lineageTree([c1,c2,pre,s2,helper,orphan,lost,placed,numbered]),p=tree.programs[0],byId=tree.byId;
+  assert.equal(tree.programs.length,1);assert.deepEqual(Array.from(p.top,x=>x.id),[c1.executionId,c2.executionId,pre.executionId,lost.executionId]);
+  const e=byId.get(pre.executionId);assert.equal(e.parent,null);assert.equal(e.note,'Conductor number not recorded'); // no 120-second guess under -001
+  assert.equal(byId.get(s2.executionId).parent.id,c2.executionId);           // who started it: its Conductor, by id
   assert.equal(byId.get(helper.executionId).parent.id,s2.executionId);        // the helper → lead edge, by id
+  assert.equal(byId.get(placed.executionId).parent.id,c1.executionId);
+  assert.equal(byId.get(numbered.executionId).parent.id,c2.executionId);      // no parent: its Conductor's slot by number
   const o=byId.get(orphan.executionId);assert.equal(o.parent.id,c1.executionId);assert.match(o.note,/started by ses_gonegonego.*not listed/);
   const l=byId.get(lost.executionId);assert.equal(l.parent,null);assert.match(l.note,/started by Conductor -003 \(cc-00000099\), not listed/);
-  assert.equal(p.title,'Pane round 7: programs');assert.equal(p.kind,'quick');assert.equal(p.managerSession,'184');assert.equal(p.count,7);
+  assert.equal(p.title,'Pane round 7: programs');assert.equal(p.kind,'quick');assert.equal(p.managerSession,'184');assert.equal(p.count,9);
   assert.deepEqual(Array.from(tree.ancestors.get('s:'+helper.executionId)),['p:UF5GX3','s:'+c2.executionId,'s:'+s2.executionId]);
 });
 test('full stored Conductor titles name either backend immediately, retain custom names and never enrich clipped labels',async()=>{

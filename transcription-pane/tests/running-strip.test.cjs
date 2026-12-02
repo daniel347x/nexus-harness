@@ -5,6 +5,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
+const shapeSource = fs.readFileSync(path.join(__dirname, '../static/program-shape.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
 
 class Node {
@@ -27,7 +28,7 @@ class Node {
   contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
 }
 
-function fixture({snapshot = null, recent = null, entries = {}, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false} = {}) {
+function fixture({snapshot = null, recent = null, entries = {}, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false, shape = null} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -74,6 +75,8 @@ function fixture({snapshot = null, recent = null, entries = {}, mode = true, ope
   }
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
   const ctx = {JSON, Date: class extends Date { static now() { return state.now; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  // MA: the sidebar's opcSidebar.programShape (a read per pinned program card) and the page's program-shape.js renderer.
+  if (shape) { state.shapeReads = []; sidebar.programShape = core => { state.shapeReads.push(core); return shape(core); }; vm.runInNewContext(shapeSource, ctx); }
   vm.runInNewContext(source, ctx);
   const strip = ctx.opcRunningStrip.mount(doc, {frame: () => ({contentWindow: {opcSidebar: state.snapshot === 'none' ? undefined : sidebar}}), storage, timers,
     revealPane: pane => state.reveals.push(pane), gauges, clock: () => state.now,
@@ -244,6 +247,44 @@ test('phone running and Recently finished details carry complete names, progress
   ended.onclick(); assert.match(f.card.textContent, /The complete finished program name/); assert.match(f.card.textContent, /not running/);
   assert.ok(f.card.textContent.includes(progress.text)); assert.deepEqual(f.state.mobileOpens, []);
   f.doc.listeners.get('pointerdown')({target: f.doc.root}); assert.equal(f.card.hidden, true);
+});
+
+// MA (spec [ap:VXED27] §25 MA): Meta's shape of one program, as GET /api/program-shape answers it.
+const T = 1_800_000_000;
+const SHAPE = {program: '[ap:FULL01]', name: 'Full one', kind: 'full', shape_version: 1, as_of: T + 7200, t0: T,
+  tenures: [{n: 1, sid: 'cc-1', from: T, to: null}],
+  lanes: [{name: 'build', legs: [{n: 1, socket: 'SOCK01', dispatched: T + 60, started: T + 90, landed: T + 3600, status: 'done', sessions: []},
+                                {n: 2, socket: 'SOCK02', dispatched: T + 3700, started: T + 3720, landed: null, status: 'running', sessions: []}]},
+          {name: '<b>audit</b>', legs: [{n: 1, socket: 'SOCK03', dispatched: T + 4000, started: null, landed: null, status: 'dispatched', sessions: []}]}],
+  support: [], markers: [], unplaced: [], coverage: "the store's journal (30 days)"};
+const walk = (n, out = []) => { out.push(n); for (const c of n.children || []) walk(c, out); return out; };
+
+test('MA: a pinned program card reads its shape once per tap (phone) or Details (desktop), never on a hover, and draws it by hand', async () => {
+  const f = fixture({snapshot: SNAP, phone: true, mode: false, shape: async () => SHAPE}), row = f.list.children[0];
+  row.onclick();
+  assert.deepEqual(f.state.shapeReads, ['FULL01']); assert.match(f.card.textContent, /Shape · loading…/);
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  const section = f.card.querySelector('.rs-card-shape');
+  assert.match(section.textContent, /^Shape · 2 lines · 3 legs · 2 open/);
+  const nodes = walk(section), bars = nodes.filter(n => n.tag === 'rect');
+  assert.equal(nodes.filter(n => n.tag === 'svg').length, 1, 'one hand-built SVG');
+  assert.deepEqual(bars.map(n => n.getAttribute('data-status')), ['done', 'running', 'dispatched'], 'a bar per leg, by status');
+  assert.ok(nodes.some(n => n.tag === 'text' && n.textContent === '<b>audit</b>'), 'a line name is text, never markup');
+  assert.match(section.textContent, /Open now: build · Leg 2 \(running\); <b>audit<\/b> · Leg 1 \(dispatched\)/);
+  assert.equal(f.card.lastChild.textContent, 'Close');
+  f.strip.tick(true); assert.deepEqual(f.state.shapeReads, ['FULL01'], 'the strip cycle repaints the card, never reads again');
+  f.card.lastChild.onclick(); assert.equal(f.card.hidden, true);
+  row.onclick(); assert.deepEqual(f.state.shapeReads, ['FULL01', 'FULL01'], 'the next tap reads it again');
+  const failed = fixture({snapshot: SNAP, phone: true, mode: false, shape: async () => { throw new Error('Meta could not answer'); }});
+  failed.list.children[0].onclick(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  assert.match(failed.card.textContent, /Shape · Meta could not answer/);
+  const desk = fixture({snapshot: SNAP, shape: async () => SHAPE}), deskRow = desk.list.children[0];
+  deskRow.onpointerenter(); desk.fire(); assert.equal(desk.card.hidden, false); assert.deepEqual(desk.state.shapeReads, [], 'a hover never reads');
+  deskRow.children.find(c => c.className === 'rs-menu').onclick({stopPropagation() {}});
+  menuAction(desk, 'details').onclick(); assert.deepEqual(desk.state.shapeReads, ['FULL01']);
+  const worker = fixture({snapshot: live([{key: 's:cc-1', kind: 'quick-worker', name: 'w', handle: '[ap:SOCK09]', busy: 1, waiting: 0}]), phone: true, shape: async () => SHAPE});
+  worker.list.children[0].onclick(); assert.deepEqual(worker.state.shapeReads, [], 'only a program has a shape');
+  assert.equal(fixture({snapshot: SNAP, phone: true}).card.querySelector('.rs-card-shape'), null, 'an older frame: no section');
 });
 
 const finger = (row, extra = {}) => ({target: row, isPrimary: true, button: 0, pointerId: 1, clientX: 20, clientY: 30, ...extra});

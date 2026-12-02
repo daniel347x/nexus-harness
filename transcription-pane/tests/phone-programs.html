@@ -51,21 +51,21 @@
         turnFacts:{status:'complete',modelsComplete:true,models:['claude-opus-5-5'],levelsComplete:true,levels:['high'],firstAt:1792300000,lastAt:1792300600}});
       const worker=seat(3,{displayRole:'quick-worker',createdAt:1012,
         title:'[ap:TREE01]-001 ▸ ⚡ quick worker · a nested worker whose name is long enough to wrap on a 390px phone',
-        lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ ⚡ quick worker · a nested worker whose name is long enough to wrap on a 390px phone'}});
+        lineage:{parent:'cc-'+uuid(2),program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ ⚡ quick worker · a nested worker whose name is long enough to wrap on a 390px phone'}});
       const helper=seat(4,{role:'helper',displayRole:'helper',createdAt:1013,
         title:'[ap:TREE01]-001 ▸ ⚡ quick helper · waits on its Conductor',
-        lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(3),title:'[ap:TREE01]-001 ▸ ⚡ quick helper · waits on its Conductor'},
+        lineage:{parent:'cc-'+uuid(3),program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(3),title:'[ap:TREE01]-001 ▸ ⚡ quick helper · waits on its Conductor'},
         liveState:{primary_turn_open:false,background_tasks:{'agent-1':{task_type:'local_agent',tool_input:{command:'bash oc_seat.sh wait cc-'+uuid(2)}}}}});
       const quietBranch=seat(5,{createdAt:1014,title:'[ap:TREE01]-001 ▸ worker · quiet branch that folds away',
-        lineage:{program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ worker · quiet branch that folds away'}});
+        lineage:{parent:'cc-'+uuid(2),program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ worker · quiet branch that folds away'}});
       const quietLeaf=seat(6,{role:'helper',displayRole:'helper',createdAt:1015,title:'[ap:TREE01]-001 ▸ helper · quiet leaf under the quiet branch',
-        lineage:{program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(5),title:'[ap:TREE01]-001 ▸ helper · quiet leaf under the quiet branch'}});
+        lineage:{parent:'cc-'+uuid(5),program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(5),title:'[ap:TREE01]-001 ▸ helper · quiet leaf under the quiet branch'}});
       const freeWorker=seat(7,{displayRole:'quick-worker',createdAt:1016,capabilities:{subagents:true},
         title:'[ap:FREE01]-001 ▸ ⚡ quick worker · freestanding, outside any program',
         lineage:{program:null,kind:'seat',quick:true,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · freestanding, outside any program'},
         liveState:{primary_turn_open:false,background_tasks:{'task-7':{task_type:'local_bash',tool_input:{command:'ls -la /mnt/e/archive',description:'List the archive folder'}}}}});
       const freeHelper=seat(8,{role:'helper',displayRole:'helper',createdAt:1017,title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the freestanding worker',
-        lineage:{program:null,kind:'seat',quick:true,parentSeat:'cc-'+uuid(7),title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the freestanding worker'}});
+        lineage:{parent:'cc-'+uuid(7),program:null,kind:'seat',quick:true,parentSeat:'cc-'+uuid(7),title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the freestanding worker'}});
       const twin={source:'windows-history',role:'history',uuid:uuid(7),sessionRef:'session-twin',scopes:[{scopeRef:'scope-twin',label:'main'}],
         title:'Native transcript of the freestanding worker',createdAt:1005,cwd:'unknown',status:'stored'};
       const history={source:'windows-history',role:'history',uuid:uuid(9),sessionRef:'session-history',scopes:[{scopeRef:'scope-history',label:'main'}],
@@ -76,7 +76,7 @@
         description:'Draft the summary',scopes:[{scopeRef:'scope-sub2',label:'main'}],title:'Session 11',createdAt:1019,lifecycle:'live'};
       const runningChild={source:'host',role:'subagent',uuid:uuid(12),sessionRef:'session-sub3',parentUuid:uuid(4),agentId:'agent-1',agentType:'researcher',
         description:'Counting the waiting tasks',scopes:[{scopeRef:'scope-sub3',label:'main'}],title:'Session 12',createdAt:1020,lifecycle:'live'};
-      const ocHelper={id:'ses_treehelp1',program:'TREE01',kind:'helper',quick:true,parentSeat:'cc-'+uuid(3),conductorN:1,
+      const ocHelper={parent:'cc-'+uuid(3),id:'ses_treehelp1',program:'TREE01',kind:'helper',quick:true,parentSeat:'cc-'+uuid(3),conductorN:1,
         title:'[ap:TREE01]-001 ▸ ⚡ quick helper · an OpenCode row under the program worker',busy:true,outcome:null,agent:'build',
         model:'openrouter/anthropic/claude-opus-5-5',cost:0.12,createdAt:1021,updatedAt:1792301000,idleAt:null,
         directory:'/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker'};
@@ -84,7 +84,7 @@
         title:'[ap:FREE01]-001 ▸ ⚡ quick worker · an OpenCode worker outside any program',busy:false,outcome:'succeeded',agent:'build',
         model:'openrouter/x/flash',cost:0.002,createdAt:1022,updatedAt:1792302000,idleAt:1792302000,
         directory:'/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker'};
-      const ocFreeHelper={id:'ses_freehp01',program:null,kind:'helper',quick:true,parentSeat:'ses_freeqw01',
+      const ocFreeHelper={parent:'ses_freeqw01',id:'ses_freehp01',program:null,kind:'helper',quick:true,parentSeat:'ses_freeqw01',
         title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the OpenCode worker',busy:false,agent:'build',createdAt:1023,updatedAt:1792302100,idleAt:1792302100};
       fixture.rows={manager:manager,pinnedManager:pinnedManager,conductor:conductor,freeWorker:freeWorker,ocHelper:ocHelper,ocFreeWorker:ocFreeWorker,ocFreeHelper:ocFreeHelper};
       // oc.sh telemetry as the pane server answers it (scripted): a program's rows, or freestanding Claude sessions.
@@ -769,7 +769,7 @@
     }
     const beforeSiblings=[...fx.history.state.inventory],lateUuid='00000090-0000-4000-8000-000000000000',lateId='cc-'+lateUuid;
     const lateSibling={...fx.rows.conductor,uuid:lateUuid,executionId:lateId,sessionRef:'session-delayed-sibling',role:'worker',displayRole:'worker',createdAt:1011.5,title:'A sibling arriving after the active row',liveState:{primary_turn_open:false},turnFacts:null,
-      scopes:[{scopeRef:'scope-delayed-sibling',label:'main'}],lineage:{program:'TREE01',kind:'seat',conductorN:1,conductorId:fx.rows.conductor.executionId,title:'A sibling arriving after the active row'}};
+      scopes:[{scopeRef:'scope-delayed-sibling',label:'main'}],lineage:{parent:fx.rows.conductor.executionId,program:'TREE01',kind:'seat',conductorN:1,conductorId:fx.rows.conductor.executionId,title:'A sibling arriving after the active row'}};
     // The preference exists before its row is listed: saved expand state must apply when late children arrive.
     fx.history.state.lineageOpen.set('s:'+lateId,true);
     fx.history.state.inventory.push(lateSibling);fx.history.inventory(true);await sleep(60);
@@ -779,7 +779,7 @@
     programReadHead().click();await sleep(0);programReadHead().click();await sleep(60);
     scroller.scrollTop+=insideAt()-insideY;await sleep(400);
     const childrenAfterOpen=Array.from({length:4},(_,i)=>{const uuid='0000009'+(i+1)+'-0000-4000-8000-000000000000';return {...lateSibling,uuid,executionId:'cc-'+uuid,sessionRef:'late-child-'+i,title:'Late child '+i,createdAt:1011.6+i/100,
-      lineage:{program:'TREE01',kind:'helper',conductorN:1,parentSeat:lateId,title:'Late child '+i}};});
+      lineage:{parent:lateId,program:'TREE01',kind:'helper',conductorN:1,parentSeat:lateId,title:'Late child '+i}};});
     // Four quiet children fold into one bar (▸ 4 inactive workers); saved open here, like their branch.
     fx.history.state.lineageOpen.set('fold:s:'+childrenAfterOpen[0].executionId,true);
     fx.history.state.inventory.push(...childrenAfterOpen);fx.history.inventory(true);await sleep(60);
@@ -819,7 +819,7 @@
     const newConductor=seat2(31,{role:'conductor',displayRole:'conductor',title:newTitle,liveState:{primary_turn_open:true},
       lineage:{program:'TREE02',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title:newTitle}});
     const newWorker=seat2(32,{displayRole:'quick-worker',title:'[ap:TREE02]-001 ▸ ⚡ quick worker · its first seat, busy too',liveState:{primary_turn_open:true},
-      lineage:{program:'TREE02',kind:'seat',quick:true,conductorN:1,parentSeat:newConductor.executionId,title:'[ap:TREE02]-001 ▸ ⚡ quick worker · its first seat, busy too'}});
+      lineage:{parent:newConductor.executionId,program:'TREE02',kind:'seat',quick:true,conductorN:1,parentSeat:newConductor.executionId,title:'[ap:TREE02]-001 ▸ ⚡ quick worker · its first seat, busy too'}});
     fx.extra.push(newConductor,newWorker);
     await redraw(()=>!!itemOf('its first seat, busy too'));
     check('a new busy program drawn into Running now, above the row being read, leaves that row where it was on screen',
@@ -933,7 +933,7 @@
     const resumed=seat2(41,{role:'conductor',displayRole:'conductor',title:resumedTitle,createdAt:1300,
       lineage:{program:'TREE01',kind:'conductor',conductorN:2,quickProgram:true,managerSession:'184',entryAction:'resume',title:resumedTitle}});
     const resumedSeat=seat2(42,{displayRole:'quick-worker',socket:'[ap:SOCKOC]',createdAt:1301,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed',
-      lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:2,parentSeat:resumed.executionId,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed'}});
+      lineage:{parent:resumed.executionId,program:'TREE01',kind:'seat',quick:true,conductorN:2,parentSeat:resumed.executionId,title:'[ap:TREE01]-002 ▸ ⚡ quick worker · the same socket, resumed'}});
     fx.extra.push(resumed,resumedSeat);
     press($('sessions-refresh'));
     await until(()=>w.opcSidebar.position('[ap:SOCKOC]')?.total===2&&w.opcSidebar.position('[ap:SOCKFW]'));

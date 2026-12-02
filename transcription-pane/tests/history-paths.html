@@ -21,7 +21,7 @@
       const cond=(n,core,title)=>archived('claude:cc-'+U(n),{uuid:U(n),executionId:'cc-'+U(n),source:'host',role:'conductor',displayRole:'conductor',title,createdAt:now-n,
         lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,title},capabilities:{subagents:true}});
       const first=cond(1,'PATH01','FIRST_PROGRAM'),old=cond(2,'PATH02','OLD_PROGRAM'),book=cond(3,'BOOK01','BOOKMARK_ONLY_PROGRAM');
-      const oc=(sid,program,parentSeat,title)=>archived('opencode:'+sid,{id:sid,program,kind:parentSeat?'helper':'seat',quick:true,conductorN:1,parentSeat,title,createdAt:now-200,busy:false});
+      const oc=(sid,program,parentSeat,title)=>archived('opencode:'+sid,{parent:parentSeat,id:sid,program,kind:parentSeat?'helper':'seat',quick:true,conductorN:1,parentSeat,title,createdAt:now-200,busy:false});
       const lead=oc('ses_pathlead00001','PATH01','cc-'+U(1),'FIRST_LEAD'),child=oc('ses_pathchild0001','PATH01',lead.id,'FIRST_STAR');
       const olderLead=oc('ses_oldlead00001','PATH02','cc-'+U(2),'OLD_LEAD'),olderChild=oc('ses_oldchild0001','PATH02',olderLead.id,'OLD_STAR');
       const native=Array.from({length:170},(_,i)=>{const agentId='agentlong_'+('x'.repeat(80))+i;return archived('claude:cc-'+U(2)+'/agent-'+agentId,

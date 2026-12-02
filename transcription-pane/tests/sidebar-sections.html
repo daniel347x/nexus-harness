@@ -23,9 +23,9 @@
          full[3].liveState={primary_turn_open:false,background_tasks:{work:{task_type:'local_bash'}}};
         const quick=program(40,'QUICK1',true,true),manager={...program(50,'MAN001'),role:'manager',displayRole:'manager',lineage:null,title:'Manager-Session-233'};
         const lead={id:'ses_sectionlead1',program:'QUICK1',kind:'seat',quick:true,conductorN:1,title:'mixed backend lead',createdAt:now-41,busy:false};
-        const helper={id:'ses_sectionhelp1',program:'QUICK1',kind:'helper',parentSeat:lead.id,title:'mixed backend helper',createdAt:now-42,busy:false};
+        const helper={parent:lead.id,id:'ses_sectionhelp1',program:'QUICK1',kind:'helper',parentSeat:lead.id,title:'mixed backend helper',createdAt:now-42,busy:false};
         const free={id:'ses_sectionfree1',kind:'seat',quick:true,title:'freestanding worker',createdAt:now-43,busy:true};
-        const child={id:'ses_sectionchild',kind:'helper',parentSeat:free.id,title:'freestanding helper',createdAt:now-44,busy:false};
+        const child={parent:free.id,id:'ses_sectionchild',kind:'helper',parentSeat:free.id,title:'freestanding helper',createdAt:now-44,busy:false};
         window.rows={claude:[...full,quick,manager],oc:[lead,helper,free,child]};
         const env=x=>({schemaVersion:1,backend:'claude',...x});
         window.fetch=async(url,opts={})=>{const u=new URL(url,'http://fixture');fx.calls.push([u.pathname,opts.method||'GET']);if(opts.method&&opts.method!=='GET')throw Error('unexpected mutation');let data,status=200;

@@ -165,16 +165,19 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: metadata then legacy title, genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm forks return None. The tree's three facts (program, conductorN, parent) are Meta's answer when the caller has one (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID). A Conductor fork (fork_source conductor, else its ▸ 🍴 Conductor fork title) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
-def opencode_row(info, by_id) -> dict | None:
+def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
 
     Titles keep their existing whitespace cleanup and id fallback, never a character crop.
     Plain children inherit only their parent's program, not its other launch labels.
     An absent/cyclic ancestor chain is unattributed. A title on a plain child never
     makes it a parked fork: its existing parent-join attribution takes precedence.
+    ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) decides the tree's three facts
+    when given; without it they are the stamp's, ``parent`` by Meta's own rule (``rules.started_by``).
     """
+    from engine.meta.rules import started_by  # Meta's one "who started it" rule
     from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
     s, seen, inherited, row = info, {info["id"]}, False, None
     while True:
@@ -252,6 +255,20 @@ def opencode_row(info, by_id) -> dict | None:
         row = {"id": info["id"], "kind": "subagent", "program": row.get("program") if row else None}
         if isinstance(info.get("parentID"), str):
             row["parentId"] = info["parentID"]
+        parent = info.get("parentID")
+    else:
+        own = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+        parent = started_by(info, own.get("launched_by"))
+    if placed is not None:       # Meta's answer decides the tree's three facts (spec VXED27 §5 M13)
+        core, n, parent = _core(placed.get("program")), _number(placed.get("conductor_n")), placed.get("parent")
+        row.pop("numberSource", None)
+        for key, value in (("program", core), ("conductorN", n)):
+            if value is None:
+                row.pop(key, None)
+            else:
+                row[key] = value
+    if _identity(parent):
+        row["parent"] = parent
     times = info.get("time") if isinstance(info.get("time"), dict) else {}
     cost = info.get("cost")
     row.update(title=_text(info.get("title"), None) or info["id"], agent=_text(info.get("agent"), 80),
@@ -269,15 +286,17 @@ def opencode_row(info, by_id) -> dict | None:
 #   kind=ast,
 #   comment=Uncapped OpenCode rows through opencode_row's one attribution/display builder: preserve seed/join tie order, add the existing active-map busy fact and sort by creation; no age filter or universe rule lives here. Every nonparked session can be reached through Everything live.,
 # ]
-def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
+def program_rows(sessions: list, busy: set, now: float | None = None, places: dict | None = None) -> list[dict]:
     """Build every nonparked row with stable join order, busy and creation sort.
 
     Attribution/display come only from opencode_row; universe() alone decides the
     view. ``now`` remains accepted for existing projection callers, not filtering.
+    ``places`` ({id: Meta's answer}, ``oc_meta.places``) gives each row Meta's program, Conductor number and parent.
     """
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
              and SESSION_ID.fullmatch(s["id"])}
-    attributed = {sid: opencode_row(s, by_id) for sid, s in by_id.items()}
+    places = places or {}
+    attributed = {sid: opencode_row(s, by_id, places.get(sid)) for sid, s in by_id.items()}
     rows: dict[str, dict] = {}
     for sid, s in by_id.items():
         row = attributed[sid]
@@ -361,8 +380,11 @@ def _message_text(m: dict) -> str:
 class OpenCodePrograms:
     """Independent incremental inventory, periodic full catch-up and per-session glances."""
 
-    def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None):
+    def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None):
         self.request, self.clock = request, clock
+        # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
+        # server.main); None: the stamps' own reading only.
+        self.places = places
         # Runs one background refresh; tests pass a synchronous one.
         self.spawn = spawn or (lambda work: threading.Thread(target=work, daemon=True,
                                                              name="opencode-programs-refresh").start())
@@ -432,11 +454,21 @@ class OpenCodePrograms:
     def _busy(self, timeout) -> set:
         return set(self._active_map(timeout))
 
+    def _placed(self, sessions) -> dict:
+        """Meta's answers for these sessions, one batch ask a read (spec VXED27 §5 M13); {} without Meta or when it
+        cannot be read, so every row keeps its stamp's reading."""
+        if self.places is None:
+            return {}
+        try:
+            return self.places([s["id"] for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)]) or {}
+        except Exception:  # noqa: BLE001 — Meta unreadable: the stamps' reading, never an empty list
+            return {}
+
     def _read(self, limit: float, *, full=False) -> dict:
         try:
             sessions = self._list(limit, full=full)
             busy = self._busy(GLANCE_TIMEOUT)
-            rows = program_rows(sessions, busy)
+            rows = program_rows(sessions, busy, places=self._placed(sessions))
             evidence = opencode_evidence(rows)
             self.universe.publish('opencode', evidence)
             if self._last_list_full or self.last_full_scan is None:

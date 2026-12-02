@@ -26,7 +26,7 @@
       const sub={uuid:U,parentUuid:U,agentId:'native1',sessionRef:'native',source:'native',role:'subagent',title:'MARK_NATIVE',description:'MARK_NATIVE',
         scopes:[{label:'agent:native1',scopeRef:'native-scope'}],capabilities:{},createdAt:now-90};
       const lead={id:'ses_markslead0001',program:'MARK01',kind:'seat',quick:true,conductorN:1,title:'MARK_LEAD',createdAt:now-80,busy:false};
-      const child={id:'ses_markschild001',program:'MARK01',kind:'helper',parentSeat:lead.id,title:'MARK_CHILD',createdAt:now-70,busy:false};
+      const child={parent:lead.id,id:'ses_markschild001',program:'MARK01',kind:'helper',parentSeat:lead.id,title:'MARK_CHILD',createdAt:now-70,busy:false};
       const key=r=>r.id?'opencode:'+r.id:r.role==='subagent'?'claude:cc-'+r.parentUuid+'/agent-'+r.agentId:'claude:cc-'+r.uuid;
       const archive=r=>({...r,sessionRef:'h_'+(r.sessionRef||r.id),scopes:[{label:'main',scopeRef:'h_scope_'+(r.sessionRef||r.id)}],storeRef:'history',lifecycle:'ended',liveState:null,
         archived:{key:key(r),archivedAt:now,prunedAt:now-10}});

@@ -186,6 +186,54 @@ def test_a_sessions_line_is_its_stamp_first_then_a_follow_ups_then_its_sockets_t
     assert meta.sessions([W1])[W1].line == "M3 the shape"
 
 
+def test_a_sessions_conductor_number_and_parent_are_metas_answers_for_the_apps_tree():
+    """§5 M13 (MA): the App's tree asks question 1 for program, Conductor number and parent. The number is the
+    session's own registry tenure when the registry binds it, else the number its start stamped, else the tenure of the
+    Conductor its start named, else a Conductor title's own; the parent is who started it (§4, ``rules.started_by``:
+    the session that launched it, then the seat that started it, its native parent, the Conductor its start named)."""
+    W2, C3, LAUNCHER = ("cc-55555555-0000-0000-0000-000000000005", "cc-77777777-0000-0000-0000-000000000007",
+                        "cc-66666666-0000-0000-0000-000000000006")
+    meta, f, _ = build(registry=[{"number": 1, "execution": {"backend": "claude", "id": C1}},
+                                 {"number": 2, "execution": {"backend": "claude", "id": C2}}])
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", role="conductor", labels={"launched_by": LAUNCHER}))
+    f["claude"].put(card(C2, title=f"{P}-002 · Demo", role="conductor", busy=True))
+    f["claude"].put(card(C3, title=f"{P}-003 · Demo", role="conductor"))          # no registry row binds it yet
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", labels={"conductor_n": 2, "conductor_id": C2}))
+    f["claude"].put(card(H1, socket="[ap:SOCK01]", parent=W1, role="helper", labels={"conductor_id": C2}))
+    f["claude"].put(card(W2, socket="[ap:SOCK02]"))                                  # an older start: none stamped
+    f["opencode"].write({"id": "ses_seat", "title": "seat", "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "conductor_sid": C1}})
+    assert meta.step(T0)["errors"] == []
+    views = meta.sessions([C1, C2, C3, W1, H1, W2, "ses_seat", "ses_never"])
+    got = {sid: (v.program, v.conductor_n, v.started_by) for sid, v in views.items()}
+    assert got == {C1: (P, 1, LAUNCHER), C2: (P, 2, None), C3: (P, 3, None), W1: (P, 2, C2), H1: (P, 2, W1),
+                   W2: (P, None, None), "ses_seat": (P, 1, C1), "ses_never": (None, None, None)}
+    assert (meta.session(H1).conductor_n, meta.session(H1).started_by) == (2, W1)     # question 1 alone: the same
+
+
+def test_a_legs_line_is_its_sessions_stamped_line_in_the_programs_lines_and_its_shape():
+    """M2's finding 2, closed in MA: a leg's line in program(p).lines, its running list and the shape's lanes is the line
+    its session's start stamped (§4: the stamp first), else its socket's title; an unstamped leg keeps its title's."""
+    W2 = "cc-55555555-0000-0000-0000-000000000005"
+    meta, f, _ = build()
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    assert meta.step(T0)["errors"] == []                                         # the program first seen
+    f["records"].roots[P]["children"] = [{"id": "sock1", "name": socket_name("SOCK01", "build", 1), "created": T0},
+                                         {"id": "sock2", "name": socket_name("SOCK02", "audit", 1), "created": T0}]
+    f["journal"].append({"kind": "create", "outcome": "accepted", "target": "sock1", "parent": "root-uuid"})
+    assert meta.step(T0 + 5)["errors"] == []                                     # both legs, on their titles' lines
+    f["claude"].put(card(W1, socket="[ap:SOCK01]", busy=True, created=T0 + 6,
+                         labels={"line": "MA the shape view", "conductor_id": C1}))
+    f["claude"].put(card(W2, socket="[ap:SOCK02]", busy=True, created=T0 + 6))
+    assert meta.step(T0 + 10)["errors"] == []
+    program = meta.program(P, shape=True)
+    assert {line["name"]: [leg["socket"] for leg in line["legs"]] for line in program.lines} == {
+        "MA the shape view": ["[ap:SOCK01]"], "audit": ["[ap:SOCK02]"]}
+    assert {r.socket: r.line for r in program.running} == {"[ap:SOCK01]": "MA the shape view", "[ap:SOCK02]": "audit"}
+    assert {lane["name"]: [leg["socket"] for leg in lane["legs"]] for lane in program.shape["lanes"]} == {
+        "MA the shape view": ["SOCK01"], "audit": ["SOCK02"]}
+
+
 def test_running_is_a_list_seven_lines_give_seven():
     children = [{"id": f"s{i}", "name": socket_name(f"SOCK0{i}", f"line {i}", 1), "created": T0 + i} for i in range(7)]
     meta, f, _ = build(children=children)

@@ -25,10 +25,10 @@
         title:'[ap:SWARM1]-'+pad(n)+' · 🐝 Sample Swarm',cwd:'/home/dan',createdAt:now-4000+n*60,lifecycle:n===30?'live':'ended',state:n===30?'ready':'exited',
         capabilities:{nativeInput:false},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false,background_tasks:{}},
         lineage:{program:'SWARM1',kind:'conductor',conductorN:n,quickProgram:true,managerSession:'231',title:'[ap:SWARM1]-'+pad(n)+' · 🐝 Sample Swarm'}});
-      const worker=(n,c,extra={})=>({id:'ses_swarmw'+String(n).padStart(2,'0')+'xxxxxx',program:'SWARM1',kind:'seat',quick:true,conductorN:c,conductorId:'cc-'+U(c),managerSession:'231',
+      const worker=(n,c,extra={})=>({parent:'cc-'+U(c),id:'ses_swarmw'+String(n).padStart(2,'0')+'xxxxxx',program:'SWARM1',kind:'seat',quick:true,conductorN:c,conductorId:'cc-'+U(c),managerSession:'231',
         title:'[ap:SWARM1]-'+pad(c)+' ▸ ⚡ quick worker · [ap:WRK'+String(n).padStart(3,'0')+'] · recon card '+n,agent:'quick-sol61-fast-xhigh',model:'openai/gpt-6.1-sol-fast#xhigh',
         cost:0.01,outcome:'succeeded',createdAt:now-3000+n*10,busy:false,...extra});
-      const helper=(n,lead,extra={})=>({id:'ses_swarmh'+String(n).padStart(2,'0')+'xxxxxx',program:'SWARM1',kind:'helper',parentSeat:lead.id,managerSession:'231',
+      const helper=(n,lead,extra={})=>({parent:lead.id,id:'ses_swarmh'+String(n).padStart(2,'0')+'xxxxxx',program:'SWARM1',kind:'helper',parentSeat:lead.id,managerSession:'231',
         title:'[ap:SWARM1]-030 ▸ ⚡ quick helper · [ap:HLP'+String(n).padStart(3,'0')+'] · sweep '+n,agent:'quick-ds41-flash',model:'openrouter/deepseek/deepseek-v4.1-flash#max',
         cost:0.001,outcome:'succeeded',createdAt:now-2000+n*10,busy:false,...extra});
       const conductors=Array.from({length:30},(_,i)=>conductor(i+1));

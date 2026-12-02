@@ -63,6 +63,8 @@ class SessionView:
     holds: str | None
     problems: tuple = ()
     coverage: dict = field(default_factory=dict)
+    # the registry number of its Conductor (its own for a program's Conductor), ``rules.conductor_number``; None unknown
+    conductor_n: int | None = None
 
 
 @dataclass(frozen=True)

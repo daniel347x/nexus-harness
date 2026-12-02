@@ -47,6 +47,30 @@ def test_the_journals_own_kinds_fold_through_the_same_step():
     assert [(s["sid"], s["to"]) for s in shape["support"]] == [("cc-h1", t + 5)]
 
 
+def test_a_legs_lane_is_its_sessions_stamped_line_first_then_its_sockets_title():
+    """§4 (M2's stamped line, MA): a seat.started naming the line its start stamped moves its leg to that line's lane,
+    in any order of arrival, the newest stamp winning; a lane left empty goes; an unstamped start moves nothing."""
+    t = 1_800_000_000.0
+    journal = [
+        {"id": 1, "at": t, "kind": "leg.changed", "program": "[ap:P]", "subject": "[ap:SOCK01]", "status": "dispatched",
+         "line": "build", "leg": 1},
+        {"id": 2, "at": t, "kind": "leg.changed", "program": "[ap:P]", "subject": "[ap:SOCK02]", "status": "dispatched",
+         "line": "audit", "leg": 1},
+        {"id": 3, "at": t + 1, "kind": "leg.changed", "program": "[ap:P]", "subject": "[ap:SOCK03]",
+         "status": "dispatched", "line": "audit", "leg": 2},
+        {"id": 4, "at": t + 2, "kind": "seat.started", "program": "[ap:P]", "session": "cc-w1", "subject": "SOCK01",
+         "line": "M2 the write side"},
+        {"id": 5, "at": t + 3, "kind": "seat.started", "program": "[ap:P]", "session": "cc-w2", "subject": "SOCK02"},
+        {"id": 6, "at": t + 4, "kind": "seat.started", "program": "[ap:P]", "session": "cc-w3", "subject": "SOCK01",
+         "line": "MA the shape view"},
+    ]
+    for order in (journal, list(reversed(journal))):
+        shape = fold.fold(order, as_of=t + 10)
+        assert [(lane["name"], [leg["socket"] for leg in lane["legs"]]) for lane in shape["lanes"]] == [
+            ("audit", ["SOCK02", "SOCK03"]), ("MA the shape view", ["SOCK01"])]
+        assert [s["sid"] for s in shape["lanes"][1]["legs"][0]["sessions"]] == ["cc-w1", "cc-w3"]
+
+
 def test_the_two_renderers_draw_the_shape():
     shape = fold.fold(EVENTS, as_of=SHAPE["as_of"])
     svg = render.svg(shape)

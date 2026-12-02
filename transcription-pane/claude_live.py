@@ -283,11 +283,12 @@ def canonical_uuid(value):
 #   kind=ast,
 #   comment=Pure host-summary display fields shared by live inventory and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
 # ]
-def host_row_fields(record) -> dict:
+def host_row_fields(record, placed=None) -> dict:
     """Project record-derived sidebar fields and the generation's actual public login from a host summary.
 
     Live augmentation belongs to ClaudeFacade. sessionLabel is retained where the
     inventory summary already sets it; sessions does not add it to its public rows.
+    ``placed``: Meta's answer for the lineage's program, Conductor number and parent (``ClaudeFacade._lineage``).
     """
     execution = record.get('execution_id')
     fields = {'uuid': record.get('native_uuid', execution[3:] if isinstance(execution, str) else None),
@@ -302,7 +303,7 @@ def host_row_fields(record) -> dict:
             fields['account'] = {'label': _label_of(account), 'epoch': _epoch_of(account.get('epoch')),
                                  'identity': _public_identity(account.get('identity')) or _public_identity(account)}
     fields['displayRole'], fields['roleSource'] = ClaudeFacade._display_role(record), 'host'
-    lineage = ClaudeFacade._lineage(record)
+    lineage = ClaudeFacade._lineage(record, placed)
     if lineage:
         fields['lineage'] = lineage
     if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
@@ -684,9 +685,13 @@ class ClaudeFacade:
     _host_methods = _operation_field('host_methods')
 
     def __init__(self, history, host_client=None, *, command_client=None,
-                 summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time):
+                 summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time,
+                 places=None):
         self.history = history
         self._operation = _OperationState()
+        # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
+        # server.main); None: the launch labels' own reading only.
+        self.places = places
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
@@ -1120,21 +1125,26 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot, and takes its number only from its stamped conductor_n. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record: the tree's three facts (program core, Conductor number, parent) are Meta's answer when the caller has one (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named); the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; without Meta the title prefix is only the fallback for a missing number. Display only.,
     # ]
     @staticmethod
-    def _lineage(record):
+    def _lineage(record, placed=None):
         """Where a host session sits in the sidebar's trees (display only): its program's tree, the freestanding
         quick-worker forest (a quick worker or helper started with no program: no `program` key), or None for any
         other session.
 
-        Every field comes from labels the oc_* scripts stamp at launch (immutable); a value of the wrong shape is
+        ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) decides the program, the
+        Conductor number and the parent when given. Without it every field comes from labels the oc_* scripts stamp at
+        launch (immutable), the parent by Meta's own rule (``rules.started_by``); a value of the wrong shape is
         dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped, and never
         for a Conductor fork, which sits beneath its base by its stamped conductor_n and conductor_id."""
+        from engine.meta.rules import session_of, started_by  # Meta's Claude adapter and its "who started it" rule
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         program = record.get('program') if isinstance(record.get('program'), str) else ''
+        if placed is not None:
+            program = placed.get('program') if isinstance(placed.get('program'), str) else ''
         found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
-        core = found.group(1) if found else labels.get('program_core')
+        core = found.group(1) if found else labels.get('program_core') if placed is None else None
         role = str(record.get('role') or '').lower()
         if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
             # Freestanding only when no program was given at all: a malformed one still drops out.
@@ -1152,15 +1162,21 @@ class ClaudeFacade:
         def number(value):
             return value if type(value) is int and 1 <= value <= 999 else None
 
-        n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        if n is None and title and core and not fork:
-            prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
-            if prefix and number(int(prefix.group(1))):
-                n, lineage['numberSource'] = int(prefix.group(1)), 'title'
+        if placed is not None:   # Meta's answer: its number and its parent, never a label's or a title's beside it
+            n, parent = number(placed.get('conductor_n')), placed.get('parent')
+        else:
+            n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
+            if n is None and title and core and not fork:
+                prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
+                if prefix and number(int(prefix.group(1))):
+                    n, lineage['numberSource'] = int(prefix.group(1)), 'title'
+            parent = started_by(session_of(record), labels.get('launched_by'))
         if n is not None:
             lineage['conductorN'] = n
         ident = r'(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
+        if isinstance(parent, str) and re.fullmatch(ident, parent):
+            lineage['parent'] = parent       # the tree's edge: who started it (§4), Meta's or by Meta's rule
         for key, values in (('conductorId', (labels.get('conductor_id'), record.get('owning_conductor'))),
                             ('parentSeat', (labels.get('parent_seat'), record.get('parent')))):
             value = next((v for v in values if isinstance(v, str) and re.fullmatch(ident, v)), None)
@@ -1181,6 +1197,16 @@ class ClaudeFacade:
         if title:
             lineage['title'] = title.strip()
         return lineage
+
+    def _placed(self, records):
+        """Meta's answers for these records, one batch ask an inventory (spec VXED27 §5 M13); {} without Meta or when
+        it cannot be read, so every lineage keeps its labels' reading."""
+        if self.places is None:
+            return {}
+        try:
+            return self.places([r.get('execution_id') for r in records if isinstance(r.get('execution_id'), str)]) or {}
+        except Exception:  # noqa: BLE001 — Meta unreadable: the labels' reading, never an empty tree
+            return {}
 
     def _inventory_record(self, record, successor=None, fields=None):
         """Snapshot the shared display fields plus the facade's existing live augmentation."""
@@ -1515,6 +1541,7 @@ class ClaudeFacade:
                     except ReaderError:
                         pass
                     records = [r for r in records if r.get('role') == role]
+                placed = self._placed(records)   # Meta's index, read once, outside the history lane
                 # These native display seams may read files, never the host. They use
                 # only the history lane, not the maps/control lock.
                 with self.history_lock:
@@ -1526,7 +1553,8 @@ class ClaudeFacade:
                             record['createdAt'] = self._record_created(record)
                         records.sort(key=lambda r: r['createdAt'], reverse=True)
                     successors = self._successors(records)
-                    records = [self._inventory_record(r, successors.get(r.get('execution_id')), host_row_fields(r))
+                    records = [self._inventory_record(r, successors.get(r.get('execution_id')),
+                                                      host_row_fields(r, placed.get(r.get('execution_id'))))
                                for r in records]
             except ReaderError as error:
                 if role is not None or storeRef == self.store_ref:

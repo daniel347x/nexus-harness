@@ -99,7 +99,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Reports keep their sibling button and existing owner. Recently finished remembers its Programs Pinned Favorites All choice, off-by-default Hide sealed, window and count through 100. The existing shared seal marker admits rows before the count limit, with one local line snapshot per tick reused for painting. No report painter server read store or poll here.,
+    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Reports keep their sibling button and existing owner. A pinned program card (phone tap, desktop Details) carries the program's shape (spec VXED27 §25 MA) through opcSidebar.programShape, drawn by program-shape.js with Meta's as-of time: read on the pin, then again from paint's repaint of that card only when the pinned item's own facts changed in that list read, one read in flight, its children replaced in place; never on the 1 s tick or a hover. Recently finished remembers its Programs Pinned Favorites All choice, off-by-default Hide sealed, window and count through 100. The existing shared seal marker admits rows before the count limit, with one local line snapshot per tick reused for painting. No report painter server read store or poll here.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -141,6 +141,7 @@
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
     let shown = null, items = new Map(), hover = null, hoverTimer = null, note = null, overGauge = false;
+    let shapeFor = null;                          // the pinned program card's shape section: {key, node} (loadShape)
     let liveItems = null;                         // insertion order is the displayed order, not a partially refilled read's order
     const absentSince = new Map();                // first live read missing a key; a return cancels it
     const KEY = Symbol('the gauges\' key');   // hover.key while the card shows the key's own words
@@ -439,11 +440,29 @@
           for (const wait of session.waits || []) parts.push(element(doc, 'div', wait, 'rs-card-wait'));
         }
       }
+      if (shapeFor && hover?.pinned && !hover.menu && shapeFor.key === item.key) parts.push(shapeFor.node);
       if (touch) {
         const view = element(doc, 'button', 'View session', 'rs-card-open'); view.type = 'button';
         view.onclick = () => activate(item.key); parts.push(view);
       } else parts.push(element(doc, 'div', 'Click: open ' + (item.opens || 'it') + ' in the Conversation pane', 'rs-card-foot'));
       renderCard(parts);
+    }
+    // A pinned program card's shape (spec VXED27 §25 MA): read once on the tap (or Details) through the sidebar's
+    // opcSidebar.programShape (the strip itself reads no server), drawn by program-shape.js; a hover never reads it, and
+    // closing the card forgets it, so the next tap reads it again. → whether a section was started.
+    function loadShape(item) {
+      const core = (item?.kind === 'full' || item?.kind === 'quick') ? /^\[ap:([A-Z0-9]{6})\]$/.exec(item.handle || '')?.[1] : null;
+      const read = sidebar()?.programShape;
+      if (!core || typeof read !== 'function' || !globalThis.opcProgramShape?.render) return false;   // an older frame: no section
+      const node = element(doc, 'div', 'Shape · loading…', 'rs-card-shape'), shown = () => shapeFor?.node === node;
+      shapeFor = {key: item.key, node};
+      let asked; try { asked = Promise.resolve(read(core)); } catch (error) { asked = Promise.reject(error); }
+      asked.then(shape => {
+        if (!shown()) return;
+        node.textContent = ''; node.replaceChildren(globalThis.opcProgramShape.render(doc, shape));
+        if (hover?.pinned && hover.key === item.key) place(hover.anchor);
+      }, error => { if (shown()) node.textContent = 'Shape · ' + (error?.message || 'unavailable'); });
+      return true;
     }
     function renderCard(nodes) {
       const menuKey = hover?.menu ? hover.key : null, sameMenu = menuKey && renderedMenuKey === menuKey;
@@ -517,7 +536,7 @@
     function hideCard() {
       timers.clearTimeout(hoverTimer);
       if (hover?.menu) parts.get(hover.anchor)?.menu.setAttribute('aria-expanded', 'false');
-      hover = null; overGauge = false; card.hidden = true;
+      hover = null; overGauge = false; card.hidden = true; shapeFor = null;
     }
     function pinCard(key, anchor, numbers = false) {
       if (hover?.pinned && !hover.menu && hover.key === key && overGauge === numbers) { hideCard(); return; }
@@ -525,6 +544,8 @@
       if (key === KEY) { hover = {key, anchor}; renderCard(gauges.keyCard()); card.hidden = false; place(anchor); }
       else showCard(key, anchor);
       if (hover) hover.pinned = true;
+      const item = hover && key !== KEY && !numbers ? items.get(key) || recentMap.get(key) : null;
+      if (item && loadShape(item)) { fillCard(item); place(anchor); }
     }
     function activate(key) {
       hideCard();

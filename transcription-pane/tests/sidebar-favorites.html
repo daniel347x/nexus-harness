@@ -29,8 +29,8 @@
         lineage:{program,kind:'conductor',conductorN:number,quickProgram:true,title:'🐝 Favorite path program'}});
       const c1=conductor(1,'FAV001',1),c2=conductor(2,'FAV001',2),c3=conductor(3,'FAV001',3),other=conductor(4,'OTHER1',1);
       const lead={id:'ses_favoritelead1',program:'FAV001',kind:'seat',quick:true,conductorN:1,title:'marked lead',createdAt:now-20,busy:false};
-      const helper={id:'ses_favoritehelp1',program:'FAV001',kind:'helper',parentSeat:lead.id,title:'marked helper',createdAt:now-15,busy:false};
-      const quiet={id:'ses_unmarkedhelp1',program:'FAV001',kind:'helper',parentSeat:lead.id,title:'unmarked helper',createdAt:now-14,busy:false};
+      const helper={parent:lead.id,id:'ses_favoritehelp1',program:'FAV001',kind:'helper',parentSeat:lead.id,title:'marked helper',createdAt:now-15,busy:false};
+      const quiet={parent:lead.id,id:'ses_unmarkedhelp1',program:'FAV001',kind:'helper',parentSeat:lead.id,title:'unmarked helper',createdAt:now-14,busy:false};
       const busy={id:'ses_busyunstarred',program:'FAV001',kind:'seat',quick:true,conductorN:3,title:'busy unstarred',createdAt:now-13,busy:true};
       const free={id:'ses_freestarred01',kind:'seat',quick:true,title:'free starred root',createdAt:now-12,busy:false};
       const child={uuid:U(1),parentUuid:U(1),agentId:'marked',sessionRef:'native-marked',source:'native',role:'subagent',description:'starred native child',

@@ -223,7 +223,7 @@
     const lead=seatRow(2,{program:'TREE01',kind:'seat',quick:true,conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick worker · Pane round 7: programs nested in the sidebar, role word first, OpenCode rows, adjustable sidebar width'});
     const selectedBefore=api.state.session,generationBefore=api.state.generation;
     api.state.inventory=[...api.state.inventory,conductor,lead];
-    api.state.oc={rows:[{id:'ses_glance0001',program:'TREE01',kind:'helper',quick:true,parentSeat:cc(2),conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick helper · [ap:HELP01]',busy:false,outcome:'succeeded',model:'openrouter/x/flash',cost:0.002,createdAt:2005}],status:'complete',error:null,stale:false};
+    api.state.oc={rows:[{parent:cc(2),id:'ses_glance0001',program:'TREE01',kind:'helper',quick:true,parentSeat:cc(2),conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick helper · [ap:HELP01]',busy:false,outcome:'succeeded',model:'openrouter/x/flash',cost:0.002,createdAt:2005}],status:'complete',error:null,stale:false};
     api.inventory();
     openSections();await sleep(20);
     // 3dabcd2 also closes every top-level tree on a fresh load: the fixture opens the program it inspects, as a

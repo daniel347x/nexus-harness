@@ -109,6 +109,12 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 .rs-progress-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rs-progress-age { flex: none; color: var(--dim); }
 .rs-card-progress { margin-top: 2px; }
+/* A pinned program card's shape (program-shape.js, spec VXED27 §25 MA): its own block under the card's facts; the SVG
+   takes the card's width and its text the card's colour. */
+.rs-card-shape { margin-top: 6px; padding-top: 4px; border-top: 1px dotted var(--line); min-width: min(420px, 80vw); }
+.rs-shape-head { color: var(--dim); }
+.rs-shape-svg { display: block; margin: 2px 0; }
+.rs-shape-note { color: var(--dim); white-space: normal; }
 /* ▾ Recently finished (running-strip.js paintRecent): under the running entries, past a dotted line, the programs and workers not
    running now within the window at its right; each a dashed box like a running entry, how long ago at its right. */
 /* Set well apart from the running entries, on a very mild red, so what is running and how many stays plain at a glance. */

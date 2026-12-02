@@ -7,8 +7,9 @@ Its facts are the shape's own words (the host redesign's sample, ``scripts/fixtu
 ``program.opened · program.promoted · decision.recorded · conductor.seated · leg.dispatched · leg.started ·
 leg.landed · support.started · support.ended``. A journal event (spec §7) is translated into them by ``facts_of``:
 ``leg.changed`` into a leg's dispatch, start or landing; ``seat.started`` into a leg's session when its socket is a
-leg, else a support session; ``seat.ended`` (gone or done) into a support session's end; ``conductor.seated`` as it
-is. Every other kind shapes nothing.
+leg (its stamped ``line``, when the start stamped one, moves the leg to that line's lane: §4, the stamp before the
+socket's title), else a support session; ``seat.ended`` (gone or done) into a support session's end;
+``conductor.seated`` as it is. Every other kind shapes nothing.
 """
 from __future__ import annotations
 
@@ -47,9 +48,12 @@ def facts_of(event: dict) -> list[dict]:
             return [{"t": t, "k": "leg.landed", "socket": socket, "status": status}]
         return []
     if k == "seat.started":
-        return [{"t": t, "k": "leg.started", "socket": _short(event.get("subject")), "sid": event.get("session"),
-                 "role": event.get("role"), "model": event.get("model"), "resumed": False,
-                 "by": event.get("by"), "parent": event.get("parent")}]
+        started = {"t": t, "k": "leg.started", "socket": _short(event.get("subject")), "sid": event.get("session"),
+                   "role": event.get("role"), "model": event.get("model"), "resumed": False,
+                   "by": event.get("by"), "parent": event.get("parent")}
+        if event.get("line"):              # the line its start stamped (§4: the stamp first, else the socket's title)
+            started["line"] = event["line"]
+        return [started]
     if k == "seat.ended" and event.get("phase") in ("gone", "done"):
         return [{"t": t, "k": "support.ended", "sid": event.get("session")}]
     return []
@@ -59,7 +63,7 @@ def facts_of(event: dict) -> list[dict]:
 #   id=engine-meta@fold,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A program's shape (spec VXED27 §8): every event translated into the shape's facts (facts_of: leg.changed, seat.started, seat.ended, conductor.seated, or the sample's own words), sorted by event time so arrival order never matters, folded by the one pure step into lanes of legs, tenures, support and markers, with shape_version 1; as_of is the read's time, unplaced what a record-derived source could not place.,
+#   comment=A program's shape (spec VXED27 §8): every event translated into the shape's facts (facts_of: leg.changed, seat.started, seat.ended, conductor.seated, or the sample's own words), sorted by event time so arrival order never matters, folded by the one pure step into lanes of legs (a leg's lane is the line its session's start stamped, carried on seat.started, else its socket's title: §4), tenures, support and markers, with shape_version 1; as_of is the read's time, unplaced what a record-derived source could not place.,
 # ]
 def fold(events, *, as_of: float | None = None, unplaced=None) -> dict:
     """The shape of a program from its events (diary lines, journal events or the sample's facts), in any order."""
@@ -113,6 +117,8 @@ def step(shape: dict, f: dict) -> dict:
         leg["status"] = "running"
         leg["sessions"].append({"sid": f.get("sid"), "role": f.get("role"), "model": f.get("model"),
                                 "resumed": f.get("resumed"), "by": f.get("by"), "from": t})
+        if f.get("line"):
+            _move(shape, leg, f["line"])
     elif k == "leg.landed":
         leg = legs.get(f.get("socket"))
         if leg is not None:
@@ -128,6 +134,25 @@ def step(shape: dict, f: dict) -> dict:
         shape["markers"].append({"kind": "decision", "at": t, "title": f.get("title"), "ref": f.get("ref")})
     shape["as_of"] = t
     return shape
+
+
+def _move(shape: dict, leg: dict, line: str) -> None:
+    """A leg onto the lane its session's stamped line names (§4: the stamp first), in dispatch order there; the lane it
+    leaves goes when it is left empty. The newest stamp folded last wins, as the facts are folded in time order."""
+    lanes = shape["_lanes"]
+    old = next((lane for lane in shape["lanes"] if any(g is leg for g in lane["legs"])), None)
+    if old is None or old["name"] == line:
+        return
+    old["legs"] = [g for g in old["legs"] if g is not leg]
+    if not old["legs"]:
+        shape["lanes"].remove(old)
+        lanes.pop(old["name"], None)
+    lane = lanes.get(line)
+    if lane is None:
+        lane = lanes[line] = {"name": line, "legs": []}
+        shape["lanes"].append(lane)
+    lane["legs"].append(leg)
+    lane["legs"].sort(key=lambda g: g.get("dispatched") or 0)
 
 
 def public(shape: dict) -> dict:

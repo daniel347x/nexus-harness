@@ -1001,13 +1001,16 @@ not a reservation registry for concurrent forced launches or completely deleted 
 (its newest Conductor's stored label; `[ap:CORE] · from
 Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by
 registry number (`-001`, `-002 · resumed` …) → the seats each one started (workers, lead seats, quick
-workers) → their helpers. Edges come only from the immutable launch labels (`ClaudeFacade._lineage`:
-program core, `conductor_n`/`registry_n`, `conductor_id`, a helper's `parent_seat`/`parent`), keyed on
-(program core, Conductor number); the helper → lead edge is the only one by session id. The
-`[ap:CORE]-NNN` title prefix is read only when no number was stamped; an older oc_quick worker with
-no number (started before its Conductor) belongs to row 001. **A session whose parent is not listed
-sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
-wrong parent.**
+workers) → their helpers. The tree nests by three facts each row carries, Meta's answers (engine unit 2 §5 M13:
+`oc_meta.places`, one batch read of Meta's index per inventory read): its **program**, its **Conductor number** (a
+Conductor's own registry tenure, else the number its start stamped, else its stamped Conductor's tenure) and its
+**parent** (who started it: a helper's lead, an OpenCode child's parent, else the Conductor its start named). A session
+Meta's index does not hold yet (the keeper's next pass, about five seconds), and every 📦 History row, reads the same three
+from its immutable launch labels by Meta's rules (`ClaudeFacade._lineage`, `opencode_row`; the `[ap:CORE]-NNN` title prefix
+only when no number was stamped). A row sits under its parent when that is listed, else under its Conductor's slot by
+number; with neither it sits at the program's level, noted *Conductor number not recorded*, never placed by a guess (the
+old 120-second rule that put an unnumbered oc_quick worker under row 001 is gone). **A session whose parent is not
+listed sits one level higher with a dim "started by …, not listed" note: never hidden, never under the wrong parent.**
 
 **Full program names:** program headers use the newest Conductor's stored session label directly, without
 a Workflowy lookup, name cache or delayed enrichment. The launcher stores the full program name; the pane
@@ -1543,6 +1546,10 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   favorite. `&fresh=1` requests the bounded single-card heal and adds `fresh_status` (`checked`
   or `unavailable`); failure keeps the last local card. Same `/m` origin policy, including
   loopback callers without Origin; no CORS preflight.
+- `GET /api/program-shape?program=CORE` — one program's shape for a pinned Running card (engine unit 2 §25 MA): Meta's
+  `program(p, shape=True).shape` (lines → legs, Conductor tenures, support, markers, `shape_version`), read-only from Meta's
+  index (`program_shape.py`); 400 a bad core, 404 no such program, 413 past 1 MiB (never cropped), 503 Meta unreadable.
+  Same origin, GET only, no CORS preflight; asked once per pinned card, never polled.
 - `GET /api/program-cards/progress?cores=A,B,…` — the Running strip's progress lines and report items, from local cards
   only: `{schemaVersion:1, as_of, progress:{CORE:{text,at,by}}, reports:{CORE:[items]}}`; each map omits a missing part. A core with no card or no progress is
   absent, an empty `cores` is an empty map. At most 64 cores, an optional `[ap:]` prefix; a bad core or any
@@ -2483,6 +2490,12 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   `GET /api/program-cards/progress?cores=…` (`sessions.js` `loadProgramProgress`), asked on the sidebar's ten-second clock
   only while the strip has read this list within fifteen seconds and only for the active programs; a pane server without
   the route answers 404 and is asked again in five minutes. Nothing computes or interpolates it.
+- **A program's shape, in its pinned card** (a tap on `/m`, **Details** on the desktop; never a hover): its lines as rows,
+  each leg a bar coloured by its status (done green, continues blue, partial orange, failed red, superseded grey, running
+  violet, dispatched light grey), its Conductors' tenures as dashed ticks, a time axis in local time, and one line naming
+  what is open now; hover or long-press a bar for its leg, socket, status and times. `static/program-shape.js` draws it by
+  hand as SVG (no library) from `GET /api/program-shape`, which the sessions frame reads once per pin
+  (`opcSidebar.programShape`): the strip itself still reads no server, and closing the card forgets it.
 - **▾ Recently finished, under the entries past a dotted line:** full and quick programs and freestanding quick workers,
   forks and forklifts, with nothing busy or waiting now, last active within the window chosen at its right (1 h, 3 h, 6 h, **1 d**
   default, 3 d; remembered, `pane_running_recent_range`), newest last activity first, as many as the *show* choice left of the window (1, 3, **5** default, 10, 30, 50, 100; remembered,
