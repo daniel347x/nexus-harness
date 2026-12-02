@@ -90,25 +90,29 @@ def worker_card(**kw) -> dict:
 
 
 def earlier_engine(store: Store, sockets=(STOP, DONE, LIVE)) -> Store:
-    """Meta's index as the earlier engine left it on the live store: schema 2 (no ``noted``); the program's row; its
-    legs as that step wrote them from the root's listing before the listing named nodes (node NULL, the status the
-    title said then, no marker or pointer); the running leg's worker; and every feed read (coverage ok)."""
+    """Meta's index as the earlier engine left it on the live store, written through Meta's own index writers (no
+    file outside Meta names its tables: guard §9): schema 2 (no ``noted``); the program's row; its legs as that step
+    wrote them from the root's listing before the listing named nodes (node NULL, the status the title said then, no
+    marker or pointer), by that engine's ``put_leg`` (its columns had no ``noted``); the running leg's worker; and every
+    feed read (coverage ok)."""
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:2])
     session = {**_claude_row(worker_card()), "program": PROG, "place": "PROGRAM", "tracked": 1, "problems": [],
                "conductor": None, "updated_at": T0 - 5}
-    with store.write("meta") as tx:
-        tx.execute("INSERT INTO meta_programs(handle, core, root_id, name, kind, registry, read_at, version, "
-                   "updated_at) VALUES (?,?,?,?,?,?,?,?,?)", (PROG, "KAGHVA", ROOT, "PROGRAM · Inbox and allocator → "
-                                                              "one engine", "full", json.dumps(REGISTRY), T0 - DAY,
-                                                              7, T0 - DAY))
-        for s in sockets:
-            tx.execute("INSERT INTO meta_legs(socket, program, line, leg, title, status, heading, result, "
-                       "dispatched_at, started_at, landed_at, worker, read_at, node, marker, human) VALUES "
-                       "(?,?,?,?,?,'dispatched',NULL,NULL,?,NULL,NULL,NULL,?,NULL,NULL,NULL)",
-                       (s, PROG, None, None, THEN.get(s, f"DISPATCHED · {s}"), born(s, sockets), born(s, sockets)))
-        index.put_sessions(tx, [session])
-        for feed in ("claude", "opencode", "workflowy"):
-            tx.execute("INSERT INTO meta_cursors(feed, cursor, at, state) VALUES (?,?,?,'ok')", (feed, None, T0 - 5))
+    columns, index.LEG_COLUMNS = index.LEG_COLUMNS, tuple(c for c in index.LEG_COLUMNS if c != "noted")
+    try:
+        with store.write("meta") as tx:
+            index.put_program(tx, {"handle": PROG, "core": "KAGHVA", "root_id": ROOT, "kind": "full",
+                                   "name": "PROGRAM · Inbox and allocator → one engine", "registry": REGISTRY,
+                                   "read_at": T0 - DAY, "version": 7, "updated_at": T0 - DAY})
+            for s in sockets:
+                index.put_leg(tx, {"socket": s, "program": PROG, "title": THEN.get(s, f"DISPATCHED · {s}"),
+                                   "status": "dispatched", "dispatched_at": born(s, sockets),
+                                   "read_at": born(s, sockets)})
+            index.put_sessions(tx, [session])
+            for feed in ("claude", "opencode", "workflowy"):
+                index.set_cursor(tx, feed, None, now=T0 - 5)
+    finally:
+        index.LEG_COLUMNS = columns
     return store
 
 
@@ -196,22 +200,24 @@ def test_a_fresh_read_takes_each_open_legs_status_from_its_note_and_writes_nothi
     view = meta.program(PROG, fresh=True)
     assert running(view) == [LIVE] and "legs" not in view.coverage
     assert statuses(view) == {STOP: "done", DONE: "done", LIVE: "running"}
-    rows = {r["socket"]: dict(r) for r in meta.store.read("SELECT * FROM meta_legs")}
+    rows = {r["socket"]: r for r in index.legs(meta.store, PROG)}
     assert all(r["status"] == "dispatched" and r["node"] is None for r in rows.values()) and "noted" not in rows[STOP]
     assert meta.store.read("SELECT version FROM engine_schema WHERE name=?", (index.SCHEMA_NAME,))[0]["version"] == 2
 
 
 def test_the_audits_old_row_probe_is_rehydrated_by_the_fresh_read():
-    """The end audit's own probe ([ap:XDU22U], test_existing_leg_without_node_is_rehydrated_from_current_records),
-    verbatim but for its name: a node-less dispatched leg, its Result supplied through the records adapter."""
+    """The end audit's own probe ([ap:XDU22U], test_existing_leg_without_node_is_rehydrated_from_current_records), as
+    it ran but for its name and one line: a node-less dispatched leg (written back through Meta's ``put_leg``, where the
+    probe ran SQL against the table itself), its Result supplied through the records adapter."""
     from test_engine_meta import C1, P as MP, build
     socket = "[ap:SOCK01]"
     child = {"id": "socket-uuid", "name": f"{socket} RESULT · Demo · build · Leg 1 · done #prog-result"}
     meta, f, clock = build(children=[child])
     f["claude"].put(card(C1))
     meta.step(clock["now"])
+    row = index.leg(meta.store, socket)
     with meta.store.write("meta") as tx:
-        tx.execute("UPDATE meta_legs SET node=NULL, status='dispatched' WHERE socket=?", (socket,))
+        index.put_leg(tx, {**row, "node": None, "status": "dispatched"})
     f["records"].sockets[socket] = {"id": "socket-uuid", "name": child["name"], "note": "## Result\nDone."}
     view = meta.program(MP, fresh=True)
     assert not any(leg.socket == socket for leg in view.running), view.running
