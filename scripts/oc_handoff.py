@@ -35,7 +35,11 @@ async def run(args, *, runtime=None):
         return await operation(args.program, request, runtime=owner)
     if runtime is not None:
         return await carry(runtime)
-    from oc_view import Workflowy
+    # SealClient is the existing oc_common.WorkflowyHTTP client: fresh connection per request
+    # and no SDK SSE cap, so the complete archive-inclusive inventory reads above the 16 MiB
+    # reply limit and the client survives idle gaps across the self-resume subprocess
+    # (the oc_archive_daily.daily and oc_view_run.owner precedents).
+    from oc_seal import SealClient as Workflowy
     async with Workflowy() as wf:
         return await carry(BookkeepingRuntime(wf))
 
