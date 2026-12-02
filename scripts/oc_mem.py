@@ -450,7 +450,7 @@ def cmd_selftest(args, cfg):
                 with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
                     code = fn(claim_args, cfg)
                 detail = buffer.getvalue().strip()
-                ok = code == 1 and any(word in detail.lower() for word in ("quot", "verify", "verif"))
+                ok = code == 1 and not quote.check(changed, args.store.doc_text(candidate["doc_key"]))
         print(f"{'PASS' if ok else 'FAIL'} · changed quotation claim dry-run refused · {detail}")
         passed &= ok
         contaminated = []

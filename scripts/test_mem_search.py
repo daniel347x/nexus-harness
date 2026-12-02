@@ -241,3 +241,21 @@ def test_program_bar_passes_yaml_text_and_preserves_default(tmp_path, monkeypatc
     assert search.program_bar({"nexus_data": str(nexus)}, "[ap:TEST]") == [1]
     assert search.program_bar({"nexus_data": str(nexus)}, "[ap:OTHER]") == [1, 2]
     assert search.program_bar({"nexus_data": str(tmp_path / "absent")}, "[ap:TEST]") == [1, 2]
+
+
+def test_selftest_bad_claim_uses_exit_code_not_error_wording(db, tmp_path, monkeypatch, capsys):
+    from memory import l1_history, quote
+    add(db, "h:original#turn", "These are the original words of this turn.")
+    monkeypatch.setattr(l1_history, "day_check", lambda day: {
+        "day": day, "user_turns": 0, "kept": 0, "dropped": {}, "heads": [], "failures": [], "passed": True})
+    monkeypatch.setattr(quote, "find", lambda *a, **k: quote.QuoteResult(False))
+    monkeypatch.setattr(search, "search", lambda *a, **k: search.Answer(
+        levels={str(n): [] for n in range(1, 7)}, footer={"meaning": False}))
+    def refuse(args, cfg):
+        assert args.dry_run
+        print("The caller category cannot write claims.")
+        return 1
+    monkeypatch.setattr(oc_mem, "lazy", lambda *a: refuse)
+    args = SimpleNamespace(store=db, l1_day=None, json=False)
+    oc_mem.cmd_selftest(args, {"cache_dir": str(tmp_path / "cache")})
+    assert "PASS · changed quotation claim dry-run refused" in capsys.readouterr().out
