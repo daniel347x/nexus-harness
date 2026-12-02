@@ -713,6 +713,161 @@ test('U41 P1 · a newer OpenCode validation supersedes a rejection under the sam
   assert.equal(f.api.state.pendingTarget, null);
 });
 
+// T43 keeps the repaired validation controls and drives the real query-only launch journal.
+test('U41 P1 · ignored bridge calls do not supersede the current OpenCode validation', async t => {
+  const A = u41OpenCodeTarget(), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 2), true);
+  const held = f.hold(request => u41OpenCodeRead(request, A));
+  const flight = u41Outcome(f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision, () => true));
+  await held.entered;
+  const choice = f.api.state.pendingTarget, epoch = f.api.state.choiceEpoch;
+  const controller = f.api.state.targetValidationAbort;
+  const before = u41TargetSnapshot(f), requests = f.requests.length, storage = [...f.storage];
+  assert.equal(f.intent(A, 1), false);
+  assert.equal(f.intent(null, 1), false);
+  assert.equal(f.intent(null, 2, 'another-frame'), false);
+  assert.equal(f.ctx.opcTargetIntent({clientId:'u41-frame', selectionRevision:3,
+    target:{backend:'opencode', sessionId:'not a session'}}), false);
+  assert.equal(f.api.state.choiceEpoch, epoch);
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+  assert.deepEqual([...f.storage], storage);
+  assert.equal(f.requests.length, requests);
+  held.release();
+  assert.ok((await flight).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A));
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.api.state.targetRevision, before.revision + 1);
+});
+
+test('U41 P1 · a displaced Claude validation cannot abort the chosen OpenCode validation at entry', async t => {
+  const A = U41.manager('A', 410), B = u41OpenCodeTarget();
+  const f = U41.editor(t, {records:[A, B]});
+  assert.equal(f.intent(B, 2), true);
+  const held = f.hold(request => u41OpenCodeRead(request, B));
+  const chosen = u41Outcome(f.api.acceptOpenCodeManager(B.sessionId, f.api.state.targetRevision, () => true));
+  await held.entered;
+  const choice = f.api.state.pendingTarget, controller = f.api.state.targetValidationAbort;
+  const before = u41TargetSnapshot(f), requests = f.requests.length;
+  const rejected = await u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision - 1, () => true));
+  assert.equal(rejected.error?.superseded, true, 'Choice ownership wins before the revision check');
+  assert.equal(rejected.error.message, 'a newer Manager choice won; not applied');
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(f.requests.length, requests);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+  held.release();
+  assert.ok((await chosen).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(B));
+});
+
+async function u41OpenCodeLaunchFixture(t, opening = null) {
+  const A = {...u41OpenCodeTarget(), sessionId:'ses_' + 'a'.repeat(12) + 'X'.repeat(14)};
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[A, B]});
+  f.storage.set(f.api.K.backend, 'claude');
+  await f.api.initializeTargetState();
+  f.box.value = '  Do not send these words to the older launch 雪.  ';
+  const api = f.api.openCodeManagerApi(), operationId = '11111111-2222-4333-8444-555555555555';
+  const record = api.save({
+    operationId, kind:'launch', nativeId:A.sessionId, phase:'observed', createdAt:Date.now(),
+    launchSelection:f.storage.get(f.api.K.managerTarget) ?? null,
+    launchRevision:f.api.state.targetRevision, launchPage:f.api.state.pageEpoch,
+    ...(opening === null ? {} : {opening}),
+    intent:{schemaVersion:1, backend:'opencode', operationId, kind:'launch',
+      name:A.title, agent:'manager', model:{providerID:'openai', id:'fixture-model'}},
+    receipt:{schemaVersion:1, backend:'opencode', operationId, kind:'launch',
+      nativeId:A.sessionId, intentRef:operationId, state:'accepted', acknowledged:false},
+  });
+  assert.equal(api.acknowledged(record), false);
+  const receipt = {schemaVersion:1, backend:'opencode', operationId, kind:'launch',
+    nativeId:A.sessionId, intent:U41.copy(record.intent), state:'created', acknowledged:true};
+  return {A, B, f, api, record, receipt};
+}
+
+test('U41 P1 · an OpenCode launch adoption begun before a choice stays discarded after its withdrawal', async t => {
+  const {A, B, f, api, record, receipt} = await u41OpenCodeLaunchFixture(t);
+  const held = f.hold(request => request.path === '/api/opencode/receipt' &&
+    request.query.operationId === record.operationId);
+  const adoption = f.api.adoptOpenCodeLaunch();
+  await held.entered;
+  assert.equal(f.intent(B, 2), true);
+  assert.equal(f.intent(null, 2), true);
+  const before = u41TargetSnapshot(f);
+  assert.equal(before.authority, null);
+  held.release(U41.response(receipt));
+  await adoption;
+  const after = u41TargetSnapshot(f);
+  await f.api.adoptOpenCodeLaunch();
+  const afterPoll = u41TargetSnapshot(f), settled = api.entries('launch')[0];
+  const browses = f.messages.map(message => message.data)
+    .filter(message => message.type === 'browse-opencode' && message.sessionId === A.sessionId);
+  t.diagnostic(JSON.stringify({before, after, afterPoll, browses, launch:U41.copy(settled)}));
+  assert.deepEqual(after, before,
+    'The older launch receipt must not restore authority or replace the failed newer choice');
+  assert.deepEqual(afterPoll, before, 'A later poll must not adopt the discarded launch');
+  assert.deepEqual(browses, []);
+  assert.equal(settled.adopted, true);
+  assert.equal(typeof settled.notSelected, 'string');
+  assert.ok(settled.notSelected.trim());
+});
+
+// One-shot inert route answers let the real opening Send prepare and execute its own journal.
+// The existing fixture records both requests; no Send, validation or adoption body is replaced.
+function u41OpeningSendReplies(f) {
+  const prepared = new Map();
+  const intent = f.hold(request => request.path === '/api/opencode/intent');
+  intent.entered.then(request => {
+    const body = request.body;
+    const data = {schemaVersion:1, backend:'opencode', operationId:body.operationId,
+      kind:body.kind, intent:U41.copy(body), nativeId:'msg_' + 'a'.repeat(12) + 'X'.repeat(14),
+      state:'prepared', acknowledged:false};
+    prepared.set(body.operationId, data);
+    intent.release(U41.response(data));
+  });
+  const send = f.hold(request => request.path === '/api/opencode/send');
+  send.entered.then(request => {
+    send.release(U41.response({...prepared.get(request.body.operationId),
+      state:'delivered', acknowledged:true}));
+  });
+  return prepared;
+}
+
+test('U41 P1 · an OpenCode launch opening never reaches A after a newer choice', async t => {
+  const opening = '  Saved launch opening 雪\nAn exact second paragraph Ω.  ';
+  const {A, B, f, api, record, receipt} = await u41OpenCodeLaunchFixture(t, opening);
+  const words = f.box.value, prepared = u41OpeningSendReplies(f);
+  const held = f.hold(request => request.path === '/api/opencode/receipt' &&
+    request.query.operationId === record.operationId);
+  const adoption = f.api.adoptOpenCodeLaunch();
+  await held.entered;
+  assert.equal(f.intent(B, 2), true);
+  assert.equal(f.intent(null, 2), true);
+  const before = u41TargetSnapshot(f);
+  held.release(U41.response(receipt));
+  await adoption;
+  await U41.drain();
+  await f.api.adoptOpenCodeLaunch();
+  await U41.drain();
+  const sentToA = f.requests.filter(request => request.path === '/api/opencode/send')
+    .map(request => prepared.get(request.body.operationId)?.intent)
+    .filter(intent => intent?.target.sessionId === A.sessionId && intent.original === opening);
+  const after = u41TargetSnapshot(f), settled = api.entries('launch')[0];
+  const returnedOpening = f.el('claude-new-sub-text').value;
+  t.diagnostic(JSON.stringify({before, after, sentToA, returnedOpening, launch:U41.copy(settled)}));
+  assert.deepEqual(sentToA, [], 'The older launch opening must never be sent to A after B’s choice');
+  assert.equal(returnedOpening, opening, 'The existing openingNotSent path hands back every opening byte');
+  assert.equal(f.box.value, words, 'Returning the opening never overwrites the main draft');
+  assert.equal(after.authority, null);
+  assert.equal(after.revision, before.revision);
+  assert.equal(after.nativeStatus, before.nativeStatus);
+  assert.equal(settled.adopted, true);
+  assert.equal(typeof settled.notSelected, 'string');
+  assert.ok(settled.notSelected.trim());
+});
+
 // P3.1: the editor's one start-up presence answers a hello that was posted before any editor listened.
 test('U41 P3 · cold_editor_answers_early_hello',async()=>{
   const f=fixture({programs:[managerRow(SID)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});

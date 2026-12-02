@@ -520,6 +520,180 @@ test('U41 P1 · a same-Manager choice ends an earlier reselect read quietly', as
     'The superseded reselect must not call blockClaudeTarget to start another inventory read');
 });
 
+// T43 carries the repaired P1 fence through early reads and the real launch adoption owner.
+const u41EarlyClaudeRead = (phase, A) => request => phase === 'inventory' ?
+  request.path === '/api/claude/sessions' :
+  request.path === '/api/claude/target' && request.query.sessionRef === A.sessionRef;
+
+test('U41 P1 · withdrawal cannot revive earlier Claude recovery or reselect reads', async t => {
+  for (const owner of ['recoverClaudeTarget', 'reselectCurrentManager']) {
+    for (const phase of ['inventory', 'authority']) {
+      for (const completion of ['resolve', 'reject']) {
+        await t.test('U41 P1 · ' + owner + ' ' + phase + ' ' + completion, async child => {
+          const {A, f} = await u41ReselectFixture(child);
+          f.box.value = '  Keep these words through the newer choice 雪.  ';
+          const held = f.hold(u41EarlyClaudeRead(phase, A));
+          const flight = f.api[owner]();
+          await held.entered;
+          assert.equal(f.intent(A, 2), true);
+          assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A),
+            'The same-Manager choice keeps authority');
+          assert.equal(f.intent(null, 2), true);
+          const before = u41TargetSnapshot(f), reads = f.requests.length;
+          if (completion === 'resolve') held.release();
+          else held.reject(Error('The displaced early read failed after withdrawal'));
+          await flight;
+          assert.deepEqual(u41TargetSnapshot(f), before);
+          assert.equal(f.requests.length, reads, 'No later authority or blocking read starts');
+        });
+      }
+    }
+  }
+});
+
+test('U41 P1 · an uninterrupted Claude recovery or reselect still publishes', async t => {
+  for (const owner of ['recoverClaudeTarget', 'reselectCurrentManager']) {
+    await t.test('U41 P1 · uninterrupted ' + owner, async child => {
+      const {A, f} = await u41ReselectFixture(child), revision = f.api.state.targetRevision;
+      f.box.value = '  Keep these words through the newer choice 雪.  ';
+      await f.api[owner]();
+      assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A));
+      assert.equal(f.api.state.targetRevision, revision + 1);
+      assert.equal(f.api.state.claudeTargetError, null);
+      assert.equal(f.box.value, '  Keep these words through the newer choice 雪.  ');
+    });
+  }
+});
+
+test('U41 P1 · ignored bridge calls do not supersede the current Claude validation', async t => {
+  const A = U41.manager('A', 410), f = U41.editor(t, {records:[A]});
+  assert.equal(f.intent(A, 2), true);
+  const held = f.hold(request => u41TargetRead(request, A));
+  const flight = u41Outcome(f.api.acceptClaudeTarget(A.targetRef, f.api.state.targetRevision, () => true));
+  await held.entered;
+  const choice = f.api.state.pendingTarget, epoch = f.api.state.choiceEpoch;
+  const controller = f.api.state.targetValidationAbort;
+  const before = u41TargetSnapshot(f), requests = f.requests.length, storage = [...f.storage];
+  assert.equal(f.intent(A, 1), false);
+  assert.equal(f.intent(null, 1), false);
+  assert.equal(f.intent(null, 2, 'another-frame'), false);
+  assert.equal(f.ctx.opcTargetIntent({clientId:'u41-frame', selectionRevision:3,
+    target:{backend:'opencode', sessionId:'not a session'}}), false);
+  assert.equal(f.api.state.choiceEpoch, epoch);
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+  assert.deepEqual([...f.storage], storage);
+  assert.equal(f.requests.length, requests);
+  held.release();
+  assert.ok((await flight).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(A));
+  assert.equal(f.api.state.pendingTarget, null);
+  assert.equal(f.api.state.targetRevision, before.revision + 1);
+});
+
+test('U41 P1 · a displaced OpenCode validation cannot abort the chosen Claude validation at entry', async t => {
+  const A = {backend:'opencode', sessionId:'ses_piececheckA01',
+    witness:'a'.repeat(64), title:'Manager-Session-410'};
+  const B = U41.manager('B', 411), f = U41.editor(t, {records:[A, B]});
+  assert.equal(f.intent(B, 2), true);
+  const held = f.hold(request => u41TargetRead(request, B));
+  const chosen = u41Outcome(f.api.acceptClaudeTarget(B.targetRef, f.api.state.targetRevision, () => true));
+  await held.entered;
+  const choice = f.api.state.pendingTarget, controller = f.api.state.targetValidationAbort;
+  const before = u41TargetSnapshot(f), requests = f.requests.length;
+  const rejected = await u41Outcome(f.api.acceptOpenCodeManager(A.sessionId, f.api.state.targetRevision - 1, () => true));
+  assert.equal(rejected.error?.superseded, true, 'Choice ownership wins before the revision check');
+  assert.equal(rejected.error.message, 'a newer Manager choice won; not applied');
+  assert.equal(f.api.state.pendingTarget, choice);
+  assert.equal(f.api.state.targetValidationAbort, controller);
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(f.requests.length, requests);
+  assert.deepEqual(u41TargetSnapshot(f), before);
+  held.release();
+  assert.ok((await chosen).value);
+  assert.deepEqual(u41TargetSnapshot(f).authority, U41.intentOf(B));
+});
+
+async function u41ClaudeLaunchFixture(t, opening = null) {
+  const A = U41.manager('A', 410), B = U41.manager('B', 411);
+  const f = U41.editor(t, {records:[A, B]});
+  f.storage.set(f.api.K.backend, 'claude');
+  f.storage.set(f.api.K.claudeLaunch, JSON.stringify({
+    uuid:A.uuid, name:A.title, phase:'waiting', started:Date.now(),
+    ...(opening === null ? {} : {opening}),
+  }));
+  await f.api.initializeTargetState();
+  assert.equal(f.api.state.claudeLaunch.uuid, A.uuid);
+  f.box.value = '  Do not send these words to the older launch 雪.  ';
+  return {A, B, f};
+}
+
+test('U41 P1 · a Claude launch adoption begun before a choice stays discarded after its withdrawal', async t => {
+  for (const phase of ['inventory', 'authority']) {
+    await t.test('U41 P1 · Claude launch held at ' + phase, async child => {
+      const {A, B, f} = await u41ClaudeLaunchFixture(child);
+      const held = f.hold(u41EarlyClaudeRead(phase, A));
+      const adoption = f.api.adoptLaunchedManager();
+      await held.entered;
+      assert.equal(f.intent(B, 2), true);
+      assert.equal(f.intent(null, 2), true);
+      const before = u41TargetSnapshot(f);
+      assert.equal(before.authority, null);
+      held.release();
+      await adoption;
+      const after = u41TargetSnapshot(f);
+      // Exercise the next poll before making the oracle assertions, even on the unfixed product.
+      await f.api.adoptLaunchedManager();
+      const afterPoll = u41TargetSnapshot(f);
+      const browses = f.messages.map(message => message.data)
+        .filter(message => message.type === 'browse-session' && message.uuid === A.uuid);
+      child.diagnostic(JSON.stringify({phase, before, after, afterPoll, browses,
+        launch:f.api.state.claudeLaunch, savedLaunch:f.storage.get(f.api.K.claudeLaunch) ?? null}));
+      assert.deepEqual(after, before,
+        'The older launch must not restore authority or replace the failed newer choice');
+      assert.deepEqual(afterPoll, before, 'A later poll must not adopt the discarded launch');
+      assert.deepEqual(browses, []);
+      assert.equal(f.api.state.claudeLaunch, null);
+      assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+    });
+  }
+});
+
+test('U41 P1 · a Claude launch opening never reaches A after a newer choice', async t => {
+  for (const phase of ['inventory', 'authority']) {
+    await t.test('U41 P1 · Claude opening held at ' + phase, async child => {
+      const opening = '  Saved launch opening 雪\nAn exact second paragraph Ω.  ';
+      const {A, B, f} = await u41ClaudeLaunchFixture(child, opening);
+      const words = f.box.value, held = f.hold(u41EarlyClaudeRead(phase, A));
+      const adoption = f.api.adoptLaunchedManager();
+      await held.entered;
+      assert.equal(f.intent(B, 2), true);
+      assert.equal(f.intent(null, 2), true);
+      const before = u41TargetSnapshot(f);
+      held.release();
+      await adoption;
+      await U41.drain();
+      await f.api.adoptLaunchedManager();
+      await U41.drain();
+      const sentToA = f.requests.filter(request => request.path === '/api/claude/send' &&
+        request.body.executionId === A.executionId && request.body.original === opening);
+      const after = u41TargetSnapshot(f), returnedOpening = f.el('claude-new-sub-text').value;
+      child.diagnostic(JSON.stringify({phase, before, after, sentToA,
+        returnedOpening, launch:f.api.state.claudeLaunch}));
+      assert.deepEqual(sentToA, [], 'The older launch opening must never be sent to A after B’s choice');
+      assert.equal(returnedOpening, opening, 'The existing openingNotSent path hands back every opening byte');
+      assert.equal(f.box.value, words, 'Returning the opening never overwrites the main draft');
+      assert.equal(after.authority, null);
+      assert.equal(after.revision, before.revision);
+      assert.equal(after.nativeStatus, before.nativeStatus);
+      assert.equal(f.api.state.claudeLaunch, null);
+      assert.equal(f.storage.has(f.api.K.claudeLaunch), false);
+    });
+  }
+});
+
 test('U41 P2 · a target from an older choice after a newer press is refused as superseded', async t => {
   const A = U41.manager('A', 410), B = U41.manager('B', 411);
   const f = U41.editor(t, {records:[A, B]});
