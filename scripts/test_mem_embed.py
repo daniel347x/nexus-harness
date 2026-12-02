@@ -243,6 +243,54 @@ def test_http_errors_are_sanitized_and_input_400_detected(status):
     assert delays == ([] if status == 400 else [5, 20, 60])
 
 
+def test_token_limit_error_is_classified_without_exposing_provider_body():
+    def fail(req, timeout):
+        raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(
+            json.dumps({"error": "maximum token count exceeded " + SENTINEL}).encode()))
+    with pytest.raises(embed.EmbeddingError) as caught:
+        http_client(fail).embed([["a"]])
+    assert caught.value.request_too_large
+    assert str(caught.value) == "400" and SENTINEL not in str(caught.value)
+
+
+def test_token_limit_repacking_keeps_context_order_targets_and_usage(db, cfg, monkeypatch):
+    first = add(db, key="h:first")
+    second = add(db, key="h:second", ts=2)
+    class Limited(FakeClient):
+        def embed(self, pages, **kwargs):
+            if pages[0][0].startswith("A synthetic"):
+                return super().embed(pages, **kwargs)
+            if len(pages) > 1 or any(len(p) > 2 for p in pages):
+                raise embed.EmbeddingError("400", status=400, request_too_large=True)
+            return super().embed(pages, **kwargs)
+    client = Limited()
+    monkeypatch.setattr(embed, "make_client", lambda *a: client)
+    result = embed.embed_pending(args(db), cfg)
+    assert result["exit_code"] == 0 and result["failed_requests"] == 0
+    assert result["chunks"] == 4 and result["remaining_selected"] == 0
+    assert result["split_requests"] == 3
+    assert all(page[0] == "Opening context" for call in client.calls[1:] for page in call[0])
+    sent = [text for call in client.calls[1:] for page in call[0] for text in page
+            if text != "Opening context"]
+    assert sent == [r["text"] for rows in (second, first) for r in rows if r["retrievable"]]
+    assert result["tokens"] == sum(embed.estimated_tokens(t)
+        for call in client.calls for page in call[0] for t in page)
+    assert result["dollars"] == pytest.approx(len(client.calls) * 0.0001)
+
+
+def test_unsplittable_token_limit_stays_pending(db, cfg, monkeypatch):
+    add(db, texts=[{"text": "One source item", "class": "said"}])
+    class Limited(FakeClient):
+        def embed(self, pages, **kwargs):
+            if pages[0][0].startswith("A synthetic"):
+                return super().embed(pages, **kwargs)
+            raise embed.EmbeddingError("400", status=400, request_too_large=True)
+    monkeypatch.setattr(embed, "make_client", lambda *a: Limited())
+    result = embed.embed_pending(args(db), cfg)
+    assert result["exit_code"] == 1 and result["remaining_selected"] == 1
+    assert result["failed_requests"] == 1
+
+
 def test_arbitrary_exception_and_missing_credential_are_sanitized():
     def fail(*a, **k):
         raise RuntimeError(SENTINEL)

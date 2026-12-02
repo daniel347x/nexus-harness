@@ -8,6 +8,7 @@ Provider response bodies, credentials and exception messages never enter results
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import deque
 from dataclasses import dataclass, field
 import json
 import math
@@ -38,10 +39,11 @@ ESTIMATED_DOLLARS_PER_MILLION_TOKENS = 0.12
 class EmbeddingError(Exception):
     """Only fixed descriptions, HTTP status codes and type names are retained."""
 
-    def __init__(self, reason: str, *, status=None, input_rejected=False):
+    def __init__(self, reason: str, *, status=None, input_rejected=False, request_too_large=False):
         super().__init__(reason)
         self.status = status
         self.input_rejected = input_rejected
+        self.request_too_large = request_too_large
 
 
 def numpy_module():
@@ -141,13 +143,17 @@ class HostedClient:
             return result
         except error.HTTPError as exc:
             code = exc.code
-            rejected = False
+            rejected = too_large = False
             if code == 400:
                 try:
-                    rejected = "input" in exc.read().decode("utf-8", errors="replace").lower()
+                    detail = exc.read().decode("utf-8", errors="replace").lower()
+                    rejected = "input" in detail
+                    too_large = "token" in detail and any(
+                        word in detail for word in ("maximum", "limit", "too long", "exceed"))
                 except Exception:
                     pass
-            raise EmbeddingError(str(code), status=code, input_rejected=rejected) from None
+            raise EmbeddingError(str(code), status=code, input_rejected=rejected,
+                                 request_too_large=too_large) from None
         except EmbeddingError:
             raise
         except Exception as exc:
@@ -290,6 +296,25 @@ def batches(db, documents, settings, mode):
         yield batch
 
 
+def split_batch(batch):
+    """Repack a token-limit rejection without changing source order or vector targets."""
+    if len(batch) > 1:
+        cut = len(batch) // 2
+        return [batch[:cut], batch[cut:]]
+    page = batch[0]
+    if len(page.texts) < 2:
+        return []
+    cut = max(2 if page.targets[0] is None else 1, len(page.texts) // 2)
+    left = Page(page.texts[:cut], page.targets[:cut], page.weights[:cut])
+    right = Page(page.texts[cut:], page.targets[cut:], page.weights[cut:])
+    if page.targets[0] is None:
+        right.texts.insert(0, page.texts[0])
+        right.targets.insert(0, None)
+        right.weights.insert(0, page.weights[0])
+    # A context row plus one oversized source item cannot be made smaller here.
+    return [[left], [right]] if len(right.texts) < len(page.texts) else []
+
+
 def probe_client(db, client):
     """Each embed run probes synthetic two-by-two input; input-specific 400 means flat."""
     pages = [["A synthetic page about gardens.", "Roses bloom in spring."],
@@ -396,10 +421,10 @@ def probe(args, cfg) -> dict:
 #   id=opc-memory@embed_pending,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Probes Perplexity contextual input, batches newest pending pages within request limits, embeds with four HTTP workers and commits each request from one SQLite writer; failures stay pending and credentials never enter receipts.,
+#   comment=Probes Perplexity contextual input and embeds newest pending pages with four workers; token-limit refusals split into smaller ordered requests with repeated opening context and each successful request commits from one writer; other failures stay pending.,
 # ]
 def embed_pending(args, cfg) -> dict:
-    """CLI fn(args, cfg); counts, spend, seconds and safe reasons in last_embed."""
+    """Embed pending chunks, repacking token-limit refusals and recording measured usage."""
     started, db, client = time.monotonic(), args.store, None
     record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
               "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
@@ -417,6 +442,7 @@ def embed_pending(args, cfg) -> dict:
             record.update(mode=result["mode"], model=client.model, account=client.binding,
                           reason=result["reason"])
             iterator = iter(batches(db, documents, cfg.get("embed", {}), result["mode"]))
+            repacked = deque()
             concurrency = min(4, cfg.get("embed", {}).get("concurrency", 4))
             # LocalClient serializes its persistent model subprocess.
             if getattr(args, "provider", None) == "local" or isinstance(client, globals().get("LocalClient", ())):
@@ -425,7 +451,7 @@ def embed_pending(args, cfg) -> dict:
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 active = {}
                 def submit():
-                    batch = next(iterator, None)
+                    batch = repacked.popleft() if repacked else next(iterator, None)
                     if batch is None:
                         return False
                     active[pool.submit(client.embed, [p.texts for p in batch], mode=result["mode"])] = batch
@@ -443,8 +469,14 @@ def embed_pending(args, cfg) -> dict:
                             add_usage(record, usage)
                             record["chunks"] += save_vectors(db, batch, matrix, client.model, partials)
                         except Exception as exc:
-                            record["failed_requests"] += 1
-                            record.update(reason="embedding request failed: " + failure_name(exc), exit_code=1)
+                            smaller = split_batch(batch) if (
+                                isinstance(exc, EmbeddingError) and exc.request_too_large) else []
+                            if smaller:
+                                repacked.extendleft(reversed(smaller))
+                                record["split_requests"] = record.get("split_requests", 0) + 1
+                            else:
+                                record["failed_requests"] += 1
+                                record.update(reason="embedding request failed: " + failure_name(exc), exit_code=1)
                         # Durable progress, even if the process dies during the next request.
                         finish_record(db, record, started, quiet=True)
                         submit()
