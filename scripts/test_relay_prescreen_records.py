@@ -7,7 +7,9 @@ production. Fixtures use explicit temporary roots, never a HOME assignment.
 """
 import copy
 import json
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -611,3 +613,114 @@ def test_close_publication_recovers_staged_run_without_reexecution(tmp_path, mon
     assert [key for key in keys if key.startswith("evaluation/")] == [
         "evaluation/SERIES/1/1", "evaluation/SERIES/2/1"]
     assert store2.read()["prescreen_run"]["blind_evidence"]["key"] == blind_key
+
+
+ALIAS = re.compile(r"[&*]id\d+")
+
+
+@pytest.mark.parametrize("lost", [
+    "🧾 Pre-screen evidence · S1 · open",  # (i) the open evidence capture's reply is lost
+    "🔓 Pre-screen",                        # (ii) the open summary capture's reply is lost
+    "🔬 Pre-screen",                        # (iii) the blind summary capture's reply is lost
+], ids=["open_evidence_reply_lost", "open_summary_reply_lost", "blind_summary_reply_lost"])
+def test_replay_publication_reproduces_the_first_bodies(tmp_path, monkeypatch, lost):
+    """WO-1 · F2: a staged pre-screen replay publishes the same bytes as the first publication.
+
+    Each interruption lands after the open evidence item was committed, with
+    the staged manifest complete. The recovery through the public resume
+    transition must adopt the retained bodies — a replay reads expanded
+    mappings, so only a serializer that never emits anchors or aliases can
+    reproduce the first publication byte for byte. The fixture's leg ran its
+    test after its last edit with receipt facts present, so the what-ran
+    section shares the receipts object between its row and its tests' receipt
+    tree hashes.
+    """
+    # The uninterrupted reference close, for the completion shape.
+    reference_root = tmp_path / "reference"
+    reference_root.mkdir()
+    reference_counter = reference_root / "counter"
+    reference_pieces = [
+        piece("P1", done_when=[{"id": "P1.1", "kind": "test",
+                                "run": f"printf x >> {reference_counter}", "expect": {"exit": 0}}]),
+        piece("P2"), piece("P3")]
+    for entry in reference_pieces:
+        entry["tests"] = []
+    reference_runtime = RecordingRuntime(reference_pieces, worktree=git_repo(reference_root), tmp=reference_root)
+    reference = arm(reference_root, monkeypatch, reference_runtime, real_prescreen=True)
+    assert R.owner(reference, runtime=reference_runtime) == 0
+    reference_state = reference.read()
+    reference_keys = [R.relay_identity(reference_runtime.notes[child["uuid"]], "relay_record")["key"]
+                      for child in reference_runtime.child_rows[reference_state["records"]["evidence_home"]]]
+
+    # The faulted close: interrupted at the parameterized point.
+    counter = tmp_path / "counter"
+    pieces = [piece("P1", done_when=[{"id": "P1.1", "kind": "test",
+                                      "run": f"printf x >> {counter}", "expect": {"exit": 0}}]),
+              piece("P2"), piece("P3")]
+    for entry in pieces:
+        entry["tests"] = []
+    work = git_repo(tmp_path)
+    runtime = RecordingRuntime(pieces, worktree=work, tmp=tmp_path)
+    store = arm(tmp_path, monkeypatch, runtime, real_prescreen=True)
+    runtime.lose_capture_ack = True
+    runtime.lose_capture_match = lost
+    assert R.owner(store, runtime=runtime) == 1
+    failed = store.read()
+    run = failed["prescreen_pending_run"]["run_id"]
+    assert not failed.get("prescreen_run")
+    executions = counter.read_text()
+
+    # The public resume transition hands the series back to the owner.
+    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
+    attempts = []
+
+    def observe_publisher(frame, event, arg):
+        if event == "call" and frame.f_code is R.publish_evidence_item.__code__:
+            attempts.append((frame.f_locals["record"]["key"], frame.f_locals["body"]))
+
+    sys.setprofile(observe_publisher)
+    try:
+        recovered_code = R.owner(store, runtime=runtime)
+    finally:
+        sys.setprofile(None)
+    assert recovered_code == 0, "The replay of the same staged run must not stop with a publication conflict"
+    recovered = store.read()
+    # Every replayed body for a retained key is the first publication's exact bytes.
+    retained = {R.relay_identity(runtime.notes[child["uuid"]], "relay_record")["key"]:
+                runtime.notes[child["uuid"]]
+                for child in runtime.child_rows[recovered["records"]["evidence_home"]]}
+    replayed = [key for key, _ in attempts if key in retained]
+    assert f"prescreen/SERIES/{run}/open" in replayed, "The replay must adopt the retained open evidence item"
+    for key, attempted_body in attempts:
+        if key in retained:
+            assert retained[key].strip() == attempted_body.strip(), (
+                f"The replay of {key} must publish the first publication's exact bytes")
+    # The staged trace was reused: the done-when command did not run again.
+    assert counter.read_text() == executions
+    # Exactly one evidence item per run key, and one open and one blind summary.
+    assert [key for key in retained if key.startswith("prescreen/")] == [
+        f"prescreen/SERIES/{run}/blind", f"prescreen/SERIES/{run}/open"]
+    assert [key for key in retained if key.startswith("evaluation/")] == [
+        key for key in reference_keys if key.startswith("evaluation/")]
+    # The faulted stop's own report stays an immutable publication beside the
+    # final one; an uninterrupted close carries only the final report.
+    assert len([key for key in retained if key.startswith("report/")]) == 2
+    assert len([key for key in reference_keys if key.startswith("report/")]) == 1
+    open_rows = [row for row in runtime.captures if row["name"].startswith("🔓 Pre-screen")]
+    blind_rows = [row for row in runtime.captures if row["name"].startswith("🔬 Pre-screen")]
+    assert len(open_rows) == 1 and len(blind_rows) == 1
+    # No record body carries a YAML anchor or alias, and the what-ran section
+    # really did hold the shared receipt facts (the fixture's condition).
+    bodies = list(retained.values()) + [open_rows[0]["note"], blind_rows[0]["note"]]
+    for body in bodies:
+        assert not ALIAS.search(body), "A record body must not carry a YAML anchor or alias"
+    what_ran = fence_value(retained[f"prescreen/SERIES/{run}/open"], "what_ran")["items"][0]
+    assert what_ran["receipts"]["detail"] == "The companion runner writes no tree receipt"
+    assert what_ran["tests"][0]["receipt_tree_hashes"] == what_ran["receipts"]
+    # The pending run is settled with the same run id, and the close completes
+    # as on an uninterrupted one.
+    assert recovered["prescreen_run"]["blind_evidence"]["key"] == f"prescreen/SERIES/{run}/blind"
+    assert not recovered.get("prescreen_pending_run")
+    assert recovered["outcome"]["reason"] == reference_state["outcome"]["reason"] == "series_done"
+    assert recovered["clean"] == reference_state["clean"] is True
+    assert recovered["audit_progress"] == reference_state["audit_progress"] == {}

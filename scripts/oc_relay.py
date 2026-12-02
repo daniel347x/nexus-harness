@@ -2385,6 +2385,8 @@ def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = 
     addendum snapshot retains this evaluation's own addendum and bounded
     Departures lines (never the whole leg note), keeping the multi-evaluation
     history addressable while the open summary shows only the final one.
+    The body serializes without anchors or aliases, so a replay from the
+    staged manifest reproduces the first publication byte for byte.
     """
     body = copy.deepcopy(facts)
     for check in body.get("checks") or []:
@@ -2392,12 +2394,11 @@ def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = 
             check["data"] = {"ref": "facts.claims"}
         elif check.get("id") == "C10" and check.get("data") is not None:
             check["data"] = {"ref": "facts.git.value.integrity"}
-    note = ("```yaml\n" + yaml.safe_dump({"relay_record": record}, sort_keys=False, allow_unicode=True) + "```\n"
-            + "```yaml\n" + yaml.safe_dump({"facts": body}, sort_keys=False, allow_unicode=True) + "```\n")
+    note = ("```yaml\n" + record_yaml({"relay_record": record}) + "```\n"
+            + "```yaml\n" + record_yaml({"facts": body}) + "```\n")
     if addendum is not None or departures is not None:
-        note += ("```yaml\n" + yaml.safe_dump({"addendum_snapshot": {"addendum": addendum,
-                                                                    "departures": departures}},
-                                               sort_keys=False, allow_unicode=True) + "```\n")
+        note += ("```yaml\n" + record_yaml({"addendum_snapshot": {"addendum": addendum,
+                                                                 "departures": departures}}) + "```\n")
     return note
 
 
@@ -2473,6 +2474,7 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
     leaves it unwritten with its evidence retained and adoptable by key and
     exact staged body. A BACK lands another evaluation on the same leg; each
     keeps its own evidence item and summary, and neither replaces the other.
+    The summary serializes without anchors or aliases, like every record body.
     """
     home = ensure_evidence_home(store, runtime)
     key = f"evaluation/{series_core(state['series'])}/{leg['leg']}/{pending['number']}"
@@ -2490,7 +2492,7 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
         pending["evidence"] = {"handle": handle, "key": key}
         save_leg(store, leg)
     summary = compact_leg_summary(facts, result, handle)
-    text = "```yaml\n" + yaml.safe_dump({"facts": summary}, sort_keys=False, allow_unicode=True) + "```\n"
+    text = "```yaml\n" + record_yaml({"facts": summary}) + "```\n"
     if text not in note_text:
         runtime.append(leg["socket"], text)
     pending["written"] = True
@@ -2823,6 +2825,8 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
     a lost acknowledgement, and genuinely different payloads are distinct
     immutable publications. No test or command is re-run to construct a
     report; the detail's big check bodies refer to the canonical evaluations.
+    The detail and summary serialize without anchors or aliases, like every
+    record body.
     """
     detail = report_check_refs(copy.deepcopy(payload))
     digest = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":"))
@@ -2831,12 +2835,12 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
     home = ensure_evidence_home(store, runtime)
     record = {"record_format": 2, "kind": "report", "series": state["series"], "key": key}
     body = (fenced_note({"relay_record": record})
-            + "```yaml\n" + yaml.safe_dump(detail, sort_keys=False, allow_unicode=True) + "```\n")
+            + "```yaml\n" + record_yaml(detail) + "```\n")
     detail_handle = publish_evidence_item(runtime, home, f"🧾 Report evidence · S{state['n']}",
                                           record, body)
     projected = lumped_projection(state)
     summary = compact_report_summary(projected, outcome, detail, detail_handle, key)
-    note = "```yaml\n" + yaml.safe_dump(summary, sort_keys=False, allow_unicode=True) + "```\n"
+    note = "```yaml\n" + record_yaml(summary) + "```\n"
     # Recover a capture acknowledged just before an owner died, without editing any node.
     for child in runtime.children(state["series"]):
         if title in child["name"]:
@@ -4328,8 +4332,27 @@ def final_departures_row(record: dict, leg: dict, runtime: Runtime) -> dict:
     return row
 
 
+class RecordDumper(yaml.SafeDumper):
+    """A record dumper that expands every shared object instead of aliasing it.
+
+    Record bodies are compared byte for byte between the first publication and
+    a replay from the staged manifest, whose JSON round trip keeps no shared
+    objects: a what-ran section that shares the receipts object with its
+    tests' receipt tree hashes must serialize exactly like its replay, so no
+    anchor or alias is ever emitted on the compact path.
+    """
+
+    def ignore_aliases(self, data):
+        return True
+
+
+def record_yaml(value) -> str:
+    """Serialize one relay record body: safe YAML, anchors and aliases never emitted."""
+    return yaml.dump(value, Dumper=RecordDumper, sort_keys=False, allow_unicode=True)
+
+
 def fenced_note(value) -> str:
-    return "```yaml\n" + yaml.safe_dump(value, sort_keys=False, allow_unicode=True) + "```\n"
+    return "```yaml\n" + record_yaml(value) + "```\n"
 
 
 def capture_recovering(runtime: Runtime, parent: str, title: str, note: str) -> str:
