@@ -145,6 +145,34 @@ def test_l2_unverified_span_stays_l2_pasted_stays_below(db, draft):
     assert not records.evaluate(draft, db, modes()).allowed
 
 
+def test_neighbouring_said_ref_never_authenticates_an_agent_summary(db, draft):
+    """The real reconnaissance probe: cite pasted summary text through this turn's first said ref."""
+    key = "h:claude:cc-fake#5418c660-4729-4888-a9ef-986583f7ed4c"
+    summary = "The agent selected this topic and summarized the earlier answer."
+    db.upsert_doc({"key": key, "level": 1, "kind": "turn", "author": "dan", "event_ts": NOW},
+                  [{"seq": 2, "class": "said", "text": "I want the actual words kept separate."},
+                   {"seq": 8, "class": "pasted", "text": "> " + summary}])
+    note = {"ref": key + "¶2", "quote": summary}
+    from memory import quote
+    assert quote.check(summary, db.doc_text(key))
+    assert not quote.find(db, summary, source_ref=note["ref"], classes=("said",)).found
+    evidence = records.resolve_quote(note, db, [1, 2], now_ms=NOW)
+    assert evidence["effective_level"] == 3 and not evidence["at_bar"]
+    draft["notes"][0].update(note)
+    assert not records.evaluate(draft, db, modes()).allowed
+    draft["notes"][0]["quote"] = "I want the actual words kept separate."
+    assert records.evaluate(draft, db, modes()).allowed
+
+
+def test_claim_agent_text_does_not_climb_from_declared_quote_metadata(db):
+    """Only exact words located in a said span grant L1, even on a claim."""
+    text = "An agent assertion not said by Dan."
+    ref = "claim:CLM-20261202-999¶0"
+    add_doc(db, ref, 4, "claim", text, state="active", meta={"quotes": [{"text": text}]})
+    evidence = records.resolve_quote({"ref": ref, "quote": text}, db, [1, 2], now_ms=NOW)
+    assert evidence["effective_level"] == 4 and not evidence["at_bar"]
+
+
 @pytest.mark.parametrize("state,meta,allowed", [
     ("active", {"quotes": [{"text": WORDS}]}, True),
     ("revoked", {"quotes": [{"text": WORDS}]}, False),

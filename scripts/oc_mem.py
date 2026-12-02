@@ -33,9 +33,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memory import config, labels, quote, search, store
+from memory import config, edges, labels, quote, refs, search, store
 
-PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l45_files": "A2", "embed": "B",
+PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l3_history": "P1", "l45_files": "A2", "embed": "B",
           "claims": "C", "units": "E"}
 
 
@@ -196,10 +196,17 @@ def cmd_ingest(args, cfg):
                     continue
                 part = argparse.Namespace(**vars(args))
                 part.levels = [level]
+                history_result = None
+                if level == 3:
+                    history_fn = lazy("l3_history", "ingest")
+                    if history_fn:
+                        history_result = history_fn(part, cfg)
                 result = fn(part, cfg)
                 if isinstance(result, int):
                     failed |= result != 0
                     result = {"exit_code": result}
+                if history_result is not None:
+                    result = {**(result or {}), "history": history_result}
                 record["levels"][str(level)] = result or {}
                 print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False))
             if not args.no_embed:
@@ -209,6 +216,8 @@ def cmd_ingest(args, cfg):
                 else:
                     embed_args = argparse.Namespace(**vars(args))
                     embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
+                    if args.levels and record["levels"].get("1", {}).get("companions_changed"):
+                        embed_args.levels = sorted(set(args.levels + [3]))
                     embedded = fn(embed_args, cfg)
                     record["embed"] = embedded
                     if isinstance(embedded, dict):
@@ -247,7 +256,7 @@ def cmd_verify(args, cfg):
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
     elif result.found:
-        print(f"PASS · [L1·{result.class_}] {data['date']} · {result.session} · ref {result.ref}")
+        print(f"PASS · [L1·{result.class_}] {data['date'] or 'date unknown'} · {result.session} · ref {result.ref}")
     else:
         print("FAIL · quotation did not verify" + (f" · nearest lead: {result.lead}" if result.lead else ""))
     return 0 if result.found else 1
@@ -305,6 +314,12 @@ def cmd_status(args, cfg):
     return 0
 
 
+# @beacon[
+#   id=opc-memory@mem_show,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Shows indexed source refs and their surrounding chunks plus exact named Reply sources or the mechanical message before his; all source authors and unknown dates remain explicit.,
+# ]
 def cmd_show(args, cfg):
     hit = args.store.chunk_by_ref(args.ref)
     if hit is None:
@@ -316,29 +331,39 @@ def cmd_show(args, cfg):
     linked = [dict(e) for e in args.store.execute(
         "SELECT * FROM edges WHERE src IN (?,?) OR dst IN (?,?)",
         (hit["ref"], hit["doc_key"], hit["ref"], hit["doc_key"]))]
-    answering = None
+    answering, sources = None, []
     if hit["level"] == 1:
-        target = next((e["dst"] for e in linked if e["rel"] == "replies_to"), None)
-        if target:
-            from memory.l1_history import history_rows, decode_turns
-            key, _, ident = target.removeprefix("h:").rpartition("#")
-            for session in history_rows():
-                if session["key"] == key:
-                    answering = next((t["text"][:6000] for t in decode_turns(session)
-                                      if (t.get("id") or "s" + str(t["seq"])) == ident), None)
-                    break
+        from memory.manager_turns import history_turns
+        by_session = {}
+        for edge in linked:
+            if edge["rel"] != "replies_to" or edge["src"] != hit["doc_key"]:
+                continue
+            target = edge["dst"]
+            key, ident = refs.history_parts(target)
+            if key not in by_session:
+                by_session[key] = history_turns(key)
+            original = next((t for t in by_session[key] if (t.get("id") or "s" + str(t["seq"])) == ident), {})
+            row = args.store.chunk_by_ref(target)
+            text = original.get("text") or (args.store.doc_text(target) if row else "")
+            author = (row or {}).get("author") or (
+                "dan" if original.get("role") == "user" else "manager")
+            sources.append({"ref": target, "text": text[:6000], "author": author,
+                            "relation": edges.relation_label(edge["rel"], edge["how"])})
+        answering = "\n\n".join(s["text"] for s in sources if s["text"]) or None
     data = {"hit": labels.hit_json(hit), "chunks": chunks, "answering": answering,
-            "answering_author": "the Manager, not Dan", "edges": linked}
+            "answering_author": sources[0]["author"] if sources else None,
+            "answering_sources": sources, "edges": linked}
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(labels.hit_header(hit))
         for chunk in chunks:
             print(f"¶{chunk['seq']}" + (" (context)" if chunk["class"] == "context" else "") + " · " + chunk["text"])
-        if answering:
-            print("the Manager, not Dan:\n" + answering)
+        for source in sources:
+            print(f"{source['relation']} · author {source['author']} · ref {source['ref']}:\n{source['text']}")
         for edge in linked:
-            print(f"{edge['src']} -- {edge['rel']} ({edge['how']}) → {edge['dst']}")
+            print(f"{edge['src']} -- {edges.relation_label(edge['rel'], edge['how'])} "
+                  f"({edge['how']}) → {edge['dst']}")
         print("ref " + hit["ref"])
     return 0
 
@@ -362,6 +387,7 @@ def walk_data(db, ref, *, rels=None, incoming=False, to_level=None, depth=2):
                     seen.add(target)
                     hit = db.chunk_by_ref(target)
                     result.append({"depth": n + 1, "ref": target, "rel": edge["rel"], "how": edge["how"],
+                                   "label": edges.relation_label(edge["rel"], edge["how"]),
                                    "hit": labels.hit_json(hit) if hit else None})
                     if not hit or hit["level"] != to_level:
                         next_refs.append(target)
@@ -377,7 +403,7 @@ def cmd_walk(args, cfg):
     else:
         for row in rows:
             header = labels.hit_header(row["hit"]) if row["hit"] else row["ref"]
-            print(f"{row['depth']} · {row['rel']} ({row['how']}) · {header} · ref {row['ref']}")
+            print(f"{row['depth']} · {row['label']} ({row['how']}) · {header} · ref {row['ref']}")
     return 0
 
 

@@ -122,8 +122,14 @@ class Evaluation:
     grill_mode: str = "auto"
 
 
+# @beacon[
+#   id=opc-memory@resolve_quote,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Resolves exact cited spans and grants L1 only after class-aware location in Dan's said words; a neighbouring said ref never authenticates pasted agent text.,
+# ]
 def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
-    """Resolve one cited span without treating an earlier ruling as evidence."""
+    """Resolve source exactness separately from class-aware authority and never use case law."""
     ref, text = note["ref"], note["quote"]
     if ref.startswith(("ruling:", "note:")):
         return {"error": "a ruling may never rest on another ruling"}
@@ -135,14 +141,14 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
         return {"error": "a ruling may never rest on another ruling"}
     if not quote.check(text, store.doc_text(ref)):
         return {"error": f"quotation did not verify against {ref}"}
-    original = quote.find(store, text, source_ref=ref, classes=("said",)) if level == 1 and row.get(
-        "class") == "said" else quote.find(store, text, classes=("said",))
+    original = (quote.find(store, text, source_ref=ref, classes=("said",))
+                if level == 1 and row.get("class") != "relayed"
+                else quote.find(store, text, classes=("said",)))
     meta = row.get("meta") or {}
     effective = level
     claim_ok = True
     if level == 1:
-        effective = 1 if row.get("class") == "said" or (
-            row.get("class") == "relayed" and original.found) else 3
+        effective = 1 if original.found else 3
     elif level in (2, 3, 6):
         effective = 1 if original.found else level
     elif level == 4:
@@ -150,17 +156,21 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
                     and not (meta.get("holds_until") and millis(meta["holds_until"]) < now_ms))
         # Only a claim's quoted words climb, not its agent-written heading.
         quoted_span = any(quote.check(text, q.get("text", "")) for q in meta.get("quotes", []))
-        effective = 1 if claim_ok and (original.found or quoted_span) else 4
+        effective = 1 if claim_ok and quoted_span and original.found else 4
     ts = original.turn_ts if original.found and effective == 1 else row["event_ts"]
-    age = max(0, (now_ms - millis(ts)) / 86400000)
-    current = age <= fresh_days and claim_ok
+    undated = (original.turn_ts is None if original.found and effective == 1
+               else bool(meta.get("date_unknown")))
+    age = None if undated else max(0, (now_ms - millis(ts)) / 86400000)
+    current = (age is None or age <= fresh_days) and claim_ok
     citation = original.ref if original.found and effective == 1 else ref
     session = original.session if original.found and effective == 1 else row.get("session")
     return {"ref": ref, "level": level, "effective_level": effective,
             "climbs_to": original.ref if original.found and effective == 1 and original.ref != ref else None,
-            "said_at": iso(ts), "age_days": round(age, 4), "current": current, "verified": True,
+            "said_at": None if undated else iso(ts), "age_days": None if age is None else round(age, 4),
+            "current": current, "verified": True,
             "at_bar": effective in bar, "citation": citation, "session": session,
-            "date_text": date_text(ts, session, citation), "class": row.get("class"),
+            "date_text": ("date unknown · ref " + citation) if undated else date_text(ts, session, citation),
+            "class": row.get("class"),
             "lead": original.lead, "stale": not claim_ok}
 
 

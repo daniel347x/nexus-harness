@@ -303,6 +303,8 @@ def _ref(hit: dict) -> str | None:
 
 
 def _event_ts(hit: dict, meta: dict) -> int | None:
+    if meta.get("date_unknown"):
+        return None
     written = meta.get("written") if isinstance(meta.get("written"), dict) else {}
     for value in (hit.get("event_ts"), hit.get("ts"), meta.get("said_at"),
                   meta.get("written_at"), written.get("at"), hit.get("modified_ts"),
@@ -673,7 +675,7 @@ def label(hit: dict) -> str:
 #   id=opc-memory@hit_header,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Prints every hit with its level kind author Eastern date and age location and retrieval ranks; agent-written context is never labelled as Dan.,
+#   comment=Prints every hit with level kind author date age location and ranks; legacy undated notes say date unknown and agent-written context is never labelled as Dan.,
 # ]
 def hit_header(hit: dict, now_ms: int | None = None) -> str:
     """The one-line text header for one hit; search prints the text and ref below it."""
@@ -752,7 +754,7 @@ def _climbs(items) -> list[dict]:
         entry = {"ref": item.get("ref"), "level": _num(item.get("level")),
                  "text": item.get("text") or "", "date": item.get("date"),
                  "via": item.get("via") or "quotes"}
-        if not entry["date"]:
+        if not entry["date"] and not item.get("date_unknown"):
             ts = _int_ts(item.get("event_ts") if item.get("event_ts") is not None
                          else item.get("ts"))
             if ts is not None:
@@ -775,7 +777,7 @@ def _carried(items) -> list[dict]:
 #   id=opc-memory@hit_json,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds the complete JSON hit object with level kind source-aware author date ranks and refs; preserves computed authority without promoting agent-written context.,
+#   comment=Builds the complete JSON hit object with source-aware authorship and authority; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
 # ]
 def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     """The JSON hit object §2.1 locks: every key present, unset values null."""

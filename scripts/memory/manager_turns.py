@@ -84,13 +84,13 @@ def _folder(root: Path, cwd: str) -> Path:
 #   id=opc-memory@manager_conversations,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Every Manager conversation newest activity first from History's archive (memory seats excluded) with a Claude Manager's live transcript preferred when newer than History's copy; a new primary not yet captured is admitted by the host's role check. A failed live read only turns the live source off and says why.,
+#   comment=Lists Manager conversations with memory seats excluded; feeds prefer newer live transcripts through History's reducer while archive-only incremental ingest selects the same conversations without a second reader.,
 # ]
 def conversations(*, now_ms: int | None = None, archive_path=None, rows: list[dict] | None = None, host=None,
-                  projects=None) -> tuple[list[Conversation], dict]:
+                  projects=None, live: bool = True, after: int = 0) -> tuple[list[Conversation], dict]:
     """→ (conversations newest first, {"live": "on"|"off", "reason"?}). Read-only; the seams are for tests."""
     now_ms = now_ms or int(time.time() * 1000)
-    rows = l1_history.history_rows(bodies=False, archive_path=archive_path) if rows is None else rows
+    rows = l1_history.history_rows(bodies=False, archive_path=archive_path, after=after) if rows is None else rows
     found: dict[str, Conversation] = {}
     folders = set()
     for row in rows:
@@ -100,6 +100,9 @@ def conversations(*, now_ms: int | None = None, archive_path=None, rows: list[di
             archived_at=int(row.get("archived_at") or 0))
         if str(row["id"]).startswith("cc-") and _cwd(row):
             folders.add(_cwd(row))
+    if not live:
+        return sorted(found.values(), key=lambda c: (c.last_at, c.id), reverse=True), {
+            "live": "off", "reason": "archive-only read"}
     info = {"live": "on"}
     try:
         if projects is None:
@@ -175,9 +178,10 @@ def sender_of(reason: str) -> str:
 #   id=opc-memory@manager_entries,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Text only: Dan's turns through level 1's own classifier (direct or relayed, reply wrappers unwrapped), the Manager's text replies with consecutive ones joined and never a tool call, and every other user-role message as one marker per run naming its senders and never its text.,
+#   comment=Projects reduced conversations as text only; feeds join consecutive Manager replies and native-message ingest keeps their own refs while retaining prose from turns that also made tool calls.,
 # ]
-def entries(conversation: Conversation, reduced: list[dict]) -> list[Entry]:
+def entries(conversation: Conversation, reduced: list[dict], *, join_assistant: bool = True) -> list[Entry]:
+    """One prose projection; native-message ingest disables only the feed's consecutive-reply joining."""
     out: list[Entry] = []
     for turn in reduced:
         seq, ts = int(turn.get("seq") or 0), int(turn.get("ts") or 0)
@@ -185,10 +189,12 @@ def entries(conversation: Conversation, reduced: list[dict]) -> list[Entry]:
             text = str(turn.get("text") or "").strip()
             if not text:
                 continue   # a turn of tool calls only
-            if out and out[-1].who == "manager":
+            if join_assistant and out and out[-1].who == "manager":
                 out[-1].text += "\n\n" + text
                 continue
-            out.append(Entry(conversation.name, conversation.id, seq, ts, "manager", text))
+            ident = turn.get("id") or f"s{seq}"
+            out.append(Entry(conversation.name, conversation.id, seq, ts, "manager", text,
+                             ref=f"h:{conversation.key}#{ident}"))
         elif turn.get("role") == "user":
             verdict = l1_history.classify_turn(turn)
             if verdict.kind in ("dan", "relayed"):
