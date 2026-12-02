@@ -9,6 +9,8 @@ a message opening for Dan or an RTM halt, and the inbox's own dispositions. Symp
 on and within 15 minutes otherwise, whatever Claude reads (no posture is read). The Manager's mark, set, shown and
 cleared by the finish's delivery. An unknown kind is batch, never log only. A stall on a program whose facts already
 hold its finish, after a steer it only acknowledged, is log only; one on a program that has not finished is batch.
+I0OST4's regression: a finish written only to the 📇 card, on a turn after a question, reaches the primary at once
+when Dan waits on it, and rings as itself after any input.
 """
 from __future__ import annotations
 
@@ -531,6 +533,48 @@ def test_symptom_3_a_finish_nobody_waits_on_reaches_the_primary_within_fifteen_m
         assert sent[program] - at(clock) <= 15 * 60 + W.HANDOVER_GRACE + 6
 
 
+# ---------------------------------------------------------------------------------------------- I0OST4
+
+@pytest.mark.parametrize("published", ["with its edit", "after the look that read its edit"])
+def test_i0ost4_a_finish_after_a_question_reaches_the_primary_at_once_though_only_its_card_was_written(engine,
+                                                                                                         published):
+    """[ap:I0OST4], 2 December: Manager memory [ap:31RYU5], a full program Dan waits on. A worker's question reached its
+    Conductor; it answered, worked on, wrote its 📇 card's done Result (oc.sh card: an edit of the card node, which the
+    write journal records with no parent, the root in its ancestors, and the Library file published after that edit)
+    and ended its turn. Meta had read the card before and never again, so the watch decided on a program not finished:
+    "rested after a question (oc.sh ask)", log only, and the finish never reached the primary. The finish rings as
+    itself, at once, whatever input came before it; the next turn after another question rests (a finish held is no
+    news)."""
+    s, backend = engine
+    program = "[ap:PROG01]"
+    policy.wait_on(s.store, program)
+    world = World(full=True).turn("running")
+    assert keeper_rings(s, program, world, at("13:30")) == []           # at work: nothing to say
+    sb, real = W.Watches(s.store), Real(world)
+    world.turn("running", "2:ask", CLAUDE["worker question"])           # a worker's question (oc.sh ask)
+    world.card("done", at("14:37"), "Dan's memory is live.", late=published != "with its edit")
+    world.step(sb, at("14:37"), real.world())                            # the look that reads the card's edit
+    world.turn("done")                                                   # the finishing turn ends
+    look(sb, real, at("14:38"))
+    assert journal(s.store)[-1] == ("socket.landed", "ask")             # the miss: ("seat.rested", "ask"), log only
+    (got,) = real.rings
+    assert got["delivery"] == "at once" and got["to"] == "the primary, at once"
+    item = ia.load()["items"][str(got["n"])]
+    assert item["state"] == "urgent" and item["kinds"] == ["socket.landed"]
+    assert item["summary"].startswith(f"{program} finished, Result ready (card: Dan's memory is live.)")
+    assert advance(s, at("14:39") + 5).startswith("B0001 composed (1 item)")
+    assert advance(s, at("14:39") + 10).startswith("B0001 sent to Manager-Session-341")
+    assert f"{program} finished, Result ready" in sent_to_primary(backend)[-1]["message"]
+    assert not policy.waited_on(s.store, program)                        # its delivery ended Dan's wait
+    world.turn("running", "3:ask", CLAUDE["worker question"])           # another question, answered: nothing new
+    world.turn("done")
+    later = Real(world)
+    look(sb, later, at("15:00"))
+    assert later.rings == [] and journal(s.store)[-1] == ("seat.rested", "ask")
+    rested = [e for e in s.store.events() if e["kind"] == "seat.rested"][-1]
+    assert rested["said"] == "rested after a question (oc.sh ask)" and rested["delivery"] == "log only"
+
+
 # ---------------------------------------------------------------------------------------------- the mark
 
 def test_the_mark_is_set_shown_and_cleared_by_hand_or_by_its_delivered_finish(engine, capsys):
@@ -605,6 +649,20 @@ TURN_ENDS = [
                                                           "the finish"),
     pytest.param(COND, [[("done", None, None, FINISH)]], ("socket.landed", "resume"), "batch",
                  "finished, Result ready: [ap:RES001]", id="its records changed: finished"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:ask", CLAUDE["worker question"]), ("done", None, None, FINISH)]],
+                 ("socket.landed", "ask"), "batch", "finished, Result ready: [ap:RES001]",
+                 id="finished after a question"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:relay", CLAUDE["inbox relay"]), ("done", None, None, FINISH)]],
+                 ("socket.landed", "relay"), "batch", "finished, Result ready: [ap:RES001]",
+                 id="finished after a relay"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:notice", CLAUDE["host notice"]),
+                                         ("done", None, None, FINISH)]],
+                 ("socket.landed", "notice"), "batch", "finished, Result ready: [ap:RES001]",
+                 id="finished after a notice"),
+    pytest.param(COND, [[("waiting",)], [("running", "2:report", CLAUDE["worker's report"]),
+                                         ("done", None, None, FINISH)]],
+                 ("socket.landed", "peer"), "batch", "finished, Result ready: [ap:RES001]",
+                 id="finished after a message from its program"),
     pytest.param(COND, [[("done", None, None, {"state": "halted", "question": "May I deploy?"})]],
                  ("seat.halted", "resume"), "batch", "halted: May I deploy?", id="its records changed: halted"),
     pytest.param(COND, [[("attention",)]], ("seat.stalled", "resume"), "batch", "needs attention", id="attention"),

@@ -163,7 +163,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -229,6 +229,7 @@ class Meta:
         plan.merge(self._first_seen_programs(plan, now, report))
         self._rehydrate(plan, now, report)
         self._rebind(plan, now)
+        plan.merge(self._turn_end_cards(plan, now))
         plan.merge(self._conductor_ended(plan, now))
 
         self._pending, self._silent_now = {}, None
@@ -572,7 +573,9 @@ class Meta:
 
     def _records(self, lines: list[dict], now: float, report: dict) -> "_Plan":
         """Journal lines under a tracked root: its registry and records, its children or one socket re-read once this
-        pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only."""
+        pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only. An
+        edit names no parent (the write journal's ``parent`` is a create's or a move's): the node above its target is
+        read from its ``ancestors``, so ``oc.sh card``'s edit of the 📇 card re-reads it (I0OST4)."""
         out = _Plan()
         progs = {p["root_id"]: p for p in index.programs(self.store) if p.get("root_id")}
         legs = {}
@@ -587,10 +590,11 @@ class Meta:
             target, parent = line.get("target"), line.get("parent")
             if target in progs:
                 registry.add(progs[target]["handle"])
-            if parent in progs:
-                cards.add(progs[parent]["handle"])
+            under = parent or _above(line)
+            if under in progs:
+                cards.add(progs[under]["handle"])
                 if line.get("kind") == "create":
-                    children.add(progs[parent]["handle"])
+                    children.add(progs[under]["handle"])
             for node in (target, parent):
                 if node in legs:
                     sockets.add(legs[node]["socket"])
@@ -672,10 +676,11 @@ class Meta:
             return {"card": None, "why": [f"its card could not be read ({type(error).__name__}: "
                                           f"{' '.join(str(error).split())[:100]})"]}
 
-    def _read_card(self, handle: str, out: "_Plan", now: float) -> None:
+    def _read_card(self, handle: str, out: "_Plan", now: float, *, row: dict | None = None) -> None:
         """A write under the root, not to it: only the card is read again; the row moves only when it changed. A row
-        whose records were never read (indexed before them) is read whole from its root once instead."""
-        row = out.programs.get(handle) or index.program(self.store, handle)
+        whose records were never read (indexed before them) is read whole from its root once instead. ``row``: the
+        program's row as this pass already holds it (a turn end's re-read builds on the pass's rows, not the index's)."""
+        row = row or out.programs.get(handle) or index.program(self.store, handle)
         if not row:
             return
         records = row.get("records")
@@ -789,6 +794,22 @@ class Meta:
             landed += (plan.legs.get(socket) or leg).get("status") not in OPEN_LEGS
         if found:
             report["did"].append(f"legs: {found} open leg(s) read from their socket's note, {landed} had landed")
+
+    def _turn_end_cards(self, plan: "_Plan", now: float) -> "_Plan":
+        """A turn end in a program reads its 📇 card again, the Library's local file alone (never Workflowy): ``oc.sh
+        card`` publishes that file only after the edit the journal records, so a pass may read the line before the
+        file; a session's turn ends after its command returned, so what it wrote in that turn is in the index when its
+        turn end is decided (I0OST4). A row whose records were never read waits for its root's read."""
+        out, seen = _Plan(), set()
+        for kind, _, fields in list(plan.events):
+            program = fields.get("program")
+            if kind != "seat.ended" or not program or program in seen:
+                continue
+            seen.add(program)
+            row = plan.programs.get(program) or index.program(self.store, program)
+            if row and row.get("records"):
+                self._read_card(program, out, now, row=row)
+        return out
 
     # @beacon[
     #   id=engine-meta@_conductor_ended,
@@ -1436,6 +1457,13 @@ def _quiet(read, *args):
 def _any_silent(read: dict) -> bool:
     """Whether a cold read found any source silent (§3: then "no source has it" cannot be said)."""
     return any(str(said).startswith("silent") for said in (read or {}).values())
+
+
+def _above(line: dict) -> str | None:
+    """The node directly above a journal line's target, from its ``ancestors`` (the write journal lists them from the
+    top, ending with the target itself); None when the line does not say."""
+    chain, target = line.get("ancestors") or [], line.get("target")
+    return chain[-2] if target and len(chain) >= 2 and chain[-1] == target else None
 
 
 def _load(text):

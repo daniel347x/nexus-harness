@@ -723,6 +723,43 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     assert records["card"] is None and "its card could not be read (OSError" in records["why"][0]   # named, never a pick
 
 
+# oc.sh card's edit of the 📇 card node as the write journal records it (2026-12-02, [ap:31RYU5]'s card): an edit names
+# no parent (only a create or a move does); its ancestors run from the top to the target itself
+CARD_EDIT = {"kind": "edit", "outcome": "accepted", "seam": "node.edit", "target": "card-uuid", "parent": None,
+             "ancestors": ["dock-uuid", "root-uuid", "card-uuid"], "tags": ["prog-card"]}
+
+
+def test_the_cards_edit_as_the_journal_records_it_and_its_writers_turn_end_each_read_the_card_again():
+    """[ap:I0OST4]: a full program's finish is its 📇 card's Result, which oc.sh card writes as an edit of the card node
+    and then publishes to the Library file. The edit's line re-reads the card's local file (never Workflowy); a look that
+    read the line before the file was published keeps the old card, and the writer's turn end reads it again, so the
+    finish is indexed before that turn end is decided. A look with neither reads no card."""
+    meta, f, _ = build(note="A full program's root: no quick_state.\n")
+    f["records"].cards[P] = {"result": {"state": "running", "at": T0 - 60, "text": "Building."}, "owed": {"items": []}}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True))
+    meta.step(T0)
+    assert meta.program(P).kind == "full" and meta.program(P).records["card"]["state"] == "running"
+    reads, card_reads = f["records"].reads, f["records"].card_reads
+    f["records"].cards[P] = {"result": {"state": "continues", "at": T0 + 3, "text": "Leg 2."}, "owed": {"items": []}}
+    f["journal"].append(dict(CARD_EDIT))
+    meta.step(T0 + 5)                                               # the edit, its file published before this look
+    assert meta.program(P).records["card"]["state"] == "continues"
+    assert f["records"].card_reads == card_reads + 1                # the local file, once
+    f["journal"].append(dict(CARD_EDIT))                            # the finish's edit, its file not yet published
+    meta.step(T0 + 10)
+    f["records"].cards[P] = {"result": {"state": "done", "at": T0 + 9, "text": "Done."}, "owed": {"items": []}}
+    card_reads = f["records"].card_reads
+    meta.step(T0 + 15)                                              # published since: no line, no turn end, no read
+    assert f["records"].card_reads == card_reads and meta.program(P).records["card"]["state"] == "continues"
+    f["claude"].phase = lambda sid: ("done", [])
+    f["claude"].put({**f["claude"].session(C1), "busy": False})    # the Conductor's finishing turn ends
+    meta.step(T0 + 20)
+    assert [e.facts["phase"] for e in meta.changes().events if e.kind == "seat.ended"] == ["done"]
+    assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 9, "text": "Done.", "owed": [],
+                                               "resumed_at": None, "seal_request": None}
+    assert f["records"].reads == reads                              # never a Workflowy read for the card
+
+
 def test_a_socket_not_indexed_answers_its_marks_read_now():
     meta, f, _ = build()
     f["records"].sockets["[ap:LOOSE1]"] = {"name": socket_name("LOOSE1", "fix", 2), "note":
