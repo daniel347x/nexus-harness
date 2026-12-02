@@ -688,9 +688,9 @@ class FakeRuntime:
         self.child_rows[parent].append({"uuid": handle, "name": name})
         return handle
 
-    def append(self, handle, text):
+    def append(self, handle, text, separator="\n\n"):
         self.appends.append((handle, text))
-        self.notes[handle] += "\n\n" + text
+        self.notes[handle] += separator + text
 
     def replace_slots(self, handle, replacements):
         for token, value in replacements.items():
@@ -2864,6 +2864,46 @@ def test_r3_prescreen_failed_reads_are_unknown_and_absent_inputs_na(relay_git):
     assert bad["sections"]["base_tests"]["status"] == "unknown"
     assert bad["sections"]["test_integrity"]["status"] == "unknown"
     assert bad["sections"]["done_when_trace"]["items"][0]["status"] == "unknown"
+
+
+def test_note_parts_rejoin_exactly_within_the_limit_cutting_at_sections_then_lines():
+    sections = ["```yaml\npaths:\n  a: /x\n```\n"] + [f"\n## {name}\n\n```yaml\n{name.lower()}: {'v' * 120}\n```\n"
+                                                    for name in ("One", "Two", "Three")]
+    note = "".join(sections)
+    assert R.note_parts(note, 10_000) == [note]
+    assert R.note_parts(note, 200) == [sections[0] + sections[1], sections[2], sections[3]]   # cut at section starts
+    big = "```yaml\nrows:\n" + "".join(f"  - row {i}: ✔ ok\n" for i in range(40)) + "long: " + "z" * 700 + "\n```\n"
+    parts = R.note_parts(big, 200)
+    assert "".join(parts) == big and len(parts) > 3
+    assert all(len(json.dumps(part)) - 2 <= 200 for part in parts)
+    assert all(part.endswith("\n") for part in parts if "z" not in part)   # line ends, except inside the long line
+    assert sum(part.startswith("z") for part in parts) >= 2                # the over-long line is cut inside itself
+    assert R.note_parts("", 200) == [""]
+
+
+def test_format_1_prescreen_larger_than_one_write_is_captured_in_parts_that_rejoin_byte_for_byte(relay_git, monkeypatch):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    head = commit("source.py", "value = 2\n")
+    state = screen_state(root, base, head)
+    whole = ScreenRuntime()
+    R.build_prescreen(state, whole)
+    (_, title, single), = whole.captures
+    monkeypatch.setattr(R, "NOTE_PART_BYTES", 300)
+    runtime = ScreenRuntime()
+    result = R.build_prescreen(state, runtime)
+    (_, parted_title, first), = runtime.captures
+    assert parted_title == title and len(runtime.appends) > 2
+    assert all(handle == result["handle"] for handle, _ in runtime.appends)
+    note = runtime.notes[result["handle"]]
+    assert note == first + "".join(text for _, text in runtime.appends)   # nothing between the parts
+    assert all(len(json.dumps(part)) - 2 <= 300 for part in [first] + [text for _, text in runtime.appends])
+    # The same note the single capture wrote, but for the per-run scratch directory and command times.
+    directory = R.Path(yaml.safe_load(R.yaml_fences(note)[0].body)["paths"]["open_worktree"]).parent
+    old = R.Path(yaml.safe_load(R.yaml_fences(single)[0].body)["paths"]["open_worktree"]).parent
+    def timeless(text):
+        return R.re.sub(r"(started_at|ended_at): [0-9.]+", r"\1: T", text)
+    assert timeless(note) == timeless(single.replace(str(old), str(directory)))
 
 
 def test_r3_standalone_prescreen_on_a_stopped_or_live_series_never_changes_state_or_starts_a_seat(relay_git, monkeypatch, capsys):

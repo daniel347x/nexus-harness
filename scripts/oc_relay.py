@@ -1627,16 +1627,16 @@ class Runtime:
     def capture(self, parent, name, note) -> str:
         return asyncio.run(self._capture(parent, name, note))
 
-    async def _append(self, handle, text):
+    async def _append(self, handle, text, separator):
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as wf:
-            reply = await wf.call("node", "append_note", {"node_handle": handle, "text": text, "separator": "\n\n"})
+            reply = await wf.call("node", "append_note", {"node_handle": handle, "text": text, "separator": separator})
         value = json.loads(reply) if isinstance(reply, str) else reply
         if not isinstance(value, dict) or not value.get("success"):
             raise RuntimeError(f"Append was not acknowledged: {reply}")
 
-    def append(self, handle, text):
-        return asyncio.run(self._append(handle, text))
+    def append(self, handle, text, separator="\n\n"):
+        return asyncio.run(self._append(handle, text, separator))
 
     async def _replace_slots(self, handle, replacements):
         from oc_common import WorkflowyHTTP
@@ -4365,6 +4365,54 @@ def capture_recovering(runtime: Runtime, parent: str, title: str, note: str) -> 
     return runtime.capture(parent, title, note)
 
 
+# One Workflowy write's size, as the JSON it travels in: a note larger than this is written in parts
+# (the large-note rule), since the daemon refuses an oversized request body with HTTP 413.
+NOTE_PART_BYTES = 100_000
+
+
+def note_parts(note: str, limit: int) -> list[str]:
+    """Split a note into parts no larger than `limit` as JSON, with "".join(parts) == note.
+
+    Cuts fall at section starts ("\\n## ") where they can, else at line ends, and inside a line only
+    when that one line is larger than a part.
+    """
+    def size(text):
+        return len(json.dumps(text)) - 2   # additive over concatenation; the quotes count once per write
+    pieces = []
+    for section in re.split(r"(?=\n## )", note):
+        if size(section) <= limit:
+            pieces.append(section)
+            continue
+        for line in section.splitlines(keepends=True):
+            while size(line) > limit:
+                cut = max(1, len(line) * limit // size(line))
+                while cut > 1 and size(line[:cut]) > limit:
+                    cut -= 1
+                pieces.append(line[:cut])
+                line = line[cut:]
+            pieces.append(line)
+    parts, current, current_size = [], "", 0
+    for piece in pieces:
+        piece_size = size(piece)
+        if current and current_size + piece_size > limit:
+            parts.append(current)
+            current, current_size = "", 0
+        current += piece
+        current_size += piece_size
+    return parts + [current] if current or not parts else parts
+
+
+def capture_in_parts(runtime: Runtime, parent: str, title: str, note: str) -> str:
+    """Capture a note of any size: its first part, then each further part appended with nothing between,
+    so the node holds the note byte for byte. A failed append raises as before and leaves that node holding
+    only the parts written so far; the next run captures a new node."""
+    first, *rest = note_parts(note, NOTE_PART_BYTES)
+    handle = runtime.capture(parent, title, first)
+    for part in rest:
+        runtime.append(handle, part, separator="")
+    return handle
+
+
 def blind_trace_rows(trace: list, evidence: str) -> list:
     """The blind page's done-when rows: complete identities, status, counts and closing excerpts.
 
@@ -4622,12 +4670,13 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence; format 2 publishes the blind and open summaries beside their evidence items with the piece-check applications, attempts and unresolved causes, and an owner close reuses its staged run after a lost acknowledgement.,
+#   comment=Builds pinned open and blind evidence; format 1 writes its single note in parts when it is larger than one Workflowy write; format 2 publishes the blind and open summaries beside their evidence items with the piece-check applications, attempts and unresolved causes, and an owner close reuses its staged run after a lost acknowledgement.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
 
-    Format 1 keeps the single six-section note. Format 2 publishes the blind
+    Format 1 keeps the single six-section note, captured in parts when it is larger
+    than one Workflowy write (capture_in_parts). Format 2 publishes the blind
     and open summaries as siblings plus their backing evidence items in the
     series' evidence home, while `sections` remains the complete internal
     evaluation the clean computation reads. An owner close passes the journaled
@@ -4757,7 +4806,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
         note += f"\n## {title}\n\n```yaml\n" + yaml.safe_dump({key: sections[key]}, sort_keys=False, allow_unicode=True) + "```\n"
     note += "\n```yaml\n" + yaml.safe_dump({"worktrees": evidence_record(trees)}, sort_keys=False, allow_unicode=True) + "```\n"
     title = f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}"
-    handle = runtime.capture(state["series"], title, note)
+    handle = capture_in_parts(runtime, state["series"], title, note)
     return {"handle": handle, "paths": paths, "base": base_value, "head": head_value,
             "sections": sections, "worktrees": evidence_record(trees), "git": evidence_record(facts)}
 
