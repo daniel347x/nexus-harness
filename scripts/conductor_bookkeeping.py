@@ -53,6 +53,8 @@ HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}
 FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
 FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
 RECORD_INFOS = ("", "yaml", "yml")
+SCOPE_TITLE = re.compile(r"^[^A-Za-z]*(?:Chain|Unit|Wave|Session S\d|Waypoint)\b")
+SPEC_ARTIFACT_TITLE = re.compile(r"^[^A-Za-z]*(?:SkyView|UnitSpec|WaveSpec|Instrument|MasterSpec)\b")
 REMINDER = (
     "Reminder: follow the Primary Worker Clause [ap:6EKDRI] — load what the dispatch above marks load: before "
     "(worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
@@ -186,6 +188,23 @@ def _fence_blocks(note):
                 body.append(line)
         offset += len(line)
     return blocks
+
+
+def _verdict_record(note):
+    """The existing top-level focused-verdict record: one fenced YAML mapping
+    whose root carries `verdict:` (the audit GO form, unwrapped). Decoded with
+    the archive reader's gate tolerance: absent, malformed or ambiguous forms
+    yield no record and the caller's existing rules decide."""
+    found = []
+    for info, body, *_ in _fence_blocks(note):
+        if info in RECORD_INFOS and re.search(r"\bverdict\s*:", body):
+            try:
+                value = yaml.safe_load(body)
+            except yaml.YAMLError:
+                continue
+            if isinstance(value, dict) and "verdict" in value:
+                found.append(value)
+    return found[0] if len(found) == 1 else None
 
 
 def _record(note, key, *, required=False):
@@ -532,11 +551,47 @@ class _Tree:
 
     def gate(self, node):
         from oc_archive_inventory import decode_record
-        return decode_record(node["note"], "gate_record") or {}
+        record = decode_record(node["note"], "gate_record")
+        if record:
+            return record
+        return _verdict_record(node["note"]) or {}
 
     def is_scope(self, node):
-        return node["id"] == self.root["id"] or bool(re.search(
-            r"(?:📁\s*)?(?:Chain|Unit|Wave|Session S\d|Waypoint)\b", node["title"]))
+        # A scope's own title begins with its kind (optionally decorated); a
+        # decision, result or audit dock that mentions one in its interior is a
+        # row, never a scope. [ap:VL689Q] host/§3.
+        return node["id"] == self.root["id"] or bool(SCOPE_TITLE.match(node["title"]))
+
+    def authoring(self, node):
+        """Spec-class authoring lineage is never execution activity: a decision
+        whose dispatch names SPEC_AUTHOR, or whose witnessed `on` ruling target
+        (gate field or title locator) is a specification-class artifact, belongs
+        to that authoring lineage. [ap:VL689Q] §3, [ap:IABDLR] §5. A decision
+        that merely cites a spec or its LOCK — its contract `target` — stays
+        activity: opening a build against a spec is implementation."""
+        if "DECISION" not in node["title"]:
+            return False
+        dispatch = _record(node["note"], "dispatch") or {}
+        if dispatch.get("role") == "SPEC_AUTHOR":
+            return True
+        gate = self.gate(node)
+        targets = [gate.get("on")]
+        targets.append(re.search(r"\bon\s+(\[ap:[A-Za-z0-9]+\])", node["title"]))
+        for value in targets:
+            target = value.group(1) if isinstance(value, re.Match) else value
+            target = target.get("ap") if isinstance(target, dict) else target
+            if not isinstance(target, str):
+                continue
+            match = HANDLE.match(target)
+            if not match:
+                continue
+            try:
+                other = self.resolve(match.group())
+            except BookkeepingError:
+                continue
+            if SPEC_ARTIFACT_TITLE.match(other["title"]):
+                return True
+        return False
 
     def below(self, node, ancestor):
         seen = set()
@@ -585,7 +640,7 @@ class _Tree:
                 elif self.is_scope(node) or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)|📁\s*(?:(?:Fidelity\s+)?[Aa]udit|Consensus)", name):
                     out.append(node)
                 elif "⚖️" in name and "DECISION" in name and not re.search(
-                    r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I):
+                    r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I) and not self.authoring(node):
                     out.append(node)
         # A normalized inventory may retain linked earlier-record roots separately.
         if scope["id"] == self.root["id"]:
@@ -673,11 +728,26 @@ class _History:
         return covered
 
     def exit_witness(self, node, scope):
+        """The existing exit forms: a CERTIFIED/exit decision title, or a chain
+        closed on its focused GO — decoded verdict record or the canonical GO/
+        focused title in either order — with the record's real target inside the
+        chain when it names one. [ap:IABDLR] §5, [ap:VL689Q] §6."""
         name, gate = node["title"], self.t.gate(node)
         if re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)", name):
             return True
-        return bool(re.search(r"\bChain\b", scope["title"]) and
-                    (gate.get("verdict") == "GO" or re.search(r"focused.*\bGO\b", name, re.I)))
+        if gate.get("verdict") != "GO" and not re.search(r"\bGO\b.*\bfocused\b|\bfocused\b.*\bGO\b", name, re.I):
+            return False
+        if not re.search(r"\bChain\b", scope["title"]):
+            return False
+        target = gate.get("target")
+        target = target.get("ap") if isinstance(target, dict) else target
+        match = re.search(r"\[ap:[A-Za-z0-9]+\]", str(target)) if target else None
+        if not match:
+            return True  # no node-target in the record; the caller's ancestry checks decide
+        try:
+            return self.t.below(self.t.resolve(match.group()), scope)
+        except BookkeepingError:
+            return False
 
     def final(self, scope):
         finals = [n for n in self.t.rows(scope) if self.t.accepted(n) and

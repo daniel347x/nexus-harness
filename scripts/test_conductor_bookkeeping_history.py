@@ -300,3 +300,222 @@ def test_spec_like_mixed_fences_keep_the_history_walk_readable():
     assert got["history_status"] == "valid", got["diagnostics"]
     assert "[ap:SPEC]" in [i["ap"] for i in got["inputs"]]
     assert got["frontier"][0]["prefix"] == "[ap:P1]"
+
+
+def authoring_decision(handle, name, scope, *, gate=None, dispatch=None):
+    note = (block({"gate_record": gate}) if gate else "") + (block({"dispatch": dispatch}) if dispatch else "")
+    return node(handle, name, scope, note=note)
+
+
+def select_final(handle, scope, rows, leaf, go, leaf_details=False):
+    return node(handle, f"⚖️ CONSOLIDATION · accepted · FINAL · covers {scope} · rev 1 · SELECT {leaf}", scope,
+                {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 1,
+                 "status": "accepted", "covers": {"scope": scope, "absorbs": [], "rows": rows},
+                 "sources": [leaf], "reads": [{"ap": leaf, "how": "subtree" if leaf_details else "note"}],
+                 "evidence": [go], "accepted": {"by": "C", "decision": "none (SELECT)", "cites": "none"}})
+
+
+def go_node(handle, scope, target, *, nested=False, with_target=True,
+            title="⚖️ GO · Chain 1 r1 · focused r1 · VERIFICATION"):
+    record = {"artifact": "Verdict", "verdict": "GO"}
+    if with_target:
+        record["target"] = f"{target} the audited result"
+    return node(handle, title, scope,
+                note=block({"gate_record": record}) if nested else block(record))
+
+
+def test_spec_authoring_lineage_is_not_activity():
+    # The spec-class authoring lineage (a SPEC_AUTHOR revision decision, a
+    # title-located spec deferral) is never execution activity; a decision that
+    # merely cites the LOCK stays activity. [ap:VL689Q] §3, [ap:IABDLR] §5.
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        node("[ap:USP1]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+        authoring_decision("[ap:REV1]", "⚖️ DECISION · accept A1–A4 · → rev 2 · on [ap:VER1] · conductor", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "target": "[ap:USP1]", "target_version": "rev 1",
+                                 "on": "[ap:VER1]"},
+                           dispatch={"role": "SPEC_AUTHOR", "mode": "REVISE",
+                                     "target": {"ap": "[ap:USP1]", "version": "rev 2"}}),
+        authoring_decision("[ap:DEFER]", "⚖️ DECISION · defer RS-27 · on [ap:USP1] · Manager-Session-347", "[ap:UNIT]"),
+        authoring_decision("[ap:OPEN]", "⚖️ DECISION · open the build · on [ap:SEAL3] · conductor", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "target": "[ap:USP1]", "target_version": "rev 3",
+                                 "on": "[ap:SEAL3]"}),
+        node("[ap:SEAL3]", "⚖️ DECISION · UnitSpec U1 rev 3 LOCK · on [ap:FAUD]", "[ap:UNIT]"),
+        result("[ap:R1]", "[ap:UNIT]"),
+        consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:OPEN]", "[ap:R1]"]),
+        accept("[ap:P1]", "[ap:UNIT]"),
+    ]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {"standing_inputs": []})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert "[ap:USP1]" in [i["ap"] for i in got["inputs"]]
+
+
+def test_title_mentions_do_not_make_child_scopes():
+    # Opening decisions, focused audit docks and RESULT roots are rows, not
+    # scopes; the real chains carry their own accepted SELECT FINALs and close
+    # on their focused GOs. [ap:VL689Q] host/§3, [ap:IABDLR] §5.
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        authoring_decision("[ap:OPEN1]", "⚖️ DECISION · open Chain 1 · on [ap:VD1] · Manager-Session-350", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "on": "[ap:VD1]"}),
+        node("[ap:VD1]", "⚖️ VERDICT · routing · GO", "[ap:UNIT]"),
+        node("[ap:CH1]", "📁 Chain 1", "[ap:UNIT]"),
+        result("[ap:R1C]", "[ap:CH1]", children=True),
+        node("[ap:AD1]", "📁 Audit 1 · Chain 1 r1 · focused · @ce8bdffe", "[ap:CH1]"),
+        go_node("[ap:GO1]", "[ap:AD1]", "[ap:R1C]"),
+        select_final("[ap:F1]", "[ap:CH1]", ["[ap:R1C]", "[ap:AD1]"], "[ap:R1C]", "[ap:GO1]", leaf_details=True),
+        authoring_decision("[ap:OPEN2]", "⚖️ DECISION · open Chain 2 · on [ap:VD2] · conductor L1", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "on": "[ap:VD2]"}),
+        node("[ap:CH2]", "📁 Chain 2", "[ap:UNIT]"),
+        result("[ap:R2C]", "[ap:CH2]", children=True),
+        node("[ap:AD2]", "📁 Audit 1 · Chain 2 r1 · focused · @ae1ccd19", "[ap:CH2]"),
+        go_node("[ap:GO2]", "[ap:AD2]", "[ap:R2C]", title="⚖️ GO · Chain 2 r1 · focused r1 · VERIFICATION"),
+        select_final("[ap:F2]", "[ap:CH2]", ["[ap:R2C]", "[ap:AD2]"], "[ap:R2C]", "[ap:GO2]", leaf_details=True),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:GO1]", "[ap:UNIT]"),
+        node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Unit 1 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 2, "status": "accepted",
+              "covers": {"scope": "[ap:UNIT]", "absorbs": [],
+                         "rows": ["[ap:OPEN1]", "[ap:CH1]", "[ap:OPEN2]", "[ap:CH2]", "[ap:CERT]"]},
+              "sources": ["[ap:F1]", "[ap:F2]"], "evidence": ["[ap:CERT]"],
+              "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+        accept("[ap:UF]", "[ap:UNIT]", version="rev 2"),
+    ]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {"standing_inputs": []})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"]
+
+
+def test_focused_go_exit_witnesses():
+    B = engine()
+
+    def chain(extra=(), final_evidence="[ap:GO1]"):
+        nodes = [
+            node("[ap:PROG]", "PROGRAM"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:PROG]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:F1]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+                  "covers": {"scope": "[ap:CH1]", "absorbs": [], "rows": ["[ap:R1]"]},
+                  "sources": ["[ap:R1]"], "evidence": [final_evidence],
+                  "accepted": {"by": "C", "decision": "[ap:AF1]", "cites": "none"}}),
+            accept("[ap:F1]", "[ap:CH1]", version="rev 1"),
+            *extra,
+        ]
+        return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:CH1]"], "nodes": nodes}
+
+    # The witnessed top-level focused GO, GO before focused in the title.
+    got = B.derive_inputs(chain(extra=[go_node("[ap:GO1]", "[ap:CH1]", "[ap:R1]")]),
+                          assignment(scope="[ap:CH1]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+    # The nested form and the opposite canonical title order keep working.
+    nested = go_node("[ap:GO1]", "[ap:CH1]", "[ap:R1]", nested=True,
+                     title="⚖️ focused r1 · VERIFICATION · GO")
+    got = B.derive_inputs(chain(extra=[nested]), assignment(scope="[ap:CH1]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+    # A verdict record with no node target still closes on ancestry.
+    bare = go_node("[ap:GO1]", "[ap:CH1]", "[ap:R1]", with_target=False)
+    got = B.derive_inputs(chain(extra=[bare]), assignment(scope="[ap:CH1]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+    # A plain RESULT names no exit witness; the refusal is preserved.
+    got = B.derive_inputs(chain(final_evidence="[ap:R1]"), assignment(scope="[ap:CH1]"), {})
+    assert got["history_status"] == "history_invalid"
+    assert any("no exit witness" in d["message"] for d in got["diagnostics"])
+
+    # A GO whose target is another scope's work does not close this chain.
+    stray = chain(extra=[go_node("[ap:GO1]", "[ap:CH1]", "[ap:OTHER]"),
+                         node("[ap:OTHER]", "⚖️ RESULT · another scope's work", "[ap:PROG]")])
+    got = B.derive_inputs(stray, assignment(scope="[ap:CH1]"), {})
+    assert got["history_status"] == "history_invalid"
+    assert any("no exit witness" in d["message"] for d in got["diagnostics"])
+
+    # Two accepted FINALs in one scope still compete.
+    second = node("[ap:F2]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                  {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+                   "covers": {"scope": "[ap:CH1]", "absorbs": [], "rows": ["[ap:R1]"]},
+                   "sources": ["[ap:R1]"], "evidence": ["[ap:GO1]"],
+                   "accepted": {"by": "C", "decision": "[ap:AF2]", "cites": "none"}})
+    got = B.derive_inputs(chain(extra=[second, accept("[ap:F2]", "[ap:CH1]", version="rev 1")]),
+                          assignment(scope="[ap:CH1]"), {})
+    assert any("Two accepted FINALs exist" in d["message"] for d in got["diagnostics"])
+
+
+def test_scope_identity_is_anchored():
+    B = engine()
+    titles = {"[ap:CH1]": "📁 Chain 1", "[ap:UNIT1]": "Unit U1 · a scope", "[ap:SESS2]": "📁 Session S2",
+              "[ap:WAYP1]": "📁 Waypoint 1", "[ap:WAVE1]": "📁 Wave 1",
+              "[ap:DEC1]": "⚖️ DECISION · open Chain 1 · on [ap:X]", "[ap:RES1]": "⚖️ RESULT · U4 Chain 2 r1 · done",
+              "[ap:AUD1]": "📁 Audit 1 · Chain 1 r1 · focused · @ce8bdffe",
+              "[ap:LOCK1]": "⚖️ DECISION · UnitSpec U1 rev 3 LOCK"}
+    rows = [node("[ap:PROG]", "PROGRAM")] + [node(h, title, "[ap:PROG]") for h, title in titles.items()]
+    t = B._Tree({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": rows})
+    for handle, title in titles.items():
+        expected = handle in ("[ap:CH1]", "[ap:UNIT1]", "[ap:SESS2]", "[ap:WAYP1]", "[ap:WAVE1]")
+        assert t.is_scope(t.resolve(handle)) is expected, title
+
+
+def test_skipped_rows_missing_and_competing_frontiers_still_fail():
+    B = engine()
+    # A FINAL whose span skips a real activity row still fails.
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        authoring_decision("[ap:OPEN]", "⚖️ DECISION · open the build · on [ap:LOCK] · conductor", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "on": "[ap:LOCK]"}),
+        result("[ap:R1]", "[ap:UNIT]"),
+        result("[ap:R2]", "[ap:UNIT]"),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R2]", "[ap:UNIT]"),
+        node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Unit 1 · rev 1 · SYNTHESIZE", "[ap:UNIT]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+              "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": ["[ap:R2]"]},
+              "sources": ["[ap:R2]"], "evidence": ["[ap:CERT]"],
+              "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+        accept("[ap:UF]", "[ap:UNIT]", version="rev 1"),
+    ]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "history_invalid"
+    assert any("skips an activity row" in d["message"] for d in got["diagnostics"])
+
+    # A covered child scope without its own accepted FINAL still fails.
+    orphan = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        node("[ap:CH1]", "📁 Chain 1", "[ap:UNIT]"),
+        result("[ap:R1C]", "[ap:CH1]"),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1C]", "[ap:UNIT]"),
+        node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Unit 1 · rev 1 · SYNTHESIZE", "[ap:UNIT]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1, "status": "accepted",
+              "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": ["[ap:CH1]", "[ap:CERT]"]},
+              "sources": ["[ap:R1C]"], "evidence": ["[ap:CERT]"],
+              "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+        accept("[ap:UF]", "[ap:UNIT]", version="rev 1"),
+    ]
+    got = B.derive_inputs({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": orphan},
+                          assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "history_invalid"
+    assert any("child without its accepted FINAL" in d["message"] for d in got["diagnostics"])
+
+    # Competing accepted PREFIXes at one scope still fail.
+    competing = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        result("[ap:R1]", "[ap:UNIT]"),
+        result("[ap:R2]", "[ap:UNIT]"),
+        consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]"]),
+        accept("[ap:P1]", "[ap:UNIT]"),
+        consolidation("[ap:P2]", "[ap:UNIT]", ["[ap:R2]"]),
+        accept("[ap:P2]", "[ap:UNIT]"),
+    ]
+    got = B.derive_inputs({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": competing},
+                          assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "history_invalid"
+    assert any("compete instead of absorbing" in d["message"] for d in got["diagnostics"])
