@@ -250,7 +250,7 @@ const state = {
   claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
-  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null, choiceEpoch: 0, launchFences: new Map(),
+  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, pendingTarget: null, choiceEpoch: 0, launchFences: new Map(),
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
   managerMove: null,
@@ -822,8 +822,19 @@ async function handleTargetMessage(event) {
   if (m.actionRevision <= last) return ack(false, 'old action; not applied');
   if (!state.targetActions.has(m.clientId) && state.targetActions.size >= 32) return ack(false, 'editor client limit; reload history');
   state.targetActions.set(m.clientId, m.actionRevision);
+  // A target message records the choice it carries when its target revision still matches (E6), and a newer
+  // choice of another Manager refuses an older one before any validation or ACK.
+  const intended = m.backend === 'opencode' ? {backend:'opencode', sessionId:m.sessionId} : {backend:'claude', targetRef:m.targetRef};
+  let pending = state.pendingTarget, recorded = false;
+  if (pending && !sameIntent(pending.target, intended)) {
+    if (pending.selectionRevision !== null && !pending.failed) return ack(false, 'a newer Manager choice won; not applied');
+    pending = null; // a failed or bridge-less choice is replaced by this newer target action
+  }
+  if (!pending && m.targetRevision === state.targetRevision) { pending = {clientId:m.clientId, selectionRevision:null, target:intended, failed:null, retry:null}; recorded = true; }
+  if (pending) { pending.failed = null; pending.retry = null; }
+  state.pendingTarget = pending;
+  if (recorded) state.choiceEpoch += 1;
   draftChanged(); // A deliberate target action invalidates an older ACK even before its validation GET returns.
-  state.claudePendingSelection = null;
   // Selecting a different Manager revokes the previous one's Send authority now, in both runtimes:
   // a selection that fails or times out leaves no target, never the old one behind the row on screen.
   // (A request carrying an outdated target revision is refused below and revokes nothing.)
@@ -845,11 +856,15 @@ async function handleTargetMessage(event) {
     ack(true, state.nativeTargetStatus);
   } catch (e) {
     if (e?.superseded) return ack(false, e.message);
-    if (m.automatic && m.backend !== 'opencode' && current()) {
-      state.claudePendingSelection = {ref:m.targetRef,revision:m.targetRevision,ticket,current,ack};
-      state.nativeTargetStatus = 'Connecting · checking the selected Manager again; draft retained';
+    if (m.automatic && m.backend !== 'opencode' && current() && pending && state.pendingTarget === pending) {
+      pending.failed = 'Connecting · checking the selected Manager again; draft retained';
+      pending.retry = {ref:m.targetRef, revision:m.targetRevision, ticket, current, ack};
+      state.nativeTargetStatus = pending.failed;
       status(state.nativeTargetStatus,'info'); ack(false,state.nativeTargetStatus,true);
-    } else { status('Target not applied: '+e.message,'err'); ack(false, e.message); }
+    } else {
+      if (pending && state.pendingTarget === pending) { pending.failed = 'Target not applied: '+e.message; state.pendingTarget = null; }
+      status('Target not applied: '+e.message,'err'); ack(false, e.message);
+    }
   } finally { renderTarget(); }
 }
 async function initializeTargetState() {
@@ -1186,7 +1201,7 @@ function olderManagerView() {
   try {
     unresolved = !!(oc ? openCodeManagerApi().pending(oc) : pendingConversationSend(t));
   } catch (_) { /* an unreadable journal offers nothing; its own warning stands */ }
-  const busy = unresolved || !!(state.sending || state.refineAbort || jobs.size || state.claudeControlSending || state.targetValidationAbort || state.claudePendingSelection || drafts?.live(active)?.mark === 'sending');
+  const busy = unresolved || !!(state.sending || state.refineAbort || jobs.size || state.claudeControlSending || state.targetValidationAbort || state.pendingTarget || drafts?.live(active)?.mark === 'sending');
   return {verdict, info, choice: lib.offer({draft, busy})};
 }
 function renderOlderManager() {
@@ -1202,7 +1217,7 @@ function renderOlderManager() {
 const MANAGER_MOVE_MS = 20000;  // past the frame's own target action: its 1.5 s discovery and 13 s ACK wait
 async function currentManagerSelected(info) {
   const end = Date.now() + MANAGER_MOVE_MS;
-  const there = () => !state.targetValidationAbort && !state.claudePendingSelection && (info.backend === 'opencode' ? state.ocManagerTarget?.sessionId === info.id :
+  const there = () => !state.targetValidationAbort && !state.pendingTarget && (info.backend === 'opencode' ? state.ocManagerTarget?.sessionId === info.id :
     !state.ocManagerTarget && state.claudeTarget?.executionId === info.id && (isClaudeManager() || reconnectableManager()));
   while (!there()) {
     if (Date.now() >= end) throw new Error('its selection did not finish');
@@ -1262,10 +1277,10 @@ function renderTarget() {
     renderClaudeManager(); renderNewManager(); paintDetailsSummary(); return;
   }
   $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
-   (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
+   (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.pendingTarget || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
       (pendingConversationSend() && !reconnectableManager()))));
   if ($('refine-send-btn')) $('refine-send-btn').disabled = $('send-btn').disabled;  // Refine and Send is a Send: available when Send is
-  if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true';
+  if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.pendingTarget) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
   renderClaudeManager(); renderNewManager();
@@ -1579,7 +1594,7 @@ async function refine(mode, passage, chainFocus) {
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
   if (state.sending) return status('a Send is running', 'err');
-  if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
+  if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   // With drafts this job is bound to the conversation selected now: a later selection never retargets or stops it.
   const frozen = freezeRefineTarget(undefined, true), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
@@ -1907,7 +1922,7 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
     }
     if (choice && state.pendingTarget === choice) state.pendingTarget = null;
     state.ocManagerTarget=data.target; state.ocManager=data; state.ocManagerError=null; state.ocManagerCatalog=null;
-    state.claudePendingSelection=null; state.claudeTargetError=null;
+    state.claudeTargetError=null;
     state.nativeTargetStatus='Ready: sending directly to OpenCode Manager '+data.title;
     void loadOpenCodeManagerCatalog(data.target);
     return data.target;
@@ -2588,7 +2603,7 @@ async function refineAdded(which, mode = 'refine', chained = false) {
   const running = addedRuns.get(which);
   if (running) { running.ctrl.reason_ = 'user'; running.ctrl.abort(); return 'cancelled'; }
   const stop = (text, error = true) => { newManagerStatus((chained ? 'Refine & ' + host.start + ' stopped · ' : '') + text + (chained ? ' Nothing started.' : ''), error); return 'refused'; };
-  if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true')
+  if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext, 'false') !== 'true')
     return stop('Connecting to the selected Manager; try again in a moment · your words are kept.', false);
   // Bound to the Manager selected now (its conversation is the context), as the main box's background Refine is.
   const frozen = freezeRefineTarget(undefined, true);
@@ -3226,7 +3241,7 @@ function renderClaudeManager() {
   if ($('claude-way-out-text')) $('claude-way-out-text').textContent = state.claudeJournalError ?
     'This browser’s Send/control journal cannot be read, so Send and the controls wait: export it (originals included) and clear it.' :
     stuck ? 'Send waits for message '+stuck.messageUuid.slice(0,8)+' ('+(stuck.note || 'receipt unresolved')+'). Check the conversation, then release it; it is never resent.' : '';
-  const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
+  const blocked = !manager || !!state.targetValidationAbort || !!state.pendingTarget || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
   const pendingControl = pendingClaudeControl();
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
   if ($('claude-settings-recheck')) $('claude-settings-recheck').disabled = blocked;
@@ -3367,16 +3382,16 @@ async function pollClaudeManager() {
   if (state.claudeObserving) return;
   state.claudeObserving = true;
   try {
-    const selection = !usingOpenCode && state.claudePendingSelection;
-    if (selection && !state.targetValidationAbort && !state.sending && !state.refineAbort && !state.claudeControlSending) {
-      if (!selection.current()) state.claudePendingSelection = null;
+    const choice = !usingOpenCode && state.pendingTarget?.retry ? state.pendingTarget : null;
+    if (choice && !state.targetValidationAbort && !state.sending && !state.refineAbort && !state.claudeControlSending) {
+      if (!choice.retry.current()) { if (state.pendingTarget === choice) state.pendingTarget = null; }
       else try {
-        const target = await acceptClaudeTarget(selection.ref,selection.revision,selection.current,false,selection.ticket);
-        state.claudePendingSelection = null; status(state.nativeTargetStatus,'ok'); selection.ack(true,state.nativeTargetStatus);
+        await acceptClaudeTarget(choice.retry.ref,choice.retry.revision,choice.retry.current,false,choice.retry.ticket);
+        status(state.nativeTargetStatus,'ok'); choice.retry.ack(true,state.nativeTargetStatus);
       } catch (_) { /* Retry only target validation, never an intent. */ }
     }
     if (!usingOpenCode && state.claudeLaunch?.phase === 'waiting') await adoptLaunchedManager();
-    if (!usingOpenCode && !state.claudePendingSelection && state.backend === 'claude' && (state.claudeTargetError || (!isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget(ticket);
+    if (!usingOpenCode && !state.pendingTarget && state.backend === 'claude' && (state.claudeTargetError || (!isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget(ticket);
     const t = !usingOpenCode && state.backend === 'claude' && isClaudeManager() && !state.claudeTargetError ? {...state.claudeTarget} : null;
     if (t) {
       try {
@@ -3462,7 +3477,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
   const ticket = choiceTicket(state.targetRevision);
   // away: an origin-bound Send whose Manager is no longer the selection; the selection's own state is not its business.
   const away = !!origin && !selectedNow(origin);
-  if (!away && (state.targetValidationAbort || state.claudePendingSelection)) return sendStopped('Connecting to the selected Manager · draft retained','info');
+  if (!away && (state.targetValidationAbort || state.pendingTarget)) return sendStopped('Connecting to the selected Manager · draft retained','info');
   const selected = origin ? origin.target : state.claudeTarget;
   if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return sendStopped(endedManagerText(selected),'info');
   if (selected?.source === 'host' && selected.role === 'Manager' && !isClaudeManager(selected) && !reconnectableManager(selected)) return sendStopped('Connecting · readiness is checked automatically; draft retained','info');
@@ -3643,7 +3658,7 @@ function applyClaudeControlReceipt(op,r) {
 // ]
 async function controlClaude(operation,value) {
   if (state.backend === 'claude' && state.ocManagerTarget) return controlOpenCodeManager(operation,value);
-  if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · control not submitted','info');
+  if (state.targetValidationAbort || state.pendingTarget) return status('Connecting to the selected Manager · control not submitted','info');
   if (state.claudeTarget?.source === 'host' && state.claudeTarget.role === 'Manager' && state.claudeTarget.lifecycle !== 'ended' && !isClaudeManager()) return status('Connecting · readiness is checked automatically; control not submitted','info');
   if (state.claudeTargetError) return status('native control blocked: '+state.claudeTargetError,'err');
   if (state.backend !== 'claude' || !isClaudeManager()) return status('native controls unavailable: view-only target','err');
