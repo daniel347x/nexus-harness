@@ -457,10 +457,10 @@ async def read_node(wf, handle: str) -> dict:
 #   id=oc-seal@root_children,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Read live direct-child notes through the existing scry file transport and owned-artifact cleanup so a large live subtree is not one MCP response. The daemon forbids archive file output; that specific refusal retains the existing in-band archive read through SealClient. Completed artifact lists remain supported.,
+#   comment=Read live direct-child notes through the existing scry file transport and owned-artifact cleanup so a large live subtree is not one MCP response. Honor both completed and raw completedAt when filtering; explicit inclusion keeps completed artifact lists readable. The daemon's specific archived-file-output refusal retains the existing in-band archived read through SealClient.,
 # ]
 async def root_children(wf, core: str, *, include_completed=False) -> list[dict]:
-    """Live child notes use the existing file reader (CF-31); archives retain their supported in-band read."""
+    """Live notes use the file reader; archives retain their in-band read. Both honor raw completion timestamps."""
     from oc_archive_cut import scry_source
     try:
         reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
@@ -476,12 +476,13 @@ async def root_children(wf, core: str, *, include_completed=False) -> list[dict]
                 or not isinstance(reply.get("root"), dict)):
             raise RuntimeError(f"archived child read of [ap:{core}] failed: {str(txt)[:200]}")
         return [c for c in reply.get("children") or [] if isinstance(c, dict)
-                and (include_completed or not c.get("completed"))]
+                and (include_completed or not (c.get("completed") or c.get("completedAt")))]
     if (reply.get("mode") != "file" or not isinstance(terrain, dict)
             or not terrain.get("export_root_id") or terrain.get("export_root_children_status") != "complete"
             or not isinstance(terrain.get("nodes"), list)):
         raise RuntimeError(f"child read of [ap:{core}] is incomplete")
-    return [c for c in terrain["nodes"] if isinstance(c, dict) and (include_completed or not c.get("completed"))]
+    return [c for c in terrain["nodes"] if isinstance(c, dict)
+            and (include_completed or not (c.get("completed") or c.get("completedAt")))]
 
 
 async def dock_children(wf, dock: str) -> list[dict]:

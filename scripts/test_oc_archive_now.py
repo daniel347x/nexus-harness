@@ -145,8 +145,12 @@ class DailyRunner(unittest.TestCase):
         self.assertEqual([(p["dock"], p["nodes"], p["working_lane"]) for p in pending], [("d1", 5, 1)])
 
 
-def test_daily_seal_child_read_keeps_the_whole_large_sse_reply(tmp_path, monkeypatch):
-    """The daily passes its own client to Seal: a large child note must not hit the SDK's 16 MiB event cap."""
+def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path, monkeypatch):
+    """The daily's real client consumes a small SSE file receipt, not a 17 MiB in-band child body.
+
+    Replaces test_daily_seal_child_read_keeps_the_whole_large_sse_reply. The file row uses the real daemon's
+    completedAt shape (no synthetic completed field), with depth-capped descendants and complete child notes.
+    """
     import oc_common
     import oc_seal
     import oc_view
@@ -154,25 +158,60 @@ def test_daily_seal_child_read_keeps_the_whole_large_sse_reply(tmp_path, monkeyp
     from test_workflowy_invocation import Peer, serving
 
     note = "x" * (17 * 1024 * 1024) + "\nEnd of the complete child note."
-    payload = {"success": True, "root": {"id": "root", "name": "[ap:PRG001] Program"}, "children": [
-        {"id": "large", "name": "Large finished record", "note": note},
-        {"id": "completed", "name": "Completed record", "note": "Still present in the reply.", "completed": True},
-        {"id": "last", "name": "Last child", "note": "The end of the child list."},
+    terrain = {"export_root_id": "root", "export_root_name": "[ap:PRG001] Program",
+               "export_root_note": "The complete root note.", "export_root_children_status": "complete",
+               "original_ids_seen": ["root", "large", "grandchild", "completed", "last"], "nodes": [
+        {"id": "large", "name": "Large finished record", "note": note, "completedAt": None,
+         "children": [], "children_status": "truncated_by_depth"},
+        {"id": "completed", "name": "Completed record", "note": "Still present in the file.", "completedAt": 123},
+        {"id": "last", "name": "Last child", "note": "The end of the child list.", "completedAt": None},
     ]}
     peer = Peer(sse=True)
-    peer.reader = lambda request: payload
-    seen = []
+    outputs, receipts, seen = [], [], []
+    keystones = tmp_path / "nexus_backups"
+    keystones.mkdir()
+    unrelated = keystones / "someone-elses-read.json"
+    unrelated.write_text("Unrelated earlier evidence.")
+
+    def file_reader(request):
+        args = request["params"]["arguments"]
+        assert (request["params"]["name"], args["verb"]) == ("node", "scry")
+        params = args["params"]
+        path = Path(params["output_file"])
+        assert path.parent.is_dir()
+        assert params["depth"] == 1 and params["allow_anchor_dock"]
+        assert params["size_limit"] == 2 ** 63 - 1
+        body = json.dumps(terrain).encode()
+        path.write_bytes(body)
+        # The existing read owner must remove all its twins and its exact returned keystone, not an older file.
+        path.with_suffix(".md").write_text("Companion Markdown.")
+        path.with_suffix(".original").write_bytes(body)
+        keystone = keystones / f"owned-{len(outputs)}.json"
+        keystone.write_bytes(body)
+        outputs.append((path, keystone))
+        receipt = {"success": True, "mode": "file", "terrain_file": str(path),
+                   "node_count": 5, "depth": 1, "keystone_backup_path": str(keystone)}
+        receipts.append(receipt)
+        return receipt
+
+    peer.reader = file_reader
 
     async def archive_batch(wf, args, export_pending):
+        assert isinstance(wf, oc_seal.SealClient)
         children = await oc_seal.root_children(wf, "PRG001")
         assert [child["id"] for child in children] == ["large", "last"]
         assert children[0]["note"] == note
         assert children[-1]["note"] == "The end of the child list."
         seen.extend(children)
+        complete = await oc_seal.root_children(wf, "PRG001", include_completed=True)
+        assert [child["id"] for child in complete] == ["large", "completed", "last"]
+        assert complete[1]["note"] == "Still present in the file."
         return {"archives": [], "sealed_summary": ""}
 
     monkeypatch.setattr(D, "archive_batch", archive_batch)
     monkeypatch.setattr(D, "report_dir", lambda: tmp_path)
+    monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(keystones))
     monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
     args = SimpleNamespace(apply=False, min_mib=1.0, program=None, export_only=False, sealed_only=True)
     with serving(peer) as url:
@@ -181,7 +220,11 @@ def test_daily_seal_child_read_keeps_the_whole_large_sse_reply(tmp_path, monkeyp
         assert asyncio.run(D.daily(args)) == 0
     assert len(seen) == 2
     assert peer.effects == [("node", "scry", {"root_handle": "[ap:PRG001]", "depth": 1,
-                                            "size_limit": 2 ** 63 - 1, "allow_anchor_dock": True})]
+                                            "size_limit": 2 ** 63 - 1, "allow_anchor_dock": True,
+                                            "output_file": str(path)}) for path, _ in outputs]
+    assert len(outputs) == 2 and all(not path.parent.exists() and not key.exists() for path, key in outputs)
+    assert unrelated.read_text() == "Unrelated earlier evidence."
+    assert max(len(json.dumps(receipt)) for receipt in receipts) < 2000
     report, = tmp_path.glob("daily-*.json")
     assert json.loads(report.read_text())["apply"] is False
 
