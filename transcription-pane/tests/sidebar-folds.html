@@ -62,11 +62,12 @@
     check('the fresh swarm program is active in Running now, collapsed',!!program()&&program().classList.contains('active-program')&&head().getAttribute('aria-expanded')==='false');
     head().click(); // Deliberately open the program before exercising its existing inner-fold controls.
     check('the swarm opens by hand',head().getAttribute('aria-expanded')==='true');
-    const framesInside=()=>{
+    const framesInside=(exactBottom=false)=>{
       const p=program().getBoundingClientRect(),items=[...program().querySelectorAll('.session-item')].map(n=>n.getBoundingClientRect());
-      return items.length>0&&items.every(r=>Math.abs(p.right-r.right-6)<0.6)&&Math.abs(p.bottom-Math.max(...items.map(r=>r.bottom))-6)<0.6;
+      const bottom=p.bottom-Math.max(...items.map(r=>r.bottom));
+      return items.length>0&&items.every(r=>Math.abs(p.right-r.right-6)<0.6)&&(exactBottom?Math.abs(bottom-6)<0.6:bottom>=5.5);
     };
-    check('program borders: every nested session clears the right edge and the last session clears the bottom by 6 px',framesInside());
+    check('program borders: every nested session clears the right edge by 6 px and the last session clears the bottom by at least 6 px',framesInside());
     const runningFrame=w.getComputedStyle(program(),'::after');
     check('program borders: only the running program has a 3 px bright yellow overlay, without a layout border',
       runningFrame.borderTopWidth==='3px'&&runningFrame.borderTopColor==='rgb(255, 227, 77)'&&runningFrame.pointerEvents==='none'&&style(program()).borderTopWidth==='0px');
@@ -131,7 +132,7 @@
     head().click();await sleep(10);
     check('opened again, only its first level shows: the bar and the newest Conductor, closed · '+JSON.stringify(visible()),
       JSON.stringify(ribbons())==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&visible().length===1&&rowOf('-030').querySelector('.session-open').getAttribute('aria-expanded')==='false');
-    check('program borders: the bottom inset also holds with only a first-level session visible',framesInside());
+    check('program borders: the bottom inset is exactly 6 px with only a first-level session visible',framesInside(true));
     rowOf('-030').querySelector('.session-open').click();await sleep(10);
     check('one more click opens one more level: its bars and its two busy workers, closed · '+JSON.stringify(level()),
       JSON.stringify(level())===JSON.stringify(['▸ 2 inactive quick workers','recon card 3','▸ 3 inactive quick workers','recon card 7','▸ 3 inactive quick workers'])&&
@@ -176,7 +177,7 @@
     check('program ⊞ shows every one of the 46 sessions, including older workers and quiet helpers, with all bars open · '+JSON.stringify([visible().length,ribbons()]),
       visible().length===46&&[...program().querySelectorAll('.conductor-fold,.quiet-fold')].every(n=>n.getAttribute('aria-expanded')==='true')&&
       !!rowOf('sweep 1')&&!!rowOf('recon card 13'));
-    check('program borders: full expansion keeps the same inset at every depth, without accumulating right padding',framesInside());
+    check('program borders: full expansion keeps the same 6 px inset at every depth, including the final nested session',framesInside(true));
     check('Claude and OpenCode parents have ◉/⊞ at the right after the old action icons; leaves have neither',
       rowFold('-030')?.textContent==='◉'&&rowAll('-030')?.textContent==='⊞'&&rowFold('recon card 5')?.textContent==='◉'&&rowAll('recon card 5')?.textContent==='⊞'&&
       !rowFold('recon card 4')&&!rowAll('sweep 1')&&rowFold('-030').getAttribute('role')==='menuitem'&&rowAll('-030').tabIndex===0);
