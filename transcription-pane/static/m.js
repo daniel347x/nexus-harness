@@ -3370,7 +3370,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!ocApi) return;
     for (const rec of ocEntries('send')) {
       if (rec.notSent || rec.releasedAt || rec.handledAck || state.receiptBusy.has('oc:'+rec.operationId)) continue;
-      if (ocApi.acknowledged(rec)) { phoneApplyOcReceipt(rec,{quiet:true}); continue; }
+      if (ocApi.acknowledged(rec)) { try { phoneApplyOcReceipt(rec,{quiet:true}); } catch (e) { rec.note='Receipt observation unavailable: '+e.message+' · same operation only, never resend'; } continue; }
       if (['failed','conflict'].includes(rec.receipt?.state)) continue;
       state.receiptBusy.add('oc:'+rec.operationId);
       try { phoneApplyOcReceipt(await ocApi.poll(rec),{quiet:true}); }
