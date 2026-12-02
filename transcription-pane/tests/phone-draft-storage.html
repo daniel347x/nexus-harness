@@ -59,7 +59,7 @@
         bytes()<1024*1024&&JSON.parse(f.storage.get('pane_m_v1:original')).some(entry=>entry.text===longest)&&!!f.api.drafts());
       check('Leg 7: the current one-level Last original display remains complete',node('original').value===longest);
       const oldId=f.api.drafts().activeId();
-      node('drafts').querySelector('[data-id="'+oldId+'"] .dr-delete').click();
+      node('drafts').querySelector('[data-id="'+oldId+'"] + .dr-delete').click();
       check('Leg 7: X closes a recovered old pill after the full-origin reload',!f.api.drafts().get(oldId));
       frame.contentWindow.document.querySelector('.dr-restore').click();
       check('Leg 7: Restore deleted draft retains its complete alternate',f.api.drafts().active().alt.text===longest);
