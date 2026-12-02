@@ -4,7 +4,7 @@ cut_stamps(text, doc_key, level=None) -> (clean_text, edge_dicts).
 mentions(text, src, level=None, ts=None), fate_edges(...) -> edge_dicts.
 copy_of(index, doc_key=None) canonicalizes equal normalized chunks and returns
 the edges it wrote. It chooses the lowest level, then earliest event and ref.
-replies_to(doc_key, target) -> one edge or an empty list.
+replies_to(doc_key, target, how="mechanical") -> one edge or an empty list.
 """
 from __future__ import annotations
 
@@ -17,6 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 STAMP = re.compile(r"\[desk:(DR-\d{8}-\d{3})\]")
 MENTION = re.compile(r"\[ap:[A-Z0-9]{4,8}\]|(?:CLM|DR)-\d{8}-\d{3}|"
                      r"Manager-Session-\d{3,4}(?:-[a-z])?")
+RELATIONS = frozenset(("quotes", "relays", "rests_on", "copy_of", "supersedes",
+                       "answers", "confirms", "overrules", "replies_to", "child_of",
+                       "mentions", "owns", "for_item", "see_also", "appears_in", "about",
+                       "annotates", "note_summary", "summarizes", "reply_context"))
+HOW_VALUES = frozenset(("mechanical", "explicit", "declared", "verified"))
 
 
 def cut_stamps(text: str, doc_key: str, level: int | None = None) -> tuple[str, list[dict]]:
@@ -61,9 +66,17 @@ def fate_edges(text: str, src: str, level: int = 1, ts=None) -> list[dict]:
     return result
 
 
-def replies_to(doc_key: str, target: str | None) -> list[dict]:
+def replies_to(doc_key: str, target: str | None, *, how: str = "mechanical") -> list[dict]:
+    """An explicit named Reply source, or merely the message before his."""
     return [{"src": doc_key, "rel": "replies_to", "dst": target, "src_level": 1,
-             "how": "mechanical"}] if target else []
+             "how": how}] if target else []
+
+
+def relation_label(rel: str, how: str) -> str:
+    """Navigation wording is not an assertion that adjacency means an answer."""
+    if rel == "replies_to":
+        return "reply to the named message" if how == "explicit" else "the message before his"
+    return rel
 
 
 def copy_of(db, doc_key: str | None = None) -> list[dict]:

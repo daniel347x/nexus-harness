@@ -181,7 +181,7 @@ def delete_doc(db, key: str):
     db.execute(f"DELETE FROM fts_l{row['level']} WHERE rowid IN "
                "(SELECT chunk_id FROM chunks WHERE doc_id=?)", (row["doc_id"],))
     db.execute("""DELETE FROM edges WHERE (src=? OR substr(src,1,?)=?)
-                  AND how IN ('mechanical','verified')""", (key, len(key) + 1, key + "¶"))
+                  AND how IN ('mechanical','explicit','verified')""", (key, len(key) + 1, key + "¶"))
     # Stamp edges point into the doc and are owned by its ingestion.
     db.execute("DELETE FROM edges WHERE dst=? AND rel='appears_in' AND how='mechanical'", (key,))
     db.execute("DELETE FROM docs WHERE doc_id=?", (row["doc_id"],))
@@ -191,7 +191,7 @@ def delete_doc(db, key: str):
 #   id=opc-memory@upsert_doc,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Atomically replaces a changed document with its labelled chunks and FTS rows; drops old vectors and rebuilds source-owned mechanical and verified edges. Equal content hashes write nothing.,
+#   comment=Atomically replaces a changed document with labelled chunks and FTS rows; drops old vectors and rebuilds source-owned mechanical explicit and verified edges. Equal content hashes write nothing.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
     """Write one source document in a savepoint; the caller owns the outer commit."""
