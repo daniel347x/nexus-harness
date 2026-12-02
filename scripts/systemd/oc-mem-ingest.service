@@ -1,0 +1,16 @@
+[Unit]
+Description=Manager memory ingest: History, Manager Sessions, nexus-data and the memory files into the index (opencode-companion oc.sh mem ingest)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Three minutes after History's capture (:10 :25 :40 :55). Skips itself (exit 0) while another ingest runs.
+ExecStart=/bin/bash "@OC_SH@" mem ingest
+TimeoutStartSec=840
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

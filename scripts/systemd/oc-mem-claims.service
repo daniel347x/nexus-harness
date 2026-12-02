@@ -1,0 +1,15 @@
+[Unit]
+Description=Manager memory claim writer: start the nightly run (oc.sh mem claims run)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" mem claims run --no-wait
+TimeoutStartSec=600
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

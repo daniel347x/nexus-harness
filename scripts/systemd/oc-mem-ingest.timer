@@ -1,0 +1,10 @@
+[Unit]
+Description=Manager memory ingest every 15 minutes, three minutes after History's capture
+
+[Timer]
+OnCalendar=*:13/15
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
