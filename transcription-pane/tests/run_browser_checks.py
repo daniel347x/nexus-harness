@@ -71,6 +71,9 @@ SUITES += ('phone-first-dictated-send',)
 FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
                         for case in ('index', 'mirror', 'visible', 'migration')})
 SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))
+# Leg 7 evidence: Dan's long dictation (about 20 KB, many paused chunks, an idle structure pass after each, 📤 at the
+# end and the bottom Send when nothing was sent), on the same real /m modules and inert transport.
+SUITES += ('phone-long-dictated-flow',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)

@@ -1,0 +1,269 @@
+<!doctype html><meta charset="utf-8"><title>Phone long multi-chunk dictation · actual modules and inert transport</title>
+<style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone"></iframe><pre id="results">running…</pre><pre id="progress" hidden>starting</pre>
+<script>
+/* Dan's long dictation: ~20 KB in 20 paused chunks, an idle structure pass after each chunk (as on his phone),
+   📤 (Finish and send) at the end, and the bottom Send when the finish sent nothing. Real /m modules on an inert,
+   offline transport; the storage is healthy (no quota pressure), so a failure here is the product's own flow.
+   Built from tests/phone-first-dictated-send.html: same modules, same mock transport kind, same real iframe. */
+(async()=>{
+  const phase=name=>{document.getElementById('progress').textContent=name;};
+  const checks=[],check=(name,passed,detail)=>checks.push({name,passed:!!passed,detail});
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async(fn,name,loops=160)=>{for(let i=0;i<loops;i++){if(fn())return true;await sleep(20);}return false;};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  // The message: 20 chunks of about 990 characters each (about 20 KB together), each with a unique opening so a
+  // structure heading can anchor on it. Clean prose; the chunk Refine returns the words unchanged.
+  const CHUNKS=20,TARGET=990,PASS_CHUNKS=10;   // the lane allows 10 idle passes per draft (structure-pass.js MAX_PASSES)
+  const BANK=('the quiet morning light comes through the tall windows and lands on the wooden table where the papers wait ' +
+    'in a stack beside the cold cup of coffee and the small notebook with its pages turned back to the place I stopped ' +
+    'reading last night before the rain began and the room grew darker while the street outside stayed empty for a while ' +
+    'until the first cars passed and the day finally started moving around me and the work I had been putting off ' +
+    'for so long seemed simple enough to begin with one honest sentence at a time and no plan beyond the next word ' +
+    'and the next one after that until the page filled').split(' ');
+  const chunkText=n=>{const words=[`Chunk ${n} of the long dictation.`];for(let i=(n-1)*13;words.join(' ').length<TARGET;i++)words.push(BANK[i%BANK.length]);return words.join(' ');};
+  const chunksText=Array.from({length:CHUNKS},(_,i)=>chunkText(i+1));
+  const f=window.dictationLongFixture={errors:[],sends:[],chunks:0,refines:[],statuses:[],pills:[],flow:[],requests:[],notices:[],
+    chunksText,chunksTargets:[],structureCalls:0,refineCalls:0,calls:0,active:0,serviceMs:2,finishing:false,afterBottom:false,
+    storageBytes:()=>{let chars=0;for(const [k,v] of f.storage||[])chars+=String(k).length+String(v).length;return chars;}};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=['m.html','m.css','older-manager.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','browser-storage.js','opencode-manager.js','edit-records.js','drafts.js','status-toast.js','structure-pass.js','dictation.js','conversation-reader.js','conversation-selection.js','m.js'];
+    const [html,css,olderCss,statusCss,...scripts]=await Promise.all(files.map(read));
+    const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
+      return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+        scopes:[{label:'main',scopeRef:'main-'+n}],title,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};};
+    const managerRow=manager('3','Manager-Session-344');f.managers=[managerRow];
+    const mock=`
+      const f=parent.dictationLongFixture;
+      addEventListener('error',event=>f.errors.push(String(event.message)));
+      addEventListener('unhandledrejection',event=>f.errors.push(String(event.reason?.message||event.reason)));
+      const store=new Map(f.seed || [['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
+      f.storage=store;
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
+        getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,String(value)),removeItem:key=>store.delete(key)}});
+      const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
+      Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
+      class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
+        resume(){return Promise.resolve()}close(){this.state='closed';return Promise.resolve()}
+        createMediaStreamSource(){return {connect(){},disconnect(){}}}createGain(){return {gain:{value:1},connect(){},disconnect(){}}}}
+      class Worklet{constructor(){this.port={postMessage:message=>{if(message==='flush')queueMicrotask(()=>this.port.onmessage?.({data:'done'}))}};window.testAudio=this}
+        connect(){}disconnect(){}}
+      globalThis.AudioContext=Context;globalThis.AudioWorkletNode=Worklet;
+      Object.defineProperty(navigator,'wakeLock',{value:{request:async()=>({released:false,release:async()=>{}})}});
+      // Fixture clock only: the phone's idle structure pass waits 9 s after a chunk. The runner's virtual-time budget
+      // is 16 s, so a long dictation's 9 s waits are shortened here (the product's scheduling logic is untouched).
+      const realNow=Date.now.bind(Date);let skew=0;
+      Date.now=()=>realNow()+skew;
+      const realTimeout=window.setTimeout.bind(window);
+      window.setTimeout=(fn,ms,...args)=>{if(typeof ms==='number'&&ms>=4000&&ms<=30000){skew+=ms-15;return realTimeout(fn,15,...args);}return realTimeout(fn,ms,...args);};
+      const env=value=>({schemaVersion:1,backend:'claude',...value}),json=value=>new Response(JSON.stringify(value));
+      const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      const pin={leafRef:'leaf',fileEpoch:'epoch',contextIdentity:'context'};
+      const chunkIn=body=>{const m=[...String(body).matchAll(/Chunk (\\d+) of the long dictation/g)];return m.length?Number(m.at(-1)[1]):0;};
+      const textOf=n=>f.chunksText[n-1]??('Chunk '+n+' of the long dictation. A short controlled chunk for the downgrade.');
+      window.fetch=async(url,options={})=>{
+        const u=new URL(url,parent.location.href),q=u.searchParams;
+        f.requests.push({path:u.pathname,method:options.method||'GET'});
+        if(String(url).startsWith('https://openrouter.ai/')){
+          f.active++;
+          try {
+            const raw=String(options.body),structure=raw.includes('STRUCTURE MODE'),n=chunkIn(raw)||1,
+              call={structure,chunk:n,at:f.calls++,bytes:raw.length,final:!!f.finishing,afterBottom:!!f.afterBottom,phase:f.phase||'main'};
+            f.refines.push(call);
+            if(structure)f.structureCalls++;else f.refineCalls++;
+            await wait(f.serviceMs);
+            if(!structure&&n===f.failChunk)return new Response(JSON.stringify({error:{message:'Injected chunk Refine refusal'}}),{status:400});
+            if(!structure)return json({choices:[{finish_reason:'stop',message:{content:textOf(n)}}]});
+            const find=textOf(n).split(' ').slice(0,8).join(' ');
+            // The finish's one pass adds a heading over the whole draft's first part; idle passes head each new chunk.
+            const heading=f.finishing&&!f.finalPassed?(f.finalPassed=true,'## Long dictation'):'## Part '+n;
+            return json({choices:[{finish_reason:'stop',message:{content:JSON.stringify([{op:'heading',find,replace:heading+'\\n'+find}])}}]});
+          } finally { f.active--; }
+        }
+        if(u.pathname==='/api/dictation'){
+          const n=++f.chunks;f.active++;
+          try{await wait(f.serviceMs);return json({text:textOf(n),seconds:1});}finally{f.active--;}
+        }
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:f.managers,hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',sessions:[],status:'complete'});
+        if(u.pathname==='/api/opencode/events')return json({schemaVersion:1,backend:'opencode',sessionRef:q.get('id'),scopeRef:'main',
+          fileEpoch:'grok-epoch',events:[],eventUpdates:[],deltaCursor:'grok-tail',hasMore:false,status:'complete',role:'worker'});
+        const row=f.managers.find(row=>row.executionId===q.get('executionId')||row.targetRef===q.get('targetRef')||row.sessionRef===q.get('sessionRef'))||f.managers[0];
+        if(u.pathname==='/api/claude/state')return json(env({...row,liveState:{native_session_state:'idle',primary_turn_open:false,
+          settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}));
+        if(u.pathname==='/api/claude/context'){const text='[USER] CONTEXT-FOR:'+row.executionId;return json(env({...row,...pin,status:'stored',
+          targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text,bytes:new TextEncoder().encode(text).length,leafUuid:null,historyBoundaries:[]}));}
+        if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
+          events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
+        if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({...row,
+          receipt:f.receipts?.get(q.get('messageUuid'))||null,controlReceipt:null}));
+        if(u.pathname==='/api/claude/send'){
+          const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);
+          f.sends.push({executionId:body.executionId,messageUuid:body.messageUuid,generation:body.generation,
+            originalLength:String(body.original||'').length,submittedLength:String(body.submitted||'').length,
+            hasLastChunk:String(body.submitted||'').includes('Chunk '+f.chunksText.length+' of the long dictation')});
+          const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged'};
+          f.receipts??=new Map();f.receipts.set(body.messageUuid,receipt);return json(env({...recipient,receipt}));
+        }
+        if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        (f.unknown??=[]).push(u.pathname);
+        return new Response(JSON.stringify({error:'fixture: no route'}),{status:404});
+      };
+    `;
+    const frame=document.getElementById('phone'),app=scripts.pop();
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+olderCss+statusCss+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts,app+'\nparent.dictationLongFixture.api=phoneManager;']
+        .map(source=>'<script>'+safe(source)+'<\/script>').join('')+'</body>');
+    await new Promise(resolve=>frame.onload=resolve);
+    const booted=await until(()=>f.api,'phone boot');
+    check('the actual /m page boots on the inert transport',booted,{errors:f.errors.slice()});
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=f.api,box=el('draft');
+    new w.MutationObserver(()=>{const last=f.statuses.at(-1);
+      if(!last||last.text!==el('status').textContent)f.statuses.push({text:el('status').textContent,error:el('status').dataset.error||''});})
+      .observe(el('status'),{childList:true,subtree:true,characterData:true});
+    const pills=()=>[...d.querySelectorAll('#m-chips-row .dr-pill')].map(p=>({label:p.querySelector('.dr-label')?.textContent,
+      mark:p.querySelector('.dr-pick')?.dataset.mark||'',glyph:p.querySelector('.dr-mark')?.textContent||''}));
+    const ui=()=>({mic:el('mic').dataset.state,micPause:el('mic-pause').hidden?'hidden':el('mic-pause').textContent,
+      sendDisabled:el('send').disabled,sendCancel:!el('send-cancel').hidden,
+      structure:el('structure').hidden?'':el('structure').querySelector('.m-structure-text').textContent,
+      moreError:el('more').dataset.error||'',status:el('status').textContent,statusError:el('status').dataset.error||'',
+      rounds:el('latest').dataset.unseen||'',draftLength:box.value.length});
+    const waitIdle=async name=>{await until(()=>f.active===0,name,80);await sleep(30);};
+    await until(()=>el('managers').querySelector('[data-execution-id="'+managerRow.executionId+'"]'),'Manager chip');
+    el('managers').querySelector('[data-execution-id="'+managerRow.executionId+'"]').click();
+    const chosen=await until(()=>api.state.target?.executionId===managerRow.executionId&&!api.state.sending,'Manager selected');
+    check('a live Manager is selected for the dictation',chosen,{target:api.state.target?.executionId});
+    await sleep(100);
+    const samples=new w.Int16Array(16000);samples.fill(7);
+    el('mic').click();
+    const recording=await until(()=>el('mic').dataset.state==='recording','recording starts');
+    check('🎙 starts recording',recording,{mic:el('mic').dataset.state});
+    for(let n=1;n<=CHUNKS;n++){
+      phase('Chunk '+n+' of '+CHUNKS);
+      const refineFrom=f.refineCalls,passFrom=f.structureCalls,at=f.calls;
+      w.testAudio.port.onmessage({data:samples});
+      el('mic').click();                                    // ⏸: this chunk goes, recording pauses
+      const paused=await until(()=>el('mic').dataset.state==='paused','pause chunk '+n,120);
+      const refined=await until(()=>f.refineCalls>refineFrom,'chunk '+n+' Refine starts',200);
+      await waitIdle('chunk '+n+' settled');
+      const landed=box.value.length>=n*TARGET-40;
+      let pass=null;   // null: not awaited (the lane allows 10 idle passes; later chunks have none by design)
+      if(n<=PASS_CHUNKS){pass=await until(()=>f.structureCalls>passFrom,'chunk '+n+' idle structure pass',120);await waitIdle('chunk '+n+' pass settled');}
+      await sleep(20);
+      f.pills.push({after:n,paused,refined,landed,idlePass:pass,calls:f.calls-at,storageChars:f.storageBytes(),pills:pills(),ui:ui(),
+        refineBytes:(f.refines.at(-1)?.structure?null:f.refines.at(-1)?.bytes??null)});
+      if(n<CHUNKS)el('mic').click();                        // ▶: resume for the next chunk
+    }
+    const draftChars=box.value.length,lastPill=pills();
+    f.flow.push(['last chunk landed',{draftChars,pills:lastPill,ui:ui()}]);
+    // 📤 Finish and send, exactly as Dan taps it, and then look away.
+    f.finishing=true;f.finalPassed=false;f.finishFrom={structure:f.structureCalls,sends:f.sends.length,calls:f.calls};
+    el('mic-pause').click();
+    f.flow.push(['📤 pressed',f.finishFrom]);
+    const passSeen=await until(()=>f.structureCalls>f.finishFrom.structure,'final structure pass',200);
+    await waitIdle('final pass settled');
+    const sentAfterFinish=await until(()=>f.sends.length>f.finishFrom.sends,'Send after the finish',250);
+    f.flow.push(['after finish',{passSeen,sent:sentAfterFinish,sends:f.sends.length,ui:ui(),pills:pills(),callsAfterFinish:f.calls-f.finishFrom.calls}]);
+    if(sentAfterFinish)await until(()=>box.value===''&&!api.state.sending,'draft cleared after Send',160);
+    // The bottom Send, when the finish sent nothing (Dan: it "triggers the structure pass a second time … and it's not sending").
+    let bottom={used:false};
+    if(!sentAfterFinish){
+      f.afterBottom=true;f.bottomFrom={structure:f.structureCalls,sends:f.sends.length,calls:f.calls};
+      el('send').click();
+      const bottomSent=await until(()=>f.sends.length>f.bottomFrom.sends,'Send from the bottom button',250);
+      await waitIdle('bottom Send settled');
+      bottom={used:true,sent:bottomSent,newStructureCalls:f.structureCalls-f.bottomFrom.structure,
+        newCalls:f.calls-f.bottomFrom.calls,draftLength:box.value.length,ui:ui(),pills:pills(),
+        structureText:f.refines.slice(-3).map(call=>({structure:call.structure,afterBottom:call.afterBottom,final:call.final}))};
+      f.flow.push(['bottom Send',bottom]);
+    }
+    const sendsAfter=f.sends.length;
+    f.flow.push(['end',{sends:sendsAfter,draftChars:box.value.length,pills:pills(),ui:ui(),storageChars:f.storageBytes()}]);
+    // Words survive a reload: only meaningful when nothing was sent (a sent draft is cleared by its receipt).
+    let reload={ran:false};
+    if(sendsAfter===0){
+      const before=box.value;
+      f.seed=[...f.storage.entries()];
+      const boot=document.createElement('iframe');boot.hidden=true;document.body.append(boot);boot.srcdoc=frame.srcdoc;
+      const up=await until(()=>f.api!==api&&f.api.state?.target,'reloaded page',200);
+      if(up){
+        await sleep(200);
+        const d2=boot.contentDocument,box2=d2.getElementById('m-draft'),
+          chips2=[...d2.querySelectorAll('#m-chips-row .dr-pick')].map(p=>({mark:p.dataset.mark||'',label:p.querySelector('.dr-label')?.textContent}));
+        reload={ran:true,up,beforeChars:before.length,afterChars:box2?.value.length??-1,same:box2?.value===before,chips:chips2};
+      } else reload={ran:true,up:false};
+      boot.remove();delete f.seed;
+    }
+    const mainStatuses=f.statuses.slice();
+    // ---- Control: the documented downgrade, in the shape Dan reports. A second turn whose single chunk's Refine is
+    // refused: the pill must show the red ❗, 📤 must run the final structure pass and send nothing (by design), and
+    // the bottom Send must then send that draft once, without starting another structure pass.
+    let control={ran:false};
+    if(sendsAfter===1){
+      phase('Control: a failed chunk Refine, 📤 and the bottom Send');
+      const before={sends:f.sends.length,structure:f.structureCalls,calls:f.calls};f.afterBottom=false;f.phase='control';
+      const statusFrom=f.statuses.length;
+      f.failChunk=f.chunks+1;
+      el('mic').click();
+      const started=await until(()=>el('mic').dataset.state==='recording','control recording',120);
+      w.testAudio.port.onmessage({data:samples});
+      el('mic').click();
+      const paused=await until(()=>el('mic').dataset.state==='paused','control paused',120);
+      const failedSeen=await until(()=>pills().some(p=>p.mark==='failed')||/Refine failed/.test(el('status').textContent),'control failed mark',200);
+      const failed={pills:pills(),ui:ui(),status:el('status').textContent,error:el('status').dataset.error||''};
+      f.finishing=true;f.finalPassed=false;
+      el('mic-pause').click();
+      const pass=await until(()=>f.structureCalls>before.structure,'control final pass',200);
+      await waitIdle('control final pass settled');
+      await until(()=>el('mic').dataset.state==='idle'&&!api.state.sending,'control idle after 📤',160);
+      const downgraded={sent:f.sends.length>before.sends,pass,status:el('status').textContent,statusError:el('status').dataset.error||'',
+        draftChars:box.value.length,pills:pills(),ui:ui()};
+      f.afterBottom=true;const from={structure:f.structureCalls,sends:f.sends.length,calls:f.calls};
+      el('send').click();
+      const sent=await until(()=>f.sends.length>from.sends,'control bottom Send',250);
+      await waitIdle('control bottom Send settled');
+      control={ran:true,started,paused,failedSeen,failed,downgraded,
+        bottom:{sent,newStructureCalls:f.structureCalls-from.structure,newCalls:f.calls-from.calls,draftChars:box.value.length,
+          status:el('status').textContent,pills:pills(),ui:ui()}};
+      f.flow.push(['control',control]);
+    }
+    // ---- The checks: what a healthy long dictation must do (the comparison is in the evidence).
+    const failedPills=f.pills.filter(row=>row.pills.some(p=>p.mark==='failed'));
+    const failedStatus=mainStatuses.filter(row=>/Refine failed|Refine cancelled|not saved|could not be saved/i.test(row.text)||row.error==='true');
+    check('every chunk landed and refined with no failed draft pill after it (the red ❗)',failedPills.length===0&&failedStatus.length===0,
+      {failedPills:failedPills.map(row=>row.after),failedStatus:failedStatus.map(row=>row.text)});
+    check('the draft reached about 20 KB of dictated words',draftChars>=CHUNKS*TARGET-400,{draftChars,chunks:f.chunks});
+    check('📤 ran exactly one final structure pass',f.finishFrom&&f.refines.filter(call=>call.structure&&call.final&&call.phase==='main').length===1,
+      {finalPasses:f.refines.filter(call=>call.structure&&call.final&&call.phase==='main').length,structureCalls:f.structureCalls});
+    check('📤 sent the whole message exactly once',sentAfterFinish&&sendsAfter===1&&f.sends[0].submittedLength>=CHUNKS*TARGET-400&&f.sends[0].hasLastChunk,
+      {sentAfterFinish,sends:f.sends});
+    check('the bottom Send, when it was needed, sent once and never started another structure pass',
+      !bottom.used||(bottom.sent&&bottom.newStructureCalls===0&&sendsAfter===1),
+      bottom.used?bottom:{used:false,note:'the finish sent; the bottom Send was not needed'});
+    check('the red ❗ appears on the draft pill after a failed chunk Refine (the reported red pill)',
+      !control.ran||(control.failedSeen&&control.failed.pills.some(p=>p.mark==='failed')),
+      control.ran?{failedSeen:control.failedSeen,pills:control.failed.pills,status:control.failed.status}:{used:false});
+    check('📤 over a failed chunk runs the final structure pass and sends nothing (the documented downgrade)',
+      !control.ran||(control.downgraded.pass&&!control.downgraded.sent&&f.statuses.some(row=>/nothing was sent/i.test(row.text))),
+      control.ran?control.downgraded:{used:false});
+    check('the bottom Send then sends that draft once and starts no structure pass',
+      !control.ran||(control.bottom.sent&&control.bottom.newStructureCalls===0),
+      control.ran?control.bottom:{used:false});
+    check('no page errors or unhandled rejections',f.errors.length===0,{errors:f.errors.slice()});
+    f.summary={sentAfterFinish,bottom,reload,control,draftChars,chunks:f.chunks,refineCalls:f.refineCalls,structureCalls:f.structureCalls,
+      sends:f.sends,storageChars:f.storageBytes(),idlePasses:f.pills.filter(row=>row.idlePass===true).length,
+      idlePassMissing:f.pills.filter(row=>row.idlePass===false).map(row=>row.after),
+      storageCurve:f.pills.map(row=>[row.after,row.storageChars]),refineBytes:f.pills.map(row=>[row.after,row.refineBytes]),
+      unknown:f.unknown||[]};
+  } catch(error) { checks.push({name:'fixture error: '+String(error.stack||error.message),passed:false}); }
+  const failed=checks.filter(check=>!check.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks,
+    evidence:{errors:f.errors,flow:f.flow,pills:f.pills,statuses:f.statuses,refines:f.refines,sends:f.sends,summary:f.summary,requests:f.requests}},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(check=>check.passed));
+})();
+</script>
