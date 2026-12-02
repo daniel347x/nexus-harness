@@ -173,7 +173,8 @@ def test_default_holds_until_runs_from_said_at_not_written_at(env):
 def test_quote_dates_preserve_level_one_milliseconds(env):
     stamp = NOW.replace(microsecond=123000)
     ref = add_turn(env.db, "h:claude:cc-fixture#millisecond-time", at=stamp)
-    assert add(env, draft(kind="priority", quotes=[{"ref": ref, "text": WORDS}])) == 0
+    assert add(env, draft(kind="priority", quotes=[{"ref": ref, "text": WORDS},
+                                                 {"ref": REF, "text": WORDS}])) == 0
     claim = contents(env)[0]
     assert claim["said_at"] == "2026-12-02T12:00:00.123Z"
     assert claim["quotes"][0]["said_at"] == "2026-12-02T12:00:00.123Z"
@@ -386,6 +387,20 @@ def test_no_l2_leads_is_one_line_and_missing_horizon_is_not_copied(env, monkeypa
     folder = claims._run_file(env.cfg, record["run"]).parent
     assert not (folder / "horizon.md").exists()
     assert (folder / "l2-leads.md").read_text() == "No level-2 leads are indexed in this window.\n"
+
+
+def test_l2_leads_reuse_verified_quote_and_relay_edges(env):
+    key = "wf:edge-lead"
+    env.db.upsert_doc({"key": key, "level": 2, "author": "manager", "kind": "anchor-point",
+                       "event_ts": int(NOW.timestamp() * 1000) - 1000,
+                       "session": "Manager-Session-351", "title": "A relayed lead"},
+                      [{"class": "manager", "text": "The original span was cut across source chunks."}],
+                      [{"src": key + "¶0", "rel": "relays", "dst": REF, "how": "verified",
+                        "meta_json": {"quote": WORDS}}])
+    env.db.commit()
+    text = claims._l2_leads(env.db, int((NOW - timedelta(days=1)).timestamp() * 1000),
+                            int(NOW.timestamp() * 1000))
+    assert WORDS in text and "✓ " + REF in text
 
 
 def test_run_seat_error_is_exit_three_and_failed_without_retry(env, monkeypatch):

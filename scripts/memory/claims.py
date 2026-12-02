@@ -204,7 +204,7 @@ def _prepare_claim(db, draft, topics, existing, *, now, by, run) -> dict:
     for ident in supersedes:
         if not isinstance(ident, str) or ident not in existing or existing[ident]["state"] != "active":
             raise ValueError(f"quotation draft supersedes a missing or non-active claim: {ident}")
-    said_at = max(item["said_at"] for item in verified)
+    said_at = max((item["said_at"] for item in verified), key=_instant)
     until = draft.get("holds_until")
     if until is None and draft["kind"] in DEFAULT_DAYS:
         # Defaults run from Dan's said_at, never the date the writer catches up.
@@ -469,6 +469,14 @@ def _inventory(topics, now) -> str:
 
 
 def _quoted_spans(text):
+    try:
+        from memory.l2_sessions import quotation_spans
+    except ImportError:
+        # claims run also works while A2 has not landed. Once it is present,
+        # its source reader owns span extraction, including relayed labels.
+        pass
+    else:
+        return list(dict.fromkeys(span for _, span in quotation_spans(text)))
     spans = [match.group(1) for match in re.finditer(r'["“]([^"”\n]{20,})["”]', text)]
     block = []
     for line in [*text.splitlines(), ""]:
@@ -497,7 +505,7 @@ def _l2_leads(db, since: int, until: int) -> str:
             ref = f"{doc['key']}¶{chunk['seq']}"
             # A2 owns the verified edges. Use those refs when present; expose
             # unverified quotation spans too, so the writer sees leads not hits.
-            edges = db.execute("SELECT * FROM edges WHERE src IN (?,?) AND rel='quotes'",
+            edges = db.execute("SELECT * FROM edges WHERE src IN (?,?) AND rel IN ('quotes','relays')",
                                (ref, doc["key"])).fetchall()
             for edge in edges:
                 meta = json.loads(edge["meta_json"])
