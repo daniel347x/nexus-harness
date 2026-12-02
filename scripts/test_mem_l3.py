@@ -155,6 +155,34 @@ def test_stream_page_metadata_and_unchanged_skip(tmp_path):
     db.close()
 
 
+def test_git_dates_reuse_first_fill_log_and_incremental_range(tmp_path):
+    repo = fixture_repo(tmp_path)
+    path = "programs/2026/12/01--ROOTAP--fixture/README.md"
+    first = commit(repo, {path: header() + "# [ap:ROOTAP] PROGRAM · Example\n\nThe first version."})
+
+    class TrackedGit(l3.GitRead):
+        def __init__(self, path):
+            self.commands = []
+            super().__init__(path)
+
+        def git(self, *arguments, **kwargs):
+            self.commands.append(arguments)
+            return super().git(*arguments, **kwargs)
+
+    reader = TrackedGit(repo.path)
+    selected = reader.changed(since="2026-01-01")
+    times = reader.modified(selected)
+    assert path in times
+    assert len([call for call in reader.commands if call[0] == "log"]) == 1
+    second = commit(repo, {path: header() + "# [ap:ROOTAP] PROGRAM · Example\n\nThe second version."})
+    reader = TrackedGit(repo.path)
+    assert reader.changed(first) == [path]
+    assert path in reader.modified([path])
+    log = next(call for call in reader.commands if call[0] == "log")
+    assert first + ".." + second in log
+    assert log[-3:] == l3.ROOTS and path not in log
+
+
 # levels 4 and 5
 
 from memory import formats, l45_files as l45

@@ -27,18 +27,30 @@ class GitRead:
 
     def __init__(self, path):
         self.path = Path(path)
+        self.seconds, self.bytes_read = 0.0, 0
         self.sha = self.git("rev-parse", "HEAD").strip()
         self.read_paths = []
+        self._log_roots, self._log_revision, self._log_since = ROOTS, self.sha, None
+        self._times = None
 
     def git(self, *args, binary=False, input_bytes=None):
-        result = subprocess.run(
-            ["git", "-C", str(self.path), "-c", "core.quotepath=false", *args],
-            input=input_bytes, capture_output=True, timeout=600)
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.path), "-c", "core.quotepath=false", *args],
+                input=input_bytes, capture_output=True, timeout=600)
+        finally:
+            self.seconds += time.monotonic() - started
+        self.bytes_read += len(result.stdout)
         if result.returncode:
             raise RuntimeError(f"git {args[0]}: {result.stderr.decode('utf-8', 'replace').strip()}")
         return result.stdout if binary else result.stdout.decode("utf-8", "replace")
 
     def changed(self, previous=None, *, full=False, since=None, roots=ROOTS):
+        self._log_roots = roots
+        self._log_revision = f"{previous}..{self.sha}" if previous and not full else self.sha
+        self._log_since = since if not previous and not full else None
+        self._times = None
         if full:
             text = self.git("ls-tree", "-r", "-z", "--name-only", self.sha, "--", *roots)
             return sorted(set(filter(None, text.split("\0"))))
@@ -47,9 +59,8 @@ class GitRead:
                 return []
             text = self.git("diff", "--no-renames", "--name-only", "-z", previous, self.sha, "--", *roots)
             return sorted(set(filter(None, text.split("\0"))))
-        flags = [f"--since={since}"] if since else []
-        text = self.git("log", *flags, "--name-only", "--format=", self.sha, "--", *roots)
-        return sorted(set(filter(None, text.splitlines())))
+        self._times = self._log_times()
+        return sorted(self._times)
 
     def read(self, paths):
         """Read exactly these paths at the pinned SHA in one cat-file process."""
@@ -72,11 +83,11 @@ class GitRead:
             files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
         return files
 
-    def modified(self, paths):
-        """Newest commit time per path, batched in one pinned log traversal."""
-        if not paths:
-            return {}
-        text = self.git("log", "--format=@@%ct", "--name-only", self.sha, "--", *paths)
+    def _log_times(self):
+        """One scoped range walk supplies both path selection and file dates."""
+        flags = [f"--since={self._log_since}"] if self._log_since else []
+        text = self.git("log", *flags, "--format=@@%ct", "--name-only",
+                        self._log_revision, "--", *self._log_roots)
         result, current = {}, 0
         for line in text.splitlines():
             if line.startswith("@@"):
@@ -84,6 +95,14 @@ class GitRead:
             elif line and line not in result:
                 result[line] = current
         return result
+
+    def modified(self, paths):
+        """Reuse first-fill dates; incremental dates walk only the changed range."""
+        if not paths:
+            return {}
+        if self._times is None:
+            self._times = self._log_times()
+        return {path: self._times[path] for path in paths if path in self._times}
 
 
 def first_since(args, cfg):
@@ -362,7 +381,8 @@ def ingest(args, cfg, *, wf=None, repo=None):
     previous = store.get_meta(db, "l3_commit")
     paths = reader.changed(previous, full=getattr(args, "full", False),
                            since=first_since(args, cfg) if not previous else None)
-    paths = [path for path in paths if path.endswith(".md") or labels._HTML_REPORT.search(path)]
+    paths = [path for path in paths if path.endswith(".md") or
+             labels.kind_of_title("", path=path) == "html-report"]
     files = reader.read(paths)
     modified = reader.modified([path for path, text in files.items() if text is not None])
     counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
@@ -400,6 +420,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
                 counts["unchanged"] += 1
         counts["deleted"] += delete_path(db, path, retained)
     counts.update(asyncio.run(stream_roots(args, cfg, wf=wf)))
+    counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
     if previous != reader.sha:
         store.set_meta(db, "l3_commit", reader.sha)
     db.commit()
