@@ -250,7 +250,7 @@ const state = {
   claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
-  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null, choiceEpoch: 0,
+  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null, pendingTarget: null, choiceEpoch: 0, launchFences: new Map(),
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
   managerMove: null,
@@ -609,15 +609,16 @@ async function blockClaudeTarget(error) {
 //   id=opc-pane@recoverClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only. A pending choice prevents recovery; a choice recorded during any recovery read ends it quietly, even after withdrawal.,
+//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only. A pending choice prevents recovery; the entry fence holds the choice identity and epoch across every recovery read, ending displaced recovery quietly even after withdrawal.,
 // ]
 async function recoverClaudeTarget() {
+  const fence = choiceFence();
   const hint = state.claudeTargetHint || state.claudeTarget;
   if (state.claudeRecovering || state.pendingTarget || state.targetValidationAbort || state.sending || state.refineAbort || state.claudeControlSending ||
       state.backend !== 'claude' || hint?.source !== 'host' || hint.role !== 'Manager') return;
   state.claudeRecovering = true;
-  const revision = state.targetRevision, recovery = state.claudeRecoveryRevision, epoch = state.choiceEpoch;
-  const current = () => state.backend === 'claude' && revision === state.targetRevision && recovery === state.claudeRecoveryRevision && state.choiceEpoch === epoch;
+  const revision = state.targetRevision, recovery = state.claudeRecoveryRevision;
+  const current = () => state.backend === 'claude' && revision === state.targetRevision && recovery === state.claudeRecoveryRevision && fenceHolds(fence);
   try {
     const row = await currentManagerRow(hint,current);
     if (!current()) return;
@@ -660,12 +661,13 @@ function refineTargetLost(frozen, error) {
 //   id=opc-pane@reselectCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched. A choice recorded anywhere during reselect, including inventory or authority reads, ends it quietly with no target block or status line, even after withdrawal.,
+//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched. The entry fence holds the choice identity and epoch across inventory and authority reads, ending displaced reselect quietly with no target block or status line even after withdrawal.,
 // ]
 async function reselectCurrentManager() {
+  const fence = choiceFence();
   if ((!state.claudeReselect && !state.claudeSuccessor) || state.sending || state.refineAbort || state.claudeControlSending) return;
-  const hint = state.claudeSuccessor || state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision, epoch = state.choiceEpoch;
-  const current = () => state.backend === 'claude' && state.targetRevision === revision && state.claudeRecoveryRevision === recovery && state.choiceEpoch === epoch;
+  const hint = state.claudeSuccessor || state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision;
+  const current = () => state.backend === 'claude' && state.targetRevision === revision && state.claudeRecoveryRevision === recovery && fenceHolds(fence);
   try {
     const row = await currentManagerRow(hint,current);
     if (!current()) return;
@@ -685,10 +687,10 @@ async function reselectCurrentManager() {
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys. The captured choice and its epoch discard superseded validations even after withdrawal; publishing authority clears only the choice the call began under.,
+//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing its drafts or journal, and retains native legacy recovery keys. The supplied or entry choice fence discards superseded validations even after withdrawal, including an older Send reconnect rebind; publishing authority clears only the choice the call began under.,
 // ]
-async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
-  const choice = state.pendingTarget, epoch = state.choiceEpoch, mine = {backend:'claude', targetRef: ref};
+async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false, fence = choiceFence()) {
+  const {choice, epoch} = fence, mine = {backend:'claude', targetRef: ref};
   const belongs = () => state.choiceEpoch === epoch && state.pendingTarget === choice && (!choice || sameIntent(choice.target, mine));
   if (!belongs()) throw supersededError();
   if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
@@ -749,7 +751,7 @@ function revokeManagerAuthority() {
 //   id=opc-pane@opcTargetIntent,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The sessions frame's synchronous Manager-choice bridge: validates the caller's clientId, selectionRevision and backend-qualified target, records or withdraws the one pending choice in memory and advances its epoch so earlier validation or restoration stays superseded after withdrawal. A different choice retires the previous Manager's Send authority; never fetches, stores, ACKs, changes targetRevision or grants authority.,
+//   comment=The sessions frame's synchronous Manager-choice bridge: validates the caller's clientId, selectionRevision and backend-qualified target, records or withdraws the one pending choice in memory and advances its epoch so every earlier publishing owner stays fenced after withdrawal. A choice different from authorityIntent retires the previous Manager's Send authority; never fetches, stores, ACKs, changes targetRevision or grants authority.,
 // ]
 function opcTargetIntent(intent) {
   const {clientId, selectionRevision, target} = intent && typeof intent === 'object' ? intent : {};
@@ -770,9 +772,7 @@ function opcTargetIntent(intent) {
     if (!recorded) return false;
     state.pendingTarget = {clientId, selectionRevision, target:recorded, failed:null, retry:null};
     state.choiceEpoch += 1;
-    const authority = state.ocManagerTarget ? {backend:'opencode', sessionId:state.ocManagerTarget.sessionId} :
-      state.claudeTarget ? {backend:'claude', targetRef:state.claudeTarget.targetRef} : null;
-    if (!sameIntent(authority, recorded)) revokeManagerAuthority();
+    if (!sameIntent(authorityIntent(), recorded)) revokeManagerAuthority();
     renderTarget();
     return true;
   } catch (_) { return false; }
@@ -784,6 +784,21 @@ function sameIntent(a, b) {
 }
 function supersededError() {
   const e = new Error('a newer Manager choice won; not applied'); e.superseded = true; return e;
+}
+function choiceFence() { return {choice: state.pendingTarget, epoch: state.choiceEpoch}; }
+function fenceHolds(fence) { return state.choiceEpoch === fence.epoch && state.pendingTarget === fence.choice; }
+function authorityIntent() {
+  return state.ocManagerTarget ? {backend:'opencode', sessionId:state.ocManagerTarget.sessionId} :
+    state.claudeTarget ? {backend:'claude', targetRef:state.claudeTarget.targetRef} : null;
+}
+function launchFence(key, begun = null) {
+  if (begun || !state.launchFences.has(key)) state.launchFences.set(key, begun || choiceFence());
+  return state.launchFences.get(key);
+}
+function launchChosenAway(key, own) {
+  const fence = launchFence(key), pending = state.pendingTarget;
+  if (state.choiceEpoch === fence.epoch && (!pending || pending === fence.choice)) return false;
+  return !sameIntent(pending ? pending.target : authorityIntent(), own);
 }
 async function handleTargetMessage(event) {
   const m = event.data;
@@ -817,7 +832,7 @@ async function handleTargetMessage(event) {
   if (m.targetRevision === state.targetRevision &&
       !(m.backend === 'opencode' ? state.ocManagerTarget?.sessionId === m.sessionId :
         !state.ocManagerTarget && state.claudeTarget?.targetRef === m.targetRef)) revokeManagerAuthority();
-  const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
+  const fence = choiceFence(), current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision && fenceHolds(fence);
   try {
     if (m.backend === 'opencode') {
       const opening = state.claudeLaunch?.opening;
@@ -827,9 +842,7 @@ async function handleTargetMessage(event) {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
     if (state.claudeLaunch && state.claudeTarget?.uuid !== state.claudeLaunch.uuid) {
       // Dan chose another target while a New Manager was starting: his choice wins.
-      newManagerStatus(state.claudeLaunch.name+' keeps starting and stays in the list; it was not selected because you chose '+state.claudeTarget.title+'.');
-      if (state.claudeLaunch.opening) openingNotSent(state.claudeLaunch.opening, 'you chose another Manager first');
-      state.claudeLaunch = null; saveLaunch(null);
+      launchNotSelected(state.claudeTarget.title);
     } else status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
     ack(true, state.nativeTargetStatus);
   } catch (e) {
@@ -2170,12 +2183,20 @@ function saveLaunch(launch) {
     ...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})}));
     else ls.del(K.claudeLaunch); } catch (_) { /* cosmetic resume only; the inventory still shows the row */ }
 }
+function launchNotSelected(chosen) {
+  const launch = state.claudeLaunch;
+  newManagerStatus(launch.name+' keeps starting and stays in the list; it was not selected because you chose '+chosen+'.');
+  if (launch.opening) openingNotSent(launch.opening, 'you chose another Manager first');
+  state.claudeLaunch = null; saveLaunch(null);
+}
 function restoreLaunch() {
   try {
     const saved = JSON.parse(ls.get(K.claudeLaunch, 'null'));
     if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(saved.uuid || '') &&
-        typeof saved.name === 'string' && ['launching','waiting'].includes(saved.phase))
+        typeof saved.name === 'string' && ['launching','waiting'].includes(saved.phase)) {
       state.claudeLaunch = {...saved, phase:'waiting', ...(typeof saved.opening === 'string' ? {} : {opening:undefined})};
+      launchFence(saved.uuid, choiceFence());
+    }
     else if (saved) { if (typeof saved.opening === 'string') openingNotSent(saved.opening, 'the saved launch watch ended'); saveLaunch(null); }
   } catch (_) { saveLaunch(null); }
 }
@@ -2259,7 +2280,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; a created receipt remembers the chosen model/thinking in shared recent models without holding adoption. Refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
+//   comment=Desktop OpenCode launch closes its New Manager or ↳ Sub-session box before preparation and journals its first message before one create; its choice fence begins before journal preparation and follows the operation into adoption. A created receipt remembers the chosen model/thinking without holding adoption; refusals reopen and lost replies only query the same launch. given = {name, opening, form} from ↳.,
 // ]
 async function launchOpenCodeManager(given={}) {
   if (state.ocLaunching) return false;
@@ -2271,8 +2292,10 @@ async function launchOpenCodeManager(given={}) {
     const model=selectedOpenCodeModel(nm('opencode-new-model'),nm('opencode-new-variant'));
     if (form) form.hidden=true;
     const opening=given.opening ?? await newManagerOpening(name);
+    const fence=choiceFence();
     const record=await openCodeManagerApi().begin('launch',{name,agent:nm('opencode-new-agent').value,model},
       {launchSelection:ls.get(K.managerTarget),launchRevision:state.targetRevision,launchPage:state.pageEpoch,...(opening ? {opening} : {})});
+    launchFence(record.operationId, fence);
     const result=await openCodeManagerApi().execute(record);
     newManagerStatus('OpenCode '+name+' · '+(result.receipt?.state || 'uncertain')+(opening ? ' · its first message goes out once it is selected' : ' · nothing sent'));
     if (['failed','conflict'].includes(result.receipt?.state)) { if (form) form.hidden=false; return false; }
@@ -2285,14 +2308,16 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once through shared recent choices then adopts that exact session unless a newer selection won; never repeats create. Missing pane receipts retire observation with creation unknown and return the opening once; adoption uses the one Send route. A superseded adoption writes no status line; the next poll settles the newer choice.,
+//   comment=Query-only desktop OpenCode launch recovery remembers a created model/thinking once then adopts that exact session unless a newer selection won. Every restored watch takes its choice fence before receipt reads; a newer choice of another Manager, pending or withdrawn, settles it not selected and returns its opening once. Missing receipts retire observation with creation unknown; never repeats create. Adoption uses the one Send route and a superseded GET writes no status line.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
   state.ocAdopting=true;
   const api=openCodeManagerApi();
   try {
-  for (let record of given ? [given] : api.entries('launch')) {
+  const records = given ? [given] : api.entries('launch');
+  for (const record of records) if (record?.operationId) launchFence(record.operationId);
+  for (let record of records) {
     if (record.adopted || record.releasedAt) continue;
     if (!api.acknowledged(record)) record=await api.poll(record);
     if (record.adopted || record.releasedAt) continue; // another tab may have disposed it during the read
@@ -2313,7 +2338,8 @@ async function adoptOpenCodeLaunch(given=null) {
       record={...record,modelChoiceRemembered:true}; api.save(record);
     }
     if (record.launchSelection !== ls.get(K.managerTarget) ||
-        record.launchPage === state.pageEpoch && record.launchRevision !== state.targetRevision) {
+        record.launchPage === state.pageEpoch && record.launchRevision !== state.targetRevision ||
+        launchChosenAway(record.operationId, {backend:'opencode', sessionId:record.nativeId})) {
       if (record.opening) openingNotSent(record.opening, 'you chose another Manager first');
       api.save({...record,adopted:true,notSelected:'A newer deliberate target selection won'}); continue;
     }
@@ -2334,7 +2360,7 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Closes the New Manager or ↳ box synchronously and persists its UUID and opening before the POST; reload observes that UUID even without a reply. Replacing or refusing a native launch hands its opening back, while a waiting launch keeps it for adoption and the one Send route. given = {name, opening, form} from ↳.,
+//   comment=Closes the New Manager or ↳ box synchronously and records its choice fence with the launch watch before any opening or POST await; persists its UUID and opening before the POST so reload observes it even without a reply. Replacing or refusing a launch hands its opening back; a waiting launch keeps it for fenced adoption and the one Send route. given = {name, opening, form} from ↳.,
 // ]
 async function launchNewManager(given={}) {
   if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
@@ -2348,7 +2374,7 @@ async function launchNewManager(given={}) {
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
   if (form) form.hidden=true;
   if (state.claudeLaunch?.opening) openingNotSent(state.claudeLaunch.opening, 'another launch took its place');
-  state.claudeLaunch = launch; renderNewManager();
+  state.claudeLaunch = launch; launchFence(launch.uuid, choiceFence()); renderNewManager();
   const opening = given.opening ?? await newManagerOpening(name);
   if (opening) launch.opening = opening;
   saveLaunch(launch);
@@ -2759,13 +2785,13 @@ async function launchedManagerRow(uuid) {
 //   id=opc-pane@adoptLaunchedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Selects a pane-launched Manager once its row is ready through ordinary target validation and shows it in the conversation pane (browse-session), then hands its opening to the one journaled Send before clearing the launch; missing or failed rows hand the text back to a Sendable draft, as does Dan choosing another Manager first. Under the conversation's top row the launch's status line goes once adopted.,
+//   comment=Selects a pane-launched Manager once ready through ordinary target validation, shows it in the conversation pane and hands its opening to the one journaled Send. The recorded or restored watch fence covers inventory and authority reads: a newer choice of another Manager, pending or withdrawn, settles the launch not selected and returns its opening; its own Manager's standing choice permits adoption. Missing or failed rows return the text too; the top-row launch status goes once adopted.,
 // ]
 async function adoptLaunchedManager() {
   const launch = state.claudeLaunch;
   if (!launch || launch.phase !== 'waiting' || launch.adopting || state.backend !== 'claude') return;
   if (state.sending || state.refineAbort || state.claudeControlSending || state.targetValidationAbort) return; // next poll
-  launch.adopting = true;
+  launch.adopting = true; launchFence(launch.uuid);
   try {
     const row = await launchedManagerRow(launch.uuid);
     if (state.claudeLaunch !== launch) return;
@@ -2788,6 +2814,7 @@ async function adoptLaunchedManager() {
     if (state.claudeLaunch !== launch) return;
     const target = validatedClaudeTarget(data, data.targetRef);
     if (!isClaudeManager(target) || target.uuid !== launch.uuid) return;
+    if (launchChosenAway(launch.uuid, {backend:'claude', targetRef:target.targetRef})) return launchNotSelected('another Manager');
     const previous = isClaudeManager() && state.claudeTarget.uuid !== launch.uuid ? state.claudeTarget.title : null;
     await acceptClaudeTarget(target.targetRef, state.targetRevision, () => state.claudeLaunch === launch);
     status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
@@ -3426,9 +3453,10 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send journals the full original and one UUID before one POST; sleeping targets reconnect and busy turns steer. Bound Sends keep their Manager and any explicit Reply choice guard. Return stops to the staged Reply using the existing transport and receipt witnesses to distinguish non-send from unconfirmed delivery.,
+//   comment=Manager Send journals the full original and one UUID before one POST; sleeping targets reconnect and busy turns steer. The entry choice fence follows both reconnect rebinds so an older Send cannot publish authority after a newer choice or its withdrawal. Bound Sends keep their Manager and any explicit Reply choice guard; existing transport and receipt witnesses distinguish non-send from unconfirmed delivery.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null, replyCurrent = null) {
+  const fence = choiceFence();
   // away: an origin-bound Send whose Manager is no longer the selection; the selection's own state is not its business.
   const away = !!origin && !selectedNow(origin);
   if (!away && (state.targetValidationAbort || state.claudePendingSelection)) return sendStopped('Connecting to the selected Manager · draft retained','info');
@@ -3496,9 +3524,9 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
       original();
       // An origin-bound Send validates the reconnected generation without selecting it (Dan's selection stays his),
       // unless that conversation is still the selection, which then takes the new generation as ever.
-      t = origin ? (selectedNow(origin) ? await acceptClaudeTarget(ready.targetRef, state.targetRevision, () => { original(); return true; }) :
+      t = origin ? (selectedNow(origin) ? await acceptClaudeTarget(ready.targetRef, state.targetRevision, () => { original(); return true; }, false, fence) :
         await fetchClaudeTarget(ready.targetRef, null)) :
-        await acceptClaudeTarget(ready.targetRef, frozen.targetRevision, () => { original(); return true; });
+        await acceptClaudeTarget(ready.targetRef, frozen.targetRevision, () => { original(); return true; }, false, fence);
       rebindRevision = state.targetRevision;
       if (!isClaudeManager(t) || t.executionId !== frozen.target.executionId || t.uuid !== frozen.target.uuid ||
           t.generation !== ready.generation) throw new Error('reconnected generation did not validate; message not sent');
