@@ -95,6 +95,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--program")
     r = sub.add_parser("return-action")
     r.add_argument("--id", required=True, help="the already-intended action row's id")
+    ra = sub.add_parser("return-arm")
+    ra.add_argument("--file", required=True, help="the absolute path of the arming request's JSON (U1's adapter)")
+    ra.add_argument("--json", action="store_true")
+    rs = sub.add_parser("return-status")
+    rs.add_argument("--program")
+    rs.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     if a.verb == "return-action":
@@ -103,10 +109,34 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
         return 0
 
-    from engine.switchboard import Switchboard, SwitchboardError
+    from engine.switchboard import ReturnRuleError, Switchboard, SwitchboardError
     sb = Switchboard.open()
     by = _caller() or "terminal"
     try:
+        if a.verb == "return-arm":
+            request = json.loads(open(a.file, encoding="utf-8").read())
+            got = sb.returns.arm(request, by=by)
+            print(json.dumps(got, ensure_ascii=False, default=str) if a.json else
+                  f"↩ armed {got['operation']}: {len(got['watches'])} watch(es), {len(got['commitments'])} "
+                  f"commitment(s); " + "; ".join(str(sorted(r)) for r in got["receipts"]))
+            return 0
+        if a.verb == "return-status":
+            got = sb.returns.status(a.program)
+            print(json.dumps(got, ensure_ascii=False, default=str, indent=1) if a.json else
+                  f"↩ return watches ({len(got['watches'])}):")
+            if not a.json:
+                for w in got["watches"]:
+                    episode = w.get("episode") or {}
+                    print(f"  {w['id']} · {w.get('target')} for {w.get('owner')} · {w['state']} · "
+                          f"episode {episode.get('state') or '-'}"
+                          + (f" · held {episode['hold']['kind']}" if episode.get("hold") else ""))
+                for key, value in (("due", got.get("due")), ("pending", got.get("pending"))):
+                    if value:
+                        print(f"{key}: " + "; ".join(str(v.get('key') or v) for v in value[:5]))
+                if got.get("digest"):
+                    print(f"Digest queued ({len(got['digest'])}): " +
+                          "; ".join(r["text"][:80] for r in got["digest"][:5]))
+            return 0
         if a.verb == "watch":
             group = f"group:{a.session}" if a.others and a.all else None
             for target in [a.session, *a.others]:
@@ -136,6 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     except SwitchboardError as refused:
         print(f"REFUSED: {refused}. Nothing changed.")
         return 1
+    except ReturnRuleError as refused:
+        print(f"REFUSED: {refused}. Nothing changed.")
+        return 2
     return 0
 
 
