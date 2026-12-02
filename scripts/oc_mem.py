@@ -168,10 +168,10 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Runs source readers and covered App note admission under one ingest lock and embeds every level their changed companion documents need; records source counts flags and embedding receipts.,
+#   comment=Updates sources and keywords under the ingest lock then debounces changed vectors across every needed level; records fresh settled and deferred pages and advances only this ingest's covered page observations.,
 # ]
 def cmd_ingest(args, cfg):
-    """One local run lock and receipt, including independently covered App notes."""
+    """Index every change now; select vectors before advancing ingest observations."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -224,6 +224,9 @@ def cmd_ingest(args, cfg):
                 if fn is not None:
                     record["app_notes"] = fn(args, cfg)
                     print("ingest App notes: " + json.dumps(record["app_notes"], ensure_ascii=False))
+            covered_levels = set(levels) | set(record.get("app_notes", {}).get("levels_changed", []))
+            if record["levels"].get("1", {}).get("companions_changed"):
+                covered_levels.add(3)
             if not args.no_embed:
                 fn = lazy("embed", "embed_pending")
                 if fn is None:
@@ -231,16 +234,17 @@ def cmd_ingest(args, cfg):
                 else:
                     embed_args = argparse.Namespace(**vars(args))
                     embed_args.kinds, embed_args.provider, embed_args.limit, embed_args.probe = None, None, None, False
-                    added_levels = record.get("app_notes", {}).get("levels_changed", [])
-                    if record["levels"].get("1", {}).get("companions_changed"):
-                        added_levels = added_levels + [3]
-                    if args.levels and added_levels:
-                        embed_args.levels = sorted(set(args.levels + added_levels))
+                    embed_args.ingest = True
+                    embed_args.levels = sorted(covered_levels)
                     embedded = fn(embed_args, cfg)
                     record["embed"] = embedded
                     if isinstance(embedded, dict):
                         record["tokens"] = embedded.get("tokens", 0)
                         record["dollars"] = embedded.get("dollars", 0)
+            from memory.embed import observe_documents
+            from memory.spaces import configured_space
+            observed_args = argparse.Namespace(levels=sorted(covered_levels))
+            observe_documents(args.store, observed_args, space=configured_space(cfg))
             record["missing_levels"] = missing
             record["exit_code"] = int(failed or explicit and bool(missing))
         except Exception as error:

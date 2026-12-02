@@ -211,31 +211,93 @@ class Page:
         self.weights.append(weight if weight is not None else max(1, len(text)))
 
 
-def pending_documents(db, args, *, space=HOSTED):
-    """Newest first; other spaces or wrong-width rows remain pending in this space."""
-    terms, values = ["c.retrievable=1", "v.chunk_id IS NULL"], [
+def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=None, now=None):
+    """Select immediate levels and new L3 pages; debounce only rewritten L3 text."""
+    now = int(time.time() * 1000) if now is None else now
+    terms, values = ["c.retrievable=1",
+        "(v.chunk_id IS NULL OR (d.level!=3 AND v.page_sha IS NOT NULL AND v.page_sha!=d.page_sha))"], [
         space.name, space.model, space.dimensions * 2]
     for column, selected in (("level", getattr(args, "levels", None)),
                              ("kind", getattr(args, "kinds", None))):
         if selected:
             terms.append(f"d.{column} IN ({','.join('?' for _ in selected)})")
             values.extend(selected)
-    sql = """SELECT c.chunk_id,c.doc_id FROM chunks c JOIN docs d USING(doc_id)
+    sql = """SELECT c.chunk_id,c.doc_id,d.key,d.level,d.page_sha FROM chunks c JOIN docs d USING(doc_id)
         LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? AND v.model=? AND length(v.v)=?
         WHERE """ + " AND ".join(terms)
     sql += " ORDER BY d.event_ts DESC,d.doc_id DESC,c.seq"
     limit = getattr(args, "limit", None)
-    if limit is not None:
-        sql += " LIMIT ?"
-        values.append(max(0, limit))
-    documents = {}
+    candidates, documents = {}, {}
     for row in db.execute(sql, values):
-        documents.setdefault(row["doc_id"], set()).add(row["chunk_id"])
+        candidate = candidates.setdefault(row["doc_id"], {"row": row, "ids": set()})
+        candidate["ids"].add(row["chunk_id"])
+    plans, deferred = [], 0
+    remaining = None if limit is None else max(0, limit)
+    for doc_id, candidate in candidates.items():
+        row, wanted = candidate["row"], candidate["ids"]
+        state = db.execute("SELECT * FROM embedding_docs WHERE doc_key=? AND space=?",
+                           (row["key"], space.name)).fetchone()
+        last = state["embedded_ts"] if state else None
+        latest = max(last or 0, (state["refresh_ts"] or 0) if state else 0)
+        if row["level"] != 3:
+            reason = "immediate level"
+        elif last is None:
+            reason = "new document"
+        elif state["refresh_sha"] == row["page_sha"]:
+            reason = "resume current page"
+        elif getattr(args, "ingest", False) and state["observed_sha"] == row["page_sha"]:
+            reason = "settled since previous ingest"
+        elif now - latest >= interval_minutes * 60_000:
+            reason = "interval elapsed"
+        else:
+            reason = "deferred while changing"
+        plan = {"key": row["key"], "level": row["level"], "page_sha": row["page_sha"],
+                "pending_chunks": len(wanted), "decision": reason, "embedded_ts": last,
+                "observed_sha": state["observed_sha"] if state else None}
+        if reason == "deferred while changing":
+            deferred += len(wanted)
+        elif remaining is None or remaining:
+            selected = wanted if remaining is None else set(sorted(wanted)[:remaining])
+            documents[doc_id] = selected
+            if remaining is not None:
+                remaining -= len(selected)
+            db.execute("""INSERT INTO embedding_docs(doc_key,space,refresh_sha,refresh_ts)
+                VALUES(?,?,?,?) ON CONFLICT(doc_key,space) DO UPDATE SET
+                refresh_sha=excluded.refresh_sha,refresh_ts=excluded.refresh_ts
+                WHERE embedding_docs.refresh_sha IS NOT excluded.refresh_sha""",
+                (row["key"], space.name, row["page_sha"], now))
+        else:
+            plan["decision"] = "outside requested chunk limit"
+        plans.append(plan)
+    if record is not None:
+        record.update(documents=plans, deferred_documents=sum(
+            p["decision"] == "deferred while changing" for p in plans), deferred_chunks=deferred,
+            reembed_interval_minutes=interval_minutes)
     return documents
 
 
+# @beacon[
+#   id=opc-memory@observe_documents,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Remembers each covered document's page after an ingest for the next run's settled-page exception; does not embed anything or count a manual embed as an ingest.,
+# ]
+def observe_documents(db, args, *, space=HOSTED):
+    """Advance observations only after source readers and embedding selection finish."""
+    levels = getattr(args, "levels", None) or list(range(1, 7))
+    db.execute("""INSERT INTO embedding_docs(doc_key,space,embedded_ts,observed_sha)
+        SELECT d.key,?,CASE WHEN EXISTS(
+            SELECT 1 FROM chunks c JOIN vec v USING(chunk_id) WHERE c.doc_id=d.doc_id
+            AND v.space=? AND v.model=? AND length(v.v)=?) THEN d.ingested_ts END,d.page_sha
+        FROM docs d WHERE d.level IN (""" + ",".join("?" for _ in levels) + """)
+        ON CONFLICT(doc_key,space) DO UPDATE SET observed_sha=excluded.observed_sha
+        WHERE embedding_docs.observed_sha IS NOT excluded.observed_sha""",
+        (space.name, space.name, space.model, space.dimensions * 2, *levels))
+    db.commit()
+
+
 def document_pages(db, doc_id, wanted, settings, mode):
-    """Send ordered full pages; repeat opening context at each page cut.
+    """Send only page cuts with selected targets, retaining their ordered context.
 
     A stored fenced block stays one source chunk. Its wire pieces are at most
     4,000 characters and their length-weighted mean becomes that chunk's vector.
@@ -268,7 +330,8 @@ def document_pages(db, doc_id, wanted, settings, mode):
                     item = prefix + "\n" + part if prefix else part
                     if page.texts and (page.tokens + estimated_tokens(item) > max_tokens
                                        or len(page.texts) >= 16000):
-                        yield page
+                        if any(page.targets):
+                            yield page
                         page = Page()
                     page.add(item, target, len(part))
             previous = text
@@ -276,14 +339,16 @@ def document_pages(db, doc_id, wanted, settings, mode):
         for part in parts:
             if page.texts and (page.tokens + estimated_tokens(part) > max_tokens
                                or len(page.texts) >= 16000):
-                yield page
+                if any(page.targets):
+                    yield page
                 page = Page()
                 if opening:
                     page.add(opening)
             page.add(part, target, len(part))
         previous = text
     if page.texts:
-        yield page
+        if any(page.targets):
+            yield page
 
 
 def batches(db, documents, settings, mode):
@@ -353,7 +418,7 @@ def make_client(cfg, provider=None):
 
 
 def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
-    """Commit witnessed chunks in their explicit model space, never inferred by width."""
+    """Commit page-witnessed vectors and stamp cadence only for fully refreshed pages."""
     np = numpy_module()
     if model != space.model or matrix.shape != (
             sum(len(page.texts) for page in batch), space.dimensions):
@@ -372,14 +437,26 @@ def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
             vector = sum(weight * value.astype(np.float32) for weight, value in parts)
             vector /= np.linalg.norm(vector)
             blob = vector.astype("<f2").tobytes()
-            cur = db.execute("""INSERT OR REPLACE INTO vec(chunk_id,space,model,v)
-                SELECT c.chunk_id,?,?,? FROM chunks c JOIN docs d USING(doc_id)
+            cur = db.execute("""INSERT OR REPLACE INTO vec(chunk_id,space,model,v,page_sha)
+                SELECT c.chunk_id,?,?,?,? FROM chunks c JOIN docs d USING(doc_id)
                 WHERE c.chunk_id=? AND c.retrievable=1 AND d.key=? AND d.page_sha=? AND c.norm_sha=?""",
-                (space.name, model, blob, target.chunk_id, target.key, target.page_sha, target.norm_sha))
+                (space.name, model, blob, target.page_sha,
+                 target.chunk_id, target.key, target.page_sha, target.norm_sha))
             saved += cur.rowcount
             del grouped[target]
         if saved:
             set_meta(db, "vec_generation", int(get_meta(db, "vec_generation", 0)) + 1)
+            for key, sha in {(t.key, t.page_sha) for p in batch for t in p.targets if t}:
+                db.execute("""UPDATE embedding_docs SET embedded_ts=?,refresh_sha=NULL,refresh_ts=NULL
+                    WHERE doc_key=? AND space=? AND refresh_sha=? AND EXISTS(
+                        SELECT 1 FROM docs d WHERE d.key=? AND d.page_sha=? AND NOT EXISTS(
+                            SELECT 1 FROM chunks c LEFT JOIN vec v ON v.chunk_id=c.chunk_id
+                            AND v.space=? AND v.model=? AND length(v.v)=?
+                            WHERE c.doc_id=d.doc_id AND c.retrievable=1 AND
+                            (v.chunk_id IS NULL OR (d.level!=3 AND v.page_sha IS NOT NULL
+                                                    AND v.page_sha!=d.page_sha))))""",
+                    (int(time.time() * 1000), key, space.name, sha, key, sha,
+                     space.name, model, space.dimensions * 2))
         db.commit()
     except BaseException:
         db.rollback()
@@ -431,10 +508,10 @@ def probe(args, cfg) -> dict:
 #   id=opc-memory@embed_pending,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Embeds newest pending pages in the configured named space at its own width with four hosted workers and no local fallback; token-limit refusals split ordered requests and each success commits from one writer so a full space conversion resumes safely.,
+#   comment=Embeds L1 and L2 and other immediate levels on every run while debouncing rewritten L3 text; skips unchanged contextual page cuts and logs per-document decisions and token estimates with resumable named-space vectors and no local fallback.,
 # ]
 def embed_pending(args, cfg) -> dict:
-    """Fill the named space resumably, or rebuild and retire its derived artifacts."""
+    """Debounce changed pages, fill fresh ones resumably, or maintain derived caches."""
     started, db, client = time.monotonic(), args.store, None
     record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
               "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
@@ -448,7 +525,20 @@ def embed_pending(args, cfg) -> dict:
             record.update(maintain(db, cfg, rebuild=getattr(args, "rebuild_cache", False),
                                   retire=getattr(args, "retire_space", None)))
             return finish_record(db, record, started, quiet=getattr(args, "json", False))
-        documents = pending_documents(db, args, space=space)
+        settings = cfg.get("embed", {})
+        documents = pending_documents(db, args, space=space,
+            interval_minutes=settings.get("reembed_interval_minutes", 60), record=record,
+            now=record["at"])
+        for plan in record["documents"]:
+            doc_id = db.execute("SELECT doc_id FROM docs WHERE key=?", (plan["key"],)).fetchone()[0]
+            wanted = {r[0] for r in db.execute(
+                "SELECT chunk_id FROM chunks WHERE doc_id=? AND retrievable=1", (doc_id,))}
+            plan["estimated_tokens"] = sum(p.tokens for p in document_pages(
+                db, doc_id, wanted, settings, get_meta(db, "embed_mode", "contextual")))
+            plan["selected_estimated_tokens"] = sum(p.tokens for p in document_pages(
+                db, doc_id, documents.get(doc_id, set()), settings,
+                get_meta(db, "embed_mode", "contextual")))
+        db.commit()
         record["selected"] = sum(map(len, documents.values()))
         if not documents:
             record.update(mode=get_meta(db, "embed_mode", "contextual"), reason="no pending chunks")
@@ -499,8 +589,10 @@ def embed_pending(args, cfg) -> dict:
                         finish_record(db, record, started, quiet=True)
                         submit()
             record["remaining_selected"] = sum(1 for ids in documents.values() for cid in ids
-                if not db.execute("""SELECT 1 FROM vec WHERE chunk_id=? AND space=?
-                    AND model=? AND length(v)=?""",
+                if not db.execute("""SELECT 1 FROM vec v JOIN chunks c USING(chunk_id)
+                    JOIN docs d USING(doc_id) WHERE v.chunk_id=? AND v.space=?
+                    AND v.model=? AND length(v.v)=? AND
+                    (d.level=3 OR v.page_sha IS NULL OR v.page_sha=d.page_sha)""",
                     (cid, space.name, space.model, space.dimensions * 2)).fetchone())
     except Exception as exc:
         record.update(reason="embedding failed: " + failure_name(exc), exit_code=1)

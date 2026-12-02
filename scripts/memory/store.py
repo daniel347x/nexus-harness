@@ -12,6 +12,7 @@ width; converting spaces replaces that row, never combines coordinates.
 """
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import hashlib
 import json
 import sqlite3
@@ -57,7 +58,8 @@ CREATE TABLE vec(
   chunk_id INTEGER PRIMARY KEY REFERENCES chunks(chunk_id) ON DELETE CASCADE,
   space TEXT NOT NULL,
   model TEXT NOT NULL,
-  v BLOB NOT NULL);
+  v BLOB NOT NULL,
+  page_sha TEXT);
 CREATE TABLE edges(
   src TEXT NOT NULL, rel TEXT NOT NULL, dst TEXT NOT NULL,
   src_level INTEGER, dst_level INTEGER,
@@ -66,6 +68,14 @@ CREATE TABLE edges(
   PRIMARY KEY(src, rel, dst));
 CREATE INDEX edges_dst ON edges(dst, rel);
 """
+EMBED_SCHEMA = """CREATE TABLE IF NOT EXISTS embedding_docs(
+  doc_key TEXT NOT NULL REFERENCES docs(key) ON DELETE CASCADE,
+  space TEXT NOT NULL,
+  embedded_ts INTEGER,
+  observed_sha TEXT,
+  refresh_sha TEXT,
+  refresh_ts INTEGER,
+  PRIMARY KEY(doc_key,space))"""
 DOC_COLUMNS = ("key", "level", "author", "kind", "title", "session", "program", "ap", "path",
                "event_ts", "modified_ts", "ingested_ts", "state", "content_sha", "page_sha", "meta_json")
 JOINED = """SELECT c.*, d.key AS doc_key, d.key AS key, d.author, d.kind, d.title,
@@ -105,7 +115,7 @@ class Index(sqlite3.Connection):
 
 
 def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> Index:
-    """Open one local index in WAL mode, creating the locked schema on first use."""
+    """Open the index and migrate derived embedding freshness without a refill."""
     if path is None:
         from memory.config import load
         cfg = cfg or load()
@@ -125,6 +135,11 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
                 text, heading, title, tokenize='unicode61 remove_diacritics 2')""")
         set_meta(db, "schema_version", "1")
         db.commit()
+    # NULL witnesses adopt existing vectors as current until their document changes.
+    if "page_sha" not in {r["name"] for r in db.execute("PRAGMA table_info(vec)")}:
+        db.execute("ALTER TABLE vec ADD COLUMN page_sha TEXT")
+    db.execute(EMBED_SCHEMA)
+    db.commit()
     return db
 
 
@@ -193,22 +208,44 @@ def delete_doc(db, key: str):
 #   id=opc-memory@upsert_doc,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Atomically replaces a changed document with labelled chunks and FTS rows; drops old vectors and rebuilds source-owned mechanical explicit and verified edges. Equal content hashes write nothing.,
+#   comment=Atomically refreshes changed documents and FTS and owned edges; carries L3 cadence and previous vectors only for byte-identical equally classified chunks while all other changed levels get fresh vectors. Equal content hashes write nothing.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
-    """Write one source document in a savepoint; the caller owns the outer commit."""
+    """Replace source rows immediately, retaining witnessed unchanged-text vectors."""
     from memory.quote import normalize
     d = dict(doc)
     chunks = [dict(c) for c in chunks]
     d.setdefault("content_sha", digest(json_text(chunks)))
     d.setdefault("page_sha", digest("\n\n".join(c["text"] for c in chunks)))
-    old = db.execute("SELECT content_sha FROM docs WHERE key=?", (d["key"],)).fetchone()
-    if old and old[0] == d["content_sha"]:
+    old = db.execute("SELECT * FROM docs WHERE key=?", (d["key"],)).fetchone()
+    if old and old["content_sha"] == d["content_sha"]:
         return False
     d.setdefault("ingested_ts", int(time.time() * 1000))
     d["meta_json"] = json_text(d.get("meta_json", d.get("meta", {})))
     db.execute("SAVEPOINT upsert_doc")
     try:
+        retained = defaultdict(deque)
+        cadence = [dict(r) for r in db.execute(
+            "SELECT * FROM embedding_docs WHERE doc_key=?", (d["key"],))]
+        if old:
+            from memory.spaces import SPACES
+            seeded = {r["space"] for r in cadence}
+            for row in db.execute("""SELECT c.text,c.class,c.retrievable,v.*
+                    FROM chunks c JOIN vec v USING(chunk_id) WHERE c.doc_id=? ORDER BY c.seq""",
+                    (old["doc_id"],)):
+                vector = dict(row)
+                vector["page_sha"] = vector["page_sha"] or old["page_sha"]
+                if d["level"] == old["level"] == 3:
+                    retained[(row["text"], row["class"], row["retrievable"])].append(vector)
+                space = SPACES.get(row["space"])
+                if (space and row["space"] not in seeded and row["model"] == space.model
+                        and len(row["v"]) == space.dimensions * 2):
+                    # Legacy vectors predate cadence receipts. Their last source
+                    # ingestion is a lower bound on when they were embedded.
+                    cadence.append({"doc_key": d["key"], "space": space.name,
+                        "embedded_ts": old["ingested_ts"], "observed_sha": old["page_sha"],
+                        "refresh_sha": None, "refresh_ts": None})
+                    seeded.add(space.name)
         delete_doc(db, d["key"])
         cur = db.execute(f"INSERT INTO docs({','.join(DOC_COLUMNS)}) VALUES "
                          f"({','.join('?' for _ in DOC_COLUMNS)})", [d.get(k) for k in DOC_COLUMNS])
@@ -223,7 +260,18 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
                 chunk.get("canonical_ref")))
             if retrieve:
                 db.execute(f"INSERT INTO fts_l{d['level']}(rowid,text,heading,title) VALUES(?,?,?,?)",
-                           (cur_chunk.lastrowid, chunk["text"], chunk.get("heading"), d.get("title")))
+                            (cur_chunk.lastrowid, chunk["text"], chunk.get("heading"), d.get("title")))
+                previous = retained[(chunk["text"], cls, retrieve)]
+                if previous:
+                    vector = previous.popleft()
+                    db.execute("INSERT INTO vec(chunk_id,space,model,v,page_sha) VALUES(?,?,?,?,?)",
+                        (cur_chunk.lastrowid, vector["space"], vector["model"],
+                         vector["v"], vector["page_sha"]))
+        for row in cadence:
+            db.execute("""INSERT INTO embedding_docs
+                (doc_key,space,embedded_ts,observed_sha,refresh_sha,refresh_ts) VALUES(?,?,?,?,?,?)""",
+                tuple(row[k] for k in ("doc_key", "space", "embedded_ts", "observed_sha",
+                                      "refresh_sha", "refresh_ts")))
         add_edges(db, edges)
         if old:
             set_meta(db, "vec_generation", int(get_meta(db, "vec_generation", 0)) + 1)

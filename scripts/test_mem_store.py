@@ -30,7 +30,8 @@ def test_unchanged_writes_nothing_and_changed_replaces(tmp_path):
     edge = {"src": d["key"] + "¶1", "rel": "mentions", "dst": "topic:original"}
     assert store.upsert_doc(db, d, chunks, [edge])
     hit = db.chunk_by_ref(edge["src"])
-    db.execute("INSERT INTO vec VALUES(?,?,?,?)", (hit["chunk_id"], "space", "model", b"vector"))
+    db.execute("INSERT INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
+               (hit["chunk_id"], "space", "model", b"vector"))
     changed_before = db.total_changes
     assert not db.upsert_doc(d, chunks, [edge])
     assert db.total_changes == changed_before

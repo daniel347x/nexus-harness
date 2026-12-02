@@ -32,6 +32,14 @@ or “I already told you”), also run `oc.sh mem search "…" --history`. That 
 recency weighting so old words are not discounted. For what he wants now, keep
 recency. This is guidance for choosing a search, not a change to search defaults.
 
+Ingest updates every document and its keywords immediately. Levels 1 and 2
+embed on every run, as do new documents. Rewritten level-3 text re-embeds after
+`embed.reembed_interval_minutes` (default 60), or at the next ingest if unchanged
+since the previous one. Byte-identical equally classified level-3 chunks retain
+their previous meaning vectors; changed or removed text never inherits them.
+Only contextual page cuts containing a changed target are sent again. Embedding
+receipts list selected and deferred pages, token estimates, and the actual run bill.
+
 `oc.sh mem embed` resumes pending chunks in the configured space. After a full
 space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
 matrices once. `oc.sh mem embed --retire-space pplx-ctx-1024` removes the old

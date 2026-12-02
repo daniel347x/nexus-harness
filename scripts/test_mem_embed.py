@@ -313,7 +313,8 @@ def test_cost_estimate_is_labelled():
 def put(db, cid, axis=0, model=embed.MODEL):
     vector = np.zeros(embed.DIMENSIONS, dtype="<f2")
     vector[axis] = 1
-    db.execute("INSERT OR REPLACE INTO vec VALUES(?,?,?,?)", (cid, embed.SPACE, model, vector.tobytes()))
+    db.execute("INSERT OR REPLACE INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
+               (cid, embed.SPACE, model, vector.tobytes()))
     store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
     db.commit()
     return vector
@@ -575,10 +576,10 @@ def test_named_space_controls_width_and_old_vectors_remain_pending(db, cfg, monk
     assert configured_space(cfg).dimensions == 2048
     rows = add(db)
     old = np.ones(1024, dtype="<f2").tobytes()
-    db.execute("INSERT INTO vec VALUES(?,?,?,?)",
+    db.execute("INSERT INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
                (rows[1]["chunk_id"], "pplx-ctx-1024", embed.MODEL, old))
     # Even a mislabeled short row is pending, never accepted as a native vector.
-    db.execute("INSERT INTO vec VALUES(?,?,?,?)",
+    db.execute("INSERT INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
                (rows[2]["chunk_id"], embed.SPACE, embed.MODEL, old))
     db.commit()
     assert sum(map(len, embed.pending_documents(db, args(db)).values())) == 2
@@ -627,7 +628,7 @@ def test_query_identity_and_no_automatic_local_space(cfg, monkeypatch):
 def test_rebuild_and_retirement_commands_preserve_sources_and_active_vectors(db, cfg, monkeypatch):
     rows = add(db)
     put(db, rows[1]["chunk_id"])
-    db.execute("INSERT INTO vec VALUES(?,?,?,?)", (
+    db.execute("INSERT INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)", (
         rows[2]["chunk_id"], "pplx-ctx-1024", embed.MODEL,
         np.ones(1024, dtype="<f2").tobytes()))
     db.commit()
