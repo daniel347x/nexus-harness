@@ -74,6 +74,9 @@ SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'v
 # Leg 7 evidence: Dan's long dictation (about 20 KB, many paused chunks, an idle structure pass after each, 📤 at the
 # end and the bottom Send when nothing was sent), on the same real /m modules and inert transport.
 SUITES += ('phone-long-dictated-flow',)
+FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
+                        for case in ('diagnostics', 'dismiss')})
+SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
 SUITES += ('program-reports',)
@@ -94,6 +97,7 @@ NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-runni
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line', 'refine-edited') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))
+CDP_SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
 CDP_SUITES += ('rounds-tags', 'rounds-list')
 CDP_SUITES += ('view-tags',)
 CDP_SUITES += ('u25-p55-piece-check',)

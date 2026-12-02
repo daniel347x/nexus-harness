@@ -32,6 +32,35 @@
       f.quota=1;const before=f.sends.length;await f.api.send();
       check('Leg 7: a failed pre-POST journal stays unposted with full words',f.sends.length===before&&node('draft').value==='A complete message that cannot be journaled.');
       check('Leg 7: a Send stop is visible inline without opening Status',!node('composer-problem')?.hidden&&/Not posted|Not sent/.test(node('composer-problem')?.textContent));
+    } else if(which==='diagnostics'){
+      const words='Private fixture words must never enter the investigation copy.';
+      type(words);f.quota=1;await f.api.send();
+      const button=node('composer-problem')?.querySelector('button');
+      check('Leg 7: the visible failure owns a Copy diagnostics control',button?.textContent==='Copy diagnostics');
+      f.pressing=true;button.click();f.pressing=false;await sleep(20);
+      check('Leg 7: failure Copy starts in the tap and includes compact Finish and storage evidence',
+        f.copyCalls.at(-1).duringPress&&f.copied.includes('Finish trace v2')&&f.copied.includes('lastFailedWrite')&&
+        f.copied.includes('pane_m_v1:send:')&&f.copied.includes('totalBytes')&&f.copied.includes('Phone Send journals'));
+      check('Leg 7: failure diagnostics omit words and credentials and do not send or edit',
+        !f.copied.includes(words)&&!f.copied.includes('offline-not-a-key')&&new TextEncoder().encode(f.copied).length<12000&&
+        node('draft').value===words&&f.sends.length===0);
+    } else if(which==='dismiss'){
+      const key=f.badKeys[1],raw=f.storage.get(key),settled={...JSON.parse(raw),state:'settled',handledAck:true,
+        receipt:{durable:true,acknowledged:true,status:'acknowledged'}};
+      const eligible=JSON.stringify(settled);f.storage.set(key,eligible);await f.api.loadManagers();
+      const button=()=>[...node('unreadable').querySelectorAll('.m-record-dismiss')][0];
+      check('Leg 7: only a settled acknowledged handled set-aside record offers Dismiss',button()?.textContent==='Dismiss'&&
+        node('unreadable').querySelectorAll('.m-record-dismiss').length===1);
+      let confirmations=0;
+      frame.contentWindow.confirm=()=>{confirmations++;return false;};button().click();
+      check('Leg 7: cancelling Dismiss leaves the exact finished record',confirmations===1&&f.storage.get(key)===eligible);
+      frame.contentWindow.confirm=()=>{f.storage.set(key,JSON.stringify({...settled,state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false}}));return true;};
+      button().click();await f.api.loadManagers();
+      check('Leg 7: a record changed to unresolved during confirmation is never removed',f.storage.has(key)&&!button());
+      f.storage.set(key,eligible);await f.api.loadManagers();
+      frame.contentWindow.confirm=()=>true;const count=f.sends.length;button().click();
+      check('Leg 7: confirmed Dismiss removes only that finished record and never resends',
+        !f.storage.has(key)&&f.storage.has(f.badKeys[0])&&f.sends.length===count&&!f.api.state.badJournals.has(key));
     } else if(which==='migration'){
       type('A fixture Send to obtain a real settled journal.');await f.api.send();
       await until(()=>!f.api.state.sending&&node('draft').value==='','fixture ACK');
