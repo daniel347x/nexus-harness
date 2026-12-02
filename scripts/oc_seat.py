@@ -61,6 +61,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                               --map (repeatable; several values or comma lists), else the
                                                               program's maps, else maps inferred from repositories named
                                                               in the job; --no-map omits them. Helpers get only explicit maps.
+                                                              Its session id and its first message's id are chosen and
+                                                              recorded before anything is created (record_first_input), so
+                                                              an interrupted start is finished, never repeated, by
+                                                              finish_first_input: same session, same first message.
   quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]" ... | --no-map]
           [--model P/M#V] [--title T] [--no-wait]          → a FORK worker: the Manager's conversation forked before a
                                                              message, restamped as a quick worker whose job is the socket's
@@ -288,7 +292,8 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window
                        parse_session_id, quick_policy, run_bounded, WorkflowyHTTP)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
-from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
+from oc_client import (OpenCodeError, confirm_prompt, new_message_id, oc_get, oc_inbox, oc_models,  # noqa: E402
+                       oc_recent_messages, prompt_evidence)
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch admission
 import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to new sessions
@@ -1966,7 +1971,7 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged. Its metadata comes from engine.meta.vocab, its line (--line, else its socket's title) on it and on the first message's send stamp.,
+#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. Claude routing and row/helper provenance stay unchanged. Its metadata comes from engine.meta.vocab, its line (--line, else its socket's title) on it and on the first message's send stamp. Before anything is created it chooses the session id and the first message's id and records both with the message (record_first_input), then creates and sends under exactly those ids, so finish_first_input can complete an interrupted start.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1976,7 +1981,11 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
-    before the message is sent, so a failed send still leaves it on screen for reconciliation. Raises SystemExit, or
+    before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
+    starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
+    recorded with that message and its stamp before the session is created (record_first_input), so a start cut off
+    after the create, or whose send's reply is lost, is finished on that same session with that same input by
+    finish_first_input, never repeated. Raises SystemExit, or
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
     Conductor lookup (oc_quick's worker, started before its Conductor: row 001). Program workers carry their own
     role/remediation marker after the socket; --title supplies detail. Fresh workers append an optional stored
@@ -2033,16 +2042,18 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                       conductor=numbered, quick=True, manager_session=manager_session()),
                           agent=agent, model=model_str, variant=variant, context_target=target)
     wait_quick_mcp()
+    sid = new_session_id()
+    first = record_first_input(sid, "opencode", quick_prompt(sid=sid, socket=socket, program=program, helper=helper,
+                                                             map_handles=map_handles, attachment=attachment),
+                               send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
     with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
-        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR)
-        if code != 200 or not isinstance(s, dict) or not s.get("id"):
+        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR,
+                                    id=sid)
+        if code != 200 or not isinstance(s, dict) or s.get("id") != sid:
             raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
-        sid = s["id"]
         print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
-        send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles,
-                               attachment=attachment),
-             stamp=send_stamp_for("launch", leg=1, socket=socket, line=line))
+        send(sid, first["text"], stamp=first["stamp"], id=first["message_id"])
     return sid
 
 
@@ -2092,7 +2103,7 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps and an optional attachment (appended verbatim after a blank line: the boom's brief and material) reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-…. Labels and record fields through engine.meta.vocab, with the line (--line, else its socket's title).,
+#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps and an optional attachment (appended verbatim after a blank line: the boom's brief and material) reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-…. Labels and record fields through engine.meta.vocab, with the line (--line, else its socket's title). Its preallocated cc- id and the first message's UUID are recorded with that message before the launch (record_first_input), and the message goes under that UUID, so finish_first_input can complete an interrupted start.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2107,7 +2118,9 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     Display failures never refuse, and numbering never waits. Supplied maps pass through to the first message;
     this starter never resolves or infers them. A nonblank `attachment` follows in the same first message, verbatim
     (quick_prompt); the labels never carry it. The launch stamp, the line and the relationship keys join its labels
-    through engine.meta.vocab, as start_quick's metadata."""
+    through engine.meta.vocab, as start_quick's metadata. Before the launch the preallocated id, the first message, its
+    stamp and its pinned UUID are recorded (record_first_input), and deliver sends it under that UUID, so a start cut
+    off after the launch, or whose send's reply is lost, is finished by finish_first_input, never repeated."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
@@ -2143,17 +2156,143 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
 
     with claude_hints():
+        first = record_first_input(eid, "claude", quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
+                                                               as_said="as your instructions say",
+                                                               map_handles=map_handles, attachment=attachment),
+                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
-                              prompt=quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
-                                                  as_said="as your instructions say", map_handles=map_handles,
-                                                  attachment=attachment),
+                              prompt=first["text"],
                               role="helper" if helper else "worker", cwd=QUICK_DIR, **provenance, agent=agent,
                               context_target=target, labels=labels, execution_id=eid, on_id=announce,
-                              stamp=send_stamp_for("launch", leg=1, socket=socket, line=line))
+                              stamp=first["stamp"], message_uuid=first["message_id"])
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
     return eid
+
+
+FIRST_INPUT_DAYS = 7   # how long a fresh quick start's first-input record is kept for a later finish_first_input
+
+
+def new_session_id(now_ms: float | None = None) -> str:
+    """A native ses_ id in OpenCode's own descending form (Identifier.descending: twelve hex digits of the low 48 bits
+    of NOT(milliseconds·4096 + 1), then fourteen base62), for oc_create_session's `id`: chosen before the create, so
+    the first message can name it and be recorded with it before the session exists. The server creates the session
+    under it, or returns the existing session that has it."""
+    import secrets
+    value = ~(int(time.time() * 1000 if now_ms is None else now_ms) * 0x1000 + 1) & ((1 << 48) - 1)
+    chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    return "ses_" + f"{value:012x}" + "".join(secrets.choice(chars) for _ in range(14))
+
+
+def first_input_path(sid: str) -> Path:
+    """One fresh quick start's first-input record: one JSON file per session id, under
+    ~/.local/state/opencode-companion/first-inputs (OC_FIRST_INPUT_DIR overrides the folder)."""
+    folder = Path(os.environ.get("OC_FIRST_INPUT_DIR") or Path.home() / ".local/state/opencode-companion/first-inputs")
+    return folder / (re.sub(r"[^A-Za-z0-9_.-]", "_", sid) + ".json")
+
+
+# @beacon[
+#   id=oc-seat@record_first_input,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Before a fresh quick start creates its session: pins the first message's id (an OpenCode msg_ id or a Claude message UUID) and writes the session id, that id, the exact message and its send stamp to one file per session, so finish_first_input can later send that same message to that same session. A failed write warns and the start goes on as before; records older than FIRST_INPUT_DAYS go.,
+# ]
+def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str) -> dict:
+    """Record one fresh start's first message before its session `sid` is created → the record, whose `message_id`
+    is pinned here (new_message_id for OpenCode's prompt id, a UUID for Claude's deliver), so the start sends exactly
+    this message under exactly this id and a later finish_first_input can send the same. Written whole (a .part file,
+    then a rename); records older than FIRST_INPUT_DAYS are removed on the way. A failed write prints one ⚠️ line and
+    the start goes on as before, with no later finish possible for it."""
+    import uuid
+    record = {"v": 1, "backend": backend, "session": sid, "socket": socket,
+              "message_id": str(uuid.uuid4()) if backend == "claude" else new_message_id(time.time() * 1000),
+              "text": text, "stamp": stamp, "recorded_at": time.time()}
+    path = first_input_path(sid)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - FIRST_INPUT_DAYS * 86400
+        for old in path.parent.glob("*.json"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+        part = path.with_suffix(".part")
+        part.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        part.replace(path)
+    except OSError as error:
+        print(f"⚠️  {sid}: its first message was not recorded ({type(error).__name__}); starting as before, but "
+              "finish_first_input cannot complete this start if it is cut off", flush=True)
+    return record
+
+
+# @beacon[
+#   id=oc-seat@finish_first_input,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=The later call that finishes an interrupted fresh quick start: the same session and the same first message, never a second one. Reads the record its start wrote before the session existed (record_first_input), checks that message by its pinned id through the existing receipts (OpenCode prompt_evidence; the Claude host's receipt) and sends it only when absent, under its recorded id, text and stamp (send id= after the quick MCP wait inside the Kimi gate; oc_claude.deliver message_uuid= after wait_ready), so a send whose reply was lost is never doubled. No record, no session, or another input already there (it would no longer be first): refused, nothing sent.,
+# ]
+def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
+    """Finish the first message of a session a fresh quick start created (start_quick, start_quick_claude), by the
+    record that start wrote before the session existed → {"session", "backend", "message_id", "state", "sent"}.
+    Already received (OpenCode: the msg_ id pending in the inbox or delivered in the history, prompt_evidence; Claude:
+    the host holds a receipt for the UUID): nothing is sent. Not there: it is sent once, the recorded text and stamp
+    under the recorded id, so the native owner admits it once even if the original send was admitted and only its
+    reply lost (OpenCode returns the original item for a known id; the Claude host returns its stored receipt).
+    It is sent only to a session that has had no input at all: one given another input meanwhile (a job sent by hand)
+    is refused, since the recorded message would no longer be first.
+    `state` is the message's receipt after this call: OpenCode's delivered, pending or missing (confirm_prompt's
+    words); Claude's acknowledged, else the receipt's status (accepted, or uncertain or withheld, which this call never
+    resends). `sid` is the exact id the start printed (or the relay's find_session found).
+    Raises SystemExit: no record (a start before this entry or by another starter, older than FIRST_INPUT_DAYS, or
+    its record was not written), no such OpenCode session, another input already there, the quick folder's
+    Workflowy MCP not connected, a full Kimi
+    account, a refused send; oc_backend.SeatError from the Claude host (an unknown or ended session is refused by
+    wait_ready; deliver's exit codes); OpenCodeError when a receipt cannot be read. Each leaves nothing sent."""
+    try:
+        record = json.loads(first_input_path(sid).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    if not isinstance(record, dict) or record.get("session") != sid:
+        raise SystemExit(f"❌ {sid}: no first-input record (a start before this entry or by another starter, older "
+                         f"than {FIRST_INPUT_DAYS} days, or its record was not written): nothing sent")
+    backend, mid, text, stamp = record.get("backend"), record["message_id"], record["text"], record.get("stamp")
+    if backend == "claude":
+        with claude_hints():
+            host = host or oc_claude.connect()
+            receipt = host.call("receipt", execution_id=sid, message_uuid=mid, wait=True)
+            sent = not receipt
+            if sent:
+                ready = oc_claude.wait_ready(host, sid, out=out)
+                if ready.get("last_input_uuid") or ready.get("pending_message_uuids"):
+                    raise SystemExit(f"❌ {sid} has had another input, so its recorded first message would not be "
+                                     "first: nothing sent")
+                receipt = oc_claude.deliver(host, sid, ready["generation"], text, out=out, stamp=stamp,
+                                            message_uuid=mid)
+        state = ("acknowledged" if receipt.get("acknowledged") or receipt.get("completed")
+                 else str(receipt.get("status") or "accepted"))
+    else:
+        try:
+            session = oc_get(f"/api/session/{sid}") or {}
+        except OpenCodeError as error:
+            if error.status != 404:
+                raise
+            raise SystemExit(f"❌ {sid}: no such session (its start never created it): nothing sent") from None
+        state, _ = prompt_evidence(sid, mid)
+        sent = state == "missing"
+        if sent:
+            if oc_inbox(sid) or oc_recent_messages(sid, 1):
+                raise SystemExit(f"❌ {sid} has had another input, so its recorded first message would not be first: "
+                                 "nothing sent")
+            model = session.get("model") or {}
+            wait_quick_mcp()
+            with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
+                send(sid, text, stamp=stamp, id=mid)
+            state, _ = confirm_prompt(sid, mid)
+    out(f"{'📨' if sent else '✅'} {sid}: first message {mid} {state} · "
+        + ("sent now, under its recorded id" if sent else "already received; nothing sent"))
+    return {"session": sid, "backend": backend, "message_id": mid, "state": state, "sent": sent}
 
 
 # @beacon[

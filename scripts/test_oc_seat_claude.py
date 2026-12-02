@@ -121,6 +121,7 @@ def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, s
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
     monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (200, {"id": "ses_maps"}))
+    monkeypatch.setattr(oc_seat, "new_session_id", lambda: "ses_maps")       # the id create answers with
     monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: sent.append(text))
     sid, _ = run(oc_seat.start_quick, agent="quick-opus55-high" if backend == "claude" else "quick-ds41-flash",
                  socket="[ap:JOB]", program="[ap:ROOT]", map_handles=maps)
@@ -145,6 +146,7 @@ def opencode_start_recorded(monkeypatch) -> tuple[dict, list]:
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
     monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (created.update(k), (200, {"id": "ses_att"}))[1])
+    monkeypatch.setattr(oc_seat, "new_session_id", lambda: "ses_att")        # the id create answers with
     monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: sent.append(text))
     return created, sent
 
@@ -239,6 +241,7 @@ def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, mo
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
     monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (created.update(k), (200, {"id": "ses_w"}))[1])
+    monkeypatch.setattr(oc_seat, "new_session_id", lambda: "ses_w")          # the id create answers with
     monkeypatch.setattr(oc_seat, "send", lambda sid, text, **k: None)
     run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:JOB2]", program="[ap:ROOT]", title="t",
         lookup_conductor=False, conductor_n=1)
@@ -310,7 +313,8 @@ def test_opencode_helper_under_a_claude_worker(host, monkeypatch):
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
     monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (created.update(k), (200, {"id": "ses_help"}))[1])
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, stamp=None: created.update(sent=text, stamp=stamp))
+    monkeypatch.setattr(oc_seat, "new_session_id", lambda: "ses_help")       # the id create answers with
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, stamp=None, **_: created.update(sent=text, stamp=stamp))
     sid, out = run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:HELP]", parent_seat=lead["execution_id"])
     assert sid == "ses_help" and created["agent"] == "quick-ds41-flash"
     assert created["metadata"]["parent_seat"] == lead["execution_id"] and created["metadata"]["program"] == "[ap:ROOT]"

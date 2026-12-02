@@ -684,6 +684,7 @@ class RuntimeAdmission(unittest.TestCase):
              patch.object(oc_seat, "socket_title", return_value="fixture"), \
              patch.object(oc_seat, "manager_session", return_value="213"), patch.object(oc_seat, "wait_quick_mcp"), \
              patch.object(oc_seat, "oc_create_session", return_value=(200, {"id": "ses_fixture"})) as create, \
+             patch.object(oc_seat, "new_session_id", return_value="ses_fixture"), \
              patch.object(oc_seat, "send"), contextlib.redirect_stdout(io.StringIO()) as out:
             sid = oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)
         self.assertEqual(sid, "ses_fixture")
@@ -779,6 +780,7 @@ class RuntimeAdmission(unittest.TestCase):
              patch.object(oc_seat, "manager_session", return_value="213"), \
               patch.object(oc_seat, "wait_quick_mcp", side_effect=wait), \
              patch.object(oc_seat, "oc_create_session", side_effect=created), \
+             patch.object(oc_seat, "new_session_id", return_value="ses_fixture"), \
              patch.object(oc_seat, "send", side_effect=lambda *a, **k: order.append("send")) as send, \
              contextlib.redirect_stdout(io.StringIO()):
             oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)

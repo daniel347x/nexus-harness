@@ -1146,7 +1146,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, the distinct return proof (fork_return_proof, never combined with fork_self_binding, health return_fork), preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer.,
+#   comment=Start with one captured quota and credential admission: every native fork reuses parent affinity on a capable host, fresh work keeps the default and older seat-fork hosts warn. Preserve self-binding proofs, the distinct return proof (fork_return_proof, never combined with fork_self_binding, health return_fork), preconditions, cap exceptions and query-only loss handling; after accepted input enroll only intended fork bases in the explicitly commissioned native warmth timer. An ordinary start's first message goes under a caller-pinned message UUID when given (the quick starter's recorded first input).,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | Callable[[], str], role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -1157,7 +1157,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
           sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None,
           fork_self_binding: str | None = None, fork_return_proof: dict | None = None,
           precheck: Callable[[HostConnection], None] | None = None,
-          stamp: dict | None = None, login: str | None = None, socket_guard: bool = False) -> dict:
+          stamp: dict | None = None, login: str | None = None, socket_guard: bool = False,
+          message_uuid: str | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -1188,6 +1189,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
     Only a proved pre-spawn expired-ticket refusal can complete once after querying this
     UUID, with fresh admission/quota under the same account-selection rule; ambiguous losses never re-admit.
     `stamp` (the caller's send stamp, kind `launch`) rides on the first message when the host takes it.
+    `message_uuid` (an ordinary start's; a Manager self-fork's input keeps its own) is the first message's UUID,
+    chosen and recorded by the caller before the start (oc_seat.record_first_input), so a later call can finish that
+    same input by its receipt (oc_seat.finish_first_input); omitted, deliver mints one as before.
     On a host whose health announces `launch_preconditions` the launch carries them (contract rev 1 §5): the seat
     cap where the quota guard applies it and, with `socket_guard` (the caller ran its socket guard on `socket`),
     socket_idle; the host judges them under its launch lock, so two racing launches admit one, and its refusal is
@@ -1289,7 +1293,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str | C
     else:
         ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
         receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
-                          clock=clock, stamp=stamp)
+                          clock=clock, stamp=stamp, message_uuid=message_uuid)
     try:
         from oc_base_warm import register_start
         register_start(host, eid, fork_from=fork_from, labels=labels, program=program,
