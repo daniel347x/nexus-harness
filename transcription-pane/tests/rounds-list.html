@@ -1039,6 +1039,8 @@
     await piece('P4.37',async()=>{
       const pending={...answer,partial:true};delete pending.star;
       await u26Open([...prefix.slice(0,-1),pending],false);
+      // Desktop D retains reviewWholeNotes' ★ filter; u26Reads only now serves round-reads, and unknown since reads as read, so land one read to list D40.
+      await dw.opcMarks.kind('round-reads').refresh();
       const live=dlist.querySelector('[data-state="live"]'),initial=deskFixture.u26Reads.requests.filter(r=>r.method==='POST').length;
       const before={liveEntry:!!dapi.state.rounds?.live,liveRow:!!live,controls:!!live?.querySelector('button.round-read, .round-star, .round-more'),
         head:dapi.state.rounds?.live?.reply?.head,keyAlreadyPresent:(dapi.state.rounds?.rounds || []).some(e=>e.info?.readKey===key)};
