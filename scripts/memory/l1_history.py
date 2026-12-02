@@ -39,6 +39,9 @@ SCRIPTED_HEADS = (
     ("strip", re.compile(r"(?:#{1,6}[^\n]*\n\s*)*Thumb strip diagnostics")),
     # transcription-pane/static/m.js:6715, the Finish trace diagnostics button.
     ("finish", re.compile(r"(?:#{1,6}[^\n]*\n\s*)*Finish and send diagnostics")),
+    # transcription-pane/static/m.js phoneJournalReport emits this copied JSON report.
+    ("send-record", re.compile(
+        r'(?:#{1,6}[^\n]*\n\s*)*\{\s*"report"\s*:\s*"Send record investigation v1"')),
     ("notice", re.compile(r"(?:<task-notification>|<subagent sessionID=)")),  # Claude / OpenCode notices
     ("interrupt", re.compile(r"\[Request interrupted by user")),  # Claude Code
     ("recovery", RECOVERY_RX),  # usage_db_turns.py, native host recovery continue
@@ -65,10 +68,10 @@ class Verdict:
 #   id=opc-memory@classify_turn,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies one History user turn as Dan, relayed or dropped by the eight ordered rules; strips relay additions and reply wrappers without promoting agent text.,
+#   comment=Classifies History turns by the eight ordered rules; drops known script heads including copied Send record JSON and strips relay additions and reply wrappers without promoting agent text.,
 # ]
 def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
-    """The first matching rule decides. prev_assistant_text is context, never evidence."""
+    """First matching rule wins, including known diagnostic reports; prior assistant text is context only."""
     text = str(turn.get("text") or "").strip()
     if turn.get("role") != "user":
         return Verdict("drop", "role", "")

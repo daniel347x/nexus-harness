@@ -18,6 +18,9 @@ SESSION = {"key": "claude:cc-fixture", "id": "cc-fixture", "chosen_name": "Manag
     "# The strip diagnostics from the phone\n\nThumb strip diagnostics · format 2",
     "Finish and send diagnostics (this page; no audio or draft text):\n{}",
     "# A report\n\nFinish and send diagnostics (this page; no audio or draft text):\n{}",
+    '{\n  "report": "Send record investigation v1",\n  "family": "phone Send"\n}',
+    '{"report":"Send record investigation v1","family":"OpenCode Manager"}',
+    '# Send diagnostics\n\n{\n  "report": "Send record investigation v1"\n}',
     "[Request interrupted by user]", "continue", "Heads-up from 351",
     "📦 Batch B0231", "⚡ Urgent B0232", "📥25 · question",
     "MESSAGE FOR DAN", "RTM question · halt",
@@ -38,6 +41,12 @@ def test_origins_drop_before_relay(origin):
 def test_genuine_commentary_about_diagnostics_is_kept():
     v = l1.classify_turn({"role": "user", "text":
         "# Strip diagnostics does nothing on the phone\n\nI tried to get the diagnostics, but nothing happened."})
+    assert v.kind == "dan"
+
+
+def test_genuine_commentary_about_send_record_is_kept():
+    v = l1.classify_turn({"role": "user", "text":
+        '# The Send record investigation v1 report\n\nI copied the report, but my message still did not send.'})
     assert v.kind == "dan"
 
 
