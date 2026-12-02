@@ -62,6 +62,107 @@
       frame.contentWindow.confirm=()=>true;const count=f.sends.length;button().click();
       check('Leg 7: confirmed Dismiss removes only that finished record and never resends',
         !f.storage.has(key)&&f.storage.has(f.badKeys[0])&&f.sends.length===count&&!f.api.state.badJournals.has(key));
+    } else if(which==='leg9-ack-cleanup'){
+      // Leg 9, finding 1: an exact ACK arrives, its journal record saves, and only the draft's local cleanup fails
+      // (the Last-originals hand-off). The delivery must stay visible and never read as sendable retained text, and an
+      // ordinary Send of those same unchanged words asks once, plainly, before any second POST.
+      type('The words before the Refine park here as the Undo original the cleanup must hand off.');
+      await f.api.refine();
+      const delivered=node('draft').value;
+      f.failOriginals=true;
+      await f.api.send();
+      const op=()=>[...f.api.state.journals.values()].find(o=>o.original===delivered);
+      f.leg9={ackCleanup:{note:op()?.note,problem:node('composer-problem')?.textContent,sendDisabled:node('send').disabled,
+        box:node('draft').value,marker:!!op()?.uncleared,posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)}};
+      const before=f.sends.length;
+      const second=f.api.send();
+      await until(()=>f.sends.length>before||!node('composer-question')?.hidden,'the resend question or an unasked second POST');
+      f.leg9.ackCleanup.questionShown=!!node('composer-question')&&!node('composer-question').hidden;
+      f.leg9.ackCleanup.secondTap={posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)};
+      check('Leg 9: an ordinary Send of delivered unchanged words never POSTs without asking',
+        f.sends.length===before&&!node('composer-question')?.hidden&&/already delivered/i.test(node('composer-question')?.textContent||''));
+      node('question-no').click(); const refused=await second;
+      check('Leg 9: No sends nothing and the delivered words stay in the box',
+        f.sends.length===before&&node('draft').value===delivered);
+      const third=f.api.send();
+      await until(()=>!node('composer-question')?.hidden,'the question asks again on every tap');
+      node('question-yes').click(); const resent=await third;
+      check('Leg 9: an explicit Yes re-sends exactly once, as a new message with a new UUID',
+        f.sends.length===before+1&&f.sends.at(-1).messageUuid!==f.sends[before-1].messageUuid&&f.sends.at(-1).submitted===delivered.trim());
+      const fourth=f.api.send();
+      await until(()=>!node('composer-question')?.hidden,'the question for a dismissal');
+      frame.contentWindow.document.body.dispatchEvent(new frame.contentWindow.Event('pointerdown',{bubbles:true}));
+      const dismissed=await fourth;
+      check('Leg 9: dismissing the question (a tap outside it) sends nothing',f.sends.length===before+1);
+      check('Leg 9: the delivered-but-uncleared draft is named delivered with its clear failure, never "text retained"',
+        op()?.state==='settled'&&op()?.receipt?.acknowledged===true&&!/text retained/i.test(op()?.note||'')&&
+        /delivered/i.test(op()?.note||'')&&/could not clear/i.test(op()?.note||'')&&!!op()?.uncleared);
+      check('Leg 9: the inline problem stays while the delivered draft remains, and only the question holds a re-send',
+        !node('composer-problem')?.hidden&&/could not clear/i.test(node('composer-problem')?.textContent||'')&&
+        node('draft').value===delivered&&node('send').disabled===false);
+    } else if(which==='leg9-retry'){
+      // Leg 9, (c): the cleanup is retried when storage allows — the next successful draft save, then the next reload.
+      type('The first words whose cleanup hand-off fails after delivery.');
+      await f.api.refine();
+      const delivered=node('draft').value,id=f.api.drafts().activeId();
+      f.failOriginals=true; await f.api.send();
+      check('Leg 9: the failed cleanup leaves the delivered draft uncleared on its chip',
+        node('draft').value===delivered&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered));
+      f.failOriginals=false;
+      type(delivered); await sleep(60);   // a clean save of the same words retries the exact-match cleanup
+      check('Leg 9: the next successful draft save retries the cleanup and clears the delivered draft',
+        node('draft').value===''&&f.sends.length===1&&![...f.api.state.journals.values()].some(o=>o.uncleared));
+      await until(()=>!f.api.drafts().get(id),'the cleared chip retires');
+      check('Leg 9: the retried clear leaves no inline problem and no second POST',
+        node('composer-problem')?.hidden!==false&&f.sends.length===1);
+      type('The second words whose cleanup also fails before a reload.');
+      await f.api.refine();
+      const delivered2=node('draft').value,id2=f.api.drafts().activeId();
+      f.failOriginals=true; await f.api.send();
+      check('Leg 9: the second delivered draft is uncleared before the reload',
+        node('draft').value===delivered2&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered2));
+      f.failOriginals=false; await reload();
+      check('Leg 9: the next reload retries the cleanup and clears the delivered draft',
+        node('draft').value===''&&!f.api.drafts().get(id2)&&f.sends.length===2&&
+        ![...f.api.state.journals.values()].some(o=>o.uncleared));
+    } else if(which==='leg9-edited'){
+      // Leg 9, (d): words edited after the delivered Send send as new words with no question (today's rule stands).
+      type('The delivered words that a failed cleanup leaves standing.');
+      await f.api.refine();
+      const delivered=node('draft').value;
+      f.failOriginals=true; await f.api.send();
+      check('Leg 9: the delivered draft is uncleared before the edit',
+        node('draft').value===delivered&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered));
+      f.failOriginals=false;
+      const edited='Completely new words typed after that delivered message.';
+      type(edited);
+      const asked=node('composer-question');
+      await f.api.send();
+      check('Leg 9: edited words send as new words with no question',
+        f.sends.length===1&&f.sends[0].submitted===edited.trim()&&(!asked||asked.hidden));
+      check('Leg 9: the edited draft clears on its own delivered receipt',node('draft').value==='');
+    } else if(which==='leg9-save-failure'){
+      // Leg 9, finding 2: a real exact ACK followed by a throwing local receipt save. The delivery is never shown as
+      // uncertain; the same UUID keeps being queried and nothing is re-POSTed.
+      const words='A delivered message whose local receipt save then fails.';
+      type(words);
+      f.failSettledJournal=true;
+      await f.api.send();
+      const uuid=f.sends[0].messageUuid,op=f.api.state.journals.get(uuid);
+      check('Leg 9: a real ACK with a failed local receipt save is shown delivered, never uncertain',
+        op?.state==='settled'&&op?.receipt?.acknowledged===true&&!/uncertain/i.test(op?.note||'')&&
+        /delivered/i.test(op()?.note||'')&&/could not save the receipt/i.test(op?.note||''));
+      check('Leg 9: one POST, the same UUID, and the delivered words still in the box',
+        f.sends.length===1&&f.sends[0].messageUuid===uuid&&node('draft').value===words);
+      const before=f.sends.length,queries=(f.receiptQueries=f.receiptQueries||[]).length;
+      const again=f.api.send();
+      await until(()=>!node('composer-question')?.hidden,'the question protects the delivered words');
+      node('question-no').click(); await again;
+      check('Leg 9: the re-tap asks instead of posting again',f.sends.length===before);
+      await f.api.pollReceipts();
+      check('Leg 9: the follow-up query stays on the same UUID and never re-POSTs',
+        f.receiptQueries.length>queries&&f.receiptQueries.slice(queries).every(q=>q===uuid)&&f.sends.length===before);
+      f.leg9={saveFailure:{note:op?.note,queries:f.receiptQueries.slice(queries)}};
     } else if(which==='migration'){
       type('A fixture Send to obtain a real settled journal.');await f.api.send();
       await until(()=>!f.api.state.sending&&node('draft').value==='','fixture ACK');
@@ -119,10 +220,12 @@
     check('Leg 7: the storage fixture has no uncaught browser errors',f.errors.length===0);
     document.body.dataset.testPassed=String(checks.every(row=>row.passed));
     document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(row=>row.passed).length,failed:checks.filter(row=>!row.passed).length,
-      checks,migration:{before:f.beforeMigration,after:f.afterMigration},errors:f.errors},null,2);
+      checks,migration:{before:f.beforeMigration,after:f.afterMigration},leg9:f.leg9||null,errors:f.errors},null,2);
   };
   let html=await (await fetch('phone-first-dictated-send.html')).text();
   html=html.replace('setItem:(key,value)=>store.set(key,String(value))',`setItem:(key,value)=>{
+    if(f.failOriginals&&key==='pane_m_v1:original')throw new DOMException('Fixture originals storage is full','QuotaExceededError');
+    if(f.failSettledJournal&&key.startsWith('pane_m_v1:send:')&&String(value).includes('"state":"settled"'))throw new DOMException('Fixture journal storage is full','QuotaExceededError');
     if(f.failIndex&&key==='pane_m_v1:drafts')throw new DOMException('Index storage is full','QuotaExceededError');
     if(f.failVersions&&key.startsWith('pane_m_v1:drafts:'))throw new DOMException('Draft version storage is full','QuotaExceededError');
     const used=[...store].reduce((n,[k,v])=>n+(k===key?0:2*(k.length+v.length)),2*(key.length+String(value).length));

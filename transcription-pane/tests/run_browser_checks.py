@@ -77,6 +77,12 @@ SUITES += ('phone-long-dictated-flow',)
 FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
                         for case in ('diagnostics', 'dismiss')})
 SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
+# Leg 9: a delivered draft whose local cleanup or receipt save failed never looks sendable; an ordinary Send of
+# those exact unchanged words asks once before any second POST (Dan's no-duplicate rule), the cleanup is retried
+# when storage allows, and a post-ACK local save failure is shown delivered, never uncertain.
+FIXTURE_ALIASES.update({f'phone-draft-storage-{case}': f'phone-draft-storage.html?case={case}'
+                        for case in ('leg9-ack-cleanup', 'leg9-retry', 'leg9-edited', 'leg9-save-failure')})
+SUITES += tuple(f'phone-draft-storage-{case}' for case in ('leg9-ack-cleanup', 'leg9-retry', 'leg9-edited', 'leg9-save-failure'))
 FIXTURE_ALIASES['phone-draft-storage-mirror-busy'] = 'phone-draft-storage.html?case=mirror-busy'
 SUITES += ('phone-draft-storage-mirror-busy',)
 SUITES += ('view-frame-back',)
@@ -101,6 +107,7 @@ CDP_SUITES += ('read-dot-boundaries',)
 CDP_SUITES += tuple(f'phone-draft-storage-{case}' for case in ('index', 'mirror', 'visible', 'migration'))
 CDP_SUITES += ('phone-draft-storage-diagnostics', 'phone-draft-storage-dismiss')
 CDP_SUITES += ('phone-draft-storage-mirror-busy',)
+CDP_SUITES += tuple(f'phone-draft-storage-{case}' for case in ('leg9-ack-cleanup', 'leg9-retry', 'leg9-edited', 'leg9-save-failure'))
 CDP_SUITES += ('rounds-tags', 'rounds-list')
 CDP_SUITES += ('view-tags',)
 CDP_SUITES += ('u25-p55-piece-check',)

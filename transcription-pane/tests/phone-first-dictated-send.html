@@ -78,8 +78,10 @@
            targetRevision:Number(q.get('targetRevision')),historyMode:q.get('historyMode'),text,bytes:new TextEncoder().encode(text).length,leafUuid:null,historyBoundaries:[]}));}
         if(u.pathname==='/api/claude/events')return json(env({sessionRef:row.sessionRef,scopeRef:row.scopes[0].scopeRef,fileEpoch:'epoch',
           events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',targetInfo:{...row,...pin,scope:'main'}}));
-         if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt')return json(env({...row,
-           receipt:f.receipts.get(q.get('messageUuid'))||null,controlReceipt:null}));
+         if(u.pathname==='/api/claude/receipt'||u.pathname==='/api/claude/control-receipt'){
+           // Leg 9: record the UUID each receipt query names, so a same-UUID (never resent) check can read them.
+           (f.receiptQueries=f.receiptQueries||[]).push(q.get('messageUuid'));
+           return json(env({...row,receipt:f.receipts.get(q.get('messageUuid'))||null,controlReceipt:null}));}
          if(u.pathname==='/api/claude/send'){
            const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
            const saved=JSON.parse(store.get('pane_m_v1:send:'+body.messageUuid));
