@@ -7,6 +7,8 @@ Chunks may omit seq (source order), norm_sha and retrievable; edges may omit
 how (mechanical), ts and meta_json. Upsert returns True only when bytes changed.
 chunk_by_ref returns a joined dictionary, including doc_key, ref and parsed meta.
 doc_text joins non-context paragraphs in source order, never the Manager context.
+Each chunk has one live vector row. Its named space identifies the model and
+width; converting spaces replaces that row, never combines coordinates.
 """
 from __future__ import annotations
 

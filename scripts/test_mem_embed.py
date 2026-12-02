@@ -24,7 +24,8 @@ SENTINEL = "sk-or-SENTINEL-never-print-this-test-credential"
 def cfg(tmp_path):
     return {"cache_dir": str(tmp_path / "cache"), "state_dir": str(tmp_path / "state"),
             "index_path": str(tmp_path / "index.sqlite3"),
-            "embed": {"model": embed.MODEL, "provider": "openrouter", "context_rows": True,
+            "embed": {"model": embed.MODEL, "space": embed.SPACE, "dimensions": embed.DIMENSIONS,
+                      "provider": "openrouter", "context_rows": True,
                       "concurrency": 4, "max_request_tokens": 60000, "max_request_pages": 200,
                       "max_page_tokens": 24000}}
 
@@ -54,11 +55,12 @@ def args(db, **extra):
 
 def deterministic(text):
     seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
-    return np.random.default_rng(seed).normal(size=1030).tolist()
+    return np.random.default_rng(seed).normal(size=embed.DIMENSIONS + 6).tolist()
 
 
 class FakeClient:
     model, binding = embed.MODEL, "OpenCode active credential · test account"
+    space = embed.HOSTED
 
     def __init__(self):
         self.calls = []
@@ -92,7 +94,7 @@ def test_parse_both_answer_shapes_and_count_mismatch():
         {"document_index": i // 2, "index": i, "embedding": vector}
         for i, vector in enumerate(vectors)]}, [2, 2])
     assert np.array_equal(flat, document_only)
-    assert flat.shape == (4, 1024)
+    assert flat.shape == (4, 2048)
     assert np.allclose(np.linalg.norm(flat.astype(np.float32), axis=1), 1, atol=0.001)
     with pytest.raises(embed.EmbeddingError, match="count mismatch"):
         embed.parse_vectors({"data": []}, [2])
@@ -128,7 +130,7 @@ def test_fenced_block_cut_only_on_wire_and_aggregated(db, cfg, monkeypatch):
     sent = client.calls[1][0][0]
     assert all(len(t) <= 4000 for t in sent) and "".join(sent[1:]) == text
     assert db.execute("SELECT text FROM chunks WHERE chunk_id=?", (rows[1]["chunk_id"],)).fetchone()[0] == text
-    assert len(db.execute("SELECT v FROM vec").fetchone()[0]) == 2048
+    assert len(db.execute("SELECT v FROM vec").fetchone()[0]) == 4096
 
 
 def test_probe_switches_to_flat(db):
@@ -139,7 +141,7 @@ def test_probe_switches_to_flat(db):
             return super().embed(pages, **kwargs)
     result = embed.probe_client(db, Flat())
     assert result["mode"] == store.get_meta(db, "embed_mode") == "flat"
-    assert result["dimensions"] == 1024 and "400" in result["reason"]
+    assert result["dimensions"] == 2048 and "400" in result["reason"]
     rows = add(db)
     pages = list(embed.document_pages(db, rows[0]["doc_id"], {rows[1]["chunk_id"]}, {}, "flat"))
     assert pages[0].texts[0].startswith("Opening context\nOpening context\n")
@@ -197,8 +199,8 @@ def test_hosted_request_key_and_usage():
         yield io.BytesIO(json.dumps({"data": [{"embedding": deterministic("a")}],
                                     "usage": {"prompt_tokens": 37, "cost": 0.0012}}).encode())
     matrix, usage = http_client(opener).embed([["a"]])
-    assert captured[0]["input"] == [["a"]] and captured[0]["dimensions"] == 1024
-    assert matrix.shape == (1, 1024) and usage["tokens"] == 37 and usage["dollars"] == 0.0012
+    assert captured[0]["input"] == [["a"]] and captured[0]["dimensions"] == 2048
+    assert matrix.shape == (1, 2048) and usage["tokens"] == 37 and usage["dollars"] == 0.0012
     assert not usage["tokens_estimated"] and not usage["dollars_estimated"]
 
 
@@ -309,7 +311,7 @@ def test_cost_estimate_is_labelled():
 
 
 def put(db, cid, axis=0, model=embed.MODEL):
-    vector = np.zeros(1024, dtype="<f2")
+    vector = np.zeros(embed.DIMENSIONS, dtype="<f2")
     vector[axis] = 1
     db.execute("INSERT OR REPLACE INTO vec VALUES(?,?,?,?)", (cid, embed.SPACE, model, vector.tobytes()))
     store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
@@ -323,7 +325,7 @@ def test_source_shape_rebuild_and_meaning_header(db, cfg, monkeypatch):
     put(db, rows[2]["chunk_id"], axis=1)
     monkeypatch.setattr(embed, "query_vectors", lambda texts, **kw: {
         "vectors": np.stack([query_vector for _ in texts]), "model": "fixture · contextual",
-        "mode": "contextual", "reason": None})
+        "space": embed.SPACE, "mode": "contextual", "reason": None})
     first = vectors.source(db, ["other wording", "a second phrasing"], [1, 2], cfg=cfg)
     assert set(first["lists"]) == {1} and len(first["lists"][1]) == 2
     assert first["lists"][1][0][0] == (rows[1]["chunk_id"], 1)
@@ -345,7 +347,8 @@ def test_up_to_200_per_phrasing(db, cfg, monkeypatch):
     for row in rows:
         put(db, row["chunk_id"])
     monkeypatch.setattr(embed, "query_vectors", lambda texts, **kw: {
-        "vectors": np.ones((len(texts), 1024), dtype="<f2"), "model": "fixture", "mode": "flat"})
+        "vectors": np.ones((len(texts), embed.DIMENSIONS), dtype="<f2"),
+        "space": embed.SPACE, "model": "fixture", "mode": "flat"})
     result = vectors.source(db, ["one", "two"], [1], cfg=cfg)
     assert [len(ranked) for ranked in result["lists"][1]] == [200, 200]
 
@@ -354,7 +357,7 @@ def test_bad_cache_rebuild_and_bad_stored_vector_fail_open(db, cfg, monkeypatch)
     rows = add(db)
     q = put(db, rows[1]["chunk_id"])
     monkeypatch.setattr(embed, "query_vectors", lambda *a, **kw: {
-        "vectors": q[None], "model": "fixture", "mode": "contextual"})
+        "vectors": q[None], "space": embed.SPACE, "model": "fixture", "mode": "contextual"})
     assert vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
     vectors.cache_paths(cfg, 1)[0].write_bytes(b"broken")
     assert vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
@@ -414,33 +417,25 @@ def test_no_key_search_survives(db, cfg, monkeypatch):
     assert answer["levels"]["1"] and "AuthNeededError" in answer["footer"]["meaning_reason"]
 
 
-def test_query_local_fallback_uses_same_space_in_both_directions(db, cfg, monkeypatch):
+def test_hosted_failure_never_calls_local_for_queries_or_documents(db, cfg, monkeypatch):
     rows = add(db)
-    q = put(db, rows[1]["chunk_id"], model=embed.MODEL)
-    put(db, rows[2]["chunk_id"], axis=1, model=embed.LOCAL_MODEL)
-    class Queries(FakeClient):
-        def __init__(self, local):
-            super().__init__()
-            self.model = embed.LOCAL_MODEL if local else embed.MODEL
-        def embed(self, pages, **kwargs):
-            assert kwargs["input_type"] == "query"
-            return q[None], {"tokens": 0, "dollars": 0}
-    cfg["embed"]["provider"] = "local"
-    monkeypatch.setattr(embed, "make_client", lambda cfg, provider=None: Queries(provider == "local"))
-    result = vectors.source(db, ["words"], [1], cfg=cfg)
-    assert result["lists"][1][0][0][0] == rows[1]["chunk_id"]
-    cfg["embed"]["provider"] = "openrouter"
-    q[:] = 0
-    q[1] = 1
-    result = vectors.source(db, ["words"], [1], cfg=cfg)
-    assert result["lists"][1][0][0][0] == rows[2]["chunk_id"]
+    put(db, rows[1]["chunk_id"])
+    calls = []
+    def local_never(*a, **kw):
+        raise AssertionError("the standalone local model must not be called")
+    monkeypatch.setattr(embed, "LocalClient", local_never)
     def hosted_fails(cfg, provider=None):
-        if provider != "local":
-            raise embed.EmbeddingError("429", status=429)
-        return Queries(True)
+        calls.append(provider)
+        assert provider != "local"
+        raise embed.EmbeddingError("429", status=429)
     monkeypatch.setattr(embed, "make_client", hosted_fails)
-    result = vectors.source(db, ["words"], [1], cfg=cfg)
-    assert embed.LOCAL_MODEL in result["model"] and result["lists"]
+    answer = search.search(db, search.Query("shadow", levels=[1]), cfg)
+    assert answer["levels"]["1"] and "keyword only" in search.render_text(answer)
+    assert calls == [None]
+    result = embed.embed_pending(args(db), cfg)
+    assert result["exit_code"] == 1 and result["selected"] == 1
+    assert calls == [None, None]
+    assert db.execute("SELECT count(*) FROM vec").fetchone()[0] == 1
 
 
 def test_local_subprocess_protocol_fake_runner(tmp_path, cfg):
@@ -450,7 +445,8 @@ def test_local_subprocess_protocol_fake_runner(tmp_path, cfg):
         " pages=r['input'] if r['input_type']=='document' else [r['input']]\n"
         " data=[{'document_index':d,'chunk_index':c,'embedding':[1.0]+[0.0]*1023}"
         " for d,p in enumerate(pages) for c,t in enumerate(p)]\n"
-        " print(json.dumps({'data':data}),flush=True)\n")
+        " print(json.dumps({'data':data,'space':'pplx-local-ctx-1024',"
+        "'model':r['model'],'dimensions':1024}),flush=True)\n")
     client = embed.LocalClient(cfg, runner=[sys.executable, "-u", str(runner)])
     try:
         one, usage = client.embed([["a", "b"], ["c"]])
@@ -568,5 +564,92 @@ def test_local_runner_serves_json_lines_and_sanitizes_all_output():
 
 def test_local_runner_internal_batches_preserve_query_order():
     from memory import embed_local
-    assert embed_local._plan_batches([100, 200, 300], max_tokens=350) == [[0, 1], [2]]
+    assert embed_local._plan_batches([100, 200, 300], max_tokens=350) == [[0], [1], [2]]
     assert embed_local._plan_batches([1] * 40) == [list(range(32)), list(range(32, 40))]
+
+
+def test_named_space_controls_width_and_old_vectors_remain_pending(db, cfg, monkeypatch):
+    from memory.spaces import configured_space
+    # A stale dimensions scalar cannot shrink a named native-width space.
+    cfg["embed"]["dimensions"] = 1024
+    assert configured_space(cfg).dimensions == 2048
+    rows = add(db)
+    old = np.ones(1024, dtype="<f2").tobytes()
+    db.execute("INSERT INTO vec VALUES(?,?,?,?)",
+               (rows[1]["chunk_id"], "pplx-ctx-1024", embed.MODEL, old))
+    # Even a mislabeled short row is pending, never accepted as a native vector.
+    db.execute("INSERT INTO vec VALUES(?,?,?,?)",
+               (rows[2]["chunk_id"], embed.SPACE, embed.MODEL, old))
+    db.commit()
+    assert sum(map(len, embed.pending_documents(db, args(db)).values())) == 2
+    monkeypatch.setattr(embed, "make_client", lambda *a: FakeClient())
+    result = embed.embed_pending(args(db), cfg)
+    assert result["chunks"] == 2 and result["space"] == "pplx-ctx-2048"
+    assert result["dimensions"] == 2048 and not result["remaining_selected"]
+    assert [tuple(r) for r in db.execute("SELECT DISTINCT space,length(v) FROM vec")] == [
+        ("pplx-ctx-2048", 4096)]
+    with pytest.raises(embed.EmbeddingError, match="invalid embedding values"):
+        embed.parse_vectors({"data": [{"embedding": [1.0] * 1024}]}, [1])
+    monkeypatch.undo()
+    with pytest.raises(embed.EmbeddingError, match="provider does not serve"):
+        embed.make_client(cfg, "local")
+
+
+def test_equal_width_does_not_make_query_or_cache_spaces_compatible(db, cfg, monkeypatch):
+    rows = add(db)
+    q = put(db, rows[1]["chunk_id"])
+    monkeypatch.setattr(embed, "query_vectors", lambda *a, **kw: {
+        "vectors": q[None], "space": "another-model-2048", "mode": "contextual"})
+    result = vectors.source(db, ["shadow"], [1], cfg=cfg)
+    assert not result["lists"] and "space mismatch" in result["reason"]
+    paths = vectors.cache_paths(cfg, 1)
+    metadata = json.loads(paths[2].read_text())
+    assert metadata["space"] == embed.SPACE and metadata["dimensions"] == 2048
+    metadata["space"] = "another-model-2048"
+    paths[2].write_text(json.dumps(metadata))
+    assert vectors.load_matrix(paths, store.get_meta(db, "vec_generation"),
+                               vectors.database_identity(db)) is None
+    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 2048)
+    assert json.loads(paths[2].read_text())["space"] == embed.SPACE
+    cfg["embed"]["model"] = "another-model"
+    assert not vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
+
+
+def test_query_identity_and_no_automatic_local_space(cfg, monkeypatch):
+    client = FakeClient()
+    monkeypatch.setattr(embed, "make_client", lambda *a: client)
+    result = embed.query_vectors(["one", "two"], cfg=cfg)
+    assert result["space"] == "pplx-ctx-2048" and result["vectors"].shape == (2, 2048)
+    assert "pplx-ctx-2048" in result["model"]
+    assert client.calls[0][2] == "query"
+
+
+def test_rebuild_and_retirement_commands_preserve_sources_and_active_vectors(db, cfg, monkeypatch):
+    rows = add(db)
+    put(db, rows[1]["chunk_id"])
+    db.execute("INSERT INTO vec VALUES(?,?,?,?)", (
+        rows[2]["chunk_id"], "pplx-ctx-1024", embed.MODEL,
+        np.ones(1024, dtype="<f2").tobytes()))
+    db.commit()
+    root = Path(cfg["cache_dir"]) / "vectors"
+    root.mkdir(parents=True)
+    old = root / "pplx-ctx-1024-L1.npy"
+    old.write_bytes(b"old cache bytes")
+    unrelated = root / "other-space-L1.npy"
+    unrelated.write_bytes(b"keep")
+    def never(*a):
+        raise AssertionError("maintenance must not call an embedder")
+    monkeypatch.setattr(embed, "make_client", never)
+    monkeypatch.setattr(oc_mem.config, "load", lambda: cfg)
+    assert oc_mem.main(["embed", "--rebuild-cache", "--json"]) == 0
+    assert json.loads(store.get_meta(db, "last_embed"))["matrix_rows"]["1"] == 1
+    assert oc_mem.main(["embed", "--retire-space", "pplx-ctx-1024", "--json"]) == 0
+    result = json.loads(store.get_meta(db, "last_embed"))["retired"]
+    assert result["rows"] == 1 and result["payload_bytes"] == 2048
+    assert result["cache_bytes_freed"] == len(b"old cache bytes")
+    assert not old.exists() and unrelated.read_bytes() == b"keep"
+    assert db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM vec WHERE space=?", (embed.SPACE,)).fetchone()[0] == 1
+    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 2048)
+    status = oc_mem.status_data(db, cfg)
+    assert status["embed_space"] == embed.SPACE and status["levels"]["1"]["vectors"] == 1

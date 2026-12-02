@@ -12,6 +12,33 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+## Meaning search and historical questions
+
+All levels use Perplexity's contextual 9B at its native 2,048 dimensions, stored
+as normalized float16 vectors in `pplx-ctx-2048`. The named space determines
+the model and width for both documents and queries; equal widths alone never
+make different models compatible. DECISION [ap:DDPHW7] supersedes the spec's
+one-space and local-fallback wording.
+
+The hosted space has no automatic local fallback. If its embedder is unavailable,
+search still runs on keywords, level filters and evidence edges, and the footer
+says `keyword only` with the reason. `scripts/memory/embed_local.py` remains a
+standalone 0.6B runner in its separate 1,024-dimensional `pplx-local-ctx-1024`
+space; it is never called automatically for the hosted space or padded into it.
+Its microbatches bound padded token work, not just the sum of unpadded lengths.
+
+When looking for what Dan said or decided before (a quotation, an old session,
+or “I already told you”), also run `oc.sh mem search "…" --history`. That removes
+recency weighting so old words are not discounted. For what he wants now, keep
+recency. This is guidance for choosing a search, not a change to search defaults.
+
+`oc.sh mem embed` resumes pending chunks in the configured space. After a full
+space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
+matrices once. `oc.sh mem embed --retire-space pplx-ctx-1024` removes the old
+space's remaining rows and matrix files, compacts the derived index, and reports
+the bytes reclaimed. Hold `state_dir/ingest.lock` across deployment, conversion
+and maintenance so the timer skips ingest until the swap is complete.
+
 ## Words, replies and source context
 
 Level 1 contains Dan's turn words and his own App-note spans. Every Reply pill
