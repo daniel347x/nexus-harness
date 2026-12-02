@@ -145,6 +145,11 @@ pass `kind='quick'` before oc_quick writes the root policy. Subsequent sync read
 policy through the existing `oc_common.quick_policy`; promotion changes kind to
 full without moving/replacing the card.
 
+Before a card write makes a root discoverable, the shared root reader checks its
+`program_interface`. A missing or malformed identity block warns with the program
+handle and a `records_check` command. The card remains writable for legacy roots;
+the check neither invents a seed nor adds an authorization requirement.
+
 **HTML reports:** `report_add={id, name, address | since, created_at?}` (the door's only; `since` is
 the Eastern `HH:MM` it was opened, epoch seconds are formatted so) puts that report first
 in Reports, replacing a line with the same identifier; a program with no card is refused

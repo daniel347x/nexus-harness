@@ -111,8 +111,13 @@ class FakeDaemon:
             node = self.nodes.get(handle)
             if node is None:
                 return self._missing(handle)
-            kids = [{'id': h, 'name': f"{h} {self.nodes[h]['name']}", 'note': self.nodes[h]['note']}
+            kids = [{'id': h, 'name': f"{h} {self.nodes[h]['name']}", 'note': self.nodes[h]['note'],
+                     'completed': self.nodes[h].get('completed', False)}
                     for h in self.kids(handle)]
+            if params.get('output_file'):
+                Path(params['output_file']).write_text(json.dumps({
+                    'export_root_id': handle, 'export_root_children_status': 'complete', 'nodes': kids}))
+                return json.dumps({'success': True, 'mode': 'file', 'node_count': len(kids) + 1})
             body = {'success': True, 'root': {'id': handle, 'name': node['name'], 'note': node['note'],
                                               'parent_id': node['parent']}, 'children': kids}
             if node['archived']:
@@ -178,7 +183,10 @@ class FakeDaemon:
 
 
 @pytest.fixture
-def env(monkeypatch):
+def env(monkeypatch, tmp_path):
+    monkeypatch.setenv('OC_ARCHIVE_CUT_SCRY_DIR', str(tmp_path / 'scry'))
+    monkeypatch.setenv('OC_ARCHIVE_CUT_KEYSTONE_DIR', str(tmp_path / 'keystones'))
+    (tmp_path / 'keystones').mkdir()
     monkeypatch.setitem(oc_history_settings.DEFAULTS, 'seals_dock', DOCK)
     monkeypatch.setitem(oc_history_settings.DEFAULTS, 'seal_board', BOARD)
     wf = FakeDaemon()

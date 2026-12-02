@@ -1,6 +1,7 @@
 """The shared status scan: cached root reads (archived roots answered), unescaped notes, one status word."""
 import asyncio
 import json
+import pytest
 
 import oc_seal_ledger
 import oc_seal_status as st
@@ -14,6 +15,27 @@ def quick_root(state='done', seal=None, escaped=False):
 
 
 FULL_ROOT = '```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  sessions: []\n```\n'
+
+
+@pytest.mark.parametrize("shape, done, problem", [
+    ("ordinary", True, None), ("escaped", True, None), ("minimum legacy", True, None),
+    ("missing", False, "missing program_interface"), ("malformed", False, "program_interface does not parse"),
+    ("running", False, "not a done quick"), ("promoted", False, "not a done quick"),
+])
+def test_shared_done_quick_reading(shape, done, problem):
+    note = quick_root(state="running" if shape == "running" else "done", escaped=shape == "escaped")
+    policy = note[note.index("```yaml\npolicy:"):]
+    if shape == "missing":
+        note = policy
+    elif shape == "malformed":
+        note = "```yaml\nprogram_interface: [broken\n```\n" + policy
+    elif shape == "minimum legacy":
+        note = "```yaml\nprogram_interface: {}\n```\n" + policy
+    elif shape == "promoted":
+        note = "Promoted to the full procedure. INIT [ap:QE4RXD] governs.\n" + note
+    parsed = st.parse_root(note)
+    assert parsed["done_quick"] is done
+    assert parsed["quick_error"] is None if problem is None else problem in parsed["quick_error"]
 
 
 class Cache:

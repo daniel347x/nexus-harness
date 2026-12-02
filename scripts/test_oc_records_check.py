@@ -67,6 +67,42 @@ def test_summary_names_every_line_for_the_daily_hold():
     assert records.summary(records.check_note("```yaml\na: 1\n```\n")) == ""
 
 
+@pytest.mark.parametrize("note", ["No identity.", "```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: done\n```"])
+def test_a_missing_identity_is_missing_not_records_parse(note):
+    checked = records.check_note(note, require_interface=True)
+    text, total = records.render("[ap:PROG01]", "Scratch program", [("root note", checked)])
+    assert total == 1 and "missing program_interface" in text and "Records parse." not in text
+    assert records.check_note(note) == [] if note == "No identity." else not records.check_note(note)[0]["errors"]
+
+
+def test_required_identity_accepts_legacy_minimum_and_does_not_duplicate_yaml_errors():
+    assert not any(r["errors"] for r in records.check_note(
+        "```yaml\nprogram_interface: {}\n```", require_interface=True))
+    results = records.check_note("```yaml\nprogram_interface: [broken\n```", require_interface=True)
+    assert sum(len(r["errors"]) for r in results) == 1
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_command_exits_one_for_a_missing_root_identity_in_text_and_json(monkeypatch, capsys, as_json):
+    import oc_view
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    async def notes(*args):
+        return "Scratch program", [("root note", "[ap:PROG01]", "No identity.")], (True, "state pointer: none")
+    monkeypatch.setattr(oc_view, "Workflowy", Client)
+    monkeypatch.setattr(records, "program_notes", notes)
+    assert records.main(["[ap:PROG01]"] + (["--json"] if as_json else [])) == 1
+    text = capsys.readouterr().out
+    assert "missing program_interface" in text and "Records parse." not in text
+    if as_json:
+        assert json.loads(text)["notes"][0]["blocks"][0]["errors"][0]["line"] is None
+
 class FakeWorkflowy:
     def __init__(self, notes, rows):
         self.notes, self.rows = notes, rows

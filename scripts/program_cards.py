@@ -725,7 +725,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock preserve raw prior clocks and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback. Unchanged progress heals only its projection; current quick done transitions retain their queue remover. HTML report inputs remain validated before mutation and live Reports are reread or repaired.,
+    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; legacy cards remain writable. Preserve raw prior clocks and report metadata without changing note grammar. Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML inputs stay validated before mutation and live Reports are reread or repaired.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None):
@@ -747,6 +747,8 @@ class ProgramCards:
         is refused as any new card without Purpose is. report/no_report end a
         Result with its report's line (replace_parts). Actual report creation
         metadata survives the live note reread in the existing local projection.
+        A missing or malformed root identity warns here, before the card makes
+        the root discoverable; it does not block a legacy card or invent a seed.
         """
         # Validate supplied text before ANY mutation (even lock-file creation).
         for label, value in (('Purpose', purpose), ('Result', result)):
@@ -762,6 +764,11 @@ class ProgramCards:
         core = await _root_core(wf, root)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
+            from oc_seal_status import parse_root
+            problem = parse_root(identity.get('note'))['identity_error']
+            if problem:
+                self.warn(f'{identity.get("name") or root}: {problem}; the card is still written, but this root '
+                          f'cannot be sealed. Check it with oc.sh records_check "[ap:{core}]".')
             previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             parts = dict.fromkeys(PARTS)

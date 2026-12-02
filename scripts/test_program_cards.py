@@ -100,6 +100,16 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def test_card_write_checks_missing_identity_but_keeps_legacy_cards_writable(tmp_path):
+    wf = Workflowy()  # The original hand-made fixture has policy/quick_state but no program_interface.
+    warnings = []
+    cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "locks", warn=warnings.append)
+    card = run(cards.write(wf, ROOT, by="Manager", purpose="A hand-made scratch program."))
+    assert card["core"] == CORE
+    assert len(warnings) == 1 and "missing program_interface" in warnings[0] and "records_check" in warnings[0]
+    assert "program_interface" not in wf.root["note"]  # no invented identity or authorization
+
+
 @pytest.fixture(autouse=True)
 def done_rule_off(monkeypatch):
     """The done rule is tested on its own, both ways (the Reports tests below); every other test here pins it off, so
@@ -747,7 +757,8 @@ def test_length_refusal_before_any_write_and_one_warning(tmp_path):
     assert wf.calls == [] and not cards.folder.exists()
     with pytest.warns(UserWarning) as caught:
         run(cards.write(wf, ROOT, by='M', purpose='x' * 701))
-    assert len(caught) == 1
+    assert sum('701 characters' in str(w.message) for w in caught) == 1
+    assert sum('missing program_interface' in str(w.message) for w in caught) == 1
 
 
 def test_sync_newer_equal_and_older_and_precision_resume(tmp_path):

@@ -22,12 +22,14 @@ UNIT_DIR = Path("/etc/systemd/system")
 SLOT_UTC = time(19, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
 RECEIPT_LINE = re.compile(r" report (.+/daily-\d{8}T\d{6}Z\.json)$")
-MANAGER_ACTION = ("You fix these under Dan's standing ruling [ap:G5MLJR]: edit any record (a ConductorState or any "
+MANAGER_ACTION = ("Fix only the Needs a fix section under Dan's standing ruling [ap:G5MLJR]: edit any record (a ConductorState or any "
                   "Anchor Point, its Conductor alive or dead), or forklift an Opus 5.5 program to do it; halt only "
                   "when a fix is dangerous or ambiguous. The next daily slot (19:00 UTC) archives what is then clean; "
                   "no check-in run is needed. Per program: oc.sh records_check HANDLE lists every parse error with "
                   "its exact repair; oc.sh archive_daily --program HANDLE (a dry run) shows its plan.")
 NOTICE_BUDGET = 200_000  # oc_steer.ARCHIVE_CAP: the notice is never cropped below this (Dan's ruling [ap:32YZXP])
+NOTICE_SECTIONS = (("needs_a_fix", "Needs a fix"), ("held_on_purpose", "Held on purpose"),
+                   ("waiting_on_dan", "Waiting on Dan's word"))
 
 
 def schedule_dir():
@@ -133,16 +135,19 @@ def run_archive(apply):
 #   id=oc-archive-schedule@report_issues,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=The alertable outcomes of one apply receipt (Dan's ruling [ap:32YZXP]): every held, failed or still-large program by name, each with archived and remaining size, cause or 'cause unknown' and a labelled hint (oc_archive_alerts.program_issue); then archive, seal and catalog failures as before. Only the ordinary quick-seal age hold stays silent.,
+#   comment=Read one apply receipt into needs-a-fix held-on-purpose and waiting-on-Dan sections using the shared notice classifier. Preserve every named hold failure size warning and catalog problem without treating Keep or paused programs as repairs. Ordinary quick age holds remain silent; the default flattened list keeps older callers compatible.,
 # ]
-def report_issues(report):
-    """Read the existing batch outcomes, not logs or exit status alone; only the ordinary quiet-age hold is silent."""
+def report_issues(report, *, grouped=False):
+    """Classify the existing batch outcomes; grouped=True supplies the notice's three distinct sections."""
     if report.get("apply") is not True or any(not isinstance(report.get(key), list) for key in ("programs", "archives")):
         raise ValueError("not an apply receipt from archive_daily")
     clean = {"archives": {"archived", "gone"}, "sealed_programs": {"archived", "included"},
              "quick_seals": {"sealed"}, "programs": {"cut", "nothing_to_cut", "quick"}}
     states = report.get("archive_states") or {}
-    issues = [alerts.program_issue(row) for row in alerts.surfaced(report)]  # every held, failed or still-large one
+    groups = {key: [] for key, _ in NOTICE_SECTIONS}
+    issues = groups["needs_a_fix"]
+    for row in alerts.surfaced(report):
+        groups[alerts.notice_class(row)].append(alerts.program_issue(row))
     if states.get("_error"):
         issues.append(f"Archive catalog: {states['_error']}")
     for section, expected in clean.items():
@@ -154,7 +159,12 @@ def report_issues(report):
                 pass  # already named, first, above
             elif outcome not in expected and not age_hold:
                 detail = row.get("why") or row.get("error") or "; ".join(row.get("holds") or [])
-                issues.append(f"{name}: {outcome.replace('_', ' ')}" + (f" — {detail}" if detail else ""))
+                category = alerts.notice_class(row, section)
+                if category:
+                    line = f"{name}: {outcome.replace('_', ' ')}" + (f" — {detail}" if detail else "")
+                    if category == "held_on_purpose":
+                        line += "; no repair is requested"
+                    groups[category].append(line)
             if outcome == "cut" and row["moved"] < row["planned"]:
                 issues.append(f"{name}: cut {row['moved']} of {row['planned']} planned subtrees; see the recheck log")
             if outcome == "archived" and row.get("file") and not states.get("_error"):
@@ -166,7 +176,8 @@ def report_issues(report):
             for line in row.get("log", "").splitlines():
                 if line.startswith(("WARN: scry cleanup failed:", "WARN: keystone cleanup failed:")):
                     issues.append(f"{name}: {line}")
-    return list(dict.fromkeys(issues))
+    groups = {key: list(dict.fromkeys(lines)) for key, lines in groups.items()}
+    return groups if grouped else [line for key, _ in NOTICE_SECTIONS for line in groups[key]]
 
 
 def notice_path(folder, day):
@@ -236,21 +247,31 @@ def show_pending(folder):
 
 
 def notice_text(notice, path):
-    """The Manager's message: the pile-up headline, EVERY issue line whole, Dan's standing authority, the evidence.
-    Never cropped below NOTICE_BUDGET (about 200,000 characters, Dan's ruling [ap:32YZXP])."""
-    issues = notice["issues"]
+    """Three sections with repair authority limited to faults; legacy notices still render as needs-a-fix.
+    Keep every line within the existing NOTICE_BUDGET and preserve the evidence pointer."""
+    groups = notice.get("groups") or {"needs_a_fix": notice["issues"]}
+    issues = [line for key, _ in NOTICE_SECTIONS for line in groups.get(key, [])]
     evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl -u {UNIT}.service"
-    head = f"Daily archive needs attention · {notice['day']} UTC · {len(issues)} item{'s' if len(issues) != 1 else ''}" \
+    needs = len(groups.get("needs_a_fix", []))
+    head = f"Daily archive {'needs attention' if needs else 'report'} · {notice['day']} UTC · {len(issues)} item{'s' if len(issues) != 1 else ''}" \
         + (f"\nIn Workflowy: {notice['summary']}." if notice.get("summary") else "")
-    tail = f"\n\n{MANAGER_ACTION}\n{evidence}\nNotice: {path}"
-    shown, budget = [], NOTICE_BUDGET - len(head) - len(tail) - 80
-    for line in issues:
-        bullet = "\n- " + " ".join(str(line).split())
-        if len(bullet) > budget:
-            break
-        shown.append(bullet)
-        budget -= len(bullet)
-    extra = f"\n- {len(issues) - len(shown)} more in the local notice." if len(issues) > len(shown) else ""
+    action = MANAGER_ACTION if needs else "No faults need a repair in this notice."
+    tail = (f"\n\n{action}\nHeld on purpose is not a fault. Waiting on Dan's word authorizes no release or seal; "
+            f"leave it as it is unless Dan chooses otherwise.\n{evidence}\nNotice: {path}")
+    shown, count = [], 0
+    budget = NOTICE_BUDGET - len(head) - len(tail) - 300
+    for key, label in NOTICE_SECTIONS:
+        shown.append(f"\n\n{label}:")
+        if not groups.get(key):
+            shown.append("\n- None.")
+        for line in groups.get(key, []):
+            bullet = "\n- " + " ".join(str(line).split())
+            if len(bullet) > budget:
+                break
+            shown.append(bullet)
+            count += 1
+            budget -= len(bullet)
+    extra = f"\n- {len(issues) - count} more in the local notice." if len(issues) > count else ""
     return head + "".join(shown) + extra + tail
 
 
@@ -299,10 +320,10 @@ async def deliver_notice(path):
 #   id=oc-archive-schedule@scheduled_run,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Claims one UTC slot for the systemd service and runs the existing locked archive command with its sweep applying (run_archive: archive_daily --apply --sweep-apply). Records missed slots, actionable batch issues (error-class holds with size and reason) and standing pile-ups (a large program held about a day), and attempts one Manager notice headed by the held total; no archive retries or notice on an ordinary clean run.,
+#   comment=Claim one UTC slot and run the unchanged locked archive command with its sweep applying. Retain missed slots faults and standing pile-ups in Needs a fix; keep deliberate holds and paused-program choices in separate notice sections. Attempt one delivery and retain the existing pending-notice protocol; no archive retries or notice on an ordinary clean run.,
 # ]
 def scheduled_run(folder, now):
-    """Run the current slot only; a killed process leaves its attempted date for the next slot to report."""
+    """Run the current slot only and persist the classified notice; a killed run retains its attempted date."""
     state_path = folder / "slot.json"
     today = now.date()
     state = read_json(state_path) if state_path.exists() else {"next_due": today.isoformat()}
@@ -319,6 +340,8 @@ def scheduled_run(folder, now):
     state = {"next_due": (today + DAY).isoformat(), "running": today.isoformat()}
     write_json(state_path, state)
     receipt, summary = None, ""
+    groups = {key: [] for key, _ in NOTICE_SECTIONS}
+    groups["needs_a_fix"] = issues
     try:
         code, receipt, last = run_archive(apply=True)
         if code:
@@ -326,7 +349,9 @@ def scheduled_run(folder, now):
             issues.append(f"archive_daily stopped with {status}" + (f": {last}" if last else "."))
         if receipt:
             report = read_json(receipt)
-            issues.extend(report_issues(report))
+            classified = report_issues(report, grouped=True)
+            for key, _ in NOTICE_SECTIONS:
+                groups[key].extend(classified[key])
             issues.extend(alerts.standing_holds(report, folder, now))
             summary = alerts.held_summary(report)
         elif not code:
@@ -335,9 +360,11 @@ def scheduled_run(folder, now):
         code = 1
         issues.append(f"Archive command or receipt failed: {error}")
     path = notice_path(folder, today)
+    # `groups` owns classification; keep the old flat field for existing local notice readers.
+    issues = [line for key, _ in NOTICE_SECTIONS for line in groups[key]]
     if issues:
         write_json(path, {"day": today.isoformat(), "receipt": str(receipt) if receipt else None,
-                          "summary": summary, "issues": issues})
+                          "summary": summary, "groups": groups, "issues": issues})
     write_json(state_path, {"next_due": state["next_due"]})
     if issues:
         print(f"Archive notice: {path}", flush=True)

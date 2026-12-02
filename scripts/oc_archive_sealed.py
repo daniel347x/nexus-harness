@@ -22,7 +22,7 @@ import time
 import oc_archive_cut as cut
 import oc_freeze
 from oc_archive_inventory import subtree_ids, unix_time
-from oc_common import MANAGER_SESSIONS_DOCK, quick_policy
+from oc_common import MANAGER_SESSIONS_DOCK
 import oc_seal as seal
 import oc_seal_ledger as ledger
 import oc_seal_status as status
@@ -180,15 +180,6 @@ async def check_sealed(wf, core, root, records):
                 raise Hold(f"the seal note says {block.get('state')}, not sealed")
 
 
-def done_quick(note):
-    text = status.unescape(note)
-    first = text.lstrip().partition("\n")[0].casefold()
-    if ("promot" in first and "full procedure" in first) or ("[ap:qe4rxd]" in first and "governs" in first):
-        return None
-    quick = quick_policy(text)
-    return quick[0] if quick and quick[1].get("state") == "done" else None
-
-
 def owed_followups(records, root_id, job):
     job_id = next((ident for ident, row in records.items()
                    if job == ident or (core_of(row) and job == program_handle(core_of(row)))), None)
@@ -241,15 +232,16 @@ def quiet_clock(changed, moves):
 
 
 async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
-    """Check the live root clock and then cached follow-ups; only a known young clock is an ordinary age hold.
+    """Recheck the shared done-quick reading live, then the clock and cached follow-ups.
+    Only a known young clock is an ordinary age hold.
     moves (carry_moves) take a carry_forward move off the clock: the root keeps the quiet time it had before."""
     live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
     if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
         raise Hold("the live quick root could not be read")
     identity(live, core, seals_dock)
-    policy = done_quick(live.get("note"))
-    if not policy or not status.parse_root(live.get("note"))["program"]:
-        raise Hold("the live root is no longer a done quick program")
+    parsed = status.parse_root(live.get("note"))
+    if not parsed["done_quick"]:
+        raise Hold(parsed["quick_error"])
     changed = unix_time(live.get("modifiedAt") or live.get("createdAt"))
     changed = quiet_clock(changed, (carry_moves() if moves is None else moves).get(root_id))
     line = ledger.latest().get(core)
@@ -260,7 +252,7 @@ async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
     if now - changed < QUIET_SECONDS:
         raise AgeHold("the root has not been quiet for two days")
     records = await cached_records(wf, root_id)
-    owed = owed_followups(records, root_id, policy.get("job"))
+    owed = owed_followups(records, root_id, parsed["policy"].get("job"))
     if owed:
         raise Hold("follow-up still owed: " + "; ".join(owed))
     for nested, row in nested_roots(records, root_id, seals_dock).items():
@@ -269,6 +261,7 @@ async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
 
 
 async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card, moves=None):
+    """Use the ordinary seal owner; record its exact refusal before propagating it to the batch."""
     if not apply:
         live, records = await quick_evidence(wf, core, root["id"], seals_dock, now, moves)
         await quiet(wf, core, live["note"])
@@ -284,11 +277,18 @@ async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card, moves=
 
     try:
         with redirect_stdout(io.StringIO()):
-            await seal.run_seal(args, reply, workflowy=wf, check_root=recheck)
+            try:
+                await seal.run_seal(args, reply, workflowy=wf, check_root=recheck)
+            except seal.Refusal as error:
+                reply.refuse(error)
+                raise
+            except Hold as error:
+                reply.refuse(seal.Refusal("conflict", str(error)))
+                raise
     finally:
         row["seal_reply"] = reply.data
     if reply.data["placement"] != "root" or not reply.data["ok"]:
-        raise Hold("the seal was not confirmed under the live root")
+        raise Hold(reply.data["message"] or "the seal was not confirmed under the live root")
     row.update(outcome="sealed", seal_outcome=reply.data["outcome"],
                owed=((card or {}).get("owed") or {}).get("items") or [])
 
@@ -454,10 +454,10 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Self-seal quiet done quick programs without changing stars and mark ordinary age holds separately from transient discovery failures; a carry_forward move is not activity (the root keeps the quiet clock its receipt recorded before the move, quiet_clock). Stage verified sealed heads under their program locks and compare the exported records after the single shared refresh before deletion; a head holding a frozen root is deleted only after freeze.verify answers equal, naming its verified export (§4.8, commit_staged). Dry runs report candidates without writing to Workflowy.,
+#   comment=Use parse_root's one done-quick reading for discovery and admission; broken candidates report the specific record problem before any seal. Self-seal quiet roots without touching stars and distinguish Keep from ordinary age holds; carry_forward moves retain quiet_clock. Preserve exact seal refusals and the existing locked verified-export refresh freeze verification and delete path. Dry runs write no Workflowy pages.,
 # ]
 async def archive_batch(wf, args, export_pending):
-    """Report seal and archive outcomes, including transient discovery failures and ordinary quiet-age holds."""
+    """Report seals and archives using the shared root reader, with specific record, Keep and quiet-age holds."""
     if args.export_only:
         cuts, states = await export_pending(wf, args.apply)
         return {"archives": cuts, "archive_states": states, "sealed_summary": ""}
@@ -479,7 +479,10 @@ async def archive_batch(wf, args, export_pending):
         root = await status.read_root(wf, program_handle(core))
         if root["error"] == "transient":
             seals.append({**row_for(core, root), "outcome": "root_read_failed", "why": root["detail"]})
-        if root["error"] or root["archived"] or not done_quick(root.get("note")):
+        if root["error"] or root["archived"]:
+            continue
+        parsed = status.parse_root(root.get("note"))
+        if not parsed["quick_candidate"]:
             continue
         row = row_for(core, root)
         seals.append(row)
@@ -488,7 +491,10 @@ async def archive_batch(wf, args, export_pending):
         row.update(owed=owes, seal_outcome="completed" if status.card_verdict(card) == "done" and not owes else "stopped")
         try:
             if (marks.get(f"program:{core}") or {}).get("mark") == "keep":
+                row["hold_kind"] = "keep"
                 raise Hold("explicit Keep mark; no automatic seal")
+            if not parsed["done_quick"]:
+                raise Hold(parsed["quick_error"])
             async with AsyncExitStack() as locks:
                 if args.apply:
                     await locks.enter_async_context(seal.program_lock(core))

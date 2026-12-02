@@ -197,6 +197,44 @@ def surfaced(report):
 HINT = "This is a hint. It might not be correct."
 
 
+# @beacon[
+#   id=oc-archive-alerts@notice_class,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix Keep and ordinary protection waits are held on purpose and a full program with known empty work days and no live work or release waits on Dan's word. Unknown or mixed faulty evidence never becomes a deliberate hold.,
+# ]
+def notice_class(row, section="programs"):
+    """needs_a_fix, held_on_purpose, waiting_on_dan, or None for the ordinary quick age hold.
+
+    Only structured facts from the plan establish inactivity. Old receipts without them remain unclassified faults,
+    not a guessed release request. These labels neither authorize nor perform a release, seal, freeze or delete.
+    """
+    outcome = row.get("outcome")
+    if section == "quick_seals" and outcome == "held":
+        if row.get("hold_kind") == "age":
+            return None
+        if row.get("hold_kind") == "keep" or str(row.get("why") or "").startswith("explicit Keep mark"):
+            return "held_on_purpose"
+    if section != "programs" or hold_class(row):
+        return "needs_a_fix"
+    if outcome == "quick":
+        return "held_on_purpose"
+    facts, wait = row.get("freeze_facts") or {}, row.get("waiting") or {}
+    if not facts:
+        return "needs_a_fix"
+    by = set((wait.get("by") or {}).keys())
+    ordinary = {"window", "pinned", "live socket"}
+    if by - ordinary:
+        return "needs_a_fix"  # contested, missing marks or unreadable verification still need attention
+    if (facts.get("work_days") == [] and "live" in facts
+            and not any(s.get("live") for s in facts["live"])
+            and not (facts.get("release") or {}).get("released")):
+        return "waiting_on_dan"
+    if wait.get("roots") and by and by <= ordinary:
+        return "held_on_purpose"
+    return "needs_a_fix"
+
+
 def still_large(row):
     """A program the run left large: nothing cut, or a cut that moved little (under a tenth, or under 1 MiB), while
     LARGE_BYTES or more remains in Workflowy. A dry run's would_cut counts what it would move (its eligible bytes) and
@@ -213,10 +251,10 @@ def still_large(row):
 #   id=oc-archive-alerts@program_issue,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One named line per program the daily must surface (held, failed or still large): its title and handle, archived and remaining Workflowy size, its cause or 'cause unknown', the owner, then the fix as a hint labelled 'This is a hint. It might not be correct.' unless it is certain (a parse error, whose exact verified repairs oc.sh records_check prints).,
+#   comment=Name every retained program with archived and remaining size and its cause. Only needs-a-fix lines carry repair hints; ordinary protected waits and programs waiting on Dan's word explain the retained state without calling it a fault or authorizing a release.,
 # ]
 def program_issue(row, extra=""):
-    """The Manager's line for one program: what, how big (archived · remaining), why, owner, then the hint."""
+    """A named sized line; a repair hint only for a fault, never for a deliberate or inactive-program wait."""
     title = (row.get("title") or "").split(" · ", 1)[-1]
     title = title if len(title) <= 60 else title[:59] + "…"
     remaining = size_text(row)
@@ -227,6 +265,17 @@ def program_issue(row, extra=""):
                f"{mib(row.get('eligible'))} eligible)")
     why = why or f"{row.get('outcome', 'not archived').replace('_', ' ')}: cause unknown"
     owner = owner_short(row.get("owner"))
+    category = notice_class(row)
+    if category == "waiting_on_dan":
+        why = "no work days recorded and no work in flight; the program stays live"
+        hint = ("leave it paused, or ask Dan whether to Release its already-frozen pages or Seal the program; "
+                "no release or seal is inferred")
+        return f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why} · Choice: {hint}"
+    if category == "held_on_purpose":
+        why = ("a quick program leaves whole when sealed, never by a cut" if row.get("outcome") == "quick" else
+               "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {})))
+        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
+                " · no repair or release is requested")
     hint = clears(row)
     certain = "not parse" in why and "records_check" in hint  # the helper's repairs are re-parsed, so certain
     return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"

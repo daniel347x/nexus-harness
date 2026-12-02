@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import re
 import time
 
 import oc_seal_ledger
@@ -32,19 +33,44 @@ def unescape(note: str | None) -> str:
     return html.unescape(note or '')
 
 
+# @beacon[
+#   id=oc-seal-status@parse_root,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus policy and quick_state determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately.,
+# ]
 def parse_root(note: str | None) -> dict:
-    """Pure: kind, quick_state, the root pointer and the LIVE registry rows from a root note (unescaped first).
+    """Pure root identity and lifecycle, shared by pick, admission and seal.
 
     Every scan here reads many roots and none of them acts on rows; the rows are the root's live rows only, never a
     registry archive read from inside a parser. A caller that needs the full history (a seal checks every session)
-    hydrates it with `oc_registry.read_registry` on its own open client."""
+    hydrates it with `oc_registry.read_registry` on its own open client. A missing identity is diagnostic, not an
+    invitation to invent authorization. quick_candidate includes broken quick records so discovery reports them
+    before admission, rather than silently dropping them or promising a seal."""
     from oc_common import quick_policy, registry_from_note
+    import oc_records_check as records
     text = unescape(note)
     iface, rows = registry_from_note(text, history=False)
     quick = quick_policy(text)
+    identity_error = None
+    if iface is None:
+        blocks = records.check_note(text, keys=["program_interface"])
+        problem = records.summary(blocks)
+        identity_error = (f"program_interface does not parse: {problem}" if problem else
+                          "program_interface must be a mapping" if blocks else "missing program_interface block")
+    first = text.lstrip().partition("\n")[0].casefold()
+    promoted = ("promot" in first and "full procedure" in first) or ("[ap:qe4rxd]" in first and "governs" in first)
+    broken = records.summary(records.check_note(text, keys=["policy", "quick_state"])) if not quick else ""
+    marked = bool(re.search(r"^\s*profile\s*:\s*quick\b", text, re.M))
+    candidate = not promoted and bool((quick and quick[1].get("state") == "done") or (marked and broken))
+    quick_error = (f"quick program records do not parse: {broken}" if marked and broken else
+                   identity_error if candidate else None)
+    done = bool(candidate and quick and not quick_error)
     return {'program': iface is not None, 'kind': 'quick' if quick else 'full',
             'quick_state': quick[1] if quick else None, 'pointer': (iface or {}).get('seal') or None,
-            'rows': rows}
+            'rows': rows, 'policy': quick[0] if quick else None, 'identity_error': identity_error,
+            'quick_candidate': candidate, 'done_quick': done,
+            'quick_error': quick_error or (None if done else "the root is not a done quick program")}
 
 
 def card_verdict(card: dict | None) -> str | None:

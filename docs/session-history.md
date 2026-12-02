@@ -383,6 +383,10 @@ Nothing written.*, exit 1; an unexpected error is `transient` (exit 1) before
 any write and `uncertain` (exit 3) after one. The script's Workflowy client
 opens a fresh connection for every request, so the daemon closing an idle
 keep-alive connection (after 5 s) never fails a call.
+Direct-child notes travel through the existing scry file transport and its
+owned-artifact cleanup, not as one large MCP response. Automatic daily seals
+use the same root identity and done-quick reading as selection and admission;
+their receipts retain the exact refusal class and message.
 
 ## Background operation and activation
 

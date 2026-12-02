@@ -140,10 +140,10 @@ async def discover(wf, failures):
 #   id=oc-archive-daily@one_program,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One unsealed full program: its inventory, its freeze sweep (run_sweep, dry run unless --sweep-apply), its freeze facts (cut.read_facts) and its plan; cut when clean and at least --min-mib is ripe. A quick program whose root records do not parse is held as such; a held or failed program carries its Workflowy size (tree_bytes), the named fact that could not be read, and the frozen roots still waiting with their reasons.,
+#   comment=One full program's sweep facts and cut plan; retain the plan's structured work days release and live-session facts for notice classification rather than guessing from logs. Cut only clean ripe material above the existing floor. Quick records never become a full cut; held and failed rows keep their size and exact reason.,
 # ]
 async def one_program(wf, program, args):
-    """Sweep, plan and cut a clean program; report an all-kept recheck as held, not a cut."""
+    """Sweep, plan and cut; retain structured freeze facts for the notice and report a failed recheck as held."""
     log, row = io.StringIO(), {"program": program}
     try:
         with redirect_stdout(log):
@@ -164,7 +164,7 @@ async def one_program(wf, program, args):
             cut.print_plan(plan)
         row.update(eligible=plan["summary"]["eligible"]["bytes"], kept=plan["summary"]["kept"]["bytes"],
                    holds=plan_holds(plan), moves=len(plan["program"]) + len(plan["working"]),
-                   candidates=len(plan["candidates"]), waiting=waiting(plan))
+                   candidates=len(plan["candidates"]), waiting=waiting(plan), freeze_facts=plan.get("facts") or {})
         if row["holds"]:
             row["outcome"] = "held"
         elif not row["moves"] or row["eligible"] < args.min_mib * MIB:

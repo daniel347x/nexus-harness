@@ -453,14 +453,21 @@ async def read_node(wf, handle: str) -> dict:
     return {"error": None, "detail": None, "archived": archived, "name": name, "note": note}
 
 
+# @beacon[
+#   id=oc-seal@root_children,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Read complete direct-child notes through the existing scry file transport and its owned-artifact cleanup. No subtree body crosses MCP; depth is an export cap not a read bound. Archived roots and completed artifact lists remain supported.,
+# ]
 async def root_children(wf, core: str, *, include_completed=False) -> list[dict]:
-    """Direct children and notes, archived roots too; cleanup also reads completed artifact lists."""
-    txt = await wf.call("node", "scry", {"root_handle": f"[ap:{core}]", "depth": 1, "size_limit": 2 ** 63 - 1,
-                                         "allow_anchor_dock": True})
-    j = note_json(txt)
-    if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("root"), dict):
-        raise RuntimeError(f"child read of [ap:{core}] failed: {str(txt)[:200]}")
-    return [c for c in (j.get("children") or []) if isinstance(c, dict) and (include_completed or not c.get("completed"))]
+    """Direct children and notes via the existing out-of-band reader (CF-31), never a huge MCP body."""
+    from oc_archive_cut import scry_source
+    reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
+    if (reply.get("mode") != "file" or not isinstance(terrain, dict)
+            or not terrain.get("export_root_id") or terrain.get("export_root_children_status") != "complete"
+            or not isinstance(terrain.get("nodes"), list)):
+        raise RuntimeError(f"child read of [ap:{core}] is incomplete")
+    return [c for c in terrain["nodes"] if isinstance(c, dict) and (include_completed or not c.get("completed"))]
 
 
 async def dock_children(wf, dock: str) -> list[dict]:
@@ -862,10 +869,10 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=With the caller's program lock held, read the whole registry and verify live quiescence before sealing. The daily route uses the same open client and account path for live roots only, without touching stars. CLI routes still finish or retry existing seals and run the shared finalizer.,
+#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. Read the whole registry and verify live quiescence before sealing; direct-child notes travel out of band. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
 # ]
 async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> int:
-    """Seal using the caller's program lock and optional open client and eligibility check."""
+    """Seal using the shared root reading, caller's lock and optional open client and live eligibility check."""
     core, program = args.core, f"[ap:{args.core}]"
     daily = args.via == "daily"
     async with (contextlib.nullcontext(workflowy) if workflowy is not None else connected()) as wf:
@@ -886,8 +893,9 @@ async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> in
             await check_root(root)
         parsed = oc_seal_status.parse_root(root["note"])
         if not parsed["program"]:
-            raise Refusal("conflict", f"{program}: the root note carries no `program_interface` block, so it is "
-                                      "not a seeded program (a legacy root is adopted, not sealed blind). Ask a Manager.")
+            raise Refusal("conflict", f"{program}: {parsed['identity_error']}. Ask a Manager.")
+        if daily and not parsed["done_quick"]:
+            raise Refusal("conflict", f"{program}: {parsed['quick_error']}.")
         # Every row the program ever had, archived ones included: quiescence and the seal's own counts never check
         # only what is still in the root. One read through this run's open client, before outcome or quiescence.
         parsed["rows"] = await registry_history(wf, root["note"])

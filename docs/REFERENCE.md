@@ -1465,12 +1465,18 @@ every day, at a wave boundary, and when it is finished*.
 ## Archive daily
 
 `bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run. Bare `oc.sh archive_schedule` runs this same preview.
-The batch shares the seal command's stdlib HTTP client, so large seal child reads do not hit the SDK's 16 MiB SSE event cap; the complete read, quiescence checks and archive policy stay unchanged.
+The batch shares the seal command's stdlib HTTP client. Seal child notes use the existing out-of-band scry reader
+and its owned-file cleanup, so a large program does not send its subtree as one MCP response; quiescence checks
+and archive eligibility stay unchanged.
 Its timer stays disabled until the daily archive is commissioned (MasterSpec [ap:NMAS6N] §11; the schedule paragraph below has the checks), and `oc.sh archive_schedule --status` shows whether it is on. With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
 clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
 seal; the daily never clears a ★. Unsealed full programs still need Dan's seal.
+Selection, live admission and the daily seal use `oc_seal_status.parse_root`'s one done-quick verdict: a usable
+`program_interface` plus the quick policy and done state, excluding promotion. A broken candidate is named with
+its specific missing or malformed block before any seal is attempted. A later seal refusal retains its class and
+exact message in the batch receipt, rather than an empty `seal_reply.message`.
 
 For each full program it runs the freeze sweep first (§7.3; `oc.sh freeze_sweep`), a dry run unless `--sweep-apply` —
 `--apply` alone never applies it, and the scheduled run passes both — whose per-program summary says what it froze or would
@@ -1523,20 +1529,25 @@ or the inbox (`oc.sh steer --manager --asks`, never cropped below about 200,000 
 and names **every held, failed or still-large program**, each with its archived and remaining size and its cause,
 or "cause unknown": a hold of any size, an exception, a cut that moved little (under a tenth, or under 1 MiB) while
 4 MiB or more remains, or nothing to cut while large. It also carries missed slots, archive and seal failures and
-seal warnings; only the ordinary quick-program age hold is silent. Fixes are hints, labelled *"This is a hint. It
+seal warnings; only the ordinary quick-program age hold is silent. The notice has three sections:
+**Needs a fix**, **Held on purpose** (including Keep and ordinary window, pin or live-socket waits), and
+**Waiting on Dan's word** (a full program whose plan reports no work days, no work in flight and no release).
+The last two are not faults or repair orders. Unknown facts and mixed faulty evidence remain in Needs a fix;
+the labels change no eligibility and authorize no release or seal. Fixes are hints, labelled *"This is a hint. It
 might not be correct."* unless certain (a parse repair from `records_check` is re-parsed, so certain). The Manager
 fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conductor, or a forklifted Opus 5.5
-program; halt only when a fix is dangerous or ambiguous), and the notice says so. `daily/schedule/holds.json`
+program; halt only when a fix is dangerous or ambiguous), for Needs a fix only. `daily/schedule/holds.json`
 keeps exactly the programs held now, with the day each was first held (a large one held a day or more gets a
 "held since" line). `oc.sh archive_schedule --repair "[ap:X]"` prints one program's reasons and hints. The next
 daily run reads the same facts again.
 
 **Do a program's records parse?** `oc.sh records_check "[ap:PROG]"` (read-only; `--note HANDLE` adds a note,
-`--json`) checks every YAML block of the root note (program_interface, policy/quick_state) and of its live
+`--json`) checks the required root identity and every YAML block of the root note (program_interface, policy/quick_state) and of its live
 ConductorState, and prints every error with its note line, its cause and the exact repair as unique old → new
 text for one targeted `node.edit`. A parser stops at its first error, so the check applies each known repair in
 memory (an invalid `\` escape in double quotes, an apostrophe in single quotes) and parses again, listing every
-line the same round must fix. Exit 0 parses, 1 errors, 2 unreadable. The daily's parse holds use it.
+line the same round must fix. A missing `program_interface` says **missing**, not "Records parse".
+Exit 0 parses with an identity block, 1 missing or invalid records, 2 unreadable. The daily's parse holds use it.
 
 If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: the next Manager runs
 `oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a

@@ -137,9 +137,18 @@ def note_blocks(note, keys=None):
     return out
 
 
-def check_note(note, keys=None):
-    """[{'block', 'errors'}] for each YAML block of a note (keys: only blocks holding one of them)."""
-    return [{"block": key, "errors": block_errors(note, start, body)} for key, start, body in note_blocks(note, keys)]
+def check_note(note, keys=None, *, require_interface=False):
+    """Check YAML and, for a program root only, report a missing identity through the shared root reader."""
+    results = [{"block": key, "errors": block_errors(note, start, body)} for key, start, body in note_blocks(note, keys)]
+    if require_interface:
+        from oc_seal_status import parse_root
+        problem = parse_root(note)["identity_error"]
+        if problem and not any("program_interface" in r["block"] and r["errors"] for r in results):
+            results.append({"block": "program_interface", "errors": [{
+                "line": None, "problem": problem, "cause": "the program root has no usable identity block",
+                "fix": "restore this program's program_interface block; use oc.sh quick to create new quick roots",
+                "old": None, "new": None, "text": ""}]})
+    return results
 
 
 def summary(results):
@@ -206,8 +215,8 @@ def render(handle, name, checked, state=None):
                 lines.append(f"    repair: replace «{e['old']}» with «{e['new']}»" if e["old"] is not None else
                              f"    repair: {e['fix']} (then run this check again: it shows any later error)")
     lines.append("Records parse." if not total else
-                 f"{total} error(s). Make each repair as one targeted node.edit (search → replace, change nothing "
-                 "else), then run this check again until it says the records parse.")
+                 f"{total} error(s). Correct the named records (use each exact repair as a targeted node.edit, "
+                 "changing nothing else), then run this check again until it says the records parse.")
     return "\n".join(lines), total
 
 
@@ -215,9 +224,10 @@ def render(handle, name, checked, state=None):
 #   id=oc-records-check@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh records_check "[ap:PROG]": read-only check that a program's records parse (the root note's YAML blocks and its live ConductorState, found through the state pointer as MasterSpec §9.2 says, plus --note handles): prints the pointer and whether it resolves, then every error with its note line, cause and exact old → new repair. Exit 0 parses, 1 errors (an unresolved or ambiguous pointer included), 2 unreadable. Named by the daily archive's notices; anyone (the Manager, a Conductor) may run it at any time.,
+#   comment=Read-only root identity and YAML check: a missing program_interface is missing not Records parse. Check the root and live ConductorState through the state pointer plus explicit notes; print each problem and available exact repair. Exit 0 parses with an identity block 1 missing or invalid records 2 unreadable.,
 # ]
 def main(argv=None):
+    """Check a root's required identity and its records without writing anything."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", help="the program root: [ap:CORE] or a UUID")
     parser.add_argument("--note", action="append", default=[], metavar="HANDLE", help="also check this note")
@@ -234,7 +244,7 @@ def main(argv=None):
     except Exception as error:  # noqa: BLE001
         print(f"records_check: could not read {args.program}: {' '.join(str(error).split())[:300]}", file=sys.stderr)
         return 2
-    checked = [(label, check_note(note)) for label, _, note in notes]
+    checked = [(label, check_note(note, require_interface=index == 0)) for index, (label, _, note) in enumerate(notes)]
     if args.json:
         print(json.dumps({"program": args.program, "name": name, "state": {"ok": state[0], "line": state[1]},
                           "notes": [{"label": label, "handle": handle, "blocks": results}

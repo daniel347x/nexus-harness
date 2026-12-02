@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 import asyncio
 import json
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 import time
 from types import SimpleNamespace
 
@@ -64,8 +64,12 @@ class Workflowy:
         if verb == "scry":
             key = self.resolve(params["root_handle"])
             if key in self.nodes:
-                return json.dumps({"success": True, "root": self.nodes[key], "children": [
-                    row for row in self.nodes.values() if row["parent_id"] == key and params["depth"] == 1]})
+                children = [row for row in self.nodes.values() if row["parent_id"] == key and params["depth"] == 1]
+                if params.get("output_file"):
+                    Path(params["output_file"]).write_text(json.dumps({
+                        "export_root_id": key, "export_root_children_status": "complete", "nodes": children}))
+                    return json.dumps({"success": True, "mode": "file", "node_count": len(children) + 1})
+                return json.dumps({"success": True, "root": self.nodes[key], "children": children})
             return json.dumps({"success": False, "error": {"message": "did not resolve"}})
         if verb == "read":
             assert params["as_raw_node"] is False
@@ -132,6 +136,9 @@ def wf(tmp_path, monkeypatch):
                         wf.entries.update({core: sealed_entry(core)}))
     monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE})
     monkeypatch.setattr(archive, "carry_dir", lambda: tmp_path / "carry")   # never the live carry receipts
+    monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "keystones"))
+    (tmp_path / "keystones").mkdir()
     monkeypatch.setattr(archive, "SessionPins", lambda: SimpleNamespace(all=wf.stars.copy))
     monkeypatch.setattr(archive.ProgramCards, "__init__", lambda *a, **k: None)
     monkeypatch.setattr(archive.ProgramCards, "all", lambda self, cores: {k: wf.cards[k] for k in cores if k in wf.cards})
@@ -397,6 +404,58 @@ def test_promoted_quick_program_is_never_automatically_sealed(wf):
     report = run(wf)
     assert not report["quick_seals"] and not report["sealed_programs"]
     assert "point.capture" not in ops(wf) and "cache.refresh" not in ops(wf)
+
+
+@pytest.mark.parametrize("shape", ["missing", "malformed", "minimum legacy", "ordinary", "escaped"])
+def test_pick_admit_and_daily_seal_share_the_root_reading_without_repairing_the_fixture(wf, shape):
+    original = root_note(escaped=shape == "escaped")
+    policy = original[original.index("```yaml\npolicy:"):]
+    if shape == "missing":
+        note = policy
+    elif shape == "malformed":
+        note = "```yaml\nprogram_interface: [broken\n```\n" + policy
+    elif shape == "minimum legacy":
+        note = "```yaml\nprogram_interface: {}\n```\n" + policy
+    else:
+        note = original
+    wf.nodes["root"]["note"] = note
+    parsed = archive.status.parse_root(note)
+    row, = run(wf, apply=False)["quick_seals"]
+    if shape in ("missing", "malformed"):
+        assert not parsed["done_quick"] and row["outcome"] == "held"
+        assert parsed["quick_error"] == row["why"] and "program_interface" in row["why"]
+        assert "read" not in ops(wf)  # refused by pick, before a live admission or seal attempt
+        with pytest.raises(archive.Hold, match="program_interface"):
+            asyncio.run(archive.quick_evidence(wf, CORE, "root", DOCK, time.time(), {}))
+    else:
+        assert parsed["done_quick"] and row["outcome"] == "would_seal"
+    assert wf.nodes["root"]["note"] == note and "point.capture" not in ops(wf)
+
+
+def test_a_record_changed_after_pick_is_held_with_its_specific_live_problem(wf):
+    original = wf.call
+
+    async def change(family, verb, params):
+        if verb == "read":
+            wf.nodes["root"]["note"] = wf.nodes["root"]["note"].split("```yaml\npolicy:")[1]
+            wf.nodes["root"]["note"] = "```yaml\npolicy:" + wf.nodes["root"]["note"]
+        return await original(family, verb, params)
+    wf.call = change
+    row, = run(wf)["quick_seals"]
+    assert row["outcome"] == "held" and "missing program_interface" in row["why"]
+    assert row["seal_reply"]["message"] == row["why"]
+    assert row["seal_reply"]["refusal"]["message"] == row["why"]
+    assert "point.capture" not in ops(wf)
+
+
+def test_seal_refusal_class_and_text_reach_the_daily_receipt(wf, monkeypatch):
+    async def refuse(*args, **kwargs):
+        raise archive.seal.Refusal("account", "Account writes are blocked; nothing was written.")
+    monkeypatch.setattr(archive.seal, "run_seal", refuse)
+    row, = run(wf)["quick_seals"]
+    assert row["seal_reply"]["refusal"] == {
+        "class": "account", "message": "Account writes are blocked; nothing was written."}
+    assert row["why"] == row["seal_reply"]["message"] and "point.capture" not in ops(wf)
 
 
 # MasterSpec [ap:NMAS6N] §4.8, rev 2 ruling 4: a sealed head holding a frozen root is deleted only after
