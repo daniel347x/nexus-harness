@@ -204,9 +204,12 @@ def test_extracted_parser_is_read_only(monkeypatch):
 
 class ReadRuntime:
     """The real state/registry parsers consume these deterministic live read boundaries."""
-    def __init__(self, *, quick=False):
+    def __init__(self, *, quick=False, cast=None):
+        policy = {"profile": "quick" if quick else "minimal"}
+        if cast is not None:
+            policy["cast"] = copy.deepcopy(cast)
         root = {"program_interface": {"sessions": [{"n": 3, "opencode_session_id": "cc-conductor"}]},
-                "policy": {"profile": "quick" if quick else "minimal"}}
+                "policy": policy}
         if quick:
             root["quick_state"] = {"state": "running", "worker_sessions": ["cc-worker"],
                                    "active_socket": "[ap:OLD]", "record": "Keep the old record."}
@@ -333,5 +336,49 @@ def test_full_create_checks_recipe_shape_and_required_input_core():
     job["dispatch"]["inputs"] = []
     runtime.notes["[ap:PAGE]"] = ("[ap:PAGE] ⚖️ DECISION · continue", page(run_block(next=job)))
     with pytest.raises(B.BookkeepingError, match="check 4"):
+        asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+    assert not runtime.writes
+
+
+CAST_ROWS = [
+    {"role": "IMPLEMENTER", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol", "variant": "xhigh"},
+    {"role": "CONSOLIDATOR", "agent": "opus55-xhigh", "model": "anthropic/claude-opus-5.5", "variant": "xhigh"},
+]
+CAST_ROWS_MAPPING = {"IMPLEMENTER": CAST_ROWS[0], "CONSOLIDATOR": CAST_ROWS[1]}
+CAST_STRINGS = {"IMPLEMENTER": "sol61-xhigh", "CONSOLIDATOR": "opus55-xhigh"}
+
+
+def _full_create_runtime(cast=None, agent="sol61-xhigh"):
+    runtime = ReadRuntime(cast=cast)
+    runtime.notes["[ap:MANUAL]"] = ("[ap:MANUAL] Implementer manual", "The role's instructions.")
+    runtime.notes["[ap:RECIPE]"] = ("[ap:RECIPE] Block · RESULT", "An ordinary socket.")
+    job = {"mode": "create", "form": "full", "parent": "[ap:PROG]", "title": "Next Result",
+           "node_type": "ordinary", "tags": ["prog-result"], "dispatch": dispatch(
+               agent=agent, inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])}
+    runtime.notes["[ap:PAGE]"] = ("[ap:PAGE] ⚖️ DECISION · continue", page(run_block(next=job)))
+    return runtime
+
+
+def test_dispatch_cast_check_reads_the_accepted_list_and_mapping_forms():
+    """DISPATCH SCHEMA check 1 reads the canonical list of role rows and the accepted mapping
+    forms at run time; an unregistered agent keeps the exact existing refusal in every shape."""
+    B = engine()
+    for cast in (CAST_ROWS, CAST_ROWS_MAPPING, CAST_STRINGS):
+        runtime = _full_create_runtime(cast=cast)
+        before = copy.deepcopy(runtime.notes)
+        plan = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+        assert plan["context"]["policy"]["cast"] == cast
+        assert runtime.notes == before and not runtime.writes
+    for cast in (CAST_ROWS, CAST_ROWS_MAPPING, CAST_STRINGS):
+        runtime = _full_create_runtime(cast=cast, agent="quick-ds41ollama-flash")
+        with pytest.raises(B.BookkeepingError) as error:
+            asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+        assert error.value.code == "dispatch_invalid" and error.value.step == "check"
+        assert str(error.value) == "DISPATCH SCHEMA check 1: The named agent is not in this program's cast."
+        assert not runtime.writes
+    # A non-empty unreadable shape (a bare string list is not a roster) fails closed
+    # with the same existing refusal instead of accidentally authorizing an agent.
+    runtime = _full_create_runtime(cast=["sol61-xhigh", "opus55-xhigh"])
+    with pytest.raises(B.BookkeepingError, match="not in this program's cast"):
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
     assert not runtime.writes
