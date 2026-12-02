@@ -86,6 +86,12 @@ def test_parse_both_answer_shapes_and_count_mismatch():
         {"document_index": i // 2, "chunk_index": i % 2, "embedding": vectors[i]}
         for i in (3, 1, 2, 0)]}, [2, 2])
     assert np.array_equal(flat, shaped) and flat.dtype == np.dtype("<f2")
+    # OpenRouter's live route supplies document_index and a global index, but no
+    # chunk_index: §2.7's "otherwise" branch is still the flat sent order.
+    document_only = embed.parse_vectors({"data": [
+        {"document_index": i // 2, "index": i, "embedding": vector}
+        for i, vector in enumerate(vectors)]}, [2, 2])
+    assert np.array_equal(flat, document_only)
     assert flat.shape == (4, 1024)
     assert np.allclose(np.linalg.norm(flat.astype(np.float32), axis=1), 1, atol=0.001)
     with pytest.raises(embed.EmbeddingError, match="count mismatch"):
@@ -460,3 +466,11 @@ def test_changed_page_witness_does_not_store_stale_vectors(db):
     db.execute("UPDATE docs SET page_sha='changed'")
     assert embed.save_vectors(db, pages, matrix, embed.MODEL) == 0
     assert not db.execute("SELECT 1 FROM vec").fetchone()
+
+
+def test_wire_chunk_count_limit_even_with_tiny_chunks(db):
+    rows = add(db, texts=[{"text": "x", "class": "said"} for _ in range(16001)])
+    documents = {rows[0]["doc_id"]: {row["chunk_id"] for row in rows}}
+    packed = list(embed.batches(db, documents, {}, "contextual"))
+    assert len(packed) == 2
+    assert all(sum(len(page.texts) for page in batch) <= 16000 for batch in packed)

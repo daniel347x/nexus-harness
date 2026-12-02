@@ -88,7 +88,7 @@ def parse_vectors(response: dict, lengths: list[int]):
     for flat, item in enumerate(data):
         if not isinstance(item, dict):
             raise EmbeddingError("invalid embedding response")
-        if "document_index" in item or "chunk_index" in item:
+        if "document_index" in item and "chunk_index" in item:
             d, c = item.get("document_index"), item.get("chunk_index")
             if not isinstance(d, int) or not isinstance(c, int) or not (
                     0 <= d < len(lengths) and 0 <= c < lengths[d]):
@@ -250,14 +250,16 @@ def document_pages(db, doc_id, wanted, settings, mode):
                 for part in parts:
                     prefix = "\n".join(value for value in (opening, previous[-300:]) if value)
                     item = prefix + "\n" + part if prefix else part
-                    if page.texts and page.tokens + estimated_tokens(item) > max_tokens:
+                    if page.texts and (page.tokens + estimated_tokens(item) > max_tokens
+                                       or len(page.texts) >= 16000):
                         yield page
                         page = Page()
                     page.add(item, target, len(part))
             previous = text
             continue
         for part in parts:
-            if page.texts and page.tokens + estimated_tokens(part) > max_tokens:
+            if page.texts and (page.tokens + estimated_tokens(part) > max_tokens
+                               or len(page.texts) >= 16000):
                 yield page
                 page = Page()
                 if opening:
