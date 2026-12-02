@@ -79,7 +79,8 @@ def board(**world):
     store, meta = Store.memory(), Meta()
     seats = Seats(Door(store, {"claude": Adapter()}))
     quiet = {"look": lambda target: {"phase": "running"}, "settle": lambda now: {},   # unit 1's looks decide nothing
-             "ring": lambda w, ring, now: pytest.fail(f"no Manager-on-duty ring here: {ring}")}
+             "ring": lambda w, ring, now: pytest.fail(f"no Manager-on-duty ring here: {ring}"),
+             "alert": lambda text, **kw: pytest.fail(f"no alert to the Manager on duty here: {text}")}
     sb = Switchboard(store, seats, meta, world={"note": lambda h: NOTES.get(h, ""), "restarts": lambda: [], **quiet,
                                                 **world})
     sb.step(T0 - 10)                                   # the first pass starts the cursor at the journal's end
@@ -264,21 +265,39 @@ def test_a_second_commitment_on_one_socket_is_refused():
 
 # ------------------------------------------------------------------ conductor_gone: told once, the landing held
 
+def recorded(alerts):
+    """The world's alert to the Manager on duty, recorded (its real path: test_conductor_gone_reaches_the_primary_…)."""
+    return lambda text, **kw: alerts.append((text, kw)) or {"n": len(alerts), "delivery": "batch", "to": "inbox"}
+
+
+def test_a_program_whose_conductor_finished_owes_no_successor_so_its_gone_session_alerts_nobody():
+    """The Manager on duty's own watch on a Conductor (unit 1's, registered at every start) is not open work: a
+    Conductor whose session goes after its program finished is that watch's to ring (its finish), never nobody_home."""
+    sb, store, meta, seats = board()                            # the board's alert fails the test if it is called
+    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)
+    meta.conductor = None
+    store.event("meta", "conductor.gone", at=T0, program=P, session=COND, subject=None)
+    ended(store, COND, phase="gone", at=T0 + 1)
+    sb.step(T0 + 2)
+    assert store.read("SELECT * FROM sb_actions WHERE target='manager'") == []
+
+
 def test_conductor_gone_tells_the_manager_once_holds_the_landing_and_the_next_ignition_carries_it():
-    sb, store, meta, seats = board()
-    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)   # open work
+    alerts = []
+    sb, store, meta, seats = board(alert=recorded(alerts))
+    sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0 - 100)   # open work: its wait
     meta.conductor = None                                       # nobody is home
     meta.sockets[S] = {"status": "done", "heading": "## Result"}
     ended(store, "ses_worker", subject="WORK01")
     sb.step(T0)
-    assert len(seats.delivered) == 1
-    address, text, kw = seats.delivered[0]
-    assert address == "manager" and kw["label"] == "Switchboard" and kw["kind"] == "seat.gone"
+    assert len(alerts) == 1 and seats.delivered == []           # never the literal manager address to Seats
+    text, kw = alerts[0]
+    assert (kw["sender"], kw["kind"], kw["program"]) == ("Switchboard", "seat.gone", P)
     assert f"{S} landed (done: ## Result) in {P} and no Conductor is live" in text
     assert f'To seat one: oc.sh launch "{P}" --resume' in text and "build" in text
     ended(store, "ses_helper", subject=None, at=T0 + 5)         # still nobody home: held, never told twice
     sb.step(T0 + 5)
-    assert len(seats.delivered) == 1
+    assert len(alerts) == 1
     message, taken = digest.Digest(store, meta).attach("cc-new", "You are the CONDUCTOR. Read [ap:QE4RXD].",
                                                        program=P)
     assert "While nobody was here:" in message and f"{S} landed (done: ## Result)" in message
@@ -289,7 +308,7 @@ def test_conductor_gone_tells_the_manager_once_holds_the_landing_and_the_next_ig
 
 def test_conductor_gone_decides_nothing_while_a_conductor_is_live_or_its_source_is_silent():
     sb, store, meta, seats = board()
-    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)
+    sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0 - 100)   # open work: its wait
     ended(store, "ses_worker")
     sb.step(T0)
     meta.conductor, meta.silent = None, True
@@ -538,16 +557,17 @@ def test_a_watch_outlives_its_conductor_and_a_successor_is_woken_in_its_place():
 
 
 def test_the_context_watchdog_wakes_its_conductor_then_tells_the_manager_at_the_second_firing():
-    sb, store, meta, seats, adapter, notes, runs = opted(context=lambda s: (0.72, 0.70))
+    alerts = []
+    sb, store, meta, seats, adapter, notes, runs = opted(context=lambda s: (0.72, 0.70), alert=recorded(alerts))
     sb.step(T0 + 300)                                                     # due: five minutes since the first pass
     assert [s for s, _ in adapter.sent] == [COND] and "you are at 72% of your window" in adapter.sent[0][1]
     assert "your hand-off target is 70%" in adapter.sent[0][1] and seats.delivered == []
     sb.step(T0 + 450)                                                     # not due yet
     sb.step(T0 + 600)                                                     # the second consecutive firing: the Manager
-    assert len(adapter.sent) == 1 and [d[0] for d in seats.delivered] == ["manager"]
-    assert "has begun no hand-off" in seats.delivered[0][1] and seats.delivered[0][2]["label"] == "Switchboard"
+    assert len(adapter.sent) == 1 and [a[1]["kind"] for a in alerts] == ["seat.stalled"] and seats.delivered == []
+    assert "has begun no hand-off" in alerts[0][0] and alerts[0][1]["sender"] == "Switchboard"
     sb.step(T0 + 900)                                                     # once each, per tenure
-    assert len(adapter.sent) == 1 and len(seats.delivered) == 1
+    assert len(adapter.sent) == 1 and len(alerts) == 1
     assert len(store.events(kinds=["timer.fired"])) == 3
     quiet = opted(context=lambda s: (0.40, 0.70))                         # below its target: nobody is woken
     quiet[0].step(T0 + 300)
@@ -645,3 +665,200 @@ def test_a_conductor_owning_watches_reads_running_on_both_runtimes_and_the_manag
     ended(store, COND, phase="waiting", at=T0)
     sb.step(T0 + 60)                                          # board's ring fails the test if it rings
     assert "seat.waiting" in [e["kind"] for e in store.events()]
+
+
+# ================================================================== the WorkOrder [ap:RZ9HAO]: W1, W3, W4
+
+OLD_PRIMARY = "cc-11110000-0000-4000-8000-000000000351"
+NEW_PRIMARY = "cc-22220000-0000-4000-8000-000000000352"
+
+
+def real_manager(monkeypatch, **world):
+    """W1's proof: the real Seats, Store (conftest's private file), delivery table and Door, the inbox's own
+    ingress on that store (oc_inbox_agent), only the native backend and Meta's answers doubled → (sb, seats, meta,
+    backend)."""
+    import oc_inbox_agent
+    from engine.seats import Seats, load
+    from test_engine_seats import FakeBackend
+    monkeypatch.setenv("OC_STATUS_PAGE", "off")
+    store, backend, meta = Store.open(), FakeBackend(), Meta()
+    seats = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    monkeypatch.setattr(oc_inbox_agent, "seats", lambda: seats)
+    seats.hand_over("primary", to=OLD_PRIMARY, title="Manager-Session-351", tell=False)
+    sb = Switchboard(store, seats, meta, world={"note": lambda h: "", "restarts": lambda: [], "settle": lambda now: {},
+                                                "ring": lambda w, ring, now: pytest.fail(f"no ring here: {ring}"),
+                                                **world})
+    sb.step(T0 - 10)
+    return sb, seats, meta, backend
+
+
+def the_batch_goes_out(seats, at):
+    """The keeper's batch duty, composing then sending, the primary adopted as it holds the role then."""
+    from engine.seats import batch
+    for t in (at, at + 1):
+        batch.advance(seats, "inbox", now=t, primary=lambda s: None, log=lambda *a, **k: None, publisher=lambda: None)
+
+
+@pytest.mark.parametrize("waited", [True, False], ids=["Dan waits on it: at once", "an ordinary program: the batch"])
+def test_conductor_gone_reaches_the_primary_through_the_delivery_table_with_the_real_seats_and_door(monkeypatch,
+                                                                                                    waited):
+    import json
+    from engine.seats import policy, queue
+    sb, seats, meta, backend = real_manager(monkeypatch)
+    store = seats.store
+    meta.conductor = None                                             # nobody is home
+    meta.sockets[S] = {"status": "done", "heading": "## Result"}
+    if waited:
+        policy.wait_on(store, P, by="Manager-Session-351")
+    sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0 - 100)   # open work: the dead
+    W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)   # Conductor's wait
+    ended(store, "ses_worker", subject="WORK01")
+    sb.step(T0)
+    item, = queue.read(store, "inbox")["items"].values()
+    assert (item["kinds"], item["sender"], item["program"]) == (["seat.gone"], "Switchboard", P)
+    assert (item["state"], item["delivery_class"]) == (("urgent", "at once") if waited else ("held", "batch"))
+    assert f"{S} landed (done: ## Result) in {P} and no Conductor is live" in item["text"]
+    action = store.read("SELECT state, receipt FROM sb_actions WHERE target='manager'")[0]
+    assert action["state"] == "done" and json.loads(action["receipt"])["item"] == item["n"]
+    assert backend.sent == []                                          # queued; the primary is resolved at delivery
+    seats.hand_over("primary", to=NEW_PRIMARY, title="Manager-Session-352", tell=False)
+    the_batch_goes_out(seats, T0 + 5 if waited else T0 + 15 * 60 + 1)
+    sent, = backend.sent
+    assert (sent["session"], sent["when"]) == (NEW_PRIMARY, "now" if waited else "idle")
+    assert "no Conductor is live" in sent["message"]
+    ended(store, "ses_helper", at=T0 + 20 * 60)                        # still nobody home: told once per tenure
+    sb.step(T0 + 20 * 60)
+    assert len(queue.read(store, "inbox")["items"]) == 1
+
+
+def test_the_watchdogs_second_firing_reaches_the_primary_through_the_delivery_table_with_the_real_seats_and_door(
+        monkeypatch):
+    from engine.seats import queue
+    sb, seats, meta, backend = real_manager(monkeypatch, context=lambda s: (0.72, 0.70))
+    sb.on(by="test", why="a fixture program", program=P)
+    sb.step(T0 + 300)                                                  # the first firing wakes its Conductor
+    sb.step(T0 + 600)                                                  # the second goes to the Manager on duty
+    item, = queue.read(seats.store, "inbox")["items"].values()
+    assert (item["kinds"], item["state"], item["delivery_class"]) == (["seat.stalled"], "held", "batch")
+    assert "has begun no hand-off" in item["text"] and item["reply"] == f"program:{P}"
+    assert [m["session"] for m in backend.sent] == [COND]
+    seats.hand_over("primary", to=NEW_PRIMARY, title="Manager-Session-352", tell=False)
+    the_batch_goes_out(seats, T0 + 600 + 15 * 60)
+    assert [m["session"] for m in backend.sent] == [COND, NEW_PRIMARY]
+
+
+@pytest.mark.parametrize("path", ["the keeper settles its intent", "interrupted after the low-level outcome"])
+def test_a_start_whose_reply_was_lost_completes_its_hand_off_once(path):
+    on, runs = [], []
+
+    def started_but_reply_lost(argv, env):
+        runs.append(argv)
+        on.append("ses_started")
+        raise TimeoutError("The start reply was lost.")
+    sb, store, meta, seats, adapter, notes, _ = opted(runner=started_but_reply_lost, sessions_on=lambda s: list(on))
+    c = sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+    notes[S], notes[A] = "session_role: IMPLEMENTER\nBuild it.", AUTHOR_NOTE + CLEAR
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 60)
+    sb.step(T0 + 61)                                                   # the real pass: checks, then the start
+    row = dict(store.read("SELECT * FROM sb_actions WHERE kind='start_seat'")[0])
+    assert row["state"] == "intended" and commitments.get(store, c["id"])["state"] == "armed"
+    if path == "the keeper settles its intent":
+        sb.settle(row["key"])
+    else:                                                              # the low-level outcome, then the process stops
+        actions.settle_start(store, row["key"], sessions_on=lambda s: list(on))
+        assert commitments.get(store, c["id"])["state"] == "armed"
+        sb.step(T0 + 120)
+    for replay in range(2):                                            # settlement and passes again: nothing doubles
+        sb.settle(row["key"])
+        sb.step(T0 + 130 + replay)
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 150)                # the author's later turn starts nothing
+    sb.step(T0 + 151)
+    assert len(runs) == 1 and adapter.sent == []                       # one session; the Conductor is not woken
+    assert commitments.get(store, c["id"])["state"] == "fired"
+    assert [w["target"] for w in W.live(store) if w["rule"] in (None, "doorbell")] == [S]   # the worker's watch,
+    assert [w for w in W.live(store) if w["target"] == AUTHOR] == []   # the author's own watch released
+    line, = digest.queued(store, P)
+    assert f"I started {S} on quick-opus55-max" in line["text"] and "its start's reply was lost; ses_started" in \
+        line["text"]
+    assert store.read("SELECT state FROM sb_actions WHERE kind='start_seat'")[0]["state"] == "done"
+
+
+def test_a_start_proved_not_to_have_happened_fails_its_commitment_and_tells_its_conductor_and_unread_decides_nothing():
+    def reply_lost(argv, env):
+        raise TimeoutError("The start reply was lost.")
+    sb, store, meta, seats, adapter, notes, runs = opted(runner=reply_lost, sessions_on=lambda s: [])
+    c = sb.commit(P, after=AUTHOR, start=S, agent="quick-opus55-max", by=COND, now=T0)
+    notes[S], notes[A] = "session_role: IMPLEMENTER\nBuild it.", AUTHOR_NOTE + CLEAR
+    ended(store, AUTHOR, subject="AUTH01", at=T0 + 60)
+    sb.step(T0 + 61)
+    key = store.read("SELECT key FROM sb_actions WHERE kind='start_seat'")[0]["key"]
+
+    def unread(socket):
+        raise LookupError("its sessions could not be listed whole")
+    sb.world["sessions_on"] = unread                                   # an unreadable source proves nothing
+    with pytest.raises(LookupError):
+        sb.settle(key)
+    assert commitments.get(store, c["id"])["state"] == "armed" and adapter.sent == []
+    sb.world["sessions_on"] = lambda s: []                             # read whole: nothing ever started
+    sb.settle(key)
+    sb.step(T0 + 120)
+    assert commitments.get(store, c["id"])["state"] == "failed"
+    assert [s for s, _ in adapter.sent] == [COND] and f"I did not start {S}, because its start:" in adapter.sent[0][1]
+
+
+def admitted(adapter):
+    return [n for n in adapter.seen.values() if n.state == "delivered"]
+
+
+def test_a_landing_whose_owner_cannot_be_resolved_is_held_without_a_death_and_reaches_its_successor_once():
+    sb, store, meta, seats, adapter, notes, runs = opted()
+    sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0)
+    meta.conductor, meta.silent = None, True                           # the Conductor's own backend is silent
+    ended(store, "ses_worker", subject=None, at=T0 + 60)              # the worker's backend reports its end
+    for at in (T0 + 61, T0 + 62):                                      # the cursor moves on; the board's alert fails
+        sb.step(at)                                                    # the test if anything decides a death
+    held, = [w for w in W.live(store) if w["target"] == "ses_worker"]
+    assert "ses_worker" in held["landing"]["text"] and adapter.sent == []
+    assert store.read("SELECT * FROM sb_actions WHERE kind='wake'") == []   # no failed wake recorded
+    meta.conductor, meta.silent = SUCC, False                          # a successor is bound
+    sb.step(T0 + 120)
+    assert [s for s, _ in adapter.sent] == [SUCC] and "ses_worker" in adapter.sent[0][1]
+    assert [w for w in W.live(store) if w["target"] == "ses_worker"] == []
+    closed = W.view(store.read("SELECT * FROM sb_watches WHERE target='ses_worker'")[0])
+    assert (closed["delivered"]["action"], closed["delivered"]["state"], closed["delivered"]["session"]) == (
+        "done", "delivered", SUCC)                                     # its receipt evidence, kept on the row
+    sb.step(T0 + 130)
+    assert len(adapter.sent) == 1
+
+
+def test_a_landing_refused_before_admission_stays_held_and_is_rung_again_under_the_same_key():
+    sb, store, meta, seats, adapter, notes, runs = opted()
+    sb.watch("ses_worker", owner=f"conductor:{P}", program=P, by=COND, now=T0)
+    adapter.state = "refused"                                          # its turn is open: nothing admitted
+    ended(store, "ses_worker", subject=None, at=T0 + 60)
+    sb.step(T0 + 61)
+    assert admitted(adapter) == [] and [w["target"] for w in W.live(store) if w.get("landing")] == ["ses_worker"]
+    adapter.state = "delivered"
+    sb.step(T0 + 70)                                                   # within RETRY_AFTER: not yet tried again
+    assert admitted(adapter) == []
+    sb.step(T0 + 100)
+    sb.step(T0 + 110)
+    assert len(admitted(adapter)) == 1 and not [w for w in W.live(store) if w.get("landing")]
+    wakes = store.read("SELECT state FROM sb_actions WHERE kind='wake'")
+    assert [r["state"] for r in wakes] == ["done"]                     # one cause, one key, one admitted message
+
+
+def test_a_groups_last_member_holds_the_landing_while_its_owner_is_unknown_and_wakes_it_once_after():
+    sb, store, meta, seats, adapter, notes, runs = opted()
+    for target in ("ses_a", "ses_b"):
+        sb.watch(target, owner=f"conductor:{P}", program=P, group="g1", by=COND, now=T0)
+    ended(store, "ses_a", at=T0 + 10)
+    sb.step(T0 + 11)
+    meta.conductor, meta.silent = None, True
+    ended(store, "ses_b", at=T0 + 20)                                  # the last member, its owner unknown
+    sb.step(T0 + 21)
+    assert adapter.sent == [] and [w["target"] for w in W.live(store) if w.get("landing")] == ["ses_b"]
+    meta.conductor, meta.silent = COND, False
+    sb.step(T0 + 30)
+    sb.step(T0 + 31)
+    assert [s for s, _ in adapter.sent] == [COND] and W.live(store) == []

@@ -34,6 +34,7 @@ import time
 
 from workflowy_invocation import missed_since, pass_mark
 
+from ..seats.clock import RETRY_AFTER   # a refused send is tried again after this, as the role clock's are
 from ..store import Store
 from . import actions, checks, commitments, death, digest, mirror
 from . import rules as _rules
@@ -300,6 +301,7 @@ class Switchboard:
             report["did"].extend(s for s in (said if isinstance(said, list) else [said]) if s)
 
         part("reconcile", lambda: actions.reconcile(self.store, now))
+        part("starts", lambda: self._settled_starts(now))   # a start settled since its pass: its hand-off, once
         events, last = self._events()
         matched, held = None, None
         for e in events:                                   # MATCH, then CHECK and ACT, one event at a time
@@ -318,14 +320,17 @@ class Switchboard:
                 self._set_cursor("events", matched, now)
         elif last is not None:                             # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
+        part("landings", lambda: self._landings(now))     # held landings whose owner resolves now
         part("timers", lambda: self._timers(now, world))
         part("hang", lambda: self._hang_check(now, world))
         part("tell", lambda: self._tell(now, world))
         return report
 
     def settle(self, key: str) -> str:
-        """A start's intent left by a crash (the keeper's first step routes ``sb:start_seat:`` keys here)."""
-        return actions.settle_start(self.store, key, sessions_on=self.world.get("sessions_on"))
+        """A start's intent left with no outcome (a lost reply, a crash: the keeper's first step routes
+        ``sb:start_seat:`` keys here): settled by its socket's sessions, then its hand-off finished by the one owner."""
+        said = actions.settle_start(self.store, key, sessions_on=self.world.get("sessions_on"))
+        return "; ".join([said, *self._settled_starts(time.time())])
 
     def housekeeping(self, now: float | None = None) -> str:
         return self.watches.housekeeping(now)
@@ -370,7 +375,7 @@ class Switchboard:
     #   id=engine-sb@doorbells,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Rule doorbell (spec VXED27 §18): a watch on the session, or on the socket, whose turn just ended (never on a waiting end). Mirrored (stage 1, a waiter's own row): the wake it would have made is recorded. Delivered (stage 2): its owner, resolved now (a successor in a dead Conductor's place), is woken once with text.landed and the digest, and the watch closes; a group (watch --with … --all) wakes at its last member; while the switch is off the landing is queued for the Conductor's next message instead.,
+    #   comment=Rule doorbell (spec VXED27 §18): a watch on the session, or on the socket, whose turn just ended (never on a waiting end). Mirrored (stage 1, a waiter's own row): the wake it would have made is recorded. Delivered (stage 2): the landing (text.landed) is held on the row and rung (_ring_landing): its owner, resolved now (a successor in a dead Conductor's place), is woken once with it and the digest, and the watch closes on an admitted receipt; an owner that resolves to nobody, or a wake refused before admission, keeps the landing held for the next pass (_landings), never lost to the event cursor; a group (watch --with … --all) wakes at its last member; while the switch is off the landing is queued for the Conductor's next message instead.,
     # ]
     def _doorbells(self, e: dict, now: float) -> list[str]:
         """Rule doorbell (§18) for one turn end: see the beacon. A commitment's own watch is never a doorbell."""
@@ -386,24 +391,66 @@ class Switchboard:
                 if done:
                     said.append(f"{program or w['target']}: would have woken {w.get('owner')} (mirrored (stage 1))")
                 continue
-            watches.close_row(self.store, w["id"], now=now)
-            rest = [g for g in watches.live(self.store) if w.get("group") and g.get("group") == w["group"]]
+            if w.get("landing"):   # its landing is already held for its owner: rung by _landings, never twice
+                continue
+            rest = [g for g in watches.live(self.store) if w.get("group") and g.get("group") == w["group"]
+                    and g["id"] != w["id"]]
             if rest:
+                watches.close_row(self.store, w["id"], now=now)
                 said.append(f"{program}: {w['target']} ended; {len(rest)} of its group still to end")
                 continue
             blanks = self._ended(e)
             if not self.live(program):
+                watches.close_row(self.store, w["id"], now=now)
                 actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=program,
                               target=self._resolve(w.get("owner")), why="switched off", now=now)
                 digest.add(self.store, program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
                            now=now)
                 said.append(f"{program}: {w['target']} ended while switched off: told at its Conductor's next message")
                 continue
-            got = self._wake(w["owner"], self.rules.text(rule.text, **blanks), event=e["id"],
-                             rule=f"doorbell:{w['id']}", program=program, now=now)
-            said.append(f"{program}: {w['target']} ended: woke {w['owner']} "
-                        f"({(got or {}).get('state') or 'already woken for it'})")
+            held = watches.update(self.store, w["id"], landing={"event": e["id"], "rule": f"doorbell:{w['id']}",
+                                                                "text": self.rules.text(rule.text, **blanks),
+                                                                "digest": f"{blanks['socket']} landed: "
+                                                                          f"{blanks['title']}. {blanks['state']}."})
+            said.append(self._ring_landing(held, now) or f"{program}: {w['target']} ended: its landing is held "
+                                                          f"until {w.get('owner')} can be resolved")
         return said
+
+    # @beacon[
+    #   id=engine-sb@ring_landing,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=A delivered watch's landing, held on its row until its owner takes it (spec VXED27 §18, §20): its owner resolved now (a successor in a dead Conductor's place); while it resolves to nobody (the owner's backend silent, no Conductor seated) the landing stays held and nothing is decided, never a death and never a failed wake; once resolved, woken once with the landing and the digest, and the watch closes on an admitted receipt (delivered or pending) with that receipt kept on the row; a wake refused before admission (nothing sent) stays held and is tried again under the same key after the role clock's RETRY_AFTER; switched off meanwhile, it is queued for the Conductor's next message. _landings rings every held one each pass.,
+    # ]
+    def _ring_landing(self, w: dict, now: float) -> str | None:
+        landing, program = w["landing"], w.get("program")
+        if not self.live(program):   # switched off while it was held: told at the Conductor's next message, as off does
+            watches.close_row(self.store, w["id"], now=now)
+            actions.would(self.store, "wake", event=landing["event"], rule=landing["rule"], program=program,
+                          target=w.get("owner"), why="switched off", now=now)
+            digest.add(self.store, program, landing["digest"], now=now)
+            return f"{program}: {w['target']}'s held landing queued for its Conductor's next message (switched off)"
+        if now < float(landing.get("retry_at") or 0):   # refused a moment ago: tried again after RETRY_AFTER
+            return None
+        session = self._resolve(w.get("owner"))
+        if not session:
+            return None
+        got = self._wake(w["owner"], landing["text"], event=landing["event"], rule=landing["rule"], program=program,
+                         now=now, session=session, again=True)
+        state = (got or {}).get("state")
+        if state == "refused":   # nothing was sent: held, tried again under the same key
+            watches.update(self.store, w["id"], landing={**landing, "retry_at": now + RETRY_AFTER})
+            return f"{program}: {w['target']}'s landing held: {session} refused it ({_why(got)})"
+        watches.update(self.store, w["id"], state="closed", closed_at=now, landing=None,
+                       delivered={**((got or {}).get("receipt") or {}), "action": state or "already woken for it"})
+        return f"{program}: {w['target']} ended: woke {w['owner']} ({state or 'already woken for it'})"
+
+    def _landings(self, now: float) -> list[str]:
+        """Every delivered watch holding a landing (its owner unresolved, or its wake refused before admission) is rung
+        again, each pass, until its owner takes it (_ring_landing)."""
+        held = [w for w in watches.live(self.store) if w.get("landing") and w.get("mode") == "deliver"
+                and not watches.on_duty(w)]
+        return [s for s in (self._ring_landing(w, now) for w in held) if s]
 
     def _ended(self, e: dict) -> dict:
         """text.landed's blanks for one turn end: its socket (else its session), the report's status and heading, and
@@ -443,7 +490,7 @@ class Switchboard:
     #   id=engine-sb@fire,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=One armed commitment on its author's turn end (spec VXED27 §13, §14, §18, §23.1): its rule's checks in order; all pass while the program is live → start_seat once (OC_SB_COMMITMENT), a doorbell watch on the worker's socket for the Conductor seat, the started_for_you line in the digest and no Conductor wake; a failed check → held (report_says_clear), suspended (no_manager_steer_since) or failed, and its Conductor woken naming the check and what it found; a failed start → failed and woken; while switched off → suspended, the line queued for its next message.,
+    #   comment=One armed commitment on its author's turn end (spec VXED27 §13, §14, §18, §23.1): its rule's checks in order; all pass while the program is live → start_seat once (OC_SB_COMMITMENT), its outcome to the one owner _start_outcome (a doorbell watch on the worker's socket for the Conductor seat, the started_for_you line in the digest and no Conductor wake; a failed start → failed and woken; an unknown outcome waits for its socket's sessions); a failed check → held (report_says_clear), suspended (no_manager_steer_since) or failed, and its Conductor woken naming the check and what it found; while switched off → suspended, the line queued for its next message.,
     # ]
     def _fire(self, c: dict, ended: dict, cause: dict, now: float, world: dict) -> list[str]:
         """``ended``: the author's turn end the checks read; ``cause``: the event its actions are once for."""
@@ -464,23 +511,7 @@ class Switchboard:
                 return []
             got = actions.start_seat(self.store, row, c, sessions_on=world.get("sessions_on"),
                                      runner=world.get("runner"), now=now)
-            if got["state"] == "intended":   # its outcome unknown: settled by the socket's sessions, never a second
-                return [f"{c['label']}: its start's outcome is unknown; its socket's sessions settle it"]
-            if got["state"] != "done":
-                ev = got.get("evidence") or {}
-                tail = " ".join(str(ev.get("output") or ev.get("why") or "").split())[-240:]
-                return self._not_started(c, "failed", f"start {got['state']}", self.rules.text(
-                    rule.fail_text, author=author, target=target, check="its start",
-                    found=f"exit {ev.get('exit', '?')}: {tail or 'no output'}"), cause, now)
-            commitments.change(self.store, c["id"], "fired", reason="started" if not (got.get("evidence") or {}).get(
-                "adopted") else f"adopted {got['evidence']['adopted']}", now=now)
-            self._release(c, now)
-            watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
-                             mode="deliver", by=c["label"], rule="doorbell", now=now)
-            digest.add(self.store, c["program"], self.rules.text(
-                rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=author, target=target,
-                agent=c.get("agent"), commitment=c["label"]), now=now)
-            return [f"{c['label']}: started {target} on {c.get('agent')}; its Conductor is told at its next message"]
+            return self._start_outcome(c, got, cause["id"], now)
         if failed == "no_manager_steer_since":
             return self._not_started(c, "suspended", f"{failed}: {check.found}", self.rules.text(
                 "suspended", commitment=c["label"], n=c["id"], why=f"a Manager's word reached the program "
@@ -488,6 +519,61 @@ class Switchboard:
         return self._not_started(c, "held" if failed == "report_says_clear" else "failed", f"{failed}: {check.found}",
                           self.rules.text(rule.fail_text, author=author, target=target, check=failed,
                                           found=check.found), cause, now)
+
+    # @beacon[
+    #   id=engine-sb@start_outcome,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The one owner of a start's outcome (spec VXED27 §13, §14, §18), whichever path learned it: _fire's own start, or a start settled later by its socket's sessions (a lost reply or a crash: settle, and every pass's _settled_starts, so a settlement the pass after it missed is still finished). Done: the hand-off, once (_handoff). Failed (a start proved not to have happened): the commitment failed and its Conductor woken naming the start, the failed-start disposition. Unknown: nothing yet, never a second start.,
+    # ]
+    def _start_outcome(self, c: dict, action: dict, event, now: float) -> list[str]:
+        if action["state"] in ("intended", "would"):   # its outcome unknown: settled by the socket's sessions
+            return [f"{c['label']}: its start's outcome is unknown; its socket's sessions settle it"]
+        if action["state"] == "done":
+            return self._handoff(c, action, now)
+        rule = self.rules.rules.get(c["rule"])
+        ev = action.get("evidence") or {}
+        tail = " ".join(str(ev.get("output") or ev.get("why") or "").split())[-240:]
+        return self._not_started(c, "failed", f"start {action['state']}", self.rules.text(
+            rule.fail_text, author=c.get("author_socket") or c.get("after"), target=f"[ap:{c['socket']}]",
+            check="its start", found=f"exit {ev.get('exit', '?')}: {tail or 'no output'}"), {"id": event}, now)
+
+    def _handoff(self, c: dict, action: dict, now: float) -> list[str]:
+        """The arranged hand-off once its start happened, in one transaction, so it is whole or not at all and is never
+        done twice: the commitment fired (only from armed), its own watch released, a doorbell watch on the worker's
+        socket for the Conductor seat, and the started_for_you line in the digest, saying how the start is known."""
+        rule = self.rules.rules.get(c["rule"])
+        target, author = f"[ap:{c['socket']}]", c.get("author_socket") or c.get("after")
+        ev = action.get("evidence") or {}
+        adopted = ev.get("adopted")
+        how = "" if not adopted else (f" ({adopted} was already on its socket: adopted, never a second start)"
+                                      if ev.get("why") else f" (its start's reply was lost; {adopted} on its socket "
+                                                            "confirms the start)")
+        with self.store.write("sb"):
+            current = commitments.get(self.store, c["id"])
+            if not current or current["state"] != "armed":
+                return []
+            commitments.change(self.store, c["id"], "fired", reason=f"adopted {adopted}" if adopted else "started",
+                               now=now)
+            self._release(c, now)
+            watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
+                             mode="deliver", by=c["label"], rule="doorbell", now=now)
+            digest.add(self.store, c["program"], self.rules.text(
+                rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=author, target=target,
+                agent=c.get("agent"), commitment=c["label"]) + how, now=now)
+        return [f"{c['label']}: started {target} on {c.get('agent')}; its Conductor is told at its next message"]
+
+    def _settled_starts(self, now: float) -> list[str]:
+        """Each armed commitment whose start already has its outcome (a reply lost, a crash: settled since by the
+        socket's sessions) is finished here by the one owner, _start_outcome, exactly as its own pass would have."""
+        said = []
+        for c in commitments.live(self.store):
+            if c["state"] != "armed":
+                continue
+            row = actions.start_of(self.store, c["id"])
+            if row is not None and row["state"] not in ("intended", "would"):
+                said += self._start_outcome(c, row, row.get("event"), now)
+        return said
 
     def _not_started(self, c: dict, state: str, reason: str, text: str, cause: dict, now: float, *,
               wake: bool = True) -> list[str]:
@@ -514,7 +600,7 @@ class Switchboard:
     #   id=engine-sb@conductor_gone,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Rule conductor_gone (spec VXED27 §12, §17, §20): a turn end or Meta's conductor.gone in a program with no live Conductor (no_live_conductor: the index, then a fresh read; open work; never on UNKNOWN) tells the Manager on duty once per gone tenure (text nobody_home with the cause, what is in flight and the command that seats one, classed by the delivery table) and holds the landing as digest rows for the next Conductor's first message (While nobody was here:). Never stopped by the off switch.,
+    #   comment=Rule conductor_gone (spec VXED27 §12, §17, §20): a turn end or Meta's conductor.gone in a program with no live Conductor (no_live_conductor: the index, then a fresh read; open work; never on UNKNOWN) tells the Manager on duty once per gone tenure (text nobody_home with the cause, what is in flight and the command that seats one, through _alert: classed by the delivery table for seat.gone and the program, at once for a program Dan waits on or a critical one) and holds the landing as digest rows for the next Conductor's first message (While nobody was here:). Never stopped by the off switch.,
     # ]
     def _conductor_gone(self, rule, e: dict, now: float, world: dict) -> list[str]:
         program = e.get("program")
@@ -542,16 +628,26 @@ class Switchboard:
         text = self.rules.text(rule.text, what=what, program=program, cause=cause_, flight=flight,
                                command=f'oc.sh launch "{program}" --resume --model ‹provider/model›')   # [ap:2QSGA4] 3:
         # oc_launch has no default model, so the Manager fills the model in
+        got = self._alert(row, text, kind="seat.gone", program=program, reply=None, now=now, world=world)
+        return [f"{program}: nobody home ({cause_}): the Manager on duty told ({got.get('delivery')}); held: {what}"]
+
+    # @beacon[
+    #   id=engine-sb@alert,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=The Switchboard's alerts to the Manager on duty (conductor_gone's nobody_home, the context watchdog's second firing), through the delivery table's own ingress, the way a watch's ring goes (oc_inbox_agent.alert): classed for its event kind and program (a death of a program Dan waits on or a critical one at once, else the table's class), admitted and held for the primary, who is resolved when the batch is sent; the action finished with the item and its class, or failed with the error. Never the literal manager address to Seats' deliver, which takes no unclassed message.,
+    # ]
+    def _alert(self, row: dict, text: str, *, kind: str, program: str, reply: str | None, now: float,
+               world: dict) -> dict:
         try:
-            got = self.seats.deliver("manager", text, label=LABEL, key=row["key"], sender=LABEL, kind="seat.gone")
-            receipt = {"state": got.state, "session": got.session, "class": getattr(got, "cls", None)}
-            actions.finish(self.store, row, "failed" if got.state in ("refused", "uncertain") else "done",
-                           receipt=receipt, now=now)
-        except Exception as error:  # noqa: BLE001 — recorded; the Manager learns of it through the next ring
+            got = (world.get("alert") or _alert)(text, kind=kind, program=program, sender=LABEL, reply=reply, now=now)
+        except Exception as error:  # noqa: BLE001 — recorded; the pass's error says it
             actions.finish(self.store, row, "failed", evidence={"error": f"{type(error).__name__}: {error}"[:300]},
                            now=now)
             raise
-        return [f"{program}: nobody home ({cause_}): the Manager on duty told; held: {what}"]
+        actions.finish(self.store, row, "done", receipt={"class": got.get("delivery"), "item": got.get("n"),
+                                                         "to": got.get("to")}, now=now)
+        return got
 
     def _landing(self, e: dict) -> tuple[str, str | None]:
         """What the event brought, and the line held for the next Conductor (a landing, or a turn end)."""
@@ -569,12 +665,18 @@ class Switchboard:
             return what, what
         return f"its Conductor {e.get('session')} is gone", None
 
-    def _wake(self, owner: str, text: str, *, event, program, commitment=None, rule=None, now=None) -> dict | None:
+    def _wake(self, owner: str, text: str, *, event, program, commitment=None, rule=None, now=None,
+              session: str | None = None, again: bool = False) -> dict | None:
+        """One wake of ``owner`` (resolved now, unless ``session`` already is it), once per cause; ``again``: a wake of
+        this cause that was refused before admission (nothing sent) is tried again under the same key (a held
+        landing). → its finished action, or None when this cause was already acted on."""
         row = actions.intend(self.store, "wake", event=event, commitment=commitment, rule=rule, program=program,
                              target=owner, now=now)
+        if row is None and again:
+            row = actions.reopen(self.store, "wake", event=event, commitment=commitment, rule=rule, now=now)
         if row is None:
             return None
-        session = self._resolve(owner)
+        session = session or self._resolve(owner)
         if not session:
             return actions.finish(self.store, row, "failed", evidence={"why": f"{owner} resolves to nobody"}, now=now)
         text, taken = self.digest.attach(session, text, program=program)
@@ -657,10 +759,10 @@ class Switchboard:
                 return []
             told = (f"{text} — told to the Manager on duty: {sid}, the Conductor of {program}, was told five minutes "
                     f"ago and has begun no hand-off")
-            got = self.seats.deliver("manager", told, label=LABEL, key=row["key"], sender=LABEL, kind="seat.stalled")
-            actions.finish(self.store, row, "failed" if got.state in ("refused", "uncertain") else "done",
-                           receipt={"state": got.state, "session": got.session}, now=now)
-            return [f"{program}: {rule.name} told the Manager on duty (the second firing for {sid})"]
+            got = self._alert(row, told, kind="seat.stalled", program=program, reply=f"program:{program}", now=now,
+                              world=world)
+            return [f"{program}: {rule.name} told the Manager on duty (the second firing for {sid}; "
+                    f"{got.get('delivery')})"]
         return []
 
     def _hang_check(self, now: float, world: dict) -> list[str]:
@@ -737,9 +839,12 @@ class Switchboard:
             return None
 
     def _open_work(self, program: str) -> bool:
+        """Work that waits on a program's Conductor: a live commitment, or a live watch other than the Manager on duty's
+        own watch on that Conductor (unit 1's, registered at every start: the Conductor's own stop is that watch's to
+        ring, and a program whose Conductor finished owes nobody a successor)."""
         c = _core(program)
         return bool(commitments.live(self.store, program)) or any(
-            c and _core(w.get("program")) == c for w in watches.live(self.store))
+            c and _core(w.get("program")) == c and not watches.on_duty(w) for w in watches.live(self.store))
 
     def _fingerprint(self, socket: str) -> str | None:
         import hashlib
@@ -815,6 +920,17 @@ def owned_watches(session: str | None, *, store: Store | None = None, meta=None)
                 store.close()
     except Exception:  # noqa: BLE001 — unreadable: nothing is hidden behind a watch nobody can confirm
         return 0
+
+
+def _why(action: dict | None) -> str:
+    receipt = (action or {}).get("receipt") or {}
+    return " ".join(str(receipt.get("detail") or "").split())[:160] or "no detail"
+
+
+def _alert(text: str, **kw) -> dict:
+    """The world's alert to the Manager on duty: the inbox's ingress for a structured message (oc_inbox_agent.alert)."""
+    import oc_inbox_agent
+    return oc_inbox_agent.alert(text, **kw)
 
 
 def _waits_on(w: dict, e: dict) -> bool:

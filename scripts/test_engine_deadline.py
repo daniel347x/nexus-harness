@@ -371,7 +371,8 @@ def test_a_relay_that_could_not_reach_workflowy_leaves_the_batch_for_the_next_pa
     n = a_sent_batch(s, body)
     advance(s, at, reader=answered("B0001.1 → [ap:PROG01]: Run it."))
     with I.pass_deadline(I.PassDeadline(DEADLINE)):
-        assert advance(s, at + 1, relay=unrecorded) == "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open"
+        assert advance(s, at + 1, relay=unrecorded) == ("B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open, "
+                                                        "1 delivered with no record (record debt)")
     assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "relayed"   # never relayed a second time
 
 

@@ -18,8 +18,11 @@ A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → 
 
 Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
 the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
-``replied`` never send it again. A relay that could not reach Workflowy under the keeper's deadline sent nothing and
-leaves the batch ``replied``, settled again next pass; one that went out and could only not be recorded counts as sent. Every window the batch opens (items found waiting without one, carried over, or
+``replied`` never send it again. A relay that went out counts as sent whatever became of its record (a failed record is
+record debt, kept visible); one that sent nothing frees its key, and one that met the keeper's Workflowy deadline
+leaves the batch ``replied``, settled again next pass; one whose outcome is unknown keeps the exact message id it was
+handed over as, reconciled by that id and never sent again. Every window the batch opens (items found waiting
+without one, carried over, or
 unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
@@ -37,7 +40,7 @@ import time
 from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
 
 from . import policy, queue
-from .address import Unheld
+from .address import Unheld, elsewhere
 from .clock import RETRY_AFTER
 
 DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
@@ -246,7 +249,10 @@ def _send(seats, role, batch, *, now, primary, log, **_) -> str | None:
     found = found or seats.holder("primary")
     if found is None:
         return f"{batch['id']} waits: no primary has been adopted"
-    receipt = seats.door.send(found.session, batch["text"], key=f"batch:{batch['id']}",
+    key = f"batch:{batch['id']}"
+    if elsewhere(seats.door, key, found.session) is not None:   # it reached an earlier primary before this batch could
+        key = f"{key}@{found.number}"                            # say so: the primary now is sent its own copy
+    receipt = seats.door.send(found.session, batch["text"], key=key,
                               label=batch.get("sender") or "Inbox", when="now" if batch.get("urgent") else "idle")
     if receipt.state == "refused":
         with queue.edit(seats.store, role) as doc:
@@ -355,15 +361,24 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
         (publisher or _publish)()
     except Exception:  # noqa: BLE001 — the Workflowy copy of the log is best effort
         pass
+    unconfirmed = sum(1 for e in sent if e.get("sent") == "unknown")
+    debt = sum(1 for e in sent if e.get("record_debt"))
     return (f"{batch['id']} settled: {len(sent)} sent, {len(noted)} noted, {len(failed)} failed, "
-            f"{len(left)} still open" + (" (held by the primary)" if hold_all else ""))
+            f"{len(left)} still open"
+            + (f", {unconfirmed} handed over unconfirmed (never resent)" if unconfirmed else "")
+            + (f", {debt} delivered with no record (record debt)" if debt else "")
+            + (" (held by the primary)" if hold_all else ""))
 
 
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
-    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A relay that met the
-    keeper's deadline: delivered with only its record missing, it counts as sent; else nothing went out, and it raises
-    WorkflowyUnreachable so the batch is settled again next pass."""
+    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. The relay's own
+    receipt boundary says what became of it (``_sent``; oc_steer's dispatch and delivery hooks): sent counts as sent
+    whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
+    again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
+    WorkflowyUnreachable so the batch is settled again next pass); unknown keeps the exact message id oc_steer bound
+    before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
+    never sent again. The entry's ``sent`` says which."""
     target = line["target"]
     entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
              **({"adds": line["adds"]} if line.get("adds") else {})}
@@ -382,34 +397,79 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
             return {**entry, "rc": 1, "output": str(why)}
         ok = got.state in ("delivered", "pending")
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
+                "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
     program, sid = reply_target(item) if item else (None, None)
     sid = sid if program and ap_core(program) == ap_core(target) else None
+    before = _relayed(seats, key)
+    if before is not None:   # an earlier attempt of this very line: what it came to, never a second send
+        return {**entry, "sid": sid, **before}
+    seen: dict = {}
+
+    def dispatched(info: dict) -> None:   # oc_steer binds the exact native message before its first possible write
+        seen["dispatched"] = info
+        with seats.store.once(key) as act:
+            act.intend({"session": info.get("conversation"), "backend": info.get("backend"),
+                        "message_id": info.get("message_id"), "target": target, "text": line["text"]})
+
+    mark = pass_mark()
+    rc, out = (relay or _relay)(target=target, sid=sid, text=line["text"], kind=line["kind"],
+                                under=line.get("under"), number=batch.get("number"), via=via,
+                                adds=line.get("adds"), on_dispatch=dispatched,
+                                on_delivered=lambda info: seen.setdefault("delivered", info))
+    out = out or ""
+    sent = _sent(rc, out, seen)
+    native = {k: (seen.get("dispatched") or {}).get(k) for k in ("conversation", "message_id")}
     with seats.store.once(key) as act:
-        if act.outcome is not None:
-            return {**entry, "rc": 0, "sid": sid, "output": "relayed before"}
-        if act.intent is not None:
-            return {**entry, "rc": 1, "sid": sid, "output": "a relay of this line began and its outcome is unknown: "
-                                                           "never sent again"}
-        act.intend({"target": target, "text": line["text"]})
-        mark = pass_mark()
-        rc, out = (relay or _relay)(target=target, sid=sid, text=line["text"], kind=line["kind"],
-                                    under=line.get("under"), number=batch.get("number"), via=via,
-                                    adds=line.get("adds"))
-        unreachable = rc != 0 and missed_since(mark)   # a Workflowy read or write of the relay met the pass's deadline
-        if unreachable and DELIVERED in (out or ""):   # delivered; only its record could not be written
-            act.done("sent", {"rc": rc, "record": "not written: Workflowy unreachable"})
-            rc = 0
-        elif unreachable:   # nothing was delivered: the batch is settled again next pass, never this line dropped
-            act.release()
-            raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles next pass",
-                                       what=f"relay to {target}")
-        elif rc == 0:
-            act.done("sent", {"rc": rc})
-        else:
-            act.release()   # nothing was sent: the item rides the next batch
-    return {**entry, "sid": sid, "rc": rc, **({"output": out[-1500:].strip()} if rc else {}),
-            "record": _record_handle(out)}
+        if sent == "not sent":
+            if act.intent is not None and act.outcome is None:
+                act.release()   # bound, then refused before anything was written: nothing went out
+            if missed_since(mark):   # it met the keeper's Workflowy deadline: the batch settles again next pass
+                raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles "
+                                           "next pass", what=f"relay to {target}")
+            return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
+        if act.intent is None:   # a relay that reported its send without binding its message id first
+            act.intend({"target": target, "text": line["text"]})
+        if sent == "sent" and act.outcome is None:
+            act.done("sent", {"rc": rc, "record": _record_handle(out) or ("failed" if rc else None), **native})
+    got = {**entry, "sid": sid, "rc": 0, "sent": sent, "record": _record_handle(out), **native}
+    if sent == "unknown":   # handed over and never confirmed: its intent keeps the exact id the keeper reconciles
+        got["output"] = (f"handed over as {native.get('message_id')} and never confirmed: reconciled by that id, "
+                         "never sent again")
+    elif rc:   # delivered, and only its record failed: record debt, kept visible, never a reason to send it again
+        got["record_debt"] = out[-600:].strip()
+    return got
+
+
+def _sent(rc: int, out: str, seen: dict) -> str:
+    """What became of one relay's send, read at oc_steer's own receipt boundary: ``sent`` (its delivery hook fired, it
+    exited 0, or it said the steer WAS delivered and only its record failed), ``not sent`` (it bound no message before
+    its first possible write, or said NOT SENT: nothing was handed over) or ``unknown`` (it bound an exact message id,
+    and neither a delivery nor a refusal followed)."""
+    if seen.get("delivered") or rc == 0 or DELIVERED in out:
+        return "sent"
+    if not seen.get("dispatched") or "NOT SENT" in out:
+        return "not sent"
+    return "unknown"
+
+
+def _relayed(seats, key: str) -> dict | None:
+    """What an earlier attempt of this line came to, from its once key, never sent again: sent (rc 0), unknown (its
+    exact message id is read through the Door's receipt first: delivered or pending now is sent; still unconfirmed
+    stays unknown, settled and never resent), or None when no attempt holds the key."""
+    with seats.store.once(key) as act:
+        intent, outcome, evidence = act.intent, act.outcome, act.evidence or {}
+    if intent is None:
+        return None
+    if outcome is None and intent.get("message_id"):
+        seats.door.receipt(key)   # the session's own record of that exact id settles it, when it shows it
+        with seats.store.once(key) as act:
+            outcome, evidence = act.outcome, act.evidence or {}
+    if outcome in ("sent", "delivered", "pending"):
+        return {"rc": 0, "sent": "sent", "output": "relayed before", "record": evidence.get("record")}
+    return {"rc": 0, "sent": "unknown", "output": (
+        f"handed over as {intent['message_id']} and never confirmed: reconciled by that id, never sent again"
+        if intent.get("message_id") else "a relay of this line began and its outcome is unknown: never sent again")}
 
 
 # ---------------------------------------------------------------------------------------------- the world

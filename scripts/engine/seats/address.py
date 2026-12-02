@@ -12,7 +12,11 @@ Forms ``resolve`` reads:
 
 ``deliver(address, text, label=…, key=…)`` sends to a role's holder through the Door, once per key, records the
 delivery in ``seats_deliveries``, and never delivers to a retired holder: if the role changes hands while the send is
-in flight, the new holder is sent the same message (the retired one's verbs are refused, so its copy is inert).
+in flight, the new holder is sent the same message (the retired one's verbs are refused, so its copy is inert). A key
+whose message already reached another session (``elsewhere``: an earlier attempt sent it to a predecessor, then the
+caller stopped before recording that, and the role changed hands) keeps that one message, reconciled by its exact id
+and never sent again; the holder now is sent the same message once under its own key, and the delivery names the
+session actually reached.
 """
 from __future__ import annotations
 
@@ -138,8 +142,9 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
     ``Unheld`` when nobody holds the role, ``ValueError`` for an address that is not a role's."""
     if str(address or "").strip().lower() == MANAGER:   # classed by the delivery table where it enters, never here
         raise ValueError("a message to the Manager on duty takes its class from the delivery table (engine.seats.policy) "
-                         "where it enters: oc_steer.run_manager (a notice), oc_inbox_agent.ring (a watch's ring) and "
-                         "hold (the inbox's disposition); resolve('manager') names the holder")
+                         "where it enters: oc_steer.run_manager (a notice), oc_inbox_agent.ring (a watch's ring), "
+                         "oc_inbox_agent.alert (the engine's own alert) and hold (the inbox's disposition); "
+                         "resolve('manager') names the holder")
     resolved = resolve(seats, address)
     if resolved.kind != "role":
         raise ValueError(f"{address!r} is not a standing role's address (a program or socket is relayed by oc_steer)")
@@ -149,8 +154,14 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
     key = key or f"deliver:{uuid.uuid4()}"
     at = time.time() if now is None else now
     row = _record(seats.store, key, resolved, sender, kind, text, at)
-    receipt = seats.door.send(resolved.holder.session, text, key=key, label=label, when=when)
     session, detail = resolved.holder.session, resolved.redirect or ""
+    send_key, earlier = key, elsewhere(seats.door, key, session)
+    if earlier is not None:   # an earlier attempt reached a predecessor: that copy stays its one message, and the
+        send_key = f"{key}@{resolved.holder.number}"   # holder now is sent the same message under its own key
+        detail = (detail + " " if detail else "") + (f"an earlier send of it reached {earlier.session} "
+                                                     f"({earlier.state}) before the {resolved.role} changed hands: "
+                                                     f"sent to {resolved.holder.title}")
+    receipt = seats.door.send(session, text, key=send_key, label=label, when=when)
     after = seats.holder(resolved.role)
     if (receipt.state in ("delivered", "pending") and after is not None and after.number != resolved.holder.number):
         # the role changed hands while the message was in flight: the retired holder's copy is inert (its verbs
@@ -162,6 +173,16 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
         resolved = Resolved(resolved.address, "role", resolved.role, after, resolved.named)
     _outcome(seats.store, row, receipt.state, session, resolved.holder, f"{detail} {receipt.detail}".strip())
     return Delivery(resolved, receipt, session, row, detail)
+
+
+def elsewhere(door, key: str, session: str):
+    """The receipt of ``key``'s message when it went to another session than ``session``, else None (never sent, or
+    sent to ``session`` itself). The Door keeps one message per key to one session, so a role's message whose earlier
+    attempt reached a predecessor (and whose caller stopped before it could record that) is never taken for a send to
+    the holder now: that copy is reconciled by its exact id (``door.receipt``), never sent again, and the caller sends
+    the holder now its own copy under its own key (``deliver``, ``clock.wake``, the batch's send)."""
+    earlier = door.receipt(key)
+    return earlier if earlier is not None and earlier.session and earlier.session != session else None
 
 
 def deliveries(store, key: str) -> list[dict]:

@@ -501,3 +501,67 @@ def test_the_inbox_answers_an_allocator_item_to_the_allocator_role_never_to_a_pa
                               send=lambda argv: (sent.append(argv), (0, ""))[1])
     assert rc == 0 and sent[0][:3] == ["--manager", "allocator", "--asks"]
     assert oc_inbox_agent.load(tmp_path)["items"][str(n)]["state"] == "answered"
+
+
+# ------------------------------------------------------------------ W2 ([ap:RZ9HAO]): a crash after the Door's outcome
+
+class Interrupted(BaseException):
+    """The keeper stopping right after the Door recorded its outcome, before the caller's own checkpoint."""
+
+
+class LostReply(FakeBackend):
+    """Takes the next message's id and then loses the reply: nothing is admitted and nothing can be looked up, so the
+    Door keeps the intent with no outcome (still pending), as after a host that went away mid-send."""
+
+    def __init__(self):
+        super().__init__()
+        self.lose = 0
+
+    def send(self, session, message, *, message_id, stamp, when):
+        if self.lose:
+            self.lose -= 1
+            raise TimeoutError("the reply was lost")
+        return super().send(session, message, message_id=message_id, stamp=stamp, when=when)
+
+
+def interrupted_after_the_door(s):
+    """Seats whose next Door.send records its outcome and then the process stops (W2's boundary)."""
+    from unittest.mock import patch
+    original = s.door.send
+
+    def stop(*args, **kwargs):
+        original(*args, **kwargs)
+        raise Interrupted()
+    return patch.object(s.door, "send", side_effect=stop)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "still pending"])
+def test_a_role_delivery_interrupted_after_the_doors_outcome_reaches_the_new_holder_once_never_on_an_old_receipt(
+        outcome):
+    from engine.seats import address
+    store = Store.memory()
+    backend = LostReply()
+    s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    s.hand_over("allocator", to=A, tell=False)
+    backend.lose = 0 if outcome == "completed" else 1                # still pending: the Door keeps its intent
+    with interrupted_after_the_door(s), pytest.raises(Interrupted):
+        s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
+    assert [m["session"] for m in backend.sent] == ([A] if outcome == "completed" else [])
+    s.hand_over("allocator", to=B, tell=False)
+    got = s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
+    reached = [m["session"] for m in backend.sent]
+    assert reached == ([A, B] if outcome == "completed" else [B])  # A's one message never resent; B its own, once
+    assert (got.session, got.receipt.session, got.state) == (B, B, "delivered")
+    assert "an earlier send of it reached" in got.detail and "before the allocator changed hands" in got.detail
+    assert address.deliveries(store, "reply")[-1]["session"] == B   # the evidence names the recipient reached
+    again = s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
+    assert [m["session"] for m in backend.sent] == reached and again.receipt.session == B   # a repeated retry: no more
+
+
+def test_a_stable_holder_retried_after_the_doors_outcome_is_never_sent_the_message_twice():
+    s, backend = wired()
+    s.hand_over("allocator", to=A, tell=False)
+    with interrupted_after_the_door(s), pytest.raises(Interrupted):
+        s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
+    got = s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
+    assert [m["session"] for m in backend.sent] == [A] and (got.session, got.receipt.session) == (A, A)

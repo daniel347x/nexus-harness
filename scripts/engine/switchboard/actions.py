@@ -86,6 +86,26 @@ def finish(store: Store, row: dict, state: str, *, receipt=None, evidence=None, 
     return {**row, "state": state, "done_at": now, "receipt": receipt, "evidence": evidence}
 
 
+def reopen(store: Store, kind: str, *, event, commitment=None, rule=None, now: float | None = None) -> dict | None:
+    """This cause's action again, only when its last attempt was refused (nothing was sent, and the Door freed its
+    key), so a held landing is tried again under the same key and the same cause → the row, intended again; None for
+    any other state (done, failed, intended, would: never a second act)."""
+    ensure(store)
+    key = key_of(kind, event, commitment, rule)
+    with store.write("sb") as tx:
+        changed = tx.execute("UPDATE sb_actions SET state='intended', intended_at=?, done_at=NULL WHERE key=? AND "
+                             "state='refused' AND would=0", (time.time() if now is None else now, key)).rowcount
+    return _view(store.read("SELECT * FROM sb_actions WHERE key=?", (key,))[0]) if changed else None
+
+
+def start_of(store: Store, commitment) -> dict | None:
+    """A commitment's newest start action that was acted on (never a would-have record), or None."""
+    ensure(store)
+    rows = store.read("SELECT * FROM sb_actions WHERE kind='start_seat' AND commitment=? AND would=0 "
+                      "ORDER BY id DESC LIMIT 1", (int(commitment),))
+    return _view(rows[0]) if rows else None
+
+
 def would(store: Store, kind: str, *, event, commitment=None, rule=None, program=None, target=None, why: str = "",
           now: float | None = None) -> dict | None:
     """Record what the Switchboard would have done, and do nothing (stage 1, P17)."""
@@ -111,10 +131,17 @@ def wake(store: Store, door, row: dict, session: str, text: str, *, label: str =
                                               "session": session, "detail": receipt.detail}, now=now)
 
 
-def _sessions_on(socket: str) -> list[str]:
-    """Every session ever on a socket, both backends (``oc_seat.socket_rows``' reading through Meta's socket)."""
+def _sessions_on(socket: str, *, proof: bool = False) -> list[str]:
+    """Every session ever on a socket, both backends (``oc_seat.socket_rows``' reading through Meta's socket).
+    ``proof``: none found while a backend could not be listed whole raises, since that is no proof nothing started."""
     from ..meta import Meta
-    return [s.id for s in Meta(Store.reader()).socket(socket).sessions]
+    from ..meta.views import unread
+    view = Meta(Store.reader()).socket(socket)
+    found = [s.id for s in view.sessions]
+    if proof and not found and unread(view.coverage):
+        raise LookupError(f"{socket}'s sessions could not be listed whole ({', '.join(unread(view.coverage))}): no "
+                          "proof that nothing started; settled when they can be read")
+    return found
 
 
 def _run_seat(argv: list[str], env: dict) -> tuple[int, str]:
@@ -155,9 +182,11 @@ def start_seat(store: Store, row: dict, commitment: dict, *, sessions_on=None, r
 
 
 def settle_start(store: Store, key: str, *, sessions_on=None, now: float | None = None) -> str:
-    """A start's intent with no outcome (a crash between intent and outcome): a session on its socket is adopted;
-    with none, the start is recorded failed, never made a second time (its Conductor is told by the failure)."""
-    sessions_on = sessions_on or _sessions_on
+    """A start's intent with no outcome (a crash between intent and outcome, or a lost reply): a session on its socket
+    is adopted; with none, the start is recorded failed, never made a second time; a socket whose sessions cannot be
+    listed whole settles nothing (it raises, and the intent waits). The Switchboard finishes the high-level hand-off
+    or the failure from this outcome (Switchboard._start_outcome: its Conductor is told by the failure)."""
+    sessions_on = sessions_on or (lambda socket: _sessions_on(socket, proof=True))
     with store.once(key) as act:
         if act.outcome is not None or act.intent is None:
             return f"{key}: {act.outcome or 'nothing intended'}"

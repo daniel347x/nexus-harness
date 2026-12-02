@@ -352,3 +352,130 @@ def test_an_item_the_inbox_never_disposed_of_is_carried_as_not_seen_by_the_inbox
     assert advance(s, late + 900) == "B0001 composed (1 item)"
     text = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
     assert "not seen by the inbox" in text
+
+
+# ------------------------------------------------------------------ W5 [ap:RZ9HAO]: a delivery and its record
+
+WORKER = "cc-0c0c0c0c-0000-4000-8000-00000000000c"
+LINE = "B0001.1 → [ap:PROG01]: Run the check and report."
+RECORD_FAILED = (f"✅ acknowledged\n❌ --record failed: the daemon answered an error  ({batch.DELIVERED}; reconcile "
+                 "the record, do not resend the steer)")
+
+
+class HookedRelay(Relay):
+    """A program relay that reports through oc_steer's own receipt hooks, as relay_send does: it binds the exact message
+    id before its first possible write (on_dispatch), the session admits it (``admit``: into the native backend's list,
+    where the Door's look finds it by that id), and, when it says so, its delivery (on_delivered)."""
+
+    def __init__(self, backend, *answers, admit=True, deliver=True, dispatch=True):
+        super().__init__(*answers)
+        self.backend, self.admit, self.deliver, self.dispatch = backend, admit, deliver, dispatch
+
+    def __call__(self, **line):
+        self.calls.append(line)
+        mid = f"msg-{len(self.calls)}"
+        if self.dispatch:
+            line["on_dispatch"]({"conversation": WORKER, "backend": "claude", "message_id": mid})
+        if self.admit:
+            self.backend.sent.append({"session": WORKER, "message": line["text"], "message_id": mid, "when": "now"})
+        if self.deliver:
+            line["on_delivered"]({"conversation": WORKER, "message_id": mid, "detail": "acknowledged"})
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+def replied(s):
+    """One program item, its batch sent and answered with one line → (its item number, the line's once key)."""
+    import hashlib
+    n = a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "Run the check"})
+    assert advance(s, T0 + 902, reader=answered(LINE)) == "B0001 answered: 1 line"
+    return n, f"batch:B0001:1:{hashlib.sha1('Run the check and report.'.encode('utf-8')).hexdigest()[:12]}"
+
+
+def again(s, key, relay):
+    """The same line relayed again (a later pass, or the primary answering it once more): its once key decides."""
+    return batch._relay_one(s, {"id": "B0001", "number": "341"}, {"item": 1, "target": PROGRAM, "kind": "writes",
+                                                                  "text": "Run the check and report."},
+                            {}, key=key, via="Inbox-001", relay=relay)
+
+
+def to_worker(backend):
+    return [m for m in backend.sent if m["session"] == WORKER]
+
+
+def test_a_delivered_relay_whose_record_failed_is_settled_sent_once_and_its_record_debt_stays_visible():
+    s, backend = seated()
+    n, key = replied(s)
+    relay = HookedRelay(backend, (1, RECORD_FAILED))                  # no keeper deadline was missed
+    assert advance(s, T0 + 903, relay=relay) == ("B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open, "
+                                                 "1 delivered with no record (record debt)")
+    doc = queue.read(s.store, "inbox")
+    entry, = doc["batches"]["B0001"]["relays"].values()
+    assert (entry["sent"], entry["rc"], entry["message_id"]) == ("sent", 0, "msg-1")
+    assert "--record failed" in entry["record_debt"] and doc["items"][str(n)]["state"] == "relayed"
+    with s.store.once(key) as act:
+        assert (act.outcome, act.evidence["record"], act.evidence["message_id"]) == ("sent", "failed", "msg-1")
+    for at in (T0 + 904, T0 + 905):                                  # later passes
+        advance(s, at, relay=relay)
+    assert again(s, key, relay)["sent"] == "sent"                     # a repeat of the same line
+    assert len(relay.calls) == 1 and len(to_worker(backend)) == 1    # one native message
+
+
+@pytest.mark.parametrize("bound", [False, True], ids=["refused before binding", "bound, then refused"])
+def test_a_relay_that_sent_nothing_frees_its_key_and_the_item_rides_the_next_batch(bound):
+    s, backend = seated()
+    n, key = replied(s)
+    refused = HookedRelay(backend, (1, "NOT SENT: it began a new turn just before the send. Nothing was delivered."),
+                          admit=False, deliver=False, dispatch=bound)
+    assert advance(s, T0 + 903, relay=refused) == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open"
+    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
+    assert (entry["sent"], entry["rc"]) == ("not sent", 1) and queue.read(s.store, "inbox")["items"][str(n)][
+        "state"] == "held"
+    with s.store.once(key) as act:
+        assert act.intent is None                                     # free: nothing went out
+    assert again(s, key, HookedRelay(backend, (0, "✅ acknowledged")))["sent"] == "sent"
+    assert len(to_worker(backend)) == 1
+
+
+def test_a_relay_whose_outcome_is_unknown_keeps_its_exact_message_id_and_is_reconciled_by_it_never_sent_again():
+    s, backend = seated()
+    n, key = replied(s)
+    lost = HookedRelay(backend, (1, "❌ the host's reply was lost\nNOT confirmed. Inspect `oc.sh seat info` before "
+                                    "retrying; do not send twice blindly."), admit=False, deliver=False)
+    assert advance(s, T0 + 903, relay=lost).startswith("B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open, "
+                                                       "1 handed over unconfirmed (never resent)")
+    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
+    assert (entry["sent"], entry["message_id"]) == ("unknown", "msg-1") and "never sent again" in entry["output"]
+    with s.store.once(key) as act:                                    # the exact native identity, kept for the keeper
+        assert (act.outcome, act.intent["session"], act.intent["message_id"]) == (None, WORKER, "msg-1")
+    assert again(s, key, lost)["sent"] == "unknown" and len(lost.calls) == 1   # still unconfirmed: never resent
+    backend.sent.append({"session": WORKER, "message": "Run the check and report.", "message_id": "msg-1",
+                         "when": "now"})                              # the session's own record now shows that id
+    assert s.door.settle(key, gone=lambda session: False).state == "delivered"   # the keeper's step 1, by that id
+    assert again(s, key, lost)["sent"] == "sent" and len(lost.calls) == 1
+    assert len(to_worker(backend)) == 1
+
+
+def test_relay_send_passes_oc_steers_own_receipt_hooks_through_and_a_plain_steer_has_none():
+    import argparse
+    import oc_inbox_agent
+    import oc_steer
+    seen = []
+
+    def fake_steer(argv, *, relay=None, on_dispatch=None, on_delivered=None, **_):
+        seen.append((on_dispatch, on_delivered))
+        return 0, ""
+    mark = (lambda info: None, lambda info: None)
+    real, oc_inbox_agent.steer = oc_inbox_agent.steer, fake_steer
+    try:
+        oc_inbox_agent.relay_send(target=PROGRAM, sid=None, text="x", kind="writes", under=None, number="341",
+                                  via="Inbox-001", on_dispatch=mark[0], on_delivered=mark[1])
+    finally:
+        oc_inbox_agent.steer = real
+    assert seen == [mark]
+    assert oc_steer.program_hooks(argparse.Namespace()) is None
+    hooks = oc_steer.program_hooks(argparse.Namespace(on_dispatch=mark[0], on_delivered=None))
+    bound = []
+    hooks["on_dispatch"] = bound.append
+    got = oc_steer.dispatch_hook(hooks, WORKER, "claude")
+    assert list(got) == ["message_uuid"] and bound[0]["message_id"] == got["message_uuid"]
+    assert bound[0]["conversation"] == WORKER and bound[0]["backend"] == "claude"

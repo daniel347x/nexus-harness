@@ -942,6 +942,14 @@ def delivered_hook(manager: dict | None, conversation: str, message_id: str | No
         print(f"⚠️  delivered, but its delivery hook failed ({type(e).__name__}: {str(e)[:160]}); not resent")
 
 
+def program_hooks(args: argparse.Namespace) -> dict | None:
+    """A program steer's own exact-receipt hooks, from code only (the inbox's relay of a primary's answer line:
+    oc_inbox_agent.relay_send sets ``on_dispatch`` and ``on_delivered``), in the shape dispatch_hook and delivered_hook
+    read a Manager target's context; None when neither is set, so a steer from the command line is unchanged."""
+    hooks = {k: getattr(args, k, None) for k in ("on_dispatch", "on_delivered")}
+    return hooks if any(hooks.values()) else None
+
+
 def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict:
     """Automation may durably bind the exact native message before the first possible write."""
     hook = (manager or {}).get("on_dispatch")
@@ -1159,7 +1167,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             return 1
         try:
             receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp,
-                                  **dispatch_hook(manager, eid, "claude"))
+                                  **dispatch_hook(manager or program_hooks(args), eid, "claude"))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -1183,7 +1191,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "steer":
         try:
             receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
-                                      stamp=send_stamp, **dispatch_hook(manager, eid, "claude"))
+                                      stamp=send_stamp, **dispatch_hook(manager or program_hooks(args), eid, "claude"))
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
@@ -1209,7 +1217,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if take:   # the host holds it: delivered, or pending until its next step (never resent)
         take("delivered" if any(receipt.get(k) for k in ("delivered", "acknowledged", "completed")) else "pending",
              mid)
-    delivered_hook(manager, eid, mid, detail)
+    delivered_hook(manager or program_hooks(args), eid, mid, detail)
     if not manager:   # a Manager answers in its own chat: no doorbell on it
         print(oc_doorbell.seat_wake_line(eid, STEER_ARMS_NOTHING))
 
@@ -1912,7 +1920,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         return 0
 
     code, item = oc_prompt(sid, message, delivery=delivery, metadata={"stamp": steer_stamp(message, who)},
-                           **dispatch_hook(manager, sid, "opencode"))
+                           **dispatch_hook(manager or program_hooks(args), sid, "opencode"))
     mid = item.get("id") if isinstance(item, dict) else None
     print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:
@@ -1925,7 +1933,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         return 1
     if take:
         take(state, mid)                  # delivered or pending: the digest's lines are taken under this message
-    delivered_hook(manager, sid, mid, detail)
+    delivered_hook(manager or program_hooks(args), sid, mid, detail)
     if manager:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=None, is_worker=False,
                                       manager=manager) if args.record else 0

@@ -652,6 +652,33 @@ def pending_relay(receipt: str, text: str, *, program: str | None = None, recomm
 
 
 # @beacon[
+#   id=oc-inbox-agent@alert,
+#   slice_labels=opc-allocator-agent,opc-engine,
+#   kind=ast,
+#   comment=The engine's own alert to the Manager on duty (the Switchboard's nobody_home, its context watchdog's second firing), through the ingress a watch's ring uses: classed once by the delivery table for its event kind, sender and program (engine.seats.policy: a death of a program Dan waits on or a critical one at once, else the table's class), admitted with that class recorded and held by script (hold, wake=False): at once an urgent item the keeper's batch sends the primary on its next pass, batch the window, log only journalled and never sent. The primary is resolved when the batch is sent. → {n, to, delivery, why}.,
+# ]
+def alert(text: str, *, kind: str, program: str | None, sender: str, reply: str | None = None,
+          now: float | None = None, state_dir=None) -> dict:
+    """One structured alert from the engine to the Manager on duty, held like a ring (see the beacon)."""
+    from engine.seats import policy
+    now = time.time() if now is None else now
+    verdict = policy.classify(kind, sender=sender, program=program, store=seats().store)
+    summary = " ".join(str(text or "").split())
+    if verdict.cls == policy.LOG_ONLY:
+        log_event("logged", state_dir=state_dir, now=now, sender=sender, kinds=[kind], program=program,
+                  summary=summary[:300], why=verdict.why)
+        return {"n": None, "to": "log", "delivery": verdict.cls, "why": verdict.why}
+    holder = seats().holder(ROLE)
+    n = admit(session=holder.session if holder else "-", sender=sender, sender_kind="engine", program=program,
+              reply=reply, sid=None, verb="writes", under=None, text=text, now=now, state_dir=state_dir,
+              kinds=[kind], verdict=verdict)
+    arrived(n, now=now, state_dir=state_dir)
+    got = hold(n, summary, now=now, state_dir=state_dir, wake=False)
+    return {"n": n, "to": "the primary, at once" if got["urgent"] else "inbox", "delivery": got["delivery"],
+            "why": got["why"]}
+
+
+# @beacon[
 #   id=oc-inbox-agent@done,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
@@ -703,17 +730,19 @@ def reply(n: int, text: str, *, rules: bool = False, session: str | None = None,
 
 # ----------------------------------------------------------------------------- one steer, in this process
 
-def steer(argv: list[str], *, relay: dict | None = None, on_delivered=None, quiet: bool = True) -> tuple[int, str]:
+def steer(argv: list[str], *, relay: dict | None = None, on_delivered=None, on_dispatch=None,
+          quiet: bool = True) -> tuple[int, str]:
     """One `oc.sh steer` in this process, so the label and route come from oc_steer itself and the caller's identity
     is this session's own → (exit code, its printed output). `relay` (the primary's number, authority and this inbox's
-    title) and `on_delivered` (the delivered conversation and message id) are reachable from code only."""
+    title), `on_dispatch` (the exact native message bound before the first possible write: conversation, backend,
+    message id) and `on_delivered` (the delivered conversation and message id) are reachable from code only."""
     import oc_steer
     buf = io.StringIO()
     stream = buf if quiet else sys.stdout
     with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         try:
             ns = oc_steer.build_parser().parse_args(argv)
-            ns.relay, ns.on_delivered = relay, on_delivered
+            ns.relay, ns.on_delivered, ns.on_dispatch = relay, on_delivered, on_dispatch
             rc = asyncio.run(oc_steer.run(ns))
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 1
@@ -742,15 +771,19 @@ def wait_reply(conversation: str, message_id: str, *, deadline: float) -> tuple[
 
 
 def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str | None, number: str, via: str,
-               state_dir=None, adds: str | None = None) -> tuple[int, str]:
+               state_dir=None, adds: str | None = None, on_dispatch=None, on_delivered=None) -> tuple[int, str]:
     """One answer line to its program (or the asking worker), under the primary's own label: `Manager-Session-NNN
     writes:` / `rules, under [ap:X]:` / `Dan rules:`, its tail naming the inbox (`via Inbox-NNN`). `adds` (a `Dan rules`
-    line's `(adds)` lines) goes below his words in the same message, labelled as the primary's own reading."""
+    line's `(adds)` lines) goes below his words in the same message, labelled as the primary's own reading.
+    `on_dispatch` and `on_delivered` are oc_steer's exact-receipt hooks (the batch's: the message id bound before the
+    first possible write, then its delivery), so the caller tells sent, not sent and unknown apart without reading the
+    exit code, which a failed --record capture alone makes 1."""
     argv = [target, "--record", "--file", str(_tmp(state_dir, "relay", text))] + (["--sid", sid] if sid else [])
     argv += ["--asks"] if kind == "writes" else ["--rules"] + (["--under", under] if under else [])
     if adds and kind == "dan":
         argv += ["--adds-file", str(_tmp(state_dir, "adds", adds))]
-    return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under})
+    return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under},
+                 on_dispatch=on_dispatch, on_delivered=on_delivered)
 
 
 def _session_of(session: str | None) -> str | None:

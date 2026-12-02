@@ -178,3 +178,31 @@ def test_third_role_is_one_declaration_its_duty_woken_on_the_holder_now_and_list
     listed = json.loads(capsys.readouterr().out)["archivist"]
     assert listed["title"] == "Archivist-002" and listed["status"] in ("covering", "starting", "overdue")
     assert oc_managers.read_standing()["roles"]["archivist"]["title"] == "Archivist-002"
+
+
+# ------------------------------------------------------------------ W2 [ap:RZ9HAO]: a first wake, interrupted
+
+@pytest.mark.parametrize("outcome", ["completed", "still pending"])
+def test_a_first_wake_interrupted_after_the_doors_outcome_wakes_the_successor_never_marked_from_the_predecessors_key(
+        outcome):
+    from engine.door import Door
+    from engine.seats import Seats, load
+    from engine.store import Store
+    from test_engine_seats import Interrupted, LostReply, interrupted_after_the_door
+    store = Store.memory()
+    backend = LostReply()
+    s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    s.hand_over("allocator", to=A, now=T0 - 4000, tell=False)
+    clock.record_done(s.store, "allocator", "wake", next_at=T0, now=T0 - 3000)
+    duty = next(d for d in s.roles.role("allocator").duties if d.name == "wake")
+    backend.lose = 0 if outcome == "completed" else 1                # still pending: the Door keeps its intent
+    with interrupted_after_the_door(s), pytest.raises(Interrupted):  # the keeper stops before its duty row
+        clock.wake(s, "allocator", duty, now=T0)
+    s.hand_over("allocator", to=B, now=T0 + 1, tell=False)
+    clock.wake(s, "allocator", duty, now=T0 + 2)
+    woken = [m["session"] for m in backend.sent]
+    assert woken == ([A, B] if outcome == "completed" else [B])
+    row = clock.duty(s.store, "allocator", "wake")
+    assert (row["state"], row["woken_session"], row["detail"]["sent"]) == ("woken", B, f"allocator:wake:{int(T0)}@{B}")
+    clock.wake(s, "allocator", duty, now=T0 + 3)                     # the same due instance: never woken twice
+    assert [m["session"] for m in backend.sent] == woken
