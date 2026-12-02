@@ -442,3 +442,63 @@ def test_assignment_scalar_updates_and_additions_preserve_block_and_flow_comment
         assert replay.count(edit["search"]) == 1
         replay = B._apply_edit(replay, edit)
     assert replay == after
+
+
+def test_inventory_requests_the_explicit_uncapped_scry_and_completes_over_the_default_cap():
+    """The real caller must ask node.scry for the uncapped tree itself.
+
+    The daemon caps node.scry at 1000 nodes when size_limit is omitted and marks
+    the terrain truncated_by_max_nodes, so a program over the cap is refused by
+    inventory_from_scry. BookkeepingRuntime.inventory therefore supplies
+    size_limit: 0 explicitly, keeping allow_anchor_dock and include_archives.
+    """
+    from types import SimpleNamespace
+    total = 1201
+    calls = []
+
+    def scry_reply(size_limit_is_zero):
+        children = [{"id": f"n{index}", "parent_id": "root", "name": f"n{index} · node",
+                     "note": f"Note {index}.", "children": [], "children_status": "complete"}
+                    for index in range(1, total)]
+        root = {"id": "root", "name": "Program", "note": "The root note."}
+        status = "complete"
+        if not size_limit_is_zero:
+            # The daemon's omitted-size_limit default cap: returned terrain is truncated.
+            children = children[:1000]
+            for node in children:
+                node["children_status"] = "truncated_by_max_nodes"
+            root["children_status"] = "truncated_by_max_nodes"
+            status = "truncated_by_max_nodes"
+        return json.dumps({"root": root, "children": children, "node_count": total,
+                           "export_root_children_status": status})
+
+    async def scry(family, verb, params):
+        assert (family, verb) == ("node", "scry")
+        calls.append((family, verb, copy.deepcopy(params)))
+        return scry_reply(params.get("size_limit") == 0)
+
+    runtime = B.BookkeepingRuntime(SimpleNamespace(call=scry))
+    inventory = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
+                                       "include_archives": True, "size_limit": 0})]
+    assert inventory["root"] == "root"
+    assert len(inventory["nodes"]) == total
+    assert inventory["nodes"][-1]["note"] == f"Note {total - 1}."
+
+
+def test_inventory_still_refuses_terrain_the_daemon_reports_truncated():
+    """The explicit no-cap request never turns truncated terrain into a complete tree."""
+    from types import SimpleNamespace
+    from oc_archive_inventory import InventoryIncomplete
+
+    async def scry(family, verb, params):
+        assert params.get("size_limit") == 0
+        return {"root": {"id": "root", "name": "Program", "note": "The root note.",
+                         "children_status": "truncated_by_max_nodes"},
+                "children": [{"id": "child", "parent_id": "root", "name": "Record",
+                              "note": "The whole record.", "children": [],
+                              "children_status": "truncated_by_max_nodes"}],
+                "node_count": 2, "export_root_children_status": "truncated_by_max_nodes"}
+
+    with pytest.raises(InventoryIncomplete, match="children_status='truncated_by_max_nodes'"):
+        asyncio.run(B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))

@@ -4165,10 +4165,10 @@ class BookkeepingRuntime:
         self.launcher = str(Path(__file__).with_name("oc.sh"))
 
     async def inventory(self, program):
-        """Read the complete archive-inclusive tree; surface daemon refusals before projection."""
+        """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and surface daemon refusals before projection."""
         from oc_archive_inventory import inventory_from_scry
         value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
-                                                        "include_archives": True}))
+                                                        "include_archives": True, "size_limit": 0}))
         if value.get("success") is False or value.get("error"):
             error = value.get("error") or {}
             code = error.get("code", "inventory_unreadable") if isinstance(error, dict) else "inventory_unreadable"

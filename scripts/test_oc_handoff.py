@@ -227,7 +227,7 @@ def test_runtime_inventory_requests_complete_archive_inclusive_scry():
     runtime = B.BookkeepingRuntime(SimpleNamespace(call=scry))
     inventory = asyncio.run(runtime.inventory("[ap:PROG]"))
     assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
-                                     "include_archives": True})]
+                                     "include_archives": True, "size_limit": 0})]
     assert inventory["root"] == "root"
     assert [row["id"] for row in inventory["nodes"]] == ["root", "child"]
     assert inventory["nodes"][1]["note"] == "The whole record."
