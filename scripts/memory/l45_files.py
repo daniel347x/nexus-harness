@@ -24,7 +24,8 @@ def verified_quote(db, text, ref):
     """The named L1 turn must still hold the exact quotation and its class."""
     source = db.chunk_by_ref(ref) if ref else None
     return bool(source and source["level"] == 1 and source["class"] in ("said", "relayed")
-                and quote.check(text, db.doc_text(ref)))
+                and quote.check(text, db.doc_text(ref))
+                and quote.find(db, text, source_ref=ref).found)
 
 
 def replace_document(db, built):

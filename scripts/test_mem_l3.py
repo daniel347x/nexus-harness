@@ -192,8 +192,9 @@ def test_export_card_frontmatter_keeps_colons_and_literal_title_text(tmp_path):
             "\nkind: full\ncreated: 2026-12-01\nnode: fixture\n---\n\n## Purpose\n\nThe card's purpose.")
     commit(repo, {path: text})
     assert l3.ingest(args(db), config(repo), wf=FakeWF([]))["documents"] == 1
-    doc = db.execute("SELECT title,kind FROM docs").fetchone()
-    assert tuple(doc) == (title, "card")
+    doc = db.execute("SELECT title,kind,event_ts FROM docs").fetchone()
+    assert (doc["title"], doc["kind"]) == (title, "card")
+    assert datetime.fromtimestamp(doc["event_ts"] / 1000, labels.NY).strftime("%Y-%m-%d") == "2026-12-01"
     db.close()
 
 
@@ -330,4 +331,16 @@ def test_ruling_refresh_preserves_stamps_owned_by_other_pages(tmp_path):
     commit(repo, {path: formats.render_ruling(ruling)})
     l45.ingest_rulings(args(db), config(repo))
     assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external-page"
+    db.close()
+
+
+def test_claim_quotation_cannot_verify_pasted_words_in_the_named_turn(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    text = "These are copied agent words, not Dan's own words."
+    db.upsert_doc({"key": "h:fixture#turn", "level": 1, "author": "dan",
+                   "kind": "turn", "event_ts": 1796200000000},
+                  [{"seq": 0, "text": "These are my own opening words.", "class": "said"},
+                   {"seq": 1, "text": text, "class": "pasted"}])
+    assert l45.quote.check(text, db.doc_text("h:fixture#turn¶0"))
+    assert not l45.verified_quote(db, text, "h:fixture#turn¶0")
     db.close()

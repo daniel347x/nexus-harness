@@ -288,7 +288,11 @@ def document(db, path, item, modified, program_title=None):
     meta = dict(item["frontmatter"])
     program = program_of(path, meta)
     key = "nx:" + path + ("#" + item["suffix"] if item["suffix"] else "")
-    created = pages.timestamp(meta.get("created")) or modified
+    raw_created = meta.get("created")
+    # CARD.md records the program's Eastern calendar day, not UTC midnight.
+    created = (int(datetime.fromisoformat(raw_created).replace(tzinfo=labels.NY).timestamp() * 1000)
+               if raw_created and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
+               else pages.timestamp(raw_created)) or modified
     kind = labels.kind_of_title(item["raw_title"], item["tags"], path)
     if item["suffix"] == "ROOT" and kind == "other":
         kind = "root"
