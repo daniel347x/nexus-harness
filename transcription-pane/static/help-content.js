@@ -3354,7 +3354,7 @@ window.opcHelpContent = {
       why: [
         '**One wake answers many messages.** Every message that wakes the primary makes it read its whole conversation again, hundreds of thousands of tokens. One batch about every 15 minutes, answered in one reply with no tool call, turns many wakes into one. {{ib-batch|The batch}}',
         '**The inbox decides only what its halt bar clearly answers.** It settles bookkeeping and, best effort, rules on a halt its [[halt bar]] clearly answers, under your standing permission and labelled so. Everything in doubt goes to the primary: holding is the default. {{ib-sorts|What it settles}}',
-        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
+        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
         '**When it is not covering, messages go straight to the primary.** `oc.sh standing health` says whether it covers. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
       ],
     },
@@ -3558,10 +3558,11 @@ window.opcHelpContent = {
           {
             id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text "…"',
             in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
-            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire.',
+            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire; the engine check.',
             back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',
             fields: [
               ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question, death or error stop goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
+              ['The engine check', 'When `oc-engine` has not passed for five minutes (hung, stopped, restarting, or its store unreadable), the engine check (`oc-engine-check.timer`, every minute, outside the keeper) tells the primary at once, and once more when passes resume. It never waits for the batch: the keeper that sends the batch is what stopped.'],
             ],
             fine: [
               '- Those and nothing else: everything else waits for the batch, even when it sounds important, and a message no row names goes in the batch.',
@@ -6062,6 +6063,7 @@ window.opcHelpContent = {
               ['**I**', 'The facts to rebuild the machine: the versions of OpenCode, Claude Code, uv, Node and the global npm packages; the lists of installed packages and systemd units; four `/etc` files; three ignored files of the companion\'s own repository; the uncommitted work in the checkouts under the home folder. And five Windows Startup shortcuts.', 'WSL and Windows', 'Every day'],
               ['**J**', 'The Claude Code program itself, and the known-good copy kept for a rollback.', 'WSL', 'Every day, when its version changed'],
               ['**K**', 'Every Git clone under `__repos`: its history and its uncommitted work.', 'The E: drive', 'Every day'],
+              ['**L**', 'The engine\'s Library folder, `ManagerLibrary\\engine`: each program\'s diary and shape, exports of the engine\'s journal.', 'The Manager Library, on E:', 'Every day'],
             ],
           }},
           {note: '**The daily run at 05:15 copies A to D again, whole.** That is the daily base. Every exact path is in one file: `groups` in `config/backup.json`.'},
@@ -6859,7 +6861,7 @@ window.opcHelpContent = {
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
             brief: [
               {title: 'A release', lines: [
-                'For a full program, choose **📤 Release** beside Seal in its **⋯** menu in Programs or Running, or select several and use **Actions ▾ → Release**: after a two-day grace, its already-frozen finished pages may leave when the daily archive runs; unfinished and pinned pages stay, and later work cancels the release. **Revoke release** undoes a Release recorded here while its receipt is kept; for a release made elsewhere, use `--revoke` on the command below.',
+                'For a full program, choose **📤 Release** beside Seal in its **⋯** menu in Programs or Running, or select several and use **Actions ▾ → Release**: after a two-day grace, its already-frozen finished pages may leave when the daily archive runs; unfinished and pinned pages stay, and later work cancels the release. **Revoke release** undoes a Release recorded here while its record is kept; for a release made elsewhere, use `--revoke` on the command below.',
                 '- It covers only what was frozen **before** it.',
                 '- **Work ends it.** One write of real work in the program, and the program counts as running again: the two work days apply.',
                 '- `--revoke` undoes it for whatever has not moved.',
@@ -7372,7 +7374,7 @@ window.opcHelpContent = {
         {term: 'Batch window', text: 'How long held messages wait to go to the primary together: 15 minutes from the first one held, always. The `window` line of the delivery table, `config/delivery.toml`, sets it.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
-        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire. No other exceptions.'},
+        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. No other exceptions.'},
       ]},
       {title: 'Program shapes', terms: [
         {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},
@@ -7437,7 +7439,7 @@ window.opcHelpContent = {
       ]},
       {title: 'Archiving and backups', terms: [
         {term: 'Snapshot', also: ['snapshots'], text: 'One run of the backup: a dated folder in `E:\\WSL-Backup\\snapshots\\`, a restore point on its own.'},
-        {term: 'Backup group', also: ['backup groups'], text: 'One kind of thing the backup copies, lettered A to K, each on its own schedule: `groups` in `config/backup.json`.'},
+        {term: 'Backup group', also: ['backup groups'], text: 'One kind of thing the backup copies, lettered A to L, each on its own schedule: `groups` in `config/backup.json`.'},
         {term: 'Daily base', text: 'The 05:15 snapshot, which holds groups A to D whole. The 15-minute snapshots after it carry only the transcripts changed since.'},
         {term: 'Thinning', also: ['thinned'], text: 'How the backup drops old snapshots, so that recent history is dense and old history sparse: it keeps 8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly and 12 monthly (`ladder` in `config/backup.json`).'},
         {term: 'Shrink alarm', text: 'The backup\'s latch when something it copies suddenly shrinks by over 30 % or disappears: all thinning stops, so a deletion never rotates the good copies out. Cleared with `oc.sh backup ack`.'},

@@ -1232,7 +1232,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   closed, at the window's stored due time: the delivery table's window after the window opened (15 minutes, always;
   nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
   goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
-  an earlier batch's reply. Each line shows where its answer goes, a program's root or a standing role by name
+  an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
+  spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
+  (`B0141.2`), the head saying how many went to the Desk. An urgent item and an item a standing role answers are never
+  offered, and a Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
   finish notice points to `(noted)` to settle it without waking the Conductor. The duty reads the reply from the
@@ -1372,10 +1376,52 @@ over is tried again at the next look. It never restarts, stops or thaws the keep
 table|workflowy|recovered` composes that message as of now and routes it the same way as a dry run.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
-closed list of kinds (`steer.arrived` with its cause, `socket.landed`, `seat.halted`, `seat.gone`, `seat.stalled`,
-`seat.rested`, `seat.waiting`, `seat.ended`; unit 2 adds its own), each row written by the store for the module that
-records it, inside that module's own transaction; an unknown kind is refused. Hourly housekeeping prunes rows older
-than 30 days, and closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`.
+closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.
+Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · waiting · gone), `steer.arrived`
+(with its cause), `leg.changed`, `conductor.seated`, `conductor.gone`. The Switchboard's verdicts and decisions:
+`socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
+watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
+is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
+kind recorded by a module that is not its writer, is refused. Hourly housekeeping prunes rows older than 30 days, and
+closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
+`oc.sh switchboard status` read it too.
+
+## Program Core and the Switchboard: `oc.sh meta` and `oc.sh switchboard`
+
+Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]), two steps of the keeper's pass on the
+same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
+program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
+a cursor), from three feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the NEXUS write
+journal) into an index in the store that `oc.sh meta rebuild` can drop. A source it cannot read is `UNKNOWN` in the
+answer's coverage, never idle or gone. **The Switchboard** (`scripts/engine/switchboard/`) acts on what Program Core
+records: watches, commitments, the death and hang signals, and the rules in `config/switchboard_rules.toml`.
+
+- `oc.sh meta` (`scripts/oc_meta.py`): the overview; `me`; `session ‹id›`; `socket "[ap:S]"`; `program "[ap:P]"
+  [--now] [--shape [--svg | --mermaid]] [--fresh]` (`--now`: each running line · leg · socket · worker · since;
+  `--fresh` reads that program from its sources instead of the index); `changes [--since N]`; `rebuild [--dry-run]`;
+  `backfill [--dry-run]`; `export "[ap:P]"` (rewrites that program's diary and shape); `compare ‹reader› ‹handle›`.
+  Every verb takes `--json`. Exit 0 known · 3 a source silent · 4 not found. A count it can read only in part says
+  `at least N, unread: ‹backends›`, never 0.
+- **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
+  `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
+  never read to decide anything; backed up as group L ([backup](backup.md)).
+- `oc.sh switchboard` (`scripts/oc_switchboard.py`): `watch --session S [--program P] [--owner ADDR] [--with S2 …
+  --all]` (wake the owner when the session ends; a row that outlives its waiter) · `commit --program P --after S
+  --start "[ap:SOCKET]" --agent A [--command quick|dispatch]` · `confirm N` · `cancel N --why "…"` · `resume N
+  --ruling "[ap:DECISION]"` · `status [--program P] [--since 2h] [--mirror] [--json]` · `off --why "…" [--program P]` ·
+  `on --why "…" [--program P]`. Exit 0 done · 1 refused (nothing changed).
+- **Stage 1, every program:** a background wait (`oc_seat.sh wait`) is mirrored as a watch row, and the Switchboard
+  records what it would have done, starting and waking nothing (`status --mirror`). Every Conductor start's watch for
+  the Manager on duty, and the alert when a program's Conductor is gone, run in every stage.
+- **Stage 2, opt-in per program:** `on --program "[ap:P]"`. Its watches are delivered (the owner is woken when the
+  session ends, a successor Conductor in its place), and its commitments fire. `--then-start` on `oc_seat.sh quick`,
+  `dispatch` and `fork` (or `commit` by hand) arms one commitment per entry of the author socket's `prompt_for` as the
+  author starts, after a check that refuses with nothing started. When the author lands clear (`launch: clear`) and every check passes, the Switchboard starts
+  the worker and watches it for the Conductor, without waking it. A failed check (a `launch: hold` among them) wakes
+  the Conductor, naming the check; so does the worker's own landing. What it did meanwhile rides the next message
+  that reaches the Conductor, under `From the Switchboard, not Dan`. While a commitment is armed on a socket, every
+  other start on that socket is refused, `--force` included (`oc.sh switchboard cancel N` first). `off` stops every start and Conductor wake at once; looking and recording go on,
+  and so do the Manager on duty's rings and the alert when a Conductor is gone.
 
 ## The frozen state: freeze, unfreeze, frozen, pin, unpin, release
 
