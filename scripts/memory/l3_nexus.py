@@ -339,10 +339,16 @@ async def stream_roots(args, cfg, *, wf=None):
             return await stream_roots(args, cfg, wf=connection)
     source = pages.MemorySource(wf)
     db = args.store
-    counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0, "missing_roots": 0}
+    counts = {"stream_documents": 0, "stream_pages": 0, "stream_unchanged": 0,
+              "stream_deleted": 0, "missing_roots": 0}
 
     async def index_page(row, kind, terrain, *, alone=False):
         if "#prog-root" in pages.plain(row.get("name")).split():
+            key = "wf:" + row["id"]
+            old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
+            if old and old["level"] == 3:
+                store.delete_doc(db, key)
+                counts["stream_deleted"] += 1
             return
         counts["stream_pages"] += 1
         modified = pages.record_time(row) if alone else terrain.modified(row["id"])

@@ -143,6 +143,14 @@ def test_cache_snapshot_is_complete_orders_priorities_and_tracks_descendant_chan
     rows[-1]["note"] = "The descendant changed without its parent changing."
     assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
     assert "descendant changed" in db.doc_text("wf:page")
+    rows[-1]["name"] = "Earlier child #prog-root"
+    rows[-1]["modifiedAt"] += 20
+    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    assert "descendant changed" not in db.doc_text("wf:page")
+    rows[2]["name"] = "The page is now a program #prog-root"
+    rows[2]["modifiedAt"] += 40
+    assert l2.ingest(args(db), cfg(), wf=wf)["deleted"] == 1
+    assert db.execute("SELECT count(*) FROM docs WHERE key='wf:page'").fetchone()[0] == 0
     db.close()
 
 

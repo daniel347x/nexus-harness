@@ -67,7 +67,7 @@ def record_time(row, name="modified") -> int:
     return 0
 
 
-def outline(records, root_id):
+def outline(records, root_id, *, include_programs=False):
     """Walk raw records in outline order, excluding complete program subtrees."""
     by_id = {row["id"]: row for row in records}
     children = defaultdict(list)
@@ -80,7 +80,7 @@ def outline(records, root_id):
     while stack:
         node_id, depth = stack.pop()
         row = by_id[node_id]
-        if "#prog-root" in plain(row.get("name")).split():
+        if not include_programs and "#prog-root" in plain(row.get("name")).split():
             continue
         yield row, depth
         stack.extend((child, depth + 1) for child in reversed(children[node_id]))
@@ -90,7 +90,7 @@ def outline(records, root_id):
 #   id=opc-memory@l2_render_page,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Renders a raw cached page in outline order with completed descendants retained and program subtrees excluded; keeps its AP handle tags and subtree dates as metadata.,
+#   comment=Renders a raw cached page in outline order with completed descendants retained and program text excluded; keeps its AP handle tags and full source-subtree dates so a new program tag cannot leave stale Manager text.,
 # ]
 def render_page(records, root_id) -> tuple[str, str, dict]:
     """Return the title, Markdown and source metadata for one cached page."""
@@ -109,7 +109,8 @@ def render_page(records, root_id) -> tuple[str, str, dict]:
             parts.append(str(row["note"]))
     meta = {"ap": ap, "tags": tags, "original_name": root.get("name", ""),
             "created_ts": record_time(root, "created"),
-            "modified_ts": max(record_time(row) for row, _ in rows)}
+            "modified_ts": max(record_time(row) for row, _ in
+                               outline(records, root_id, include_programs=True))}
     return title, "\n\n".join(parts), meta
 
 
@@ -252,7 +253,7 @@ class Snapshot:
             stack.extend(reversed(self.children[row["id"]]))
 
     def modified(self, root_id):
-        return max((record_time(row) for row, _ in outline(list(self.subtree(root_id)), root_id)), default=0)
+        return max((record_time(row) for row in self.subtree(root_id)), default=0)
 
 
 class MemorySource(Source):
@@ -291,7 +292,7 @@ def unchanged(db, row, *, full=False):
 async def _ingest(args, cfg, wf, archive_paths=None):
     source = MemorySource(wf)
     db, level = args.store, 6 if 6 in args.levels else 2
-    counts = {"documents": 0, "pages": 0, "unchanged": 0, "docks": 0,
+    counts = {"documents": 0, "pages": 0, "unchanged": 0, "docks": 0, "deleted": 0,
               "missing_roots": 0, "programs_skipped": 0,
               "archive_files": 0, "archive_bytes": 0, "archive_files_unchanged": 0}
     full = bool(getattr(args, "full", False))
@@ -323,6 +324,11 @@ async def _ingest(args, cfg, wf, archive_paths=None):
                 continue
             if "#prog-root" in plain(row.get("name")).split():
                 counts["programs_skipped"] += 1
+                key = "wf:" + row["id"]
+                old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
+                if old and old["level"] == level:
+                    store.delete_doc(db, key)
+                    counts["deleted"] += 1
                 continue
             match = SESSION.search(plain(row.get("name")))
             if level == 2 and match and match[2]:
