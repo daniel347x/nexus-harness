@@ -64,7 +64,37 @@ test('U31-P3 public service surface', () => {
   assert.ok(Object.isFrozen(ctx.opcContextService));
   assert.ok(Object.isFrozen(api));
   assert.deepEqual(Object.keys(api).sort(),
-    ['readAroundTurn','readConversation','readSessionNoteHistory','validateSnapshot'].sort());
+    ['readAroundTurn','readConversation','readSessionNoteHistory','validateSnapshot','readProgram'].sort());
+});
+
+test('Boom program provider is additive, fresh, UTF-8 budgeted and never reads a Manager', async () => {
+  const asks=[], notes=[];
+  let words='The standing account knows the Echelon pipeline 😀.';
+  const {api}=service({program:async body=>{
+    asks.push(body);
+    return {entries:[{handle:'[ap:ABC123]',title:'Echelon',detail:{summary:{status:'ready',text:words,at:stamp}},
+      card:{purpose:{text:'Build the pipeline'},owed:{items:['Choose the next step']}}}]};
+  },note:async url=>{notes.push(url);throw new Error('No note read expected');},
+  claude:async()=>{throw new Error('Manager read');},opencode:async()=>{throw new Error('Manager read');}});
+  const one=await api.readProgram('[ap:ABC123]',whole());
+  assert.match(one.text,/Echelon pipeline/);assert.match(one.text,/Choose the next step/);
+  assert.deepEqual(plain(one.sourceWitness),{kind:'program',handle:'[ap:ABC123]'});
+  words='Newly updated account';
+  assert.match((await api.readProgram('[ap:ABC123]',whole())).text,/Newly updated/);
+  const small=await api.readProgram('[ap:ABC123]',{mode:'budgeted',budgetBytes:47});
+  assert.ok(bytes(small.text)<=47&&!small.text.includes('\ufffd'));
+  assert.equal(asks.length,3);assert.equal(notes.length,0);
+  assert.equal((await api.readProgram('[ap:ABC123]',{mode:'none'})).text,'');
+  assert.equal(asks.length,3);
+});
+
+test('Boom program context falls back to its own card, and absence is data rather than a Refine refusal',async()=>{
+  const {api}=service({program:async()=>{throw new Error('Bridge unavailable');},
+    note:async url=>{assert.equal(url,'/api/program-cards?core=ABC123');return {program:{purpose:{text:'Card-only terms'}}};}});
+  assert.match((await api.readProgram('[ap:ABC123]',whole())).text,/Card-only terms/);
+  const missing=service({program:async()=>{throw new Error('Unavailable');},note:async()=>{throw new Error('No card');}}).api;
+  const result=await missing.readProgram('[ap:ABC123]',whole());
+  assert.equal(result.text,'');assert.ok(result.unavailable);
 });
 for (const kind of ['claude','opencode','opencode-session']) for (const choice of [whole(),budgeted()]) {
   test(`U31-P3 conversation URLs / ${kind} ${choice.mode}`, async () => {

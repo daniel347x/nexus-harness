@@ -69,6 +69,14 @@
 
   function utf8Bytes(text) { return new TextEncoder().encode(text).length; }
 
+  async function programTransport(body, { signal } = {}) {
+    const response = await fetch('/api/boom', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data?.error || 'HTTP ' + response.status);
+    return data;
+  }
+
   function captured(source) {
     if (!source || typeof source !== 'object') return source;
     const copy = { ...source };
@@ -190,13 +198,61 @@
   //   id=opc-conversation@opcContextService.create,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=One page-side Refine context service: readConversation, readAroundTurn, readSessionNoteHistory and validateSnapshot over injected per-device transports. It holds no data between calls (no map, storage, timer or page state) so every job reads the conversation fresh, copies the identity and choice before its first await, and answers the one ContextSlice shape every caller reads.,
+  //   comment=One page-side Refine context service: conversation and note readers plus an additive readProgram provider for Boom questions, over injected per-device transports. Existing readers and their snapshot validation keep their own behavior. No data is held between calls; each job captures its identity and choice before the first await and answers the shared ContextSlice shape.,
   // ]
   function create(transports = {}) {
     const given = transports || {};
     const claude = typeof given.claude === 'function' ? given.claude : defaultTransport;
     const opencode = typeof given.opencode === 'function' ? given.opencode : defaultTransport;
     const note = typeof given.note === 'function' ? given.note : defaultTransport;
+    const program = typeof given.program === 'function' ? given.program : programTransport;
+
+    // @beacon[
+    //   id=opc-pane@readProgramContext,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Best-effort Refine context for one Boom question: read that program through the existing Boom bridge, using its standing account and card, never the selected Manager. On a failed bridge read try the existing card route. Whole or UTF-8-budgeted text has a program-only witness; no cache, model override or change to conversation providers.,
+    // ]
+    async function readProgram(handle, choice, { signal } = {}) {
+      const identity = { backend: 'program', handle: String(handle) }, selected = capturedChoice(choice);
+      if (selected.mode === 'none') return noneSlice(identity);
+      let entry = null, unavailable = null;
+      try {
+        const data = await program({ schemaVersion: 1, mode: 'program', handle: identity.handle, refresh: false }, { signal });
+        entry = data?.entries?.find(row => row.handle === identity.handle) || null;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        unavailable = error.message || 'program context unavailable';
+      }
+      let card = entry?.card;
+      if (!card) {
+        try {
+          const core = /^\[ap:([a-z0-9]{6})\]$/i.exec(identity.handle)?.[1];
+          if (core) {
+            const data = await note('/api/program-cards?core=' + encodeURIComponent(core), { signal });
+            card = data?.program || data?.card || null;
+          }
+        } catch (error) { if (signal?.aborted) throw error; }
+      }
+      const summary = entry?.detail?.summary, blocks = [];
+      if (summary?.status === 'ready' && typeof summary.text === 'string' && summary.text.trim())
+        blocks.push('Standing account' + (summary.at ? ' · written ' + new Date(summary.at).toISOString() : '') + '\n' + summary.text);
+      for (const [key, label] of [['purpose', 'Purpose'], ['result', 'Result'], ['owed', 'Owed']]) {
+        const part = card?.[key], words = key === 'owed' ? part?.items?.join('\n') : part?.text;
+        if (words) blocks.push('Card · ' + label + '\n' + words);
+      }
+      let text = blocks.length ? 'Program ' + identity.handle + (entry?.title ? ' · ' + entry.title : '') + '\n\n' + blocks.join('\n\n') : '';
+      const mode = selected.mode === 'budgeted' ? 'budgeted' : 'whole';
+      const budget = selected.budgetBytes;
+      if (mode === 'budgeted' && Number.isFinite(budget) && utf8Bytes(text) > budget) {
+        let kept = '', bytes = 0;
+        for (const point of text) { const n = utf8Bytes(point); if (bytes + n > budget) break; kept += point; bytes += n; }
+        text = kept;
+      }
+      return slice({ text, bytes: utf8Bytes(text), turns: blocks.length, users: 0, historyBoundaries: [],
+        unavailable: text ? null : unavailable || 'No standing account or card is available yet.' },
+      identity, mode, budget, { kind: 'program', handle: identity.handle });
+    }
 
     async function readConversation(identity, choice, { signal } = {}) {
       const source = captured(identity);
@@ -366,7 +422,7 @@
       throw new Error('unknown context source');
     }
 
-    return Object.freeze({ readConversation, readAroundTurn, readSessionNoteHistory, validateSnapshot });
+    return Object.freeze({ readConversation, readAroundTurn, readSessionNoteHistory, validateSnapshot, readProgram });
   }
 
   root.opcContextService = Object.freeze({ create, SCHEMA });

@@ -62,10 +62,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/dictation             🎙: whether the phone's own-microphone dictation is set up (provider, model; never the key)
   POST /api/dictation             🎙: one audio/wav recording → its words from ElevenLabs Scribe with the key in
                                   dictation.json (dictation.py; the recording kept under the state folder); same origin as /m
-  POST /api/boom                 💥 Boom (U56-Boom-v1): {schemaVersion 1, mode list, since?, all?, refresh?} or
-                                  {schemaVersion 1, mode program, handle, refresh?} → `oc.sh view --json` run as a child off
-                                  the request thread (boom_bridge.py), its envelope unchanged plus servedAt and cacheHit; a
-                                  program's payload is reused for 600 s unless refresh; same origin policy as /m
+   POST /api/boom                 💥 Boom: list/program snapshots, questions/answer history, asynchronous rebuild/ask
+                                   and operation observations through fixed oc.sh view routes off the request thread
+                                   (boom_bridge.py). Questions go on stdin; exact CLI answers are not re-derived.
+                                   Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
@@ -3366,7 +3366,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/boom behind the shared loopback/Serve origin guard, same-origin JSON only within boom_bridge.BODY_LIMIT: the bridge (server.boom in tests, else the one _boom) maps the frozen U56-Boom-v1 body to its fixed oc.sh view --json argv off the request thread and the answer goes out under the 16 MiB final-wire convention (200 ok/partial envelope plus servedAt/cacheHit; 502 a plain error envelope; 400 a bad body). A page gone while waiting gets no answer; its child still finishes.,
+    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns fixed CLI routes for snapshots, question history, exact answers and asynchronous rebuild or ask operations; dictated questions go on stdin. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
     # ]
     def _boom_route(self, query):
         """💥 Boom: the browser's body only; argv, checkout and children belong to boom_bridge."""

@@ -74,7 +74,7 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-11-14 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
+  checked: '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
     + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
     + 'again that evening, the boom\'s two modes, `-v --no-summary` and `ask`, against `oc_view*.py` and `oc_ask.py` as built; '
@@ -1220,22 +1220,24 @@ window.opcHelpContent = {
           {
             id: 'boom-pane', cat: 'boom', name: '📱 The App\'s 💥 Boom pane',
             in: 'Nothing: you open View ⋯ → 💥 Boom, on the desktop or the phone.',
-            lives: 'The App runs the compact boom and, for a program you tap, the verbose one. There is no question box yet.',
-            back: 'The compact list as cards; tap a program for its [[standing account]].',
+            lives: 'The App runs the compact boom and, for a program you tap, its standing account or a stored question’s answer. Its own question box bypasses the Manager.',
+            back: 'The compact list as cards; tap a program for its [[standing account]], every stored question and Ask a new question.',
             brief: [
               {title: 'What it is', lines: [
-                'The compact boom and each program\'s standing account, in the App. There is no question box yet.',
+                'The compact boom, each program’s standing account and every question boom about it, whoever asked. Pick a dated question to read its stored answer.',
+                'Refresh opens two choices: Fetch the latest, or Run a new standing account. The account keeps its own age while a newer one is being written.',
+                'Beside the question list, ⋯ → Ask a new question opens the App’s standard edit and Refine components, with this program’s context best effort. Dictate with Wispr Flow on desktop or 🎙 on the phone. Send question goes directly to the program’s boom, never the Manager.',
               ]},
             ],
             fields: [
               ['How it runs', 'Nothing to run yourself. The App\'s server runs `oc.sh view --json` for the list and `oc.sh view --json -v "[ap:PROG]"` for a program.'],
-              ['The long answer lives', 'On screen. The pane itself writes nothing.'],
+              ['The long answer lives', 'On screen and in the boom’s existing account and question history. A new question’s answer is kept by the CLI for good.'],
               ['What comes back', 'A program\'s Card, its standing account from the boom\'s cache, its Conductors\' latest words and its busy sessions.'],
-              ['The doorbell', 'Nothing: the pane shows a snapshot, and ↻ reads again.'],
+              ['The doorbell', 'No Manager message: the App observes its requested build in the background. Its answer joins the question list when ready; after leaving the page, Fetch the latest picks it up.'],
               ['Where it is written', 'Code: `transcription-pane/boom_bridge.py`, `static/boom.js`.'],
             ],
             fine: [
-              '- The server keeps a program\'s payload for 10 minutes; a program\'s ↻ skips that.',
+              '- The server keeps a program’s payload for 10 minutes; Fetch the latest skips that reuse. Run a new standing account deliberately rebuilds it.',
               '- Opening a program can start a background build of its standing account, exactly as a verbose boom would.',
             ],
           },

@@ -313,7 +313,8 @@ def test_route_answers_the_envelope_with_served_at_and_cache_hit(pane):
     assert [c[0][-1] for c in pane.boom.runner.calls] == ['[ap:ABC123]', '--json']
 
 
-def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane):
+def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane, monkeypatch):
+    monkeypatch.setattr(boom_bridge, 'BODY_LIMIT', 4096)  # exercise the route's bound without an 8 MiB fixture
     good = {'schemaVersion': 1, 'mode': 'list'}
     assert request(pane, method='GET', data=None)[0] == 405
     assert request(pane, good, headers=[('Content-Type', 'text/plain')])[0] == 403
@@ -356,3 +357,127 @@ def test_route_502_carries_a_plain_error_envelope(pane):
 def test_the_production_bridge_reaches_the_dispatch_and_is_counted_in_the_one_activity():
     assert isinstance(server._boom, boom_bridge.BoomBridge) and server._boom.activity is server._activity
     assert server._boom.oc_sh == boom_bridge.OC_SH and server._boom.runner is boom_bridge.run_child
+
+
+def program_update(state, run='abc123', error=None, handle='[ap:ABC123]'):
+    data = env('programReady')
+    data['entries'][0]['handle'] = handle
+    data['entries'][0]['detail']['summary']['update'] = {'state': state, 'runId': run, 'error': error}
+    return data
+
+
+def test_question_history_uses_the_cli_array_and_whole_scoped_answer_without_reuse():
+    record = {'v': 1, 'runId': 'abc123-2', 'program': 'root-uuid', 'question': 'What changed?',
+              'answeredAt': 1800000000, 'answer': '\n'.join(f'Whole line {n} 😀' for n in range(700)), 'nodes': []}
+    runner = Runner([(0, json.dumps([{k: v for k, v in record.items() if k != 'answer'}]), ''),
+                     (0, json.dumps(record), ''), (0, '[]', '')])
+    b = bridge(runner)
+    questions = {'schemaVersion': 1, 'mode': 'questions', 'handle': '[ap:ABC123]'}
+    assert b.answer(questions)[1]['questions'][0]['runId'] == 'abc123-2'
+    answer = b.answer({'schemaVersion': 1, 'mode': 'answer', 'handle': '[ap:ABC123]', 'run': 'abc123-2'})[1]
+    assert answer['record'] == record
+    assert b.answer(questions)[1]['questions'] == [] and b.kept == {}
+    assert [call[0][2:] for call in runner.calls] == [
+        ['view', '[ap:ABC123]', '--asked', '--limit', '0', '--json'],
+        ['view', '[ap:ABC123]', '--answer', 'abc123-2', '--json'],
+        ['view', '[ap:ABC123]', '--asked', '--limit', '0', '--json']]
+
+
+def test_ask_is_asynchronous_pipes_exact_question_and_polls_the_same_cli_run_without_resending():
+    work, calls = [], []
+    replies = [program_update('launching'), program_update('summarizing'), program_update('ready')]
+
+    def run(argv, cwd, text=None):
+        calls.append((argv, text))
+        return 0, json.dumps(replies.pop(0)), ''
+    b = bridge(run, start=work.append)
+    body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'A long question\nwith “quotes” 😀\n', 'operationId': 'op-1'}
+    poll = {'schemaVersion': 1, 'mode': 'operation', 'handle': '[ap:ABC123]', 'operationId': 'op-1'}
+    assert b.answer(body)[0] == 202 and not calls and len(work) == 1
+    assert b.answer(body)[1]['state'] == 'running' and len(work) == 1
+    work.pop(0)()
+    assert calls[0][1] == body['question']
+    assert calls[0][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--hint-file', '-']
+    assert b.answer(poll)[1]['state'] == 'running' and len(work) == 1
+    work.pop(0)()
+    assert calls[1] == ([*b.argv(['view', '--json', '--wait-on', 'abc123', '--wait', '0'])], None)
+    assert b.answer(poll)[1]['state'] == 'running'
+    work.pop(0)()
+    done = b.answer(poll)[1]
+    assert done['state'] == 'done' and done['result']['code'] == 200
+    assert len(calls) == 3 and sum('--hint-file' in call[0] for call in calls) == 1
+    with pytest.raises(boom_bridge.BoomError):
+        b.answer({**body, 'question': 'Different words on the same id'})
+
+
+def test_rebuild_is_deliberate_and_failure_is_read_from_update_not_exit_or_standin_status():
+    runner = Runner([(0, json.dumps(ENVELOPES['programReady']), ''),
+                     (0, json.dumps(program_update('failed', error='Gatherer could not start')), '')])
+    b = bridge(runner)
+    b.answer({'schemaVersion': 1, 'mode': 'program', 'handle': '[ap:ABC123]'})
+    assert b.kept
+    body = {'schemaVersion': 1, 'mode': 'rebuild', 'handle': '[ap:ABC123]', 'operationId': 'op-rebuild'}
+    assert b.answer(body)[0] == 202 and b.kept == {}
+    assert runner.calls[-1][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--refresh']
+    done = b.answer({**body, 'mode': 'operation'})[1]
+    assert done['state'] == 'done' and done['result']['code'] == 502
+    assert done['result']['data']['error'] == 'Gatherer could not start'
+
+
+def test_company_flag_uses_cli_identity_rule_only_on_build_modes():
+    calls = []
+    def run(argv, cwd, text=None):
+        calls.append(argv)
+        if '--asked' in argv:
+            return 0, '[]', ''
+        if '--answer' in argv:
+            return 0, json.dumps({'answer': 'Stored text'}), ''
+        return 0, json.dumps(program_update('ready', handle='[ap:SWSMP1]')), ''
+    b = bridge(run)
+    for mode in ('program', 'rebuild', 'ask'):
+        body = {'schemaVersion': 1, 'mode': mode, 'handle': '[ap:swsmp1]'}
+        if mode != 'program':
+            body['operationId'] = 'company-' + mode
+        if mode == 'ask':
+            body['question'] = 'What is next?'
+        b.answer(body)
+        assert calls[-1][-1] == '--no-chinese'
+    for mode in ('questions', 'answer'):
+        body = {'schemaVersion': 1, 'mode': mode, 'handle': '[ap:SWSMP1]'}
+        if mode == 'answer':
+            body['run'] = 'abc123'
+        b.answer(body)
+        assert '--no-chinese' not in calls[-1]
+
+
+@pytest.mark.parametrize('body', [
+    {'mode': 'ask', 'operationId': 'op', 'question': '   '},
+    {'mode': 'ask', 'operationId': 'op', 'question': ''},
+    {'mode': 'ask', 'question': 'No request id'},
+    {'mode': 'answer', 'run': '../other'},
+    {'mode': 'answer', 'run': '--refresh'},
+    {'mode': 'questions', 'noChinese': True},
+])
+def test_bad_question_requests_never_become_a_standing_account(body):
+    runner = Runner()
+    with pytest.raises(boom_bridge.BoomError):
+        bridge(runner).answer({'schemaVersion': 1, 'handle': '[ap:ABC123]', **body})
+    assert not runner.calls
+
+
+def test_run_child_passes_unicode_stdin_without_shell_interpolation(tmp_path):
+    script = tmp_path / 'echo-input.sh'
+    script.write_text('cat\n')
+    text = 'A question with $HOME, "quotes", and 😀\n'
+    assert boom_bridge.run_child(['bash', str(script)], tmp_path, text) == (0, text, '')
+
+
+def test_question_routes_share_the_existing_origin_guard_and_async_receipt(pane):
+    pane.boom = bridge(lambda argv, cwd, text=None: (0, json.dumps(program_update('ready')), ''))
+    body = {'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'operationId': 'http-question', 'question': 'What changed?'}
+    assert request(pane, body, headers=[('Origin', 'http://foreign.invalid')])[0] == 403
+    assert request(pane, body)[0] == 202
+    poll = {k: v for k, v in body.items() if k != 'question'}
+    poll['mode'] = 'operation'
+    code, _, data = request(pane, poll)
+    assert code == 200 and data['state'] == 'done' and data['result']['code'] == 200

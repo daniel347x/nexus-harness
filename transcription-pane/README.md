@@ -4482,18 +4482,31 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   line, its counts carry *?* and a Conductor whose state was not observed says *state unknown*, never idle. A Manager job's
   card opens in place (its lead session, last active).
 - **One program:** a tap on a program's card shows a header (‹ back on a phone; from 760 px of the sheet's own width the
-  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (a new snapshot of that program; its
-  summary is written again only when its context changed), then the blocks, each folding on its own line: **Summary**
+  list and the program sit side by side), **📄 [ap:…]** (open it in View), **↻** (the two choices below), then the blocks,
+  each folding on its own line: **Standing account**
   (*written ‹time› · N h ago*, from the summary cache or newly written, with model, effort and seconds; or *off*, *skipped*,
   *unavailable: why*), **Card** (Owed, the Result with its state and *this Result is older than the resume* when it is, the
   Purpose, each with its time and author), each **Conductor** (the previous folded, the current open: its newest messages
   with their times, *cropped* where the CLI cut a message's middle, the latest tool call, later wake-ups counted), **Busy
   sessions** (*… N more busy*) and **Records**. The snapshot's age and the summary's age are two separate lines.
+- **Refresh:** **↻ → Fetch the latest** picks up a newer account and question list without deliberately rebuilding the
+  account. **Run a new standing account** starts the CLI's `-v --refresh`; it runs in the background and is observed
+  while Boom stays open. The account on screen keeps its own written time and ticking age, never the snapshot's age.
+  A failed build is named even when an earlier account is still readable.
+- **Question booms:** the dropdown below the program's header offers **Standing account**, then every stored question
+  about this program, newest answered first, whoever asked it, with its date and first words. A choice reads the whole
+  stored answer through `--answer RUN --json`, not a new summary. **⋯ → Ask a new question** opens a separate instance of
+  the App's shared text-entry and Refine components: Wispr Flow types into it on desktop; on the phone its **🎙**, pause
+  and chunk/finish controls use the existing ElevenLabs recorder. Refine reads this program's standing account or card
+  through the context service, best effort, never the selected Manager's history. Selection, After --- and Undo work
+  as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
+  runs a tool question on this program, bypassing the Manager; the Manager's draft and target stay untouched. The
+  answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
 - **Back and forth:** Boom keeps every program it has shown, so switching back paints at once; the pane keeps each
   program's payload for 10 minutes, so a selection within them answers the same snapshot (the same `asOf` and summary time)
   without running anything, marked *reused*. **↻** always takes a new snapshot. A failed read keeps the last good snapshot
   with its own times and says *⚠ No new snapshot: why. Still showing the one from ‹time›*. A late answer never replaces a
-  newer one, and an answer for one program never shows over another.
+  newer one, and an answer for one program never shows over another. A question choice never replaces the standing account.
 - **Links:** 📄 and any handle in a program's text (handle links, as everywhere) close the sheet and open that node in View
   as a fresh root (*tapped in Boom*), as a pick does; drafts, the Send target, the conversation and the page around are
   never touched. List cards are whole targets, never handle links. Escape, Close, or a handle opened from outside closes
@@ -4501,18 +4514,28 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 - **How it works:** `static/boom.js` (`opcBoom.mount`, `createModel`) with `static/boom.css` is one host-neutral component:
   View's sheet (`glimpse.js` `openBoom`, `closeBoom`, `fromBoom`) hands it a transport, an opener, a close callback and the
   desktop's density, and it owns only its list, selection and payloads, never View's history. `POST /api/boom`
-  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) takes exactly `{schemaVersion 1, mode list, since?, all?,
-  refresh?}` or `{schemaVersion 1, mode program, handle, refresh?}`, runs one fixed `bash scripts/oc.sh view --json
+  (`server.py` `_boom_route`, `boom_bridge.py` `BoomBridge`) keeps `{schemaVersion 1, mode list, since?, all?,
+  refresh?}` and `{schemaVersion 1, mode program, handle, refresh?}`, running fixed `bash scripts/oc.sh view --json
   [--since SPAN] [--all]` or `view --json -v [ap:CORE]` from this checkout as a child in its own process group on a worker
   thread (no CLI or Workflowy work in a request thread), and answers its U56-Boom-v1 envelope unchanged plus `servedAt`
   and `cacheHit`: 200 for ok or partial (exit 0 or 2), 502 with a plain error for anything unusable, never an empty list.
   Identical requests in flight share one child, different programs never wait on each other, a program's usable payload
-  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No poller, store
-  or deadline; the browser never names a flag, path or model.
+  is kept 10 minutes by its handle (`refresh` skips that), and a running child holds `start.sh restart`. No server-side poller,
+  durable store or child deadline; the browser never names a flag, path or model. Additive `questions` and `answer` modes wrap the CLI's
+  `--asked --limit 0 --json` array and program-scoped `--answer RUN --json` record. `ask` and `rebuild` take a stable
+  `operationId` and return 202 at once; an ask carries `question` on stdin with `-v --hint-file -`, a rebuild `-v --refresh`.
+  The CLI's `summary.update.state` and `update.runId` drive subsequent `operation` observations through `--wait-on`,
+  without re-asking or re-running the question selector. A failed update is not mistaken for success because a stand-in
+  account was ready. Company-facing builds use the CLI's own identity predicate and carry `--no-chinese`; history reads
+  carry no build flags. Shared editor host: `static/boom-question.js`; additive program context: `context-service.js`.
 - **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart
   Boom says it needs the pane server restarted once. Its data comes from `oc.sh view --json`; a CLI without it answers
   with its own refusal, which Boom shows as its error. Evidence so far is offline Chrome fixtures and Node and Python tests
   on fake envelopes; real data and the iPhone are Dan's first try.
+  Targeted checks: `node --test transcription-pane/tests/boom.test.cjs transcription-pane/tests/context-service.test.cjs`,
+  the isolated Python runner on `tests/test_boom_bridge.py`, and browser suites `boom-view` / `boom-questions`.
+  The latter uses actual View and shared editor/recorder components in desktop and phone-sized hosts with inert IO;
+  it does not claim physical iPhone, Wispr Flow, live model or live CLI acceptance.
 
 ### ⚖️ Desk decisions in View: every ruling the Desk made, and what each rests on
 

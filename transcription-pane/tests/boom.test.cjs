@@ -98,3 +98,49 @@ test('the model keeps the pane server\'s clock: a phone running 10 minutes slow 
   m.loadList();t.answer(0,200,{...env('list'),servedAt:1800000000000,cacheHit:false});await flush();
   assert.equal(m.now(),1800000000000);assert.equal(boom.ago(m.list().payload.asOf,m.now()),'just now');
 });
+
+test('question history and exact answers have their own slots, and never replace the standing account',async()=>{
+  const boom=load(),t=deferred(),m=boom.createModel({transport:t.transport});
+  m.select('[ap:ABC123]');t.answer(0,200,env('programReady'));await flush();
+  m.loadQuestions('[ap:ABC123]');
+  t.answer(1,200,{schemaVersion:1,status:'ok',questions:[{runId:'run-1',question:'Why?',answeredAt:1800000000}]});await flush();
+  m.chooseAnswer('[ap:ABC123]','run-1');
+  t.answer(2,200,{schemaVersion:1,status:'ok',record:{runId:'run-1',answer:'Every stored line\n😀'}});await flush();
+  assert.equal(m.choice('[ap:ABC123]'),'run-1');
+  assert.equal(m.answer('[ap:ABC123]','run-1').payload.record.answer,'Every stored line\n😀');
+  assert.equal(m.program('[ap:ABC123]').payload.entries[0].detail.summary.text,EReady());
+  function EReady(){return ENVELOPES.programReady.entries[0].detail.summary.text;}
+  assert.deepEqual(t.asked.slice(1).map(a=>JSON.parse(JSON.stringify(a.body))),[
+    {schemaVersion:1,mode:'questions',handle:'[ap:ABC123]'},
+    {schemaVersion:1,mode:'answer',handle:'[ap:ABC123]',run:'run-1'}]);
+});
+
+test('asynchronous ask observes one operation id, updates the list and respects a later question choice',async()=>{
+  const calls=[],row={runId:'new-answer',question:'My question',answeredAt:1800000000};
+  const m=load().createModel({transport:async body=>{
+    calls.push(JSON.parse(JSON.stringify(body)));
+    if(body.mode==='ask')return {status:202,data:{operationId:body.operationId,state:'running'}};
+    if(body.mode==='operation')return {status:200,data:{state:'done',result:{code:200,data:env('programReady')}}};
+    if(body.mode==='questions')return {status:200,data:{schemaVersion:1,status:'ok',questions:[row]}};
+    if(body.mode==='answer')return {status:200,data:{schemaVersion:1,status:'ok',record:{answer:'Stored answer'}}};
+    return {status:200,data:env('programReady')};
+  }});
+  await m.select('[ap:ABC123]');
+  const op=await m.command('[ap:ABC123]','ask',{question:'My question',operationId:'operation-1'});
+  await m.chooseAnswer('[ap:ABC123]','old-answer');
+  await m.pollOperation(op);
+  assert.equal(m.choice('[ap:ABC123]'),'old-answer');
+  assert.equal(m.questions('[ap:ABC123]').payload.questions[0].runId,'new-answer');
+  assert.equal(calls.filter(body=>body.mode==='ask').length,1);
+  assert.deepEqual(calls.find(body=>body.mode==='operation'),{schemaVersion:1,mode:'operation',handle:'[ap:ABC123]',operationId:'operation-1'});
+  assert.equal(op.state,'done');
+});
+
+test('a failed operation is not reported as a completed answer even when the child returned a stand-in',async()=>{
+  const m=load().createModel({transport:async body=>body.mode==='ask'
+    ? {status:202,data:{operationId:'op-fail',state:'running'}}
+    : {status:200,data:{state:'done',result:{code:502,data:{error:'Gatherer failed'}}}}});
+  const op=await m.command('[ap:ABC123]','ask',{question:'Why?',operationId:'op-fail'});
+  await m.pollOperation(op);
+  assert.equal(op.state,'failed');assert.equal(op.error,'Gatherer failed');
+});
