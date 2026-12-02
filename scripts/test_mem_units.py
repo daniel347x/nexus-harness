@@ -162,3 +162,86 @@ def test_sudo_failure_does_not_enable_timers(systemd):
     with pytest.raises(RuntimeError, match="test sudo refusal"):
         units.install(Namespace(), {})
     assert len(systemd.calls) == 1
+
+
+@pytest.fixture
+def nexus(tmp_path):
+    from oc_export_git import Repo
+
+    repo = Repo(tmp_path / "nexus-data")
+    repo.init()
+    return repo, {"nexus_data": str(repo.path), "state_dir": str(tmp_path / "state")}
+
+
+def test_nexus_files_replace_only_the_old_line_and_are_idempotent(nexus):
+    from memory.formats import read_modes
+    from oc_export_layout import REPO_README
+
+    repo, cfg = nexus
+    new_line = next(line for line in REPO_README.splitlines() if line.startswith("make. Written only"))
+    old_readme = REPO_README.replace(new_line, units.OLD_README_LINE) + "\nAn existing footer stays.\n"
+    repo.write("README.md", old_readme.encode("utf-8"))
+    repo.add(["README.md"])
+    repo.commit("fixture with the old README line\n")
+    result = units.write_nexus_files(cfg)
+    assert result["desk_modes_commit"] and result["readme_commit"]
+    assert repo.show("README.md") == old_readme.replace(units.OLD_README_LINE, new_line)
+    assert repo.show("memory/README.md") == units.MEMORY_README
+    assert read_modes(repo.show("memory/desk-modes.yaml")) == {
+        "default": {"bar": [1, 2], "grill": "auto"}, "programs": {},
+    }
+    assert repo.git("log", "-2", "--format=%s").splitlines() == [
+        "memory · README", "memory · desk-modes · default · bar 1,2 · grill auto",
+    ]
+    assert repo.git("show", "--format=", "--name-only", result["readme_commit"]).splitlines() == [
+        "README.md", "memory/README.md",
+    ]
+    assert repo.git("show", "--format=", "--name-only", result["desk_modes_commit"]).splitlines() == [
+        "memory/desk-modes.yaml",
+    ]
+    for sha in (result["desk_modes_commit"], result["readme_commit"]):
+        assert repo.git("show", "-s", "--format=%an", sha).strip() == "nexus-data memory"
+        message = repo.git("show", "-s", "--format=%B", sha)
+        assert "Reason: piece E of [ap:31RYU5]" in message
+        assert "\nLevel: -\nWritten-By: piece E · quick-sol61-fast-xhigh " in message
+    head = repo.head()
+    assert units.write_nexus_files(cfg) == {
+        "desk_modes_commit": None, "readme_commit": None, "root_readme": "the agreed line is already current",
+    }
+    assert repo.head() == head
+
+
+def test_nexus_files_never_overwrite_modes_already_at_head(nexus):
+    repo, cfg = nexus
+    existing = b"# Dan's existing modes\n{}\n"
+    repo.write("memory/desk-modes.yaml", existing)
+    repo.add(["memory/desk-modes.yaml"])
+    repo.commit("fixture with existing modes\n")
+    result = units.write_nexus_files(cfg)
+    assert result["desk_modes_commit"] is None and result["readme_commit"]
+    assert repo.show("memory/desk-modes.yaml").encode("utf-8") == existing
+    assert repo.git("log", "-1", "--format=%s").strip() == "memory · README"
+
+
+def test_nexus_files_report_an_unrecognized_root_readme_without_changing_it(nexus):
+    repo, cfg = nexus
+    existing = b"# A README changed by someone else\n\nLeave this text alone.\n"
+    repo.write("README.md", existing)
+    repo.add(["README.md"])
+    repo.commit("fixture with another README\n")
+    result = units.write_nexus_files(cfg)
+    assert result["root_readme"] == "skipped the root README: HEAD has neither the old nor the new line"
+    assert repo.show("README.md").encode("utf-8") == existing
+    assert repo.show("memory/README.md") == units.MEMORY_README
+
+
+def test_nexus_files_use_only_the_injected_writer(nexus):
+    repo, cfg = nexus
+    calls = []
+    writer = SimpleNamespace(commit=lambda files, message: calls.append((files, message)) or "fake commit")
+    head = repo.head()
+    result = units.write_nexus_files(cfg, writer=writer)
+    assert result["desk_modes_commit"] == result["readme_commit"] == "fake commit"
+    assert set(calls[0][0]) == {"memory/desk-modes.yaml"}
+    assert set(calls[1][0]) == {"memory/README.md"}
+    assert repo.head() == head and repo.show("memory/README.md") is None

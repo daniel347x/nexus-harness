@@ -147,3 +147,96 @@ def on(args, cfg):
 def off(args, cfg):
     """Disable and stop both timers."""
     return _switch(args, "disable")
+
+
+OLD_README_LINE = (
+    "make. Written only by `oc.sh export` (opencode-companion, `scripts/oc_export.py`); nobody edits it by hand"
+)
+MEMORY_README = """# Manager memory
+
+This folder holds the memory's level 4 claims and level 5 Desk rulings.
+The other levels are indexed where they live, not copied here.
+
+## Layout
+
+- `horizon.md`: orientation compiled from active claims; not evidence.
+- `claims/‹topic›.md`: dated claims with checked quotations and their sources.
+- `rulings/YYYY/MM/DD/`: one file per Desk ruling, including its grill notes.
+- `desk-modes.yaml`: the default level bar and Grill Me mode, and program overrides.
+
+## The six levels
+
+1. Dan's own words: indexed from History and the live Manager transcripts; author `dan`.
+2. The Manager's Anchor Points: indexed from Manager-Session Docks and their archives; author `manager`.
+3. Program records and the Manager stream's root pages: indexed from nexus-data's `programs/`, `reports/`, `docks/` and Workflowy; author `program-agent` or `manager`.
+4. Claims: stored here in `claims/`; author `claim-writer`.
+5. Desk rulings and grill notes: stored here in `rulings/`; author `desk`.
+6. Dan's named Anchor Docks: indexed in place in Workflowy; author `human-curated`.
+
+## Who writes what
+
+Only the claim writer writes claims (`oc.sh mem claim …`) and compiles
+`horizon.md` (`oc.sh mem claims horizon`). Only the Desk writes rulings
+(`oc.sh desk rule`). Change `desk-modes.yaml` through `oc.sh desk mode`.
+The build seeds its default only when the file is absent.
+
+Every memory commit is authored `nexus-data memory`; find them with
+`git log --author="nexus-data memory"`. The writer shares the export's lock,
+stages only its exact paths, and never pushes.
+
+Nothing here is Dan's words except quotations, each checked against his own turn.
+The level and author distinguish an agent's claim or decision from those words.
+
+Next: the spec [ap:UPUFQU], the Desk's permission [ap:9CZAZP], and
+`docs/memory.md` in opencode-companion.
+"""
+
+
+# @beacon[
+#   id=memory-units@write_nexus_files,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Seeds only absent HEAD desk modes then writes the memory README and the root README's one agreed line through MemoryWriter; takes the new line from REPO_README and makes no commit for unchanged bytes.,
+# ]
+def write_nexus_files(cfg, *, writer=None):
+    """Write the three piece E paths through S's writer, idempotently and in order."""
+    from oc_export_git import Repo
+    from oc_export_layout import REPO_README
+    from memory.formats import write_modes
+    from memory.gitwriter import MemoryWriter
+
+    repo = Repo(Path(cfg["nexus_data"]))
+    writer = writer if writer is not None else MemoryWriter(repo.path, Path(cfg["state_dir"]))
+    written_by = "piece E · quick-sol61-fast-xhigh ses_dc97418e0ffeYzQCb8s7gqr7Uj"
+
+    def message(subject, reason):
+        return f"{subject}\n\nReason: {reason}\nLevel: -\nWritten-By: {written_by}\n"
+
+    modes_commit = None
+    if repo.show("memory/desk-modes.yaml") is None:
+        modes = write_modes({"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}})
+        modes_commit = writer.commit(
+            {"memory/desk-modes.yaml": modes.encode("utf-8")},
+            message("memory · desk-modes · default · bar 1,2 · grill auto",
+                    "piece E of [ap:31RYU5]: seed the default level bar and Grill Me mode"),
+        )
+
+    files = {"memory/README.md": MEMORY_README.encode("utf-8")}
+    new_line = next(line for line in REPO_README.splitlines()
+                    if line.startswith("make. Written only by `oc.sh export`"))
+    current = repo.show("README.md")
+    lines = current.splitlines(keepends=True) if current is not None else []
+    if any(line.rstrip("\r\n") == OLD_README_LINE for line in lines):
+        updated = "".join(new_line + line[len(OLD_README_LINE):]
+                          if line.rstrip("\r\n") == OLD_README_LINE else line for line in lines)
+        files["README.md"] = updated.encode("utf-8")
+        readme_status = "updated the agreed line"
+    elif any(line.rstrip("\r\n") == new_line for line in lines):
+        readme_status = "the agreed line is already current"
+    else:
+        readme_status = "skipped the root README: HEAD has neither the old nor the new line"
+    readme_commit = writer.commit(
+        files, message("memory · README",
+                       "piece E of [ap:31RYU5]: nexus-data names its second writer; memory/README.md"),
+    )
+    return {"desk_modes_commit": modes_commit, "readme_commit": readme_commit, "root_readme": readme_status}
