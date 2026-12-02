@@ -33,11 +33,14 @@ class RefusingWire(OpenCodeWire):
 
     def __init__(self):
         super().__init__()
-        self.refuse_once, self.keep_refusing = False, False
+        self.refuse_once, self.keep_refusing, self.refuse_create = False, False, False
         self.refusals, self.fail_reads = 0, False
 
     def __call__(self, method, path, body=None, timeout=60):
         route = path.partition("?")[0]
+        if self.refuse_create and method == "POST" and route == "/api/session":
+            self.refuse_create = False
+            return 503, {"_tag": "CreateRefused", "message": "the create was refused"}
         if (self.refuse_once or self.keep_refusing) and method == "POST" and route.endswith("/prompt"):
             self.refuse_once = False
             self.refusals += 1
@@ -794,6 +797,140 @@ def test_a_session_this_leg_already_had_is_not_adopted_and_the_entry_is_not_call
     leg = store.read()["legs"][0]
     assert runtime.finish_calls == [] and leg["session"] not in ("ses_oldfailed000000000", "ses_new1")
     assert len(wire.sessions) == 3                           # one new session started; no prior one re-adopted
+
+
+# ------------------------------------------------------------------ unknown with a prior session (revision 1)
+
+def seed_prior_claude(host):
+    prior = "cc-00000000-0000-0000-0000-00000000feed"
+    oc_seat.record_first_input(prior, "claude", "the earlier job", None, socket=SOCKET)
+    host.records[prior] = {"execution_id": prior, "native_uuid": prior[3:], "generation": 1,
+                           "state": "ready", "owner": "host", "socket": SOCKET,
+                           "first_launched_at": time.time() - 600}
+    return prior
+
+
+def seed_prior_opencode(wire, sid="ses_oldestjob000000000000"):
+    oc_seat.record_first_input(sid, "opencode", "the earlier job", None, socket=SOCKET)
+    oc_client.oc_raw("POST", "/api/session", {"id": sid})
+    return sid
+
+
+@pytest.mark.parametrize("representation", ["attempts", "own_sessions"])
+def test_an_unknown_start_with_a_prior_session_observes_then_adopts_its_own_session(
+        representation, process_fixture, monkeypatch):
+    """EXIT_UNKNOWN while the socket answers with a session this leg already had (an attempt's session, or one
+    only in own_sessions): the old session is effective absence for this attempt, so the branch observes under
+    the existing bound and adopts the new session when it appears — never the next agent, never an entry call
+    on the old session."""
+    offline_starter(monkeypatch)
+    host = FakeHost(process_fixture)
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
+    FirstInputListings(host=host).patch(monkeypatch)
+    runtime = RelayRuntime(host)
+    prior = seed_prior_claude(host)
+    state = R.validate_start(start_args("--agent", f"{CLAUDE_AGENT},{CLAUDE_AGENT}", "--legs", "1"), runtime)
+    extra = ({"attempts": [{"agent": CLAUDE_AGENT, "session": prior, "start": "fixture",
+                            "status": "provider_error", "detail": "provider.quota"}]}
+             if representation == "attempts" else {"own_sessions": [prior]})
+    state["legs"][0].update(phase="prepared", agent=CLAUDE_AGENT, **extra)
+    store = R.SeriesStore("[ap:SERIES]")
+    with store.locked() as lock:
+        store._save(lock, state)
+    calls = {"n": 0}
+    real_send = host.m_send
+
+    def unknown_once(**p):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SeatError("❌ Claude host send: the Send's outcome is unknown (IPC reply lost). It was NOT "
+                            "repeated.", 5, lost=True)
+        return real_send(**p)
+    host.m_send = unknown_once
+    monkeypatch.setattr(R.time, "sleep", lambda s: None)
+    laps = [prior]                                             # the socket still answers with the old session first
+
+    def scripted(socket):
+        if laps:
+            return R.known(laps.pop(0))
+        return R.known([eid for eid in host.records if eid != prior][-1])
+    runtime.find_session = scripted
+    code = R.owner(store, runtime=runtime)
+    assert code == 3 and store.read()["outcome"]["reason"] == "cap_reached"
+    fresh = [eid for eid in host.records if eid != prior]
+    assert host.methods().count("launch") == 1 and len(fresh) == 1      # no next agent on the uncertain start
+    new_sid = fresh[0]
+    leg = store.read()["legs"][0]
+    assert leg.get("agent_index", 0) == 0
+    assert runtime.finish_calls == [new_sid]                   # the entry ran on the new session only
+    assert leg["attempts"][-1]["session"] == new_sid and leg["attempts"][-1]["status"] == "running"
+    assert leg["first_input"]["retained"] is False
+    if representation == "attempts":
+        assert leg["attempts"][0]["session"] == prior          # the old attempt is untouched history
+    else:
+        assert prior in leg["own_sessions"]
+
+
+def test_an_unknown_start_with_a_prior_session_past_the_bound_stops_crashed_not_refused(
+        process_fixture, monkeypatch):
+    """The same combination past the existing bound: one crashed stop, the attempt still `starting` — never a
+    start_refused record, no agent_index advance, no second launch, and no entry call on the old session."""
+    offline_starter(monkeypatch)
+    host = FakeHost(process_fixture)
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
+    FirstInputListings(host=host).patch(monkeypatch)
+    runtime = RelayRuntime(host)
+    prior = seed_prior_claude(host)
+    state = R.validate_start(start_args("--agent", f"{CLAUDE_AGENT},{CLAUDE_AGENT}", "--unknown-minutes", "0"),
+                             runtime)
+    state["legs"][0].update(phase="prepared", agent=CLAUDE_AGENT, own_sessions=[prior])
+    store = R.SeriesStore("[ap:SERIES]")
+    with store.locked() as lock:
+        store._save(lock, state)
+
+    def never_arrives(**p):
+        raise SeatError("❌ Claude host send: the Send's outcome is unknown (IPC reply lost). It was NOT "
+                        "repeated.", 5, lost=True)
+    host.m_send = never_arrives
+    monkeypatch.setattr(R.time, "sleep", lambda s: None)
+    runtime.find_session = lambda socket: R.known(prior)       # the socket keeps answering with the old session
+    assert R.owner(store, runtime=runtime) == 3
+    state = store.read()
+    assert state["outcome"]["reason"] == "crashed"             # the base read this as start_refused
+    leg = state["legs"][0]
+    assert leg["phase"] == "starting" and leg["session"] is None
+    assert leg["attempts"][-1]["status"] == "starting" and leg["attempts"][-1]["session"] is None
+    assert leg.get("agent_index", 0) == 0 and leg["checks"][0]["id"] == "W"
+    assert host.methods().count("launch") == 1 and runtime.finish_calls == []
+
+
+def test_a_definite_refusal_with_a_prior_session_keeps_todays_refused_path(process_fixture, monkeypatch):
+    """A definitively refused start (the create itself refused) where the socket's answer is a session this leg
+    already recorded (an earlier provider_error attempt): today's fallback is preserved — start_refused, the
+    switch to the next agent. Absence decides only a definite refusal."""
+    offline_starter(monkeypatch)
+    wire = RefusingWire()
+    monkeypatch.setattr(oc_client, "oc_raw", wire)
+    FirstInputListings(wire=wire).patch(monkeypatch)
+    runtime = RelayRuntime(wire)
+    prior = seed_prior_opencode(wire)
+    state = R.validate_start(start_args("--agent", f"{OPENCODE_AGENT},{OPENCODE_AGENT}", "--legs", "1"), runtime)
+    state["legs"][0].update(phase="prepared", agent=OPENCODE_AGENT,
+                            attempts=[{"agent": OPENCODE_AGENT, "session": prior, "start": "fixture",
+                                       "status": "provider_error", "detail": "provider.quota"}])
+    store = R.SeriesStore("[ap:SERIES]")
+    with store.locked() as lock:
+        store._save(lock, state)
+    wire.refuse_create = True
+    assert R.owner(store, runtime=runtime) == 3
+    leg = store.read()["legs"][0]
+    assert runtime.finish_calls == []                          # the entry was never called on the old session
+    assert leg["attempts"][0]["session"] == prior and leg["attempts"][0]["status"] == "provider_error"
+    assert leg["attempts"][1]["status"] == "start_refused" and leg["attempts"][1]["session"] is None
+    assert leg["attempts"][-1]["session"] not in (None, prior) and leg["attempts"][-1]["status"] == "running"
+    assert leg["agent_index"] == 1 and leg["switches"][-1]["reason"] == "start_refused"
+    assert store.read()["outcome"]["reason"] == "cap_reached"
+    assert list(wire.sessions) == [prior, leg["attempts"][-1]["session"]]
 
 
 # ------------------------------------------------------------------ B: the outcome is unknown

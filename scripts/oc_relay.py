@@ -3450,13 +3450,15 @@ def leg_agents(cast: dict, role: str) -> list[str]:
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted; a start that fails after its session existed is that session's recovery — finished and adopted through the first-input owner, retained with one crashed stop, or observed in place while the outcome is unknown — never the next agent's start.,
+#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted; a start that fails after its session existed is that session's recovery — finished and adopted through the first-input owner, retained with one crashed stop, or observed in place while the outcome is unknown — never the next agent's start; a session this leg had before is effective absence, decided before the outcome, so an unknown start with an old session on the socket stays unknown instead of reading as refused.,
 # ]
 def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
     """Step-down and step-up legs each try their own ordered list. A start that fails after its session existed
     is that session's recovery, not the next agent's start: the created session is finished and adopted through
     the first-input owner, retained with one crashed stop, or — while the outcome is unknown — observed in place
-    under the existing bound. Only a proved pre-creation refusal moves to the next agent, as before."""
+    under the existing bound. A session this leg recorded before the attempt (attempts or own_sessions) is
+    effective absence for this attempt, filtered before the outcome is classified: absence proves only a
+    definite refusal, never an unknown one."""
     import oc_backend
     while True:
         state = store.read()
@@ -3497,14 +3499,18 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
             leg["start_error"] = output.getvalue() + str(exc)
             exit_code = getattr(exc, "exit_code", getattr(exc, "code", None))
             # Keep the failure text and nothing else yet: a failure after its session existed is that session's
-            # recovery, never a fresh start. Unknown observes in place under the existing bound; a readable
-            # empty socket after a definite refusal is the pre-creation refusal it always was.
+            # recovery, never a fresh start. A session this leg recorded before the attempt is not this
+            # attempt's: effective absence for it, decided before the outcome is classified — absence keeps a
+            # definite refusal a refusal, and keeps EXIT_UNKNOWN unknown (observed under the existing bound)
+            # instead of reading as a refusal nobody knows happened.
             adopted = False
             while True:
                 found = runtime.find_session(leg["socket"])
-                empty = found.status != "unknown" and not found.value
+                prior = {s for s in (a.get("session") for a in leg.get("attempts", [])) if s} | set(
+                    leg.get("own_sessions", []))
+                absent = found.status != "unknown" and (not found.value or found.value in prior)
                 unknown = found.status == "unknown" or (isinstance(exc, oc_backend.SeatError)
-                                                        and exc.exit_code == oc_backend.EXIT_UNKNOWN and empty)
+                                                        and exc.exit_code == oc_backend.EXIT_UNKNOWN and absent)
                 if unknown:
                     mapped = wait_mapping(5, text=leg["start_error"], now=time.time(),
                                           unknown_since=leg.get("unknown_since"),
@@ -3518,9 +3524,7 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
                     leg["attempts"][-1].update(detail=leg["start_error"], exit_code=exit_code)
                     save_leg(store, leg)
                     return finish(store, runtime, mapped.reason, mapped.detail)
-                prior = {s for s in (a.get("session") for a in leg.get("attempts", [])) if s} | set(
-                    leg.get("own_sessions", []))
-                if empty or (found.value and found.value in prior):
+                if absent:
                     break                                # proved pre-creation refusal: the refused path below
                 verdict = classify_found_start(runtime, found.value)
                 if verdict["adopt"]:
