@@ -1217,21 +1217,11 @@ function renderOlderManager() {
   const view = olderManagerView();
   lib.paint(node, view && lib.words(view.verdict, view.info.sendable ? view.choice : null, {compact}));
 }
-const MANAGER_MOVE_MS = 20000;  // past the frame's own target action: its 1.5 s discovery and 13 s ACK wait
-async function currentManagerSelected(info) {
-  const end = Date.now() + MANAGER_MOVE_MS;
-  const there = () => !state.targetValidationAbort && !state.pendingTarget && (info.backend === 'opencode' ? state.ocManagerTarget?.sessionId === info.id :
-    !state.ocManagerTarget && state.claudeTarget?.executionId === info.id && (isClaudeManager() || reconnectableManager()));
-  while (!there()) {
-    if (Date.now() >= end) throw new Error('its selection did not finish');
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-}
 // @beacon[
 //   id=opc-pane@moveToCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The older-Manager banner selects the current Manager through its row's openCurrentManager path and revokes the older target immediately. It waits for the validated target then calls ordinary send() only for the unsent draft; an empty box navigates without sending or staging anything. The existing move lock and draft-change check remain; completion leaves Reply note hosts and newer focused controls alone.,
+//   comment=The older-Manager banner selects the current Manager through its row's openCurrentManager path, whose own deliberate choice retires the older target for new Sends at once through the frame's bridge; nothing is revoked or awaited here. It says so when that press left no pending choice, then calls ordinary send() only for the unsent draft, which waits for the pending choice; an empty box navigates without sending or staging anything. The existing move lock and draft-change check remain; completion leaves Reply note hosts and newer focused controls alone.,
 // ]
 async function moveToCurrentManager() {
   const view = state.managerMove ? null : olderManagerView();
@@ -1243,8 +1233,7 @@ async function moveToCurrentManager() {
   try {
     const text = choice.kind === 'go' ? null : draftText(id);
     if (!currentManagerFrame()?.open(info.id)) throw new Error('it could not be opened');
-    revokeManagerAuthority();
-    await currentManagerSelected(info);
+    if (!state.pendingTarget) throw new Error('it could not be selected');
     if (choice.kind === 'go') return;
     if (draftText(id) !== text) throw new Error('the text changed while moving');
     await send(id);
@@ -1259,6 +1248,8 @@ async function moveToCurrentManager() {
 function renderTarget() {
   for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
   const native = state.backend === 'claude';
+  // A healthy pending choice is the destination Send will wait for, so only its own failure disables Send.
+  const choosing = !!state.pendingTarget && !state.pendingTarget.failed;
   paintSendCue();
   if (globalThis.opcOlderManager) renderOlderManager();
   renderClaudeLayout(native);
@@ -1267,7 +1258,7 @@ function renderTarget() {
   if (native && state.ocManagerTarget) {
     const t=state.ocManagerTarget, api=openCodeManagerApi(); let pending=null;
     try { pending=api.pending(t); } catch (e) { state.ocManagerError=e.message; }
-    $('send-btn').disabled=!!(state.sending || state.refineAbort || state.targetValidationAbort || pending);
+    $('send-btn').disabled=!!(state.sending || state.refineAbort || (!choosing && state.targetValidationAbort) || pending);
     if ($('refine-send-btn')) $('refine-send-btn').disabled=$('send-btn').disabled;  // Refine and Send is a Send: available when Send is
     if (!state.refineAbort) $('refine-btn').disabled=!!state.targetValidationAbort && ls.get(K.nativeNoContext,'false') !== 'true';
     $('native-context-choice').hidden=false; $('native-no-context').checked=ls.get(K.nativeNoContext,'false') === 'true';
@@ -1280,8 +1271,7 @@ function renderTarget() {
     renderClaudeManager(); renderNewManager(); paintDetailsSummary(); return;
   }
   $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
-   (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.pendingTarget || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
-      (pendingConversationSend() && !reconnectableManager()))));
+   (native && ((!choosing && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudeTargetError || (pendingConversationSend() && !reconnectableManager()))) || !!state.pendingTarget?.failed || !!state.claudeJournalError || !!state.claudeControlSending)));
   if ($('refine-send-btn')) $('refine-send-btn').disabled = $('send-btn').disabled;  // Refine and Send is a Send: available when Send is
   if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.pendingTarget) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
@@ -3480,7 +3470,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
   const ticket = choiceTicket(state.targetRevision);
   // away: an origin-bound Send whose Manager is no longer the selection; the selection's own state is not its business.
   const away = !!origin && !selectedNow(origin);
-  if (!away && (state.targetValidationAbort || state.pendingTarget)) return sendStopped('Connecting to the selected Manager · draft retained','info');
+  if (!away && state.targetValidationAbort) return sendStopped('Connecting to the selected Manager · draft retained','info');
   const selected = origin ? origin.target : state.claudeTarget;
   if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return sendStopped(endedManagerText(selected),'info');
   if (selected?.source === 'host' && selected.role === 'Manager' && !isClaudeManager(selected) && !reconnectableManager(selected)) return sendStopped('Connecting · readiness is checked automatically; draft retained','info');
@@ -3699,17 +3689,35 @@ async function controlClaude(operation,value) {
 //   kind=ast,
 //   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Bound Sends and automatic Replies keep their existing waits and target and draft guards. Return a stop or unconfirmed result to Reply without changing journal, receipts or legacy focus return.,
 // ]
+// A Send under the pending Manager choice binds to that choice: it waits on the existing renderTarget waiters until
+// the choice validates (then the Send continues to it) or fails (then it stops with the words kept). It returns the
+// stop's reason without writing it, so send() speaks last: the validation's own 'Ready' line can never outlive it.
+async function awaitPendingChoice(draftId, choice) {
+  const full = draftText(draftId);
+  const stop = reason => ({reason});
+  if (choice.failed) return stop('Not sent: the selected Manager is not confirmed (' + choice.failed + ') · draft retained');
+  status('Waiting for the selected Manager to be confirmed; this Send goes there · draft retained', 'info');
+  while (state.pendingTarget === choice && !choice.failed) await new Promise(wake => replySendWaiters.add(wake));
+  if (choice.failed) return stop('Not sent: the selected Manager is not confirmed (' + choice.failed + ') · draft retained');
+  if ((state.pendingTarget && state.pendingTarget !== choice) || !sameIntent(authorityIntent(), choice.target))
+    return stop('The Manager choice changed; check it and Send again · draft retained');
+  if (draftText(draftId) !== full) return stop('The draft changed while the Manager was being confirmed; Send again · draft retained');
+  return null;
+}
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null) {
   const chained = chainFocus !== undefined;
   let focused = chained ? chainFocus : document.activeElement;
   // An origin (RA&S's Refine witness, Reply's chain at → Send) binds this Send to the conversation its job began on: a later
   // selection never retargets or stops it, and it waits for a Send in flight or unresolved there as Reply's automatic Send does.
   const bound = !!(origin && drafts), waits = automatic || bound;
+  // A Send pressed while a Manager choice is pending binds to that choice and waits for its validation (E2).
+  const choosing = !waits && state.pendingTarget ? state.pendingTarget : null;
   if (waits && (!drafts || !drafts.get(which))) return { reason: 'the staged draft no longer exists' }; // never fall back to the main box
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
   if (replySends.has(draftId)) return;
   if (waits) replySends.add(draftId);
+  if (choosing) replySends.add(draftId);
   try {
   let witness = bound ? originWitness(origin, draftId) : null;
   const refused = automatic || replyCurrent ? 'Reply not sent: ' : 'Refine & Send: not sent: ';
@@ -3740,6 +3748,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
       }
     } catch (e) { drafts.mark(draftId,'failed',refused+e.message); status(draftWho(draftId)+refused+e.message,'err'); return { reason: e.message }; }
   }
+  if (choosing) { const stop = await awaitPendingChoice(draftId, choosing); if (stop) return sendStopped(stop.reason, 'info'); }
   if (state.sending) {
     const reason = 'another Send was in flight; wait for it to settle';
     if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId)+'Not sent: '+reason,'err');
@@ -3807,7 +3816,7 @@ async function send(which, automatic = false, chainFocus, origin = null, replyCu
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
     return { reason: e.message, uncertain: posted };
   } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox() && document.activeElement === focused) box.focus(); }
-  } finally { if (waits) replySends.delete(draftId); }
+  } finally { if (waits || choosing) replySends.delete(draftId); }
 }
 
 // @beacon[
