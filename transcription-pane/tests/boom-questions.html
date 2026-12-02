@@ -64,6 +64,7 @@
           if(word==='flush'){if(this.fresh){this.fresh=false;this.port.onmessage?.({data:new Int16Array(16000).fill(123)});}this.port.onmessage?.({data:'done'});}
         }}}connect(){}disconnect(){}};
         window.managerTarget={id:'MAIN_MANAGER_TARGET'};window.mainSends=0;
+        document.addEventListener('keydown',event=>{if(event.key==='Enter'&&event.ctrlKey)window.mainSends++;});
       `;
       const loaded=new Promise(resolve=>frame.onload=resolve);
       frame.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="'+S+'note-editor.css"><link rel="stylesheet" href="'+S+'boom-question.css">'+
@@ -105,17 +106,20 @@
       Q('.boom-question-close').click();B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
       check(device+': Close and reopen keep unsent words on this device',Q('textarea').value==='Before.\n\nraw question\n\nAfter.');
       Q('textarea').value='My direct question';Q('textarea').dispatchEvent(new w.Event('input'));
-      Q('.boom-question-send').click();Q('.boom-question-send')?.click();await until(()=>!d.querySelector('.boom-question'),'question accepted');
+      Q('textarea').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
+      Q('.boom-question-send')?.click();await until(()=>!d.querySelector('.boom-question'),'question accepted');
       check(device+': one question goes directly to its program, never to the Manager',f.requests.filter(body=>body.mode==='ask').length===1&&
         f.requests.find(body=>body.mode==='ask').handle==='[ap:ABC123]'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT'&&w.managerTarget.id==='MAIN_MANAGER_TARGET'&&w.mainSends===0);
       const model=api.boom().model,op=[...model.state.operations.values()][0];
       await until(()=>!op.polling,'initial operation observation');f.complete=true;await model.pollOperation(op);
       await until(()=>B('.boom-answer-title')?.textContent==='My direct question','new answer in the list');
       check(device+': the completed answer appears in the list and sub-view',B('.boom-question-select').options.length===38&&B('.boom-question-select').value===op.id);
-      B('[data-boom-act="refresh-program"]').click();B('[data-boom-act="rebuild-program"]').click();await sleep(50);
+      f.fail=true;B('[data-boom-act="refresh-program"]').click();B('[data-boom-act="rebuild-program"]').click();await sleep(50);
       const rebuild=[...model.state.operations.values()].find(item=>item.mode==='rebuild');
       await until(()=>rebuild&&!rebuild.polling,'rebuild observation');
       check(device+': deliberate rebuild has its own operation and never re-asks the question',f.requests.filter(body=>body.mode==='rebuild').length===1&&f.requests.filter(body=>body.mode==='ask').length===1);
+      check(device+': a failed rebuild is named while the previous answer remains readable',B('.boom-error')?.textContent.includes('Gatherer failed')&&!!B('.boom-answer'));
+      f.fail=false;
       if(device==='phone') {
         f.complete=false;B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
         check('phone: acknowledged question words do not return on reopening',Q('textarea').value==='');

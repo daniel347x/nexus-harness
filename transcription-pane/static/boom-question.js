@@ -100,17 +100,23 @@
   //   id=opc-pane@submitBoomQuestion,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Submit one question to its captured program callback, never the Manager. One in-flight submission and a stable operation id let a lost reply be queried or joined without starting a second request. Acknowledgement clears only the unchanged question buffer; later edits and failed submissions keep their words.,
+  //   comment=Submit one question to its captured program callback, never the Manager. An already finishing recording drains its own chunks before submission. One in-flight submission and a stable operation id let a lost reply be joined without starting a second request. Acknowledgement clears only the unchanged question buffer; later edits and failed submissions keep their words.,
   // ]
   async function send(r) {
     sync(r);
     if (r.sending) return;
     if (r.run) { say(r, 'Refine is still running; send the question once it has finished.'); return; }
-    if (!r.text.trim()) { say(r, 'Dictate or type a question first.'); return; }
-    const submitted = r.text;
-    r.operation = r.operation?.text === submitted ? r.operation : { id: crypto.randomUUID(), text: submitted };
-    r.sending = true; paint(r); say(r, 'Sending this question directly to ' + r.handle + '…');
+    r.sending = true; paint(r);
     try {
+      if (recorder?.draining(r.handle)) {
+        say(r, 'Waiting for this recording’s last chunks and Refine…');
+        while (recorder.draining(r.handle)) await new Promise(done => setTimeout(done, 50));
+        sync(r);
+      }
+      if (!r.text.trim()) { say(r, 'Dictate or type a question first.'); return; }
+      const submitted = r.text;
+      r.operation = r.operation?.text === submitted ? r.operation : { id: crypto.randomUUID(), text: submitted };
+      say(r, 'Sending this question directly to ' + r.handle + '…');
       await r.submit(submitted, r.operation.id);
       sync(r);
       if (r.text === submitted) {
@@ -166,7 +172,6 @@
     const v = view; if (!v) return false;
     sync(v.buffer); view = null;
     if (v.sheet && recorder) {
-      recorder.cancelSend(v.buffer.handle);
       void Promise.resolve(questionPlayback?.()).finally(() => {
         if (!view && globalThis.opcDictation.preparePlayback === combinedPlayback)
           globalThis.opcDictation.preparePlayback = previousPlayback;
