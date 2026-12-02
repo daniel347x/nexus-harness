@@ -258,3 +258,45 @@ def test_blindness_never_reads_the_mixed_page(tmp_path):
     with pytest.raises(B.BookkeepingError, match="6.1"):
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=bad))
     assert not bad.calls
+
+
+SPEC_LIKE_NOTE = (
+    "Prose.\n\n"
+    "```python\n"
+    "class Example:\n"
+    "    pass\n"
+    "```\n"
+    "```text\n"
+    "oc.sh step PAGE --dry-run\n"
+    "```\n"
+    "```text\n"
+    "~/.local/state/OPERATION_KEY/\n"
+    "```\n"
+    "`OPERATION_KEY` is a filesystem-safe digest.\n\n"
+    "```yaml\n"
+    "conductor_run:\n"
+    "  schema_version: 1\n"
+    "```\n"
+)
+
+
+def test_spec_like_mixed_fences_keep_the_history_walk_readable():
+    # plan_step derives every full job's core through derive_inputs; a unit child
+    # whose note mixes python/text examples with YAML illustrations must not make
+    # that walk parse intervening prose as YAML.
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        result("[ap:R1]", "[ap:UNIT]"),
+        consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]"]),
+        accept("[ap:P1]", "[ap:UNIT]"),
+        node("[ap:OWN]", "📁 Chain 1", "[ap:UNIT]"),
+        node("[ap:SKY]", "SkyView", "[ap:UNIT]"),
+        node("[ap:SPEC]", "UnitSpec · LOCKED · rev 3", "[ap:UNIT]", note=SPEC_LIKE_NOTE),
+    ]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(), {"standing_inputs": []})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert "[ap:SPEC]" in [i["ap"] for i in got["inputs"]]
+    assert got["frontier"][0]["prefix"] == "[ap:P1]"

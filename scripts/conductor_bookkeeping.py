@@ -50,7 +50,9 @@ HANDOFF_KEYS = {
 }
 COMMANDS = {"seat.dispatch", "seat.quick", "seat.fork", "seat.resume", "relay.start", "relay.resume"}
 HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}))")
-FENCE = re.compile(r"^```(?:yaml|yml)?[ \t]*\r?\n(.*?)^```[ \t]*$", re.M | re.S)
+FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
+FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
+RECORD_INFOS = ("", "yaml", "yml")
 REMINDER = (
     "Reminder: follow the Primary Worker Clause [ap:6EKDRI] — load what the dispatch above marks load: before "
     "(worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
@@ -153,20 +155,64 @@ def _fenced(value):
     return "```yaml\n" + yaml.safe_dump(value, allow_unicode=True, sort_keys=False) + "```\n"
 
 
+def _fence_blocks(note):
+    """Complete fenced blocks as (info, body, body_start, start, end).
+
+    Markdown boundaries: an opening line is 3+ backticks or tildes with an
+    optional info string; the block ends at the next line of the same character,
+    at least as long, carrying no info. A closing fence therefore never opens
+    another block, so fenced examples around a record cannot make the reader
+    parse intervening prose as YAML. start/end span the block's exact source
+    bytes (opener through the closing marker, without its line ending);
+    body_start is where the body begins; info is the opener's info string.
+    """
+    blocks, fence, offset = [], None, 0
+    for line in note.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if fence is None:
+            mark = FENCE_OPEN.match(stripped)
+            if mark:
+                marks = mark[1]
+                rest = stripped[len(marks):]
+                info = rest if FENCE_INFO_OK.fullmatch(rest) else rest.strip()
+                fence = (marks, info, offset, offset + len(line), [])
+        else:
+            marks, info, start, body_start, body = fence
+            if (len(stripped) >= len(marks) and stripped.startswith(marks[0] * len(marks))
+                    and not (set(stripped) - {marks[0], " ", "\t"})):
+                blocks.append((info, "".join(body), body_start, start, offset + len(stripped)))
+                fence = None
+            else:
+                body.append(line)
+        offset += len(line)
+    return blocks
+
+
 def _record(note, key, *, required=False):
-    """Read one typed mapping, fenced or bare, without reserializing its surroundings."""
+    """Read one typed mapping, fenced or bare, without reserializing its surroundings.
+
+    Only yaml, yml and bare fenced blocks are records; a closing fence never
+    opens another block, and a key-looking line inside a plain fenced example is
+    not a bare top-level record.
+    """
     found = []
-    spans = list(FENCE.finditer(note))
-    for match in spans:
-        if re.search(rf"\b{re.escape(key)}\s*:", match[1]):
-            value = _yaml(match[1])
+    blocks = _fence_blocks(note)
+    for info, body, *_ in blocks:
+        if info in RECORD_INFOS and re.search(rf"\b{re.escape(key)}\s*:", body):
+            value = _yaml(body)
             if isinstance(value, dict) and key in value:
                 found.append(value[key])
-    if not found and re.search(rf"^{re.escape(key)}\s*:", note, re.M):
-        # Bare records are used by live ConductorState notes too.
-        value = _yaml(note)
-        if isinstance(value, dict) and key in value:
-            found.append(value[key])
+    if not found:
+        pieces, cursor = [], 0
+        for _info, _body, _body_start, start, end in blocks:
+            pieces.append(note[cursor:start])
+            cursor = end
+        outside = "".join(pieces) + note[cursor:] if pieces else note
+        if re.search(rf"^{re.escape(key)}\s*:", outside, re.M):
+            # Bare records are used by live ConductorState notes too.
+            value = _yaml(note)
+            if isinstance(value, dict) and key in value:
+                found.append(value[key])
     _require(len(found) <= 1, f"There must be only one {key} block.")
     if required:
         _require(len(found) == 1 and isinstance(found[0], dict), f"The {key} block is absent or malformed.")
@@ -272,8 +318,9 @@ def parse_return_page(note: str, page: str) -> dict:
                 for i, h in enumerate(headings)}
     for name in SECTIONS[:-1]:
         _text(sections[name], f"The {name} section")
-    blocks = list(FENCE.finditer(sections["Run"]))
-    _require(len(blocks) == 1 and not (sections["Run"][:blocks[0].start()] + sections["Run"][blocks[0].end():]).strip(),
+    blocks = _fence_blocks(sections["Run"])
+    outside = (sections["Run"][:blocks[0][3]] + sections["Run"][blocks[0][4]:]) if blocks else sections["Run"]
+    _require(len(blocks) == 1 and blocks[0][0] in RECORD_INFOS and not outside.strip(),
              "Run must contain exactly one fenced YAML block.")
     envelope = _mapping(_yaml(blocks[0][1]), "Run", {"run"}, {"run"})
     run = _mapping(envelope["run"], "run", RUN_KEYS,
@@ -909,7 +956,8 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
 def _document(note, key):
     """The exact YAML source document and AST containing one owned root key."""
     matches = []
-    candidates = [(m[1], m.start(1)) for m in FENCE.finditer(note)]
+    candidates = [(body, offset) for info, body, offset, _start, _end in _fence_blocks(note)
+                  if info in RECORD_INFOS]
     if not candidates:
         candidates = [(note, 0)]
     for body, offset in candidates:
@@ -2464,11 +2512,12 @@ async def publish_receipt(journal, *, runtime, create_only=False):
         if create_only:
             return receipt
         _, note = await runtime.wf.read_note(receipt)
-        matches = [m for m in FENCE.finditer(note) if re.search(r"^conductor_run:", m[1], re.M)]
+        matches = [block for block in _fence_blocks(note)
+                   if block[0] in RECORD_INFOS and re.search(r"^conductor_run:", block[1], re.M)]
         _require(len(matches) == 1, "The citable receipt block is missing or ambiguous.",
                  code="receipt_conflict", step="receipt", outcome="unknown")
         replacement = _fenced({"conductor_run": journal.summary()}).rstrip("\n")
-        old = matches[0].group()
+        old = note[matches[0][3]:matches[0][4]]
         if old != replacement:
             base = "receipt publication"
             name = base if base not in journal.data["effects"] else base + ": " + _digest(replacement)

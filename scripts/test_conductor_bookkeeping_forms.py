@@ -382,3 +382,93 @@ def test_dispatch_cast_check_reads_the_accepted_list_and_mapping_forms():
     with pytest.raises(B.BookkeepingError, match="not in this program's cast"):
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
     assert not runtime.writes
+
+
+SPEC_LIKE_NOTE = (
+    "Intro prose before the examples.\n\n"
+    "```python\n"
+    "class Example:\n"
+    "    pass\n"
+    "```\n"
+    "Commands:\n\n"
+    "```text\n"
+    "oc.sh step PAGE --dry-run\n"
+    "```\n"
+    "```text\n"
+    "~/.local/state/PROGRAM_CORE/OPERATION_KEY/\n"
+    "```\n"
+    "`OPERATION_KEY` is a filesystem-safe digest of the identity above.\n\n"
+    "### Receipt shape\n\n"
+    "```yaml\n"
+    "conductor_run:\n"
+    "  schema_version: 1\n"
+    "  operation: \"return-17\"\n"
+    "```\n\n"
+    "An apparent record inside a plain example:\n\n"
+    "```text\n"
+    "conductor_return: {schema_version: 1}\n"
+    "```\n\n"
+    "A genuine typed record after the examples:\n\n"
+    "```yaml\n"
+    "conductor_log:\n"
+    "  schema_version: 1\n"
+    "  program: \"[ap:PROG]\"\n"
+    "  operation: \"log-1\"\n"
+    "```\n"
+)
+
+
+def test_mixed_fences_leave_intervening_prose_unparsed():
+    # The LOCKED-spec shape: the closing lines of python/text examples must not
+    # open bare fences that swallow prose and the next YAML illustration.
+    B = engine()
+    assert B._record(SPEC_LIKE_NOTE, "conductor_run") == {"schema_version": 1, "operation": "return-17"}
+    assert B._record(SPEC_LIKE_NOTE, "conductor_log") == {
+        "schema_version": 1, "program": "[ap:PROG]", "operation": "log-1"}
+    # A key-looking line inside a plain example is not a bare top-level record.
+    assert B._record(SPEC_LIKE_NOTE, "conductor_return") is None
+
+
+@pytest.mark.parametrize("opener", ["```yaml\n", "```yml\n", "```\n"])
+def test_fenced_record_forms_remain_readable(opener):
+    B = engine()
+    note = opener + yaml.safe_dump(
+        {"conductor_log": {"schema_version": 1, "program": "[ap:PROG]", "operation": "log-1"}},
+        sort_keys=False) + "```\n"
+    assert B._record(note, "conductor_log")["operation"] == "log-1"
+
+
+def test_bare_top_level_record_remains_readable():
+    B = engine()
+    note = "conductor_return:\n  schema_version: 1\n  program: \"[ap:PROG]\"\n  operation: \"bare-1\"\n"
+    assert B._record(note, "conductor_return")["operation"] == "bare-1"
+
+
+def test_true_malformed_and_duplicate_typed_records_still_fail():
+    B = engine()
+    with pytest.raises(B.BookkeepingError, match="Malformed YAML"):
+        B._record("```yaml\nconductor_run: [unclosed\n```\n", "conductor_run")
+    duplicate = fenced({"conductor_run": {"schema_version": 1}}) + fenced({"conductor_run": {"schema_version": 2}})
+    with pytest.raises(B.BookkeepingError, match="only one conductor_run"):
+        B._record(duplicate, "conductor_run")
+
+
+def test_run_section_keeps_rejecting_stray_examples_around_the_run_block():
+    B = engine()
+    run_part = "## Run\n" + fenced({"run": run_block()})
+    source = page()
+    assert source.endswith(run_part)
+    stray = source[:-len(run_part)] + "## Run\n```text\nnotes\n```\n" + fenced({"run": run_block()})
+    with pytest.raises(B.BookkeepingError, match="exactly one fenced YAML block"):
+        B.parse_return_page(stray, "[ap:PAGE]")
+    parsed = B.parse_return_page(source, "[ap:PAGE]")
+    assert parsed["run"]["id"] == "return-17"
+
+
+def test_exact_source_window_survives_mixed_fences():
+    B = engine()
+    note = "```text\nexample\n```\n" + fenced({"conductor_state": {"next_step": "Read the page."}})
+    fields = B._source_fields(note, "conductor_state")
+    window = fields["next_step"]
+    # The window spans key start to value end inside the real block's coordinates.
+    assert note[window["start"]:window["end"]] == "next_step: Read the page."

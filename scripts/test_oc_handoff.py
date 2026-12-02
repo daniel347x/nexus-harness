@@ -709,7 +709,7 @@ def test_production_reconciliation_reads_native_identity_not_a_title(tmp_path, m
     if backend == "claude" and bound:
         row["execution"] = {"backend": "claude", "id": target}
     root_name, root_note = fake.notes["[ap:PROG]"]
-    root = B._yaml(next(B.FENCE.finditer(root_note))[1])
+    root = B._yaml(B._fence_blocks(root_note)[0][1])
     root["program_interface"]["sessions"].append(row)
     fake.notes["[ap:PROG]"] = root_name, fenced(root)
     runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path)
@@ -826,7 +826,7 @@ def test_successful_existing_owner_receipt_adds_no_native_availability_gate(tmp_
     from types import SimpleNamespace
     runtime = HandoffRuntime(tmp_path)
     name, note = runtime.notes["[ap:PROG]"]
-    root = B._yaml(next(B.FENCE.finditer(note))[1])
+    root = B._yaml(B._fence_blocks(note)[0][1])
     root["program_interface"]["sessions"].append({"number": 4, "opencode_session_id": "ses_successor4", "state": "running"})
     runtime.notes["[ap:PROG]"] = name, fenced(root)
     owner = B.BookkeepingRuntime(runtime, journal_directory=tmp_path)
