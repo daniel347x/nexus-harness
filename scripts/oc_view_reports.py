@@ -15,6 +15,7 @@ from engine.meta.rules import activity, links, session_socket
 from oc_binding import row_session_id
 from oc_claude_view import is_claude_id, phase_note
 from oc_claude_view import messages as claude_messages
+from workflowy_read import split_node_read
 
 ACCOUNT_CALLS = 24
 ACCOUNT_BYTES = 64 * 1024
@@ -144,9 +145,10 @@ def dispatch_number(inventory, entry, worker):
 #   id=oc-view@read_accounts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Bounded direct-child human accounts for selected conductor reports and worker sockets; guarded notes and explicit fallback errors; archived accounts read from the archive and marked so.,
+#   comment=Bounded direct-child human accounts for selected reports and sockets; the shared node.read splitter removes leading archive and elision banners while archive labels guards crops and fallback errors stay explicit.,
 # ]
 async def read_accounts(requests, progress=None, client=None, program=None):
+    """Read bounded accounts through shared node framing, retaining existing display normalization."""
     from oc_view import Workflowy, _HEAD_RE
 
     result = {"accounts": {}, "calls": 0, "notes": []}
@@ -235,12 +237,9 @@ async def read_accounts(requests, progress=None, client=None, program=None):
                 text = await call(wf, "node", "read", {
                     "node_handle": target, "max_lines": 24, "with_line_numbers": False,
                 })
-                archived = text.startswith("⚠️⚠️⚠️ ARCHIVED NODE")
-                if archived:
-                    _, _, text = text.partition("\n")
-                elif text.startswith("⚠"):
+                archived, name, note = split_node_read(text)
+                if not archived and name.startswith("⚠"):
                     raise RuntimeError("unavailable account")
-                _, _, note = text.partition("\n")
                 note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
                 result["accounts"][handle] = {"text": crop_ends(note, 650), "source": target,
                                                "kind": ("human account" if child else "report note") + (" (archived)" if archived else "")}

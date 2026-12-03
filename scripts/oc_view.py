@@ -453,7 +453,7 @@ def _lift_sse_limit() -> None:
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling. Replies read up to SSE_EVENT_LIMIT (16 MiB); a larger one raises ReplyTooLarge at once. One made while a keeper pass is open carries its PassDeadline: every call bounded (WorkflowyUnreachable), an abandoned session closed without waiting on the daemon.,
+#   comment=Shared SDK Workflowy client; invocation keys recover lost answers without repeating writes and whole-note reads share archive and elision banner splitting. Replies up to SSE_EVENT_LIMIT (16 MiB) read and larger replies raise ReplyTooLarge. A keeper pass client carries its PassDeadline with bounded calls and abandoned sessions closed without waiting on the daemon.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -615,7 +615,9 @@ class Workflowy:
         return txt
 
     async def read_note(self, handle: str) -> tuple[str, str]:
-        """(name_line, note_body) of a live or archived node, without the archive warning."""
+        """(name_line, note_body), with only recognized leading daemon banners removed."""
+        from workflowy_read import split_node_read
+
         txt = await self.read_note_text(handle)
         try:
             j = json.loads(txt)
@@ -623,9 +625,7 @@ class Workflowy:
                 raise RuntimeError(json.dumps(j["error"])[:300])
         except json.JSONDecodeError:
             pass
-        if txt.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
-            _, _, txt = txt.partition("\n")
-        first, _, rest = txt.partition("\n")
+        _, first, rest = split_node_read(txt)
         return first, rest
 
     async def children(self, handle: str) -> list[dict]:

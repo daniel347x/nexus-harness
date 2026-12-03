@@ -118,6 +118,7 @@ from oc_common import (
     CONFIG_SOURCE,
 )
 from oc_registry import RegistryError, move_closed_rows, read_registry
+from workflowy_read import split_node_read
 
 SEAL_NAME = "Program Seal"
 
@@ -368,7 +369,7 @@ async def program_lock(core: str, seconds: float = LOCK_SECONDS):
 
 
 async def read_node(wf, handle: str) -> dict:
-    """One whole-note node.read: {name, note, archived, error (None | unreadable | transient), detail}."""
+    """Whole node.read through the shared banner splitter; retain archive status and exact note framing."""
     try:
         txt = await wf.read_note_text(handle)
     except Exception as error:  # noqa: BLE001
@@ -378,10 +379,7 @@ async def read_node(wf, handle: str) -> dict:
         detail = json.dumps(j.get("error"))[:300]
         return {"error": oc_seal_status.classify_error(detail), "detail": detail, "archived": None,
                 "name": "", "note": ""}
-    archived = txt.startswith("⚠️⚠️⚠️ ARCHIVED NODE")
-    if archived:
-        _, _, txt = txt.partition("\n")
-    name, _, note = txt.partition("\n")
+    archived, name, note = split_node_read(txt)
     return {"error": None, "detail": None, "archived": archived, "name": name, "note": note}
 
 

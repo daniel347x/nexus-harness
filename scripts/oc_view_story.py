@@ -39,6 +39,7 @@ from opencode_parts import has_parts, message_parts, with_parts
 from oc_common import registry_from_note
 from oc_registry import ARCHIVE_KEY, live_registry, read_registry, state_record
 from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
+from workflowy_read import split_node_read
 
 
 POLICY = "boom-story-v3-4"
@@ -1169,10 +1170,10 @@ def _guarded(note):
 #   id=oc-view-story@read_reference,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads one canonical whole self note from shallow cached scry with archive provenance and cheap ancestry metadata; falls back to the supported whole-note reader when cached evidence is unavailable.,
+#   comment=Reads a canonical whole cached self note with archive provenance and cheap ancestry metadata; the supported fallback shares node.read banner splitting so archive and elision disclosures never enter the note.,
 # ]
 async def _read_reference(wf, handle, order):
-    """Read a durable source from cache, retaining the whole-note fallback.
+    """Read a durable source from cache, retaining the shared banner-aware whole-note fallback.
 
     This location witness is not ownership: selection recognizes registered
     reports and the actual policy.job separately from unrelated linked context.
@@ -1206,10 +1207,10 @@ async def _read_reference(wf, handle, order):
         # supported live/archive read. Never refresh or treat a guard as a body.
         if hasattr(wf, "read_note_text"):
             text = await wf.read_note_text(handle)
-            if text.startswith("⚠️⚠️⚠️ ARCHIVED NODE"):
-                banner, _, text = text.partition("\n")
             _json_reply_if_object(text)
-            name, _, note = text.partition("\n")
+            archived, name, note = split_node_read(text)
+            if archived:
+                banner = text.partition("\n")[0]
             note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
         else:
             name, note = await wf.read_note(handle)

@@ -374,6 +374,9 @@ readers' process-local history cache. The shared `oc_registry` reader joins the 
 part in numeric order for numbering, liveness checks, sealing and every historical boom view;
 a part it cannot read is an error, never a shorter registry. Live note text is never expanded
 by a parser or written back with historical rows.
+The companion's shared `node.read` splitter removes recognized leading archive and elision
+banners before separating name and note; raw replies retain the daemon's disclosures.
+Archive status remains explicit in seal and account/story projections.
 
 `oc.sh launch` compacts old closed rows before ignition; `--self-resume` closes and moves the
 predecessor after binding its successor. `oc.sh seal` closes every remaining row after the
