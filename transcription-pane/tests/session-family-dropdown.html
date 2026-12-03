@@ -356,14 +356,22 @@
       if(menu().matches(':popover-open'))menu().hidePopover();
       await press(name);await frames();
       if(!menu().matches(':popover-open'))throw Error('the family menu did not open');
-      const session=state.session,claudeTarget=editor.state.claudeTarget,ocTarget=editor.state.ocManagerTarget,width=inner.style.width;
+      const session=state.session,claudeTarget=editor.state.claudeTarget,ocTarget=editor.state.ocManagerTarget;
+      const width=frame.style.getPropertyValue('width'),priority=frame.style.getPropertyPriority('width'),before=hw.innerWidth;
       try{
-        inner.style.width='1180px';
+        // Resize the actual page's viewport; its grid column then resizes the sessions window.
+        frame.style.width='1180px';
+        const resized=await settles(()=>hw.innerWidth!==before),after=hw.innerWidth;
+        if(!resized)return [false,{stimulus:'no resize',before,after}];
         const closed=await settles(()=>!menu().matches(':popover-open'),3000);
         await frames();
         return [closed&&name.getAttribute('aria-expanded')==='false'&&state.session===session&&editor.state.claudeTarget===claudeTarget&&editor.state.ocManagerTarget===ocTarget,
-          {closed,expanded:name.getAttribute('aria-expanded'),sameSession:state.session===session}];
-      }finally{inner.style.width=width;await frames();if(menu().matches(':popover-open'))menu().hidePopover();}
+          {stimulus:'resized',before,after,closed,expanded:name.getAttribute('aria-expanded'),sameSession:state.session===session,
+            sameClaudeTarget:editor.state.claudeTarget===claudeTarget,sameOpenCodeTarget:editor.state.ocManagerTarget===ocTarget}];
+      }finally{
+        if(width)frame.style.setProperty('width',width,priority);else frame.style.removeProperty('width');
+        await frames();if(menu().matches(':popover-open'))menu().hidePopover();
+      }
     });
     const p2={before:null,collision:null,uniqueBefore:null,unique:null,collisionNodes:new Map()};
     await check('U28 P2 same-name backend members have distinct hints',async()=>{
