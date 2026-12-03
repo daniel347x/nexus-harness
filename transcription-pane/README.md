@@ -267,7 +267,7 @@ a Claude conversation by its exact binding (fresh handles, found by its stable i
 generation included; else the transcript; a subagent through its parent), an OpenCode one by its `ses_` id and a History
 one by its archived key; only a host main-scope Manager's Send target asks the inventory once for its `targetRef` in the
 same pass. With nothing selected it reads the list once and takes the newest Manager (a live one first). It clears the
-fold's stale Inspect/history lines and renews the shown conversation in place: the loaded rows stay and
+fold's stale Inspect line and renews the shown conversation in place: the loaded rows stay and
 the binding is renewed, then Following to its newest turn. A failed renewal keeps the place, and **⟳ Reload**
 in the ribbon remains the one control that reopens a view fresh. It takes its press before the first
 read: if another conversation is chosen while a Reconnect is still opening, that Reconnect stops, and it never reopens
