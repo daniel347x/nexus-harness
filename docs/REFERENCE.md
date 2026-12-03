@@ -1644,7 +1644,8 @@ dispatch is not blindly resent. If no Manager received it, the existing `archive
 once and marks it read automatically: **no acknowledgement is required**. It is a size report, not a halt or a
 repair order. Its errors are logged and retained without changing the archive command or its exit result.
 
-The scheduled child also calls `oc.sh relay artifacts --json` once per night. That existing read-only report reads
+After taking the text measurement, the scheduled child also calls `oc.sh relay artifacts --json` once per night.
+That existing read-only report reads
 program metadata through the relay's own client; roots with a reported problem join the same Workflowy size notice
 with their path, program, reason and available byte size. Healthy listed roots stay quiet, regardless of size.
 Exit 1 with findings is normal; an unavailable or malformed report adds one failure line and the size pass continues.

@@ -428,17 +428,18 @@ def failure(folder, notices, now, error, *, extra_lines=()):
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Own one nightly text measurement, stored budget line, compressed maps and fourteen-night retention; add the relay's read-only root findings to the same Manager notice. Size baselines and unchanged pages stay quiet; a failed relay report becomes one line and never stops measurement or the archive run.,
+#   comment=Measure the text cache before calling the relay's read-only root report, then retain the budget line, maps and fourteen-night history. Root findings join the same Manager notice even on a size failure; size baselines and unchanged pages stay quiet, and relay report failures never stop the archive run.,
 # ]
 def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
     """Isolate relay-report errors and keep its findings even if the separate size measurement fails."""
     path = None
-    relay_lines = relay_artifact_lines()
+    relay_lines = None
     try:
         saved = folder / "state.json.gz"
         previous = read_json(saved) if saved.exists() else None
         current = measure(runtime)
         report, state = compare(current, previous, now)
+        relay_lines = relay_artifact_lines()
         if relay_lines:
             report["relay_artifacts"] = relay_lines
         day = now.date().isoformat()
@@ -457,6 +458,8 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
         prune(folder, notices, now.date())
     except Exception as error:  # Isolated reporting; never the archive's result or its critical path.
         try:
+            if relay_lines is None:
+                relay_lines = relay_artifact_lines()
             path = failure(folder, notices, now, error, extra_lines=relay_lines)
         except Exception as failed:
             print(f"Workflowy size failure report could not be stored: {failed}", file=sys.stderr, flush=True)
