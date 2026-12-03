@@ -154,6 +154,38 @@
     state.outlines=roundsOwner?.outlines || new Map();
     const snapshot=model.snapshot, rowView=key=>views.get(model.lookupRow(key)?.key);
     // Compatibility queries, not a separately synchronized run. The view map stores painter state.
+    // Direct state kept on the desktop (MasterSpec §4.15), each family by name:
+    // Read through the model (C3): the loop's keys order, identities, pages, pageAt, delta, next,
+    // rowsAhead, indexingContinuation, epoch, loading, loadingMode, dropped and tailEvicted, and the
+    // read-only getters defined beside it: used (accounting.residentBytes), readError (lastError),
+    // reading (readingGeometry by snapshot().reading), follow (follow.on), followPaused
+    // (follow.paused) and selectionPause (follow.selection). They are queries, not state of their own.
+    // Cadence adapter: nextPoll, failures, pollBusy, generation (the shell's own fence for its side
+    // reads), blocked and blockedReason (a refused read pauses this source's cadence until a renewal
+    // or Reconnect). Their only writers: the state initializer, reset, presentView, pageStatus,
+    // pageFailure, adoptRenewal, the model.subscribe callback and poll (with the callbacks inside it,
+    // such as its onStalled).
+    // Status-line presentation of model observations: catchingUp, renewalSince, resyncWarn,
+    // rowsUnreadable and observationError, written only by the state initializer, reset, pageStatus,
+    // pageFailure, pageDisclosures, adoptRenewal and the model.subscribe callback. reconnect writes
+    // none of these fields, nor a cadence field: a renewal's commit clears them through adoptRenewal.
+    // Adapter bodies under C3's Replaces names: latest awaits only model.resync (when a renewal is
+    // pending) and model.latest, then writes reading and presentation state only (pendingReadingWrite,
+    // newCount, rememberReading, ribbon, the status text); toFirst awaits only model.first, then
+    // writes reading geometry only (the viewport's scrollTop, lastJump, rememberReading, ribbon);
+    // reset is the new-view presentation adapter, called only by presentView, with model.close() its
+    // one owner call, then adapter and presentation fields and the DOM clear, clearing a timer and
+    // starting none. The mechanical rule each one meets: no loop that reads; no fetch, json or reader
+    // call; no setTimeout or setInterval; every await is of a model.* call; no assignment to a
+    // read-through key, a mark or a draft.
+    // Reading adapter: readingPoint and readingResized (middle, innermost block on a width change),
+    // rememberReading/restoreReading and restoreAnchor.
+    // Rounds host adapter: roundsHost and roundsPanel, with the U44 adapters kept: pane_rounds_pane_v1
+    // (app.js), rounds-on (app.js, sessions.css), the second #history-rounds host (sessions.html),
+    // roundsHost and opcDesktopView.changed → roundsHost.
+    // Thin delegates to their one owner, each defined exactly once in this file: page, reconcile,
+    // loadOlder, loadNewer, resync and historyRounds. Absent, with no second implementation:
+    // placeNew, trim, olderBySeq, fromStart, adopt, rekey and firstCursor.
     for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
       Object.defineProperty(state,key,{get:()=>snapshot()[key]});
     Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
