@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import socket
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,9 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive/cuts.jsonl"))
     # Measurement must not create even a local daemon/network connection.
     monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("measurement connected to a socket"))
+    # Old nightly fixtures must never invoke the real relay inventory.
+    monkeypatch.setattr(size.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+        returncode=0, stdout='{"roots":[],"errors":[]}', stderr=""))
 
 
 @pytest.fixture
@@ -375,3 +379,116 @@ def test_dry_run_writes_only_the_named_report_not_live_state(runtime, tmp_path, 
     assert size.main(["--runtime", str(runtime.folder), "--output", str(output)]) == 0
     assert output.is_file() and not size.state_dir().exists()
     assert len(json.loads(capsys.readouterr().out)["largest_nodes"]) == 3
+
+
+def relay_root(tmp_path, *, problem, listed=False, sealed="open", total=7, series="SERIES1"):
+    """The actual oc_relay.retained_artifacts JSON row at base 4129f1cf."""
+    return {"series": f"[ap:{series}]", "program": "[ap:PROG01]", "root": str(tmp_path / series),
+            "bytes": total, "sealed": sealed, "listed": listed, "problem": problem}
+
+
+def fake_relay_report(monkeypatch, payload, *, code=0):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=code, stdout=json.dumps(payload), stderr="")
+    monkeypatch.setattr(size.subprocess, "run", run)
+    return calls
+
+
+def test_nightly_adds_named_relay_roots_from_real_report_shape(tmp_path, monkeypatch):
+    rows = [
+        relay_root(tmp_path, problem="root not listed on the program's Development artifacts list", total=1),
+        relay_root(tmp_path, problem="root outlived the program's seal", listed=True, sealed="sealed",
+                   total=0, series="SERIES2"),
+        relay_root(tmp_path, problem="", listed=True, total=99_000_000, series="HEALTHY"),
+    ]
+    # Exit 1 is the report's ordinary result when it finds a root problem.
+    calls = fake_relay_report(monkeypatch, {"roots": rows, "errors": []}, code=1)
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records()))
+    folder, notices, delivered = tmp_path / "state", tmp_path / "schedule", []
+    assert size.run_nightly(folder, notices, NOW, deliver=delivered.append) == 0
+    assert len(calls) == 1, "The nightly pass must call the relay artifact report once."
+    command, options = calls[0]
+    assert command == ["/bin/bash", str(size.LAUNCHER), "relay", "artifacts", "--json"]
+    assert options["timeout"] > 0 and options["capture_output"] is True
+    assert len(delivered) == 1
+    notice = size.read_json(delivered[0])
+    text = notice["text"]
+    assert notice["kind"] == "workflowy_size"
+    for row in rows[:2]:
+        assert row["root"] in text and row["program"] in text and row["problem"] in text
+        assert f"{row['bytes']:,} bytes" in text
+    assert rows[2]["root"] not in text and "report failed" not in text
+    report = size.read_json(folder / "reports" / "2026-12-03.json")
+    assert report["baseline"] and report["alerts"] == []  # The size baseline remains silent.
+    assert size.NODE_STEP == 102_400 and size.DOCUMENT_STEP == 2_000_000 and size.PROGRAM_STEP == 1_000_000
+
+
+@pytest.mark.parametrize("healthy_root", [False, True])
+def test_nightly_relay_report_with_no_findings_stays_quiet(tmp_path, monkeypatch, healthy_root):
+    rows = [relay_root(tmp_path, problem="", listed=True)] if healthy_root else []
+    calls = fake_relay_report(monkeypatch, {"roots": rows, "errors": []})
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records()))
+    delivered = []
+    assert size.run_nightly(tmp_path / "state", tmp_path / "schedule", NOW, deliver=delivered.append) == 0
+    assert len(calls) == 1, "An empty or healthy report must still be checked each night."
+    assert delivered == [] and not (tmp_path / "schedule/notices").exists()
+    assert size.read_json(tmp_path / "state/status.json")["text_bytes"] == measured(records())["text_bytes"]
+
+
+@pytest.mark.parametrize("failure_kind", ["exit", "invalid JSON", "wrong shape", "timeout", "launch"])
+def test_relay_report_failure_adds_one_line_without_failing_the_size_run(tmp_path, monkeypatch, failure_kind):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if failure_kind == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if failure_kind == "launch":
+            raise OSError("Synthetic relay launcher unavailable\nThe size pass must continue.")
+        stdout = "not JSON" if failure_kind == "invalid JSON" else '{"roots":{},"errors":[]}'
+        return SimpleNamespace(returncode=7 if failure_kind == "exit" else 0, stdout=stdout, stderr="fixture error")
+    monkeypatch.setattr(size.subprocess, "run", run)
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records()))
+    folder, notices, delivered = tmp_path / "state", tmp_path / "schedule", []
+    assert size.run_nightly(folder, notices, NOW, deliver=delivered.append) == 0
+    assert len(calls) == 1, "A failed relay report must be attempted once, not retried."
+    assert len(delivered) == 1
+    text = size.read_json(delivered[0])["text"]
+    assert sum(line.startswith("Relay artifact report failed:") for line in text.splitlines()) == 1
+    assert (folder / "state.json.gz").is_file()
+    status = size.read_json(folder / "status.json")
+    assert "error" not in status and status["text_bytes"] == measured(records())["text_bytes"]
+
+
+def test_relay_findings_share_one_notice_with_size_growth_and_keep_unknown_facts(tmp_path, monkeypatch):
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records()))
+    folder, notices = tmp_path / "state", tmp_path / "schedule"
+    size.run_nightly(folder, notices, NOW)
+    unknown = relay_root(tmp_path, problem="program seal status unknown: Fixture read unavailable",
+                         listed=None, sealed="unknown", total=None)
+    calls = fake_relay_report(monkeypatch, {"roots": [unknown], "errors": ["Fixture state could not be read."]}, code=1)
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records(node(4, 400_000)), day=1))
+    delivered = []
+    assert size.run_nightly(folder, notices, NOW + timedelta(days=1), deliver=delivered.append) == 0
+    assert len(calls) == len(delivered) == 1
+    text = size.read_json(delivered[0])["text"]
+    assert "new node:" in text and unknown["root"] in text and unknown["problem"] in text
+    assert "Fixture state could not be read." in text
+    assert "None bytes" not in text and "report failed" not in text
+
+
+def test_relay_findings_survive_a_separate_size_measurement_failure(tmp_path, monkeypatch):
+    row = relay_root(tmp_path, problem="root not listed on the program's Development artifacts list")
+    calls = fake_relay_report(monkeypatch, {"roots": [row], "errors": []}, code=1)
+
+    def failed(*a):
+        raise ValueError("Synthetic cache read failed")
+    monkeypatch.setattr(size, "measure", failed)
+    delivered = []
+    assert size.run_nightly(tmp_path / "state", tmp_path / "schedule", NOW, deliver=delivered.append) == 0
+    assert len(calls) == len(delivered) == 1
+    text = size.read_json(delivered[0])["text"]
+    assert "Synthetic cache read failed" in text and row["root"] in text and row["problem"] in text

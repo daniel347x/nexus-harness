@@ -31,7 +31,7 @@ class Busy(RuntimeError):
 #   id=oc-export-git@Repo,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; what is committed is read from the object store (ls-tree, show, grep HEAD); one writer at a time (a lock in .git/nexus-export); a file is written beside, then renamed; init once with no line-ending conversion and gc.auto 0 (housekeeping runs in the nightly sweep).,
+#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; what is committed is read from the object store (ls-tree, show, grep HEAD); one writer at a time (a lock in .git/nexus-export); a file is written beside, then renamed; init once with no line-ending conversion and gc.auto 0; the nightly sweep runs housekeeping in the foreground under its writer lock.,
 # ]
 class Repo:
     def __init__(self, path: Path):
@@ -187,5 +187,6 @@ class Repo:
             self.git("read-tree", "HEAD")
 
     def housekeeping(self) -> None:
-        """Git's own housekeeping, once a night in the sweep, never inside a commit (gc.auto is 0 for commits)."""
-        self.git("-c", "gc.auto=6700", "gc", "--auto", "--quiet", timeout=3600)
+        """Git's own housekeeping, once a night in the sweep, in the foreground under its writer lock.
+        Never inside a commit (gc.auto is 0 for commits); no detached gc may outlive the oneshot sweep."""
+        self.git("-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet", timeout=3600)

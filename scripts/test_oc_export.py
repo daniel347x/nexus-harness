@@ -5,9 +5,11 @@ A fake daemon (records, renders, ancestors) and a real Git repository in a tempo
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -275,6 +277,42 @@ def test_the_commit_message_has_reason_and_journal_lines(world):
     assert "Reason: now: first look" in message and "Journal-Through: activity-2026-11.jsonl:42" in message
 
 
+def test_housekeeping_keeps_auto_gc_in_the_foreground(tmp_path, monkeypatch):
+    repo = Repo(tmp_path / "nexus-data")
+    calls = []
+    monkeypatch.setattr(repo, "git", lambda *args, **kwargs: calls.append((args, kwargs)))
+    repo.housekeeping()
+    assert calls == [(("-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"),
+                      {"timeout": 3600})]
+
+
+def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):
+    repo = world["repo"]
+    # Git estimates the loose count from fanout 17. Thirty-two reachable blobs there exceed
+    # gc.auto 6700's sample threshold without thousands of fixture objects or a forced gc.
+    blobs = []
+    candidate = 0
+    while len(blobs) < 32:
+        text = f"housekeeping fixture {candidate}\n"
+        candidate += 1
+        data = text.encode("utf-8")
+        digest = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+        if digest.startswith("17"):
+            assert repo.git("hash-object", "-w", "--stdin", input_text=text).strip() == digest
+            blobs.append(digest)
+    tree = repo.git("mktree", input_text="".join(
+        f"100644 blob {blob}\tfixture-{index:02d}\n" for index, blob in enumerate(blobs))).strip()
+    commit = repo.git("commit-tree", tree, "-p", repo.head(), input_text="housekeeping fixture\n").strip()
+    repo.git("update-ref", "HEAD", commit)
+    before = repo.git("count-objects", "-v")
+    assert "\npacks: 0\n" in before
+    with repo.lock():
+        repo.housekeeping()
+        after = dict(line.split(": ", 1) for line in repo.git("count-objects", "-v").splitlines())
+        assert int(after["packs"]) > 0 and int(after["in-pack"]) >= len(blobs)
+    assert repo.head() == commit
+
+
 # ----------------------------------------------------------------------------- the promotion move
 
 def test_a_promotion_makes_one_commit_of_renames_only(world):
@@ -396,6 +434,76 @@ def test_lines_outside_every_known_program_are_ignored_and_the_cursor_moves(worl
     clock["now"] = E.parse_time("2026-11-30T10:00:00Z")
     before = commits(repo)
     assert run(ex.tick()) == [] and commits(repo) == before and ex.cursor() == ex.journal.end()
+
+
+@pytest.mark.parametrize(("code", "final"), [
+    ("archived_node_read_only", True),
+    ("temporarily_unavailable", False),
+    ("frozen_target", False),
+])
+def test_tick_forgets_archived_programs_but_keeps_other_failures_pending(world, monkeypatch, code, final):
+    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
+    program(src)
+    write_journal(jdir, [])
+    run(ex.tick())
+    # The archive checkpoint already committed this program before it left Workflowy.
+    run(ex.now(uid(1), "before the archive deletes it", leaving=True, archive="program-EU5RD2.json"))
+    head, cursor = repo.head(), ex.cursor()
+    files = {path: repo.show(path) for path in repo.ls_files("programs")}
+    renders = src.renders
+    calls = []
+
+    class Reply:
+        async def call(self, family, verb, params):
+            calls.append((family, verb, params))
+            assert (family, verb, params) == ("node", "export", {"node_handle": uid(1)})
+            return json.dumps({"success": False, "error": {"code": code, "message": "The source cannot be exported"}})
+
+    source = E.Source(Reply(), repo.state_dir() / "render")
+    monkeypatch.setattr(src, "records", source.records)
+    monkeypatch.setattr(E, "load_settings", lambda: ex.settings)
+    monkeypatch.setattr(E, "open_repo", lambda settings, *, create: repo)
+    monkeypatch.setattr(ex, "sweep_due", lambda: False)
+
+    async def with_source(repo, settings, body):
+        return await body(ex)
+
+    monkeypatch.setattr(E, "with_source", with_source)
+    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)])])
+    clock["now"] = E.parse_time("2026-11-30T09:03:00Z")
+    assert E.cmd_run(SimpleNamespace(sweep=False)) == (0 if final else 1)
+    assert (uid(1) not in ex.units()) is final
+    assert ex.cursor() == (ex.journal.end() if final else cursor)
+    assert repo.head() == head and src.renders == renders and not repo.staged()
+    assert {path: repo.show(path) for path in repo.ls_files("programs")} == files
+    if final:
+        assert run(ex.tick()) == [] and len(calls) == 1
+
+
+def test_sweep_forgets_an_archived_unit_without_holding_the_cursor(world, monkeypatch):
+    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
+    program(src)
+    write_journal(jdir, [])
+    run(ex.tick())
+    first = export(world)
+    head = repo.head()
+    unit = ex.units()[uid(1)]
+
+    async def archived(handle):
+        raise E.ExportFailed('node.export: {"error": {"code": "archived_node_read_only"}}')
+
+    async def discover():
+        return [unit]
+
+    monkeypatch.setattr(src, "records", archived)
+    monkeypatch.setattr(ex, "discover", discover)
+    monkeypatch.setattr(ex, "write_starred", lambda through: E.Outcome("STARRED.md"))
+    monkeypatch.setattr(repo, "housekeeping", lambda: None)
+    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)])])
+    outcomes = run(ex.sweep())
+    assert all(out.error is None for out in outcomes) and outcomes[0].skipped
+    assert uid(1) not in ex.units() and ex.cursor() == ex.journal.end()
+    assert repo.head() == head and repo.ls_files(first.folder)
 
 
 # ----------------------------------------------------------------------------- artifacts and dir

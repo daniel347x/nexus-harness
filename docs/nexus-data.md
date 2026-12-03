@@ -79,7 +79,8 @@ oc.sh export timer --install | --on | --off | --status
   README index, `CARD.md` and the artifacts every time. Once a night (the first tick at or after 03:00 Eastern) and on
   `--sweep`: **the sweep** renders every live program found from the Library (`oc_seal_status.known_cores`: History's
   units, stars, cards), skipping roots tagged `#git--none`, plus every exported Dock; rebuilds `STARRED.md` from the
-  App's ★ and 📌 files; runs `git gc --auto`. Git decides: an unchanged file makes no commit.
+  App's ★ and 📌 files; runs `git -c gc.auto=6700 -c gc.autoDetach=false gc --auto --quiet` in the foreground
+  under the export's writer lock. Git decides: an unchanged file makes no commit.
 - **`now`** is the checkpoint: it exports the program (or tagged Dock) that holds X, or every one beneath X, in full,
   and fails (exit 1) if any of them fails. With the export not set up it refuses with exit 2 and changes nothing.
 - **`dir`** answers by AP-ID, so a promotion breaks nothing: write a report about a page into
@@ -121,7 +122,9 @@ else `README.md` and a file per record), with no card. The journal watches it li
 renders it again. A program inside a tagged Dock, or a tagged Dock inside a program, stays its own folder and is never
 copied into the other (a unit holding one is always chapters). A Dock edited by hand reaches Git after the next cache
 refresh. The tag is inert to the slice grammar: `nexus` and `none` are no postfix words and `git` is no Dock family.
-A unit whose root is gone from Workflowy is dropped from the watch list; its files stay.
+A unit whose root is gone from Workflowy, including the daemon's `archived_node_read_only` answer, is dropped
+from the watch list; its files and archive marks stay. The archive checkpoint already committed it, so this
+final answer does not fail the tick or sweep or hold the journal cursor; other failures still hold it.
 
 ## Commits
 

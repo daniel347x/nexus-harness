@@ -1613,7 +1613,7 @@ check-in run.
 **Workflowy text size.** The same 19:00 UTC slot starts `oc.sh wfsize --scheduled` as an independent child
 before starting the archive command, without waiting for its cache parse or delivery. No new unit or installation
 is needed. It imports the archive measurement reader, follows the coherence manifest's named base snapshot and
-records its timestamp and epoch; it never calls the daemon, refreshes the cache or replays the journal. Size is
+records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is
 UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest
 `#prog-root`, so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
 `oc.sh wfsize [--output PATH]` is a read-only dry measurement with document totals and the ten largest nodes and
@@ -1643,6 +1643,14 @@ directory, not Workflowy, and captures no steer in Workflowy. A confirmed native
 dispatch is not blindly resent. If no Manager received it, the existing `archive_schedule --pending` displays it
 once and marks it read automatically: **no acknowledgement is required**. It is a size report, not a halt or a
 repair order. Its errors are logged and retained without changing the archive command or its exit result.
+
+After taking the text measurement, the scheduled child also calls `oc.sh relay artifacts --json` once per night.
+That existing read-only report reads
+program metadata through the relay's own client; roots with a reported problem join the same Workflowy size notice
+with their path, program, reason and available byte size. Healthy listed roots stay quiet, regardless of size.
+Exit 1 with findings is normal; an unavailable or malformed report adds one failure line and the size pass continues.
+Neither check deletes a relay root, arms a series or changes its lifetime, and no relay-file threshold is applied.
+The silent baseline still suppresses existing node-size alerts; independent relay findings can be reported that night.
 
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
