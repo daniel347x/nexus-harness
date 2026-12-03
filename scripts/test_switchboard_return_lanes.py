@@ -442,112 +442,188 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
 
 # ---------------------------------------------------------------- them: the current policy through its real owner
 
-def test_policy_off_after_arming_through_the_real_owner(lanes_board, child_on_lanes_board, monkeypatch):
-    """[ap:XFNOKE] item 1 and [ap:XNS9VL]'s check-after: the boundary reads the program's current policy through
-    U1's own ``_context`` lookup — ``POLICY_READER`` stays ``None``, only the Workflowy reads beneath it are
-    controlled — so a policy that turns ``off`` after arming is honoured at the boundary, and an unreadable policy
-    routes to lane 2 with nothing resolved or imported."""
-    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+def policy_note(dial):
+    """A program's root note in U1's own shapes: the interface, its state handle, and (when given) the policy dial
+    left unquoted, so U1's parser decides its type — ``false`` and bare ``off`` both parse to YAML's False."""
     import yaml
+    structure = {"program_interface": {"sessions": [{"n": 3, "opencode_session_id": "cc-conductor"}],
+                                       "state": "[ap:STATE]"}}
+    text = "```yaml\n" + yaml.safe_dump(structure, sort_keys=True)
+    if dial is not None:
+        text += f"policy:\n  conductor_fork: {dial}\n"
+    return text + "```"
+
+
+def real_policy_owner(monkeypatch, program=P):
+    """U1's real ``_context`` owner with only the Workflowy reads beneath it controlled (``ReadRuntime``): the
+    boundary reads the program's *current* policy through it, never a test reader and never an arm-time copy.
+    → the fixture runtime (its notes the test tunes) and its swappable runtime wiring."""
     from test_conductor_bookkeeping_forms import ReadRuntime
 
     class ProgramRuntime(ReadRuntime):
         """ReadRuntime whose program root is this test's own program handle, so U1's real ``_context`` reads it."""
 
-        def __init__(self, program):
+        def __init__(self, handle):
             super().__init__()
-            self.program = program
-            self.notes = {(program if key == "[ap:PROG]" else key): value
+            self.program = handle
+            self.notes = {(handle if key == "[ap:PROG]" else key): value
                           for key, value in self.notes.items()}
 
-        async def inventory(self, program):
-            tree = await super().inventory(program)
+        async def inventory(self, handle):
+            tree = await super().inventory(handle)
             tree["root"] = self.program
             for row in tree["nodes"]:
                 if row["id"] == "[ap:PROG]":
                     row.update(id=self.program, parent=None)
             return tree
 
-    fixture = ProgramRuntime(P)                                 # the dial absent: policy {"profile": "minimal"}
-    reads = {"policy": [fixture.notes[P][1]]}
+    fixture = ProgramRuntime(program)
 
     class Seal:
         """The live Workflowy client, replaced: ``_policy_map`` enters it before ``_context`` runs."""
 
         async def __aenter__(self):
-            return fixture
+            return current["runtime"]
 
         async def __aexit__(self, *exc):
             return False
 
-    monkeypatch.setattr("oc_seal.SealClient", Seal)
     current = {"runtime": fixture}
+    monkeypatch.setattr("oc_seal.SealClient", Seal)
     monkeypatch.setattr("conductor_bookkeeping.BookkeepingRuntime", lambda wf: current["runtime"])
-    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    return fixture, current
+
+
+def route_through_run(store, spawns):
+    """The pass's fresh routing child, driven through production ``return_actions.run``: the completed-action guard
+    is the child's own — only the intended row the pass spawned runs, never a finished row re-run. → (what the
+    child said, the finished row, its parsed receipt)."""
+    row = return_actions._row(store, spawns[-1]["id"], by_id=True)
+    assert row is not None and row["state"] == "intended"     # the fresh child, never a completed row
+    got = return_actions.run(row["id"], store=store)
+    fresh = return_actions._row(store, row["id"], by_id=True)
+    return got, fresh, (fresh.get("receipt") or {})
+
+
+def install_the_working_stub(monkeypatch):
+    """A real, importable provider in the code-owned slot — installed before any arm, so a resolution at the
+    boundary would work — its class-level records reset for the test."""
     Stub.seen, Stub.contexts = [], []
-    monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", "test_switchboard_return_lanes:Stub")   # working, pre-arming
+    Stub.answer = {"route": "conductor", "reason": "the stub says so"}
+    monkeypatch.setattr(return_lanes, "LANE3_PROVIDER", "test_switchboard_return_lanes:Stub")
+    import importlib
+    module_name, _, class_name = return_lanes.LANE3_PROVIDER.partition(":")
+    assert getattr(importlib.import_module(module_name), class_name) is Stub   # a working provider, not a dead path
+
+
+def test_absent_policy_reaches_the_installed_provider_through_the_real_owner(lanes_board, child_on_lanes_board,
+                                                                            monkeypatch):
+    """U2-F6's absent dial through U1's real ``_context`` owner: with no ``conductor_fork`` in the root note the
+    boundary hands the provider U1's own mapping (``{"profile": "minimal"}``) and the provider's answer is lane 2;
+    ``POLICY_READER`` stays ``None`` and the arm stored no policy copy."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    fixture, current = real_policy_owner(monkeypatch)
+    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    install_the_working_stub(monkeypatch)
     monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn("an outcome no rule names"))
 
-    def policy_note(dial):
-        structure = {"program_interface": {"sessions": [{"n": 3, "opencode_session_id": "cc-conductor"}],
-                                           "state": "[ap:STATE]"}}
-        text = "```yaml\n" + yaml.safe_dump(structure, sort_keys=True)
-        if dial is not None:
-            text += f"policy:\n  conductor_fork: {dial}\n"      # unquoted: U1's own parser decides the type
-        return text + "```"
-
-    got = sb.returns.arm(arm_request(operation="op-real1", input_sha256="b" * 60 + "0001"), by=COND, now=T0)
+    sb.returns.arm(arm_request(operation="op-real-absent", input_sha256="b" * 60 + "0001"), by=COND, now=T0)
     arm_row, = [w for w in watches.live(store) if w.get("rule") == "return_route"]
-    assert "policy" not in (arm_row.get("return_arms") or {}).get("op-real1:job:main", {})   # no arm-time snapshot
+    assert "policy" not in (arm_row.get("return_arms") or {}).get("op-real-absent:job:main", {})   # no arm-time copy
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
     sb.step(T0 + 61)
-    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
-    assert Stub.contexts[-1].get("policy") == {"profile": "minimal"}     # the real owner's read reached the context
+    assert [s["kind"] for s in spawns] == ["route_return"]     # the pass's own fresh child, not yet run
+    said, fresh, receipt = route_through_run(store, spawns)
+    assert Stub.contexts and Stub.contexts[-1].get("policy") == {"profile": "minimal"}   # U1's own absent mapping
+    assert len(Stub.seen) == 1                                 # one construction, at this first boundary
+    assert receipt["boundary"] == {"route": "conductor", "reason": "the stub says so"}
+    assert fresh["state"] == "done"
+    assert [s for s, _ in adapter.sent] == [COND]              # the stub's answer went out once, as lane 2
+    assert "the stub says so" in adapter.sent[0][1]
 
-    # the policy turns off after arming: the working stub is never constructed or called again
-    constructed = len(Stub.seen)
-    fixture.notes[P] = ("[ap:PROG] Program", policy_note("off"))
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
-    sb.step(T0 + 71)
-    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
-    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
-    assert done["boundary"] == {"route": "conductor", "reason": "The fork lane is off."}   # lane3_off's exact answer
-    assert len(Stub.seen) == constructed and Stub.contexts[-1].get("policy") != {"conductor_fork": "off"}
 
-    # YAML false: ``off`` and ``false`` unquoted parse to False in U1's own parser, and both are off
-    for dial in ("false", "off"):
+def test_policy_off_after_arming_through_the_real_owner(lanes_board, child_on_lanes_board, monkeypatch):
+    """[ap:XFNOKE] item 1 and [ap:XNS9VL]'s check-after: the boundary reads the program's current policy through
+    U1's own ``_context`` lookup — ``POLICY_READER`` stays ``None``, only the Workflowy reads beneath it are
+    controlled — so a policy that turns ``off`` after arming, before any route child runs, is honoured at that first
+    boundary: ``lane3_off``'s exact answer, the working provider never resolved, constructed or called, and one real
+    Door notice. The pass's own fresh row is driven through ``return_actions.run``, never a completed row re-run."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    fixture, current = real_policy_owner(monkeypatch)
+    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    install_the_working_stub(monkeypatch)                       # working, and installed before the arm
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn("an outcome no rule names"))
+
+    sb.returns.arm(arm_request(operation="op-real-off", input_sha256="c" * 60 + "0001"), by=COND, now=T0)
+    arm_row, = [w for w in watches.live(store) if w.get("rule") == "return_route"]
+    assert "policy" not in (arm_row.get("return_arms") or {}).get("op-real-off:job:main", {})   # no arm-time copy
+
+    fixture.notes[P] = ("[ap:PROG] Program", policy_note("off"))    # off after arming, before any route child runs
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    assert [s["kind"] for s in spawns] == ["route_return"]      # one fresh child is claimed; nothing ran it
+    assert Stub.seen == [] and Stub.contexts == []              # nothing resolved or constructed at the spawn
+    said, fresh, receipt = route_through_run(store, spawns)
+    assert receipt["boundary"] == {"route": "conductor", "reason": "The fork lane is off."}   # lane3_off, verbatim
+    assert fresh["state"] == "done"
+    assert "lane 2" in said["did"]
+    assert Stub.seen == [] and Stub.contexts == []              # never constructed, never called
+    assert [s for s, _ in adapter.sent] == [COND]               # one real Door notice ...
+    assert "The fork lane is off." in adapter.sent[0][1]        # ... carrying the boundary's own reason
+
+
+def test_yaml_false_is_the_off_path_through_the_real_owner(lanes_board, child_on_lanes_board, monkeypatch):
+    """Both unquoted YAML spellings of false — ``false`` and bare ``off`` — are the off path at the boundary, each
+    through its own fresh arm and its own first boundary; the installed provider is never resolved or constructed."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    fixture, current = real_policy_owner(monkeypatch)
+    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    install_the_working_stub(monkeypatch)
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn("an outcome no rule names"))
+    sent = len(adapter.sent)
+    for index, dial in enumerate(("false", "off")):
+        at = T0 + 20 * index
         fixture.notes[P] = ("[ap:PROG] Program", policy_note(dial))
-        base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
-        sb.step(T0 + 81)
-        route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
-        done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
-        assert done["boundary"]["reason"] == "The fork lane is off.", dial
+        sb.returns.arm(arm_request(operation=f"op-real-yaml-{index}", input_sha256="d" * 60 + f"{index:04d}"),
+                       by=COND, now=at)
+        base.ended(store, "ses_worker", subject="WORK01", at=at + 1)
+        sb.step(at + 2)
+        said, fresh, receipt = route_through_run(store, spawns)
+        assert receipt["boundary"] == {"route": "conductor", "reason": "The fork lane is off."}, dial
+        assert fresh["state"] == "done"
+        assert Stub.seen == [] and Stub.contexts == []          # neither spelling resolves the provider
+    assert len(adapter.sent) == sent + 2                        # one real Door notice per fresh first boundary
+    assert all("The fork lane is off." in text for _, text in adapter.sent[sent:])
 
-    # an unreadable policy (the root note unreadable through _context): lane 2, and the loader is never consulted
-    class Unreadable(ProgramRuntime):
-        async def read_note(self, handle):
-            raise LookupError(f"{handle} is unreadable")
 
-    broken = Unreadable(P)
-    current["runtime"] = broken
-
-    class BrokenSeal:
-        async def __aenter__(self):
-            return broken
-
-        async def __aexit__(self, *exc):
-            return False
-
-    monkeypatch.setattr("oc_seal.SealClient", BrokenSeal)
+def test_unreadable_policy_routes_to_lane_2_through_the_real_owner(lanes_board, child_on_lanes_board, monkeypatch):
+    """An unreadable policy (the program's root note raises inside U1's own ``_context``) routes to lane 2 with that
+    reason: the provider loader is never consulted, the installed provider is never resolved, and one real Door
+    notice goes to the current Conductor."""
+    sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    fixture, current = real_policy_owner(monkeypatch)
+    assert return_lanes.POLICY_READER is None                   # the real owner, never the test reader
+    install_the_working_stub(monkeypatch)
+    monkeypatch.setattr(return_lanes, "TURN_END", lambda s: done_turn("an outcome no rule names"))
     loader_calls: list = []
     monkeypatch.setattr(return_lanes, "PROVIDER_LOADER",
                         lambda sb_: loader_calls.append(sb_) or None)    # an instrumented loader, recording
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
-    sb.step(T0 + 91)
-    route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True))
-    done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
-    assert "the policy could not be read" in done["boundary"]["reason"] and loader_calls == []
-    assert [s for s, _ in adapter.sent] == [COND]                         # lane 2 went to the current Conductor
+
+    sb.returns.arm(arm_request(operation="op-real-unreadable", input_sha256="e" * 60 + "0001"), by=COND, now=T0)
+
+    class Unreadable(type(fixture)):
+        async def read_note(self, handle):
+            raise LookupError(f"{handle} is unreadable")
+
+    current["runtime"] = Unreadable(P)                           # the real owner's reads now fail
+    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+    sb.step(T0 + 61)
+    said, fresh, receipt = route_through_run(store, spawns)
+    assert "the policy could not be read" in receipt["boundary"]["reason"]
+    assert fresh["state"] == "done"
+    assert loader_calls == []                                   # the loader is never consulted
+    assert Stub.seen == [] and Stub.contexts == []              # nothing resolved or imported
+    assert [s for s, _ in adapter.sent] == [COND]               # lane 2 went to the current Conductor
 
 
 # ---------------------------------------------------------------- them: the armed start is the engine's own

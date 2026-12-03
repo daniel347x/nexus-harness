@@ -35,7 +35,6 @@ import re
 import time
 
 from ..meta.rules import acting_conductor, conductor_now
-from ..seats.clock import RETRY_AFTER   # a held UNKNOWN delivery is tried again after this, as a held landing's is
 from ..store import Store
 from . import actions, checks, commitments, digest, return_actions, watches
 from conductor_return_rules import ReturnRuleError, extract_outcome, match_rule, parse_then, compile_then_start
@@ -501,7 +500,7 @@ class ReturnLanes:
         """
         episode = w.get("episode") or {}
         arm_keys = list(w.get("return_arms") or {})
-        candidate = bool(episode.get("state") in ("owned", "waking"))
+        candidate = bool(episode.get("state") in ("owned", "waking", "handled", "fired"))
         if episode.get("event") == e["id"] or episode.get("state") in ("routing", "claimed") \
                 or w.get("pending_episode") \
                 or (e.get("kind") == "action.done" and episode.get("state") in ("owned", "waking")):
@@ -661,8 +660,8 @@ class ReturnLanes:
     # -- the pass part and the timer case
 
     def step(self, now: float, events: list[dict], world: dict | None = None) -> dict:
-        """The pass's returns part (contract §6.11): a lane-2 delivery held on UNKNOWN is re-routed after
-        ``RETRY_AFTER`` through its own child — UNKNOWN is never a death and never a bare-resolve wake; a relay
+        """The pass's returns part (contract §6.11): a retained notice dispatches its original action's settlement
+        through the existing owner, without a new key, timer or retry policy. UNKNOWN is never a death; a relay
         target's SeriesStore is read here (never ``relay wait`` in the keeper): an active check or repair is running
         work, not a return; only its exposed stop or finished series is the external return; a dead owner's recovery
         routes to its Conductor, never ``relay start`` again."""
@@ -670,26 +669,28 @@ class ReturnLanes:
         for w in watches.live(self.store):
             if w.get("rule") != RETURN_WATCH_RULE or watches.on_duty(w) or w.get("mode") != "deliver":
                 continue
-            hold = (w.get("episode") or {}).get("hold") or {}
-            if hold.get("kind") == "unknown" and now - float(hold.get("at") or 0) >= RETRY_AFTER:
-                said += self._reroute_hold(w, now)
+            episodes = {str((w.get("episode") or {}).get("route_action")): w.get("episode") or {},
+                        **(w.get("return_episodes") or {})}
+            for episode in episodes.values():
+                if episode.get("hold") and episode.get("state") != "owned":
+                    said += self._reroute_hold({**w, "episode": episode}, now)
             target = w.get("return_target") or {}
             if target.get("kind") == "relay" and target.get("series"):
                 said += self._relay(w, target["series"], now, world or self.sb.world)
         return {"did": said, "errors": []}
 
     def _reroute_hold(self, w: dict, now: float) -> list[str]:
-        row = actions.intend(self.store, "route_return", event=None, rule=f"watch:{w['id']}",
-                             program=w.get("program"), target=str(w.get("target")), now=now)
+        """Dispatch the retained episode's existing route, never a lifetime event=None replacement key."""
+        episode = w.get("episode") or {}
+        row = return_actions._row(self.store, episode.get("route_action") or 0, by_id=True)
         if row is None:
-            return []                                   # its child or the settler owns the key already
-        watches.update(self.store, w["id"], episode={**(w.get("episode") or {}), "hold": None, "state": "claimed"})
-        row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
+            rows = self.store.read("SELECT * FROM sb_actions WHERE kind='route_return' AND event IS ? AND rule=?",
+                                   (episode.get("event"), f"watch:{w['id']}"))
+            row = return_actions._view(rows[0]) if rows else None
         if row is None:
             return []
-        return_actions.intend_once(self.store, row)
-        self._spawn(row, now=now)
-        return [f"{w.get('program')}: {w.get('target')}'s held delivery re-routes (UNKNOWN is not death)"]
+        return [return_actions.settle(self.store, row["key"], now=now, alive=self.sb.world.get("alive"),
+                                      spawner=self.sb.world.get("spawn_action"))]
 
     def _relay(self, w: dict, series: str, now: float, world: dict) -> list[str]:
         """One relay target's observation (contract §6.11): the series' own state decides — an exposed stop or a
@@ -712,9 +713,10 @@ class ReturnLanes:
                                  program=program, target=str(w.get("target")), now=now)
             if row is None:
                 return []
-            watches.update(self.store, w["id"], episode={"event": None, "claimed_at": now, "state": "claimed",
-                                                         "series": series, "outcome": state.get("outcome"),
-                                                         "ended": state.get("ended")})
+            _save_episode(self.store, w["id"], {"event": None, "claimed_at": now, "state": "claimed",
+                                               "series": series, "outcome": state.get("outcome"),
+                                               "ended": state.get("ended"), "route_action": row["id"],
+                                               "arm_keys": list(w.get("return_arms") or {})})
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"],
                                                                           "series": series})
             if row is None:
@@ -776,40 +778,46 @@ class ReturnLanes:
 #   id=engine-sb@return_deliver,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Lane 2's delivery (contract YTGG90 §6.7; the adjudicator's note 0GBBAR §6): the current Conductor resolved by the engine's qualified answer — acting_conductor on a FRESH Meta view, in the caller's own process, never the bare .conductor field and never _resolve — then the existing wake action, digest attachment and Door (_wake's pre-resolved session). UNKNOWN holds pending on the row: never a failed wake, never a death, never an older row, never a started successor. A Conductor proven not live, or a sealed program, holds its notice as a held digest line for the successor (While nobody was here:), the Manager alert remaining conductor_gone's own route.,
+#   comment=Lane 2's delivery (contract YTGG90 §6.7): resolve the qualified current Conductor, then the existing wake and Door under the original key. A child without the Keeper's Door hook persists Digest.prepare's exact mapping before _wake(prepared=); recovery uses that mapping and Digest.take. Only delivered or pending receipts prove delivery; refused, failed without a receipt and unknown retain their existing owner. Only proved refusal uses again. Keeper-built boards keep their existing attachment path; nobody home retains a held line for the successor.,
 # ]
 def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=None, rule=None, now=None,
-            again: bool = False, fresh: bool = True) -> dict:
+            again: bool = False, fresh: bool = True, owner_row: dict | None = None) -> dict:
     """One lane-2 notice to the program's current Conductor, resolved here by the qualified rule. ``fresh`` (the
     route child's send) re-reads Meta now; the pass's own notices resolve on the engine's latest indexed view — the
-    same qualified rule, never a Workflowy read inside the pass. → ``delivered`` with the wake's receipt,
-    ``held-unknown`` or ``held-nobody`` with its reason."""
+    same qualified rule, never a Workflowy read inside the pass. Only delivered/pending receipts return
+    ``delivered``; refused or failed/unproved wakes return their exact evidence, never optimistic success.
+    A no-hook child's ``owner_row`` retains the exact prepared Digest mapping with the original wake key.
+    Keeper-built boards omit that prepared path and retain the owner's existing Door hook."""
     try:
         view = sb.meta.program(program, fresh=fresh)
     except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
         return _hold(sb, watch_id, "unknown", f"its registry could not be read ({type(error).__name__})", now=now)
     current, why = acting_conductor(view)
     if current:
+        prepared = _prepare_notice(sb, owner_row, watch_id, current["session"], program, text,
+                                   event=event, rule=rule) if fresh else None
         got = sb._wake(f"conductor:{program}", text, event=event, rule=rule, program=program, now=now,
-                       session=current["session"], again=again)
+                       session=current["session"], again=again, **({"prepared": prepared} if prepared else {}))
         if got is not None:
             state = (got.get("receipt") or {}).get("state")
             if state in ("delivered", "pending"):
                 return {"delivered": current["session"], "wake": got, "number": current.get("number")}
-            if state in ("refused", "uncertain", "failed"):
-                # nothing delivered: refused sent nothing (the key is free, ``again`` may retry it), an uncertain
-                # or failed wake is never replayed — the digest stays queued and the return stays pending
+            if state == "refused":
                 return {"refused": current["session"], "wake": got, "why": f"its wake is {state}"}
         rows = sb.store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
                              (event, rule))
-        state = rows[0]["state"] if rows else None
+        saved = return_actions._view(rows[0]) if rows else {}
+        state = saved.get("state")
+        receipt = saved.get("receipt") or {}
         if state == "refused":
-            return {"refused": current["session"], "why": "its wake was refused before; nothing was sent yet"}
-        if state == "intended":
-            # another child is mid-send under the same key: hold on UNKNOWN — the retry re-resolves, never a
-            # second message (the once key carries the send)
-            return _hold(sb, watch_id, "unknown", "its wake is already in flight under its own key", now=now)
-        return {"delivered": current["session"], "wake": got, "number": current.get("number")}
+            return {"refused": current["session"], "wake": saved,
+                    "why": "its wake was refused before; nothing was sent yet"}
+        if receipt.get("state") in ("delivered", "pending"):
+            return {"delivered": receipt.get("session") or current["session"], "wake": saved,
+                    "number": current.get("number")}
+        return {"held": "unknown", "wake": got or saved,
+                "why": f"its wake is {state or 'unproved'} with no accepted receipt: "
+                       f"{json.dumps((got or saved).get('evidence') or {})}"}
     if why.startswith("UNKNOWN"):
         return _hold(sb, watch_id, "unknown", why, now=now)
     digest.add(sb.store, program, text, held=True, now=now)   # nobody home or sealed: the successor's first message
@@ -821,9 +829,78 @@ def _hold(sb, watch_id: int | None, kind: str, why: str, *, now=None) -> dict:
         episode = watches.live(sb.store)
         row = next((w for w in episode if w["id"] == watch_id), None)
         if row is not None:
-            watches.update(sb.store, watch_id,
-                           episode={**(row.get("episode") or {}), "hold": {"kind": kind, "why": why, "at": now}})
+            _save_episode(sb.store, watch_id,
+                          {**(row.get("episode") or {}), "hold": {"kind": kind, "why": why, "at": now}})
     return {"held": kind, "why": why}
+
+
+def _update_evidence(store: Store, row: dict, **fields) -> dict:
+    """Merge this child's custody evidence without losing its process claim or prepared notice."""
+    with store.write("sb") as tx:
+        current = tx.execute("SELECT evidence FROM sb_actions WHERE id=?", (row["id"],)).fetchone()
+        evidence = json.loads(current["evidence"]) if current and current["evidence"] else {}
+        evidence.update(fields)
+        tx.execute("UPDATE sb_actions SET evidence=? WHERE id=?", (json.dumps(evidence, sort_keys=True), row["id"]))
+    return evidence
+
+
+def _prepare_notice(sb, owner_row, watch_id, session, program, text, *, event, rule):
+    """Persist the Digest owner's exact mapping before the no-hook child's send; a same-key attempt reuses it."""
+    if getattr(sb.seats.door, "attach", None) is not None:
+        return None                              # the Keeper's own attachment remains the engine owner's path
+    w = None
+    if watch_id is not None:
+        w = watches.view(sb.store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
+        if owner_row is None:
+            rid = (w.get("episode") or {}).get("route_action")
+            owner_row = return_actions._row(sb.store, rid, by_id=True) if rid else None
+        if owner_row is not None:
+            w = _route_watch(sb.store, w, owner_row)
+    if owner_row is None:
+        return None
+    fresh = return_actions._row(sb.store, owner_row["id"], by_id=True) or owner_row
+    key = actions.key_of("wake", event, rule=rule)
+    notices = dict((fresh.get("evidence") or {}).get("notices") or {})
+    notice = notices.get(key)
+    if notice is None:
+        notice = {"key": key, "event": event, "rule": rule, "text": text,
+                  "prepared": sb.digest.prepare(session, text, program=program)}
+        notices[key] = notice
+        _update_evidence(sb.store, owner_row, notices=notices)
+    if w is not None:
+        _save_episode(sb.store, watch_id, {**(w.get("episode") or {}), "notice": notice})
+    return notice["prepared"]
+
+
+def _pending(store: Store, row: dict, evidence: dict, *, owner: str = "child") -> str:
+    """Keep the original once intent outcome-free, with its existing owner and exact next action."""
+    merged = _update_evidence(store, row, **evidence, continuation={"owner": owner})
+    with store.write("sb") as tx:
+        tx.execute("UPDATE sb_actions SET state='intended', done_at=NULL, receipt=? WHERE id=?",
+                   (json.dumps(evidence, sort_keys=True), row["id"]))
+    return f"{row.get('kind')} {row['id']}: pending under {owner}: {merged.get('why') or 'its identity is retained'}"
+
+
+def _retain_delivery(store: Store, row: dict, w: dict, episode: dict, delivery: dict, *, now=None) -> str:
+    """An unaccepted notice keeps this same route child; only its original wake may be reconciled or reopened."""
+    why = delivery.get("why") or f"its notice is {delivery.get('held') or delivery.get('refused') or 'unproved'}"
+    _save_episode(store, w["id"], {**episode, "state": "waking", "delivery": delivery,
+                                   "hold": {"kind": "delivery", "why": why, "at": now}})
+    return _pending(store, row, {"delivery": delivery, "why": why})
+
+
+def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None):
+    """Finish this episode without closing a watch still carrying another armed or pending return."""
+    _save_episode(store, w["id"], {**episode, "state": "handled", "hold": None})
+    current = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
+    episodes = list((current.get("return_episodes") or {}).values())
+    consumed = {key for old in episodes for key in old.get("arm_keys", [])}
+    if "arm_keys" not in episode:
+        consumed.update(w.get("return_arms") or {})
+    outstanding = any(old.get("state") in ("claimed", "routing", "waking", "owned") for old in episodes)
+    if not outstanding and not current.get("pending_episode") \
+            and not (set(current.get("return_arms") or {}) - consumed):
+        watches.close_row(store, w["id"], now=now)
 
 
 # --------------------------------------------------------------------------- the routing child
@@ -1098,12 +1175,12 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
     if kind == "wake":
         _save_episode(store, w["id"], {**episode, "state": "waking", "handled_at": now})
         got_delivery = deliver(sb, w.get("program"), line, watch_id=w["id"], event=row.get("event"),
-                               rule=f"return:{rule_id}", now=now)
+                               rule=f"return:{rule_id}", now=now, owner_row=row)
         if "delivered" not in got_delivery:
-            _close(store, row, act, "done", {"rule": rule_id, "action": kind, **got_delivery}, now=now)
+            _retain_delivery(store, row, w, episode, got_delivery, now=now)
             why = got_delivery.get("held") or got_delivery.get("refused") or "unknown"
             return f"{label}:{rule_id}: lane 2 held ({why}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
-        watches.close_row(store, w["id"], now=now)
+        _finish_delivery(store, w, episode, now=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind, **got_delivery}, now=now)
         return f"{label}:{rule_id}: lane 2 to {got_delivery.get('delivered')} with its queue"
     if kind == "page":
@@ -1257,16 +1334,14 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
     text = f"{w.get('target')} returned: {route.get('reason')}."
     _save_episode(store, w["id"], {**episode, "state": "routing", "boundary": route})
     got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
-                           rule=f"return:{row.get('rule')}", now=now)
+                           rule=f"return:{row.get('rule')}", now=now, owner_row=row)
     if "delivered" in got_delivery:
-        watches.close_row(store, w["id"], now=now)
+        _finish_delivery(store, w, episode, now=now)
         said = f"lane 2 to {got_delivery.get('delivered')} ({route.get('reason')})"
-    elif "refused" in got_delivery:
-        _save_episode(store, w["id"], {**episode, "state": "waking", "boundary": route,
-                                       "delivery": got_delivery})   # pending: nothing sent; again= may retry
-        said = f"lane 2 held ({got_delivery.get('refused')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
     else:
-        said = f"lane 2 held ({got_delivery.get('held')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
+        _retain_delivery(store, row, w, {**episode, "boundary": route}, got_delivery, now=now)
+        return f"lane 2 held ({got_delivery.get('held') or got_delivery.get('refused')}: " \
+               f"{' '.join(str(got_delivery.get('why') or '').split())[:120]})"
     _close(store, row, act, "done", {"boundary": route, **got_delivery}, now=now)
     return said
 
@@ -1316,11 +1391,12 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
 
 def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str:
     """A dead routing child's settlement, judged from the row's own receipts (contract §6.11): an episode already
-    handled, fired, re-armed or waking stays so; an owned episode is settled by checking the same ownership
+    handled, fired or re-armed stays so; an owned episode is settled by checking the same ownership
     predicate against the store, never a default delivery. A durable provider claim is rediscovered before a
     claimed episode re-routes under fresh policy, retaining its original snapshot, clock and id. A claimed episode
-    with no snapshot yields its claim once; and a child interrupted around its lane-2
-    send settles by the durable Door identity (``_settle_route_delivery``), never a fresh send."""
+    with no snapshot resumes that original claim rather than waiting for a consumed event to replay. A refused,
+    held or interrupted lane-2 send retains this action and settles by the original Door identity; only proved
+    refusal reopens the same wake through ``again``."""
     episode = w.get("episode") or {}
     state = episode.get("state")
     if state == "owned":
@@ -1332,7 +1408,7 @@ def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str
         return _close(store, row, act, "done",
                       {"settled": "its owned action no longer holds this return; the episode re-routes", "why": why},
                       now=now)
-    if state in ("handled", "fired", "rearmed", "waking"):
+    if state in ("handled", "fired", "rearmed"):
         return _close(store, row, act, "done", {"settled": state}, now=now)
     owner = _durable_owner(store, w, episode)
     if owner is not None:
@@ -1340,16 +1416,14 @@ def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str
                                        "boundary": owner, "hold": None})
         return _close(store, row, act, "done", {"boundary": owner}, now=now)
     if not episode.get("snapshot"):
-        watches.update(store, w["id"], episode={"state": None})   # its claim yields: the next event re-routes
-        return _close(store, row, act, "done", {"settled": "its claim yielded; the episode re-routes"}, now=now)
-    if state == "routing":
+        return route_action(store, row, act, now=now, settle=False)
+    if state in ("routing", "waking"):
         return _settle_route_delivery(sb, store, row, act, w, episode, now=now)
     if state == "claimed":
         # its snapshot is durable but the child died before the boundary: this settlement re-routes it in place,
         # so the episode is never stranded between its claim and its route
         return route_action(store, row, act, now=now, settle=False)
-    return _close(store, row, act, "done", {"settled": "its snapshot is persisted; the next pass routes it"},
-                  now=now)
+    return route_action(store, row, act, now=now, settle=False)
 
 
 def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: dict, *, now=None) -> str:
@@ -1360,7 +1434,7 @@ def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: d
     digest queued and the return pending, never re-sent; only when no wake intent exists at all (the child died
     before ``_wake``) may the route deliver, and then through that same key."""
     now = time.time() if now is None else now
-    rule_tag = f"return:{row.get('rule')}"
+    rule_tag = (episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}"
     rows = store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
                       (row.get("event"), rule_tag))
     wake = return_actions._view(rows[0]) if rows else None
@@ -1368,6 +1442,8 @@ def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: d
         return _settle_route_send(sb, store, row, act, w, episode, None, now=now)
     with store.once(wake["key"]) as once:
         intent, outcome = once.intent, once.outcome
+    if wake["state"] == "refused" and intent is None:
+        return _settle_route_send(sb, store, row, act, w, episode, wake, now=now)
     if outcome is not None or (intent or {}).get("message_id"):
         return _settle_route_reconcile(sb, store, row, act, w, episode, wake, intent, now=now)
     return _settle_route_send(sb, store, row, act, w, episode, wake, now=now)
@@ -1380,15 +1456,16 @@ def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: 
     receipt = sb.seats.door.receipt(wake["key"])
     state = receipt.state if receipt is not None else ((wake.get("receipt") or {}).get("state"))
     if state in ("delivered", "pending"):
-        _take_attached(store, w.get("program"), wake["key"], intent)
-        watches.close_row(store, w["id"], now=now)
+        attached = _take_attached(sb, row, episode, wake["key"], state)
+        _finish_delivery(store, w, episode, now=now)
         return _close(store, row, act, "done",
-                      {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state},
+                      {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state,
+                       "digest": attached},
                       now=now)
-    watches.update(store, w["id"], episode={**episode, "state": "waking", "delivery": {"receipt": state}})
-    return _close(store, row, act, "done",
-                  {"settled": f"its wake is {state or 'unknown'}: the digest stays queued, the return stays "
-                              f"pending, nothing was re-sent", "receipt": state}, now=now)
+    return _retain_delivery(store, row, w, episode,
+                            {"held": "unknown", "receipt": state, "wake": wake,
+                             "why": f"its wake is {state or 'unknown'}; the original message id is kept, never resent"},
+                            now=now)
 
 
 def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict, wake: dict | None, *,
@@ -1397,66 +1474,73 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
     through that same key — the existing row carried forward when there is one, never a second key."""
     now = time.time() if now is None else now
     route = episode.get("boundary") or {}
-    text = f"{w.get('target')} returned: {route.get('reason')}."
+    text = (episode.get("notice") or {}).get("text") or f"{w.get('target')} returned: {route.get('reason')}."
     program = w.get("program")
     state, delivered = None, False
     if wake is not None and wake["state"] == "intended":
         try:
             view = sb.meta.program(program, fresh=True)
         except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
-            return _close(store, row, act, "done", {"settled": f"its registry could not be read "
-                                                              f"({type(error).__name__})"}, now=now)
+            return _retain_delivery(store, row, w, episode,
+                                    {"held": "unknown", "why": f"its registry could not be read "
+                                                               f"({type(error).__name__})"}, now=now)
         current, why = acting_conductor(view)
         if not current:
-            return _close(store, row, act, "done", {"settled": f"its delivery holds ({why})"}, now=now)
-        message, taken = sb.digest.attach(current["session"], text, program=program)
-        got = actions.wake(store, sb.seats.door, wake, current["session"], message, now=now)
+            return _retain_delivery(store, row, w, episode, {"held": "unknown", "why": why}, now=now)
+        prepared = _prepare_notice(sb, row, w["id"], current["session"], program, text,
+                                   event=row.get("event"),
+                                   rule=(episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}")
+        if prepared is None:
+            message, taken = sb.digest.attach(current["session"], text, program=program)
+        else:
+            message = prepared["message"]
+            taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
+        from . import LABEL
+        got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
         state = (got.get("receipt") or {}).get("state")
         taken(state, wake["key"])
     else:
+        if wake is not None and wake["state"] not in ("refused", "intended"):
+            return _retain_delivery(store, row, w, episode,
+                                    {"held": "unknown", "wake": wake,
+                                     "why": f"its wake is {wake['state']} with no accepted receipt; nothing resent"},
+                                    now=now)
         got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
-                               rule=f"return:{row.get('rule')}", now=now)
+                               rule=(episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}",
+                               now=now, again=bool(wake and wake["state"] == "refused"), owner_row=row)
         if "delivered" in got_delivery:
             state, delivered = ((got_delivery.get("wake") or {}).get("receipt") or {}).get("state"), True
         else:
-            return _close(store, row, act, "done",
-                          {"settled": f"its delivery holds ({got_delivery.get('held') or got_delivery.get('refused')})"},
-                          now=now)
+            return _retain_delivery(store, row, w, episode, got_delivery, now=now)
     if delivered or state in ("delivered", "pending"):
-        watches.close_row(store, w["id"], now=now)
+        _finish_delivery(store, w, episode, now=now)
         return _close(store, row, act, "done",
                       {"settled": "its notice was delivered once, later, under the same key", "receipt": state},
                       now=now)
-    return _close(store, row, act, "done",
-                  {"settled": f"its wake is {state}: the digest stays queued, the return stays pending",
-                   "receipt": state}, now=now)
+    return _retain_delivery(store, row, w, episode,
+                            {"held": "unknown", "receipt": state,
+                             "why": f"its wake is {state}; the digest stays queued"}, now=now)
 
 
-def _take_attached(store: Store, program: str, key: str, intent: dict | None) -> int:
-    """The digest lines that rode an interrupted message, taken under its key: the Door's once intent holds the
-    exact message the session was sent, so a line is taken only when its own text is in that message — lines a
-    later return queued stay queued for the next message."""
-    message = (intent or {}).get("message") or ""
-    if not message:
-        return 0
-    mine = digest.queued(store, program)
-    ids = [r["id"] for r in mine if r["text"] and r["text"] in message]
-    if not ids:
-        return 0
-    with store.write("sb") as tx:
-        marks = ",".join("?" * len(ids))
-        return tx.execute(f"UPDATE sb_digest SET taken_key=?, taken_at=? WHERE taken_key IS NULL AND id IN ({marks})",
-                          (str(key), time.time(), *ids)).rowcount
+def _take_attached(sb, row: dict, episode: dict, key: str, state: str) -> dict:
+    """Only Digest.take writes taken state, using the exact persisted mapping bound to this wake key."""
+    fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
+    notice = ((fresh.get("evidence") or {}).get("notices") or {}).get(key) or episode.get("notice") or {}
+    if notice.get("key") != key or "prepared" not in notice:
+        return {"taken": 0, "why": "no exact prepared mapping was persisted for this wake; nothing taken"}
+    return {"taken": sb.digest.take(notice["prepared"]["digest_ids"], state, key),
+            "digest_ids": notice["prepared"]["digest_ids"]}
 
 
 def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None) -> str:
     """The child's own outcome: the once key's outcome and the action row's finish, in one place."""
     now = time.time() if now is None else now
-    claim = ((row.get("evidence") or {}) or {}).get("claim")
+    prior = (return_actions._row(store, row["id"], by_id=True) or row).get("evidence") or {}
+    prior = {key: value for key, value in prior.items() if key != "continuation"}
     if act.outcome is None:
         act.done(state, evidence)
     actions.finish(store, row, state, receipt=evidence,
-                   evidence={**({"claim": claim} if claim else {}), **evidence}, now=now)
+                   evidence={**prior, **evidence}, now=now)
     return f"{row.get('kind')} {row.get('id')}: {state}"
 
 
@@ -1464,11 +1548,11 @@ def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None
 #   id=engine-sb@return_start_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's armed-start child (contract YTGG90 §6.11): the one starter is the engine's own actions.start_seat with its exact OC_SB_COMMITMENT, run here in the child — never in the pass; a dead child's row is settled by that same owner's reconciliation — a recorded fresh quick start's first input is finished or classified first through oc_seat.finish_first_input (sent/delivered/pending/acknowledged/accepted adopts; uncertain/withheld is attention, told once; SystemExit/SeatError/read-error sent nothing and keeps the identity pending) — a session adopted, none recorded failed, an unreadable socket pending, never started a second time. runner/sessions_on (tests) replace the native boundaries.,
+#   comment=U2's armed-start child (contract YTGG90 §6.11): actions.start_seat remains the only starter. Recovery classifies the recorded quick input through finish_first_input; accepted classes adopt, read errors retain the exact identity under this child, and uncertain/withheld retains one attention notice until delivered, then waits on the Conductor without polling or adoption. No read error proves an earlier send absent; no replacement session or input is minted.,
 # ]
 def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False, runner=None,
                  sessions_on=None) -> str:
-    """A U2 commitment's start, in the child: ``actions.start_seat`` with its exact ``OC_SB_COMMITMENT``."""
+    """Run the one commitment starter, or retain its original pending effect under this child's settlement."""
     cid = row.get("commitment")
     c = commitments.get(store, cid) if cid else None
     if c is None:
@@ -1488,7 +1572,7 @@ def start_action(store: Store, row: dict, act, *, now=None, settle: bool = False
                              why=f"{type(error).__name__}: {error}")
     state = {"done": "done", "failed": "failed"}.get(got["state"], "intended")
     if state == "intended":
-        return _close(store, row, act, "done", {"start": got["key"], "outcome": "unknown"}, now=now)
+        return _pending(store, row, {"start": got["key"], "outcome": "unknown"})
     return _close(store, row, act, state, {"start": got["key"], **(got.get("evidence") or {})}, now=now)
 
 
@@ -1499,12 +1583,17 @@ def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, no
     known session's first input is finished first through ``oc_seat.finish_first_input`` — the one native entry
     ([ap:IJ0E1A]), in this settle child only: ``sent`` True or a delivered · pending · acknowledged · accepted
     receipt adopts; ``uncertain`` or ``withheld`` is attention, the Conductor told once with the receipt, never an
-    adoption; ``SystemExit``, ``SeatError`` or a read error sent nothing, and the identity is kept, pending and
-    exposed. Any other start keeps today's adoption with its acceptance qualified."""
+    adoption. Read errors prove no accepted input through that read, not absence of an earlier send; they keep
+    this same child resumable. An attention classification is never polled again: its one notice is retained
+    until accepted, then judgment waits with the Conductor. Other start kinds keep their existing qualification."""
     start = actions.start_of(store, c["id"])
     if start is not None and start["state"] not in ("intended", "would"):
         return _close(store, row, act, "done", {"start": start["key"], **(start.get("evidence") or {})}, now=now)
     key = start["key"] if start is not None else f"sb:start_seat:-:{c['id']}"
+    saved = (return_actions._row(store, row["id"], by_id=True) or row).get("evidence") or {}
+    attention = saved.get("first_input") or {}
+    if attention.get("attention"):
+        return _start_attention(store, row, c, key, attention, now=now)
     command = c.get("command") or []
     sessions_on = sessions_on or (lambda socket: actions._sessions_on(socket, proof=True))
     sessions = None
@@ -1512,40 +1601,83 @@ def _settle_start(store: Store, row: dict, act, c: dict, *, sessions_on=None, no
         try:
             sessions = sessions_on(f"[ap:{c['socket']}]")
         except Exception as error:  # noqa: BLE001 — an unreadable socket proves nothing: the intent waits
-            return _close(store, row, act, "done", {"start": key, "outcome": "pending",
-                                                    "why": f"{type(error).__name__}: {error}"}, now=now)
+            return _pending(store, row, {"start": key, "outcome": "pending",
+                                        "why": f"{type(error).__name__}: {error}"})
     first = None
     if sessions and (command or [""])[0] == "quick":
         known = sessions[0]
         first = _classify_first_input(store, c, known, now=now)
         if first is not None and first.get("nothing_sent"):
-            return _close(store, row, act, "done",
-                          {"start": key, "outcome": "pending", "identity": known, "first_input": first,
-                           "why": "its first input sent nothing: the identity is kept, pending and exposed"},
-                          now=now)
+            return _pending(store, row,
+                            {"start": key, "outcome": "pending", "identity": known, "first_input": first,
+                             "why": "the read proved no accepted first input; the original identity stays pending"})
     if first is not None and first.get("attention"):
-        sb = _child_board(store)
-        got = deliver(sb, c["program"], f"the started session {first.get('session')} on [ap:{c['socket']}] is "
-                                        f"adopted, but its recorded first input is unproved ({first.get('state')}); "
-                                        f"receipt: {json.dumps(first.get('receipt') or {})[:200]}. Nothing was "
-                                        f"resent and nothing was replaced.",
-                      event=None, rule=f"return:{c['label']}", now=now, fresh=True)
-        said_notice = ("its Conductor was told once, with the receipt"
-                       if "delivered" in got else f"its notice held ({got.get('held') or got.get('refused')})")
-        return _close(store, row, act, "done",
-                      {"start": key, "outcome": "pending", "identity": first.get("session"), "first_input": first,
-                       "notice": said_notice}, now=now)
+        _update_evidence(store, row, start=key, outcome="pending", identity=first.get("session"), first_input=first)
+        return _start_attention(store, row, c, key, first, now=now)
     if sessions and first is None:
         first = {"qualified": "its first-input acceptance is unproved (no finished first-input classification)"}
     try:
         said = actions.settle_start(store, key, sessions_on=sessions_on, now=now)
     except Exception as error:  # noqa: BLE001 — an unreadable socket proves nothing: the intent waits
-        return _close(store, row, act, "done", {"start": key, "outcome": "pending",
-                                                "why": f"{type(error).__name__}: {error}"}, now=now)
+        return _pending(store, row, {"start": key, "outcome": "pending",
+                                    "why": f"{type(error).__name__}: {error}"})
     state = "done" if "done" in said else "failed"
     evidence = {"start": key, "settled": said, **({"first_input": first} if first else {}),
                 **({"why": why} if why else {})}
     return _close(store, row, act, state, evidence, now=now)
+
+
+def _start_attention(store: Store, row: dict, c: dict, key: str, first: dict, *, now=None) -> str:
+    """Deliver the retained attention classification once, then stop automatic reads and wait on judgment."""
+    sb = _child_board(store)
+    text = (f"the started session {first.get('session')} on [ap:{c['socket']}] is not adopted: "
+            f"its recorded first input is unproved ({first.get('state')}); "
+            f"receipt: {json.dumps(first.get('receipt') or {}, sort_keys=True)}. "
+            "Nothing was resent and nothing was replaced.")
+    got = _resume_notice(sb, store, row, c["program"], text, event=None, rule=f"return:{c['label']}", now=now)
+    return _pending(store, row, {"start": key, "outcome": "pending", "identity": first.get("session"),
+                                "first_input": first, "notice": got},
+                    owner="conductor" if "delivered" in got else "child")
+
+
+def _resume_notice(sb, store: Store, row: dict, program: str, text: str, *, event, rule, now=None) -> dict:
+    """One start/PAGE escalation through the existing wake: reconcile unknown, reopen only a proved refusal."""
+    key = actions.key_of("wake", event, rule=rule)
+    wakes = store.read("SELECT * FROM sb_actions WHERE key=?", (key,))
+    wake = return_actions._view(wakes[0]) if wakes else None
+    if wake is not None:
+        receipt = sb.seats.door.receipt(key)
+        if receipt is not None:
+            if receipt.state in ("delivered", "pending"):
+                _take_attached(sb, row, {}, key, receipt.state)
+                return {"delivered": receipt.session, "wake": wake,
+                        "receipt": {"state": receipt.state, "message_id": receipt.message_id, "key": key}}
+            return {"held": "unknown", "wake": wake,
+                    "why": f"its original wake is {receipt.state}; its native identity is kept"}
+        if wake["state"] not in ("refused", "intended"):
+            return {"held": "unknown", "wake": wake, "why": "its wake has no accepted receipt; nothing resent"}
+        if wake["state"] == "intended":
+            try:
+                view = sb.meta.program(program, fresh=True)
+                current, why = acting_conductor(view)
+            except Exception as error:
+                return {"held": "unknown", "why": f"its registry could not be read ({type(error).__name__})"}
+            if not current:
+                return {"held": "unknown", "why": why}
+            prepared = _prepare_notice(sb, row, None, current["session"], program, text, event=event, rule=rule)
+            if prepared is None:
+                message, taken = sb.digest.attach(current["session"], text, program=program)
+            else:
+                message = prepared["message"]
+                taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
+            from . import LABEL
+            got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
+            state = (got.get("receipt") or {}).get("state")
+            taken(state, key)
+            return {"delivered": current["session"], "wake": got} if state in ("delivered", "pending") else {
+                "held": "unknown", "wake": got, "why": f"its wake is {state or got.get('state')}"}
+    return deliver(sb, program, text, event=event, rule=rule, now=now, fresh=True, owner_row=row,
+                   again=bool(wake and wake["state"] == "refused"))
 
 
 def _classify_first_input(store: Store, c: dict, known: str, *, now=None) -> dict | None:

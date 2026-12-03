@@ -147,7 +147,8 @@ def claim(store: Store, row: dict, *, now: float | None = None) -> dict | None:
 def spawn(store: Store, row: dict, *, launcher: str | None = None, log_dir: str | None = None,
           now: float | None = None) -> dict:
     """The pass's spawn (contract §6.11): one detached child for an already-intended action, output to its per-action
-    log beside the store; its PID plus process-start witness recorded after the process exists, never over a claim.
+    log beside the store; its PID plus process-start witness recorded after the process exists, preserving the
+    original claim. A settlement spawn has its own liveness witness without replacing that original identity.
     → the row as it stands after the witness write, with ``pid`` of the child."""
     launcher = launcher or LAUNCHER
     folder = Path(log_dir) if log_dir else (
@@ -162,10 +163,9 @@ def spawn(store: Store, row: dict, *, launcher: str | None = None, log_dir: str 
         current = tx.execute("SELECT * FROM sb_actions WHERE id=?", (row["id"],)).fetchone()
         if current is not None and current["state"] == "intended":
             evidence = json.loads(current["evidence"]) if current["evidence"] else {}
-            if evidence.get("claim") is None:       # the claim, once written, is the owner's record
-                evidence["spawn"] = witness
-                tx.execute("UPDATE sb_actions SET evidence=? WHERE id=?",
-                           (json.dumps(evidence, sort_keys=True), row["id"]))
+            evidence["spawn"] = witness            # the claim, once written, remains the original owner's record
+            tx.execute("UPDATE sb_actions SET evidence=? WHERE id=?",
+                       (json.dumps(evidence, sort_keys=True), row["id"]))
     fresh = _row(store, row["id"], by_id=True) or row
     return {**fresh, "pid": child.pid}
 
@@ -211,8 +211,8 @@ def owned(store: Store, key: str) -> dict | None:
 
 def settle(store: Store, key: str, *, alive=None, spawner=None, now: float | None = None) -> str:
     """The narrow U2 settlement (contract §6.11), read in the pass and dispatched outside it: a claimant (or spawned
-    child) still alive is pending; a dead one's child is spawned again — it settles from the receipts, never re-runs
-    the effect; neither claim nor live spawn witness → spawned again, the claim keeping one claimant."""
+    child) still alive is pending. A delivered escalation waits on its Conductor without a respawn; otherwise a
+    dead child's settlement is dispatched under the same identity, never a replacement effect."""
     row = _row(store, key)
     if row is None:
         return f"{key}: no action row"
@@ -222,13 +222,14 @@ def settle(store: Store, key: str, *, alive=None, spawner=None, now: float | Non
     if parent is None:
         return f"{key}: no owning action child"
     evidence = parent.get("evidence") or {}
+    if (evidence.get("continuation") or {}).get("owner") == "conductor":
+        return f"{key}: pending judgment with its Conductor; its escalation was delivered"
     held = evidence.get("claim")
     if claimant_alive(held, alive=alive) is True:
         return f"{key}: its child pid {held['pid']} is alive; pending"
-    if held is None:
-        spawned = evidence.get("spawn")
-        if claimant_alive(spawned, alive=alive) is True:
-            return f"{key}: its spawned child pid {spawned['pid']} is alive; pending"
+    spawned = evidence.get("spawn")
+    if claimant_alive(spawned, alive=alive) is True:
+        return f"{key}: its spawned child pid {spawned['pid']} is alive; pending"
     fresh = (spawner or spawn)(store, parent, now=now)
     tail = ("; its dead claimant's settlement runs there, never a re-run" if held
             else "; no claim yet: the claim keeps it to one claimant")
@@ -299,7 +300,8 @@ def run(action_id, *, store: Store | None = None, dispatch=None, settle_dispatch
     """The child for one already-intended action (``oc.sh switchboard return-action --id ID``): claim before any
     effect; a row claimed by a provably dead process is settled, never re-run. ``store`` (tests) supplies the store it
     reads instead of the live one; ``dispatch`` / ``settle_dispatch`` (tests) replace the handler maps; ``alive``
-    (tests) replaces the claimant liveness read."""
+    (tests) replaces the claimant liveness read. A delivered attention escalation waits on its Conductor and does
+    not re-read, adopt or replay the unresolved native effect."""
     action_id = int(action_id)
     opened = store is None
     store = store if store is not None else Store.open()
@@ -312,6 +314,8 @@ def run(action_id, *, store: Store | None = None, dispatch=None, settle_dispatch
             return {"action": action_id, "did": f"{row['kind']!r} is not a return action: nothing done"}
         if row["state"] != "intended":
             return {"action": action_id, "did": f"its state is {row['state']}: nothing done"}
+        if ((row.get("evidence") or {}).get("continuation") or {}).get("owner") == "conductor":
+            return {"action": action_id, "did": "pending judgment with its Conductor; no automatic replay"}
         held = (row.get("evidence") or {}).get("claim")
         settling = bool(held) and claimant_alive(held, alive=alive) is False
         if settling and held.get("pid") == os.getpid() and held.get("start") == (_witness(os.getpid()) or {}).get("start"):

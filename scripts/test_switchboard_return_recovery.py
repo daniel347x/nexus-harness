@@ -138,6 +138,7 @@ def test_p4chk_01b_only_a_new_arm_can_own_a_later_completion(lab, monkeypatch):
     lab.event(T0 + 70)
     assert lab.spawns[-1] == route, "An old one-shot watch claimed an unarmed completion."
     assert lab.arm("operation-B", "input-B", T0 + 80) == watch
+    lab.reopen()
     lab.turn = completed("input-B", "idle-B")
     lab.policy = {"conductor_fork": "off"}
     lab.event(T0 + 90)
@@ -251,4 +252,293 @@ def test_p4chk_06_snapshot_precedes_identity_and_replay_keeps_clock(lab, monkeyp
     assert recovered["return_id"] == original["return_id"]
     assert recovered["returned_at"] == original["returned_at"]
     assert contexts[0]["episode"]["generation"] == original["snapshot"]["identity"]
+
+
+def replay_native_episode(lab, monkeypatch):
+    watch = lab.arm()
+    monkeypatch.setattr(B, "seat_return_evidence", REAL_SEAT_EVIDENCE)
+    monkeypatch.setattr("oc_seat.wait_phase", lambda session: ("done", lab.turn.evidence["messages"], "Own idle."))
+    monkeypatch.setattr("oc_client.oc_get", lambda path: {"time": {"created": 1000}})
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "_boundary", lambda *args, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route)
+    original = copy.deepcopy(lab.watch(watch)["episode"])
+    lab.reopen()
+    lab.turn = completed("input-B", "idle-B")
+    contexts = []
+    lab.policy = {}
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+        route=lambda context: contexts.append(context) or {"route": "conductor", "reason": "Judgment is needed."}))
+    lab.run(route, now=T0 + 120)
+    return original, lab.watch(watch)["episode"], contexts
+
+
+def test_p4chk_06_replay_keeps_the_original_witness(lab, monkeypatch):
+    before, after, _ = replay_native_episode(lab, monkeypatch)
+    assert after["snapshot"]["identity"] == before["snapshot"]["identity"], "Replay read a different native turn."
+    assert after["return_id"] == before["return_id"]
+
+
+def test_p4chk_06_replay_keeps_the_original_clock(lab, monkeypatch):
+    before, after, _ = replay_native_episode(lab, monkeypatch)
+    assert after["returned_at"] == before["returned_at"], "Replay replaced the return's original clock."
+
+
+def test_p4chk_06_context_generation_names_the_claimed_witness(lab, monkeypatch):
+    before, _, contexts = replay_native_episode(lab, monkeypatch)
+    assert contexts[0]["episode"]["generation"] == before["snapshot"]["identity"], (
+        "The OpenCode completion generation was not named by its claimed witness.")
+
+
+def interrupted_start(lab):
+    c = commitments.make(lab.store, program=P, socket="[ap:WORK02]", watch=None, agent="quick-opus55-max",
+                         command=["quick", "--agent", "quick-opus55-max", "--socket", "[ap:WORK02]",
+                                  "--program", P, "--no-wait"], made_by=COND, rule="return_start",
+                         body={"after": "cc-author", "author_socket": None}, now=T0)
+    row = actions.intend(lab.store, "run_return_start", event=None, commitment=c["id"], program=P,
+                         target="[ap:WORK02]", now=T0)
+    creates = []
+
+    def create(argv, env):
+        creates.append((argv, env))
+        raise KeyboardInterrupt("The create reply was lost.")
+
+    with pytest.raises(KeyboardInterrupt):
+        lab.run(row["id"], dispatch={"run_return_start": lambda s, r, a, **kw: return_lanes.start_action(
+            s, r, a, runner=create, sessions_on=lambda socket: [], now=kw.get("now"))})
+    return c, row, creates
+
+
+def test_p4chk_07a_unreadable_start_keeps_its_working_owner(lab, monkeypatch, tmp_path):
+    c, row, creates = interrupted_start(lab)
+    reads = []
+
+    def unread(socket, **kw):
+        reads.append(socket)
+        raise LookupError("The socket is temporarily unreadable.")
+
+    monkeypatch.setattr(actions, "_sessions_on", unread)
+    lab.run(row["id"], now=T0 + 70)
+    lab.reopen()
+    native = first_input_fixture(monkeypatch, tmp_path, "ses_original", delivered=True, mid="original-message")
+    monkeypatch.setattr(actions, "_sessions_on", lambda socket, **kw: ["ses_original"])
+    lab.run(row["id"], now=T0 + 90)
+    start = actions.start_of(lab.store, c["id"])
+    assert start["state"] == "done", "The closed parent never re-read the original session."
+    assert start["evidence"]["adopted"] == "ses_original"
+    assert len(creates) == 1 and reads and native["sends"] == []
+    assert native["record"]["message_id"] == "original-message"
+    lab.sb.step(T0 + 100)
+    assert len([w for w in watches.live(lab.store) if w.get("target") == "[ap:WORK02]"]) == 1
+
+
+def test_p4chk_07a_native_read_error_is_rechecked_without_replacement(lab, monkeypatch, tmp_path):
+    import oc_client
+    c, row, creates = interrupted_start(lab)
+    native = first_input_fixture(monkeypatch, tmp_path, "ses_original", delivered=True, mid="original-message")
+    monkeypatch.setattr(actions, "_sessions_on", lambda socket, **kw: ["ses_original"])
+    wire = native["wire"]
+
+    def unread(method, path, body=None, timeout=60):
+        if method == "GET" and path.rstrip("/").endswith("ses_original") and path.count("/") == 3:
+            return 500, {"error": "A temporary native read error."}
+        return wire(method, path, body, timeout)
+
+    with monkeypatch.context() as m:
+        m.setattr(oc_client, "oc_raw", unread)
+        lab.run(row["id"], now=T0 + 70)
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    start = actions.start_of(lab.store, c["id"])
+    assert start["state"] == "done", "A read error closed the owner needed to recheck the same input."
+    assert start["evidence"]["adopted"] == "ses_original"
+    assert native["record"]["message_id"] == "original-message" and native["sends"] == []
+    assert len(creates) == 1
+
+
+def test_p4chk_07b_attention_notice_survives_unreachable_conductor(lab, monkeypatch, tmp_path):
+    import oc_seat
+    from test_oc_claude import FakeHost
+    c, row, creates = interrupted_start(lab)
+    path = oc_seat.first_input_path("cc-original")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"v": 1, "backend": "claude", "session": "cc-original", "socket": "[ap:WORK02]",
+                               "message_id": "original-input", "text": "The recorded first input.",
+                               "stamp": None, "recorded_at": T0}), encoding="utf-8")
+    host = FakeHost(tmp_path)
+    calls = []
+    monkeypatch.setattr("oc_claude.connect", lambda **kw: host)
+    monkeypatch.setattr(host, "call", lambda verb, **kw: calls.append((verb, kw)) or (
+        {"status": "uncertain"} if verb == "receipt" else None))
+    monkeypatch.setattr(actions, "_sessions_on", lambda socket, **kw: ["cc-original"])
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *args, **kw: (_ for _ in ()).throw(
+            LookupError("The Conductor registry is temporarily unreadable.")))
+        lab.run(row["id"], now=T0 + 70)
+    classified_calls = len(calls)
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    assert len(lab.adapter.sent) == 1, "The undelivered attention notice lost its next action."
+    assert "not adopted" in lab.adapter.sent[0][1] and "original-input" in lab.adapter.sent[0][1]
+    assert actions.start_of(lab.store, c["id"])["state"] == "intended"
+    assert len(creates) == 1 and len(calls) == classified_calls, "Attention was automatically classified again."
+    spawned = []
+    return_actions.settle(lab.store, actions.start_of(lab.store, c["id"])["key"], alive=lambda claim: False,
+                          spawner=lambda *args, **kw: spawned.append(args) or {"pid": 999}, now=T0 + 100)
+    assert spawned == [], "A delivered escalation still spawned a no-op child on every pass."
+
+
+def test_p4chk_08_refused_notice_retries_the_same_key(lab):
+    lab.adapter.state = "refused"
+    watch = lab.arm()
+    route = lab.event()
+    lab.run(route)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    assert len(lab.adapter.sent) == 1
+    lab.reopen()
+    lab.adapter.state = "delivered"
+    lab.sb.step(T0 + 90)
+    for row_id in list(lab.spawns):
+        lab.run(row_id, now=T0 + 92)
+    lab.run(route, now=T0 + 94)
+    assert len(lab.adapter.sent) == 2, "The refused notice never reached its existing again path."
+    wakes = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    assert len(wakes) == 1 and wakes[0]["key"] == wake["key"] and wakes[0]["state"] == "done"
+    assert lab.watch(watch)["state"] == "closed"
+
+
+def test_p4chk_08_unknown_notice_is_reconciled_never_resent(lab):
+    lab.adapter.state = "uncertain"
+    watch = lab.arm()
+    route = lab.event()
+    lab.run(route)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    with lab.store.once(wake["key"]) as once:
+        mid = once.intent["message_id"]
+    lab.reopen()
+    lab.sb.step(T0 + 200)
+    lab.run(route, now=T0 + 201)
+    assert len(lab.adapter.sent) == 1
+    assert lab.watch(watch)["state"] != "closed"
+    with lab.store.once(wake["key"]) as once:
+        assert once.intent["message_id"] == mid
+
+
+def test_p4chk_08_uncollected_snapshot_keeps_the_consumed_event(lab, monkeypatch):
+    watch = lab.arm()
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "_snapshot", lambda *args, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route)
+    original_event = lab.watch(watch)["episode"]["event"]
+    lab.reopen()
+    lab.run(route, now=T0 + 90)
+    assert len(lab.adapter.sent) == 1, "The consumed completion event was discarded with its uncollected snapshot."
+    assert lab.watch(watch)["episode"]["event"] == original_event
+
+
+def interrupted_unsent_wake(lab, monkeypatch, *, nobody=False):
+    watch = lab.arm()
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(actions, "wake", lambda *args, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    lab.reopen()
+    with monkeypatch.context() as m:
+        if nobody:
+            m.setattr(lab.sb.meta, "program", lambda *args, **kw: SimpleNamespace(
+                conductor=None, tenures=(), coverage={}, lifecycle={}))
+        else:
+            m.setattr(lab.sb.meta, "program", lambda *args, **kw: (_ for _ in ()).throw(LookupError()))
+        lab.run(route, now=T0 + 90)
+    lab.reopen()
+    lab.run(route, now=T0 + 100)
+    return watch, wake
+
+
+def test_p4chk_08_registry_error_keeps_the_original_unsent_wake(lab, monkeypatch):
+    watch, wake = interrupted_unsent_wake(lab, monkeypatch)
+    assert len(lab.adapter.sent) == 1, "An unreadable registry closed the owner of the existing wake."
+    assert lab.row(wake["id"])["key"] == wake["key"] and lab.watch(watch)["state"] == "closed"
+
+
+def test_p4chk_08_no_current_conductor_keeps_the_original_unsent_wake(lab, monkeypatch):
+    watch, wake = interrupted_unsent_wake(lab, monkeypatch, nobody=True)
+    assert len(lab.adapter.sent) == 1, "No current Conductor closed the owner of the existing wake."
+    assert lab.row(wake["id"])["key"] == wake["key"] and lab.watch(watch)["state"] == "closed"
+
+
+def test_p4chk_09_door_exception_is_not_delivery(lab, monkeypatch):
+    watch = lab.arm()
+    monkeypatch.setattr(lab.sb.seats.door, "send", lambda *args, **kw: (_ for _ in ()).throw(
+        ConnectionError("An ordinary Door failure before any receipt.")))
+    route = lab.event()
+    lab.run(route)
+    assert lab.watch(watch)["state"] != "closed", "A failed action without a receipt was called delivered."
+    assert lab.row(route)["state"] == "intended"
+    assert "ConnectionError" in json.dumps(lab.row(route)["evidence"])
+    lab.reopen()
+    lab.run(route, now=T0 + 100)
+    assert lab.watch(watch)["state"] != "closed" and lab.adapter.sent == []
+
+
+def test_p4chk_10_exact_prepared_rows_survive_lost_admission_reply(lab, monkeypatch):
+    watch = lab.arm()
+    digest.add(lab.store, P, "The earlier factual line.", now=T0)
+    original, = digest.queued(lab.store, P)
+    prepare = lab.sb.digest.prepare
+    snapshots = []
+
+    def between(session, message, **kw):
+        mapping = prepare(session, message, **kw)
+        snapshots.append(copy.deepcopy(mapping))
+        digest.add(lab.store, P, "The earlier factual line.", now=T0 + 63)
+        digest.add(lab.store, P, "earlier factual", now=T0 + 64)
+        return mapping
+
+    monkeypatch.setattr(lab.sb.digest, "prepare", between)
+    lab.adapter.mode = "die-after-admit"
+    route = lab.event()
+    with pytest.raises(KeyboardInterrupt):
+        lab.run(route)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    with lab.store.once(wake["key"]) as once:
+        mid, intent_message = once.intent["message_id"], once.intent["message"]
+    before = copy.deepcopy(lab.watch(watch)["episode"])
+    lab.reopen()
+    taken = []
+    take = lab.sb.digest.take
+
+    def owner_take(ids, state, key):
+        taken.append((list(ids), state, key))
+        return take(ids, state, key)
+
+    monkeypatch.setattr(lab.sb.digest, "take", owner_take)
+    lab.run(route, now=T0 + 90)
+    queued = digest.queued(lab.store, P)
+    assert [r["text"] for r in queued] == ["The earlier factual line.", "earlier factual"], (
+        "Rows queued after the actual prepare were taken by text membership.")
+    assert snapshots == [{"message": snapshots[0]["message"], "digest_ids": [original["id"]]}]
+    assert taken == [([original["id"]], "delivered", wake["key"])]
+    assert before["notice"]["key"] == wake["key"] and before["notice"]["prepared"] == snapshots[0]
+    assert snapshots[0]["message"] in intent_message
+    assert lab.adapter.seen[mid].state == "delivered" and lab.adapter.sent == []
+    assert lab.watch(watch)["state"] == "closed"
+
+
+@pytest.mark.parametrize("state", ["refused", "uncertain"])
+def test_p4chk_10_unaccepted_prepared_rows_stay_queued(lab, state):
+    lab.adapter.state = state
+    watch = lab.arm()
+    digest.add(lab.store, P, "A retained fact.", now=T0)
+    row, = digest.queued(lab.store, P)
+    lab.run(lab.event())
+    assert [r["id"] for r in digest.queued(lab.store, P)] == [row["id"]]
+    assert lab.watch(watch)["state"] != "closed"
+
 

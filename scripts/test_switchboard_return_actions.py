@@ -491,7 +491,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
                  "action": {"kind": "page", "page": "[ap:PAGE]"}}
     arm_request_page = arm_request(
         operation="op-page", input_sha256="e" * 64, page="[ap:PAGE]",
-        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_worker"},
+        targets=[{"job": "main", "label": "job:main", "kind": "seat", "socket": S, "session": "ses_page_worker"},
                  {"job": "second", "label": "job:second", "kind": "seat", "socket": S5, "session": "ses_second"}],
         then={"schema_version": 1, "waits": [], "rules": [page_rule, start_rule]})
     prsb.returns.arm(arm_request_page, by=COND, now=T0)
@@ -510,7 +510,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
 
     monkeypatch.setattr("oc_seal.SealClient", Seal)
     monkeypatch.setattr("conductor_bookkeeping.BookkeepingRuntime", lambda wf: runtime)
-    base.ended(prsb.store, "ses_worker", subject="WORK01", at=T0 + 60)
+    base.ended(prsb.store, "ses_page_worker", subject="WORK01", at=T0 + 60)
     prsb.step(T0 + 61)
     with monkeypatch.context() as m:
         m.setattr(return_lanes, "TURN_END", lambda s: done_turn("done [ap:RETURNED]"))
@@ -566,7 +566,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     prsb2.returns.arm(arm_request(operation="op-page-2", input_sha256="9" * 64, page="[ap:PAGE]",
                                  targets=arm_request_page["targets"], then=arm_request_page["then"]),
                       by=COND, now=T0)
-    base.ended(prsb2.store, "ses_worker", subject="WORK01", at=T0 + 100)
+    base.ended(prsb2.store, "ses_page_worker", subject="WORK01", at=T0 + 100)
     prsb2.step(T0 + 101)
     with monkeypatch.context() as m:
         m.setattr(return_lanes, "TURN_END", lambda s: done_turn("done [ap:RETURNED]"))
@@ -621,7 +621,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     prsb3.returns.arm(arm_request(operation="op-page-3", input_sha256="8" * 64, page="[ap:PAGE]",
                                  targets=arm_request_page["targets"], then=arm_request_page["then"]),
                       by=COND, now=T0)
-    base.ended(prsb3.store, "ses_worker", subject="WORK01", at=T0 + 110)
+    base.ended(prsb3.store, "ses_page_worker", subject="WORK01", at=T0 + 110)
     prsb3.step(T0 + 111)
     with monkeypatch.context() as m:
         m.setattr(return_lanes, "TURN_END", lambda s: done_turn("done [ap:RETURNED]"))
@@ -1034,11 +1034,13 @@ def test_first_input_classification_decides_the_adoption(tmp_path, monkeypatch, 
 def test_pass_does_not_wait_on_action_or_once_lock(tmp_path, monkeypatch, engine_dir):
     """A real, separate child process has claimed its action and is inside its body, holding its once record,
     blocked on a pipe the test holds; while it waits, another program's return is delivered through the real Door
-    in a pass, and ``Switchboard.settle`` on the held key answers pending without entering ``Store.once``; then the
-    child dies, and its settlement runs outside the pass's blocking section with no second effect."""
+    and the pass completes in under five seconds, and ``Switchboard.settle`` on the held key answers pending without
+    entering ``Store.once``; then the child dies, and its settlement runs outside the pass's blocking section with
+    no second effect. A standalone dead spawn (``/bin/true``) is settled again in under five seconds with
+    ``Store.once`` forbidden, and its respawned child closes the row once: the body never runs twice."""
     store = Store.open()
     sb, seats = board(store)
-    row = actions.intend(store, "route_return", event=None, rule="watch:1", program=P, target="ses_w")
+    row = actions.intend(store, "route_return", event=None, rule="watch:900000001", program=P, target="ses_w")
     return_actions.intend_once(store, row)
     body_marker = tmp_path / "body-marker"
 
@@ -1071,11 +1073,15 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
         witness = {"pid": claim["pid"], "start": claim["start"]}
         assert return_actions.claimant_alive(witness) is True
 
-        # while it waits, another program's return is delivered through the real Door in a pass
+        # while it waits, another program's return is delivered through the real Door in a pass, and the whole
+        # pass completes without waiting on the held child or its once lock
         sb.on(by="test", why="a second fixture program", program=P2)
         sb.watch("ses_other", owner=f"conductor:{P2}", program=P2, by=COND, now=T0 + 4)
         base.ended(store, "ses_other", subject="OTHER01", at=T0 + 5, program=P2)
-        sb.step(T0 + 6)                                      # P2's delivered doorbell wakes through the Door
+        began = time.time()
+        report = sb.step(T0 + 6)                             # P2's delivered doorbell wakes through the Door
+        assert time.time() - began < 5                       # no wait on the held child anywhere in the pass
+        assert not any(f"watch:1" in line for line in report["did"])
         p2_wakes = [r for r in store.read("SELECT * FROM sb_actions WHERE kind='wake' AND program=?", (P2,))
                     if r["state"] == "done"]
         assert p2_wakes and any("ses_other" in (t or "") for _, t in
@@ -1088,7 +1094,9 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
             raise AssertionError("the settler entered a once lock")
 
         monkeypatch.setattr(Store, "once", no_once)
+        began = time.time()
         said = sb.settle(row["key"])
+        assert time.time() - began < 5
         monkeypatch.setattr(Store, "once", original_once)
         assert "pending" in said and str(child.pid) in said
 
@@ -1106,7 +1114,9 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
                 break
             time.sleep(0.05)
         monkeypatch.setattr(Store, "once", no_once)
+        began = time.time()
         said = sb.settle(row["key"])                         # the dead claimant dispatches, no once lock entered
+        assert time.time() - began < 5
         monkeypatch.setattr(Store, "once", original_once)
         assert "spawned again" in said                       # its settlement is dispatched, outside the pass
         assert body_marker.read_text(encoding="utf-8").count("entered the body once") == 1
@@ -1114,12 +1124,40 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
         said = return_actions.run(row["id"], store=store, settle_dispatch=return_actions.SETTLE,
                                   alive=lambda claim_: False)
         assert store.read("SELECT outcome FROM engine_once WHERE key=?", (row["key"],))[0]["outcome"] is not None
+        assert store.read("SELECT state FROM sb_actions WHERE id=?", (row["id"],))[0]["state"] == "failed"
+        assert store.read("SELECT outcome FROM engine_once WHERE key=?", (row["key"],))[0]["outcome"] == "failed"
         assert body_marker.read_text(encoding="utf-8").count("entered the body once") == 1   # no second effect
+
+        # a standalone dead spawn: its child is provably dead before the settle reads it, so the U2 skip reads the
+        # witness and dispatches again — outside the blocking section, never entering a once lock
+        row2 = actions.intend(store, "route_return", event=None, rule="watch:900000002", program=P, target="ses_w")
+        return_actions.intend_once(store, row2)
+        dead = return_actions.spawn(store, row2, launcher="/bin/true", log_dir=str(tmp_path), now=T0)
+        witness = {"pid": dead["pid"], "start": (evidence_of(store, row2["id"])[0].get("spawn") or {}).get("start")}
+        deadline = time.time() + 10
+        while time.time() < deadline and return_actions.claimant_alive(witness) is True:
+            time.sleep(0.05)
+        assert return_actions.claimant_alive(witness) is False
+        monkeypatch.setattr(Store, "once", no_once)
+        began = time.time()
+        said = sb.settle(row2["key"])                        # its spawned child is provably dead: spawn again, at once
+        took = time.time() - began
+        monkeypatch.setattr(Store, "once", original_once)
+        assert took < 5 and "spawned again" in said
+        # the respawned real child settles the row; the once key closes; nothing was run twice
+        deadline, state = time.time() + 30, None
+        while time.time() < deadline:
+            state = store.read("SELECT state FROM sb_actions WHERE id=?", (row2["id"],))[0]["state"]
+            if state != "intended":
+                break
+            time.sleep(0.2)
+        assert state == "failed", "the respawned child never finished its settlement"
+        assert store.read("SELECT outcome FROM engine_once WHERE key=?", (row2["key"],))[0]["outcome"] == "failed"
+        assert body_marker.read_text(encoding="utf-8").count("entered the body once") == 1   # nothing ran twice
     finally:
         try:
             os.waitpid(child.pid, 0)                         # the test reaps only what it started
         except (ChildProcessError, OSError):
             pass
-
 
 
