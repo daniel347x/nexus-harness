@@ -628,7 +628,8 @@ def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_w
     monkeypatch.setattr(oc_engine.time, "time", lambda: T + 72 * M)
     oc_engine.main(["status"])
     shown = capsys.readouterr().out
-    assert "Jobs: 20 off · 1 failing (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]" in shown
+    assert f"Jobs: {len(oc_engine.JOBS) - 1} off · 1 failing (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]" \
+        in shown
     assert f"  oc-export: failing · every run since {hhmm(T + 57 * M)} has failed (15 runs in 15 minutes;" in shown
     assert ", told Manager-Session-345 at 2027-01-15 09:12:00 UTC" in shown
 
@@ -779,16 +780,159 @@ def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_whi
     assert seen[0][0][:3] == ["systemctl", "--user", "show"]
     assert seen[0][1]["XDG_RUNTIME_DIR"] == f"/run/user/{oc_engine.os.getuid()}"
     states = {"oc-export.timer": "active", "oc-history-capture.timer": "inactive"}
-    monkeypatch.setattr(oc_engine, "unit_state", lambda name, user=False: {"installed": True,
-                                                                           "active": states.get(name, "active")})
+    shown = []
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name, user=False: shown.append(name) or {
+        "installed": True, "active": states.get(name, "active")})
     read = []
     monkeypatch.setattr(oc_engine, "job_runs", lambda name, user=False: read.append((name, user)) or {})
     monkeypatch.setattr(oc_engine, "export_positions", lambda: {"cursor": "a:1", "end": "a:2"})
+    monkeypatch.setattr(oc_engine, "answer", lambda job: {"ok": True, "said": f"{job.unit} answers"})
     readings = oc_engine.job_readings()
     assert set(readings) == {job.unit for job in oc_engine.JOBS}
     assert ("oc-history-capture.service", False) not in read and ("oc-strands.service", True) in read
     assert readings["oc-export"]["positions"] == {"cursor": "a:1", "end": "a:2"}
     assert "positions" not in readings["oc-strands"] and "timer" not in readings["oc-tripwire"]
+    parts = [job.unit for job in oc_engine.JOBS if job.answers]             # no systemd unit: asked, never systemd
+    assert all(readings[unit] == {"answer": {"ok": True, "said": f"{unit} answers"}} for unit in parts)
+    assert not any(name.rsplit(".", 1)[0] in parts for name in shown) and not any(n.split(".")[0] in parts
+                                                                                  for n, _ in read)
     monkeypatch.setattr(oc_engine, "POSITIONS_WAIT", 0.05)                  # its Git on E: stalls: never held
     monkeypatch.setattr(oc_engine, "export_positions", lambda: oc_engine.time.sleep(1) or {"cursor": "late"})
-    assert oc_engine.job_readings()["oc-export"]["positions"] == {"error": "no answer within 0.05 s"}
+    monkeypatch.setattr(oc_engine, "ANSWER_WAIT", 0.05)                     # a host that never answers: never held
+    monkeypatch.setattr(oc_engine, "answer", lambda job: oc_engine.time.sleep(1) or {"ok": True})
+    slow = oc_engine.job_readings()
+    assert slow["oc-export"]["positions"] == {"error": "no answer within 0.05 s"}
+    assert slow["claude-host"] == {"answer": {"error": "no answer within 0.1 s"}}
+
+
+# ---------------------------------------------------------------------------------------------- the parts with no unit
+
+REFUSED = "nothing answers at 127.0.0.1:4096 (ConnectionRefusedError: [Errno 111] Connection refused)"
+
+
+def part(ok=True, said=None):
+    """What job_readings says of a part with no systemd unit (answer): whether it answered at this look."""
+    return {"answer": {"ok": ok, "said": said or ("it takes a connection at 127.0.0.1:4096" if ok else REFUSED)}}
+
+
+def test_a_part_with_no_systemd_unit_that_stops_answering_is_told_once_and_once_more_when_it_answers(world):
+    """[ap:ZHTJD0]'s follow-up: OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon and the
+    Windows tasks have no systemd unit, so a check that reads systemd alone stays silent while one is down. Each is
+    watched by the fact its row of ✅ A HEALTHY SYSTEM checks: told once it has not answered for five minutes (a
+    restart's minutes never are), never again while it does not, and once more when it answers."""
+    world.jobs = {"opencode": part(False)}
+    seen = [watch(world, T + minute * M)["jobs"].get("opencode") for minute in range(5)]
+    assert world.sent == []
+    result = watch(world, T + 5 * M)
+    assert len(world.sent) == 1, "OpenCode not answering for five minutes, and the check silent"
+    assert seen == ["watching"] * 5 and result["jobs"]["opencode"] == "down"
+    assert result["jobs_told"] == [("opencode", "alarm")]
+    [(target, message, delivery)] = world.sent
+    assert target == PRIMARY and delivery == "steer" and message.startswith(
+        "Engine check writes: BACKGROUND JOB DOWN: opencode (the OpenCode background service, 127.0.0.1:4096, "
+        f"continuous): not seen running since {hhmm(T)}: {REFUSED}.\nLook: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: "
+        "its read-only check, and the guide that brings it back\nThe engine check tells you once more when it runs "
+        "well again.")
+    assert "journalctl" not in message and message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    for minute in range(6, 9):                                              # still down: told once
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    world.jobs = {"opencode": part()}
+    result = watch(world, T + 9 * M)
+    assert result["jobs_told"] == [("opencode", "recovery")] and len(world.sent) == 2
+    assert world.sent[1][1].startswith(
+        "Engine check writes: BACKGROUND JOB BACK: opencode (the OpenCode background service, 127.0.0.1:4096, "
+        f"continuous) runs well again (seen running again {hhmm(T + 9 * M)}), after 9 minutes ({hhmm(T)} to "
+        f"{hhmm(T + 9 * M)}; it was down).")
+    assert watch(world, T + 10 * M)["jobs"]["opencode"] == "ok" and len(world.sent) == 2
+    assert oc_engine.recall()["jobs"]["opencode"]["reason"] == "it takes a connection at 127.0.0.1:4096"
+
+
+def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_one_message(world):
+    """A Windows task is seen through the file it rewrites: the E: watcher's state.json every five minutes (oc.sh
+    tripwire status reads it alive under 660 s), fresh within two of its periods and a minute. Stale for five minutes
+    more is told, and so is a file never written; a task whose folder is not on this machine is off. A health call that
+    never comes back is the part's fault, not the check's. Several parts down at one look are one message."""
+    state = "/mnt/c/ProgramData/oc-tripwire/state.json"
+    world.jobs = {"oc-tripwire-e": {"answer": {"written": T - 5 * M, "said": state}},
+                  "wsl-backup-watchdog": {"answer": {"off": "/mnt/e/WSL-Backup/receipts is not here"}}}
+    assert watch(world, T)["jobs"]["oc-tripwire-e"] == "ok"
+    assert watch(world, T + 6 * M)["jobs"]["oc-tripwire-e"] == "ok"           # 11 minutes old: still its limit
+    assert watch(world, T + 7 * M)["jobs"]["oc-tripwire-e"] == "watching"
+    result = watch(world, T + 12 * M)
+    assert result["jobs_told"] == [("oc-tripwire-e", "alarm")] and world.sent[0][1].startswith(
+        "Engine check writes: BACKGROUND JOB DOWN: oc-tripwire-e (the E: sentinel watcher, a Windows task, its "
+        f"heartbeat every 5 minutes): not seen running since {hhmm(T + 7 * M)}: its {state} was last written "
+        f"{hhmm(T - 5 * M)}.")
+    assert result["jobs"]["wsl-backup-watchdog"] == "off"                     # not set up here: never told
+    world.jobs["oc-tripwire-e"] = {"answer": {"written": T + 13 * M - 20, "said": state}}   # it beats again
+    assert watch(world, T + 13 * M)["jobs_told"] == [("oc-tripwire-e", "recovery")] and len(world.sent) == 2
+    never = "/mnt/e/WSL-Backup/receipts/watchdog-last.json"
+    world.jobs.update({"wsl-backup-watchdog": {"answer": {"written": None, "said": never}},
+                       "payload-proxy": part(False, "nothing answers at 127.0.0.1:4097 (TimeoutError: timed out)"),
+                       "claude-host": {"answer": {"error": "no answer within 6 s"}}})
+    for minute in range(20, 25):
+        watch(world, T + minute * M)
+    assert len(world.sent) == 2 and oc_engine.recall()["jobs"]["claude-host"]["state"] == "watching"
+    result = watch(world, T + 25 * M)
+    assert sorted(result["jobs_told"]) == [("claude-host", "alarm"), ("payload-proxy", "alarm"),
+                                           ("wsl-backup-watchdog", "alarm")]
+    assert len(world.sent) == 3                                               # three parts down: one message
+    message = world.sent[2][1]
+    assert f"not seen running since {hhmm(T + 20 * M)}: it has never written {never}" in message or \
+        f"- wsl-backup-watchdog: DOWN since {hhmm(T + 20 * M)}" in message
+    for unit in ("claude-host", "payload-proxy", "wsl-backup-watchdog"):
+        assert unit in message
+
+
+def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_path, monkeypatch):
+    """answer, the one reader of the parts with no systemd unit: a port takes a connection, and nothing is sent on it
+    (the payload proxy would forward any request upstream); the NEXUS daemon's port where the Workflowy tools dial it;
+    the Claude host's health call, an observer's one try; a Windows task's file, its mtime or None, and off when its
+    folder is not on this machine."""
+    import os
+    import socket
+    import oc_backend
+    import oc_view
+    rows = {job.unit: job.answers for job in oc_engine.JOBS if job.answers}
+    assert rows == {"opencode": "127.0.0.1:4096", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
+                    "claude-host": "claude-host", "nexus-daemon": "workflowy",
+                    "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
+                    "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    door = oc_engine.Job("payload-proxy", "a port", answers=f"127.0.0.1:{port}")
+    assert oc_engine.answer(door) == {"ok": True, "said": f"it takes a connection at 127.0.0.1:{port}"}
+    listener.settimeout(5)
+    taken, _ = listener.accept()
+    taken.settimeout(5)
+    assert taken.recv(64) == b""                                              # not one byte sent on it
+    taken.close()
+    monkeypatch.setattr(oc_view, "_mcp_url", lambda: f"http://127.0.0.1:{port}/mcp")
+    assert oc_engine.answer(oc_engine.Job("nexus-daemon", "x", answers="workflowy")) == {
+        "ok": True, "said": f"it takes a connection at 127.0.0.1:{port}"}
+    listener.close()
+    refused = oc_engine.answer(door)
+    assert refused["ok"] is False and refused["said"].startswith(
+        f"nothing answers at 127.0.0.1:{port} (ConnectionRefusedError:")
+    asked = []
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: asked.append(kw))
+    host = oc_engine.Job("claude-host", "x", answers="claude-host")
+    assert oc_engine.answer(host) == {"ok": True, "said": "it answers its health call"}
+    assert asked == [{"require_seats": False, "wait": False}]                 # oc_standing.readiness's own question
+
+    def gone(**kw):
+        raise oc_backend.SeatError("❌ no Claude host at /tmp/opencode/cc-1000/host.sock (FileNotFoundError)")
+    monkeypatch.setattr(oc_backend, "connect", gone)
+    said = oc_engine.answer(host)
+    assert said["ok"] is False and said["said"] == ("it does not answer its health call (SeatError: ❌ no Claude host "
+                                                    "at /tmp/opencode/cc-1000/host.sock (FileNotFoundError))")
+    folder = tmp_path / "oc-tripwire"
+    task = oc_engine.Job("oc-tripwire-e", "x", 5 * M, answers=f"file:{folder / 'state.json'}")
+    assert oc_engine.answer(task) == {"off": f"{folder} is not here: not set up on this machine"}
+    folder.mkdir()
+    assert oc_engine.answer(task) == {"written": None, "said": str(folder / "state.json")}
+    (folder / "state.json").write_text("{}", encoding="utf-8")
+    os.utime(folder / "state.json", (T, T))
+    assert oc_engine.answer(task) == {"written": T, "said": str(folder / "state.json")}
