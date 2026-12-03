@@ -245,7 +245,7 @@ def arm(tmp_path, monkeypatch, runtime, *, record_format=2, root=None, real_pres
     args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
                                   "--agent", "cheap-one,cheap-two", "--round",
                                   "--worktree", str(runtime.worktree),
-                                  "--scratch", str(root / "scratch")])
+                                  "--scratch", str(root / "scratch"), "--records", "legacy"])
     assert R.start(args, runtime=runtime) == 0
     store = R.SeriesStore("[ap:SERIES]")
     if record_format == 2:

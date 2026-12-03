@@ -110,3 +110,8 @@ def test_missed_deletion_report_is_read_only_and_nonzero(tmp_path, monkeypatch, 
     assert R.retained_artifacts(argparse.Namespace(json=True), runtime=runtime) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["roots"][0]["listed"] is False and "not listed" in report["roots"][0]["problem"]
+    runtime.sealed_program = lambda program: (_ for _ in ()).throw(RuntimeError("Fixture read unavailable"))
+    assert R.retained_artifacts(argparse.Namespace(json=True), runtime=runtime) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["roots"][0]["root"] == str(root)
+    assert report["roots"][0]["sealed"] == "unknown" and report["roots"][0]["listed"] is None

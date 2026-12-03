@@ -282,7 +282,7 @@ def process_fixture(tmp_path, monkeypatch):
 
 def check_args(*flags, agents="checker-a,checker-b", ruling="[ap:DECISION]"):
     values = ["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
-              "--agent", "cheap-one,cheap-two", "--round", "--foreground"]
+              "--agent", "cheap-one,cheap-two", "--round", "--foreground", "--records", "legacy"]
     if ruling is not None:
         values += ["--piece-check-ruling", ruling]
     if agents is not None:
@@ -292,7 +292,8 @@ def check_args(*flags, agents="checker-a,checker-b", ruling="[ap:DECISION]"):
 
 def plain_args(*flags):
     return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
-                                  "--agent", "cheap-one,cheap-two", "--round", "--foreground", *flags])
+                                   "--agent", "cheap-one,cheap-two", "--round", "--foreground",
+                                   "--records", "legacy", *flags])
 
 
 def fresh_store():

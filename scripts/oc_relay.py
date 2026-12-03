@@ -8,9 +8,8 @@ YAML fences are extracted as text, then parsed only with yaml.safe_load.
 Each evaluation's facts are serialized after evaluation, before any action,
 and the state retains that exact payload for append-only recovery. Legacy
 format (the persisted state field record_format absent, or 1) appends one full
-fenced YAML block whose first key is facts to the leg. Compact format
-(record_format 2, pinned only by an explicit compact records choice at arming;
-a state without the field is legacy, and resume never upgrades it) keeps every
+fenced YAML block whose first key is facts to the leg. Stored compact format 2
+(a state without the field is legacy, and resume never upgrades it) keeps every
 byte of evidence once: the complete payload is captured as a canonical
 evidence item inside the series' one 🧾 Evidence Anchor Dock — discovered by its
 relay_evidence identity, never a title match — and the leg receives only a
@@ -2177,6 +2176,10 @@ def validate_start(args, runtime: Runtime) -> dict:
     require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
     require(bool(args.audit) or not (args.lump or args.lump_with or args.overlap),
             "Lumping and overlap use --audit")
+    scratch = str(Path(args.scratch or f"/tmp/opencode/{series_core(args.program)}").expanduser().resolve())
+    records_root = Path(scratch) / "relay" / series_core(args.series)
+    repository = scratch_git_repository(records_root)
+    require(repository is None, f"Scratch root {records_root} is inside Git work tree {repository}")
     runtime.read(args.series)
     children = runtime.children(args.series)
     first = []
@@ -2245,10 +2248,7 @@ def validate_start(args, runtime: Runtime) -> dict:
                   if paths and baseline is not None else [])
     options = vars(args).copy()
     options["worktree"] = worktree
-    options["scratch"] = str(Path(args.scratch or f"/tmp/opencode/{series_core(args.program)}").expanduser().resolve())
-    records_root = Path(options["scratch"]) / "relay" / series_core(args.series)
-    repository = scratch_git_repository(records_root)
-    require(repository is None, f"Scratch root {records_root} is inside Git work tree {repository}")
+    options["scratch"] = scratch
     runner = parsed["series"]["tests"]["run"]
     try:
         words = shlex.split(runner)
@@ -2266,7 +2266,7 @@ def validate_start(args, runtime: Runtime) -> dict:
     return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
-            "record_format": 2 if getattr(args, "records", None) == "compact" else 1,
+            "record_format": 1 if getattr(args, "records", None) == "legacy" else 3,
             "cast": cast, "audit_sockets": audit_sockets,
             "piece_check": piece_check, "piece_checks": [], "piece_check_phase": None,
             "base": head, "head": head, "credited_head": head,
@@ -2380,9 +2380,12 @@ def register_series_artifacts(state: dict, runtime: Runtime) -> None:
         if lists:
             handle = lists[0].get("uuid") or lists[0].get("id")
             _, note = runtime.read(handle)
-            if any(artifacts.path_key(item["path"]) == artifacts.path_key(root)
-                   for item in artifacts.listed_roots(note)):
-                return
+            for item in artifacts.listed_roots(note):
+                try:
+                    if artifacts.path_key(item["path"]) == artifacts.path_key(root):
+                        return
+                except ValueError:
+                    continue  # An unrelated malformed row does not prevent this exact listing.
             runtime.append(handle, "- " + row + "\n")
         else:
             runtime.capture(state["program"], artifacts.LIST_NAME, "- " + row + "\n")
@@ -2410,22 +2413,33 @@ def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
                 continue
             program = state["program"]
             if program not in programs:
-                sealed, why = runtime.sealed_program(program)
-                lists = development_artifact_lists(runtime, program)
-                listed = []
-                if len(lists) == 1:
-                    _, note = runtime.read(lists[0].get("uuid") or lists[0].get("id"))
-                    listed = [artifacts.path_key(row["path"]) for row in artifacts.listed_roots(note)]
+                sealed, why, listed = "unknown", "Program record could not be read", None
+                try:
+                    sealed, why = runtime.sealed_program(program)
+                    lists = development_artifact_lists(runtime, program)
+                    listed = []
+                    if len(lists) == 1:
+                        _, note = runtime.read(lists[0].get("uuid") or lists[0].get("id"))
+                        for row in artifacts.listed_roots(note):
+                            try:
+                                listed.append(artifacts.path_key(row["path"]))
+                            except ValueError:
+                                pass
+                except Exception as error:
+                    why = str(error).replace("\n", " ")
+                    listed = None
                 programs[program] = sealed, why, listed
             sealed, why, listed = programs[program]
-            membership = artifacts.path_key(root) in listed
+            membership = artifacts.path_key(root) in listed if listed is not None else None
             size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
             problems = []
             if sealed == "sealed":
                 problems.append("root outlived the program's seal")
             elif sealed == "unknown":
                 problems.append("program seal status unknown: " + why)
-            if not membership:
+            if membership is None:
+                problems.append("program artifact listing unknown: " + why)
+            elif not membership:
                 problems.append("root not listed on the program's Development artifacts list")
             rows.append({"series": state["series"], "program": program, "root": str(root), "bytes": size,
                          "sealed": sealed, "listed": membership, "problem": "; ".join(problems)})
@@ -2452,9 +2466,23 @@ def stage_record_artifact(store: SeriesStore, state: dict, relative: str, payloa
 
 
 def artifact_entry_note(state: dict, record: dict, artifact: dict, payload: dict) -> str:
-    """A small identity, whole-file digest, section index and honest retention statement."""
-    index = {key: {"json_path": [key], **({"count": len(value)} if isinstance(value, (dict, list)) else {})}
-             for key, value in payload.items() if key != "relay_record"}
+    """Identity, whole-file digest and actual collection counts, never a count of object keys."""
+    index = {}
+    for key in sorted(payload):
+        if key == "relay_record":
+            continue
+        value = payload[key]
+        row = {"json_path": [key]}
+        if isinstance(value, list):
+            row["count"] = len(value)
+        elif isinstance(value, dict):
+            if isinstance(value.get("items"), list):
+                row["count"] = len(value["items"])
+            else:
+                counts = {name: len(value[name]) for name in sorted(value) if isinstance(value[name], list)}
+                if counts:
+                    row["counts"] = counts
+        index[key] = row
     return (fenced_note({"relay_record": record}) + fenced_note({"artifact": artifact})
             + fenced_note({"index": index})
             + f"\nRaw files are kept under {series_records_root(state)} until the seal of {state['program']}; "
@@ -2564,6 +2592,11 @@ def issue_row(item: dict, run: dict | None, state: str, evidence: str, *,
            **output_fields(run, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)}
     if artifact is not None:
         row = {key: value for key, value in row.items() if not key.endswith("_tail") and key != "excerpted"}
+        if state == "not_reached":
+            # There was no observed channel. The exact command and expectation
+            # remain in this item's verified metadata locator, rather than
+            # repeating long commands and six unknown-count fields.
+            row = {key: row[key] for key in ("id", "piece", "kind", "result")}
         section = "claims" if isinstance(run, dict) else "done_when_items"
         entries = payload["facts"][section]
         position = next(index for index, entry in enumerate(entries) if entry.get("id") == item.get("id"))
@@ -2817,7 +2850,12 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
         artifact = stage_record_artifact(
             store, state, f"evidence/evaluation/leg-{leg['leg']}-evaluation-{pending['number']}.json", payload)
     handle = (pending.get("evidence") or {}).get("handle")
-    if not handle:
+    if artifact is not None:
+        body = artifact_entry_note(state, record, artifact, payload)
+        handle = publish_evidence_item(runtime, home, name, record, body)
+        pending["evidence"] = file_records.file_locator(handle, key, artifact, payload, ["facts"])
+        save_leg(store, leg)
+    elif not handle:
         body = (artifact_entry_note(state, record, artifact, payload) if artifact is not None else
                 evaluation_evidence_note(facts, record, addendum=pending.get("addendum"),
                                          departures={"status": departures["status"],
@@ -3096,29 +3134,83 @@ def evaluation_pointers(leg: dict) -> list:
     return rows
 
 
+def evaluation_data_reference(leg: dict, evaluation: dict, check: dict) -> dict | None:
+    """Point at one evaluation's canonical check value without repeating its payload."""
+    receipt = evaluation.get("evidence") or {}
+    facts = evaluation.get("facts") or {}
+    ident = check.get("id")
+    if receipt.get("file"):
+        if ident == "C8":
+            path = ["facts", "claims"]
+        elif ident == "C10":
+            path = ["facts", "git", "value", "integrity"]
+        else:
+            index = next((i for i, row in enumerate(facts.get("checks") or []) if row.get("id") == ident), None)
+            if index is None:
+                return None
+            path = ["facts", "checks", index, "data"]
+        try:
+            return file_records.file_locator(receipt["handle"], ident, receipt, {"facts": facts}, path)
+        except (KeyError, TypeError):
+            return None
+    section = ("facts.claims" if ident == "C8" else
+               "facts.git.value.integrity" if ident == "C10" else "facts.checks")
+    if receipt.get("handle"):
+        return {"handle": receipt["handle"], "section": section, "key": ident}
+    if leg.get("socket"):
+        return {"handle": leg["socket"], "section": "facts.checks",
+                "key": {"evaluation": evaluation.get("number"), "check": ident}}
+    return None
+
+
 def report_check_refs(detail: dict, state: dict | None = None) -> dict:
-    """Point big check bodies at canonical evaluations; format-3 file references stand alone."""
+    """Reference canonical evaluation bodies, including flag copies; stored format 2 is unchanged.
+
+    A historical flag did not record its evaluation number. If identical data
+    matches several retained observations, list those exact references rather
+    than inventing which observation supplied the flag.
+    """
     for index, row in enumerate(detail["series_report"]["legs"]):
         leg = state["legs"][index] if state is not None else {}
         evaluations = leg.get("evaluations") or []
-        latest = evaluations[-1] if evaluations else {}
-        receipt = latest.get("evidence") or {}
         for check in row.get("checks") or []:
-            path = (["facts", "claims"] if check.get("id") == "C8" else
-                    ["facts", "git", "value", "integrity"] if check.get("id") == "C10" else None)
-            if path is not None and check.get("data") is not None:
-                reference = ".".join(path)
-                if receipt.get("file"):
-                    body = {"facts": latest.get("facts") or {}}
-                    try:
-                        reference = file_records.file_locator(receipt["handle"], check["id"], receipt, body, path)
-                    except (KeyError, TypeError):
-                        # An incomplete retained evaluation keeps its canonical
-                        # facts pointer and availability, never an invented value.
-                        reference = copy.deepcopy(receipt)
-                elif receipt.get("handle"):
-                    reference = {"handle": receipt["handle"], "section": ".".join(path), "key": check["id"]}
-                check["data"] = {"ref": reference}
+            if check.get("data") is None:
+                continue
+            if state is None:
+                if check.get("id") in ("C8", "C10"):
+                    check["data"] = {"ref": "facts.claims" if check["id"] == "C8" else "facts.git.value.integrity"}
+                continue
+            expected = file_records.canonical_json(check["data"])
+            for evaluation in reversed(evaluations):
+                matching = next((item for item in (evaluation.get("result") or {}).get("checks") or []
+                                 if item.get("id") == check.get("id")
+                                 and file_records.canonical_json(item.get("data")) == expected), None)
+                if matching is not None:
+                    reference = evaluation_data_reference(leg, evaluation, matching)
+                    if reference is not None:
+                        check["data"] = {"ref": reference}
+                    break
+    if state is not None:
+        for flag in detail["series_report"]["totals"].get("flags") or []:
+            if flag.get("data") is None:
+                continue
+            expected = file_records.canonical_json(flag["data"])
+            references = []
+            for leg in state["legs"]:
+                if leg["leg"] != flag.get("leg") or (flag.get("series") and
+                        flag["series"] != leg.get("source_series", state["series"])):
+                    continue
+                for evaluation in leg.get("evaluations") or []:
+                    for check in (evaluation.get("result") or {}).get("checks") or []:
+                        if (check.get("id") == flag.get("id")
+                                and file_records.canonical_json(check.get("data")) == expected):
+                            reference = evaluation_data_reference(leg, evaluation, check)
+                            if reference is not None and reference not in references:
+                                references.append(reference)
+            if references:
+                flag["data"] = ({"ref": references[0]} if len(references) == 1 else
+                                {"refs": references,
+                                 "identity": "Matching retained evaluations; the source flag omitted its evaluation number"})
     return detail
 
 
@@ -3213,6 +3305,18 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
             detail_handle, detail_key, artifact, payload, base_path + ["totals", "files"])}
                           if isinstance(files, list) else files)
         totals["diff_stat"] = diff_stat_total(totals.get("diff_stat"))
+        flags = report["totals"].get("flags") or []
+        reported = {(row.get("leg"), check.get("id"), check.get("status"))
+                    for row in report["legs"] for check in row.get("checks") or []
+                    if check.get("status") not in ("pass", "n/a")}
+        flag_report = report_collection(
+            flags, detail_handle, artifact, payload, base_path + ["totals", "flags"], detail_key,
+            include=lambda row: (row.get("leg"), row.get("id"), row.get("status")) not in reported)
+        # Flag data can be a complete integrity inventory. Its meaningful cause
+        # is already on the leg's check row; keep one report, not that inventory.
+        flag_report["items"] = [{key: value for key, value in row.items() if key != "data"}
+                                 for row in flag_report["items"]]
+        totals["flags"] = flag_report
         fields["totals"] = totals
         if "piece_checks" in report:
             unresolved = report["piece_checks"].get("unresolved") or []
@@ -3677,7 +3781,7 @@ def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", 
         # constructing it, so a recovery reuses the staged run instead of
         # executing the trace again to repair a lost acknowledgement.
         run_id = None
-        if record_format_of(state) == 2:
+        if record_format_of(state) in (2, 3):
             run_id = (state.get("prescreen_pending_run") or {}).get("run_id") or uuid.uuid4().hex[:12]
             store.update(lambda current: current.update(
                 prescreen_pending_run={"run_id": run_id, "at": utc_now()}))
@@ -4940,16 +5044,26 @@ def prescreen_summary_key(note: str) -> str | None:
 #   id=oc-relay@capture_recovering,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes a pre-screen summary in parts; the same run adopts an exact body or completes its prefix; other runs stay untouched and a keyless orphan is named in one warning.,
+#   comment=Recovers pre-screen summaries by immutable run key; format 3 captures once and adopts only exact notes, while stored format 2 retains multipart prefix completion and the disclosed keyless-orphan warning.,
 # ]
-def capture_recovering(runtime: Runtime, parent: str, title: str, note: str) -> str:
-    """Publish a summary in parts, recovering only a matching run's exact body or prefix.
+def capture_recovering(runtime: Runtime, parent: str, title: str, note: str, *, record_format=2) -> str:
+    """Publish a summary in its pinned format, recovering the same immutable run.
 
     A same-run non-prefix is a publication conflict. Different or unreadable
     run keys never identify a recovery target, even with the same title and a
     matching prefix. A keyless partial is left untouched and named in a warning.
+    Format 3 captures once and adopts only the exact complete same-key note;
+    it never calls a multipart helper.
     """
     key = prescreen_summary_key(note)
+    if record_format == 3:
+        for child in runtime.children(parent):
+            _, existing = runtime.read(child["uuid"])
+            if key is not None and prescreen_summary_key(existing) == key:
+                if existing != note:
+                    raise RuntimeError(f"Summary publication conflict: {key} has a different body")
+                return child["uuid"]
+        return runtime.capture(parent, title, note)
     for child in runtime.children(parent):
         if title in child["name"]:
             _, existing = runtime.read(child["uuid"])
@@ -5229,6 +5343,206 @@ def stage_prescreen_artifacts(store: SeriesStore, state: dict, staged: dict, *, 
             for phase, body in (("blind", blind), ("open", opened))}
 
 
+def file_output_counts(run) -> dict:
+    """Observed channel counts and exit only; raw channels and tails stay in their file."""
+    fields = output_fields(run, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)
+    return {key: value for key, value in fields.items() if not key.endswith("_tail") and key != "excerpted"}
+
+
+def prescreen_file_rows(section: str, value: dict, handle: str, artifact: dict, body: dict) -> dict:
+    """A trace/base report: status counts per piece, actionable rows and exact complete-set locator."""
+    rows = value.get("items") or []
+    counts, availability, groups, issues = {}, {}, {}, []
+    for index, row in enumerate(rows):
+        observed = row.get("status", "unknown")
+        run = row.get("value") if isinstance(row.get("value"), dict) else None
+        if section == "done_when_trace":
+            status = row.get("result") or ("review" if row.get("kind") == "review" else "unknown")
+        elif observed == "available":
+            code = run.get("exit") if run is not None else None
+            status = "unknown" if not integer(code) else "green" if code == 0 else "red"
+        else:
+            status = observed
+        counts[status] = counts.get(status, 0) + 1
+        availability[observed] = availability.get(observed, 0) + 1
+        group = groups.setdefault((row.get("series"), row.get("piece")), {})
+        group[status] = group.get(status, 0) + 1
+        if status in ("red", "unknown", "not_reached"):
+            key = {"series": row.get("series"), "piece": row.get("piece"),
+                   "item" if section == "done_when_trace" else "test": row.get("id") or row.get("test")}
+            # The stable locator key already names the series, piece and full
+            # base selection. Do not paste that long identity a second time.
+            fields = (("id", "kind", "run", "expect", "detail") if section == "done_when_trace" else ())
+            item = {field: row[field] for field in fields
+                    if field in row}
+            item.update(status=observed, result=status, **file_output_counts(run))
+            # A base selection is an unambiguous command reference; the exact
+            # command remains in the selected row rather than being repeated.
+            item["evidence"] = file_records.file_locator(handle, key, artifact, body, [section, "items", index])
+            issues.append(item)
+    return {"status": value.get("status", "unknown"), "count": len(rows), "counts": counts,
+            "availability": availability,
+            "pieces": [{"series": series, "piece": piece, "counts": group}
+                       for (series, piece), group in groups.items()],
+            "items": issues, "evidence": file_records.file_locator(handle, "aggregate", artifact, body, [section, "items"])}
+
+
+def prescreen_file_integrity(body: dict, handle: str, artifact: dict) -> dict:
+    """Aggregate integrity report without inventories; every finding and correction stays addressable."""
+    value = body["test_integrity"]
+    findings = []
+    changes = value.get("changes")
+    for index, entry in enumerate(changes or []):
+        if entry.get("status") != "available" or entry.get("findings"):
+            row = blind_integrity_change(entry)
+            for field in ("added", "removed"):
+                if field in row:
+                    row[field] = {"count": len(row[field])}
+            row["evidence"] = file_records.file_locator(
+                handle, entry.get("path"), artifact, body, ["test_integrity", "changes", index])
+            findings.append(row)
+    comparisons = value.get("acceptance") or []
+    corrections = value.get("acceptance_recordings") or []
+    return {
+        "status": value.get("status", "unknown"), "detail": value.get("detail", ""),
+        "changes": {"count": len(changes) if isinstance(changes, list) else "unknown",
+                    "items": findings, "evidence": file_records.file_locator(
+                        handle, "aggregate", artifact, body, ["test_integrity", "changes"])},
+        "acceptance": report_collection(
+            comparisons, handle, artifact, body, ["test_integrity", "acceptance"], "aggregate",
+            include=lambda row: row.get("status") == "unknown" or row.get("equal") is False),
+        "acceptance_recordings": report_collection(
+            corrections, handle, artifact, body, ["test_integrity", "acceptance_recordings"], "aggregate",
+            include=lambda row: bool(row.get("ruling"))),
+        "evidence": file_records.file_locator(handle, "aggregate", artifact, body, ["test_integrity"]),
+    }
+
+
+def prescreen_file_open_rows(section: str, body: dict, handle: str, artifact: dict) -> dict:
+    """Report what-ran/process rows without copying their complete machine projections."""
+    value = body[section]
+    rows = value.get("items") or []
+    counts, issues, measured = {}, [], []
+    for index, row in enumerate(rows):
+        status = row.get("status", "unknown")
+        counts[status] = counts.get(status, 0) + 1
+        locator = file_records.file_locator(handle, {"series": row.get("series"), "leg": row.get("leg")},
+                                             artifact, body, [section, "items", index])
+        prefix = {key: row.get(key) for key in ("series", "leg")}
+        if status == "unknown":
+            issues.append({**prefix, "status": status, "detail": row.get("detail", ""), "evidence": locator})
+        if section == "what_ran":
+            tests = row.get("tests") or []
+            exits = {}
+            receipt_statuses = {}
+            for position, test in enumerate(tests):
+                code = test.get("exit_code", "unknown")
+                exits[str(code)] = exits.get(str(code), 0) + 1
+                receipt = test.get("receipt_tree_hashes") or {}
+                receipt_status = receipt.get("status", "unknown")
+                receipt_statuses[receipt_status] = receipt_statuses.get(receipt_status, 0) + 1
+                # Receipt availability is one leg-level observation repeated on
+                # every test row. Report that cause once, without reclassifying
+                # an available exit or hiding an unknown receipt behind green.
+                if code not in (0, "n/a") or test.get("after_last_edit") == "unknown":
+                    issues.append({**prefix, **{key: test.get(key) for key in (
+                        "id", "session", "exit_code", "after_last_edit")},
+                        "receipt_status": receipt_status,
+                        "evidence": file_records.file_locator(handle, test.get("id"), artifact, body,
+                                                              [section, "items", index, "tests", position])})
+            measured.append({**prefix, "status": status, "tests": len(tests), "exit_counts": exits,
+                             "receipt_status_counts": receipt_statuses})
+            if receipt_statuses.get("unknown") and status != "unknown":
+                issues.append({**prefix, "status": "unknown", "detail": "Receipt facts unavailable",
+                               "affected_tests": receipt_statuses["unknown"], "evidence": locator})
+        else:
+            scan = row.get("destructive") or {}
+            effort = row.get("effort")
+            if scan.get("findings") or scan.get("unknown"):
+                issues.append({**prefix, "destructive": scan, "evidence": locator})
+            for position, check in enumerate(effort if isinstance(effort, list) else []):
+                if check.get("status") not in ("pass", "n/a"):
+                    issues.append({**prefix, **{key: check.get(key) for key in ("id", "status", "reason", "detail")},
+                                   "evidence": file_records.file_locator(handle, check.get("id"), artifact, body,
+                                                                         [section, "items", index, "effort", position])})
+            measured.append({**prefix, "status": status, "totals": row.get("totals")})
+    return {"status": value.get("status", "unknown"), "count": len(rows), "counts": counts,
+            "legs": measured, "items": issues,
+            "evidence": file_records.file_locator(handle, "aggregate", artifact, body, [section, "items"])}
+
+
+# @beacon[
+#   id=oc-relay@publish_file_prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes physically separate blind/open artifacts before small evidence entry points and one-capture report summaries; complete rows and channels stay on disk and recovery reuses immutable run identities without commands.,
+# ]
+def publish_file_prescreen(state, runtime, records, run, paths, facts, trees, sections,
+                           final_departures, base_value, head_value, *, journal=True) -> dict:
+    """The format-3 projection of the existing staged pre-screen, with no raw Workflowy channels."""
+    store = SeriesStore(state["series"])
+    staged = {"run_id": run, "paths": paths, "base": base_value, "head": head_value,
+              "sections": sections, "final_departures": final_departures, "trees": evidence_record(trees)}
+    phases = stage_prescreen_artifacts(store, state, staged, records=records)
+    home = ensure_evidence_home(store, runtime, journal=journal)
+    entries = {}
+    for phase, value in phases.items():
+        body, artifact = value["payload"], value["artifact"]
+        record = body["relay_record"]
+        handle = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · {phase}",
+                                       record, artifact_entry_note(state, record, artifact, body))
+        entries[phase] = file_records.file_locator(handle, record["key"], artifact, body, [])
+    opened, blind = phases["open"], phases["blind"]
+    open_body, open_artifact, open_handle = opened["payload"], opened["artifact"], entries["open"]["handle"]
+    open_note = fenced_note({"pointers": {
+        "record_format": 3, "series": state["series"], "run_id": run, "base": base_value, "head": head_value,
+        "open_evidence": entries["open"], "artifact": open_artifact}})
+    if open_body["cap_gate"]:
+        open_note += "\n## Landing gate at the cap\n\n" + fenced_note({"cap_gate": open_body["cap_gate"]})
+    for heading, section in (("What ran", "what_ran"), ("Process", "process")):
+        open_note += f"\n## {heading}\n\n" + fenced_note({
+            section: prescreen_file_open_rows(section, open_body, open_handle, open_artifact)})
+    departures = open_body["departures"]
+    open_note += "\n## Departures\n\n" + fenced_note({"departures": {
+        "status": departures["status"], "items": [
+            {**row, "evidence": file_records.file_locator(
+                open_handle, {"series": row.get("series"), "leg": row.get("leg")}, open_artifact, open_body,
+                ["departures", "items", index])}
+            for index, row in enumerate(departures["items"])]}})
+    if "piece_checks" in open_body:
+        unresolved = open_body["piece_checks"].get("unresolved") or []
+        active = {(row.get("series"), row.get("piece"), row.get("check")) for row in unresolved}
+        open_note += "\n## Piece checks\n\n" + fenced_note({"piece_checks": {
+            name: report_collection(
+                rows, open_handle, open_artifact, open_body, ["piece_checks", name], "aggregate",
+                include=(lambda row: True) if name == "unresolved" else
+                        (lambda row: (row.get("series"), row.get("piece"), row.get("check")) in active))
+            for name, rows in open_body["piece_checks"].items()}})
+    open_summary = capture_recovering(
+        runtime, state["series"], f"🔓 Pre-screen · S{state['n']} · open · base {base_value}..head {head_value}",
+        open_note, record_format=3)
+    blind_body, blind_artifact, blind_handle = blind["payload"], blind["artifact"], entries["blind"]["handle"]
+    blind_note = fenced_note({"paths": paths}) + fenced_note({"pre_screen": {
+        "record_format": 3, "series": state["series"], "run_id": run, "base": base_value, "head": head_value,
+        "blind_evidence": entries["blind"], "artifact": blind_artifact,
+        "open_companion": {"handle": open_summary, "phase": "Phase 2, after the blind-test commit"}}})
+    for heading, section in (("The done-when trace", "done_when_trace"), ("The base tests on the head's source", "base_tests")):
+        blind_note += f"\n## {heading}\n\n" + fenced_note({
+            section: prescreen_file_rows(section, blind_body[section], blind_handle, blind_artifact, blind_body)})
+    blind_note += ("\n## Test integrity\n\n" + fenced_note({
+        "test_integrity": prescreen_file_integrity(blind_body, blind_handle, blind_artifact)})
+        + fenced_note({"worktrees": {
+            "status": trees.status, "evidence": file_records.file_locator(
+                blind_handle, "worktrees", blind_artifact, blind_body, ["worktrees"])}}))
+    summary = capture_recovering(
+        runtime, state["series"], f"🔬 Pre-screen · S{state['n']} · base {base_value}..head {head_value}",
+        blind_note, record_format=3)
+    return {"handle": summary, "open_handle": open_summary, "paths": paths,
+            "base": base_value, "head": head_value, "sections": sections,
+            "worktrees": evidence_record(trees), "git": evidence_record(facts), "evidence_home": home,
+            "blind_evidence": entries["blind"], "open_evidence": entries["open"]}
+
+
 PRESCREEN_OUTPUT_CHARACTERS = 18_000
 PRESCREEN_HEAD_LINES, PRESCREEN_HEAD_CHARACTERS = 1, 160
 PRESCREEN_TAIL_LINES, PRESCREEN_TAIL_CHARACTERS = 2, 160
@@ -5300,11 +5614,11 @@ def prescreen_evidence_outputs(value, manifest_path, json_path):
 #   id=oc-relay@publish_compact_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes blind/open evidence with runner totals, failure lines, short exact source ends and complete manifest locators instead of oversized telemetry dumps, then the unchanged summaries; all four use bounded writes and recover by run identity without rerunning commands.,
+#   comment=Dispatches format 3 to file-backed report publication; stored format 2 retains its bounded output excerpts, multipart writes and same-run prefix recovery without rerunning commands.,
 # ]
 def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
                               final_departures, base_value, head_value, *, journal=None) -> dict:
-    """Publish the blind and open pre-screen summaries and their backing evidence (format 2).
+    """Publish the pre-screen in its persisted format; the format-2 body below is unchanged.
 
     Evidence is published before the summaries that point at it: the blind and
     open evidence items first, then the open companion summary, then the blind
@@ -5323,7 +5637,12 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
     carry a piece-check row, field or handle. A lost acknowledgement is
     recovered by key and exact staged body or prefix, in bounded writes. A
     summary without a readable run key is left untouched and named in a warning.
+    Format 3 dispatches to its phase-file and report projection before that path.
     """
+    if record_format_of(state) == 3:
+        return publish_file_prescreen(
+            state, runtime, records, run_id, paths, facts, trees, sections, final_departures, base_value, head_value,
+            journal=run_id is not None if journal is None else journal)
     core = series_core(state["series"])
     run = run_id or uuid.uuid4().hex[:12]
     store = SeriesStore(state["series"])
@@ -5417,7 +5736,7 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence; format 1 is unchanged; format 2 stages complete outputs, publishes runner totals, failure lines and short raw-output excerpts with manifest locators, and writes oversized evidence items and summaries in parts; owner recovery reuses its staged run and standalone staging saves no relay state.,
+#   comment=Builds pinned evidence and stages complete observations for formats 2 and 3 before publication; format 3 publishes separate phase files and reports, stored formats keep their writers, and recovery reuses the staged run without commands.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
@@ -5433,12 +5752,13 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
     a publication manifest before any capture, and a recovery reuses them
     rather than executing the trace again; a standalone call passes none and
     generates a fresh run id and stages the same complete manifest in scratch,
-    without saving relay state.
+    without saving relay state. Format 3 shares that staging and recovery owner,
+    then publishes complete phase artifacts and one-capture report summaries.
     """
     records = records or [state]
     fmt = record_format_of(state)
-    publication_run = (run_id or uuid.uuid4().hex[:12]) if fmt == 2 else None
-    manifest_path = prescreen_manifest_path(state, publication_run) if fmt == 2 else None
+    publication_run = (run_id or uuid.uuid4().hex[:12]) if fmt in (2, 3) else None
+    manifest_path = prescreen_manifest_path(state, publication_run) if fmt in (2, 3) else None
     staged = read_staged_prescreen(manifest_path)
     if staged is not None:
         paths, facts, trees = staged["paths"], Evidence(**staged["git"]), Evidence(**staged["trees"])
@@ -5537,7 +5857,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
             "git": evidence_record(facts), "trees": evidence_record(trees),
             "trace": trace, "base_runs": base_runs, "comparisons": comparisons,
             "sections": sections, "final_departures": final_departures})
-    if fmt == 2:
+    if fmt in (2, 3):
         return publish_compact_prescreen(state, runtime, records, publication_run, paths, facts, trees, sections,
                                          final_departures, base_value, head_value, journal=run_id is not None)
     note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
@@ -5564,7 +5884,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
 #   id=oc-relay@prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes standalone close-short evidence including both lumped records without changing owner state or starting any seat; format 2 prints the blind and open summary handles.,
+#   comment=Publishes standalone close-short evidence including lumped records without changing owner state or starting a seat; formats 2 and 3 print the blind and open summary handles.,
 # ]
 def prescreen(args, *, runtime: Runtime | None = None) -> int:
     """Read the locked series snapshot and its saved pair record, without a state write."""
@@ -5589,8 +5909,8 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--step-up-agent", help="Ordered comma-separated GPT agents, or none")
     arm.add_argument("--implementer-agent")
     arm.add_argument("--legs", type=int, default=16)
-    arm.add_argument("--records", choices=["legacy", "compact"], default="legacy",
-                     help="The record format this series is pinned to; omitted means legacy, and resume never changes it")
+    arm.add_argument("--records", choices=["legacy", "compact"], default="compact",
+                     help="New series default to compact format 3; explicit legacy pins 1, and resume never changes it")
     route = arm.add_mutually_exclusive_group(required=True)
     route.add_argument("--audit")
     route.add_argument("--round", action="store_true")

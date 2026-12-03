@@ -230,3 +230,14 @@ def test_summary_conflict_does_not_append_or_overwrite(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="conflict"):
         R.append_evaluation_facts(store, runtime, leg, facts, result)
     assert runtime.notes[leg["socket"]] == before
+
+
+def test_entry_index_counts_observations_not_dictionary_fields(tmp_path, monkeypatch):
+    store, runtime, leg = fixture(tmp_path, monkeypatch)
+    facts, result = payload("complete retained output")
+    R.append_evaluation_facts(store, runtime, leg, facts, result)
+    entry = runtime.notes[leg["evaluation_pending"]["evidence"]["handle"]]
+    index = R.relay_identity(entry, "index")
+    assert index["facts"]["counts"]["claims"] == 1
+    assert index["facts"]["counts"]["checks"] == 1
+    assert "count" not in index["facts"]

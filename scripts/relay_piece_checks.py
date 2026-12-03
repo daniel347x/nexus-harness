@@ -334,10 +334,16 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
             check_lines.append(line)
         red_or_unknown = []
         for issue in selection.get("issues") or []:
-            line = f"{issue.get('id')} ({issue.get('piece')}) · {issue.get('result')} · {issue.get('run')}"
+            line = f"{issue.get('id')} ({issue.get('piece')}) · {issue.get('result')}"
+            if issue.get("run") is not None:
+                line += f" · {issue['run']}"
+            elif (issue.get("evidence") or {}).get("file"):
+                line += " · command and expectation by evidence locator"
+            else:
+                line += f" · {issue.get('run')}"
             if issue.get("exit") is not None:
                 line += f" · exit {issue['exit']}"
-            if (issue.get("evidence") or {}).get("file"):
+            if (issue.get("evidence") or {}).get("file") and "stdout_chars" in issue:
                 line += f" · {issue.get('stdout_chars')} output chars"
             elif issue.get("stdout_chars"):
                 line += f" · {issue['stdout_chars']} output chars, closing: {issue.get('stdout_tail')}"
