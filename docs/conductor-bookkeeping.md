@@ -212,8 +212,10 @@ An ordinary permitted reader receives the source-page reference to *For the next
 seat*; that page is an additional step input only if the whole page is permitted.
 A blinded reader receives only the supplied neutral briefing and explicit carry,
 with no mixed source handle, return sections or snapshot in its socket, inputs,
-human child or receipt beneath it. The source receipt stays beneath the submitted
-page. The script is not a prose sanitizer.
+human child or receipt beneath it. The delivered dispatch keeps the authored
+`reads_forbidden` list whole; only an entry naming the submitted page itself is
+left out, because the socket never cites that page. The source receipt stays
+beneath the submitted page. The script is not a prose sanitizer.
 
 The required input core is derived in Toolkit order, with pins and read depth
 preserved. History barriers and accepted frontiers remain [ap:IABDLR]'s.

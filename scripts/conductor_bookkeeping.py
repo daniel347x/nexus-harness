@@ -1748,7 +1748,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     _home_check(parsed, name, jobs, tree)
     for job in jobs:
         if job["mode"] == "create":
-            job["projected_note"] = project_socket({"page": page}, job)
+            job["projected_note"] = project_socket({"page": page, "tree": tree}, job)
             from oc_records_check import check_note
             errors = [e for block in check_note(job["projected_note"]) for e in block["errors"]]
             _require(not errors, f"The proposed socket has records-check errors: {errors}", code="records_invalid")
@@ -2769,21 +2769,54 @@ def _carry_block(lines):
             "\n<!-- conductor-carry:end -->\n") if lines else ""
 
 
+def _entry_names_page(entry, page, tree):
+    """True when a reads_forbidden entry names the submitted page itself: by its
+    spelling, or by any handle in it that resolves to the page's node through
+    the plan's own tree. Prose exclusions naming other material are delivered
+    unchanged; a missing tree leaves the spelling drop alone."""
+    if not isinstance(entry, str):
+        return False
+    if page in entry:
+        return True
+    if not tree:
+        return False
+    t = _Tree(tree)
+    try:
+        page_id = t.resolve(page)["id"]
+    except BookkeepingError:
+        return False
+    for match in HANDLE.finditer(entry):
+        try:
+            if t.resolve(match.group())["id"] == page_id:
+                return True
+        except BookkeepingError:
+            continue
+    return False
+
+
 # @beacon[
 #   id=conductor-bookkeeping@project_socket,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render the existing recipe with its checked input core and explicit carry; ordinary jobs reference the authored briefing while blind jobs receive only the permitted copy and never the mixed source identity.,
+#   comment=Render the existing recipe with its checked input core and explicit carry; ordinary jobs reference the authored briefing while blind jobs receive the authored exclusion list whole minus an entry naming the mixed source itself, and never the mixed source identity.,
 # ]
 def project_socket(plan, job):
-    """Mechanical instruction projection; the supplied briefing remains the only assignment."""
+    """Mechanical instruction projection; the supplied briefing remains the only assignment.
+    A blinded job's delivered dispatch keeps its authored reads_forbidden list; the one
+    permitted difference is an entry naming the submitted page itself."""
     source = f"Assignment source: {plan['page']} §For the next seat. Read that section; it is the briefing, not a second account."
     text, dispatch = "", copy.deepcopy(job.get("dispatch"))
     if job["form"] == "full":
         if job["blinded"]:
-            # The source preserves the authored forbidden-history declaration. The
-            # delivered blind copy carries no forbidden target handle as a reference.
-            dispatch.pop("reads_forbidden", None)
+            # §6.5: blindness subtracts, it never launders — the delivered blind
+            # copy keeps the authored forbidden-read list whole and in order. The
+            # one permitted difference: an entry naming the submitted page itself
+            # is left out, because the socket must not cite the mixed source page;
+            # the explicit check below still enforces exactly that.
+            kept = [entry for entry in dispatch.get("reads_forbidden") or []
+                    if not _entry_names_page(entry, plan["page"], plan.get("tree"))]
+            if "reads_forbidden" in dispatch:
+                dispatch["reads_forbidden"] = kept
         if not job["blinded"]:
             inputs = dispatch["inputs"]
             if not any(_input(v)["ap"] == plan["page"] for v in inputs):
@@ -3051,7 +3084,9 @@ async def _step_sockets(journal, *, runtime):
             socket = job["handle"]
         else:
             socket = await capture_artifact(journal, "socket " + key, runtime=runtime, parent=job["parent"],
-                                            title=job["title"], content=project_socket(plan, job), tags=job["tags"])
+                                            title=job["title"],
+                                            content=project_socket({"page": plan["page"], "tree": plan["context"]["tree"]}, job),
+                                            tags=job["tags"])
             if job["node_type"] == "dock":
                 await keyed_effect(journal, "socket dock " + key, runtime=runtime, family="anchor", verb="dock.promote",
                                    params={"node_handle": socket})
@@ -4218,7 +4253,7 @@ class BookkeepingRuntime:
         for job in jobs:
             compiled = job.get("compiled_start")
             if job["mode"] == "create":
-                project_socket({"page": parsed["page"]}, job)
+                project_socket({"page": parsed["page"], "tree": context["tree"]}, job)
             if not compiled:
                 continue
             if compiled["owner"] == "relay":

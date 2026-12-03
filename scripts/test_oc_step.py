@@ -356,6 +356,55 @@ def test_existing_relay_resume_needs_no_new_worker_socket(tmp_path):
     assert runtime.waited == [("relay", "[ap:SERIES]", 7777)]
 
 
+# --- WorkOrder WO-1: a blinded socket keeps its authored exclusion list. ---
+
+def test_blinded_socket_keeps_authored_exclusions(tmp_path):
+    runtime = StepRuntime(tmp_path)
+    job = full_job(blinded=True)
+    job["dispatch"]["reads_forbidden"] = [
+        "Every target implementation Result and its report-detail children.",
+        "[ap:OLD]",
+        "Every prior target verdict, WorkOrder and implementation-side DECISION.",
+    ]
+    install(runtime, run_block(next=job, start=start_for()), briefing="Inspect the permitted public interface.")
+    result = execute(runtime)
+    delivered = B._record(runtime.notes[result["produce"]["sockets"]["main"]][1], "dispatch")
+    assert delivered["reads_forbidden"] == [
+        "Every target implementation Result and its report-detail children.",
+        "[ap:OLD]",
+        "Every prior target verdict, WorkOrder and implementation-side DECISION.",
+    ]
+
+
+class PageAliasRuntime(StepRuntime):
+    """The submitted page row is held under its UUID, as docks without an AP-ID are named here."""
+    page_uuid = "33333333-3333-4333-8333-333333333333"
+
+    async def read_note(self, handle):
+        aliases = {self.page_uuid: "[ap:PAGE]", self.page_uuid[:8]: "[ap:PAGE]"}
+        return await super().read_note(aliases.get(handle, handle))
+
+    async def inventory(self, program):
+        tree = await super().inventory(program)
+        for row in tree["nodes"]:
+            if row["id"] == "[ap:PAGE]":
+                row["id"] = self.page_uuid
+        return tree
+
+
+@pytest.mark.parametrize("spelling", ["[ap:PAGE]", "33333333-3333-4333-8333-333333333333"])
+def test_blinded_socket_leaves_out_only_the_home_page_entry(tmp_path, spelling):
+    # The one permitted difference: an entry naming the submitted page itself is
+    # left out, by spelling or by resolved identity; every other entry survives.
+    runtime = PageAliasRuntime(tmp_path)
+    job = full_job(blinded=True)
+    job["dispatch"]["reads_forbidden"] = [spelling, "Keep the public interface reading set."]
+    install(runtime, run_block(next=job, start=start_for()), briefing="Inspect the permitted public interface.")
+    result = execute(runtime)
+    delivered = B._record(runtime.notes[result["produce"]["sockets"]["main"]][1], "dispatch")
+    assert delivered["reads_forbidden"] == ["Keep the public interface reading set."]
+
+
 def test_blinded_extra_input_and_carried_history_fail_before_effects(tmp_path):
     for label in ("extra input", "carried history"):
         runtime = StepRuntime(tmp_path / label)
