@@ -288,7 +288,14 @@ def test_blindness_never_reads_the_mixed_page(tmp_path):
     socket = result["produce"]["sockets"]["main"]
     note = runtime.notes[socket][1]
     assert "Inspect the public interface independently." in note and "neutral ·" in note
-    assert "[ap:PAGE]" not in note and "[ap:OLD]" not in note and "What came back" not in note
+    # The delivered dispatch now keeps the authored exclusion list (WO-1): the
+    # forbidden handle is named as excluded, never delivered as an input or prose.
+    delivered = B._record(note, "dispatch") or {}
+    probe = note
+    for entry in delivered.get("reads_forbidden") or []:
+        probe = probe.replace(str(entry), "")
+    assert "[ap:PAGE]" not in probe and "What came back" not in probe and "[ap:OLD]" not in probe
+    assert all(item["ap"] != "[ap:OLD]" for item in delivered.get("inputs", []))
     assert all("[ap:PAGE]" not in runtime.notes[row["id"]][1] for row in asyncio.run(runtime.children(socket)))
     receipt = result["produce"]["receipt"]
     assert runtime.parents[receipt] == "[ap:PAGE]"
@@ -398,7 +405,9 @@ def test_spec_authoring_lineage_is_not_activity():
     tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
     got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {"standing_inputs": []})
     assert got["history_status"] == "valid", got["diagnostics"]
-    assert "[ap:USP1]" in [i["ap"] for i in got["inputs"]]
+    # The whole ordered core: the spec, and neither the LOCK DECISION nor any
+    # other title-only signpost.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:USP1]"]
 
 
 def test_title_mentions_do_not_make_child_scopes():
@@ -437,6 +446,111 @@ def test_title_mentions_do_not_make_child_scopes():
     got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {"standing_inputs": []})
     assert got["history_status"] == "valid", got["diagnostics"]
     assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"]
+
+
+# --- WorkOrder WO-2: spec-lineage signposts are neither rows nor required inputs. ---
+
+def standard_unit(*, audit_dispatch=False, archived=False, real_titles=False):
+    """The standard SPEC LINEAGE layout: the spec, its audit signposts (one with a
+    SPEC_AUDITOR dispatch, one without) and its LOCK flat in the unit, then the
+    Implementation dock holding RESULTs under an accepted PREFIX, and a Chain 1
+    for an assignment inside the unit."""
+    dispatch_note = {"note": block({"dispatch": {"role": "SPEC_AUDITOR",
+                                                 "target": {"ap": "[ap:SPEC]", "version": "rev 1"}}})}
+    audits_parent = "[ap:AUTH]" if archived else "[ap:UNIT]"
+
+    def audit(handle, number, **extras):
+        if real_titles:
+            name = f"📁 Spec audit {number} · fresh-eye @rev 1 · UnitSpec U1 · split"
+        else:
+            name = f"📁 Audit {number} · UnitSpec U1 rev 1 · spec review"
+        return node(handle, name, audits_parent, **extras)
+
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1 · Specification 1", "[ap:PROG]"),
+        node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+    ]
+    if archived:
+        nodes.append(node("[ap:AUTH]", "📁 Authoring history", "[ap:UNIT]"))
+    nodes += [
+        audit("[ap:SA1]", 1, **dispatch_note),
+        audit("[ap:SA2]", 2),
+        node("[ap:LOCK]", "⚖️ DECISION · UnitSpec U1 rev 3 LOCK · on [ap:SA2]", "[ap:UNIT]"),
+        node("[ap:IMPL]", "📁 Implementation", "[ap:UNIT]"),
+        result("[ap:R1]", "[ap:IMPL]"),
+        result("[ap:R2]", "[ap:IMPL]"),
+        node("[ap:OWN]", "📁 Chain 1", "[ap:IMPL]"),
+        consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:R2]"]),
+        accept("[ap:P1]", "[ap:IMPL]"),
+    ]
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+def test_spec_audits_are_not_rows_standard_layout():
+    B = engine()
+    got = B.derive_inputs(standard_unit(), {"scope": "[ap:OWN]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:SPEC]", "[ap:P1]"]
+
+
+def test_real_spec_audit_titles_are_not_core_inputs():
+    B = engine()
+    got = B.derive_inputs(standard_unit(real_titles=True), {"scope": "[ap:OWN]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:SPEC]", "[ap:P1]"]
+
+
+def test_spec_audits_under_authoring_history():
+    B = engine()
+    got = B.derive_inputs(standard_unit(archived=True), {"scope": "[ap:OWN]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:SPEC]", "[ap:P1]"]
+
+
+def test_unit_final_covers_execution_rows_only():
+    """A unit FINAL covering the execution rows only is valid: the spec-audit
+    dock beside them is never an uncovered activity row."""
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        node("[ap:SA1]", "📁 Audit 1 · UnitSpec U1 rev 1 · spec audit", "[ap:UNIT]"),
+        authoring_decision("[ap:OPEN1]", "⚖️ DECISION · open Chain 1 · on [ap:VD1] · conductor", "[ap:UNIT]",
+                           gate={"artifact": "Decision", "on": "[ap:VD1]"}),
+        node("[ap:VD1]", "⚖️ VERDICT · routing · GO", "[ap:UNIT]"),
+        node("[ap:CH1]", "📁 Chain 1", "[ap:UNIT]"),
+        result("[ap:R1C]", "[ap:CH1]", children=True),
+        node("[ap:AD1]", "📁 Audit 1 · Chain 1 r1 · focused · @ce8bdffe", "[ap:CH1]"),
+        go_node("[ap:GO1]", "[ap:AD1]", "[ap:R1C]"),
+        select_final("[ap:F1]", "[ap:CH1]", ["[ap:R1C]", "[ap:AD1]"], "[ap:R1C]", "[ap:GO1]", leaf_details=True),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:GO1]", "[ap:UNIT]"),
+        node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Unit 1 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 2, "status": "accepted",
+              "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": ["[ap:OPEN1]", "[ap:CH1]", "[ap:CERT]"]},
+              "sources": ["[ap:F1]"], "evidence": ["[ap:CERT]"],
+              "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+        accept("[ap:UF]", "[ap:UNIT]", version="rev 2"),
+    ]
+    tree = {"root": "[ap:PROG]", "nodes": nodes}
+    got = B.derive_inputs(tree, {"scope": "[ap:UNIT]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"]
+
+
+def test_execution_audit_titles_stay_rows():
+    # Control: execution audits keep today's treatment — audit-shaped docks
+    # without a spec-class title, role or target stay activity rows.
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+        node("[ap:CLOSURE]", "📁 Audit 1 · U1 build · clean-room closure · 8a7307d5 · split", "[ap:UNIT]"),
+        node("[ap:FOCUSED]", "📁 Audit 1 · Chain 1 r1 · focused · @ce8bdffe", "[ap:UNIT]"),
+    ]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    rows = [r["id"] for r in t.rows(t.resolve("[ap:UNIT]"))]
+    assert rows == ["[ap:CLOSURE]", "[ap:FOCUSED]"]
 
 
 def test_focused_go_exit_witnesses():

@@ -628,16 +628,45 @@ class _Tree:
                     pass
         return False
 
+    def spec_audit(self, node):
+        """A dock reviewing a spec-class artifact belongs to the spec's authoring
+        lineage and is never execution activity: recognized by its title
+        (case-insensitive), by a SPEC_AUDITOR dispatch role, or by a dispatch
+        target that resolves to a spec-class artifact. [ap:VL689Q] §3."""
+        name = node["title"]
+        if re.search(r"📁\s*Spec\s+audit", name, re.I) or re.search(r"\bspec\b", name, re.I) \
+                or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I):
+            return True
+        dispatch = _record(node["note"], "dispatch") or {}
+        if dispatch.get("role") == "SPEC_AUDITOR":
+            return True
+        target = dispatch.get("target")
+        target = target.get("ap") if isinstance(target, dict) else target
+        if isinstance(target, str):
+            match = HANDLE.match(target)
+            if match:
+                try:
+                    other = self.resolve(match.group())
+                except BookkeepingError:
+                    return False  # An unresolvable target is simply not that route.
+                return bool(SPEC_ARTIFACT_TITLE.match(other["title"]))
+        return False
+
     def rows(self, scope):
         out = []
         def visit(parent):
             for node in self.children[parent["id"]]:
                 name = node["title"]
-                if re.search(r"📁\s*(?:Implementation|Series\b|Working history|Authoring history)", name):
+                if re.search(r"📁\s*Authoring history", name):
+                    continue  # Nothing beneath the authoring history is a row. [ap:VL689Q] §8
+                audit_shape = bool(re.search(r"📁\s*(?:(?:Fidelity\s+)?[Aa]udit|Consensus)", name))
+                if audit_shape and self.spec_audit(node):
+                    continue  # A spec-class audit dock is authoring lineage, never activity.
+                if re.search(r"📁\s*(?:Implementation|Series\b|Working history)", name):
                     visit(node)
                 elif re.search(r"📁\s*Working notes|🧾\s*Running account", name) or self.administrative(node):
                     continue
-                elif self.is_scope(node) or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)|📁\s*(?:(?:Fidelity\s+)?[Aa]udit|Consensus)", name):
+                elif self.is_scope(node) or audit_shape or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)", name):
                     out.append(node)
                 elif "⚖️" in name and "DECISION" in name and not re.search(
                     r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I) and not self.authoring(node):
@@ -962,10 +991,12 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; preserve owed pending running-PREFIX blindness and authored independence semantics.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
-    """Return the tree-derived core and the existing four-state history classification."""
+    """Return the tree-derived core and the existing four-state history classification.
+    The scope chain adds a scope's SkyView and spec-class artifacts by the anchored
+    SPEC_ARTIFACT_TITLE rule; a title that merely mentions them is never an input."""
     t = _Tree(tree)
     _mapping(assignment, "assignment")
     path = t.path(assignment.get("scope", t.ref(t.root)))
@@ -974,7 +1005,7 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     inputs = [_input(v) for v in policy.get("standing_inputs", [])]
     for scope in reversed(path):
         for child in t.children[scope["id"]]:
-            if re.search(r"\bSkyView\b|\b(?:UnitSpec|WaveSpec|Instrument|MasterSpec)\b", child["title"]):
+            if SPEC_ARTIFACT_TITLE.match(child["title"]):
                 item = t.leaf(child)
                 match = re.search(r"\brev\s+(\d+)", child["title"])
                 if match:
