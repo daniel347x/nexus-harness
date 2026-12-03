@@ -2160,7 +2160,7 @@ def validate_cast(cast: dict, runtime: Runtime) -> None:
 
 
 def validate_start(args, runtime: Runtime) -> dict:
-    """Read and validate every arming input before a leg can be started."""
+    """Validate every arming input; warn, without stopping, when the runner already selects a lane."""
     require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
     require(1 <= args.legs <= 16, "--legs is between 1 and 16")
     require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
@@ -2235,6 +2235,20 @@ def validate_start(args, runtime: Runtime) -> dict:
     options = vars(args).copy()
     options["worktree"] = worktree
     options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
+    runner = parsed["series"]["tests"]["run"]
+    try:
+        words = shlex.split(runner)
+    except ValueError:
+        words = []  # A shell expression that shlex cannot read adds no new arming condition.
+    operands = words[1:]
+    if words and words[0] in ("bash", "sh", "python", "python3", "node") and "--test" not in words:
+        operands = operands[1:]  # The interpreter's runner script is not a test selection.
+    test_roots = {path.partition("/")[0] for path in parsed["series"]["tests"]["paths"]}
+    if any(not word.startswith("-") and ("/" in word or any(c in word for c in "*?[")
+                                         or word in test_roots or word.endswith((".py", ".js", ".cjs", ".mjs")))
+           for word in operands):
+        print("Warning: series.tests.run names a path or glob; each appended selection reruns the lane: "
+              + runner.replace("\n", " ").replace("\r", " "), flush=True)
     return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
@@ -2543,21 +2557,39 @@ def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool 
         return home
 
 
+# @beacon[
+#   id=oc-relay@publish_evidence_item,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes by evidence key; pre-screen bodies use bounded writes and complete exact prefixes in place; evaluation and report publication keep their existing exact-body path.,
+# ]
 def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, body: str) -> str:
-    """Capture one evidence item, or adopt the same key and exact staged body.
+    """Publish by key; pre-screen items complete an exact prefix using bounded writes.
 
     A same-key item with a different body is a publication error, never an
-    overwrite. A lost capture acknowledgement is recovered by reading the
-    home's children back and matching the key.
+    overwrite. Only pre-screen records use parts and prefix recovery;
+    evaluation and report evidence retain their existing exact-body behavior.
+    A lost capture or append acknowledgement is recovered by reading back.
     """
+    prescreen = record.get("kind") == "prescreen"
     for child in runtime.children(home):
         _, note = runtime.read(child["uuid"])
         identity = relay_identity(note, "relay_record")
         if identity and identity.get("key") == record["key"]:
+            if prescreen:
+                if not body.startswith(note):
+                    raise RuntimeError(
+                        f"Evidence publication conflict: {record['key']} is already retained with a different body")
+                if note != body:
+                    capture_in_parts(runtime, home, name, body[len(note):],
+                                     handle=child["uuid"], limit=PRESCREEN_PART_BYTES)
+                return child["uuid"]
             if note.strip() != body.strip():
                 raise RuntimeError(
                     f"Evidence publication conflict: {record['key']} is already retained with a different body")
             return child["uuid"]
+    if prescreen:
+        return capture_in_parts(runtime, home, name, body, limit=PRESCREEN_PART_BYTES)
     return runtime.capture(home, name, body)
 
 
@@ -4577,19 +4609,61 @@ def fenced_note(value) -> str:
     return "```yaml\n" + record_yaml(value) + "```\n"
 
 
+def prescreen_summary_key(note: str) -> str | None:
+    """The existing blind/open evidence key, read only from a complete identity or pointers fence."""
+    for fence in yaml_fences(note):
+        section = fence.body.partition("\n")[0].rstrip()
+        if section not in ("pre_screen:", "pointers:"):
+            continue
+        try:
+            value = yaml.safe_load(fence.body)
+            identity = (value.get("pre_screen") or {}).get("blind_evidence") or (
+                value.get("pointers") or {}).get("open_evidence") or {}
+            return identity.get("key")
+        except (yaml.YAMLError, AttributeError):
+            continue
+    return None
+
+
+# @beacon[
+#   id=oc-relay@capture_recovering,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes a pre-screen summary in parts; the same run adopts an exact body or completes its prefix; other runs stay untouched and a keyless orphan is named in one warning.,
+# ]
 def capture_recovering(runtime: Runtime, parent: str, title: str, note: str) -> str:
-    """Recover an identical prior capture, without editing any node."""
+    """Publish a summary in parts, recovering only a matching run's exact body or prefix.
+
+    A same-run non-prefix is a publication conflict. Different or unreadable
+    run keys never identify a recovery target, even with the same title and a
+    matching prefix. A keyless partial is left untouched and named in a warning.
+    """
+    key = prescreen_summary_key(note)
     for child in runtime.children(parent):
         if title in child["name"]:
             _, existing = runtime.read(child["uuid"])
-            if existing.strip() == note.strip():
-                return child["uuid"]
-    return runtime.capture(parent, title, note)
+            existing_key = prescreen_summary_key(existing)
+            if existing_key is None:
+                print(f"Warning: pre-screen summary {child['uuid']} has no readable run key; "
+                      "left untouched while a fresh summary is published.", flush=True)
+                continue
+            if key is None or existing_key != key:
+                continue
+            if not note.startswith(existing):
+                raise RuntimeError(f"Summary publication conflict: {key} is already retained with a different body")
+            if existing != note:
+                capture_in_parts(runtime, parent, title, note[len(existing):],
+                                 handle=child["uuid"], limit=PRESCREEN_PART_BYTES)
+            return child["uuid"]
+    return capture_in_parts(runtime, parent, title, note, limit=PRESCREEN_PART_BYTES)
 
 
 # One Workflowy write's size, as the JSON it travels in: a note larger than this is written in parts
 # (the large-note rule), since the daemon refuses an oversized request body with HTTP 413.
 NOTE_PART_BYTES = 100_000
+# Compact writes leave room for JSON quoting and the capture/append call envelope.
+# This partitions publication only; it never limits a note, an output or a read.
+PRESCREEN_PART_BYTES = NOTE_PART_BYTES - 1_024
 
 
 def note_parts(note: str, limit: int) -> list[str]:
@@ -4624,12 +4698,25 @@ def note_parts(note: str, limit: int) -> list[str]:
     return parts + [current] if current or not parts else parts
 
 
-def capture_in_parts(runtime: Runtime, parent: str, title: str, note: str) -> str:
-    """Capture a note of any size: its first part, then each further part appended with nothing between,
-    so the node holds the note byte for byte. A failed append raises as before and leaves that node holding
-    only the parts written so far; the next run captures a new node."""
-    first, *rest = note_parts(note, NOTE_PART_BYTES)
-    handle = runtime.capture(parent, title, first)
+# @beacon[
+#   id=oc-relay@capture_in_parts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Captures a first part then appends without separators; an existing handle appends only the caller-verified missing suffix; legacy callers keep their original partition and fresh-capture behavior.,
+# ]
+def capture_in_parts(runtime: Runtime, parent: str, title: str, note: str, *,
+                     handle=None, limit=None) -> str:
+    """Capture parts byte for byte, or append a caller-verified missing suffix to an existing handle.
+
+    A failed append leaves the acknowledged parts in place. The pre-screen
+    publishers verify the run key and exact prefix on recovery before passing
+    its missing suffix here. Format 1 keeps its original partition size and
+    fresh-capture behavior. Compact callers reserve JSON quoting and call overhead.
+    """
+    rest = note_parts(note, NOTE_PART_BYTES if limit is None else limit)
+    if handle is None:
+        first, *rest = rest
+        handle = runtime.capture(parent, title, first)
     for part in rest:
         runtime.append(handle, part, separator="")
     return handle
@@ -4784,8 +4871,56 @@ def write_staged_prescreen(manifest_path, payload: dict) -> None:
     temporary.replace(manifest_path)
 
 
+def prescreen_manifest_path(state, run_id) -> Path:
+    """The absolute path of this run's complete staged pre-screen record."""
+    return (Path(state["options"]["scratch"]).expanduser().resolve() / "relay"
+            / series_core(state["series"]) / "prescreen" / f"run-{run_id}.json")
+
+
+PRESCREEN_OUTPUT_CHARACTERS = 18_000
+PRESCREEN_HEAD_LINES, PRESCREEN_HEAD_CHARACTERS = 20, 1_000
+PRESCREEN_TAIL_LINES, PRESCREEN_TAIL_CHARACTERS = 150, 4_000
+
+
+def prescreen_evidence_outputs(value, manifest_path, json_path):
+    """Copy a publication projection, bounding only oversized raw stdout/stderr strings.
+
+    Each excerpt retains exact source prefixes/suffixes and original counts,
+    UTF-8 sha256 and a key path into the complete, unchanged staged manifest.
+    Small channels and all non-output fields remain exact. This projection is
+    never fed back into the internal sections or the clean computation.
+    """
+    if isinstance(value, list):
+        return [prescreen_evidence_outputs(item, manifest_path, json_path + [index])
+                for index, item in enumerate(value)]
+    if not isinstance(value, dict):
+        return value
+    projected = {}
+    for key, item in value.items():
+        path = json_path + [key]
+        if key in ("stdout", "stderr") and isinstance(item, str) and len(item) > PRESCREEN_OUTPUT_CHARACTERS:
+            lines = item.splitlines(keepends=True)
+            raw = item.encode("utf-8")
+            projected[key] = {
+                "excerpted": True,
+                "head": "".join(lines[:PRESCREEN_HEAD_LINES])[:PRESCREEN_HEAD_CHARACTERS],
+                "tail": "".join(lines[-PRESCREEN_TAIL_LINES:])[-PRESCREEN_TAIL_CHARACTERS:],
+                "lines": len(item.splitlines()), "characters": len(item), "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "manifest": {"path": str(manifest_path), "json_path": path}}
+        else:
+            projected[key] = prescreen_evidence_outputs(item, manifest_path, path)
+    return projected
+
+
+# @beacon[
+#   id=oc-relay@publish_compact_prescreen,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes blind/open evidence with bounded raw-output head and tail plus complete manifest locators, then their summaries; all four use bounded writes and recover by run identity without rerunning commands.,
+# ]
 def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
-                              final_departures, base_value, head_value) -> dict:
+                              final_departures, base_value, head_value, *, journal=None) -> dict:
     """Publish the blind and open pre-screen summaries and their backing evidence (format 2).
 
     Evidence is published before the summaries that point at it: the blind and
@@ -4793,20 +4928,22 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
     summary (the ‹relay:prescreen› slot target, whose note names the open
     companion for Phase 2). The blind page holds only the paths, the identity,
     the done-when trace, the base tests, test integrity and worktree
-    availability; its evidence holds those sections complete. The open page
+    availability. Only oversized raw output channels in the evidence become
+    exact head/tail excerpts with counts, sha256 and complete manifest locators;
+    other fields and all internal sections stay exact. The open page
     holds the gate at the cap, what ran, the final-only departures, the
     process facts, the piece-check applications, repairs, attempts and
     unresolved causes when the state carries them, and pointers; its evidence
     holds those complete plus references to every evaluation's canonical
     body. The piece-check rows are open material only: the blind pages never
     carry a piece-check row, field or handle. A lost acknowledgement is
-    recovered by key and exact staged body, and an identical summary capture is
-    adopted, never duplicated.
+    recovered by key and exact staged body or prefix, in bounded writes. A
+    summary without a readable run key is left untouched and named in a warning.
     """
     core = series_core(state["series"])
     run = run_id or uuid.uuid4().hex[:12]
     store = SeriesStore(state["series"])
-    home = ensure_evidence_home(store, runtime, journal=run_id is not None)
+    home = ensure_evidence_home(store, runtime, journal=run_id is not None if journal is None else journal)
     blind_key = f"prescreen/{core}/{run}/blind"
     open_key = f"prescreen/{core}/{run}/open"
     blind_record = {"record_format": 2, "kind": "prescreen", "series": state["series"], "key": blind_key}
@@ -4814,24 +4951,28 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
     evaluation_refs = [evaluation_reference(record, leg, evaluation)
                        for record in records for leg in record["legs"]
                        for evaluation in leg.get("evaluations", [])]
+    manifest_path = prescreen_manifest_path(state, run)
+    published = {key: prescreen_evidence_outputs(value, manifest_path, ["sections", key])
+                 for key, value in sections.items()}
+    published_departures = prescreen_evidence_outputs(final_departures, manifest_path, ["final_departures"])
     blind_body = (fenced_note({"relay_record": blind_record})
-                  + fenced_note({"done_when_trace": sections["done_when_trace"]})
-                  + fenced_note({"base_tests": sections["base_tests"]})
-                  + fenced_note({"test_integrity": {"changes": sections["test_integrity"].get("changes"),
-                                                    "acceptance": sections["test_integrity"].get("acceptance"),
+                  + fenced_note({"done_when_trace": published["done_when_trace"]})
+                  + fenced_note({"base_tests": published["base_tests"]})
+                  + fenced_note({"test_integrity": {"changes": published["test_integrity"].get("changes"),
+                                                    "acceptance": published["test_integrity"].get("acceptance"),
                                                     "acceptance_recordings":
-                                                        sections["test_integrity"].get("acceptance_recordings"),
-                                                    "detail": sections["test_integrity"].get("detail", "")}}))
+                                                        published["test_integrity"].get("acceptance_recordings"),
+                                                    "detail": published["test_integrity"].get("detail", "")}}))
     open_body = (fenced_note({"relay_record": open_record})
-                 + fenced_note({"what_ran": sections["what_ran"]})
-                 + fenced_note({"process": sections["process"]})
+                 + fenced_note({"what_ran": published["what_ran"]})
+                 + fenced_note({"process": published["process"]})
                  + fenced_note({"departures": {"status": ("unknown" if any(
                      row["status"] == "unknown" for row in final_departures) else "available"
                      if any(row["status"] == "available" for row in final_departures) else "n/a"),
-                     "items": final_departures}})
+                     "items": published_departures}})
                  + fenced_note({"test_integrity": {"evaluations": evaluation_refs}}))
     if "piece_checks" in sections:
-        open_body += fenced_note({"piece_checks": sections["piece_checks"]})
+        open_body += fenced_note({"piece_checks": published["piece_checks"]})
     blind_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · blind",
                                            blind_record, blind_body)
     open_evidence = publish_evidence_item(runtime, home, f"🧾 Pre-screen evidence · S{state['n']} · open",
@@ -4892,26 +5033,27 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence; format 1 writes its single note in parts when it is larger than one Workflowy write; format 2 publishes the blind and open summaries beside their evidence items with the piece-check applications, attempts and unresolved causes, and an owner close reuses its staged run after a lost acknowledgement.,
+#   comment=Builds pinned open and blind evidence; format 1 is unchanged; format 2 stages complete outputs, publishes bounded raw-output excerpts with manifest locators and writes both evidence items and summaries in parts; owner recovery reuses its staged run and standalone staging saves no relay state.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
 
     Format 1 keeps the single six-section note, captured in parts when it is larger
     than one Workflowy write (capture_in_parts). Format 2 publishes the blind
-    and open summaries as siblings plus their backing evidence items in the
-    series' evidence home, while `sections` remains the complete internal
+    and open summaries as siblings plus their backing evidence items, all in
+    bounded writes. Oversized evidence outputs have exact head/tail excerpts
+    and complete staged-manifest locators, while `sections` remains the complete internal
     evaluation the clean computation reads. An owner close passes the journaled
     run_id: the run's complete command results and outgoing data are staged in
     a publication manifest before any capture, and a recovery reuses them
     rather than executing the trace again; a standalone call passes none and
-    generates a fresh run id, as today.
+    generates a fresh run id and stages the same complete manifest in scratch,
+    without saving relay state.
     """
     records = records or [state]
     fmt = record_format_of(state)
-    manifest_path = (Path(state["options"]["scratch"]).expanduser().resolve() / "relay"
-                     / series_core(state["series"]) / "prescreen" / f"run-{run_id}.json"
-                     if fmt == 2 and run_id else None)
+    publication_run = (run_id or uuid.uuid4().hex[:12]) if fmt == 2 else None
+    manifest_path = prescreen_manifest_path(state, publication_run) if fmt == 2 else None
     staged = read_staged_prescreen(manifest_path)
     if staged is not None:
         paths, facts, trees = staged["paths"], Evidence(**staged["git"]), Evidence(**staged["trees"])
@@ -5006,13 +5148,13 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
         # publication, so recovering a lost capture acknowledgement never
         # re-executes the trace.
         write_staged_prescreen(manifest_path, {
-            "run_id": run_id, "paths": paths, "base": base_value, "head": head_value,
+            "run_id": publication_run, "paths": paths, "base": base_value, "head": head_value,
             "git": evidence_record(facts), "trees": evidence_record(trees),
             "trace": trace, "base_runs": base_runs, "comparisons": comparisons,
             "sections": sections, "final_departures": final_departures})
     if fmt == 2:
-        return publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
-                                         final_departures, base_value, head_value)
+        return publish_compact_prescreen(state, runtime, records, publication_run, paths, facts, trees, sections,
+                                         final_departures, base_value, head_value, journal=run_id is not None)
     note = "```yaml\n" + yaml.safe_dump({"paths": paths}, sort_keys=False, allow_unicode=True) + "```\n"
     closing = state.get("closing") or {}
     if closing.get("reason") == "cap_reached":

@@ -6,6 +6,7 @@ transport: git facts, worktree construction and command execution stay
 production. Fixtures use explicit temporary roots, never a HOME assignment.
 """
 import copy
+import hashlib
 import json
 import re
 import subprocess
@@ -724,3 +725,232 @@ def test_replay_publication_reproduces_the_first_bodies(tmp_path, monkeypatch, l
     assert recovered["outcome"]["reason"] == reference_state["outcome"]["reason"] == "series_done"
     assert recovered["clean"] == reference_state["clean"] is True
     assert recovered["audit_progress"] == reference_state["audit_progress"] == {}
+
+
+class PartsRuntime(RecordingRuntime):
+    """Recording transport with exact append separators and a cut during a named node's second append."""
+
+    def __init__(self, *args, cut=None, lost_ack=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.writes, self.cut, self.lost_ack = [], cut, lost_ack
+        self.part_counts = {}
+
+    def capture(self, parent, name, note):
+        self.writes.append(("capture", name, len(json.dumps(note))))
+        return super().capture(parent, name, note)
+
+    def append(self, handle, text, separator="\n\n"):
+        self.writes.append(("append", self.names[handle], len(json.dumps(text))))
+        self.part_counts[handle] = self.part_counts.get(handle, 0) + 1
+        cut = (self.cut and self.names[handle].startswith(self.cut)
+               and self.part_counts[handle] == 2)
+        if cut and not self.lost_ack:
+            self.cut = None
+            raise RuntimeError("Fixture: the second part append failed")
+        self.notes[handle] += separator + text
+        self.appends.append({"handle": handle, "text": text, "separator": separator})
+        if cut:
+            self.cut = None
+            raise RuntimeError("Fixture: the second part append reply was lost")
+
+
+def staged_publication(tmp_path, monkeypatch, output, *, bulky=False):
+    """A complete owner manifest, with raw channels in both blind and open evidence."""
+    state = records_state(tmp_path, "base", "head")
+    stage_state(tmp_path, monkeypatch, state)
+    run_id = "publication-fixture"
+    command = "fixture runner" + (" x" * 240_000 if bulky else "")
+    trace = [{"series": state["series"], "piece": "P1", "id": "P1.1", "kind": "test",
+              "run": command, "expect": {"exit": 0}, "status": "available", "result": "red",
+              "value": {"exit": 1, "stdout": output, "stderr": output}, "detail": ""}]
+    base_runs = [{"series": state["series"], "piece": "P1", "test": "tests/test_old.py",
+                  "status": "available", "value": {"exit": 1, "stdout": output, "stderr": output},
+                  "detail": ""}]
+    sections = {"done_when_trace": {"status": "available", "items": trace},
+                "base_tests": {"status": "available", "items": base_runs},
+                "test_integrity": {"status": "available", "changes": [], "acceptance": [],
+                                   "acceptance_recordings": [], "evaluations": [], "detail": ""},
+                "what_ran": {"status": "available", "items": [
+                    {"series": state["series"], "leg": 1, "detail": "Measured run" + (" x" * 240_000 if bulky else ""),
+                     "tests": [{"exit": 1, "stdout": output, "stderr": output}]}]},
+                "departures": {"status": "n/a", "items": []},
+                "process": {"status": "n/a", "items": []}}
+    manifest = {"run_id": run_id, "paths": {"open_worktree": str(tmp_path / "open"),
+                                         "blind_worktree": str(tmp_path / "blind"),
+                                         "source_diff": str(tmp_path / "source.diff")},
+                "base": "base", "head": "head", "git": R.evidence_record(R.known({})),
+                "trees": R.evidence_record(R.known({})), "trace": trace, "base_runs": base_runs,
+                "comparisons": [], "sections": sections, "final_departures": []}
+    path = (Path(state["options"]["scratch"]) / "relay" / "SERIES" / "prescreen"
+            / f"run-{run_id}.json")
+    R.write_staged_prescreen(path, manifest)
+    return state, run_id, path
+
+
+def manifest_string(locator):
+    value = json.loads(Path(locator["path"]).read_text(encoding="utf-8"))
+    for key in locator["json_path"]:
+        value = value[key]
+    return value
+
+
+@pytest.mark.parametrize("output", [
+    "".join(f"runner row {index}: é ✓ " + "x" * 90 + "\r\n" for index in range(20_000)),
+    "one line runner " + "é" * 1_100_000 + " failures: 1; tests: 80",
+], ids=["multi_megabyte_multiline", "one_line_megabyte"])
+def test_oversized_prescreen_outputs_keep_exact_head_tail_and_manifest_locator(tmp_path, monkeypatch, output):
+    state, run_id, path = staged_publication(tmp_path, monkeypatch, output)
+    manifest_before = path.read_bytes()
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime, run_id=run_id)
+    blind = runtime.notes[result["blind_evidence"]["handle"]]
+    open_note = runtime.notes[result["open_evidence"]["handle"]]
+    rows = [(fence_value(blind, "done_when_trace")["items"][0]["value"], ["sections", "done_when_trace", "items", 0, "value"]),
+            (fence_value(blind, "base_tests")["items"][0]["value"], ["sections", "base_tests", "items", 0, "value"]),
+            (fence_value(open_note, "what_ran")["items"][0]["tests"][0], ["sections", "what_ran", "items", 0, "tests", 0])]
+    lines = output.splitlines(keepends=True)
+    for row, keys in rows:
+        assert row["exit"] == 1
+        for channel in ("stdout", "stderr"):
+            raw = row[channel]
+            assert isinstance(raw, dict), "Oversized raw output must become a head and tail with metadata"
+            assert raw == {"excerpted": True,
+                           "head": "".join(lines[:20])[:1_000],
+                           "tail": "".join(lines[-150:])[-4_000:],
+                           "lines": len(output.splitlines()), "characters": len(output),
+                           "bytes": len(output.encode("utf-8")),
+                           "sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
+                           "manifest": {"path": str(path.resolve()), "json_path": keys + [channel]}}
+            assert manifest_string(raw["manifest"]) == output
+    assert path.read_bytes() == manifest_before  # publication never rewrites the complete staged record
+    assert result["sections"]["done_when_trace"]["items"][0]["value"]["stdout"] == output
+    assert all(size <= R.NOTE_PART_BYTES for _, _, size in runtime.writes)
+    assert len(blind.encode()) < 150_000
+
+
+@pytest.mark.parametrize("output", [
+    "runner selection\r\n" + 'é ✓ "\t\\\n' * 200 + "totals: 1\n",
+    "é" * 18_000,
+], ids=["ordinary_output", "exactly_at_bound"])
+def test_small_prescreen_outputs_stay_exact_and_unwrapped(tmp_path, monkeypatch, output):
+    state, run_id, _ = staged_publication(tmp_path, monkeypatch, output)
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime, run_id=run_id)
+    blind = runtime.notes[result["blind_evidence"]["handle"]]
+    for section in ("done_when_trace", "base_tests"):
+        raw = fence_value(blind, section)["items"][0]["value"]
+        assert raw == {"exit": 1, "stdout": output, "stderr": output}
+    assert all(size <= R.NOTE_PART_BYTES for _, _, size in runtime.writes)
+
+
+@pytest.mark.parametrize("cut", [
+    "🧾 Pre-screen evidence · S1 · blind", "🧾 Pre-screen evidence · S1 · open",
+    "🔓 Pre-screen", "🔬 Pre-screen",
+], ids=["blind_evidence", "open_evidence", "open_summary", "blind_summary"])
+@pytest.mark.parametrize("lost_ack", [False, True], ids=["append_failed", "append_reply_lost"])
+def test_partial_prescreen_publication_completes_same_node(tmp_path, monkeypatch, capsys, cut, lost_ack):
+    state, run_id, path = staged_publication(tmp_path, monkeypatch, "small exact output\n", bulky=True)
+    before = path.read_bytes()
+    reference = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    R.build_prescreen(state, reference, run_id=run_id)
+    expected = {reference.names[handle]: note for handle, note in reference.notes.items()
+                if reference.names.get(handle, "").startswith(("🧾 Pre-screen", "🔓 Pre-screen", "🔬 Pre-screen"))}
+    assert len(expected) == 4 and all(len(json.dumps(body)) > R.NOTE_PART_BYTES for body in expected.values())
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path, cut=cut, lost_ack=lost_ack)
+    with pytest.raises(RuntimeError, match="second part append"):
+        R.build_prescreen(state, runtime, run_id=run_id)
+    handle = next(handle for handle, name in runtime.names.items() if name.startswith(cut))
+    partial = runtime.notes[handle]
+    assert partial != expected[runtime.names[handle]] and expected[runtime.names[handle]].startswith(partial)
+    result = R.build_prescreen(state, runtime, run_id=run_id)
+    if cut == "🔓 Pre-screen":
+        # Its existing run key is in the final Pointers fence, not in this
+        # partial. Per the Conductor's ruling, never guess which run it is.
+        assert R.prescreen_summary_key(partial) is None
+        assert runtime.notes[handle] == partial and result["open_handle"] != handle
+        warning = (f"Warning: pre-screen summary {handle} has no readable run key; "
+                   "left untouched while a fresh summary is published.")
+        assert warning in capsys.readouterr().out.splitlines()
+        blind_title = next(name for name in expected if name.startswith("🔬 Pre-screen"))
+        expected[blind_title] = expected[blind_title].replace(handle, result["open_handle"])
+        assert len(runtime.captures) == 5
+    else:
+        assert runtime.notes[handle] == expected[runtime.names[handle]]
+        assert len(runtime.captures) == 4  # no replacement node for an identified partial
+    actual = {runtime.names[handle]: note for handle, note in runtime.notes.items()
+              if runtime.names.get(handle, "").startswith(("🧾 Pre-screen", "🔓 Pre-screen", "🔬 Pre-screen"))}
+    assert actual == expected
+    assert result["handle"] and result["open_handle"]
+    assert all(size <= R.NOTE_PART_BYTES for _, _, size in runtime.writes)
+    assert all(row["separator"] == "" for row in runtime.appends)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("prefix", ["🧾 Pre-screen evidence · S1 · blind", "🔓 Pre-screen", "🔬 Pre-screen"])
+def test_same_run_nonprefix_prescreen_body_remains_a_publication_error(tmp_path, monkeypatch, prefix):
+    state, run_id, _ = staged_publication(tmp_path, monkeypatch, "small output")
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    R.build_prescreen(state, runtime, run_id=run_id)
+    handle = next(handle for handle, name in runtime.names.items() if name.startswith(prefix))
+    runtime.notes[handle] += "A conflicting edit"
+    before = copy.deepcopy(runtime.notes)
+    with pytest.raises(RuntimeError, match="publication conflict"):
+        R.build_prescreen(state, runtime, run_id=run_id)
+    assert runtime.notes == before and len(runtime.captures) == 4
+
+
+def test_start_warns_once_for_a_runner_with_a_lane_path(tmp_path, monkeypatch, capsys):
+    work = git_repo(tmp_path)
+    runtime = RecordingRuntime(worktree=work, tmp=tmp_path)
+    runtime.notes["[ap:SPROMP]"] = runtime.notes["[ap:SPROMP]"].replace(
+        "bash scripts/run_tests.sh", "node --test transcription-pane/tests/*.test.cjs")
+    parsed_header = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    parsed_header["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.notes["[ap:SPROMP]"])
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(parsed_header, [])
+    arm(tmp_path, monkeypatch, runtime)
+    warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Warning:")]
+    assert warnings == ["Warning: series.tests.run names a path or glob; each appended selection reruns the lane: "
+                        "node --test transcription-pane/tests/*.test.cjs"]
+
+
+def test_standalone_stages_full_outputs_without_changing_relay_state(tmp_path, monkeypatch):
+    work = git_repo(tmp_path)
+    head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"],
+                          check=True, text=True, capture_output=True).stdout.strip()
+    state = records_state(work, head, head)
+    store = stage_state(tmp_path, monkeypatch, state)
+    before = (store.path.read_bytes(), store.lock_path.read_bytes())
+    output = "standalone output " + "x" * 1_100_000
+    runtime = PartsRuntime(worktree=work, tmp=tmp_path)
+    monkeypatch.setattr(runtime, "run_prescreen", lambda *args: R.known(
+        {"exit": 0, "stdout": output, "stderr": ""}))
+    args = R.parser().parse_args(["prescreen", "--series", state["series"]])
+    assert R.prescreen(args, runtime=runtime) == 0
+    assert (store.path.read_bytes(), store.lock_path.read_bytes()) == before
+    assert not runtime.started
+    evidence = next(runtime.notes[handle] for handle, name in runtime.names.items()
+                    if name.startswith("🧾 Pre-screen evidence") and "blind" in name)
+    raw = fence_value(evidence, "done_when_trace")["items"][0]["value"]["stdout"]
+    assert isinstance(raw, dict)
+    assert manifest_string(raw["manifest"]) == output
+    assert Path(raw["manifest"]["path"]).is_relative_to(Path(state["options"]["scratch"]).resolve())
+    manifest = json.loads(Path(raw["manifest"]["path"]).read_text(encoding="utf-8"))
+    assert set(manifest) == {"run_id", "paths", "base", "head", "git", "trees", "trace", "base_runs",
+                             "comparisons", "sections", "final_departures"}
+
+
+def test_summary_recovery_decides_by_run_key_before_body_comparison(tmp_path):
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    title = "🔬 Pre-screen · same title"
+    old = fenced({"pre_screen": {"blind_evidence": {"key": "prescreen/SERIES/old/blind"}}})
+    new = fenced({"pre_screen": {"blind_evidence": {"key": "prescreen/SERIES/new/blind"}}})
+    previous = runtime.capture("[ap:SERIES]", title, old)
+    fresh = R.capture_recovering(runtime, "[ap:SERIES]", title, new)
+    assert fresh != previous and runtime.notes[previous] == old
+    # A matching title and prefix without a readable key are not identity.
+    open_title = "🔓 Pre-screen · same title"
+    prefix = "## What ran\n\n"
+    orphan = runtime.capture("[ap:SERIES]", open_title, prefix)
+    intended = prefix + fenced({"pointers": {"open_evidence": {"key": "prescreen/SERIES/new/open"}}})
+    written = R.capture_recovering(runtime, "[ap:SERIES]", open_title, intended)
+    assert written != orphan and runtime.notes[orphan] == prefix

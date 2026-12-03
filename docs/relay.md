@@ -45,6 +45,8 @@ bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--hea
 `start` validates the prepared first socket, standing prompt, agents and audit
 slots before starting, then detaches one owner. Exactly one of `--audit` and
 `--round` is required. P0 and `route: frontier` require `--implementer-agent`.
+It prints one warning if `series.tests.run` already names a test path or glob:
+each appended selection then reruns that lane. The warning does not stop arming.
 `--legs` is 1–16 (16 when omitted). The ordered `--agent` list is only for step-down fallback.
 Step-up legs try their own ordered list of GPT agents; neither they nor
 auditors fall back to the step-down list.
@@ -230,9 +232,14 @@ The full authoring forms are on the operating pages above.
   labeled Phase 2, after the blind-test commit. The open companion holds the
   gate at the cap with every held cause, what ran, the final departures — one
   row per leg, from its final own addendum — and process and effort, with
-  pointers. Their complete blind and open evidence is in the evidence dock;
-  neither summary holds bulk children, and reading the blind note whole
-  delivers no open material.
+  pointers. Their blind and open evidence is in the evidence dock. Raw
+  stdout/stderr channels up to 18,000 characters stay exact; larger channels
+  carry the exact first 20 lines up to 1,000 characters and last 150 lines up
+  to 4,000 characters, with original line/character/UTF-8 byte counts, sha256
+  and an absolute staged-manifest path plus JSON key path to the complete
+  string. No reader is capped. Neither summary holds bulk children, and
+  reading the blind note whole delivers no open material. Evaluation evidence
+  and the summaries' own closing-excerpt rule are unchanged.
 
 ```yaml
 paths:
@@ -245,7 +252,8 @@ Each run gets a fresh directory. Both worktrees start detached at the pinned
 head. The blind tree restores changed test files to base bytes and removes
 added tests; a local, never-pushed commit gives the finder a clean Phase 1
 start. `source.diff` excludes test paths. The standalone command reads a state
-snapshot, writes no state and starts no seat, including beside a live owner.
+snapshot, writes no relay state and starts no seat, including beside a live
+owner. A compact standalone run also stages its complete manifest in scratch.
 It prints both summary handles (blind and open in a compact series) and the
 paths. For a close short — a stopped series that will not resume — pass the
 branch's current head explicitly: `relay prescreen --series "[ap:SERIES]"
@@ -300,7 +308,12 @@ key and exact staged body is adopted, never duplicated or overwritten (a
 same-key different body is a reported publication error). An owner close
 journals one pending pre-screen run id and stages the run's complete command
 results before publication, so a recovery reuses them instead of re-executing
-the trace.
+the trace. Compact pre-screen evidence and summaries larger than one write
+are captured in parts with no separator. Recovery completes an exact prefix
+in the same node when its run key matches; a same-run non-prefix is a
+publication error. A summary without a readable run key is left untouched:
+publication prints its handle in a warning and creates a fresh summary. Titles
+alone never identify a run.
 
 State, its lock and its journal live under the relay state root
 (`~/.local/state/opencode-companion/relay/`), not under `--scratch`. Under
@@ -309,6 +322,8 @@ pre-screen worktrees and their staged runs. The Workflowy evidence dock is
 durable record, never scratch: it leaves only by the program's archive
 procedure. Keep every pre-screen directory and both worktrees until the
 applicable verdict is recorded (a lumped pair's included), and a continuing
-publication recovery keeps its staged manifest until its publication
-completes; their owner then removes them under DEVELOPMENT ARTIFACTS. The
-relay never deletes them.
+publication recovery keeps its staged manifest. The complete compact
+pre-screen manifest stays in the series' scratch until that scratch is
+released at the program's seal, because published excerpts point into it.
+Their owner removes released scratch under DEVELOPMENT ARTIFACTS; the relay
+never deletes it.
