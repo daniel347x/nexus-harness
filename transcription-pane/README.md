@@ -4640,7 +4640,8 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
 Read-only: nothing in it changes a ruling.
 - **From the conversation:** a Desk message is a compact sender line and one line per ruling, with its title, program
-  and **View ↗**. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
+  and **View ↗**. Its cobalt-blue to burnt-orange background and orange edge distinguish it from an ordinary green user
+  message; Starred uses the same palette. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
   exact ruling alone in this sheet, highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
   anywhere in the conversation, including a Manager reply, opens it too. A direct link clears incompatible filters
   and reads only that ruling's dated file, never the whole history; it never changes the conversation, draft or Send target. The Manager

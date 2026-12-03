@@ -36,6 +36,7 @@
 
   /* conversation turns, most to least prominent */
   --you-accent:#3fcf7a; --you-bg:rgba(63,207,122,.11); --you-border:rgba(63,207,122,.55); --you-label:#7ee2a6;
+  --desk-bg:linear-gradient(105deg,#193653,#27334a 54%,#57331f); --desk-accent:#f59b52; --desk-border:#527eac; --desk-label:#ffc28d;
   --final-accent:#ff6b61; --final-bg:rgba(255,107,97,.085); --final-border:rgba(255,107,97,.5); --final-label:#ff9a92;
   --mid-accent:rgba(230,150,90,.55); --mid-bg:#21181d; --mid-label:#d9a27c;
   --label-quiet:.62; /* always-on headers of tool/thinking turns, a little faded into the background */
@@ -1124,6 +1125,11 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 
 /* 1 · your own messages: strong green */
 .history-event.turn-user { background:var(--you-bg); border-left:4px solid var(--you-accent); box-shadow:inset 0 0 0 1px var(--you-border); border-radius:0 6px 6px 0; margin-top:14px; }
+/* Cobalt and burnt orange: the Desk parser's presentation marker, never a row fact or read mark. */
+.history-event.turn-user:has(> .event-prose[data-rendering="desk"]), #history-rounds-list [data-desk="true"] {
+  --you-bg:var(--desk-bg); --you-accent:var(--desk-accent); --you-border:var(--desk-border); --you-label:var(--desk-label);
+}
+:is(#item-stars,#stars-pane) .opc-stars-item[data-desk="true"] { background:var(--desk-bg); border-left-color:var(--desk-accent); }
 .turn-user .event-role { color:var(--you-label); }
 /* 2 · final answers: red */
 .history-event.turn-final { background:var(--message-bg,var(--final-bg)); border-left:4px solid var(--message-accent,var(--final-accent)); box-shadow:inset 0 0 0 1px var(--message-border,var(--final-border)); border-radius:0 6px 6px 0; padding-left:9px; }

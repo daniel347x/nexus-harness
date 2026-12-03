@@ -1,6 +1,7 @@
 :root { color-scheme: dark; font: 16px/1.45 system-ui, -apple-system, sans-serif; background: #151922; color: #e4e8ef;
   /* The desktop Claude viewer's theme (sessions.css), copied exactly: conversation turns, tools, thinking, running. */
   --you-accent: #3fcf7a; --you-bg: rgba(63,207,122,.11); --you-border: rgba(63,207,122,.55); --you-label: #7ee2a6;
+  --desk-bg: linear-gradient(105deg,#193653,#27334a 54%,#57331f); --desk-accent: #f59b52; --desk-border: #527eac; --desk-label: #ffc28d;
   --final-accent: #ff6b61; --final-bg: rgba(255,107,97,.085); --final-border: rgba(255,107,97,.5); --final-label: #ff9a92;
   --mid-accent: rgba(230,150,90,.55); --mid-bg: #21181d; --mid-label: #d9a27c;
   --tool-accent: rgba(120,165,235,.4); --tool-bg: #1d2431; --tool-title: #a9c4ec; --tool-preview: #b9c1cd;
@@ -230,6 +231,11 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 #m-conversation, .m-row :is(pre,table,.m-diff) { touch-action: manipulation; }
 .m-user, .m-final, .m-mid { padding: 5px 10px 7px; border-left: 4px solid; border-radius: 0 8px 8px 0; }
 .m-user { margin-top: 14px; background: var(--you-bg); border-left-color: var(--you-accent); box-shadow: inset 0 0 0 1px var(--you-border); }
+/* The same Desk presentation as the desktop; the unread round ring remains its existing red. */
+.m-user:has(> .m-prose[data-rendering="desk"]), #m-rounds-list [data-desk="true"] {
+  --you-bg: var(--desk-bg); --you-accent: var(--desk-accent); --you-border: var(--desk-border); --you-label: var(--desk-label);
+}
+:is(#m-stars,#m-starred) .opc-stars-item[data-desk="true"] { background: var(--desk-bg); border-left-color: var(--desk-accent); }
 .m-final { background: var(--message-bg, var(--final-bg)); border-left-color: var(--message-accent, var(--final-accent)); box-shadow: inset 0 0 0 1px var(--message-border, var(--final-border)); }
 .m-mid { background: var(--message-bg, var(--mid-bg)); border-left-width: 3px; border-left-color: var(--message-accent, var(--mid-accent)); }
 /* Existing marks, projected by paintRead; same palette as sessions.css. Read stays saturated and active.

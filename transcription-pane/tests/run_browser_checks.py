@@ -94,6 +94,7 @@ SUITES += ('desk-history',)
 SUITES += ('desk-conversation',)
 SUITES += ('desk-one',)
 SUITES += ('desk-window',)
+SUITES += ('desk-surfaces',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')

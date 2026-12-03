@@ -18,6 +18,9 @@
   'use strict';
   const ROUTE = '/api/item-stars', NOTE_LINE = 'opc-item-note';
   const tagging = () => globalThis.opcItemTags || null;
+  // The saved excerpt keeps the message's start verbatim, including its Desk stamp. Reuse the conversation parser.
+  const deskEntries = entry => entry?.kind !== 'call' && entry?.role === 'user' ?
+    globalThis.opcMessageMarkdown?.deskMessageEntries?.(entry.excerpt || '') || [] : [];
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set();
   const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
@@ -1379,12 +1382,19 @@
     };
     return row;
   }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.paintListRow,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Patches one keyed Starred row while retaining its heading menus reader and note nodes. A user message recognized by the existing Desk-stamp parser gains data-desk for the shared cobalt and burnt-orange presentation; ordinary rows and saved source stay unchanged. Tags notes reading and action state still come from their existing owners.,
+  // ]
   function paintListRow(row, entry, noted) {
     const {key, owner, li, head, line, excerpt, where, el} = row, doc = li.ownerDocument;
     const off = (noted || owner.gone.has(key)) && !isStarred(key), opened = owner.open.has(key);
     const note = noteOf(key, entry.note), pending = noteStatus(key);
     const flag = (name, on) => { if (on) attrOf(li, 'data-' + name, on); else li.removeAttribute('data-' + name); };
     flag('unstarred', off && 'true'); flag('noted', noted && 'true'); flag('open', opened && 'true'); flag('note-pending', pending);
+    flag('desk', deskEntries(entry).length && 'true');
     attrOf(li, 'data-kind', entry.kind || 'message');
     attrOf(head, 'aria-expanded', String(opened));
     attrOf(head, 'title', opened ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons');

@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>Desk presentation on desktop and phone surfaces</title>
+<style>body{background:#111;color:#eee}iframe{display:block;border:0;margin:8px}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], evidence = [];
+  const check = (name, passed) => { checks.push({name, passed: !!passed}); if (!passed) throw Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, what) => { for (let i = 0; i < 600; i++) { if (fn()) return; await sleep(5); } throw Error(what); };
+  try {
+    const names = ['sessions.css', 'm.css', 'message-markdown.js', 'manager-order.js', 'marks.js', 'item-stars.js'];
+    const files = Object.fromEntries(await Promise.all(names.map(async name => [name, await (await fetch('../static/' + name)).text()])));
+    const source = 'Desk-045 writes: [desk:DR-20261203-001]\nTitle: Keep the current plan\nProgram: [ap:ABC123]\nOutcome: settled\nState: active\nRuling:\nKeep it.\n[/desk:DR-20261203-001]';
+    for (const phone of [false, true]) {
+      const frame = document.createElement('iframe'); frame.style.width = (phone ? 390 : 900) + 'px'; frame.style.height = '900px'; document.body.append(frame);
+      await new Promise(resolve => { frame.onload = resolve; frame.srcdoc = '<!doctype html><meta charset="utf-8"><body><div id="conversation"></div><section id="' +
+        (phone ? 'm-starred' : 'stars-pane') + '" style="height:600px;display:flex"><div id="host" style="display:flex;flex:1;min-width:0"></div></section></body>'; });
+      const w = frame.contentWindow, d = w.document, label = phone ? 'phone' : 'desktop';
+      const style = d.createElement('style'); style.textContent = files[phone ? 'm.css' : 'sessions.css']; d.head.append(style);
+      const mem = new Map(); Object.defineProperty(w, 'localStorage', {value: {getItem: key => mem.get(key) || null, setItem: (key, value) => mem.set(key, value)}});
+      const deskKey = 'item:opencode:ses_fixture256@desk', ordinaryKey = 'item:opencode:ses_fixture256@ordinary';
+      const entry = text => ({kind: 'message', role: 'user', session: 'opencode:ses_fixture256', excerpt: text,
+        availability: 'full', label: {role: 'Manager', title: 'Manager-Session-256'}, time: 1800000000, pinned_at: 1800000000, starred: true});
+      const entries = {[deskKey]: entry(source), [ordinaryKey]: entry('An ordinary user message.')}, requests = [];
+      w.fetch = async (url, init = {}) => { requests.push({url: String(url), method: init.method || 'GET'});
+        return new w.Response(JSON.stringify({schemaVersion: 1, kind: 'item-favorites', revision: '1', entries, retainedNoted: {}, retainedNotes: {}}), {status: 200}); };
+      for (const name of ['message-markdown.js', 'manager-order.js', 'marks.js', 'item-stars.js']) { const script = d.createElement('script'); script.textContent = files[name]; d.body.append(script); }
+      const conversation = d.getElementById('conversation'), row = text => {
+        const node = d.createElement('article'); node.className = phone ? 'm-row m-user' : 'history-event turn-user';
+        const body = d.createElement('div'); body.className = phone ? 'm-prose' : 'event-prose'; node.append(body); conversation.append(node);
+        w.opcMessageMarkdown.render(body, text, true, {desk: true}); return {node, body};
+      };
+      const desk = row(source), ordinary = row('An ordinary user message.'), quoted = row('I read DR-20261203-001.');
+      const paint = node => w.getComputedStyle(node);
+      check(label + ' Desk message uses cobalt and burnt orange, not user green', paint(desk.node).backgroundImage.includes('linear-gradient') &&
+        paint(desk.node).borderLeftColor === 'rgb(245, 155, 82)' && paint(ordinary.node).backgroundImage === 'none');
+      check(label + ' incidental DR ids stay ordinary user messages', paint(quoted.node).backgroundImage === 'none');
+      check(label + ' exact source and compact View link are unchanged', desk.body._messageSource === source && desk.body.querySelector('.opc-desk-view').textContent === 'View ↗');
+      w.opcItemStars.openList({host: d.getElementById('host'), scope: 'all', here: () => ({session: 'opencode:ses_fixture256'}), show() {}});
+      await until(() => d.querySelectorAll('.opc-stars-item').length === 2, 'Starred rows did not mount');
+      const starred = [...d.querySelectorAll('.opc-stars-item')].find(node => node.dataset.key === deskKey);
+      check(label + ' Starred recognizes the same stamp parser and shares the palette', starred.dataset.desk === 'true' &&
+        paint(starred).backgroundImage === paint(desk.node).backgroundImage && paint(starred).borderLeftColor === 'rgb(245, 155, 82)');
+      check(label + ' presentation makes no write', requests.every(request => request.method === 'GET'));
+      evidence.push({host: label, background: paint(desk.node).backgroundImage, edge: paint(desk.node).borderLeftColor, requests});
+    }
+  } catch (error) { checks.push({name: String(error.stack || error), passed: false}); }
+  const result = {passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks, evidence};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2); document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>
