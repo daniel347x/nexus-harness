@@ -158,6 +158,8 @@ CDP_OBSERVER_MS['view-tags'] = 90000
 CDP_OBSERVER_MS['u08-chain-focus'] = 90000
 # Item-stars runs its full phone/desktop sequence with native focus/visibility; this is collection room, not a product timeout.
 CDP_OBSERVER_MS['item-stars'] = 90000
+# Complete phone Manager run measured at about 26 s; allow collection room, not a product timeout.
+CDP_OBSERVER_MS['phone-manager'] = 90000
 # The Starred hide witness runs three desktop hide/show and three phone leave/return cycles over a few hundred folded
 # notes; on a regression such as the removed capture the hide handler alone can take tens of seconds. Collection room
 # so the failing witness trail lands in the receipt; never a pass threshold.

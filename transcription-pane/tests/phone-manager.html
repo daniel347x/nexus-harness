@@ -1998,7 +1998,7 @@
     check('reload rebinds same execution but queries unresolved old UUID/generation only',api.state.target.executionId===A.executionId&&api.state.target.generation===2&&
       phoneFixture.posts.length===postCount&&box.value==='Restore this exact box.'&&phoneFixture.requests.some(([u])=>u.includes('messageUuid='+old.messageUuid)&&u.includes('generation=1')));
     await api.send();check('old-generation unresolved intent holds same Manager new Send; the reload restored the lock',phoneFixture.posts.length===postCount&&el('send').disabled);
-    check('unreadable journal is selectable raw text set aside, not a global Send hold',el('unreadable').querySelector('textarea')?.value==='{unreadable phone record');
+    check('unreadable journal is selectable raw text set aside, not a global Send hold',el('unreadable').querySelector('.m-record-raw')?.value==='{unreadable phone record');
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('exact old receipt may clear identical restored same-Manager draft without resend, and unlocks Send',box.value===''&&phoneFixture.posts.length===postCount&&!el('send').disabled);
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);
