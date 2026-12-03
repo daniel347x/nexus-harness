@@ -2,13 +2,16 @@
 import asyncio
 import copy
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import conductor_bookkeeping as B
 from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted
 from test_conductor_bookkeeping_forms import QUICK, dispatch, fenced, page, run_block
+from test_conductor_bookkeeping_history import accept, consolidation, node, result
 
 
 def episode(target="cc-worker", generation="call-1", *, kind="seat"):
@@ -551,3 +554,244 @@ def test_inventory_still_refuses_terrain_the_daemon_reports_truncated():
 
     with pytest.raises(InventoryIncomplete, match="children_status='truncated_by_max_nodes'"):
         asyncio.run(B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
+
+
+# --- WorkOrder WO-3: the production inventory includes earlier-record Docks. ---
+
+def earlier_reply(rows):
+    """One complete nested scry body for a fixture tree whose root is rows[0]."""
+    def raw(row):
+        parent = row.get("parent_id", row.get("parent"))
+        return {"id": row["id"], "name": row.get("name"), "note": row["note"],
+                "parent_id": parent, "children_status": "complete",
+                "children": [raw(other) for other in rows
+                             if other.get("parent_id", other.get("parent")) == row["id"]]}
+    root = raw(rows[0])
+    return {"root": root, "children": root["children"], "node_count": len(rows),
+            "export_root_children_status": "complete"}
+
+
+def earlier_runtime(live, docks, *, dock_reply=None, record=None, json_strings=False):
+    """The production BookkeepingRuntime over controlled owner replies."""
+    from types import SimpleNamespace
+
+    async def call(family, verb, params, **kwargs):
+        if record is not None:
+            record.append((family, verb, copy.deepcopy(params)))
+        if (family, verb) == ("node", "scry"):
+            target = params["root_handle"]
+            rows = live if target == "[ap:PROG]" else docks[target]
+            reply = earlier_reply(rows)
+            return json.dumps(reply) if json_strings else reply
+        if (family, verb) == ("anchor", "dock.peek"):
+            return dock_reply
+        raise AssertionError(f"Unexpected owner call: {family}.{verb}")
+
+    return B.BookkeepingRuntime(SimpleNamespace(call=call))
+
+
+def closed_earlier_unit(dock, unit, leaf, *, exit_handle=None, final_id="[ap:FINAL]"):
+    """A dock holding one closed unit whose accepted SELECT FINAL reads its leaf."""
+    exit_handle = exit_handle or f"[ap:EXIT{leaf[5:-1]}]"
+    return [node(dock, "Cost plan · earlier record"),
+            node(unit, "📁 Unit 0", dock),
+            result(leaf, unit),
+            node(exit_handle, "⚖️ DECISION · unit CERTIFIED", unit),
+            node(final_id, "⚖️ CONSOLIDATION · accepted · FINAL · SELECT", unit,
+                 {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+                  "status": "accepted", "covers": {"scope": unit, "absorbs": [], "rows": [leaf, exit_handle]},
+                  "sources": [leaf], "evidence": [exit_handle],
+                  "reads": [{"ap": leaf, "how": "note"}],
+                  "accepted": {"by": "C", "decision": "[ap:AFINAL]", "cites": "none"}})]
+
+
+def test_inventory_includes_root_note_earlier_record():
+    # The owner's reply seam: JSON strings, exactly what the real client answers.
+    live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")},
+                              json_strings=True)
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert tree["earlier_records"] == ["[ap:EARLY]"]
+    assert [row["id"] for row in tree["nodes"] if row.get("earlier_record")] == [
+        "[ap:EARLY]", "[ap:PAST]", "[ap:R1]", "[ap:EXIT1]", "[ap:FINAL]"]
+    derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert derived["history_status"] == "valid", derived["diagnostics"]
+    assert {"ap": "[ap:R1]", "how": "note"} in derived["inputs"]
+
+
+def test_inventory_includes_ledger_earlier_record(monkeypatch, tmp_path):
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                  "dock": "[ap:EARLY]"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert tree["earlier_records"] == ["[ap:EARLY]"]
+    derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert derived["history_status"] == "valid", derived["diagnostics"]
+    assert {"ap": "[ap:R1]", "how": "note"} in derived["inputs"]
+
+
+def test_live_prefix_absorbs_a_moved_prefix(monkeypatch, tmp_path):
+    """A live accepted PREFIX absorbs a PREFIX an archive cut moved into the
+    program's earlier-record Dock, so the derivation stays valid."""
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                  "dock": "[ap:EARLY]"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    live = [node("[ap:PROG]", "PROGRAM"),
+            result("[ap:R2]", "[ap:PROG]"),
+            consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+            accept("[ap:P2]", "[ap:PROG]"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    moved = node("[ap:P1]", "⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE", "[ap:EARLY]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2,
+                  "status": "accepted", "covers": {"scope": "[ap:PROG]", "absorbs": [], "rows": ["[ap:R1]"]},
+                  "sources": ["[ap:R1]"], "evidence": ["[ap:R1]"],
+                  "accepted": {"by": "C", "decision": "[ap:AP1]", "cites": "none"}})
+    accepted = node("[ap:AP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:EARLY]",
+                    {"on": "[ap:P1]", "target": {"ap": "[ap:P1]", "version": "rev 2"}})
+    earlier = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+               result("[ap:R1]", "[ap:EARLY]"),
+               moved,
+               accepted]
+    runtime = earlier_runtime(live, {"[ap:EARLY]": earlier})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert derived["history_status"] == "valid", derived["diagnostics"]
+
+
+def test_earlier_records_order_by_cut(monkeypatch, tmp_path):
+    """Discovery across all three sources is reordered into cut chronology:
+    ledger -306, root-note -162 and a hand-made Dock whose line says -036, and
+    the sibling pair -301 / -301 · 2026-12-01. The older FINAL's leaf leads the
+    derived core."""
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                  "dock": "[ap:LATE]"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    live = [node("[ap:PROG]", "Cost plan",
+                 note="Earlier record, cut at -036: [ap:HAND]\nEarlier record, cut at -162: [ap:MID]\n",
+                 parent_id="11111111-1111-4111-8111-111111111111"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    older = closed_earlier_unit("[ap:HAND]", "[ap:PASTH]", "[ap:ROLD]", final_id="[ap:FINALOLD]")
+    older[0] = node("[ap:HAND]", "Cost plan · earlier record")
+    newer = closed_earlier_unit("[ap:LATE]", "[ap:PASTL]", "[ap:RNEW]", final_id="[ap:FINALNEW]")
+    newer[0] = node("[ap:LATE]", "Cost plan · earlier record, cut at -306")
+    mid = [node("[ap:MID]", "Cost plan · earlier record, cut at -162")]
+    s1 = [node("[ap:S1]", "Cost plan · earlier record, cut at -301", note="Cut from [ap:PROG].")]
+    s2 = [node("[ap:S2]", "Cost plan · earlier record, cut at -301 · 2026-12-01", note="Cut from [ap:PROG].")]
+    docks = {"[ap:HAND]": older, "[ap:MID]": mid, "[ap:LATE]": newer, "[ap:S1]": s1, "[ap:S2]": s2}
+    runtime = earlier_runtime(live, docks,
+                              dock_reply={"rows": [
+                                  {"uuid": handle,
+                                   "title": name,
+                                   "note": "Cut from [ap:PROG]."}
+                                  for handle, name in (
+                                      ("[ap:HAND]", "[ap:HAND] Cost plan · earlier record"),
+                                      ("[ap:MID]", "[ap:MID] Cost plan · earlier record, cut at -162"),
+                                      ("[ap:LATE]", "[ap:LATE] Cost plan · earlier record, cut at -306"),
+                                      ("[ap:S1]", "[ap:S1] Cost plan · earlier record, cut at -301"),
+                                      ("[ap:S2]", "[ap:S2] Cost plan · earlier record, cut at -301 · 2026-12-01"))]},
+                              )
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert tree["earlier_records"] == ["[ap:HAND]", "[ap:MID]", "[ap:S1]", "[ap:S2]", "[ap:LATE]"]
+    derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert derived["history_status"] == "valid", derived["diagnostics"]
+    assert [i["ap"] for i in derived["inputs"]][:2] == ["[ap:ROLD]", "[ap:RNEW]"]
+
+
+def test_unnumbered_earlier_record_fallback(monkeypatch, tmp_path):
+    """Compatibility fallback, not an age: a hand-made Dock whose title and line
+    both lack a number is kept, placed before every numbered Dock, in the
+    owner's discovery order. No ordinal is invented."""
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                  "dock": "[ap:NUM]"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    live = [node("[ap:PROG]", "Cost plan",
+                 note="Earlier record: [ap:FIRST]\nEarlier record: [ap:SECOND]\n"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    first = [node("[ap:FIRST]", "Cost plan · earlier record"),
+             node("[ap:FIRSTROW]", "A kept row", "[ap:FIRST]")]
+    second = [node("[ap:SECOND]", "Cost plan · earlier record")]
+    numbered = [node("[ap:NUM]", "Cost plan · earlier record, cut at -010")]
+    runtime = earlier_runtime(live, {"[ap:FIRST]": first, "[ap:SECOND]": second, "[ap:NUM]": numbered})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert tree["earlier_records"] == ["[ap:FIRST]", "[ap:SECOND]", "[ap:NUM]"]
+    assert any(row["id"] == "[ap:FIRSTROW]" and row["earlier_record"]["dock"] == "[ap:FIRST]"
+               for row in tree["nodes"])
+
+
+def test_unreadable_named_earlier_record_fails_preflight(monkeypatch, tmp_path):
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                  "dock": "[ap:GONE]"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    live = [node("[ap:PROG]", "PROGRAM"), node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+
+    async def call(family, verb, params, **kwargs):
+        assert (family, verb) == ("node", "scry") and params["root_handle"] == "[ap:PROG]"
+        return earlier_reply(live)
+
+    notes = {"[ap:PAGE]": ("[ap:PAGE] Conductor return · return-17", page()),
+             "[ap:PROG]": ("[ap:PROG] Cost plan", "The root note.")}
+
+    async def read_note(handle):
+        return notes[handle]
+
+    runtime = B.BookkeepingRuntime(SimpleNamespace(call=call, read_note=read_note))
+    with pytest.raises(B.BookkeepingError) as error:
+        asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+    assert error.value.code == "inventory_unreadable" and "[ap:GONE]" in str(error.value)
+
+
+def test_absent_ledger_proceeds_quietly(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "absent" / "cuts.jsonl"))
+    live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    assert tree["earlier_records"] == ["[ap:EARLY]"]
+    assert capsys.readouterr().err == ""
+
+
+def test_unreadable_ledger_note_is_printed(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path))  # a directory cannot be read
+    live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    captured = capsys.readouterr()
+    assert "cut ledger could not be read" in captured.err
+    assert tree["earlier_records"] == ["[ap:EARLY]"]
+    assert any(row["id"] == "[ap:R1]" for row in tree["nodes"])
+
+
+def test_plain_parent_sibling_note_is_printed(monkeypatch, tmp_path, capsys):
+    """A program root under a plain (non-Dock) parent is a supported layout:
+    the refused sibling listing prints its note and never refuses the plan."""
+    live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n",
+                 parent_id="11111111-1111-4111-8111-111111111111"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    refusal = {"success": False, "operation": "anchor.dock.peek",
+               "error": {"code": "operation_failed",
+                          "message": "RuntimeError: Node 11111111-1111-4111-8111-111111111111 is not an Anchor Dock."}}
+    runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")},
+                              dock_reply=refusal)
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    captured = capsys.readouterr()
+    assert "siblings could not be listed" in captured.err
+    assert tree["earlier_records"] == ["[ap:EARLY]"]
+    derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert derived["history_status"] == "valid", derived["diagnostics"]
+
+

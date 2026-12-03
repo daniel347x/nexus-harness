@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import tempfile
 import uuid
 from collections import defaultdict
@@ -4248,6 +4249,49 @@ def _send_evidence(target, socket, *, before=None):
     return None
 
 
+_CUT_TITLE = re.compile(r"· earlier record, cut at -(\d+)(?: · (\d{4}-\d{2}-\d{2})(?: (\d{6})Z)?)?\s*$")
+_ORDINAL_LINE = re.compile(r"^\W*earlier record\b", re.I)
+
+
+def _earlier_record_key(record, root_note):
+    """The cut-chronology key of one discovered earlier-record Dock: (numbered,
+    NNN, date, time) from the cut owner's title suffix, else from the first
+    `cut at -NNN` on the root-note line that names it, else the unnumbered
+    fallback (not an age)."""
+    match = _CUT_TITLE.search(record.get("title") or "")
+    if match:
+        return (1, int(match[1]), match[2] or "", match[3] or "")
+    identifiers = {str(record.get("handle") or ""), str(record.get("dock") or ""),
+                   str(record.get("dock") or "")[:8]} - {""}
+    for line in (root_note or "").splitlines():
+        if not _ORDINAL_LINE.match(line):
+            continue
+        number = re.search(r"cut at -(\d+)", line)
+        if not number:
+            continue
+        from oc_view_story import _references
+        if identifiers & set(_references(line)):
+            return (1, int(number[1]), "", "")
+    return (0, 0, "", "")
+
+
+def _earlier_record_order(records, root_note):
+    """One stable oldest-first order for the discovered earlier-record Docks.
+
+    The discovery owner's order (cut ledger, root note, siblings) is not
+    chronology. Numbered records are keyed by the cut owner's title suffix
+    (`· earlier record, cut at -NNN`, then the date, then the time, added only
+    when the plainer name was taken), so the key follows cut order; a
+    hand-made record with a plain title takes its NNN from the root-note line
+    that names it. A record with no ordinal in either place falls back, for
+    compatibility only, before every numbered record — that place is not an
+    established age, and no metadata proves an unnumbered Dock older. The
+    owner's own discovery order breaks every remaining tie."""
+    decorated = sorted(range(len(records)),
+                       key=lambda index: _earlier_record_key(records[index], root_note))
+    return [records[index] for index in decorated]
+
+
 # @beacon[
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
@@ -4262,8 +4306,14 @@ class BookkeepingRuntime:
         self.launcher = str(Path(__file__).with_name("oc.sh"))
 
     async def inventory(self, program):
-        """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and surface daemon refusals before projection."""
+        """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and
+        surface daemon refusals before projection. The program's earlier-record Docks are
+        discovered through the existing oc_view_story owner (cut ledger, root-note lines,
+        siblings), read archive-inclusively, and returned oldest first with their rows.
+        A named Dock that cannot be read is a named preflight failure; a discovery
+        source that cannot be read prints its note to standard error, never a refusal."""
         from oc_archive_inventory import inventory_from_scry
+        from oc_view_story import _earlier_records
         value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
                                                         "include_archives": True, "size_limit": 0}))
         if value.get("success") is False or value.get("error"):
@@ -4272,7 +4322,22 @@ class BookkeepingRuntime:
             message = (error.get("message") or str(error)) if isinstance(error, dict) else str(error)
             raise BookkeepingError(f"Workflowy node.scry failed for {program} ({code}): {message}", code=code)
         terrain = inventory_from_scry(value)
-        return {"root": terrain["root"]["id"], "nodes": terrain["rows"]}
+        root_row = terrain["root"]
+        rows, records, notes, missing = await _earlier_records(self.wf, root_row, {row["id"] for row in terrain["rows"]})
+        for note in notes:
+            print(note, file=sys.stderr)
+        if missing:
+            first = missing[0]
+            raise BookkeepingError(
+                f"The earlier-record Dock {first.get('handle') or first.get('dock')} could not be read: {first.get('reason')}",
+                code="inventory_unreadable")
+        ordered = _earlier_record_order(records, root_row.get("note") or "")
+        by_dock = defaultdict(list)
+        for row in rows:
+            by_dock[row["earlier_record"]["dock"]].append(row)
+        return {"root": root_row["id"],
+                "nodes": [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))],
+                "earlier_records": [record["handle"] for record in ordered]}
 
     async def children(self, parent):
         tree = await self.inventory(parent)

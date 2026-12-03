@@ -51,9 +51,13 @@ adapter. The receipt retains raw child exits and text. A native wait's `2` or
 `5` is not a successful completion.
 
 Both commands read the complete archive-inclusive cached inventory before
-planning. If Workflowy refuses `node.scry`, preflight reports the daemon's error
-code and message, not a missing inventory root. A refusal during initial
-preflight makes no bookkeeping write or launch.
+planning. The inventory includes the program's earlier-record Docks, discovered
+through the existing links and read archive-inclusively, oldest first; an
+earlier-record Dock that is named but cannot be read is a preflight failure,
+and a discovery source that cannot be read is reported on standard error
+without stopping the plan. If Workflowy refuses `node.scry`, preflight reports
+the daemon's error code and message, not a missing inventory root. A refusal
+during initial preflight makes no bookkeeping write or launch.
 
 ## The return page and HOME
 
