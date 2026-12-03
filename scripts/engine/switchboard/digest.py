@@ -14,7 +14,12 @@ What a caller learns:
   ``stamp`` (the message's send stamp, ``oc_steer``'s): when its cause is a Manager's word (manager · dan · relay ·
   unknown, §23.1), the program's armed commitments are suspended before the send and the line saying so rides on that
   very message (queued like any line: a send that fails leaves it for the next message).
-- ``Digest(store, meta)``: the same on a given store (the keeper's hook is ``Digest(...).attach``).
+- ``Digest(store, meta)``: the same on a given store (the keeper's hook is ``Digest(...).attach``), and ``attach``'s two
+  halves, the owner contract [ap:YTGG90] §6.7 names for its formatting and its taken mark, for an engine caller that
+  keeps exactly what rode a message: ``prepare(session, message, *, program=None) → {"message", "digest_ids"}`` (the
+  message with the lines ``attach`` would put inside it, and exactly their ids; none: the message unchanged and no
+  ids) and ``take(digest_ids, state, key)`` (exactly those ids taken under the message's key, only on a ``delivered``
+  or ``pending`` receipt). ``Switchboard._wake(…, prepared=)`` sends such a message without attaching again.
 
 What it hides: ``sb_digest``, the header and the 20-line cap (the rest summed with the command that lists them), the
 insertion before the label grammar's tail (``oc_steer.LABEL_TAIL``), and which program a session is the Conductor of
@@ -95,7 +100,7 @@ def _nothing(state, key=None) -> int:
 #   id=engine-sb@Digest,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The digest (spec VXED27 §17, P16): attach(session, message, program=None) puts the program's queued Switchboard lines (and a held landing under While nobody was here:) inside the next message to its current Conductor, before the label's tail, and returns (message, taken); taken(state, key) marks them taken under that message's key only on a delivered or pending receipt (a refused send leaves them queued). The Door's injected hook (R1: the Door never imports the Switchboard), oc_steer.run and the ignitions call it.,
+#   comment=The digest (spec VXED27 §17, P16): attach(session, message, program=None) puts the program's queued Switchboard lines (and a held landing under While nobody was here:) inside the next message to its current Conductor, before the label's tail, and returns (message, taken); taken(state, key) marks them taken under that message's key only on a delivered or pending receipt (a refused send leaves them queued). The Door's injected hook (R1: the Door never imports the Switchboard), oc_steer.run and the ignitions call it. attach is its two halves, the owner contract YTGG90 §6.7 names for the formatting and the taken mark: prepare(session, message, program=None) returns the message and exactly the digest_ids inside it, and take(digest_ids, state, key) takes exactly those on delivered or pending; Switchboard._wake(prepared=) sends a prepared message without attaching again.,
 # ]
 class Digest:
     """The digest on one store; ``meta`` answers which program a session is the current Conductor of."""
@@ -107,27 +112,42 @@ class Digest:
     def attach(self, session: str, message: str, *, program: str | None = None, stamp=None):
         if stamp is not None:
             self._suspend(session, program, stamp)
-        rows = queued(self.store)
-        if not rows:
+        prepared = self.prepare(session, message, program=program)
+        ids = prepared["digest_ids"]
+        if not ids:
             return message, _nothing
+
+        def taken(state, key=None) -> int:
+            return self.take(ids, state, key or session)
+        return prepared["message"], taken
+
+    def prepare(self, session: str, message: str, *, program: str | None = None) -> dict:
+        """The snapshot half (contract [ap:YTGG90] §6.7): ``{"message": message with the program's queued lines inside
+        it, before its label's tail, "digest_ids": exactly those lines' ids}``. The program is the one named, else the
+        one ``session`` is the current Conductor of; nothing queued for it: the message unchanged and no ids. Nothing
+        is marked: ``take`` does that once the message's receipt is known."""
+        rows = queued(self.store)
         programs = list(dict.fromkeys(r["program"] for r in rows))
         if program is not None:
             target = f"[ap:{_core(program)}]" if _core(program) in {_core(p) for p in programs} else None
         else:
             target = next((p for p in programs if self._is_conductor(session, p)), None)
         if target is None:
-            return message, _nothing
+            return {"message": message, "digest_ids": []}
         mine = [r for r in rows if _core(r["program"]) == _core(target)]
-        ids = [r["id"] for r in mine]
+        return {"message": _insert(message, block(mine, target)), "digest_ids": [r["id"] for r in mine]}
 
-        def taken(state, key=None) -> int:
-            if state not in TAKEN_ON:
-                return 0
-            with self.store.write("sb") as tx:
-                marks = ",".join("?" * len(ids))
-                return tx.execute(f"UPDATE sb_digest SET taken_key=?, taken_at=? WHERE taken_key IS NULL AND id IN "
-                                  f"({marks})", (str(key or session), time.time(), *ids)).rowcount
-        return _insert(message, block(mine, target)), taken
+    def take(self, digest_ids, state, key) -> int:
+        """The taken half: exactly ``digest_ids`` marked taken under ``key`` (the message's) when ``state`` is
+        ``delivered`` or ``pending``; refused or unknown leaves them queued. → how many were still queued and are
+        taken now."""
+        ids = list(digest_ids or ())
+        if state not in TAKEN_ON or not ids:
+            return 0
+        with self.store.write("sb") as tx:
+            marks = ",".join("?" * len(ids))
+            return tx.execute(f"UPDATE sb_digest SET taken_key=?, taken_at=? WHERE taken_key IS NULL AND id IN "
+                              f"({marks})", (str(key), time.time(), *ids)).rowcount
 
     def _suspend(self, session: str, program: str | None, stamp) -> None:
         """§23.1 at the source: a Manager's word (by the message's own send stamp) on its way to a program's Conductor

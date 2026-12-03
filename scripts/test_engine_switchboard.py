@@ -2,7 +2,8 @@
 failing; P11 (a crash between intent and outcome settles a start by the socket's sessions, adopted and never a second,
 and a wake by its message id); P9's refusal with its cancel line, and the commitment's own start passing;
 conductor_gone with the landing held and carried into the next ignition; a digest taken only on a delivered or pending
-receipt; mirror rows and would-have records; the off switch; the mirror node."""
+receipt; the prepared wake (contract [ap:YTGG90] §6.7): its message sent as it is, never attached again, exactly its
+ids taken; mirror rows and would-have records; the off switch; the mirror node."""
 from __future__ import annotations
 
 from types import SimpleNamespace as NS
@@ -347,6 +348,106 @@ def test_the_door_carries_the_digest_through_its_hook_and_marks_it_taken():
     assert got.state == "delivered" and "a start made for you" in adapter.sent[0][1] and digest.queued(store) == []
     again = door.send(COND, "your worker landed", key="k-door", label="Switchboard")   # a retry: the same message
     assert again.state == "delivered" and len(adapter.sent) == 1
+
+
+# ------------------------------------------------------------------ the prepared wake (contract YTGG90 §6.7, QHU7PY)
+
+def test_attach_is_prepare_then_take_one_formatter_and_one_taken_mark():
+    """attach's two halves: prepare is the very message attach composes, with exactly the ids of the lines inside it,
+    and marks nothing; take marks exactly the ids it is handed, under the key, only on delivered or pending."""
+    store, meta = Store.memory(), Meta()
+    mine = [digest.add(store, P, "a start made for you", now=T0),
+            digest.add(store, P, "a landing kept for you", held=True, now=T0 + 1)]
+    theirs = digest.add(store, "[ap:OTHER1]", "another program's line", now=T0)
+    d = digest.Digest(store, meta)
+    prepared = d.prepare(COND, "your worker landed", program=P)
+    assert prepared == {"message": d.attach(COND, "your worker landed", program=P)[0], "digest_ids": mine}
+    assert digest.HEADER in prepared["message"] and digest.HELD in prepared["message"]
+    assert len(digest.queued(store)) == 3                                 # preparing marks nothing
+    assert d.prepare(COND, "hi", program="[ap:NONE01]") == {"message": "hi", "digest_ids": []}
+    assert d.take(mine, "refused", "k1") == 0 and d.take(mine, None, "k1") == 0   # refused or unknown: still queued
+    assert d.take(mine[:1], "pending", "k2") == 1                         # exactly the ids handed, no more
+    assert d.take(mine, "delivered", "k3") == 1                           # a line already taken keeps its key
+    assert d.take([], "delivered", "k4") == 0
+    assert [(r["id"], r["taken_key"]) for r in store.read("SELECT id, taken_key FROM sb_digest ORDER BY id")] == [
+        (mine[0], "k2"), (mine[1], "k3"), (theirs, None)]
+
+
+def test_a_wake_handed_a_prepared_message_sends_exactly_it_never_attaches_again_and_takes_exactly_its_ids():
+    """The owner seam [ap:QHU7PY] on U2's route child's own board (return_lanes._child_board, built without a Keeper:
+    its Door has no message hook, so _wake's is the only attach), only its native adapter the test's: the prepared
+    message is the message sent, a line queued after the preparation neither rides nor is taken, and exactly the
+    prepared ids are taken under this wake's key."""
+    import oc_steer
+    from engine.switchboard import return_lanes
+    store = Store.memory()
+    sb = return_lanes._child_board(store)
+    assert sb.seats.door.attach is None
+    adapter = Adapter()
+    sb.seats.door._adapters = {"claude": adapter}                         # the native boundary, behind its own Door
+    rode = [digest.add(store, P, "a start made for you", now=T0), digest.add(store, P, "C-0002 fired", now=T0 + 1)]
+    prepared = sb.digest.prepare(COND, "your worker landed", program=P)
+    late = digest.add(store, P, "queued after the preparation", now=T0 + 2)
+    got = sb._wake(f"conductor:{P}", "your worker landed", event=None, rule="prepared", program=P, now=T0 + 3,
+                   session=COND, prepared=prepared)
+    assert (got["state"], got["receipt"]["state"]) == ("done", "delivered")
+    assert adapter.sent == [(COND, oc_steer.compose(prepared["message"], False, None, sender="Switchboard"))]
+    assert adapter.sent[0][1].count(digest.HEADER) == 1 and "queued after the preparation" not in adapter.sent[0][1]
+    assert [(r["id"], r["taken_key"]) for r in store.read(
+        "SELECT id, taken_key FROM sb_digest WHERE taken_key IS NOT NULL ORDER BY id")] == [(i, got["key"]) for i in rode]
+    assert [r["id"] for r in digest.queued(store, P)] == [late]          # it rides the next message
+
+
+def test_a_wake_without_a_prepared_message_still_attaches_the_programs_digest_as_it_sends():
+    """The keyword absent, as every caller passes today: _wake attaches the program's lines queued when it sends, the
+    newest included, and takes them under its key on the receipt."""
+    sb, store, meta, seats = board()
+    adapter = seats.door._adapters["claude"]
+    ids = [digest.add(store, P, "a start made for you", now=T0), digest.add(store, P, "queued just before", now=T0 + 2)]
+    got = sb._wake(f"conductor:{P}", "your worker landed", event=None, rule="today", program=P, now=T0 + 3,
+                   session=COND)
+    (session, message), = adapter.sent
+    assert session == COND and "your worker landed" in message and "queued just before" in message
+    assert message.count(digest.HEADER) == 1
+    assert [(r["id"], r["taken_key"]) for r in store.read("SELECT id, taken_key FROM sb_digest ORDER BY id")] == [
+        (i, got["key"]) for i in ids]
+
+
+@pytest.mark.parametrize("state", ["delivered", "pending", "refused", "uncertain", "no receipt"])
+def test_a_prepared_wake_takes_its_ids_only_on_a_delivered_or_pending_receipt(state):
+    """Refused, uncertain, or no receipt at all (the Door raised: nothing known to be sent) leaves them queued."""
+    sb, store, meta, seats = board()
+    seats.door._adapters["claude"].state = "delivered" if state == "no receipt" else state
+    ids = [digest.add(store, P, "a start made for you", now=T0)]
+    prepared = sb.digest.prepare(COND, "your worker landed", program=P)
+    got = sb._wake(f"conductor:{P}", "your worker landed", event=None, rule="prepared", program=P, now=T0 + 1,
+                   session="not-a-session" if state == "no receipt" else COND, prepared=prepared)
+    assert (got["receipt"] or {}).get("state") == (None if state == "no receipt" else state)
+    taken = state in ("delivered", "pending")
+    assert [r["id"] for r in digest.queued(store, P)] == ([] if taken else ids)
+    assert [r["taken_key"] for r in store.read("SELECT taken_key FROM sb_digest")] == [got["key"] if taken else None]
+
+
+def test_a_prepared_wake_refused_before_admission_is_rung_again_with_the_same_message_under_the_same_key():
+    """again (a held landing; U2's deliver passes it): the same prepared message and ids under the same key, never
+    attached afresh, so a line queued while it was held stays for the next message."""
+    import oc_steer
+    sb, store, meta, seats = board()
+    adapter = seats.door._adapters["claude"]
+    first_line = digest.add(store, P, "a start made for you", now=T0)
+    prepared = sb.digest.prepare(COND, "your worker landed", program=P)
+    wake = {"event": None, "rule": "held", "program": P, "session": COND, "prepared": prepared}
+    adapter.state = "refused"
+    first = sb._wake(f"conductor:{P}", "your worker landed", now=T0 + 1, **wake)
+    assert first["state"] == "refused" and [r["id"] for r in digest.queued(store, P)] == [first_line]
+    late = digest.add(store, P, "queued while it was held", now=T0 + 2)
+    adapter.state = "delivered"
+    assert sb._wake(f"conductor:{P}", "your worker landed", now=T0 + 3, **wake) is None      # once per cause
+    again = sb._wake(f"conductor:{P}", "your worker landed", now=T0 + 4, again=True, **wake)
+    composed = oc_steer.compose(prepared["message"], False, None, sender="Switchboard")
+    assert (again["state"], again["key"]) == ("done", first["key"]) and adapter.sent == [(COND, composed)] * 2
+    assert [r["id"] for r in digest.queued(store, P)] == [late]
+    assert store.read("SELECT taken_key FROM sb_digest WHERE id=?", (first_line,))[0]["taken_key"] == first["key"]
 
 
 # ------------------------------------------------------------------ stage 1: mirror rows, would-have, the switch

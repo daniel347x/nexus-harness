@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from functools import partial
 
 from workflowy_invocation import missed_since, pass_mark
 
@@ -708,11 +709,21 @@ class Switchboard:
             return what, what
         return f"its Conductor {e.get('session')} is gone", None
 
+    # @beacon[
+    #   id=engine-sb@switchboard_wake,
+    #   slice_labels=opc-engine,
+    #   kind=ast,
+    #   comment=One wake of an owner (spec VXED27 §14 and §17): the wake action intended once per cause (again: a cause refused before admission is reopened under the same key), the owner resolved now unless session already is it, the program's digest attached (Digest.attach), the message sent through actions.wake and the Door, and its lines taken under the wake's key only on a delivered or pending receipt. prepared= (contract YTGG90 §6.7; the owner seam QHU7PY), absent by default: Digest.prepare's message and digest_ids for this wake's own identity; that message is sent as it is, never attached again, and exactly those ids are taken through Digest.take on delivered or pending (refused or unknown: still queued). Exact on a board whose Door has no message hook (U2's route child); on a Keeper-built board the Door's hook still attaches inside Door.send.,
+    # ]
     def _wake(self, owner: str, text: str, *, event, program, commitment=None, rule=None, now=None,
-              session: str | None = None, again: bool = False) -> dict | None:
+              session: str | None = None, again: bool = False, prepared=None) -> dict | None:
         """One wake of ``owner`` (resolved now, unless ``session`` already is it), once per cause; ``again``: a wake of
         this cause that was refused before admission (nothing sent) is tried again under the same key (a held
-        landing). → its finished action, or None when this cause was already acted on."""
+        landing). ``prepared`` (contract [ap:YTGG90] §6.7), absent by default: ``Digest.prepare``'s ``{"message",
+        "digest_ids"}`` for this wake's own identity (``text`` with the program's lines already inside it): that message
+        is sent as it is, never attached again, and exactly those ids are taken under this wake's key on a delivered
+        or pending receipt; absent, the program's digest is attached here. → its finished action, or None when this
+        cause was already acted on."""
         row = actions.intend(self.store, "wake", event=event, commitment=commitment, rule=rule, program=program,
                              target=owner, now=now)
         if row is None and again:
@@ -722,7 +733,10 @@ class Switchboard:
         session = session or self._resolve(owner)
         if not session:
             return actions.finish(self.store, row, "failed", evidence={"why": f"{owner} resolves to nobody"}, now=now)
-        text, taken = self.digest.attach(session, text, program=program)
+        if prepared is None:
+            text, taken = self.digest.attach(session, text, program=program)
+        else:
+            text, taken = prepared["message"], partial(self.digest.take, prepared["digest_ids"])
         got = actions.wake(self.store, self.seats.door, row, session, text, label=LABEL, now=now)
         taken((got.get("receipt") or {}).get("state"), row["key"])
         return got
