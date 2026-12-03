@@ -207,3 +207,19 @@ test('desktop: an edit while its Refine runs keeps the edit and parks the result
   f.run(`drafts.swapAlt('${id}')`);
   assert.equal(f.run(`drafts.get('${id}').text`), 'Refined words.');
 });
+
+test('a recording\'s hold keeps a fresh pill while words may land; released and empty outside the box, it vanishes (no blank chip left behind)', () => {
+  const { s, storage } = store();
+  s.load('words in the first pill');
+  const b = s.openEmpty();
+  s.hold(b.id);                                       // a recording began on the fresh pill
+  const c = s.openEmpty();                            // ＋ again: the held pill is not the empty one
+  assert.notEqual(c.id, b.id);
+  assert.ok(s.get(b.id), 'held: kept while words may be on their way');
+  s.unhold(b.id);                                     // the recording followed the box away before a word landed
+  assert.equal(s.get(b.id), null, 'released, empty and not in the box: it vanishes');
+  assert.equal(storage.getItem('p:' + b.id), null);
+  assert.equal(s.activeId(), c.id);
+  const d = s.get(c.id); s.hold(d.id); s.unhold(d.id);
+  assert.ok(s.get(d.id), 'the empty pill in the box stays');
+});

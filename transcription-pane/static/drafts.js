@@ -37,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. A verified successor retires only its own superseded revisions; exact journal snapshots and foreign lines stay. Legacy piled-up originals first transfer their longest words to the existing recovery holder. Load claims exact own versions without republishing and keeps the strip usable when only its index cannot save. sent keeps its boolean contract and can name on a probe which failure kept acknowledged words (changed/witness vs hand-off/read/removal/retained cleanup failures). Foreign adoption source identities exact receipt settlement recording holds colours one deleted entry and independent background jobs retain their existing owners.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. A verified successor retires only its own superseded revisions; exact journal snapshots and foreign lines stay. Legacy piled-up originals first transfer their longest words to the existing recovery holder. Load claims exact own versions without republishing and keeps the strip usable when only its index cannot save. sent keeps its boolean contract and can name on a probe which failure kept acknowledged words (changed/witness vs hand-off/read/removal/retained cleanup failures). Foreign adoption source identities exact receipt settlement recording holds colours one deleted entry and independent background jobs retain their existing owners. A recording's hold ends only when no recording writes there; an empty pill it leaves outside the box then vanishes like any left empty draft.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
@@ -360,9 +360,15 @@
     }
     function empty(d) { return !!d && !d.text.trim() && !d.alt && !live.has(d.id) && d.mark !== 'refining' && !spokenFor.has(d.id); }
     // A recording began on this draft (Leg 18): its words are on their way, so the draft is not empty for a sweep,
-    // however it looks. Held until its recording's drain ends (a pill with chunks in flight never vanishes).
+    // however it looks. Held until no recording writes there any more (a pill with chunks in flight never vanishes);
+    // then an empty one not in the box vanishes, as leaving any empty draft does (a recording that followed the box
+    // away from a fresh pill before a word landed leaves no blank chip behind).
     function hold(id) { if (drafts.has(id) && !spokenFor.has(id)) { spokenFor.add(id); changed('paint'); } }
-    function unhold(id) { if (spokenFor.delete(id)) changed('paint'); }
+    function unhold(id) {
+      if (!spokenFor.delete(id)) return;
+      if (id !== active && empty(drafts.get(id))) { sweep(active); try { persistIndex(); } catch (_) { /* the index catches up at the next write */ } }
+      changed('paint');
+    }
     // Leaving an empty draft makes it vanish: the row never fills with blank chips.
     function sweep(keep) {
       for (const id of [...order]) if (id !== keep && empty(drafts.get(id))) {
@@ -783,11 +789,12 @@
   //   id=opc-pane@mountDraftRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋, then the chips another module keeps in this strip (others: reply.js's ↩ replies). Every chip is the same pill (makePill): a pick button and a one-tap ✕, reused by key so a repaint never moves one under a finger, with one press rule (wireChip): a tap, or a 480 ms still press or a right-click that opens the strip's one menu below the whole strip, whose opening press cannot activate an item on lift. A draft's menu has Undo or Use Refine result, Copy, Delete draft and Restore deleted draft; another chip's has Open, Delete and Restore deleted draft. Draft deletes use the page callback and stay disabled on a Send awaiting its receipt; another chip's tap, ✕ and Delete are its module's own. The phone also has labelled Delete draft and Restore deleted draft buttons outside the sideways scroller; that Delete acts on the current draft (its border in that draft's colour, its accessible name saying which), not the last chip scrolled into view. strip(row) finds the mounted strip.,
+  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋, then the chips another module keeps in this strip (others: reply.js's ↩ replies). Every chip is the same pill (makePill): a pick button and a ✕, reused by key so a repaint never moves one under a finger, with one press rule (wireChip): a tap, or a 480 ms still press or a right-click that opens the strip's one menu below the whole strip, whose opening press cannot activate an item on lift. The ✕ sits where a tap meant for the pill can land, so on a pill holding words it asks first (confirm, naming the pill; Dan 2026-12-03); the menu's Delete and the labelled button stay one step. The row scrolls the active pill into view only when the box moves to another pill, never on another repaint. A draft's menu has Undo or Use Refine result, Copy, Delete draft and Restore deleted draft; another chip's has Open, Delete and Restore deleted draft. Draft deletes use the page callback and stay disabled on a Send awaiting its receipt; another chip's tap and Delete are its module's own. The phone also has labelled Delete draft and Restore deleted draft buttons outside the sideways scroller; that Delete acts on the current draft (its border in that draft's colour, its accessible name saying which), not the last chip scrolled into view. strip(row) finds the mounted strip.,
   // ]
-  function mount(row, store, { pick, add, act, menuAfter = row, activeActions = false, doc = row.ownerDocument }) {
+  function mount(row, store, { pick, add, act, menuAfter = row, activeActions = false, doc = row.ownerDocument,
+    confirm = text => { const w = doc.defaultView; return typeof w?.confirm === 'function' ? w.confirm(text) : true; } }) {
     const chips = new Map(), others = new Map();  // draft id -> its pill; kind:id -> another module's pill and the item it shows
-    let menu = null, openingPress = false, otherItems = [];
+    let menu = null, openingPress = false, otherItems = [], shownActive;
     const plus = doc.createElement('button');
     plus.type = 'button'; plus.className = 'dr-add'; plus.textContent = '＋';
     plus.title = ADD_TIP;
@@ -818,6 +825,25 @@
     function deleteDraft(id) {
       if (!store.get(id) || !canDelete(id)) return;
       closeMenu(); act('delete', id);
+    }
+    // The ✕ beside a pill (Dan, 2026-12-03: it sits where a tap meant for the pill lands): a pill holding words goes only
+    // after a confirmation that names it; an empty pill has nothing to lose and goes at once. The menu's Delete and the
+    // labelled Delete draft button are deliberate already and stay one step.
+    function confirmed(name, words) {
+      const text = String(words || '').trim();
+      if (!text) return true;
+      return confirm('Delete the ' + name + ' (' + store.words(text) + ' words)?\n\n“' + label(text) + '…”\n\nRestore deleted draft brings back the last one deleted.') === true;
+    }
+    function deleteFromX(id) {
+      const d = store.get(id);
+      if (!d || !canDelete(id)) return;
+      closeMenu();
+      if (confirmed(store.nameOf(id) + ' draft', d.text.trim() || d.alt?.text)) deleteDraft(id);
+    }
+    function removeOtherFromX(key) {
+      const it = others.get(key)?.item; if (!it) return;
+      closeMenu();
+      if (confirmed('↩ ' + (String(it.deleteLabel || '').replace(/^Delete\s+/i, '') || 'pill'), it.preview || it.label)) it.remove();
     }
     // The strip's one menu: a head, then its items. In the flow right under the strip, never positioned over the page: the phone's
     // keyboard shell moves and scales what is fixed or absolute, and a menu in the flow is where the finger already is on every device.
@@ -923,7 +949,7 @@
       }
       for (const [id, { pill }] of chips) if (!ids.has(id)) { pill.remove(); chips.delete(id); }
       for (const d of list) if (!chips.has(d.id)) {
-        const parts = makePill(() => pick(d.id), fromHold => openMenu(d.id, fromHold), () => deleteDraft(d.id));
+        const parts = makePill(() => pick(d.id), fromHold => openMenu(d.id, fromHold), () => deleteFromX(d.id));
         parts.chip.dataset.id = d.id;
         chips.set(d.id, parts);
       }
@@ -954,7 +980,7 @@
       for (const [key, it] of wanted) {
         let o = others.get(key);
         if (!o) {
-          o = makePill(() => others.get(key)?.item.open(), fromHold => openOther(key, fromHold), () => { closeMenu(); others.get(key)?.item.remove(); });
+          o = makePill(() => others.get(key)?.item.open(), fromHold => openOther(key, fromHold), () => removeOtherFromX(key));
           others.set(key, o);
         }
         o.item = it;
@@ -982,10 +1008,15 @@
         restore.hidden = !store.deleted();
         restore.title = store.deleted() ? 'Bring back the last deleted (' + deletedName(store.deleted()) + ')' : '';
       }
+      // The active pill comes into view when the box moves to it (a switch, ＋, a delete, Restore, a sent draft), never on a
+      // repaint for anything else (a chunk landing in another pill, a mark, a hold): a pill never slides under a finger.
       const lit = chips.get(active)?.pill;
-      if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
-        const a = lit.offsetLeft, b = a + lit.offsetWidth;
-        if (a < row.scrollLeft || b > row.scrollLeft + row.clientWidth) row.scrollLeft = Math.max(0, a - 24);
+      if (lit && active !== shownActive) {
+        shownActive = active;
+        if (typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
+          const a = lit.offsetLeft, b = a + lit.offsetWidth;
+          if (a < row.scrollLeft || b > row.scrollLeft + row.clientWidth) row.scrollLeft = Math.max(0, a - 24);
+        }
       }
     }
     store.onChange(paint);

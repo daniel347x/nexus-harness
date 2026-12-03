@@ -193,8 +193,10 @@
         bytes()<1024*1024&&JSON.parse(f.storage.get('pane_m_v1:original')).some(entry=>entry.text===longest)&&!!f.api.drafts());
       check('Leg 7: the current one-level Last original display remains complete',node('original').value===longest);
       const oldId=f.api.drafts().activeId();
+      // Since 2026-12-03 the ✕ on a pill holding words (here its alternate) asks first (Dan's request); confirming deletes.
+      let asked=0;frame.contentWindow.confirm=()=>{asked++;return true;};
       node('drafts').querySelector('[data-id="'+oldId+'"] + .dr-delete').click();
-      check('Leg 7: X closes a recovered old pill after the full-origin reload',!f.api.drafts().get(oldId));
+      check('Leg 7: X closes a recovered old pill after the full-origin reload (after its confirmation)',!f.api.drafts().get(oldId)&&asked===1);
       frame.contentWindow.document.querySelector('.dr-restore').click();
       check('Leg 7: Restore deleted draft retains its complete alternate',f.api.drafts().active().alt.text===longest);
       const id=f.api.drafts().activeId();

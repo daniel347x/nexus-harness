@@ -1,0 +1,268 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone pills (2026-12-03): a live recording follows the box, the ✕ asks first, the row never slides under a finger, the Send line clears, an old finished record reads as history</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// The real /m page with inert transport and fake browser audio (the phone-plus-during-wait harness), one fresh boot per
+// scenario. Dan's report, Manager-Session-355, 12-03 06:15–06:25 EST, and his Finish trace (turn 5: draftId stayed
+// e79ddeb0850b while the box showed bdc841747152, then 75865b91b389):
+// 1 ＋ while recording: what he said before lands in the old pill, what he says after lands in the new one (the box);
+//   the old pill keeps its words and sends nothing; 📤 then sends the box's draft only.
+// 2 a tap back on the old pill while recording: the recording follows it; the empty pill it left vanishes.
+// 3 the ✕ beside a pill holding words asks first, naming it; cancel keeps it; OK deletes it and Restore brings it back;
+//   an empty pill's ✕ does not ask; the labelled Delete draft button is unchanged.
+// 4 a chunk landing in another pill never scrolls the row under the finger; a switch still brings its pill into view.
+// 5 "Sends once the last chunk is in and refined" goes when its turn's wait ends, even after earlier turns auto-sent.
+// 6 an old finished, delivered record set aside reads as history beside its Dismiss; an unresolved one keeps its wording.
+(async()=>{
+  const checks=[],steps=[],check=(name,ok,info)=>{checks.push({name,passed:!!ok,info});if(!ok)throw Error(name+(info?' · '+JSON.stringify(info):''));};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(25);}throw Error(what+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const run=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+' · '+String(e.stack||e.message),passed:false});}};
+  try {
+    const base=new URL('../static/',location.href),read=async n=>(n==='sessions.js'||n==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(n,base))).text();
+    const [html,css,toastCss,draftsCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','dictation-flow.js',
+      'conversation-reader.js','m.js'].map(read));
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    if (contextService) scripts[5] += '\n' + contextService;
+    const app=scripts.at(-1);
+    const fixture=window.fx={errors:[]};
+    const uuid='11111111-1111-4111-8111-111111111111';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target',sessionRef:'session',
+      scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-355',createdAt:'2026-12-03T10:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    const DICT_MS=300,REFINE_MS=300,STRUCT_MS=500,SEND_MS=150;
+    const mock=`
+      const fixture=parent.fx;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture-not-a-key'],...(fixture.seed||[])]);
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      fixture.storage=store;
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      const track={stopped:false,muted:false,readyState:'live',stop(){this.stopped=true;this.readyState='ended';},addEventListener(){}};
+      Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
+      class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}};}
+        resume(){return Promise.resolve();} close(){this.state='closed';return Promise.resolve();}
+        createMediaStreamSource(s){return {stream:s,connect(){},disconnect(){}};}
+        createGain(){return {gain:{value:1},connect(){},disconnect(){}};}}
+      class Worklet{constructor(){this.port={postMessage:msg=>{ if(msg==='flush') queueMicrotask(()=>this.port.onmessage?.({data:'done'})); },onmessage:null};
+        window.__dictNode=this;} connect(){} disconnect(){}}
+      globalThis.AudioContext=Context; globalThis.webkitAudioContext=Context; globalThis.AudioWorkletNode=Worklet;
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),manager=${JSON.stringify(manager)};
+      fixture.sends=[];fixture.chunks=[];fixture.refine=[];let refineCalls=0;
+      const later=(data,ms)=>new Promise(res=>setTimeout(()=>res(new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}})),ms));
+      window.fetch=async(url,options={})=>{
+        url=String(url);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        const body=options.body&&typeof options.body==='string'?JSON.parse(options.body):null;
+        if(url.startsWith('https://openrouter.ai/')){
+          refineCalls++;
+          const raw=String(options.body||''),structure=/STRUCTURE MODE/.test(raw);
+          const which=/raw chunk (\\d+) words/.exec(raw);
+          fixture.refine.push({structure});
+          if(structure)return later({choices:[{finish_reason:'stop',message:{content:'[]'}}]},${STRUCT_MS});
+          return later({choices:[{finish_reason:'stop',message:{content:'Refined '+(which?'chunk '+which[1]:'answer '+refineCalls)+' prose.'}}]},${REFINE_MS});
+        }
+        if(u.pathname==='/api/dictation'){
+          const n=fixture.chunks.length+1;
+          fixture.chunks.push(n);
+          if(fixture.holdChunk===n)await new Promise(r=>fixture.releaseChunk=r);
+          return later({text:'raw chunk '+n+' words',seconds:1},${DICT_MS});
+        }
+        if(u.pathname==='/api/claude/sessions')return later(env({sessions:[manager],hasMore:false,status:'complete'}),0);
+        if(u.pathname==='/api/claude/state')return later(env({...manager,liveState:{native_session_state:'idle',primary_turn_open:false,
+          settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}),0);
+        if(u.pathname==='/api/claude/target')return later(env({targetInfo:manager,status:'complete',events:[],diagnostics:[],branches:[]}),0);
+        if(u.pathname==='/api/claude/context'){const text='[USER] Earlier fixture words.';
+          return later(env({status:'stored',source:'host',targetRef:manager.targetRef,sessionRef:manager.sessionRef,
+          executionId:manager.executionId,generation:manager.generation,targetRevision:+(q.targetRevision||1),scope:'main',
+          historyMode:q.historyMode||'whole',text,bytes:new TextEncoder().encode(text).length,historyBoundaries:[],
+          leafRef:'leaf-1',fileEpoch:'epoch',contextIdentity:'identity-1',leafUuid:null}),0);}
+        if(u.pathname==='/api/claude/events')return later(env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
+          targetInfo:{source:'host',role:'Manager',uuid:manager.uuid,executionId:manager.executionId,generation:manager.generation,scope:'main',
+            leafRef:'leaf-1',fileEpoch:'epoch',contextIdentity:'identity-1'}}),0);
+        if(u.pathname==='/api/claude/receipt')return later(env({receipt:null}),0);
+        if(u.pathname==='/api/claude/control-receipt')return later(env({controlReceipt:null}),0);
+        if(u.pathname==='/api/claude/send'){
+          const rec={execution_id:manager.executionId,generation:1,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'accepted'};
+          fixture.sends.push({at:Math.round(performance.now()),submitted:body.submitted});
+          return later(env({...manager,receipt:rec}),${SEND_MS});
+        }
+        if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        if(u.pathname==='/api/pane-activity')return new Response('{}');
+        throw Error('No real transport permitted: '+url);
+      };
+    `;
+    const frame=document.getElementById('phone');
+    async function boot({width='100%',seed=[]}={}){
+      fixture.api=null;fixture.sends=[];fixture.chunks=[];fixture.refine=[];fixture.holdChunk=0;fixture.releaseChunk=null;fixture.seed=seed;fixture.errors=[];
+      frame.style.width=width;
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+draftsCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;
+      await until(()=>el('managers').children.length,'Managers');el('managers').children[0].click();
+      await sleep(120);
+      fixture.asked=[];fixture.answer=true;w.confirm=msg=>{fixture.asked.push(String(msg));return fixture.answer;};
+      return {w,d,el,api};
+    }
+    const say=(w,n)=>{const node=w.__dictNode;if(!node)throw Error('no worklet node');
+      const data=new w.Int16Array(n);for(let i=0;i<n;i++)data[i]=((i*7919)%55)-27;
+      node.port.onmessage({data});};
+    const chip=(d,id)=>[...d.querySelectorAll('#m-drafts .dr-pill .dr-chip')].find(c=>c.dataset.id===id);
+    const cross=(d,id)=>chip(d,id)?.parentElement.querySelector(':scope > .dr-delete');
+    const type=(p,text)=>{const box=p.el('draft');box.value=text;box.dispatchEvent(new p.w.Event('input',{bubbles:true}));};
+    const barText=p=>p.el('structure').hidden?'':p.el('structure').querySelector('.m-structure-text').textContent;
+    const SENDING='📤 Sends once the last chunk is in and refined …';
+
+    await run('1',async()=>{ // ＋ while recording
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      type(p,'The first message, already in the yellow pill.');await sleep(60);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A records');
+      say(w,9000); await sleep(40);
+      el('mic-pause').click(); await sleep(40);                          // ⏎: chunk 1 goes to A
+      say(w,9000); await sleep(40);                                      // said into A, not cut yet
+      d.querySelector('#m-drafts .dr-add').click(); await sleep(80);    // ＋ while recording
+      const B=api.drafts().activeId();
+      check('1 · ＋ opened a fresh pill in the box',B!==A&&el('draft').value==='');
+      check('1 · the recording goes on (still recording)',el('mic').dataset.state==='recording');
+      say(w,9000); await sleep(40);
+      el('mic-pause').click(); await sleep(40);                          // ⏎: chunk 3, said after ＋
+      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 3'),'chunk 3 lands in the new pill');
+      await until(()=>api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands in the old pill');
+      check('1 · what was said before ＋ is in the old pill',api.drafts().get(A).text==='The first message, already in the yellow pill.\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',JSON.stringify(api.drafts().get(A).text));
+      check('1 · what was said after ＋ is in the new pill, and in the box',api.drafts().get(B).text==='Refined chunk 3 prose.'&&el('draft').value==='Refined chunk 3 prose.',
+        JSON.stringify({b:api.drafts().get(B).text,box:el('draft').value}));
+      await until(()=>fixture.refine.some(r=>r.structure),'the old pill\'s plain Finish runs its final structure pass');
+      check('1 · nothing was sent from the old pill',fixture.sends.length===0);
+      say(w,9000); await sleep(40);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','B paused');
+      el('mic-pause').click(); await sleep(40);                          // 📤 Finish and send
+      await until(()=>fixture.sends.length===1,'B sends');
+      check('1 · 📤 sends the box\'s pill only',fixture.sends[0].submitted==='Refined chunk 3 prose.\n\nRefined chunk 4 prose.',JSON.stringify(fixture.sends[0].submitted));
+      await sleep(400);
+      check('1 · the old pill keeps its words, unsent',api.drafts().get(A)?.text.includes('Refined chunk 2 prose.'));
+      check('1 · no page errors',fixture.errors.length===0,fixture.errors);
+      steps.push({stage:'1 done',sends:fixture.sends.map(s=>s.submitted)});
+    });
+
+    await run('2',async()=>{ // a tap back on the old pill while recording
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      type(p,'Words in the old pill.');await sleep(60);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A records');
+      d.querySelector('#m-drafts .dr-add').click(); await sleep(80);
+      const B=api.drafts().activeId();
+      chip(d,A).click(); await sleep(80);                                // Dan taps the old pill
+      check('2 · the tap made the old pill active',api.drafts().activeId()===A&&el('draft').value==='Words in the old pill.');
+      await until(()=>!api.drafts().get(B),'the empty pill the recording left vanishes');
+      say(w,9000); await sleep(40);
+      el('mic-pause').click(); await sleep(40);
+      await until(()=>api.drafts().get(A)?.text.includes('Refined chunk 1'),'the chunk lands in the pill in the box');
+      check('2 · the chunk said after the tap is in the old pill, in the box',el('draft').value==='Words in the old pill.\n\nRefined chunk 1 prose.',JSON.stringify(el('draft').value));
+      check('2 · no blank pill left behind',api.drafts().list().length===1);
+      check('2 · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('3',async()=>{ // the ✕ asks first
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      type(p,'A long dictation Dan cannot afford to lose.');await sleep(60);
+      d.querySelector('#m-drafts .dr-add').click(); await sleep(60);
+      const B=api.drafts().activeId();
+      fixture.answer=false; cross(d,A).click(); await sleep(60);
+      check('3 · the ✕ on a pill holding words asks first, naming it',fixture.asked.length===1&&/Delete the yellow draft \(8 words\)\?/.test(fixture.asked[0])&&/A long dictation/.test(fixture.asked[0]),fixture.asked);
+      check('3 · cancel keeps the pill and its words',api.drafts().get(A)?.text==='A long dictation Dan cannot afford to lose.');
+      fixture.answer=true; cross(d,A).click(); await sleep(60);
+      check('3 · OK deletes it',!api.drafts().get(A)&&fixture.asked.length===2);
+      el('drafts').parentElement.parentElement.querySelector('.dr-restore').click(); await sleep(60);
+      check('3 · Restore deleted draft brings it back',api.drafts().active()?.text==='A long dictation Dan cannot afford to lose.');
+      d.querySelector('#m-drafts .dr-add').click(); await sleep(60);
+      const blank=api.drafts().activeId(), asked=fixture.asked.length;
+      check('3 · ＋ gave an empty pill with its own ✕',!api.drafts().get(blank).text&&!!cross(d,blank));
+      cross(d,blank).click(); await sleep(40);
+      check('3 · an empty pill\'s ✕ does not ask, and deletes it',fixture.asked.length===asked&&!api.drafts().get(blank),{asked:fixture.asked.length-asked});
+      const labelled=d.querySelector('.dr-active-delete');
+      chip(d,api.drafts().list().find(x=>x.text.trim()).id).click(); await sleep(40);
+      labelled.click(); await sleep(60);
+      check('3 · the labelled Delete draft button is unchanged (no new prompt)',fixture.asked.length===asked&&!api.drafts().list().some(x=>x.text.trim()));
+      check('3 · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('4',async()=>{ // the row never slides under a finger
+      const p=await boot({width:'390px'}),{w,d,el,api}=p;
+      const ids=[api.drafts().activeId()];
+      type(p,'First pill words that make a long label.');await sleep(40);
+      for(let i=2;i<=6;i++){ d.querySelector('#m-drafts .dr-add').click(); await sleep(40); type(p,'Pill number '+i+' with a long label too.'); await sleep(40); ids.push(api.drafts().activeId()); }
+      const row=el('drafts');
+      check('4 · the row overflows at phone width',row.scrollWidth>row.clientWidth,{scrollWidth:row.scrollWidth,clientWidth:row.clientWidth});
+      row.scrollLeft=0; await sleep(40);                               // Dan's finger scrolls back to the first pill
+      const first=ids[0];
+      api.drafts().setText(first,api.drafts().get(first).text+' More words landing.');   // a chunk lands in another pill
+      api.drafts().mark(first,'refining'); api.drafts().mark(first,null);
+      await sleep(80);
+      check('4 · a change in another pill leaves the row where his finger put it',row.scrollLeft===0,{scrollLeft:row.scrollLeft});
+      chip(d,first).click(); await sleep(60);
+      check('4 · his tap on the first pill lands on it',api.drafts().activeId()===first);
+      row.scrollLeft=0; chip(d,ids[0]); api.drafts().switchTo(ids.at(-1)); await sleep(80);
+      check('4 · a switch still brings the active pill into view',row.scrollLeft>0,{scrollLeft:row.scrollLeft});
+      check('4 · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('5',async()=>{ // the Send line clears when its wait ends
+      const p=await boot(),{w,d,el,api}=p;
+      type(p,'Turn one.');await sleep(40);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','turn 1 records');
+      say(w,9000); await sleep(40);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','turn 1 paused');
+      el('mic-pause').click(); await sleep(40);                          // 📤: turn 1 sends
+      await until(()=>fixture.sends.length===1,'turn 1 sent');
+      await until(()=>barText(p)!==SENDING,'turn 1\'s line goes');
+      await sleep(3000);                                                 // its ✓ clears; the box moves on
+      type(p,'Turn two.');await sleep(40);
+      fixture.holdChunk=fixture.chunks.length+1;                         // turn 2's chunk stays out
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','turn 2 records');
+      say(w,9000); await sleep(40);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','turn 2 paused');
+      el('mic-pause').click(); await sleep(40);                          // 📤: turn 2 waits for its chunk
+      check('5 · while turn 2 waits for its last chunk the line says it will send',barText(p)===SENDING,barText(p));
+      await sleep(700); el('send-cancel').click(); await sleep(80);       // ✕ Cancel send (past its half-second guard)
+      check('5 · ✕ Cancel send: the line goes at once, though an earlier turn auto-sent',barText(p)!==SENDING,barText(p));
+      fixture.releaseChunk(); await until(()=>fixture.refine.some(r=>r.structure),'turn 2 finishes plainly');
+      await sleep(600);
+      check('5 · after turn 2\'s plain Finish the line is still gone, nothing more sent',barText(p)!==SENDING&&fixture.sends.length===1,{bar:barText(p),sends:fixture.sends.length});
+      check('5 · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('6',async()=>{ // an old finished record reads as history
+      const settledKey='pane_m_v1:send:fb7212c5-3c1e-4f98-a58e-9f395339cb93',openKey='pane_m_v1:send:22222222-2222-4222-8222-222222222222';
+      const other='cc-7e1866b1-29eb-47df-8e18-62956b718594';
+      const target={schemaVersion:1,backend:'claude',targetRef:'target',executionId:manager.executionId,generation:1,source:'host',role:'Manager',uuid,title:'Manager-Session-325'};
+      const witness={page:'old-page',selectionRevision:7,draftRevision:9157,executionId:other,origin:true,draftId:'aaaaaaaaaaaa',draftRev:70};
+      const settled={schemaVersion:1,target,messageUuid:'fb7212c5-3c1e-4f98-a58e-9f395339cb93',original:'Delivered words.',submitted:'Delivered words.',
+        createdAt:Date.parse('2026-11-20T09:46:08Z'),state:'settled',witness,handledAck:true,
+        receipt:{durable:true,acknowledged:true,started:true,completed:false,queued:true,delivered:false,cancelled:false,uncertain:false,withheld:false,status:'accepted'},note:'Delivered (exact replay ACK).'};
+      const open={...settled,messageUuid:'22222222-2222-4222-8222-222222222222',state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false}};
+      const p=await boot({seed:[[settledKey,JSON.stringify(settled)],[openKey,JSON.stringify(open)]]}),{d,el}=p;
+      await sleep(200);
+      const rows=[...el('unreadable').querySelectorAll(':scope > details')];
+      const old=rows.find(x=>x.textContent.includes('fb7212c5')),live=rows.find(x=>x.textContent.includes('22222222'));
+      check('6 · the old finished record reads as delivered history, dimmed',!!old&&old.dataset.finished==='true'&&
+        /Old record of a message already delivered/.test(old.querySelector('summary').textContent)&&!/Unreadable/.test(old.querySelector('summary').textContent),old?.querySelector('summary')?.textContent);
+      check('6 · its Dismiss is kept',!!old?.querySelector('.m-record-dismiss'));
+      check('6 · the record itself is kept until Dismiss',fixture.storage.get(settledKey)===JSON.stringify(settled));
+      check('6 · an unresolved set-aside record keeps its Unreadable wording and no Dismiss',!!live&&live.dataset.finished==='false'&&
+        /Unreadable phone Send record set aside/.test(live.querySelector('summary').textContent)&&!live.querySelector('.m-record-dismiss'),live?.querySelector('summary')?.textContent);
+      check('6 · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+  }catch(e){checks.push({name:String(e.stack||e.message),passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,1);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

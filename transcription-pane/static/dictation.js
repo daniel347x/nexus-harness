@@ -37,16 +37,21 @@
 // tap 🎙 to reconnect". A chunk whose words come back empty says so (no chunk is dropped silently); its recording is kept
 // on the pane server.
 //
-// What belongs to ONE RECORDING and what to the PAGE (Leg 18): each recording owns its draft id (captured at its start,
-// never re-read), its chunks' places in the queue, and its own finish — its Finish-and-send flag, its ✕ cancel
-// (cancelSend(id)) and its completion, which fires when none of its chunks is on its way any more, whatever another
-// recording does. The page owns the microphone (held once, paused between recordings), the ONE chunk queue (strictly in
-// recorded order across recordings: an older turn's chunks always land before a younger one's), the transcription pump,
-// and the big button's face, which follows the recording now in progress, else the most recent finish still draining.
-// So Dan may tap ＋ and start the next turn's recording while the previous turn's last chunks, final structure pass and
-// Send still run on the draft they began on. options.began(id)/options.ended(id) let the page hold that draft against a
-// sweep while its words are in flight (m.js: drafts.hold/unhold). The busy pill itself stays frozen: options.busyDraft(id)
-// (m.js: its own drain, or its gate wait) makes a tap on 🎙 refuse with a word to say so — ＋ opens a fresh pill to record.
+// What belongs to ONE RECORDING and what to the PAGE (Leg 18): each recording owns its draft id (captured at its start),
+// its chunks' places in the queue, and its own finish — its Finish-and-send flag, its ✕ cancel (cancelSend(id)) and its
+// completion, which fires when none of its chunks is on its way any more, whatever another recording does. A LIVE
+// recording writes into the draft in the box: when the box moves to another draft while it records or is paused (＋, a
+// pill's tap, a delete), the page calls follow(), which cuts the chunk so far for the draft it was said into and goes on
+// into the box's draft in the same state; the part said before is a finished recording of its own (its last chunks land
+// there in order, then its plain Finish: nothing sent). The page owns the microphone (held once, paused between
+// recordings), the ONE chunk queue (strictly in recorded order across recordings: an older turn's chunks always land
+// before a younger one's), the transcription pump, and the big button's face, which follows the recording now in
+// progress, else the most recent finish still draining. So Dan may tap ＋ and start the next turn's recording while the
+// previous turn's last chunks, final structure pass and Send still run on the draft they began on.
+// options.began(id)/options.ended(id) let the page hold a draft against a sweep while words are on their way into it
+// (m.js: drafts.hold/unhold); ended comes only when no recording targets that draft any more. A pill whose finish still
+// SENDS stays frozen: options.busyDraft(id) (m.js: such a drain, or its gate wait) makes a tap on 🎙 refuse with a word to
+// say so — ＋ opens a fresh pill to record — and a live recording never follows the box onto it.
 //
 // The big button is the recording's sign: red (⏸) while it records, a small count of chunks still on their way, amber
 // (…) while a finish waits for them, ↻ when a chunk's words did not come back after three tries (the chunk is kept and
@@ -98,7 +103,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -367,7 +372,7 @@
         if (rec !== r) return;  // cancelled meanwhile
         rec = null; state = 'idle'; paint();
         records.delete(r); r.resolve();
-        try { options.ended?.(r.id); } catch (_) {}
+        release(r);
         const name = error?.name || '';
         say(name === 'NotAllowedError' || name === 'SecurityError'
           ? '🎙 The microphone was not allowed. Allow it for this site in Chrome, then tap 🎙 again.'
@@ -485,7 +490,7 @@
     }
     function complete(f) {
       trace(f.recording, 'chunks drained', { sendRequested: !!f.send, outcomes: [...f.recording.outcomes] });
-      try { options.ended?.(f.recording.id); } catch (_) {}  // m.js: its pill may be empty again for a sweep
+      release(f.recording);  // m.js: its pill may be empty again for a sweep, unless another recording still writes there
       const id = f.recording.id, outcomes = f.recording.outcomes, bad = outcomes.findIndex(o => o !== 'applied' && o !== 'empty');
       const unsent = (text, error, stopped) => {
         trace(f.recording, 'plain Finish entered', { sendStopped: !!stopped });
@@ -495,7 +500,9 @@
       };
       const done = () => { records.delete(f.recording); f.recording.resolve(); };
       if (!f.send || !outcomes.some(o => o !== 'empty') || bad >= 0) {
-        const work = !f.send ? unsent(outcomes.length ? '🎙 Finished: every chunk is in the draft.' : '', false, false)
+        f.recording.sends = false;  // its pill is no longer frozen for 🎙 (sendingOn)
+        const work = !f.send ? unsent(f.recording.followed ? '🎙 Every chunk said before you switched drafts is in the draft it was said into; the recording goes on in the box.'
+            : outcomes.length ? '🎙 Finished: every chunk is in the draft.' : '', false, false)
           : !outcomes.some(o => o !== 'empty') ? unsent('🎙 Finished; nothing was sent: no chunk had words.', false, true)
           : unsent('🎙 Finished; nothing was sent: chunk ' + (bad + 1) + '\'s Refine ' + outcomes[bad] + '. Check the draft, then tap Send.', true, true);
         void work.catch(error => say('🎙 Finish failed: ' + (error?.message || error) + '. Your words are kept.', true)).finally(done);
@@ -523,7 +530,7 @@
       if (r.finishing) return r.finishPromise;
       if (send) r.sendContext=options.captureSend?.(r.id); // synchronous in 📤, before the last chunks or any selection change
       trace(r, 'finish requested', { sendRequested: !!send, reason: why || 'unspecified' });
-      r.finishing = true; setMenu(false);
+      r.finishing = true; r.sends = !!send; setMenu(false);
       r.finishPromise = (async () => {
         await cut();  // the last chunk, as the others; an in-flight ⏎ flush is shared, not bypassed
         if (rec === r) rec = null;
@@ -547,11 +554,59 @@
     function cancelSend(id = null) {
       const f = id == null ? finishes.find(x => x.send) : finishes.find(x => x.send && x.recording.id === id);
       if (!f) return false;
-      f.send = false; paint();
+      f.send = false; f.recording.sends = false; paint();
       trace(f.recording, 'automatic Send cancelled');
       say('🎙 Send cancelled: nothing will be sent; the chunks still coming in land as usual.', false);
       try { options.pending?.(f.recording.id, false); } catch (_) {}
       return true;
+    }
+
+    // A draft's hold against a sweep (m.js drafts.unhold) goes only when no recording, live or draining, writes there any more.
+    function release(r) {
+      if ([...records].some(x => x !== r && x.id === r.id)) return;
+      try { options.ended?.(r.id); } catch (_) {}
+    }
+    // @beacon[
+    //   id=opc-pane@dictationFollow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The box moved to another draft while a recording is live (m.js showActiveDraft: ＋, a pill's tap, a delete, Restore, a sent draft): the chunk being spoken is cut for the draft it was said into, then the same recording goes on into the box's draft in the same state (recording or paused). The part said before becomes a finished recording of its own: its chunks still on their way land there in order, then its plain Finish; nothing is sent. Never onto a draft whose finish still sends (busyDraft): the recording then stays where it is and answers busy. Resolves followed, same, busy or none.,
+    // ]
+    function follow() {
+      const r = rec;
+      if (!r || r.finishing) return Promise.resolve('none');
+      if (r.following) return r.following;
+      const next = draftId();
+      if (next == null || next === r.id) return Promise.resolve('same');
+      if (options.busyDraft?.(next)) { trace(r, 'box on a sending draft; recording stays'); return Promise.resolve('busy'); }
+      r.following = (async () => {
+        // What was said before the switch lands where it was said: one cut at the switch (a ⏎ cut already on its way is
+        // shared). Paused, the pause already cut it.
+        if (state === 'recording') await cut();
+        if (rec !== r || r.finishing) return 'none';  // its own finish (or a stop) took it meanwhile
+        const target = draftId();                      // the box may have moved on again meanwhile: where it is now
+        if (target == null || target === r.id) return 'same';
+        if (options.busyDraft?.(target)) { trace(r, 'box on a sending draft; recording stays'); return 'busy'; }
+        split(r, target);
+        return 'followed';
+      })().finally(() => { r.following = null; });
+      return r.following;
+    }
+    // The recording so far becomes a finished part on its own draft (Leg 18's per-recording drain); the recording itself
+    // goes on into `target`, with its microphone, state, timers and face unchanged.
+    function split(r, target) {
+      const part = { id: r.id, turn: r.turn, outcomes: r.outcomes, followed: true };
+      const mine = queue.filter(item => item.recording === r);
+      trace(r, 'recording follows the box', { to: target });
+      r.id = target; r.outcomes = []; r.turn = ++turn;
+      try { options.began?.(target); } catch (_) {}
+      trace(r, 'recording continues');
+      if (mine.length || part.outcomes.length) {
+        part.done = new Promise(done => { part.resolve = done; }); records.add(part);
+        for (const item of mine) item.recording = part;
+        finishes.push({ send: false, recording: part });
+      } else release(part);  // nothing of it on its way or landed: its draft may be swept now
+      settle();
     }
 
     function setMenu(open) {
@@ -566,7 +621,7 @@
       if (state === 'idle' || state === 'finishing') return void start();
       if (state === 'recording') return void pause();
       if (state === 'paused') return resume();
-      if (state === 'starting') { const r = rec; rec = null; if (r) { records.delete(r); r.resolve(); state = 'idle'; paint(); try { options.ended?.(r.id); } catch (_) {} } return; }
+      if (state === 'starting') { const r = rec; rec = null; if (r) { records.delete(r); r.resolve(); state = 'idle'; paint(); release(r); } return; }
       if (state === 'failed') {
         const failed = queue.filter(item => item.state === 'failed');
         if (!long) { for (const item of failed) { item.tries = 0; void transcribe(item); } settle(); return; }
@@ -636,9 +691,12 @@
       if (!rec && mic && node && /^(TEXTAREA|INPUT)$/.test(node.tagName || '') && !ownBox(node)) releaseMic();
     });
     paint();
-    return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, preparePlayback, settled,
+    return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, preparePlayback, settled, follow,
       async destroy() { await preparePlayback(); await settled(); playbackOwners.delete(preparePlayback); for (const remove of listeners) remove(); },
       sending: () => finishes.some(f => f.send),
+      // The draft the live recording writes into (null with none), and whether a finished one on `id` will still send.
+      target: () => rec?.id ?? null,
+      sendingOn: id => [...records].some(x => x.id === id && x !== rec && x.sends),
       diagnostics: () => diagnostics.map(row => ({ ...row, ...(row.outcomes ? { outcomes: [...row.outcomes] } : {}) })),
       draining: id => [...records].some(r => r.id === id && r !== rec),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };

@@ -188,6 +188,10 @@ VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-man
              'round-reads': 30000, 'phone-programs': 60000, 'item-stars': 45000, 'rounds-list': 30000, 'rounds-map': 45000,
               'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
 VIRTUAL_MS['phone-first-dictated-send'] = 60000
+# The phone pills (2026-12-03, Dan's Manager-Session-355 report): a live recording follows the box, the ✕ asks first,
+# the row never slides under a finger, the Send line clears with its wait, an old finished record reads as history.
+SUITES += ('phone-pills',)
+VIRTUAL_MS['phone-pills'] = 150000
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',

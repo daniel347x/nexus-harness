@@ -96,6 +96,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
     targetId: () => { if (targetError) throw new Error('diagnostic target unavailable'); return 'manager-fixture'; },
     pending: (id, on) => log.pending.push([id, on]), finished: (id,binding) => {log.finished.push(id);if(binding !== undefined)(log.finishedBindings ||= []).push(binding);},
     awake: () => { log.awake++; return () => { log.released++; }; }, ownBox: node => node === r.box,
+    began: id => (log.began ||= []).push(id), ended: id => (log.ended ||= []).push(id),
     busyDraft: id => !!(r.busy && r.busy(id)),
     timers: timerApi, now: () => clock, mediaDevices: media, AudioContext: Context, AudioWorkletNode: Node,
     fetch: (url, init) => {
@@ -738,4 +739,75 @@ test('a failed chunk keeps the captured finish context but still downgrades to p
   const captured=r.log.captures[0];r.manager='Another Manager';await r.advance(1000);
   assert.equal(r.log.sends.length,0);assert.equal(r.log.finishedBindings[0],captured);
   assert.ok(r.log.notes.some(note=>/nothing was sent: chunk 1.*Refine failed/.test(note.text)));
+});
+
+// Dan's report, 2026-12-03 (Manager-Session-355): ＋ while recording left the box on a new pill while every chunk kept
+// landing in the old one (his trace: turn 5's draftId stayed e79ddeb0850b while the box showed bdc841747152). A live
+// recording now follows the box at a chunk boundary (follow); the part said before finishes on its own draft.
+test('a live recording follows the box: what was said before ＋ lands in the old draft, the rest in the box\'s; the part left takes a plain Finish; 📤 sends the box\'s draft only', async () => {
+  const r = rig({ deliverMs: 100 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.side();                      // ⏎: chunk 1, into a1
+  r.talk(16000);                                      // said into a1, not cut yet
+  r.draft = 'b1';                                     // ＋: the box moved to a fresh pill
+  assert.equal(await r.recorder.follow(), 'followed');
+  assert.equal(r.recorder.state(), 'recording', 'the recording goes on, in the same state');
+  assert.equal(r.recorder.target(), 'b1');
+  r.talk(16000); await r.side();                      // ⏎: chunk 3, said after ＋
+  await r.advance(1500);
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'a1', 'b1'], 'the chunk being spoken at ＋ is cut for a1; after it, b1');
+  assert.deepEqual(r.log.finished, ['a1'], 'the part left behind ends in its plain Finish (the final structure pass)');
+  assert.deepEqual(r.log.sends, [], 'nothing is sent from the draft left behind');
+  assert.deepEqual(r.log.began, ['a1', 'b1']); assert.deepEqual(r.log.ended, ['a1'], 'a1\'s hold goes once its last chunk landed');
+  assert.ok(r.log.notes.some(n => /said before you switched drafts is in the draft it was said into/.test(n.text)));
+  r.talk(16000); await r.stop(); await r.advance(1500);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['b1'], '📤 sends the box\'s draft, once');
+  assert.equal(await r.recorder.follow(), 'none', 'no live recording: nothing to follow');
+});
+
+test('paused, ＋ then ▶: the recording resumes into the box\'s draft; a second move before the cut lands follows to where the box is now', async () => {
+  const r = rig({ deliverMs: 100 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.tap();                       // ⏸: the chunk so far goes to a1
+  assert.equal(r.recorder.state(), 'paused');
+  r.draft = 'b1'; assert.equal(await r.recorder.follow(), 'followed');
+  assert.equal(r.recorder.state(), 'paused', 'still paused');
+  await r.tap();                                      // ▶
+  r.talk(16000); await r.side(); await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1']);
+  r.talk(16000);
+  r.draft = 'c1'; const first = r.recorder.follow();   // ＋, and before its cut lands…
+  r.draft = 'd1'; const second = r.recorder.follow();  // …a tap on another pill: one move, to where the box is
+  assert.equal(await first, 'followed'); assert.equal(await second, 'followed');
+  assert.equal(r.recorder.target(), 'd1');
+  r.talk(16000); await r.side(); await r.advance(1000);
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1', 'b1', 'd1']);
+});
+
+test('a live recording never follows onto a pill whose finish will still send; a plain finish does not freeze a pill', async () => {
+  const r = rig({ deliverMs: 300 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.stop(); await settle();      // a1: Finish and send, its last chunk on its way
+  assert.equal(r.recorder.sendingOn('a1'), true);
+  r.busy = id => r.recorder.sendingOn(id);            // as m.js wires it (or its gate wait)
+  r.draft = 'b1'; await r.tap();                      // ＋'s fresh pill records at once
+  r.draft = 'a1';                                     // Dan taps back on the sending pill (to ✕ its Send)
+  assert.equal(await r.recorder.follow(), 'busy');
+  assert.equal(r.recorder.target(), 'b1', 'the recording stays where it writes');
+  r.talk(16000); await r.side(); await r.advance(2500);
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1']);
+  assert.deepEqual(r.log.sends.map(s => s.id), ['a1']);
+  assert.equal(r.recorder.sendingOn('a1'), false, 'sent: no longer frozen');
+  const q = rig({ deliverMs: 300 });
+  q.draft = 'a1'; await q.tap(); q.node().say({ rate: 16000 });
+  q.talk(16000); await q.stop(); await settle();
+  assert.equal(q.recorder.sendingOn('a1'), true);
+  q.recorder.cancelSend('a1');
+  assert.equal(q.recorder.sendingOn('a1'), false, '✕ Cancel send: a plain finish, no longer frozen');
+  q.busy = id => q.recorder.sendingOn(id);
+  await q.tap();                                      // 🎙 again on a1 while its plain finish drains
+  assert.equal(q.recorder.state(), 'recording', 'a plain finish never refuses the next recording');
+  await q.advance(2000);
+  assert.deepEqual(q.log.finished, ['a1']);
+  assert.ok(!(q.log.ended || []).includes('a1'), 'a1 keeps its hold while the new recording writes there');
 });

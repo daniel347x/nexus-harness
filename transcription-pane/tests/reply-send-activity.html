@@ -212,10 +212,12 @@
       // A delete on an inactive chip must not activate it or touch the words in the box.
       const stopButton=del(stopped.id);
       check(name+' · stopped Send has a visible, named delete button',!!stopButton?.checkVisibility()&&/Delete .* draft/i.test(stopButton.getAttribute('aria-label')));
+      // Since 2026-12-03 a pill holding words asks before its ✕ deletes it (Dan's request); confirming deletes as before.
+      let xAsks=0;w.confirm=()=>{xAsks++;return true;};
       await tap(stopButton);
-      check(name+' · one click removes only the stopped chip',!store.get(stopped.id)&&store.activeId()===main&&box.value==='Main draft stays in the box'&&!!store.get(restored));
+      check(name+' · one click (and its confirmation) removes only the stopped chip',xAsks===1&&!store.get(stopped.id)&&store.activeId()===main&&box.value==='Main draft stays in the box'&&!!store.get(restored));
       await tap(del(main));
-      check(name+' · deleting the active chip clears the box without selecting another draft',!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
+      check(name+' · deleting the active chip clears the box without selecting another draft',xAsks===2&&!store.get(main)&&box.value===''&&!!store.get(restored),e.snapshot());
       rightClick(e,restored);draftMenuItem(e,'Restore deleted draft')?.click();
       check(name+' · the visible delete uses the same restore slot',store.active()?.text==='Main draft stays in the box');
       const activeDelete=d.querySelector('.dr-active-delete'), activeRestore=d.querySelector('.dr-restore');
@@ -260,8 +262,12 @@
         check(name+' · an instruction left in Reply waits on a ↩ chip in the draft strip',chips().length===1&&w.opcReply.waiting(KEY),e.snapshot());
         check(name+' · the ↩ chip is a pill with its own visible, named ✕',!!replyDel()&&replyDel().checkVisibility()&&/Delete/.test(replyDel().getAttribute('aria-label')||''),
           {pill:replyPill()?.outerHTML||chips()[0]?.outerHTML});
+        // Since 2026-12-03 the ✕ on a pill holding words asks first (Dan's request): No keeps it, OK deletes it.
+        const asks=[];w.confirm=msg=>{asks.push(String(msg));return asks.length>1;};
         replyDel()?.click();await sleep(20);
-        check(name+' · one tap on its ✕ deletes it without opening Reply',!chips().length&&!w.opcReply.waiting(KEY)&&!w.opcReply.isOpen(),e.snapshot());
+        check(name+' · its ✕ asks first, and No keeps the reply',asks.length===1&&/Delete the ↩ reply/.test(asks[0])&&chips().length===1&&w.opcReply.waiting(KEY),asks);
+        replyDel()?.click();await sleep(20);
+        check(name+' · confirmed, its ✕ deletes it without opening Reply',asks.length===2&&!chips().length&&!w.opcReply.waiting(KEY)&&!w.opcReply.isOpen(),e.snapshot());
         await sync();
         check(name+' · a sync does not bring the deleted reply back',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
         await restoreLast();
@@ -285,8 +291,9 @@
         // A reload: the reply's stored versions now belong to the earlier page. Deleting it here deletes them too.
         e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
         check(name+' · after a reload the ↩ chip is still there',chips().length===1&&w.opcReply.reply(KEY)?.instruction.text===words,e.snapshot());
+        let reloadAsks=0;w.confirm=()=>{reloadAsks++;return true;};   // the reloaded page's ✕ asks first too
         replyDel()?.click();await sleep(20);await sync();
-        check(name+' · deleted after a reload, it stays deleted through a sync',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
+        check(name+' · deleted after a reload (after its confirmation), it stays deleted through a sync',reloadAsks===1&&!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
         e=await page(device,'claude',{draftCss:true,storage:fx.store});({w,d,store,fx}=e);
         check(name+' · and through the next reload',!chips().length&&!w.opcReply.waiting(KEY),e.snapshot());
         // A reply with a drafted pill, made before a reload and sent in full after it: sent once, and its ↩ chip does not come back.

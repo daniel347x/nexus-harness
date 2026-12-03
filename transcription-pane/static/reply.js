@@ -1594,7 +1594,7 @@
       title: 'Unsent reply to ' + turnName(r) + pills + (busy ? '\nWorking on it in the background (' + (writers.has(r.key) ? 'Claude is writing the blocks' + (writers.get(r.key).through ? ', then Send' : '') : 'Refine') + '): it carries on with this closed.'
         : said ? '\n' + said.text : r.sheet ? '\nClaude’s blocks wait for you to choose.' : ''),
       preview: wordsText(r), meta: '↩ reply to ' + turnName(r) + pills,
-      openLabel: 'Open reply', deleteLabel: 'Delete reply', deleteTitle: 'Delete this reply, one tap; Restore deleted draft brings it back',
+      openLabel: 'Open reply', deleteLabel: 'Delete reply', deleteTitle: 'Delete this reply (asks first when it holds words); Restore deleted draft brings it back',
       open: () => { const now = replies.get(r.key); if (now) show(now); }, remove: () => discardSaying(r.key),
     };
   }

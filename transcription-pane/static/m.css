@@ -548,6 +548,8 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-s
 #m-setup-status { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
 #m-unreadable { min-width: 0; overflow-wrap: anywhere; }
 #m-unreadable summary { white-space: normal; cursor: pointer; }
+/* An old, finished, delivered record kept aside (m.js oldRecordLine): history, not a failure. */
+#m-unreadable details[data-finished="true"] > summary { color: var(--dim); font-size: .875rem; }
 #m-unreadable :is(.m-record-raw,.m-record-summary) { box-sizing: border-box; width: 100%; min-height: 200px; max-height: 55dvh; resize: vertical;
   padding: 10px; font: 15px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 #m-extras textarea { resize: vertical; }

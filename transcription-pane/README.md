@@ -2308,10 +2308,13 @@ A row of colour chips above the text box, one per draft, each showing its first 
 `drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
 ---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
 colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
-the box. Click or tap a chip's **✕** to delete it without opening it or confirming. On `/m`, **Delete draft** below
+the box. Click or tap a chip's **✕** to delete it without opening it; since 2026-12-03 (Dan's request: the ✕ sits
+where a tap meant for the pill lands) a pill holding words asks first, naming it and its word count, and only OK deletes
+it; an empty pill goes at once. On `/m`, **Delete draft** below
 the chip strip deletes the active draft even when its chip is scrolled out of sight; **Restore deleted draft** appears
-beside it when there is a draft to recover. Neither needs a hold. A draft awaiting a Send receipt still cannot be
-deleted. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
+beside it when there is a draft to recover. Neither needs a hold or asks. A draft awaiting a Send receipt still cannot be
+deleted. The row slides the active pill into view only when the box moves to another pill, never because a chunk or a
+mark landed in another one, so no pill moves under a finger. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
 **✨ Use Refine result**, **Copy text**, **Delete draft** and **Restore deleted draft** (the last deleted draft with
 words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
@@ -2319,7 +2322,7 @@ the box apart from it (a band inside its bottom edge, see *Phone Manager page*),
 **↩ Reply pills are pills of the same strip (2026-11-22).** A reply left open in ↩ Reply waits after ＋ as a dashed violet ↩ pill
 (`reply.js` hands its replies to the strip: `mount`'s `others`, the same `makePill` and press rule), with the same **✕** and the same hold
 or right-click menu: **Open reply**, **Delete reply**, **Restore deleted draft**. A tap still opens the Reply view, whose top row now has
-**🗑 Delete** beside ✕. Each deletes the whole reply in one tap, without a question; its words go to the same one restore slot
+**🗑 Delete** beside ✕. Each deletes the whole reply (the pill's ✕ asks first when the reply holds words, as a draft's does); its words go to the same one restore slot
 (`keepDeleted`; `restoreDeleted` hands a reply back to `reply.js`), so **Restore deleted draft** brings back whatever was deleted last,
 a ↩ reply on its pill or a draft in the box. The phone's labelled **Delete draft** stays the box's draft only (its border wears that
 draft's colour). A reply finished on this page (sent, emptied or deleted) also removes the stored copies it took in from earlier loads of
@@ -5973,7 +5976,9 @@ short UTF-8 fingerprints and original/submitted match flags, never the message t
 field, size and shape. Invalid JSON gets its error offset and a bounded structure-only excerpt with all
 other characters masked. The full raw record stays behind a separate **local only** disclosure, not a Copy
 choice. A settled, durable, acknowledged phone record whose draft handling is finished also offers **Dismiss**:
-one deliberate confirmation deletes only those exact bytes. A changed, unresolved or unhandled record stays;
+one deliberate confirmation deletes only those exact bytes. Its line (2026-12-03) reads, dimmed, as the old record of a
+message already delivered, with its date, written by an earlier page version: history, not a failure (`oldRecordLine`);
+any other set-aside record keeps the **Unreadable … set aside** wording. A changed, unresolved or unhandled record stays;
 nothing is resent and no draft is deleted. Validation, holds and receipt matching are unchanged.
 Setup, New Manager, Sub-session and model-sheet
 status text also copies on a tap or through its adjacent **Copy** button. Credential fields and private
@@ -6033,7 +6038,14 @@ its cancel), its remaining chunks land and refine in its own draft by id (`phone
 pass runs and it sends exactly once; the pill a recording began on is never swept while its words are in flight
 (`drafts.hold`), ✕ Cancel send follows the pill on screen (tap back on a busy pill to cancel that turn), several turns
 may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
-(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`).
+(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`). **Since 2026-12-03 a
+live recording writes into the draft in the box:** ＋, a pill's tap, a delete or Restore while it records or is paused
+moves it at a chunk boundary (`dictation.js` `follow`, called from `m.js` `showActiveDraft`): what was said before lands
+in the draft it was said into, which then takes a plain Finish (its final structure pass, nothing sent), and the same
+recording goes on into the box's draft in the same state, so 📤 sends the box's draft. Only a pill whose finish will
+still send (or whose Send waits at the gate) is frozen for 🎙 and for a recording following the box (`sendingOn`); a
+plain finish still draining no longer refuses a recording. Dan's report of text landing in the old pill after ＋
+(Manager-Session-355) is `--suite phone-pills`.
 
 **The Manager at the 📤 tap stays the destination.** Finish and send captures the selected composer
 Manager synchronously, before the remaining chunks drain. Later chunk Refines, the final structure pass

@@ -351,13 +351,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // ✕ Cancel send (#m-send-cancel, in the box's column where 📤 or ⌨ sat; sendGate) while a Send waits: first 🎙's last
   // chunks (dictation.js options.pending: its cancelSend makes that recording's finish a plain Finish), then the final
-  // structure pass. Several turns may drain at once: the bar names that one is sending while any does.
+  // structure pass. The gate's waits are the one record of what waits: its chunks-phase wait on the shown draft (or the
+  // oldest) puts SENDING_TEXT in the bar (gateShown), so the line goes the moment that wait ends, however it ends.
   const SENDING_TEXT='📤 Sends once the last chunk is in and refined …';
-  const pendingChunks=new Set();
-  function dictationPending(id, on) {
-    sendGate?.chunks(id,on,()=>dictation?.cancelSend(id));
-    if (on) pendingChunks.add(id); else pendingChunks.delete(id);
-    if (pendingChunks.size) structureBar(SENDING_TEXT);
+  function dictationPending(id, on) { sendGate?.chunks(id,on,()=>dictation?.cancelSend(id)); }
+  // The gate's shown wait (structure-pass.js gate show): ✕ Cancel send while any, and the chunks phase's line.
+  function gateShown(pending) {
+    const x=$('send-cancel'); if (x) x.hidden=!pending;
+    if (pending?.phase === 'chunks') structureBar(SENDING_TEXT);
     else if ($('structure')?.querySelector('.m-structure-text')?.textContent === SENDING_TEXT) structureBar('');
   }
 
@@ -501,7 +502,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       composerProblem(null,id,'delivery');
     }
   }
-  // The active draft into the box (after a switch, ＋, a delete, a sent draft, an Undo Refine or another tab's change).
+  // @beacon[
+  //   id=opc-pane@phoneShowActiveDraft,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one owner of the box showing the active draft (after a switch, ＋, a delete, Restore, a sent draft, an Undo Refine or another tab's change). A live 🎙 recording follows the box from here (dictation.js follow): what was said before lands in the draft it was said into, the rest in the box's draft; a pill whose finish will still send stays frozen and the recording stays where it is, saying so.,
+  // ]
   function showActiveDraft() {
     if (!drafts) return;
     const d=drafts.active(), box=$('draft');
@@ -512,6 +518,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       fitDraft();
     }
     syncRefine();
+    const following=dictation?.follow?.();
+    if (following) void following.then(result=>{
+      if (result !== 'busy' || !drafts) return;
+      const at=dictation.target();
+      notice('🎙 Still recording into the '+drafts.nameOf(at)+' draft: the one in the box is finishing its Send. Tap the '+drafts.nameOf(at)+' pill to see the words.',false);
+    });
   }
   // The box wears the active draft's colour, flashing while that draft refines; Last original is that draft's.
   function paintDraftBox() {
@@ -3511,7 +3523,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@renderJournals,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Repaint existing Send holds without changing their rules. Set-aside records keep stable disclosures and compact Copy summaries. A fully settled acknowledged handled phone record alone offers deliberate confirmed Dismiss through dismissBadJournal; unresolved records never do. Full raw text remains local only and no display action sends.,
+  //   comment=Repaint existing Send holds without changing their rules. Set-aside records keep stable disclosures and compact Copy summaries. A fully settled acknowledged handled phone record alone offers deliberate confirmed Dismiss through dismissBadJournal, and its line reads as old delivered history (oldRecordLine), dimmed, not as a failure; unresolved records never do and keep the Unreadable wording. Full raw text remains local only and no display action sends.,
   // ]
   function renderJournals() {
     for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
@@ -3551,7 +3563,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         details=document.createElement('details'); details.dataset.recordKey=id; details.setAttribute('data-opc-no-handles','');
         const summary=document.createElement('summary'), label=document.createElement('span'), text=document.createElement('textarea'),
           full=document.createElement('details'), fullLabel=document.createElement('summary'), rawText=document.createElement('textarea');
-        label.textContent='Unreadable '+kind+' record set aside (does not hold Send): '+key;
+        label.className='m-record-label';
         text.readOnly=true; text.rows=12; text.className='m-record-summary'; text.setAttribute('aria-label','Small investigation summary: '+key);
         fullLabel.textContent='Full raw record (local only; larger; not copied)';
         rawText.readOnly=true; rawText.rows=12; rawText.className='m-record-raw'; rawText.setAttribute('aria-label','Full unreadable '+kind+' record: '+key);
@@ -3563,8 +3575,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       const text=details.querySelector('.m-record-summary'), rawText=details.querySelector('.m-record-raw'), value=raw ?? '';
       if (rawText.value !== value || !text.value) { rawText.value=value; text.value=phoneJournalReport(kind,key,value).text; }
+      // A finished, delivered record an earlier page version wrote in a shape this one does not read (the 11-20 bound
+      // Send's witness, J8MXLL Leg 6) is history, not a failure: it says so, quietly, beside its Dismiss.
+      const finished=kind === 'phone Send' && dismissibleBadJournal(key,value), label=details.querySelector('.m-record-label');
+      const wording=finished ? oldRecordLine(key,value) : 'Unreadable '+kind+' record set aside (does not hold Send): '+key;
+      if (label && label.textContent !== wording) label.textContent=wording;
+      details.dataset.finished=String(finished);
       let dismiss=details.querySelector('.m-record-dismiss');
-      if (kind === 'phone Send' && dismissibleBadJournal(key,value)) {
+      if (finished) {
         if (!dismiss) {
           dismiss=document.createElement('button'); dismiss.type='button'; dismiss.className='m-record-dismiss'; dismiss.textContent='Dismiss';
           dismiss.title='Delete this finished acknowledged record from this browser; nothing is resent';
@@ -3574,6 +3592,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       } else dismiss?.remove();
     }
     for (const [id,node] of existing) if (!kept.has(id)) node.remove();
+  }
+  function oldRecordLine(key,raw) {
+    let at=null; try { at=JSON.parse(raw)?.createdAt; } catch (_) { /* dismissible records parse */ }
+    const day=Number.isFinite(at) ? ' ('+new Date(at).toLocaleDateString([], {month:'short',day:'numeric'})+')' : '';
+    return 'Old record of a message already delivered'+day+', kept aside: an earlier version of this page wrote it in a form this one '+
+      'does not read. Nothing is pending and it holds no Send; Dismiss removes it. '+key;
   }
   function dismissibleBadJournal(key,raw) {
     try {
@@ -7060,8 +7084,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       structureBar('');
     });
     sendGate=structure ? opcStructure.gate({lane:structure,bar:structureBar,say:text=>notice(text,false,'status',true),
-      boxId:()=>drafts ? drafts.activeId() : null,
-      show:pending=>{ const x=$('send-cancel'); if (x) x.hidden=!pending; }}) : null;
+      boxId:()=>drafts ? drafts.activeId() : null,show:gateShown}) : null;
     $('send-cancel')?.addEventListener('pointerdown',event=>event.preventDefault());  // the draft keeps its focus
     $('send-cancel')?.addEventListener('click',()=>void sendGate?.cancel());
     if (globalThis.opcDictation && $('mic')) dictation=opcDictation.create({button:$('mic'),notice:(text,error)=>{ if (error) composerProblem(text); notice(text,error,'status',!error); },
@@ -7069,7 +7092,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       targetId:()=>state.selected,  // passive diagnostic identity only; dictation never chooses or validates a target
       targetLifecycle:()=>state.target?.lifecycle ?? null,
       began:id=>drafts?.hold(id),ended:id=>drafts?.unhold(id),
-      busyDraft:id=>!!(dictation && dictation.draining(id)) || !!sendGate?.waitingOn(id),
+      // Frozen for 🎙 (a start, or a live recording following the box): a pill whose finish will still send, or whose
+      // Send waits at the gate. A plain finish still draining (a Finish, a cancelled send, a part left by ＋) is not.
+      busyDraft:id=>!!dictation?.sendingOn?.(id) || !!sendGate?.waitingOn(id),
       ownBox:node=>node === $('draft'),menu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       pauseButton:$('mic-pause'),keyboardButton:$('kbd')});
     else if ($('mic')) $('mic').hidden=true;
