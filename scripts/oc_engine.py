@@ -2,7 +2,8 @@
 """oc.sh engine: the Engine Room's engine (spec [ap:D0GOY0] §5), its one loop, the keeper, and the check outside it.
 
     oc.sh engine status [--json]     the keeper's last pass (when, its steps, its errors), its system unit's state, and
-                                     the engine check's: its timer, its last look, its last alarm and recovery
+                                     the engine check's: its timer, its last look, its last alarm and recovery, and the
+                                     background jobs it watches
     oc.sh engine pass                one pass by hand (what the service runs every five seconds)
     oc.sh engine run [--passes N]    the loop itself: the system unit oc-engine.service runs this
     oc.sh engine check [--dry-run | --drill KIND] [--json]
@@ -12,8 +13,12 @@
                                      its heartbeat says it cannot read its delivery table, or that its passes have not
                                      reached Workflowy for fifteen minutes, it tells the primary Manager at once, once
                                      per outage, and once more when that ends; quiet while the tripwire's halt holds it
-                                     frozen, and just after a start or the boot. --dry-run looks and prints what it
-                                     would send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
+                                     frozen, and just after a start or the boot. The same look watches the background
+                                     jobs (JOBS: the systemd rows of what should be running) from systemd's own record,
+                                     and tells the primary, once a job's runs keep failing, a run hangs, no run has
+                                     ended well for too long, a service stays down, or the exporter's bookmark stands
+                                     still, and once when it runs well again. --dry-run looks and prints what it would
+                                     send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
                                      unreadable, table, workflowy, recovered) composes that message as of now and routes
                                      it the same way as a dry run, sending nothing.
     oc.sh engine install [--print]   write oc-engine.service and the check's oc-engine-check.service and .timer into
@@ -24,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
@@ -34,7 +40,9 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+import threading
 import time
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 UNIT = "oc-engine"
@@ -43,7 +51,7 @@ UNIT_FILE = HERE / "systemd" / f"{UNIT}.service"
 UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer")   # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
-         "ActiveEnterTimestamp")      # unit_state's one systemctl reading
+         "ActiveEnterTimestamp", "ExecMainStartTimestamp")      # unit_state's one systemctl reading
 PATIENCE = 5.0     # seconds the check waits for the store: its own look, and every store read on its send path
 MEMORY = "engine-check.json"          # what the check has told, beside the store and never in it
 TABLE = "table"   # the outage of a keeper that passes but cannot read its delivery table (its heartbeat says so)
@@ -113,26 +121,38 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active); a failed reading says so in error. Read by engine status and the engine check.,
+#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began); a failed reading says so in error. Read by engine status and the engine check (the keeper's unit, and each background job's service and timer).,
 # ]
-def unit_state(name: str = f"{UNIT}.service") -> dict:
-    """systemctl's reading of one unit: installed, enabled, active, sub, frozen, restarts (systemd's automatic restarts
-    since the unit's last start), result, since (when it last became active, epoch seconds); or error."""
+def unit_state(name: str = f"{UNIT}.service", *, user: bool = False) -> dict:
+    """systemctl's reading of one unit (``user``: of the user's own manager): installed, enabled, active, sub, frozen,
+    restarts (systemd's automatic restarts since the unit's last start), result, since (when it last became active),
+    started (when its current or last run began; both epoch seconds); or error."""
     try:
-        done = subprocess.run(["systemctl", "show", name, "--timestamp=unix", "--property=" + ",".join(SHOWN)],
-                              capture_output=True, text=True, timeout=20)
+        done = subprocess.run(["systemctl", *(["--user"] if user else []), "show", name, "--timestamp=unix",
+                               "--property=" + ",".join(SHOWN)], capture_output=True, text=True, timeout=20,
+                              env=_user_env() if user else None)
         if done.returncode:
             raise subprocess.SubprocessError((done.stderr or done.stdout).strip()[:200] or f"exit {done.returncode}")
     except (OSError, subprocess.SubprocessError) as error:
-        return {"installed": (UNIT_DIR / name).exists(), "enabled": "?", "active": "?",
+        return {"installed": None if user else (UNIT_DIR / name).exists(), "enabled": "?", "active": "?",
                 "error": f"unreadable ({type(error).__name__}: {error})"[:240]}
     seen = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
-    since, restarts = seen.get("ActiveEnterTimestamp", "").lstrip("@"), seen.get("NRestarts", "")
+
+    def stamp(key):
+        value = seen.get(key, "").lstrip("@")
+        return float(value) if value.replace(".", "", 1).isdigit() else None
+    restarts = seen.get("NRestarts", "")
     return {"installed": seen.get("LoadState") not in (None, "", "not-found"),
             "enabled": seen.get("UnitFileState") or "?", "active": seen.get("ActiveState") or "?",
             "sub": seen.get("SubState") or "?", "frozen": seen.get("FreezerState") in ("frozen", "freezing"),
             "restarts": int(restarts) if restarts.isdigit() else None, "result": seen.get("Result") or None,
-            "since": float(since) if since.replace(".", "", 1).isdigit() else None}
+            "since": stamp("ActiveEnterTimestamp"), "started": stamp("ExecMainStartTimestamp")}
+
+
+def _user_env() -> dict:
+    """The environment a user unit's reading needs: systemctl --user finds the user's manager at XDG_RUNTIME_DIR, which
+    a system unit's process (the check runs as one) does not have."""
+    return {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}
 
 
 # ---------------------------------------------------------------------------------------------- the check
@@ -206,6 +226,134 @@ def _halt() -> str | None:
         return oc_tripwire.halt_in_force()
     except Exception:  # noqa: BLE001 — no tripwire, no halt
         return None
+
+
+# ---------------------------------------------------------------------------------------------- the background jobs
+
+class Job(NamedTuple):
+    """One background job the check watches beside the keeper."""
+    unit: str                    # its systemd unit (UNIT.service, and UNIT.timer for a timer's job)
+    what: str                    # what it is and when it runs, in the words of ✅ A HEALTHY SYSTEM [ap:813C0E]
+    every: float | None = None   # a timer's job: how often it runs, in seconds; None: a service that runs continuously
+    user: bool = False           # a user unit (systemctl --user)
+    bookmark: bool = False       # the exporter: its bookmark in the write journal is watched too
+
+
+MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
+# What the check watches beside the keeper: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E] (what should be
+# running), less the keeper and this check, and the vendor's cloudflared-update; and the two memory jobs that page does
+# not list yet. A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export timer --off`
+# leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled. What has no systemd unit here
+# (OpenCode, the proxy, the Manager App, the Claude host, the Windows tasks, NEXUS) the check cannot see from systemd.
+JOBS = (
+    Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
+    Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
+    Job("oc-mem-ingest", "the Manager memory ingest, every 15 minutes", 15 * MINUTE),
+    Job("oc-mem-claims", "the Manager memory claim writer, daily", DAY),
+    Job("wsl-backup-15m", "the WSL file and conversation snapshot, every 15 minutes", 15 * MINUTE),
+    Job("wsl-backup-1h", "the Workflowy cache copy and Library catch-up, hourly", HOUR),
+    Job("wsl-backup-6h", "the usage and Claude host database copies, every 6 hours", 6 * HOUR),
+    Job("wsl-backup-daily", "the daily base, local Git and Library set, daily", DAY),
+    Job("wsl-backup-weekly", "the backup read-back test, weekly", 7 * DAY),
+    Job("oc-archive-daily", "the Workflowy archive, daily", DAY),
+    Job("oc-tripwire", "the WSL sentinel watcher, continuous"),
+    Job("oc-memory-cap-watch", "the agent command memory cap and OOM watcher, continuous"),
+    Job("cloudflared", "the Cloudflare phone door, continuous"),
+    Job("usage-db-sample", "the usage meter readings, every 5 minutes", 5 * MINUTE, user=True),
+    Job("usage-db-build", "the usage call ledger load, every 15 minutes", 15 * MINUTE, user=True),
+    Job("usage-db-backup", "the usage ledger copy to the Library, daily", DAY, user=True),
+    Job("oc-strands", "the waker of OpenCode sessions a restart left waiting, every 2 minutes", 2 * MINUTE, user=True),
+    Job("oc-upgrade-watch", "the check for software upgrades, weekly", 7 * DAY, user=True),
+    Job("oc-base-warm", "the keeper of warm Claude fork bases, every minute", MINUTE, user=True),
+    Job("oc-phone-links", "the phone links and HTML reports server, continuous", user=True),
+)
+FAILING_AFTER = 15 * MINUTE   # failing: every run for this long has failed (two at least, for a job run hourly or more)
+CALM_AFTER = 15 * MINUTE      # well again: its newest run passed, and none has failed for this long
+STUCK_AFTER = HOUR            # the exporter's bookmark unmoved through an hour of its runs, the journal grown past it
+RUNS_READ = 200               # the newest runs read from the journal at each look
+POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (its Git, on E:)
+# systemd's own record of a run's end, by its catalogued message ids (sd-messages.h), never by the words it logs:
+SUCCEEDED = {False: "7ad2d189f7e94e70a38c781354912448",   # a system unit: "Deactivated successfully"
+             True: "39f53479d3a045ac8e11786248231fbf"}    # a user manager logs that at debug only: its start job done
+FAILED = "d9b373ed55a64feb8242e02dbe79a49c"               # "Failed with result '…'", with UNIT_RESULT, either manager
+ENABLED = ("enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "indirect")
+OK = "ok"
+
+
+def _late(job: Job) -> float:
+    """How long a timer's job may go without a run that ended well: its period, and an hour or a quarter of it more."""
+    return job.every + max(job.every / 4, HOUR)
+
+
+def job_runs(name: str, *, user: bool = False) -> dict:
+    """A unit's newest runs as systemd recorded them (journalctl, matched on its catalogued message ids: SUCCEEDED,
+    FAILED) → {last_good, last_failure, result (the newest failure's UNIT_RESULT), failed (runs failed since the last
+    good one), failing_since (the first of them), more (more failed than were read)}; {error} when unreadable."""
+    match = ["--user", f"USER_UNIT={name}"] if user else ["_PID=1", f"UNIT={name}"]   # systemd's own records of it
+
+    def read(ids, limit):
+        done = subprocess.run(["journalctl", "--no-pager", "-o", "json", "--output-fields=MESSAGE_ID,UNIT_RESULT",
+                               "-n", str(limit), *match, *(f"MESSAGE_ID={i}" for i in ids)],
+                              capture_output=True, text=True, timeout=20)
+        if done.returncode:
+            raise subprocess.SubprocessError((done.stderr or done.stdout).strip()[:200] or f"exit {done.returncode}")
+        rows = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        return sorted((int(r["__REALTIME_TIMESTAMP"]) / 1e6, r.get("MESSAGE_ID") != FAILED, r.get("UNIT_RESULT"))
+                      for r in rows)
+    try:
+        runs = read((SUCCEEDED[user], FAILED), RUNS_READ)
+        good = [t for t, ok, _ in runs if ok]
+        if not good and len(runs) >= RUNS_READ:     # every run read failed: its last good one is older
+            good = [t for t, _, _ in read((SUCCEEDED[user],), 1)]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return {"error": f"unreadable ({type(error).__name__}: {' '.join(str(error).split())[:200]})"}
+    last_good = good[-1] if good else None
+    failed = [(t, word) for t, ok, word in runs if not ok]
+    streak = [t for t, _ in failed if last_good is None or t > last_good]
+    return {"last_good": last_good, "last_failure": failed[-1][0] if failed else None,
+            "result": failed[-1][1] if failed else None, "failed": len(streak),
+            "failing_since": streak[0] if streak else None, "more": len(streak) >= RUNS_READ}
+
+
+def export_positions() -> dict:
+    """The exporter's bookmark and the write journal's end, read as `oc.sh export status` reads them (its own Exporter
+    and Journal), and only compared, never parsed → {cursor, end}; {} when the export is not set up; {error}."""
+    try:
+        import oc_export
+        from oc_export_git import Repo
+        settings = oc_export.load_settings()
+        if not settings.configured:
+            return {}
+        exporter = oc_export.Exporter(Repo(settings.repository), None, settings,
+                                      journal=oc_export.Journal(oc_export.journal_folder()))
+        return {"cursor": exporter.cursor(), "end": exporter.journal.end()}
+    except Exception as error:  # noqa: BLE001 — a reader that moved or broke is said, never raised
+        return {"error": f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"}
+
+
+def job_readings() -> dict:
+    """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
+    (unit_state), and while a timer runs, its job's runs from the journal (job_runs) and the exporter's positions."""
+    readings = {}
+    for job in JOBS:
+        seen = readings[job.unit] = {"service": unit_state(f"{job.unit}.service", user=job.user)}
+        if job.every:
+            seen["timer"] = unit_state(f"{job.unit}.timer", user=job.user)
+            if seen["timer"].get("active") == "active":
+                seen["runs"] = job_runs(f"{job.unit}.service", user=job.user)
+                if job.bookmark:
+                    seen["positions"] = _within(POSITIONS_WAIT, export_positions)
+    return readings
+
+
+def _within(seconds: float, read) -> dict:
+    """read(), or {error} when it has not answered within ``seconds``: the exporter's Git runs on E:, whose stall must not
+    hold this oneshot unit (and so the next minute's look at the keeper); a read left behind ends with the unit."""
+    box: dict = {}
+    thread = threading.Thread(target=lambda: box.update(value=read()), daemon=True, name="engine-check-read")
+    thread.start()
+    thread.join(seconds)
+    return box.get("value", {"error": f"no answer within {seconds:g} s"})
 
 
 def diagnose(unit: dict, readable: bool, restarting: bool) -> str:
@@ -284,6 +432,82 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
              "unreached_since": unreached_since}
     return {"state": state, "kind": kind, "silent_since": unreached_since if kind == WORKFLOWY else since,
             "last_pass_at": last_pass, "pass": number, "reason": reason, "facts": facts, "carry": carry}
+
+
+def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> dict:
+    """The background jobs' decision, pure, judge's twin for the rows of JOBS → {unit: verdict, in the shape advance
+    reads}, from facts a person sees in systemctl and journalctl (job_readings) and the check's memory of each job:
+    failing (every run for fifteen minutes has failed: two at least for a job run hourly or more often, its one run for
+    a rarer job); hung or late (no run has ended well for its period and an hour more, a run going or none: a run that
+    hangs never fails); stuck (the exporter's bookmark has not moved through an hour of its runs while the write journal
+    grew past it); stopped (its timer enabled but not running), down (a continuous service not running, or restarted at
+    every look) and unreadable, each once it has lasted five minutes; else watching (a fault not yet past its limit),
+    ok (its newest run passed and none has failed for fifteen minutes), off (switched off or not installed: Dan's
+    switch) or halted (the tripwire's halt stands: quiet)."""
+    return {job.unit: _job_verdict(now, job, readings.get(job.unit) or {}, halt, memory.get(job.unit) or {})
+            for job in JOBS}
+
+
+def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
+    """One job's verdict at this look (judge_jobs, the rules)."""
+    from engine.seats.health import STALE_AFTER
+    service, timer, runs = seen.get("service") or {}, seen.get("timer") or {}, seen.get("runs") or {}
+    switch = timer if job.every else service       # what says whether it should run: its timer, or the service itself
+    carry = {"first_look_at": memory.get("first_look_at") or now, "trouble_since": None, "restarts": None,
+             "bookmark": None, "bookmark_since": None}
+
+    def said(state, reason, *, kind=None, since=None, good=None, **facts):
+        return {"state": state, "kind": kind, "silent_since": since, "reason": reason, "carry": carry, "pass": None,
+                "last_pass_at": good, "facts": {k: v for k, v in facts.items() if v is not None}}
+
+    if halt:
+        carry.update({k: memory.get(k) for k in carry if k != "first_look_at"})
+        return said("halted", "quiet while the tripwire's halt stands")
+    error = switch.get("error") or service.get("error") or runs.get("error")
+    if not error and not switch.get("installed"):
+        return said("off", "not installed here")
+    if not error and switch.get("active") != "active" and switch.get("enabled") not in ENABLED:
+        return said("off", f"{'its timer is' if job.every else 'it is'} switched off ({switch.get('enabled')})")
+    restarts, before = service.get("restarts"), memory.get("restarts")
+    restarted = not job.every and None not in (restarts, before) and restarts > before
+    carry["restarts"] = restarts if restarts is not None else before
+    if error or switch.get("active") != "active" or restarted:    # unreadable · a timer stopped · a service down
+        since = carry["trouble_since"] = memory.get("trouble_since") or now
+        kind = "unreadable" if error else "stopped" if job.every else "down"
+        facts = {"error": error, "active": switch.get("active"), "sub": switch.get("sub"),
+                 "result": switch.get("result"), "restarts": restarts if restarted else None}
+        words = job_words(job, kind, facts, since, now)
+        if now - since < STALE_AFTER:
+            return said("watching", f"{words}: told if it lasts five minutes", **facts)
+        return said(kind, words, kind=kind, since=since, **facts)
+    if not job.every:
+        return said(OK, f"running since {_when(service.get('since'), now)}", good=service.get("since") or now)
+    last_good, last_bad, streak = runs.get("last_good"), runs.get("last_failure"), runs.get("failing_since")
+    started = service.get("started") if service.get("active") in ("activating", "active", "deactivating") else None
+    since = max([t for t in (last_good, timer.get("since")) if t], default=None) or carry["first_look_at"]
+    failing = streak is not None and now - streak >= FAILING_AFTER and (
+        (runs.get("failed") or 0) >= 2 or job.every > HOUR)
+    late = now - since > _late(job)
+    at, stuck = seen.get("positions") or {}, False
+    if job.bookmark and "error" in at:              # unread at this look: the count so far stands
+        carry.update(bookmark=memory.get("bookmark"), bookmark_since=memory.get("bookmark_since"))
+    elif job.bookmark and at.get("cursor") and at.get("end") not in (None, at["cursor"]):   # the journal grew past it
+        same = at["cursor"] == memory.get("bookmark")
+        carry.update(bookmark=at["cursor"], bookmark_since=(memory.get("bookmark_since") or now) if same else now)
+        stuck = max(last_good or 0, last_bad or 0) - carry["bookmark_since"] >= STUCK_AFTER   # runs ended, unmoved
+    kind = "failing" if failing else ("hung" if started else "late") if late else "stuck" if stuck else None
+    facts = {"last_good": last_good, "last_failure": last_bad, "result": runs.get("result"),
+             "failed": runs.get("failed") or None, "more": runs.get("more") or None, "started": started}
+    if kind:
+        since = streak if kind == "failing" else carry["bookmark_since"] if kind == "stuck" else since
+        return said(kind, job_words(job, kind, facts, since, now), kind=kind, since=since, good=last_good, **facts)
+    if last_bad is not None and not (last_good and last_good > last_bad and now - last_bad >= CALM_AFTER):
+        return said("watching", f"a run failed at {_when(last_bad, now)} ({runs.get('result') or '?'}): " + (
+            "told if its runs keep failing" if streak else "its newest passed; well again after fifteen quiet minutes"),
+            good=last_good, **facts)
+    unread = f"; its bookmark cannot be read ({at['error']})" if job.bookmark and "error" in at else ""
+    return said(OK, (f"its last good run {_when(last_good, now)}" if last_good else "no run yet") + unread,
+                good=last_good, **facts)
 
 
 def outage_words(kind: str, facts: dict, since: float, now: float) -> str:
@@ -369,6 +593,73 @@ def recovery_text(outage: dict, now: float, *, failure: dict | None = None, dril
     return text
 
 
+def _span(seconds: float) -> str:
+    """A length of time in words: minutes under two hours, hours under two days, else days."""
+    if seconds < 2 * HOUR:
+        return _minutes(seconds)
+    return f"{int(seconds // HOUR)} hours" if seconds < 2 * DAY else f"{int(seconds // DAY)} days"
+
+
+def _when(ts, now: float) -> str:
+    """A moment in words: its time, and its date when that is not today's (UTC)."""
+    if not ts:
+        return "never"
+    at, today = (datetime.fromtimestamp(float(t), timezone.utc) for t in (ts, now))
+    return at.strftime("%H:%M UTC" if at.date() == today.date() else "%Y-%m-%d %H:%M UTC")
+
+
+def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str:
+    """One background job's fault in words, for the alarm and `engine status`."""
+    if kind == "failing":
+        good = (f"its last good run was at {_when(facts['last_good'], now)}" if facts.get("last_good") else
+                "no good run is on record")
+        n = facts.get("failed") or 0
+        return (f"every run since {_when(since, now)} has failed ({n}{' or more' if facts.get('more') else ''} "
+                f"run{'' if n == 1 else 's'} in {_span(now - since)}; the newest at "
+                f"{_when(facts.get('last_failure'), now)}: {facts.get('result') or '?'}); {good}")
+    if kind == "hung":
+        return (f"a run has been going since {_when(facts.get('started'), now)} "
+                f"({_span(now - (facts.get('started') or now))}), and none has ended well since {_when(since, now)}")
+    if kind == "late":
+        return f"no run has ended well since {_when(since, now)} ({_span(now - since)}), and none is going"
+    if kind == "stuck":
+        return (f"its runs end, but its bookmark in the write journal has not moved since {_when(since, now)} "
+                f"({_span(now - since)}) while the journal grew past it: what was written since is not in Git")
+    if kind == "stopped":
+        return f"its timer is enabled but not running (it reads {facts.get('active') or '?'}) since {_when(since, now)}"
+    if kind == "unreadable":
+        return f"systemd's record of it cannot be read since {_when(since, now)}: {facts.get('error')}"
+    if facts.get("restarts"):
+        return f"systemd keeps restarting it ({facts['restarts']} automatic restarts so far) since {_when(since, now)}"
+    result = f", {facts['result']}" if facts.get("result") not in (None, "success") else ""
+    return (f"it is not running since {_when(since, now)}: its unit reads {facts.get('active') or '?'} "
+            f"({facts.get('sub') or '?'}{result})")
+
+
+def job_alarm_text(job: Job, outage: dict, now: float) -> str:
+    """One job's alarm: what is wrong since when, and where to look."""
+    user = " --user" if job.user else ""
+    return "\n".join([f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
+                      f"{job_words(job, outage['kind'], outage.get('facts') or {}, outage['since'], now)}.",
+                      f"Look: journalctl{user} -u {job.unit} -n 50 --no-pager · systemctl{user} status {job.unit}"
+                      + (f" · {LAUNCHER} export status" if job.bookmark else "")
+                      + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]",
+                      "The engine check tells you once more when it runs well again."])
+
+
+def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | None = None) -> str:
+    """One job's recovery: since when it runs well, after how long, and whether its alarm ever reached anyone."""
+    since = outage["since"]
+    back = max(outage.get("resumed_at") or now, since)
+    text = (f"BACKGROUND JOB BACK: {job.unit} ({job.what}) runs well again "
+            f"({'its last good run' if job.every else 'running since'} {_when(back, now)}), after "
+            f"{_span(back - since)} ({_when(since, now)} to {_when(back, now)}; it was {outage['kind']}).")
+    if not outage.get("told"):
+        why = f" ({failure.get('detail')})" if failure and failure.get("detail") else ""
+        text += f" The engine check could not tell you when it began{why}."
+    return text
+
+
 def _family(kind: str) -> str:
     """The outage a kind belongs to: every silence of the keeper is one (hung, then stopped, is still one), its table
     another, Workflowy a third."""
@@ -380,7 +671,8 @@ def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]
     outage}. An alarm once per outage (owed until it is handed over), one recovery when it ends. A keeper that does not
     pass, one that cannot read its table and one whose passes cannot reach Workflowy are three outages, each told: one
     that becomes another (a silence that becomes the table as it passes again on a table it cannot read, Workflowy
-    unreachable that becomes a silence) opens a new one."""
+    unreachable that becomes a silence) opens a new one. A background job's memory is advanced the same way, one job
+    at a time: its faults are one outage (failing that becomes hung is still one), ended when it is ok."""
     new = {**memory, **verdict["carry"], "last_look_at": now, "state": verdict["state"], "reason": verdict["reason"]}
     outage = memory.get("outage")
     if outage and verdict["kind"] and _family(outage["kind"]) != _family(verdict["kind"]):
@@ -390,7 +682,7 @@ def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]
                   "kind": verdict["kind"], "reason": verdict["reason"], "facts": verdict["facts"]}
         new.update(outage=outage, recovery=None)    # a new silence supersedes a recovery not yet told
         return new, (None if outage.get("told") else {"what": "alarm", "outage": outage})
-    if outage and verdict["state"] == "passing":
+    if outage and verdict["state"] in ("passing", OK):
         new.update(outage=None, recovery={**outage, "resumed_at": verdict["last_pass_at"], "pass": verdict["pass"]})
     return new, ({"what": "recovery", "outage": new["recovery"]} if new.get("recovery") else None)
 
@@ -465,41 +757,97 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), and so is one whose heartbeat has said at every look for fifteen minutes that its passes cannot reach Workflowy (workflowy; the keeper keeps that error on both beats through an outage), each told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename); it never restarts, stops or thaws oc-engine and never writes its store. --dry-run changes nothing.,
+#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), and so is one whose heartbeat has said at every look for fifteen minutes that its passes cannot reach Workflowy (workflowy; the keeper keeps that error on both beats through an outage), each told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. Then, once the keeper's word is out, the background jobs of JOBS (the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E]): job_readings reads each from systemd (its unit, a timer's runs from the journal by catalogued message id, the exporter's bookmark), judge_jobs decides (failing, hung, late, stuck, stopped, down, unreadable; quiet when switched off or halted), and each job's outage is told once and once more when it runs well again, every job owed at one look in ONE message. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename; the jobs' under jobs); it never restarts, stops or thaws oc-engine or a job, and never writes the store. --dry-run changes nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
-    """One look → {state, reason, told (alarm · recovery · None), sent, owed, memory}. ``world`` (tests) passes the
-    unit's reading (``unit``), the one thing read from systemd."""
+    """One look → {state, reason, told (alarm · recovery · None), sent, owed, memory, jobs ({unit: state}), jobs_told
+    ([(unit, alarm · recovery)]), jobs_sent}. ``world`` (tests) passes the unit's reading (``unit``) and the jobs'
+    (``jobs``), what is read from systemd."""
     world = world or {}
     now = time.time() if now is None else now
     with _alone() as alone:
         if not alone:
             return {"state": "busy", "reason": "another engine check is looking now: nothing done", "told": None,
-                    "sent": None, "owed": False, "memory": recall()}
+                    "sent": None, "owed": False, "memory": recall(), "jobs": None, "jobs_told": [], "jobs_sent": None}
         memory = recall()
         unit = world["unit"] if "unit" in world else unit_state()
-        verdict = judge(now, unit, keeper_reading(patience=patience), _halt(), memory)
+        halt = _halt()
+        verdict = judge(now, unit, keeper_reading(patience=patience), halt, memory)
         new, owed = advance(now, verdict, memory)
         sent = None
         if owed is not None:
             text = (alarm_text(owed["outage"], now) if owed["what"] == "alarm" else
                     recovery_text(owed["outage"], now, failure=memory.get("last_failure")))
             sent = send(text, dry_run=dry_run, patience=patience)
-            record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
-            if sent["outcome"] in ("delivered", "dispatched"):
-                if owed["what"] == "alarm":
-                    new["outage"] = {**new["outage"], "told": record}
-                    new["last_alarm"] = record
-                else:
-                    new["recovery"] = None
-                    new["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
-            elif sent["outcome"] == "refused":
-                new["last_failure"] = {**record, "what": owed["what"]}
+            _settle(new, owed, sent, now)
+        # The background jobs, once the keeper's word is out: nothing they read (journalctl, the exporter's Git on E:)
+        # can delay or stop it.
+        known = memory.get("jobs") or {}
+        jobs = judge_jobs(now, world["jobs"] if "jobs" in world else job_readings(), halt, known)
+        new["jobs"], told, jobs_sent = _tell_jobs(now, jobs, known, dry_run=dry_run, patience=patience)
         if not dry_run:
             remember(new)
+    refused = [s for s in (sent, jobs_sent) if s and s["outcome"] == "refused"]
     return {"state": verdict["state"], "reason": verdict["reason"], "told": owed and owed["what"], "sent": sent,
-            "owed": bool(sent and sent["outcome"] == "refused"), "memory": new}
+            "owed": bool(refused), "memory": new, "jobs": {u: v["state"] for u, v in jobs.items()},
+            "jobs_told": told, "jobs_sent": jobs_sent}
+
+
+def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
+    """What one send changes in a memory (the keeper's, or one job's): an alarm handed over is told, a recovery handed
+    over is done; one refused before it was handed over stays owed, and says why (last_failure)."""
+    record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
+    if sent["outcome"] in ("delivered", "dispatched"):
+        if owed["what"] == "alarm":
+            memory["outage"] = {**memory["outage"], "told": record}
+            memory["last_alarm"] = record
+        else:
+            memory["recovery"] = None
+            memory["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
+    elif sent["outcome"] == "refused":
+        memory["last_failure"] = {**record, "what": owed["what"]}
+
+
+def _tell_jobs(now: float, verdicts: dict, memory: dict, *, dry_run: bool, patience: float):
+    """Each job's memory advanced (advance), and every alarm and recovery owed at this look in one message →
+    (the jobs' memory, [(unit, what)] told now, the send or None)."""
+    by_unit = {job.unit: job for job in JOBS}
+    new, owed = {}, []
+    for unit, verdict in verdicts.items():
+        new[unit], due = advance(now, verdict, memory.get(unit) or {})
+        if due:
+            owed.append((unit, due))
+    if not owed:
+        return new, [], None
+    text = "\n\n".join(job_alarm_text(by_unit[unit], due["outage"], now) if due["what"] == "alarm" else
+                       job_recovery_text(by_unit[unit], due["outage"], now,
+                                         failure=(memory.get(unit) or {}).get("last_failure")) for unit, due in owed)
+    sent = send(_within_cap(text, owed, now), dry_run=dry_run, patience=patience)
+    for unit, due in owed:
+        _settle(new[unit], due, sent, now)
+    return new, [(unit, due["what"]) for unit, due in owed], sent
+
+
+def _within_cap(text: str, owed: list, now: float) -> str:
+    """The jobs' message as the send path takes it: whole when it fits its limit for a notice to the primary
+    (oc_steer.MANAGER_CAP; a longer one is refused, and would stay owed), else one line a job and where the rest is."""
+    import oc_steer
+    cap = getattr(oc_steer, "MANAGER_CAP", 1500)
+    if len(text) <= cap:
+        return text
+    head = f"BACKGROUND JOBS: {len(owed)} to tell at once, in brief ({LAUNCHER} engine status gives each in full):"
+    tail = ("Look: journalctl -u ‹unit› -n 50 --no-pager (--user for a user unit) · each one's row on ✅ A HEALTHY "
+            "SYSTEM [ap:813C0E]\nThe engine check tells you once more when each runs well again.")
+    lines = [f"- {unit}: " + (f"{due['outage']['kind'].upper()} since {_when(due['outage']['since'], now)}"
+                              if due["what"] == "alarm" else
+                              f"runs well again (it was {due['outage']['kind']} from "
+                              f"{_when(due['outage']['since'], now)})") for unit, due in owed]
+    for keep in range(len(lines), 0, -1):    # as many as fit, then how many more
+        shown = lines[:keep] + ([f"- … and {len(lines) - keep} more"] if keep < len(lines) else [])
+        if len("\n".join([head, *shown, tail])) <= cap:
+            break
+    return "\n".join([head, *shown, tail])[:cap]
 
 
 def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) -> dict:
@@ -572,6 +920,22 @@ def status(as_json: bool) -> int:
                   + (f" · {x['detail']}" if x.get("detail") else ""))
         elif key != "last_failure":
             print(f"  {label}: none")
+    jobs = memory.get("jobs") or {}
+    if not jobs:
+        print("Jobs: not looked at yet (the check watches the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E])")
+    else:
+        counts = Counter((jobs.get(job.unit) or {}).get("state") or "unseen" for job in JOBS)
+        print("Jobs: " + " · ".join(f"{n} {state}" for state, n in counts.most_common())
+              + " (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]; ok ones not listed)")
+        for job in JOBS:
+            mine = jobs.get(job.unit) or {}
+            if mine.get("state") in (OK, None) and not mine.get("outage"):
+                continue
+            o = mine.get("outage")
+            told = "" if not o else (f" · ⚠️ outage since {_at(o['since'])}, told "
+                                     f"{(o.get('told') or {}).get('to') or 'the primary'} at {_at(o['told']['at'])}"
+                                     if o.get("told") else f" · ⚠️ outage since {_at(o['since'])}, NOT yet told")
+            print(f"  {job.unit}: {mine.get('state')} · {mine.get('reason')}{told}")
     return 0 if fresh else 2
 
 
@@ -579,7 +943,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status · pass · run · check · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, and the engine check's timer and memory (last look, last alarm and recovery); pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table or has not reached Workflowy for fifteen minutes (--dry-run, --drill KIND send nothing); install writes the keeper's unit and the check's service and timer (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts the check's timer (--print changes nothing).,
+#   comment=oc.sh engine status · pass · run · check · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, and the engine check's timer and memory (last look, last alarm and recovery, each background job not ok); pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table or has not reached Workflowy for fifteen minutes, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); install writes the keeper's unit and the check's service and timer (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts the check's timer (--print changes nothing).,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -596,7 +960,8 @@ def main(argv=None) -> int:
     run.add_argument("--passes", type=int, help="stop after this many passes")
     check_ = verbs.add_parser("check", help="one look from outside the keeper: tell the primary, once, when it stops "
                                             "passing, cannot read its table or has not reached Workflowy for 15 "
-                                            "minutes, and once when that ends")
+                                            "minutes, or a background job keeps failing, hangs or stays down, and "
+                                            "once when that ends")
     how = check_.add_mutually_exclusive_group()
     how.add_argument("--dry-run", action="store_true", help="look, and print what it would send; change nothing")
     how.add_argument("--drill", choices=DRILLS, help="compose that outage's message as of now and route it as a dry "
@@ -643,6 +1008,15 @@ def main(argv=None) -> int:
             if sent:
                 said += (f" · {result['told']} to the primary: {sent['outcome']}"
                          + (f" ({sent['to']})" if sent.get("to") else "")
+                         + (f" · {sent['detail']}" if sent.get("detail") else ""))
+            jobs, sent = result.get("jobs") or {}, result.get("jobs_sent")
+            if jobs:
+                faults = [unit for unit, state in jobs.items() if state not in (OK, "off", "watching", "halted")]
+                said += (" · jobs: " + ", ".join(f"{n} {state}" for state, n in Counter(jobs.values()).most_common())
+                         + (f" ({', '.join(faults)})" if faults else ""))
+            if sent:
+                said += (f" · {', '.join(f'{u} {w}' for u, w in result['jobs_told'])} to the primary: "
+                         f"{sent['outcome']}" + (f" ({sent['to']})" if sent.get("to") else "")
                          + (f" · {sent['detail']}" if sent.get("detail") else ""))
             print(said)
         if args.drill:

@@ -1,14 +1,17 @@
 """The engine check (`oc.sh engine check`, scripts/oc_engine.py; the heartbeat leg [ap:Q9ZPAN] on unit 1's spec
 [ap:D0GOY0] §5, §13.2): from outside the keeper, the primary Manager is told at once, once, when oc-engine stops
 passing (hung, stopped, restarting, its store held or unreadable), and once when passes resume; quiet while the
-tripwire's halt freezes it and just after a start or the boot.
+tripwire's halt freezes it and just after a start or the boot. The same look watches the background jobs ([ap:ZHTJD0]:
+they cannot fail in silence): a job whose runs keep failing, hang, run late or stay down, or the exporter's bookmark
+standing still, is told once, and once more when it runs well again.
 
 Real here: the store on a file (Store.open and its patience, a second connection's open BEGIN IMMEDIATE), Seats'
 heartbeat reader, the tripwire's halt reader, the check's memory, the delivery table, oc_managers.manager_state (the
 inbox's status, the primary's tenure and every role's health, read from the store) and oc_steer.run_manager's at-once
-route through run_opencode. Faked only at the edge: the unit's systemctl reading, the Workflowy pages and the
-conversations, a holder's liveness, and OpenCode's send (oc_prompt, confirm_prompt). No keeper runs: the keeper is
-dead in every test, and the engine's Door (the keeper's sender) refuses to be used."""
+route through run_opencode. Faked only at the edge: the unit's systemctl reading, the jobs' systemd facts (w.jobs, as
+job_readings returns them; the readers themselves on a faked subprocess), the Workflowy pages and the conversations, a
+holder's liveness, and OpenCode's send (oc_prompt, confirm_prompt). No keeper runs: the keeper is dead in every test,
+and the engine's Door (the keeper's sender) refuses to be used."""
 from __future__ import annotations
 
 import json
@@ -59,7 +62,7 @@ def world(tmp_path, monkeypatch):
     import oc_steer
     from engine.door import Door
     from engine.seats import Seats, health
-    w = SimpleNamespace(sent=[], unit=unit(), halt=tmp_path / "tripwire-state.json")
+    w = SimpleNamespace(sent=[], unit=unit(), halt=tmp_path / "tripwire-state.json", jobs={})
     mgr = {"id": PRIMARY, "agent": "manager", "title": "Manager-Session-345", "time": {"created": 1, "updated": 2}}
     convs = {PRIMARY: {"id": PRIMARY, "backend": "opencode", "numbers": ["345"], "title": mgr["title"],
                        "status": "idle", "busy": False, "active_at": 2}}
@@ -81,6 +84,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "Workflowy", _NoWorkflowy)
     monkeypatch.setattr(oc_steer, "WorkflowyHTTP", _NoWorkflowy)
     monkeypatch.setattr(Door, "send", lambda *a, **k: pytest.fail("the alarm never goes through the keeper's Door"))
+    monkeypatch.setattr(oc_engine, "job_readings", lambda: w.jobs, raising=False)   # systemd's facts, faked: w.jobs
     monkeypatch.setenv("OC_TRIPWIRE_STATE", str(w.halt))
     Seats.open().hand_over("inbox", to=INBOX, page="[ap:INBX01]", tell=False)   # the inbox covers
     return w
@@ -376,8 +380,263 @@ def test_unit_state_is_one_systemctl_reading(monkeypatch):
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: calls.append(argv) or
                         subprocess.CompletedProcess(argv, 0, shown, ""))
     assert oc_engine.unit_state() == {"installed": True, "enabled": "enabled", "active": "active", "sub": "running",
-                                      "frozen": True, "restarts": 3, "result": "success", "since": 1796094811.0}
+                                      "frozen": True, "restarts": 3, "result": "success", "since": 1796094811.0,
+                                      "started": None}
     assert calls[0][:4] == ["systemctl", "show", "oc-engine.service", "--timestamp=unix"]
     monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
         argv, 0, "LoadState=not-found\nActiveState=inactive\nNRestarts=0\nActiveEnterTimestamp=\n", ""))
     assert oc_engine.unit_state("oc-engine-check.timer")["installed"] is False
+
+
+# ---------------------------------------------------------------------------------------------- the background jobs
+
+DAY = 86400.0
+hhmm = oc_engine._hhmm
+
+
+def timer_job(good=None, bad=None, *, failed=0, since=None, result="exit-code", more=False, running=None,
+              timer="active", enabled="enabled", positions=None):
+    """What job_readings says of one timer's job: its service (a run going since `running`), its timer, and its runs
+    as systemd's journal records them (the last good one, the newest failure, the failures since the last good one)."""
+    seen = {"service": {"installed": True, "enabled": "static", "active": "activating" if running else "inactive",
+                        "sub": "start" if running else "dead", "restarts": 0, "result": "success", "since": None,
+                        "started": running},
+            "timer": {"installed": True, "enabled": enabled, "active": timer, "sub": "waiting", "restarts": 0,
+                      "result": "success", "since": T - 2 * DAY}}
+    if timer == "active":
+        seen["runs"] = {"last_good": good, "last_failure": bad, "result": result if bad else None, "failed": failed,
+                        "failing_since": since, "more": more}
+        if positions is not None:
+            seen["positions"] = positions
+    return seen
+
+
+def service_job(active="active", sub="running", *, restarts=0, since=T - 3600, enabled="enabled", error=None):
+    """What job_readings says of a service that runs continuously."""
+    if error:
+        return {"service": {"installed": None, "enabled": "?", "active": "?", "error": error}}
+    return {"service": {"installed": True, "enabled": enabled, "active": active, "sub": sub, "restarts": restarts,
+                        "result": "success" if active == "active" else "exit-code",
+                        "since": since if active == "active" else None, "started": since}}
+
+
+def watch(w, now, **kw) -> dict:
+    """One look with the keeper passing (its beat 30 s before): only the jobs can be told."""
+    beat(now - 30)
+    return look(w, now, **kw)
+
+
+def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_well_again(world, monkeypatch, capsys):
+    """[ap:ZHTJD0], the case [ap:HCZKX0]: oc-export failed 744 times in 35 hours and nothing told anyone, each tick
+    clearing the last failure (systemctl --failed stayed empty). systemd's journal keeps every run's end, so the check
+    sees them: told when every run for fifteen minutes has failed, never again while they fail, and once more when its
+    runs have passed fifteen quiet minutes. Today's check, watching the keeper alone, stays silent here."""
+    first = T - 14 * M
+    world.jobs = {"oc-export": timer_job(T - 15 * M, T - 30, failed=14, since=first)}
+    watch(world, T)
+    assert world.sent == []                                                 # fourteen minutes: not yet
+    world.jobs = {"oc-export": timer_job(T - 15 * M, T + M - 30, failed=15, since=first)}
+    result = watch(world, T + M)
+    assert len(world.sent) == 1, "a job failing fifteen minutes and the check silent: the report's case"
+    assert result["jobs"]["oc-export"] == "failing" and result["jobs_told"] == [("oc-export", "alarm")]
+    [(target, message, delivery)] = world.sent
+    assert target == PRIMARY and delivery == "steer" and message.startswith(
+        "Engine check writes: BACKGROUND JOB FAILING: oc-export (nexus-data, every program in Git, every minute): every "
+        f"run since {hhmm(first)} has failed (15 runs in 15 minutes; the newest at {hhmm(T + M - 30)}: exit-code); its "
+        f"last good run was at {hhmm(T - 15 * M)}.")
+    for words in ("journalctl -u oc-export -n 50", "oc.sh export status", "its row on ✅ A HEALTHY SYSTEM [ap:813C0E]",
+                  "tells you once more when it runs well again"):
+        assert words in message
+    assert message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    for minute in range(2, 40):                                             # it keeps failing: told once
+        world.jobs = {"oc-export": timer_job(T - 15 * M, T + minute * M - 30, failed=14 + minute, since=first)}
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    last_bad = T + 39 * M - 30
+    for minute in range(40, 54):                                            # it passes again: fifteen quiet minutes
+        world.jobs = {"oc-export": timer_job(T + minute * M - 20, last_bad)}
+        assert watch(world, T + minute * M)["jobs"]["oc-export"] == "watching"
+    assert len(world.sent) == 1
+    world.jobs = {"oc-export": timer_job(T + 54 * M - 20, last_bad)}
+    result = watch(world, T + 54 * M)
+    assert result["jobs_told"] == [("oc-export", "recovery")] and len(world.sent) == 2
+    assert world.sent[1][1].startswith(
+        "Engine check writes: BACKGROUND JOB BACK: oc-export (nexus-data, every program in Git, every minute) runs well "
+        f"again (its last good run {hhmm(T + 54 * M - 20)}), after 67 minutes ({hhmm(first)} to "
+        f"{hhmm(T + 54 * M - 20)}; it was failing).")
+    for minute in (55, 56):
+        world.jobs = {"oc-export": timer_job(T + minute * M - 20, last_bad)}
+        assert watch(world, T + minute * M)["jobs"]["oc-export"] == "ok"
+    assert len(world.sent) == 2 and oc_engine.recall()["jobs"]["oc-export"]["outage"] is None
+    memory = oc_engine.recall()["jobs"]["oc-export"]
+    assert memory["last_alarm"]["outcome"] == memory["last_recovery"]["outcome"] == "delivered"
+    world.jobs = {"oc-export": timer_job(T + 56 * M - 20, T + 72 * M - 30, failed=15, since=T + 57 * M)}
+    watch(world, T + 72 * M)                                                # failing again: a new outage, told
+    assert len(world.sent) == 3 and world.sent[2][1].startswith("Engine check writes: BACKGROUND JOB FAILING")
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None, **k: {**world.unit, "installed": True})
+    monkeypatch.setattr(oc_engine.time, "time", lambda: T + 72 * M)
+    oc_engine.main(["status"])
+    shown = capsys.readouterr().out
+    assert "Jobs: 19 off · 1 failing (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]" in shown
+    assert f"  oc-export: failing · every run since {hhmm(T + 57 * M)} has failed (15 runs in 15 minutes;" in shown
+    assert ", told Manager-Session-345 at 2027-01-15 09:12:00 UTC" in shown
+
+
+def test_one_failed_run_of_a_frequent_job_is_never_told_and_the_one_run_of_a_daily_job_is(world):
+    """Two in a row make a frequent job's failure (its next run is minutes away); a daily job's one run is its day."""
+    one = T - 16 * M                                    # oc-history-capture's run at 07:44 failed; its next not over
+    world.jobs = {"oc-history-capture": timer_job(T - 31 * M, one, failed=1, since=one)}
+    for minute in (0, 1):
+        assert watch(world, T + minute * M)["jobs"]["oc-history-capture"] == "watching"
+    world.jobs = {"oc-history-capture": timer_job(T + 2 * M, one)}           # its next run passed
+    assert watch(world, T + 2 * M)["jobs"]["oc-history-capture"] == "ok"    # fifteen quiet minutes already
+    daily = T + 3 * M
+    world.jobs["wsl-backup-daily"] = timer_job(T - DAY, daily, failed=1, since=daily)
+    assert watch(world, T + 17 * M)["jobs"]["wsl-backup-daily"] == "watching" and world.sent == []
+    result = watch(world, T + 18 * M)
+    assert result["jobs_told"] == [("wsl-backup-daily", "alarm")] and world.sent[0][1].startswith(
+        "Engine check writes: BACKGROUND JOB FAILING: wsl-backup-daily (the daily base, local Git and Library set, "
+        f"daily): every run since {hhmm(daily)} has failed (1 run in 15 minutes; the newest at {hhmm(daily)}: "
+        f"exit-code); its last good run was at 2027-01-14 08:00 UTC.")
+    world.jobs["oc-history-capture"] = timer_job(T + 17 * M, T + 10 * M, failed=0)  # a later blip, passed since
+    assert watch(world, T + 19 * M)["jobs"]["oc-history-capture"] == "watching" and len(world.sent) == 1
+
+
+def test_a_run_that_hangs_is_told_and_a_timer_switched_off_or_a_halt_keeps_a_job_quiet(world):
+    world.jobs = {"oc-export": timer_job(T - 62 * M, running=T - 61 * M)}   # a run going an hour, none ended well
+    assert watch(world, T)["jobs"]["oc-export"] == "hung"
+    [(_, message, _)] = world.sent
+    assert message.startswith(
+        "Engine check writes: BACKGROUND JOB HUNG: oc-export (nexus-data, every program in Git, every minute): a run has "
+        f"been going since {hhmm(T - 61 * M)} (61 minutes), and none has ended well since {hhmm(T - 62 * M)}.")
+    world.jobs = {"oc-export": timer_job(timer="inactive", enabled="disabled")}   # `oc.sh export timer --off`
+    result = watch(world, T + M)
+    assert result["jobs"]["oc-export"] == "off" and "switched off (disabled)" in oc_engine.recall()["jobs"][
+        "oc-export"]["reason"] and len(world.sent) == 1
+    world.jobs = {"oc-export": timer_job(timer="inactive")}                  # enabled, but its timer stopped
+    assert watch(world, T + 2 * M)["jobs"]["oc-export"] == "watching"
+    assert watch(world, T + 7 * M)["jobs"]["oc-export"] == "stopped" and len(world.sent) == 1   # the same outage
+    world.halt.write_text(json.dumps({"state": "halted", "incident": "20270115T090000Z",
+                                      "since": "2027-01-15T09:00:00Z"}), encoding="utf-8")
+    world.jobs = {"wsl-backup-6h": timer_job(T - DAY, T, failed=1, since=T)}   # the halt stops the timers: quiet
+    for minute in (20, 40):
+        assert watch(world, T + minute * M)["jobs"]["wsl-backup-6h"] == "halted"
+    assert len(world.sent) == 1
+
+
+def test_the_exporters_bookmark_standing_through_an_hour_of_its_runs_is_told_and_once_more_when_it_moves(world):
+    """The silent twin of [ap:HCZKX0]: every run passes, but the bookmark does not move while the journal grows past it.
+    Only an hour of runs ending counts, so a long nightly sweep (one run) is never it; a caught-up bookmark never is."""
+    caught_up = {"cursor": "activity-2027-01.jsonl:1000", "end": "activity-2027-01.jsonl:1000"}
+    for minute in (0, 70, 140):
+        world.jobs = {"oc-export": timer_job(T + minute * M - 20, positions=caught_up)}
+        assert watch(world, T + minute * M)["jobs"]["oc-export"] == "ok"
+    behind, start = {"cursor": "activity-2027-01.jsonl:1000", "end": "activity-2027-01.jsonl:9000"}, T + 150 * M
+    for minute in (0, 30, 60):
+        world.jobs = {"oc-export": timer_job(start + minute * M - 20, positions=behind)}
+        assert watch(world, start + minute * M)["jobs"]["oc-export"] == "ok"
+    world.jobs = {"oc-export": timer_job(start + 61 * M - 20, positions=behind)}
+    assert watch(world, start + 61 * M)["jobs"]["oc-export"] == "stuck"
+    [(_, message, _)] = world.sent
+    assert message.startswith(
+        "Engine check writes: BACKGROUND JOB STUCK: oc-export (nexus-data, every program in Git, every minute): its runs "
+        f"end, but its bookmark in the write journal has not moved since {hhmm(start)} (61 minutes) while the journal "
+        "grew past it: what was written since is not in Git.")
+    moved = {"cursor": "activity-2027-01.jsonl:9000", "end": "activity-2027-01.jsonl:9400"}
+    world.jobs = {"oc-export": timer_job(start + 62 * M - 20, positions=moved)}
+    assert watch(world, start + 62 * M)["jobs_told"] == [("oc-export", "recovery")]
+    assert world.sent[1][1].startswith("Engine check writes: BACKGROUND JOB BACK: oc-export") and "it was stuck" in \
+        world.sent[1][1]
+    world.jobs = {"oc-export": timer_job(start + 63 * M - 20, positions={"error": "AttributeError: no cursor"})}
+    result = watch(world, start + 63 * M)                                     # its reader broke: said, never an alarm
+    assert result["jobs"]["oc-export"] == "ok" and len(world.sent) == 2
+    assert "its bookmark cannot be read (AttributeError: no cursor)" in oc_engine.recall()["jobs"]["oc-export"]["reason"]
+
+
+def test_a_service_that_stays_down_five_minutes_is_told_once_and_once_more_when_it_runs(world):
+    world.jobs = {"oc-tripwire": service_job("failed", "failed")}
+    for minute in range(5):
+        assert watch(world, T + minute * M)["jobs"]["oc-tripwire"] == "watching"
+    assert watch(world, T + 5 * M)["jobs"]["oc-tripwire"] == "down" and world.sent[0][1].startswith(
+        "Engine check writes: BACKGROUND JOB DOWN: oc-tripwire (the WSL sentinel watcher, continuous): it is not "
+        f"running since {hhmm(T)}: its unit reads failed (failed, exit-code).")
+    assert "systemctl status oc-tripwire" in world.sent[0][1]
+    world.jobs = {"oc-tripwire": service_job(since=T + 9 * M - 10)}
+    assert watch(world, T + 9 * M)["jobs_told"] == [("oc-tripwire", "recovery")]
+    assert world.sent[1][1].startswith(
+        "Engine check writes: BACKGROUND JOB BACK: oc-tripwire (the WSL sentinel watcher, continuous) runs well again "
+        f"(running since {hhmm(T + 9 * M - 10)}), after 8 minutes ({hhmm(T)} to {hhmm(T + 9 * M - 10)}; it was down).")
+    for minute in range(10, 17):                                            # a crash loop: restarts at every look
+        world.jobs = {"oc-memory-cap-watch": service_job(restarts=minute, since=T + minute * M - 5)}
+        watch(world, T + minute * M)
+    assert len(world.sent) == 3 and "BACKGROUND JOB DOWN: oc-memory-cap-watch" in world.sent[2][1]
+    assert "systemd keeps restarting it (16 automatic restarts so far)" in world.sent[2][1]
+
+
+def test_jobs_told_at_one_look_are_one_message_and_a_long_one_is_told_in_brief(world):
+    world.jobs = {"wsl-backup-daily": timer_job(T - DAY, T - 15 * M, failed=1, since=T - 15 * M),
+                  "oc-history-capture": timer_job(T - 31 * M, T - M, failed=2, since=T - 15 * M)}
+    result = watch(world, T)
+    assert result["jobs_told"] == [("oc-history-capture", "alarm"), ("wsl-backup-daily", "alarm")]
+    [(_, message, _)] = world.sent
+    assert "BACKGROUND JOB FAILING: oc-history-capture" in message and "\n\nBACKGROUND JOB FAILING: wsl-backup-daily" \
+        in message
+    down = "unreadable (SubprocessError: Failed to connect to bus: No medium found)"   # the user manager unreachable
+    world.jobs = {job.unit: service_job(error=down) for job in oc_engine.JOBS if job.user}
+    watch(world, T + M)
+    result = watch(world, T + 6 * M)
+    assert len(result["jobs_told"]) == 7 and len(world.sent) == 2
+    message = world.sent[1][1]
+    assert message.startswith("Engine check writes: BACKGROUND JOBS: 7 to tell at once, in brief (")
+    assert "engine status gives each in full" in message
+    assert f"- oc-phone-links: UNREADABLE since {hhmm(T + M)}" in message and "--user for a user unit" in message
+    import oc_steer
+    assert len(message.split("Engine check writes: ", 1)[1]) <= oc_steer.MANAGER_CAP + 100
+
+
+def test_job_runs_reads_systemds_own_records_by_their_catalogued_ids(monkeypatch):
+    def journal(*rows):
+        return "".join(json.dumps({"__REALTIME_TIMESTAMP": str(int(t * 1e6)), "MESSAGE_ID": mid,
+                                   **({"UNIT_RESULT": word} if word else {})}) + "\n" for t, mid, word in rows)
+    good, bad = oc_engine.SUCCEEDED[False], oc_engine.FAILED
+    calls, answers = [], [journal((T - 10 * M, good, None), (T - 5 * M, bad, "exit-code"), (T - 4 * M, bad, "timeout"))]
+    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: calls.append(argv) or
+                        subprocess.CompletedProcess(argv, 0, answers.pop(0), ""))
+    assert oc_engine.job_runs("oc-export.service") == {"last_good": T - 10 * M, "last_failure": T - 4 * M,
+                                                       "result": "timeout", "failed": 2, "failing_since": T - 5 * M,
+                                                       "more": False}
+    assert calls[0][:2] == ["journalctl", "--no-pager"] and {"_PID=1", "UNIT=oc-export.service", f"MESSAGE_ID={good}",
+                                                             f"MESSAGE_ID={bad}", "200"} <= set(calls[0])
+    monkeypatch.setattr(oc_engine, "RUNS_READ", 3)                          # every run read failed: one read more
+    answers[:] = [journal((T - 3 * M, bad, "exit-code"), (T - 2 * M, bad, "exit-code"), (T - M, bad, "exit-code")),
+                  journal((T - DAY, oc_engine.SUCCEEDED[True], None))]
+    runs = oc_engine.job_runs("oc-strands.service", user=True)
+    assert (runs["last_good"], runs["failed"], runs["failing_since"], runs["more"]) == (T - DAY, 3, T - 3 * M, True)
+    assert {"--user", "USER_UNIT=oc-strands.service", f"MESSAGE_ID={oc_engine.SUCCEEDED[True]}"} <= set(calls[1])
+    assert calls[2][-1] == f"MESSAGE_ID={oc_engine.SUCCEEDED[True]}" and "1" in calls[2]
+    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(
+        argv, 1, "", "Failed to open journal"))
+    assert oc_engine.job_runs("oc-export.service")["error"].startswith("unreadable (SubprocessError: Failed to open")
+
+
+def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_while_a_timer_runs(monkeypatch):
+    seen = []
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)                     # as in the check's system unit
+    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **k: seen.append((argv, k.get("env"))) or
+                        subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\n", ""))
+    assert oc_engine.unit_state("oc-strands.timer", user=True)["active"] == "active"
+    assert seen[0][0][:3] == ["systemctl", "--user", "show"]
+    assert seen[0][1]["XDG_RUNTIME_DIR"] == f"/run/user/{oc_engine.os.getuid()}"
+    states = {"oc-export.timer": "active", "oc-history-capture.timer": "inactive"}
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name, user=False: {"installed": True,
+                                                                           "active": states.get(name, "active")})
+    read = []
+    monkeypatch.setattr(oc_engine, "job_runs", lambda name, user=False: read.append((name, user)) or {})
+    monkeypatch.setattr(oc_engine, "export_positions", lambda: {"cursor": "a:1", "end": "a:2"})
+    readings = oc_engine.job_readings()
+    assert set(readings) == {job.unit for job in oc_engine.JOBS}
+    assert ("oc-history-capture.service", False) not in read and ("oc-strands.service", True) in read
+    assert readings["oc-export"]["positions"] == {"cursor": "a:1", "end": "a:2"}
+    assert "positions" not in readings["oc-strands"] and "timer" not in readings["oc-tripwire"]
+    monkeypatch.setattr(oc_engine, "POSITIONS_WAIT", 0.05)                  # its Git on E: stalls: never held
+    monkeypatch.setattr(oc_engine, "export_positions", lambda: oc_engine.time.sleep(1) or {"cursor": "late"})
+    assert oc_engine.job_readings()["oc-export"]["positions"] == {"error": "no answer within 0.05 s"}
