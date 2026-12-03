@@ -402,6 +402,8 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     actions.finish(store, return_actions._row(store, owner3, by_id=True), "failed", evidence={}, now=T0 + 85)
     settle_like_the_spawned_child(route_row3, now=T0 + 95)             # the predicate fails: the claim yields
     assert owned_watch().get("episode", {}).get("state") != "owned"
+    # This next fallback is a separately armed return, not an old watch's subscription to unarmed future input.
+    route_row3b = arm_and_event(operation="op-owned4c-next", input_sha256="a" * 60 + "0009")
     base.ended(store, owned_watch()["target"], subject="WORK01", at=T0 + 96)
     sb.step(T0 + 97)
     route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True), turn=owned_turn())

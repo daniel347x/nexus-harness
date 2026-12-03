@@ -544,8 +544,8 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
     assert all(r["state"] == "done" for r in finished.values())   # finished from U1's own per-job receipts
     assert json.loads(finished["page:op-page:main"]["evidence"]).get("target") == "cc-created-1"
 
-    # a job whose start definitely failed: its row failed and one owned lane-2 notice goes out; a job whose reply
-    # was lost stays pending with its identity, never replaced
+    # Fixture-supplied failed-receipt consumption, not native-refusal proof: its row fails and one lane-2 notice
+    # goes out. A lost reply stays pending with its original identity, never replaced.
     prsb2, padapter2, pspawns2 = routing_board(store)
     prsb2.on(by="test", why="a fixture program", program=P)
     monkeypatch.setattr(return_lanes, "BOARD", lambda s: prsb2)
@@ -578,7 +578,7 @@ def test_kill_points_and_uncertain_native_effects(tmp_path, monkeypatch, file_st
                                     by_id=True)
 
     class RefusingRuntime(StepRuntime):
-        """A job whose start is definitely refused: U1's own receipt carries ``status: failed``."""
+        """Supply a failed per-job receipt to test U2 consumption; the shipped native owner does not emit it."""
 
         refuse_job = None
 
@@ -665,7 +665,8 @@ def test_page_uses_the_whole_u1_operation_once(lanes_board, child_on_lanes_board
 
     def run_operation(page, facts):
         calls.append((page, facts))
-        return {"outcome": "completed", "operation": "op-1"}
+        return {"outcome": "completed", "operation": "op-1",
+                "starts": {"main": {"status": "running", "target": "cc-fixture-main"}}}
 
     rule = {"id": "run the next page", "after": "job:main",
             "when": {"source": "native_last_line", "equals": "done [ap:RETURNED]"},
@@ -794,7 +795,9 @@ def test_page_fanout_has_per_job_p9_claims(tmp_path, monkeypatch, page_engine_di
 
     def run_operation(page, facts):
         calls.append((page, facts))
-        return {"outcome": "completed"}
+        return {"outcome": "completed", "starts": {
+            "main": {"status": "running", "target": "cc-fixture-main"},
+            "second": {"status": "running", "target": "cc-fixture-second"}}}
 
     with store.once(page_row["key"]) as act:
         return_lanes.page_action(store, page_row, act, run_operation=run_operation, now=T0 + 63)
@@ -1159,5 +1162,3 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
             os.waitpid(child.pid, 0)                         # the test reaps only what it started
         except (ChildProcessError, OSError):
             pass
-
-

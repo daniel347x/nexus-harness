@@ -498,9 +498,12 @@ class ReturnLanes:
         Meta carries no input generation. Only the child may compare native witnesses; the pass never replaces
         an owned or pending notice merely because Meta supplied another event id. An unarmed turn claims nothing.
         """
+        if (w.get("return_target") or {}).get("kind") == "relay":
+            return []                         # the same pass's SeriesStore observation owns the exact stop witness
         episode = w.get("episode") or {}
         arm_keys = list(w.get("return_arms") or {})
-        candidate = bool(episode.get("state") in ("owned", "waking", "handled", "fired"))
+        candidate = bool(episode.get("state") in ("owned", "waking", "handled", "fired")
+                         or (episode.get("route_action") and episode.get("state") is None))
         if episode.get("event") == e["id"] or episode.get("state") in ("routing", "claimed") \
                 or w.get("pending_episode") \
                 or (e.get("kind") == "action.done" and episode.get("state") in ("owned", "waking")):
@@ -525,7 +528,7 @@ class ReturnLanes:
         if candidate:
             watches.update(self.store, w["id"], pending_episode=claimed)
         else:
-            _save_episode(self.store, w["id"], claimed)
+            _save_episode(self.store, w["id"], claimed, promote=True)
         row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
         if row is None:    # claimed or finished meanwhile: its child or the settler owns it
             return []
@@ -695,11 +698,20 @@ class ReturnLanes:
     def _relay(self, w: dict, series: str, now: float, world: dict) -> list[str]:
         """One relay target's observation (contract §6.11): the series' own state decides — an exposed stop or a
         finished series is the external return, once; running work (a check or a repair among them) is not a return;
-        a dead owner routes its existing recovery to the Conductor, once per stop generation, never a second start."""
+        a dead owner routes its existing recovery to the Conductor. Only another authored arm may await a later
+        terminal stop on an owned watch; its candidate retains the prior episode and original wake identity."""
         program = w.get("program")
         episode = w.get("episode") or {}
-        if episode.get("state") in ("claimed", "routing", "owned", "handled", "fired", "rearmed", "waking"):
+        if episode.get("state") in ("claimed", "routing") or w.get("pending_episode"):
             return []
+        candidate = bool(episode.get("route_action"))
+        arm_keys = list(w.get("return_arms") or {})
+        if candidate:
+            consumed = {key for old in [episode, *(w.get("return_episodes") or {}).values()]
+                        for key in old.get("arm_keys", [])}
+            arm_keys = [key for key in arm_keys if key not in consumed]
+            if not arm_keys:
+                return []                     # an owned one-shot wait is not a subscription to future relay stops
         try:
             state = (world.get("series_state") or _series_state)(series)
             alive = (world.get("series_owner_alive") or _series_owner_alive)(state)
@@ -709,14 +721,21 @@ class ReturnLanes:
         if not state:
             return []
         if state.get("outcome") and state.get("ended"):
-            row = actions.intend(self.store, "route_return", event=None, rule=f"watch:{w['id']}",
+            if candidate and (state.get("outcome"), state.get("ended")) == (
+                    episode.get("outcome"), episode.get("ended")):
+                return []
+            rule = (f"watch:relay:{arm_keys[0]}:{state['ended']}:{w['id']}" if candidate else f"watch:{w['id']}")
+            row = actions.intend(self.store, "route_return", event=None, rule=rule,
                                  program=program, target=str(w.get("target")), now=now)
             if row is None:
                 return []
-            _save_episode(self.store, w["id"], {"event": None, "claimed_at": now, "state": "claimed",
-                                               "series": series, "outcome": state.get("outcome"),
-                                               "ended": state.get("ended"), "route_action": row["id"],
-                                               "arm_keys": list(w.get("return_arms") or {})})
+            claimed = {"event": None, "claimed_at": now, "state": "claimed", "series": series,
+                       "outcome": state.get("outcome"), "ended": state.get("ended"), "route_action": row["id"],
+                       "arm_keys": arm_keys}
+            if candidate:
+                watches.update(self.store, w["id"], pending_episode=claimed)
+            else:
+                _save_episode(self.store, w["id"], claimed, promote=True)
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"],
                                                                           "series": series})
             if row is None:
@@ -778,7 +797,7 @@ class ReturnLanes:
 #   id=engine-sb@return_deliver,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Lane 2's delivery (contract YTGG90 §6.7): resolve the qualified current Conductor, then the existing wake and Door under the original key. A child without the Keeper's Door hook persists Digest.prepare's exact mapping before _wake(prepared=); recovery uses that mapping and Digest.take. Only delivered or pending receipts prove delivery; refused, failed without a receipt and unknown retain their existing owner. Only proved refusal uses again. Keeper-built boards keep their existing attachment path; nobody home retains a held line for the successor.,
+#   comment=Lane 2's delivery (contract YTGG90 §6.7): resolve the qualified current Conductor, then the existing wake and Door under the original key. A no-hook child persists Digest.prepare's exact mapping before _wake(prepared=); recovery takes only those ids through Digest.take. Only delivered or pending proves delivery; refusal, failure without a receipt and unknown retain their owner. Only proved refusal uses again. A held line is linked atomically to this action through Digest.add; its later accepted Digest receipt finishes the notice without another wake. Keeper-built boards retain their existing attachment path.,
 # ]
 def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=None, rule=None, now=None,
             again: bool = False, fresh: bool = True, owner_row: dict | None = None) -> dict:
@@ -788,6 +807,11 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
     ``delivered``; refused or failed/unproved wakes return their exact evidence, never optimistic success.
     A no-hook child's ``owner_row`` retains the exact prepared Digest mapping with the original wake key.
     Keeper-built boards omit that prepared path and retain the owner's existing Door hook."""
+    held = _held_notice(sb, owner_row, program, event=event, rule=rule)
+    if held and held.get("taken_key"):
+        return {"delivered": f"conductor:{program}",
+                "digest_receipt": {"digest_id": held["id"], "key": held["taken_key"],
+                                   "basis": "Digest's delivered or pending receipt; native session not re-derived"}}
     try:
         view = sb.meta.program(program, fresh=fresh)
     except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
@@ -820,11 +844,36 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
                        f"{json.dumps((got or saved).get('evidence') or {})}"}
     if why.startswith("UNKNOWN"):
         return _hold(sb, watch_id, "unknown", why, now=now)
-    digest.add(sb.store, program, text, held=True, now=now)   # nobody home or sealed: the successor's first message
+    if owner_row is None:
+        digest.add(sb.store, program, text, held=True, now=now)
+    elif held is None:
+        # Digest.add and the local owner's exact row-id link share the existing short sb transaction.
+        # No native or Workflowy read runs here, and neither formatting nor taken semantics has a second writer.
+        with sb.store.write("sb"):
+            fresh = return_actions._row(sb.store, owner_row["id"], by_id=True) or owner_row
+            held_notices = dict((fresh.get("evidence") or {}).get("held_notices") or {})
+            key = actions.key_of("wake", event, rule=rule)
+            if key not in held_notices:
+                held_notices[key] = digest.add(sb.store, program, text, held=True, now=now)
+                _update_evidence(sb.store, owner_row, held_notices=held_notices)
     return {"held": "nobody", "why": why}
 
 
+def _held_notice(sb, row, program, *, event, rule):
+    """The exact held row this notice queued, including a later receipt by the existing Digest owner."""
+    if row is None:
+        return None
+    fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
+    key = actions.key_of("wake", event, rule=rule)
+    rid = ((fresh.get("evidence") or {}).get("held_notices") or {}).get(key)
+    if rid is None:
+        return None
+    rows = sb.store.read("SELECT * FROM sb_digest WHERE id=?", (rid,))
+    return dict(rows[0]) if rows else None
+
+
 def _hold(sb, watch_id: int | None, kind: str, why: str, *, now=None) -> dict:
+    """Retain the observation gap on its original episode, without clearing its snapshot or owner."""
     if watch_id is not None:
         episode = watches.live(sb.store)
         row = next((w for w in episode if w["id"] == watch_id), None)
@@ -910,8 +959,8 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
     exact awaited input, the current output note, and its gate records — absence stays unavailable, never an empty
     success. The claim's own completion witness rides in ``identity`` (the stable return id is read from U1's
     existing owners against it, never re-derived): Claude's ``record.last_input_uuid`` and ``result.cursor``, an
-    OpenCode closing idle marker's id with the newest user message before it. The P2 extraction snapshot's shape
-    (``conductor_return_rules``)."""
+    OpenCode closing idle marker's id with the newest user message before it; a relay retains the SeriesStore
+    terminal series, outcome and ended witness already claimed by its observer. The extraction keys stay P2's."""
     session = ((w.get("return_target") or {}).get("session")) or w.get("target")
     turn = _turn_end(str(session)) if session and not str(session).startswith("[ap:") else None
     native = {"phase": "unobserved", "messages": [], "input_id": None}
@@ -933,6 +982,10 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
             users = [m.get("id") for m in messages[:marker] if isinstance(m, dict) and m.get("type") == "user"]
             identity = {"kind": "seat", "backend": "opencode", "idle": idle.get("id"),
                         "last_user": users[-1] if users else None}
+    if (w.get("return_target") or {}).get("kind") == "relay":
+        claimed = w.get("episode") or {}
+        identity = {key: claimed.get(key) for key in ("series", "outcome", "ended")}
+        identity["kind"] = "relay"
     handle = (w.get("return_target") or {}).get("socket") or w.get("target")
     note = _note(sb, str(handle)) if handle else ""
     return {"native": native, "note": note, "note_prompt": None, "identity": identity,
@@ -1002,6 +1055,18 @@ def _awaited_input(w: dict, snapshot: dict) -> bool:
     witness = snapshot.get("identity") or {}
     observed = witness.get("input") if witness.get("backend") == "claude" else witness.get("last_user")
     return not expected or expected == observed
+
+
+def _completion_witness(snapshot: dict):
+    """A native completion witness is available only when its backend actually named the completion."""
+    identity = snapshot.get("identity") or {}
+    if identity.get("kind") == "relay":
+        return identity if identity.get("series") and identity.get("outcome") and identity.get("ended") else None
+    if (snapshot.get("native") or {}).get("phase") != "ended":
+        return None
+    if identity.get("backend") == "claude":
+        return identity if identity.get("input") and identity.get("cursor") else None
+    return identity if identity.get("idle") else None
 
 
 # @beacon[
@@ -1077,6 +1142,12 @@ def _gate_records(note: str) -> list[dict]:
     return records
 
 
+# @beacon[
+#   id=engine-sb@return_route_action,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The detached return router (contract YTGG90 §§6.1, 6.10): persist the claimed witness and original clock before U1's unchanged identity lookup, compare a newly armed candidate without erasing the prior owner, then run the authored match or current-policy boundary. Recovery uses the same snapshot, route and notice key; a durable provider owner suppresses U2's default wake.,
+# ]
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
     """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
 
@@ -1096,17 +1167,32 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     program = w.get("program")
     now_now = time.time() if now is None else now
     episode = w.get("episode") or {}
-    snapshot = episode.get("snapshot") or _snapshot(sb, w, now=now_now)
-    episode = {**episode, "snapshot": snapshot, "returned_at": episode.get("returned_at", now_now)}
+    snapshot = episode.get("snapshot")
+    candidate = (w.get("pending_episode") or {}).get("route_action") == row["id"]
+    if not snapshot or (candidate and (not _completion_witness(snapshot) or not _awaited_input(w, snapshot))):
+        if snapshot:
+            episode = {**episode, "unavailable_snapshot": episode.get("unavailable_snapshot") or snapshot}
+        snapshot = _snapshot(sb, w, now=now_now)
+    episode = {**episode, "snapshot": snapshot}
+    if not candidate:
+        episode.setdefault("returned_at", now_now)
     _save_episode(store, w["id"], episode)             # durable before the owner's later native read
     raw = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
     if (raw.get("pending_episode") or {}).get("route_action") == row["id"]:
         prior = (raw.get("episode") or {}).get("snapshot") or {}
-        same = snapshot.get("identity") is not None and snapshot.get("identity") == prior.get("identity")
-        if same or not _awaited_input(w, snapshot):
+        if not _completion_witness(snapshot):
+            return _pending(store, row, {"why": "the newly armed completion has no readable native witness yet"})
+        same = snapshot.get("identity") == prior.get("identity")
+        if same and not _awaited_input(w, snapshot):
+            return _pending(store, row, {"why": "the newly armed input has not supplied a different completion yet"})
+        if same:
+            previous = raw.get("episode") or {}
+            _save_episode(store, w["id"], {**previous, "arm_keys": list(dict.fromkeys(
+                [*(previous.get("arm_keys") or []), *(episode.get("arm_keys") or [])]))})
             watches.update(store, w["id"], pending_episode=None)
             return _close(store, row, act, "done",
                           {"duplicate": same, "why": "the candidate is not a newly awaited completion"}, now=now)
+        episode.setdefault("returned_at", now_now)
         _save_episode(store, w["id"], episode, promote=True)
         watches.update(store, w["id"], return_target=w.get("return_target") or {})
     identity = _establish_return_id(sb, w, episode, snapshot, now=now_now)
@@ -1242,7 +1328,7 @@ def owned_return(store: Store, action_id, program: str, watch_id: int, return_id
     return id›}`` exactly as the ReturnContext gave them, written by its owner before it answered. Anything else is
     lane 2 with the failed condition: no such row, another program's action, an action naming another return or
     watch, a failed one, or an episode with no established return id."""
-    if not isinstance(action_id, (int, str)) or isinstance(action_id, bool):
+    if action_id is not None and not isinstance(action_id, (int, float, str, bytes)):
         return False, "the owned action identity is malformed; it names no existing action"
     rows = store.read("SELECT * FROM sb_actions WHERE id=?", (action_id,))
     if not rows:
@@ -1430,9 +1516,9 @@ def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: d
     """The lane-2 send interrupted (contract §7): settle by the durable Door identity, never a fresh send. The
     route's wake is the engine's ``wake`` action under its event and its ``return:`` rule, and the Door records the
     message's exact id in the once record before it sends — so: an intent holding a message id is reconciled by
-    that same id, delivered or pending taking the digest and closing the watch, unknown or refused leaving the
-    digest queued and the return pending, never re-sent; only when no wake intent exists at all (the child died
-    before ``_wake``) may the route deliver, and then through that same key."""
+    that same id. Delivered or pending takes the exact prepared rows and finishes this episode; unknown keeps
+    the native identity. Only proved refusal may reopen through ``again``; an intended row with no Door intent
+    resumes its original send, while a failed action with no accepted receipt is never optimistic delivery."""
     now = time.time() if now is None else now
     rule_tag = (episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}"
     rows = store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
@@ -1460,7 +1546,8 @@ def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: 
         _finish_delivery(store, w, episode, now=now)
         return _close(store, row, act, "done",
                       {"settled": f"its notice is out under {(intent or {}).get('message_id')}", "receipt": state,
-                       "digest": attached},
+                       "digest": attached, "wake_key": wake["key"], "message_id": receipt.message_id,
+                       "session": receipt.session},
                       now=now)
     return _retain_delivery(store, row, w, episode,
                             {"held": "unknown", "receipt": state, "wake": wake,
@@ -1470,13 +1557,16 @@ def _settle_route_reconcile(sb, store: Store, row: dict, act, w: dict, episode: 
 
 def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict, wake: dict | None, *,
                        now=None) -> str:
-    """No wake intent ever existed (or its row was intended but the Door never took it): the route delivers now,
-    through that same key — the existing row carried forward when there is one, never a second key."""
+    """Resume an unsent intended wake, or reopen a proved refusal through the existing same-key path.
+
+    Unreadable/no-current registry answers retain this child. Failed/unproved actions are not resent; an exact
+    held-line receipt from the Digest owner can finish the notice without buying a second native input.
+    """
     now = time.time() if now is None else now
     route = episode.get("boundary") or {}
     text = (episode.get("notice") or {}).get("text") or f"{w.get('target')} returned: {route.get('reason')}."
     program = w.get("program")
-    state, delivered = None, False
+    state, delivered, got_delivery = None, False, None
     if wake is not None and wake["state"] == "intended":
         try:
             view = sb.meta.program(program, fresh=True)
@@ -1514,6 +1604,10 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
             return _retain_delivery(store, row, w, episode, got_delivery, now=now)
     if delivered or state in ("delivered", "pending"):
         _finish_delivery(store, w, episode, now=now)
+        if (got_delivery or {}).get("digest_receipt"):
+            return _close(store, row, act, "done",
+                          {"settled": "the successor's existing message delivered its held notice",
+                           "digest_receipt": got_delivery["digest_receipt"]}, now=now)
         return _close(store, row, act, "done",
                       {"settled": "its notice was delivered once, later, under the same key", "receipt": state},
                       now=now)
@@ -1533,7 +1627,7 @@ def _take_attached(sb, row: dict, episode: dict, key: str, state: str) -> dict:
 
 
 def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None) -> str:
-    """The child's own outcome: the once key's outcome and the action row's finish, in one place."""
+    """Finish this child and its once key together, retaining its original claim, process and notice evidence."""
     now = time.time() if now is None else now
     prior = (return_actions._row(store, row["id"], by_id=True) or row).get("evidence") or {}
     prior = {key: value for key, value in prior.items() if key != "continuation"}
@@ -1640,6 +1734,12 @@ def _start_attention(store: Store, row: dict, c: dict, key: str, first: dict, *,
                     owner="conductor" if "delivered" in got else "child")
 
 
+# @beacon[
+#   id=engine-sb@return_resume_notice,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Start and PAGE escalation custody (contract YTGG90 §7): reconcile the existing Door receipt under its original key, take exactly the persisted Digest snapshot on delivered or pending, and reopen only a proved refusal through the existing again path. An unknown message is never resent; an undelivered notice stays with its original child.,
+# ]
 def _resume_notice(sb, store: Store, row: dict, program: str, text: str, *, event, rule, now=None) -> dict:
     """One start/PAGE escalation through the existing wake: reconcile unknown, reopen only a proved refusal."""
     key = actions.key_of("wake", event, rule=rule)
@@ -1688,11 +1788,12 @@ def _classify_first_input(store: Store, c: dict, known: str, *, now=None) -> dic
     try:
         if not oc_seat.first_input_path(known).is_file():
             return {"qualified": f"no first-input record for {known}: its acceptance is unproved"}
-    except Exception:  # noqa: BLE001 — an unreadable record is a qualified absence, never an adoption
-        return {"qualified": f"its first-input record could not be read: its acceptance is unproved"}
+    except Exception:  # noqa: BLE001 — a read error proves no acceptance, not absence of an earlier send
+        return {"nothing_sent": "its first-input record could not be read; no accepted input is proved",
+                "session": known}
     try:
         got = oc_seat.finish_first_input(known, out=lambda *_: None)
-    except (SystemExit, Exception) as error:  # noqa: BLE001 — nothing was sent: keep today's retain-and-expose
+    except (SystemExit, Exception) as error:  # noqa: BLE001 — legacy flag: this read proves no accepted input
         why = error if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
         return {"nothing_sent": " ".join(str(why).split())[:200], "session": known}
     state = got.get("state")
@@ -1707,34 +1808,24 @@ def _classify_first_input(store: Store, c: dict, known: str, *, now=None) -> dic
 #   id=engine-sb@return_page_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): the stored U1 operation invoked ONCE through its own executor - never its start separately; each fan-out job's P9 identity reaches the launcher boundary as its own OC_SB_COMMITMENT, and one start_seat row per job (tagged page:operation:job) is intended first, so the engine's automatic-start counter sees them; a dead child's settlement re-invokes the SAME operation through execute_step — U1 resumes from its own journal, completed effects never run again — and every per-job start row is finished from U1's own per-job receipt: a running start with its native id is done with that id, a definite refusal is failed with one owned lane-2 notice, an unknown start stays pending with its identity, never replaced. run_operation (tests) replaces the U1 call.,
+#   comment=U2's PAGE child (contract YTGG90 §§6.3, 6.11): invoke or resume the same U1 operation through execute_step, never its start separately. Keep each job's P9 identity and the operation, identity, journal and receipt link. Exceptions retain this owner. Unproved jobs have no once outcome; settlement resumes U1 once, then a still-unproved receipt is escalated once and waits on the Conductor without respawning. Running with a native id finishes; a supplied failed receipt is consumed without inventing native-refusal proof.,
 # ]
 def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False, run_operation=None) -> str:
-    """The stored U1 operation, once, with its per-job P9 identities and per-job start rows; a dead child's
-    settlement re-invokes the same operation and finishes its per-job rows from U1's own receipts."""
+    """Resume one exact U1 operation and preserve every per-job receipt and known waiter.
+
+    Neither an exception nor an unknown job writes a successful once outcome. A later settlement re-enters
+    execute_step's journal; if that owner still cannot prove a start, deliver one exact escalation and wait on
+    judgment, without polling, replacing the target, or respawning a delivered escalation on every pass.
+    """
     tag = str(row.get("rule") or "")
     operation = tag[len("page:"):] if tag.startswith("page:") else None
     program = row.get("program")
     arms, labels = _page_arms(store, program, operation)
-    if settle:
-        page = ((row.get("evidence") or {}).get("process") or {}).get("page") or \
-            (next(iter(arms.values()), None) or {}).get("page")
-        started = _started_rows(store, operation)
-        if run_operation is not None:
-            receipt = run_operation(page, {"commitment_labels": labels, "jobs": started})
-        else:
-            try:
-                receipt = _invoke_operation(store, page, labels)   # the SAME operation, resumed from U1's journal
-            except Exception as error:  # noqa: BLE001 — U1's journal keeps its state; this settle closes, visibly
-                return _close(store, row, act, "done",
-                              {"settled": f"its operation could not be resumed ({type(error).__name__}: "
-                                          f"{' '.join(str(error).split())[:160]})", "operation": operation}, now=now)
-        _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
-        return _close(store, row, act, "done", {"settled": "the same U1 operation re-invoked from its journal",
-                                                "operation": operation, "jobs": started,
-                                                "operation_receipt": _receipt_line(receipt)}, now=now)
     evidence = row.get("evidence") or {}
-    page = (evidence.get("process") or {}).get("page")
+    attention = evidence.get("page_attention")
+    if attention:
+        return _page_attention_notice(store, row, attention, program=program, now=now)
+    page = (evidence.get("process") or {}).get("page") or evidence.get("page")
     arm = next(iter(arms.values()), None)
     page = page or (arm or {}).get("page")
     if not page:
@@ -1745,27 +1836,63 @@ def page_action(store: Store, row: dict, act, *, now=None, settle: bool = False,
         t = record.get("target") or {}
         if t.get("socket"):
             job_sockets[t.get("job")] = t["socket"]
-    started = []
     for job, socket in sorted(job_sockets.items()):
         start = actions.intend(store, "start_seat", event=None, rule=f"page:{operation}:{job}", program=program,
                                target=str(socket), now=now)
         if start is not None:
             return_actions.intend_once(store, start)
-            started.append({"job": job, "start": start["key"], "label": labels.get(job)})
-    said = f"page {operation}: {len(started)} job(s) claimed"
-    if run_operation is not None:
-        receipt = run_operation(page, {"commitment_labels": labels, "jobs": started})
-        _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
-        return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
-                                                "labels": labels, "receipt": receipt}, now=now)
+    started = _started_rows(store, operation)
+    _update_evidence(store, row, operation=operation, page=page, jobs=started, labels=labels)
     try:
-        receipt = _invoke_operation(store, page, labels)
-    except Exception as error:  # noqa: BLE001 — U1's own receipts keep the effects; the action records the failure
-        return _close(store, row, act, "failed", {"operation": operation, "page": page, "jobs": started,
-                                                  "why": f"{type(error).__name__}: {error}"[:300]}, now=now)
+        receipt = (run_operation(page, {"commitment_labels": labels, "jobs": started}) if run_operation is not None
+                   else _invoke_operation(store, page, labels))
+    except Exception as error:  # noqa: BLE001 — only this exact U1 operation may resume its existing journal
+        return _pending(store, row, {"operation": operation, "page": page, "jobs": started,
+                                    "why": f"{type(error).__name__}: {error}"[:300]})
     _finish_page_jobs(store, row, act, started, receipt, program=program, now=now)
-    return _close(store, row, act, "done", {"operation": operation, "page": page, "jobs": started,
-                                            "labels": labels, "operation_receipt": _receipt_line(receipt)}, now=now)
+    reference = _receipt_line(receipt)
+    result = {"operation": operation, "page": page, "jobs": started, "labels": labels, "operation_receipt": reference}
+    jobs = [return_actions._row(store, job["start"]) for job in started]
+    pending = [job for job in jobs if job and job["state"] == "intended"]
+    notices = [job for job in jobs if job and job["state"] == "failed"
+               and "delivered" not in ((job.get("evidence") or {}).get("notice") or {})]
+    operation_unknown = reference.get("outcome") in (None, "unknown", "unproved") or (
+        reference.get("outcome") == "failed" and not any(job and job["state"] == "failed" for job in jobs))
+    if pending or notices or operation_unknown:
+        if settle and (pending or operation_unknown):
+            identities = [{"key": job["key"], "state": job["state"],
+                           "receipt": (job.get("evidence") or {}).get("receipt") or {
+                               "status": (job.get("evidence") or {}).get("status"),
+                               "target": (job.get("evidence") or {}).get("target")}}
+                          for job in jobs if job]
+            text = (f"PAGE {operation} on {page} remains unproved under its original U1 operation. "
+                    f"Jobs: {json.dumps(identities, sort_keys=True)}. "
+                    f"U1 receipt: {json.dumps(reference, sort_keys=True)}. "
+                    "Known starts and waits are retained; nothing was restarted or replaced.")
+            attention = {"result": result, "text": text, "rule": f"return:{tag}:unknown",
+                         "failed_notices": [{"id": job["id"], "job": str(job["rule"]).split(":")[-1],
+                                             "receipt": (job.get("evidence") or {}).get("receipt") or {
+                                                 "status": "failed", "error": (job.get("evidence") or {}).get("why")}}
+                                            for job in notices]}
+            _update_evidence(store, row, page_attention=attention)
+            return _page_attention_notice(store, row, attention, program=program, now=now)
+        return _pending(store, row, result)
+    return _close(store, row, act, "done", result, now=now)
+
+
+def _page_attention_notice(store: Store, row: dict, attention: dict, *, program, now=None):
+    """An already classified PAGE attention outcome continues its notices, never rechecking U1's native start."""
+    sb = _child_board(store)
+    other_pending = False
+    for failed in attention.get("failed_notices") or []:
+        job_row = return_actions._row(store, failed["id"], by_id=True)
+        if job_row is not None:
+            _page_failed_notice(store, row, job_row, failed["job"], failed["receipt"], program=program, now=now)
+            current = return_actions._row(store, failed["id"], by_id=True) or job_row
+            other_pending |= "delivered" not in ((current.get("evidence") or {}).get("notice") or {})
+    got = _resume_notice(sb, store, row, program, attention["text"], event=None, rule=attention["rule"], now=now)
+    return _pending(store, row, {**attention["result"], "notice": got},
+                    owner="conductor" if "delivered" in got and not other_pending else "child")
 
 
 def _page_arms(store: Store, program: str, operation: str | None) -> tuple[dict, dict]:
@@ -1809,18 +1936,21 @@ def _started_rows(store: Store, operation: str | None) -> list[dict]:
             for r in rows]
 
 
-def _receipt_line(receipt) -> str:
-    """One factual line of U1's own operation receipt — never a copy of its journal."""
+def _receipt_line(receipt) -> dict:
+    """Retain U1's exact operation and receipt locators, not a second copy of its journal."""
     if isinstance(receipt, dict):
-        return f"outcome {receipt.get('outcome')}: {str(receipt.get('next'))[:200]}"
-    return str(receipt)[:300]
+        return {"operation": receipt.get("operation"), "identity": receipt.get("identity"),
+                "journal": receipt.get("journal"), "receipt": (receipt.get("produce") or {}).get("receipt"),
+                "outcome": receipt.get("outcome"), "next": receipt.get("next")}
+    return {"outcome": "unproved", "evidence": str(receipt)[:300]}
 
 
 def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, program=None, now=None) -> list[str]:
     """Each per-job ``start_seat`` row is finished from U1's own per-job start receipt (never a guessed refusal
     from an exit code or output text): ``running`` with its native id is done with that id; ``failed`` is a
-    definite refusal — its row failed and one owned lane-2 notice; anything else is unproved — the row stays
-    pending with its identity, never replaced. A job U1 started with no row is recorded now, for the counter."""
+    supplied failed receipt — its row failed and one retained lane-2 notice; the shipped native owner currently
+    supplies no typed failed start. Anything else stays intended with no once outcome, its exact U1 receipt and
+    the parent PAGE's continuation. A job U1 started with no row is recorded now, for the counter."""
     now = time.time() if now is None else now
     by_key = {job.get("job"): job for job in started or []}
     receipts = (receipt or {}).get("starts") or {} if isinstance(receipt, dict) else {}
@@ -1841,9 +1971,12 @@ def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, p
         if not rows:
             continue
         fresh = return_actions._view(rows[0])
+        status, target = job_receipt.get("status"), job_receipt.get("target")
+        if fresh["state"] == "failed" and status == "failed":
+            _page_failed_notice(store, row, fresh, job, job_receipt, program=program, now=now)
+            continue
         if fresh["state"] != "intended":
             continue                                   # already finished: never finished twice
-        status, target = job_receipt.get("status"), job_receipt.get("target")
         with store.once(held["start"]) as job_act:
             if status == "running" and target:
                 job_act.done("done", {"target": target, "status": status})
@@ -1853,16 +1986,24 @@ def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, p
                 why = job_receipt.get("error") or "the prepared start was definitely refused"
                 job_act.done("failed", {"status": status, "why": why})
                 actions.finish(store, fresh, "failed", evidence={"status": status, "why": why}, now=now)
-                sb = _child_board(store)
-                got = deliver(sb, program, f"a PAGE job's prepared start was refused ({job}); nothing was started "
-                                           f"for it and nothing was replaced: "
-                                           f"{' '.join(str(why).split())[:160]}",
-                              watch_id=None, event=None, rule=f"return:{base_tag}:{job}", now=now, fresh=True)
-                said.append(f"{held['start']}: failed; "
-                            + ("its Conductor told once" if "delivered" in got else "its notice held"))
+                _page_failed_notice(store, row, fresh, job, job_receipt, program=program, now=now)
+                said.append(f"{held['start']}: its supplied failed receipt is retained")
             else:
-                job_act.done("done", {"outcome": "unknown", "receipt": job_receipt})  # the settler's loop ends;
-                actions.finish(store, fresh, "intended",                                 # the row stays pending
-                               evidence={"outcome": "unknown", "receipt": job_receipt}, now=now)
+                _pending(store, fresh, {"outcome": "unknown", "receipt": job_receipt,
+                                        "operation_receipt": _receipt_line(receipt)}, owner="PAGE")
                 said.append(f"{held['start']}: unproved ({status}); it stays pending with its identity")
     return said
+
+
+def _page_failed_notice(store: Store, parent: dict, job_row: dict, job: str, receipt: dict, *, program, now=None):
+    """Consume a supplied failed receipt without broadening what the real native owner can establish."""
+    fresh = return_actions._row(store, job_row["id"], by_id=True) or job_row
+    if "delivered" in ((fresh.get("evidence") or {}).get("notice") or {}):
+        return
+    why = receipt.get("error") or "the supplied start receipt is failed"
+    sb = _child_board(store)
+    got = _resume_notice(sb, store, parent, program,
+                         f"a PAGE job's prepared start was refused ({job}); its supplied receipt is failed: "
+                         f"{' '.join(str(why).split())[:160]}. Nothing was replaced.",
+                         event=None, rule=f"return:{parent.get('rule')}:{job}", now=now)
+    _update_evidence(store, fresh, notice=got, receipt=receipt)

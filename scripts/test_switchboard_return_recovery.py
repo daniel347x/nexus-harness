@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -151,6 +152,52 @@ def test_p4chk_01b_only_a_new_arm_can_own_a_later_completion(lab, monkeypatch):
     assert current["episode"]["snapshot"]["identity"]["last_user"] == "input-B"
 
 
+def test_p4chk_01b_unreadable_candidate_retains_its_armed_completion(lab, monkeypatch):
+    watch = lab.arm()
+    owner = lab.owner(watch, "return-idle-A")
+    lab.policy = {}
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+        route=lambda context: {"route": "owned", "action": owner}))
+    lab.run(lab.event())
+    lab.arm("operation-B", "input-B", T0 + 80)
+    lab.turn = TurnEnd("unknown", None, ("The native witness is temporarily unreadable.",), {})
+    candidate = lab.event(T0 + 90)
+    lab.run(candidate, now=T0 + 92)
+    assert lab.watch(watch).get("pending_episode"), "The unreadable newly armed completion lost its owner."
+    lab.reopen()
+    lab.turn = completed("input-B", "idle-B")
+    lab.policy = {"conductor_fork": "off"}
+    lab.run(candidate, now=T0 + 100)
+    assert lab.watch(watch)["episode"]["return_id"] == "return-idle-B"
+    assert len(lab.adapter.sent) == 1
+
+
+def test_p4chk_01b_failed_owner_does_not_subscribe_to_unarmed_work(lab, monkeypatch):
+    watch = lab.arm()
+    owner = lab.owner(watch, "return-idle-A")
+    lab.policy = {}
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+        route=lambda context: {"route": "owned", "action": owner}))
+    close = return_lanes._close
+    def interrupted(store, row, act, state, evidence, **kw):
+        if (evidence.get("boundary") or {}).get("route") == "owned":
+            raise KeyboardInterrupt("The owned watch write landed but the route close did not.")
+        return close(store, row, act, state, evidence, **kw)
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "_close", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route)
+    actions.finish(lab.store, lab.row(owner), "failed", evidence={}, now=T0 + 80)
+    lab.reopen()
+    lab.run(route, now=T0 + 90)
+    lab.turn = completed("unarmed-input", "unarmed-idle")
+    before = len(lab.spawns)
+    lab.event(T0 + 100)
+    assert len(lab.spawns) == before, "A cleared old owner claimed a later input that nobody armed."
+    assert lab.adapter.sent == []
+
+
 def test_p4chk_02_malformed_owner_falls_back_visibly(lab, monkeypatch):
     lab.arm()
     lab.policy = {}
@@ -200,6 +247,43 @@ def test_p4chk_04_real_relay_owner_shape_is_consumed(lab, monkeypatch):
     lab.run(lab.spawns[-1])
     expected = REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)
     assert lab.watch(watch)["episode"].get("return_id") == expected["return_id"], "The real terminal shape was rejected."
+
+
+def test_p4chk_01b_rearmed_relay_keeps_both_terminal_episodes(lab, monkeypatch):
+    state = {"series": "[ap:SERIES]", "outcome": "completed", "ended": 1796256000}
+    monkeypatch.setattr("oc_relay.SeriesStore", lambda series: SimpleNamespace(read=lambda: dict(state)))
+    # Isolate generation custody from P4CHK-04's separate shape defect at the checked production bytes.
+    # The unchanged U1 id and terminal basis come from the real owner; only its obsolete consumer fields are added.
+    monkeypatch.setattr(B, "relay_return_evidence", lambda series, *, program, observed_at=None: {
+        **REAL_RELAY_EVIDENCE(series, program=program), "ended": state["ended"], "outcome": state["outcome"]})
+    monkeypatch.setattr(return_lanes, "_series_owner_alive", lambda state: False)
+    targets = [{"kind": "relay", "series": "[ap:SERIES]", "job": "main", "label": "job:main"}]
+    watch = lab.sb.returns.arm(arm_request(operation="relay-A", targets=targets), by=COND, now=T0)["watches"][0]
+    owner = lab.owner(watch, REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)["return_id"])
+    lab.policy = {}
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+        route=lambda context: {"route": "owned", "action": owner}))
+    lab.sb.step(T0 + 60)
+    lab.run(lab.spawns[-1])
+    original = copy.deepcopy(lab.watch(watch)["episode"])
+    count = len(lab.spawns)
+    state["ended"] += 30
+    lab.sb.step(T0 + 70)
+    assert len(lab.spawns) == count
+    assert lab.sb.returns.arm(arm_request(operation="relay-B", targets=targets), by=COND,
+                              now=T0 + 80)["watches"] == [watch]
+    state["ended"] += 30
+    lab.reopen()
+    lab.policy = {"conductor_fork": "off"}
+    lab.sb.step(T0 + 90)
+    assert len(lab.spawns) == count + 1, "The old owned relay episode swallowed a newly armed terminal stop."
+    lab.run(lab.spawns[-1], now=T0 + 92)
+    episode = lab.watch(watch)["episode"]
+    assert episode["return_id"] == REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)["return_id"]
+    assert episode["snapshot"]["identity"] == {
+        "kind": "relay", "series": "[ap:SERIES]", "outcome": "completed", "ended": state["ended"]}
+    assert original in (lab.watch(watch).get("return_episodes") or {}).values()
+    assert len(lab.adapter.sent) == 1
 
 
 def test_p4chk_05_authored_input_beats_two_agreeing_later_reads(lab, monkeypatch):
@@ -358,6 +442,22 @@ def test_p4chk_07a_native_read_error_is_rechecked_without_replacement(lab, monke
     assert len(creates) == 1
 
 
+def test_p4chk_07a_first_input_record_probe_error_is_not_acceptance(lab, monkeypatch, tmp_path):
+    import oc_seat
+    c, row, creates = interrupted_start(lab)
+    first_input_fixture(monkeypatch, tmp_path, "ses_original", delivered=True, mid="original-message")
+    monkeypatch.setattr(actions, "_sessions_on", lambda socket, **kw: ["ses_original"])
+    with monkeypatch.context() as m:
+        m.setattr(oc_seat, "first_input_path", lambda session: SimpleNamespace(
+            is_file=lambda: (_ for _ in ()).throw(OSError("The first-input record cannot be inspected yet."))))
+        lab.run(row["id"], now=T0 + 70)
+    assert actions.start_of(lab.store, c["id"])["state"] == "intended", "An unreadable record was treated as acceptance."
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    assert actions.start_of(lab.store, c["id"])["evidence"]["adopted"] == "ses_original"
+    assert len(creates) == 1
+
+
 def test_p4chk_07b_attention_notice_survives_unreachable_conductor(lab, monkeypatch, tmp_path):
     import oc_seat
     from test_oc_claude import FakeHost
@@ -473,6 +573,34 @@ def test_p4chk_08_no_current_conductor_keeps_the_original_unsent_wake(lab, monke
     assert lab.row(wake["id"])["key"] == wake["key"] and lab.watch(watch)["state"] == "closed"
 
 
+def test_p4chk_08_repeated_nobody_hold_keeps_one_queued_fact(lab, monkeypatch):
+    lab.arm()
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *args, **kw: SimpleNamespace(
+            conductor=None, tenures=(), coverage={}, lifecycle={}))
+        lab.run(route)
+        lab.run(route, now=T0 + 80)
+        lab.run(route, now=T0 + 90)
+    assert len(digest.queued(lab.store, P)) == 1, "Continuing the same hold queued the same notice repeatedly."
+
+
+def test_p4chk_08_successor_digest_receipt_finishes_the_held_notice(lab, monkeypatch):
+    watch = lab.arm()
+    route = lab.event()
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *args, **kw: SimpleNamespace(
+            conductor=None, tenures=(), coverage={}, lifecycle={}))
+        lab.run(route)
+    queued, = digest.queued(lab.store, P)
+    lab.sb.digest.take([queued["id"]], "delivered", "successor-original-message")
+    lab.reopen()
+    lab.run(route, now=T0 + 90)
+    assert lab.adapter.sent == [], "A fact already delivered by the successor's message bought a second wake."
+    assert lab.watch(watch)["state"] == "closed"
+    assert lab.row(route)["receipt"]["digest_receipt"]["key"] == "successor-original-message"
+
+
 def test_p4chk_09_door_exception_is_not_delivery(lab, monkeypatch):
     watch = lab.arm()
     monkeypatch.setattr(lab.sb.seats.door, "send", lambda *args, **kw: (_ for _ in ()).throw(
@@ -542,3 +670,144 @@ def test_p4chk_10_unaccepted_prepared_rows_stay_queued(lab, state):
     assert lab.watch(watch)["state"] != "closed"
 
 
+def page_fixture(lab, monkeypatch, tmp_path, *, fail_start=None):
+    from test_conductor_bookkeeping_forms import run_block
+    from test_oc_step import StepRuntime, full_job, install, start_for
+    runtime = StepRuntime(tmp_path / "u1-journal")
+    install(runtime, run_block(next=[full_job(key="main"), full_job(key="second")],
+                              start=[start_for("main"), start_for("second")]),
+            briefing="### Job · main\nThe first job.\n### Job · second\nThe second job.")
+    runtime.fail_start = fail_start
+
+    class Seal:
+        async def __aenter__(self):
+            return runtime
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("oc_seal.SealClient", Seal)
+    monkeypatch.setattr(B, "BookkeepingRuntime", lambda wf: runtime)
+    targets = [{"kind": "seat", "session": "ses_" + job, "socket": socket, "job": job, "label": "job:" + job}
+               for job, socket in (("main", base.S), ("second", "[ap:SECOND]"))]
+    lab.sb.returns.arm(arm_request(operation="page-operation", targets=targets, page="[ap:PAGE]"), by=COND, now=T0)
+    row = actions.intend(lab.store, "run_page", event=None, rule="page:page-operation", program=P, now=T0)
+    return_actions.annotate(lab.store, row["id"], process={"page": "[ap:PAGE]", "operation": "page-operation"})
+    return_actions.intend_once(lab.store, row)
+    return row, runtime
+
+
+def test_p4chk_11_unknown_page_job_has_no_success_sentinel(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path, fail_start="second")
+    lab.run(row["id"])
+    jobs = {r["rule"].split(":")[-1]: dict(r) for r in lab.store.read(
+        "SELECT * FROM sb_actions WHERE kind='start_seat'")}
+    assert jobs["second"]["state"] == "intended"
+    lab.reopen()
+    lab.sb.step(T0 + 90)
+    later = lab.row(jobs["second"]["id"])
+    assert later["state"] == "intended", "Ordinary reconciliation turned an unknown PAGE job into done."
+    with lab.store.once(later["key"]) as once:
+        assert once.outcome is None
+    lab.run(row["id"], now=T0 + 100)
+    later = lab.row(jobs["second"]["id"])
+    assert later["state"] == "done" and later["evidence"]["target"] == "cc-created-2"
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+    assert lab.row(jobs["main"]["id"])["evidence"]["target"] == "cc-created-1"
+    assert runtime.waited and {target for _, target, _ in runtime.waited} >= {"cc-created-1", "cc-created-2"}
+
+
+def test_p4chk_11_delivered_unknown_escalation_stops_respawning(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path, fail_start="second")
+    async def unknown(compiled, *, journal, job, receipt):
+        return {"status": "unknown", "target": runtime.native[job["key"]]["target"], "kind": compiled["owner"]}
+    monkeypatch.setattr(runtime, "reconcile_start", unknown)
+    lab.run(row["id"])
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    assert len(lab.adapter.sent) == 1, "The continuing unknown has no owned escalation."
+    assert "cc-created-2" in lab.adapter.sent[0][1]
+    spawned = []
+    for pending in lab.store.read("SELECT key FROM sb_actions WHERE state='intended'"):
+        return_actions.settle(lab.store, pending["key"], alive=lambda claim: False,
+                              spawner=lambda *args, **kw: spawned.append(args) or {"pid": 999}, now=T0 + 100)
+    assert spawned == [], "A delivered escalation respawned its completed parent."
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+
+
+def test_p4chk_11_attention_notice_recovery_does_not_poll_u1(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path, fail_start="second")
+    reads = []
+    async def unknown(compiled, *, journal, job, receipt):
+        reads.append(job["key"])
+        return {"status": "unknown", "target": runtime.native[job["key"]]["target"], "kind": compiled["owner"]}
+    monkeypatch.setattr(runtime, "reconcile_start", unknown)
+    lab.run(row["id"])
+    lab.reopen()
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *args, **kw: (_ for _ in ()).throw(LookupError()))
+        lab.run(row["id"], now=T0 + 90)
+    checked = list(reads)
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 100)
+    assert len(lab.adapter.sent) == 1, "The undelivered PAGE attention notice lost its working owner."
+    assert reads == checked, "A retained attention notice automatically polled U1 again."
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+
+
+def test_p4chk_12a_page_exceptions_retain_the_exact_operation(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path)
+    read_note = runtime.read_note
+    async def unread(handle):
+        raise LookupError("The existing U1 page cannot be read yet.")
+    monkeypatch.setattr(runtime, "read_note", unread)
+    lab.run(row["id"])
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    monkeypatch.setattr(runtime, "read_note", read_note)
+    lab.run(row["id"], now=T0 + 100)
+    assert len(runtime.started) == 2, "A run or settle exception closed the only resumable PAGE owner."
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+    assert lab.row(row["id"])["receipt"]["operation"] == "page-operation"
+    assert Path(lab.row(row["id"])["receipt"]["operation_receipt"]["journal"]).is_file()
+
+
+def test_p4chk_12b_page_evidence_links_the_u1_receipt(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path)
+    lab.run(row["id"])
+    evidence = lab.row(row["id"])["receipt"]["operation_receipt"]
+    assert isinstance(evidence, dict), "The U1 receipt was reduced to outcome prose."
+    assert evidence["operation"] and evidence["operation"] != "page-operation"
+    assert evidence["identity"] and evidence["journal"] and evidence["receipt"]
+    journal = json.loads(Path(evidence["journal"]).read_text())
+    assert evidence["operation"] == journal["operation"] and evidence["identity"] == journal["identity"]
+    assert evidence["receipt"] == journal["produce"]["receipt"]
+
+
+def test_p4chk_12a_settle_exception_keeps_the_u1_operation_resumable(lab, monkeypatch, tmp_path):
+    from test_conductor_bookkeeping_effects import Interrupted
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path)
+    runtime.stop_at = ("before native intent", "second")
+    with pytest.raises(Interrupted):
+        lab.run(row["id"])
+    lab.reopen()
+    async def unread(handle):
+        raise LookupError("The existing U1 operation cannot be read during settlement.")
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "read_note", unread)
+        lab.run(row["id"], now=T0 + 90)
+    lab.run(row["id"], now=T0 + 100)
+    assert len(runtime.started) == 2, "The settle exception closed the same operation instead of retaining custody."
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+
+
+def test_p4chk_12a_incomplete_u1_receipt_keeps_missing_bookkeeping_owned(lab, monkeypatch, tmp_path):
+    row, runtime = page_fixture(lab, monkeypatch, tmp_path)
+    runtime.fail_card = True
+    lab.run(row["id"])
+    lab.reopen()
+    lab.run(row["id"], now=T0 + 90)
+    assert len(runtime.cards) == 1, "An incomplete U1 operation lost its owner after the native starts were proved."
+    assert len(runtime.started) == 2
+    assert runtime.events.count("start main") == runtime.events.count("start second") == 1
+    assert lab.row(row["id"])["receipt"]["operation_receipt"]["outcome"] == "completed"
