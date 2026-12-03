@@ -1,6 +1,6 @@
 """⚖️ The Desk's decisions in the Manager App: every ruling the Desk has written, read-only.
 
-    GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]
+    GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1], or ?id=DR-YYYYMMDD-NNN
 
 server.Handler._desk_history_route → DeskHistory.history(since) → one `bash scripts/oc.sh desk history --json --since …`
 child (oc_desk.cmd_history over oc_desk.read_rulings: the one reader and parser of the ruling files in nexus-data), run in
@@ -8,12 +8,14 @@ its own process group on a worker thread, never in a request thread (standing_ag
 the CLI parsed them, every outcome and state, newest first; only each one's `sent.receipt` (the steer's whole printout)
 is left out, its length kept as `sent.receiptChars`. Nothing is written anywhere: the view never changes a ruling. A
 window's reading answers again for KEEP_SECONDS (the desktop and the phone together start one child); identical reads in
-flight share it; refresh=1 reads again. The browser names no flag, path or command: only `since`, one of five windows.
+flight share it; refresh=1 reads again. A single id reads only its dated ruling file, never the other rulings.
+The browser names no path or command: only a window or a ruling id.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import threading
 import time
 
@@ -50,7 +52,7 @@ def slim(ruling):
 #   id=opc-pane@DeskHistory,
 #   slice_labels=opc-pane,opc-memory,
 #   kind=ast,
-#   comment=GET /api/desk/history's owner: one `oc.sh desk history --json --since 1h|6h|24h|7d|0` child per window (oc_desk.cmd_history, the Desk's one ruling reader), an own-process-group child on a worker thread stopped after 90 s. Answers {schemaVersion, since, ok, readAt, count, rulings (as parsed, newest first, sent.receipt replaced by sent.receiptChars), unreadable} beside servedAt/cacheHit; 502 with a plain error when the child gives no usable JSON. A usable window is reused 15 s (refresh skips it), identical reads in flight share one child; nothing is stored or written.,
+#   comment=GET /api/desk/history's owner: a fixed `oc.sh desk history --json --since 1h|6h|24h|7d|0` child per window, or --id DR-YYYYMMDD-NNN for only that exact ruling file. Uses the existing worker-thread child runner and its 90 s deadline. Answers schemaVersion, since (one for an id), optional id, ok, readAt, count, parsed rulings with receipt lengths and unreadable beside servedAt/cacheHit; unusable output is a plain 502. Each selection is reused 15 s unless refreshed and shares in-flight reads; nothing is written.,
 # ]
 class DeskHistory:
     def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -64,9 +66,14 @@ class DeskHistory:
         self.jobs = {}       # since → the _Job in flight for it
         self.kept = {}       # since → (kept_at, (code, payload)): its last usable reading
 
-    def history(self, since='24h', *, refresh=False, gone=None, wait=0.25):
-        """The Desk's rulings over one window → (HTTP code, payload), or None when the page went away while it waited."""
-        if since not in SINCE:
+    def history(self, since='24h', *, id=None, refresh=False, gone=None, wait=0.25):
+        """One window or one exact ruling → (HTTP code, payload), or None when the page went away while it waited."""
+        if id is not None:
+            id = str(id).strip().upper()
+            if not re.fullmatch(r'DR-\d{8}-\d+', id):
+                raise DeskHistoryError(400, 'id must be DR-YYYYMMDD-NNN')
+            since = 'id:' + id
+        elif since not in SINCE:
             raise DeskHistoryError(400, 'since is 1h, 6h, 24h, 7d or all')
         with self.lock:
             kept = self.kept.get(since)
@@ -105,7 +112,10 @@ class DeskHistory:
             job.done.set()
 
     def _read(self, since):
-        argv = ['bash', str(self.oc_sh), 'desk', 'history', '--json', '--since', SINCE[since]]
+        id = since[3:] if since.startswith('id:') else None
+        selection = {'since': 'one', 'id': id} if id else {'since': since}
+        argv = ['bash', str(self.oc_sh), 'desk', 'history', '--json']
+        argv += ['--id', id] if id else ['--since', SINCE[since]]
         code, out, err = self.runner(argv, self.cwd, self.child_seconds)
         read_at = int(self.clock() * 1000)
         text = (out or '').strip()
@@ -116,10 +126,12 @@ class DeskHistory:
         if code == 0 and isinstance(data, dict) and isinstance(data.get('rulings'), list):
             unreadable = data.get('unreadable') if isinstance(data.get('unreadable'), list) else []
             rulings = [slim(r) for r in data['rulings'] if isinstance(r, dict)]
-            return 200, {'schemaVersion': SCHEMA, 'since': since, 'ok': True, 'readAt': read_at,
+            if id:
+                rulings = [r for r in rulings if r.get('id') == id]
+            return 200, {'schemaVersion': SCHEMA, **selection, 'ok': True, 'readAt': read_at,
                          'count': len(rulings), 'rulings': rulings, 'unreadable': unreadable}
         tail = ' '.join((err or '').split())[-300:]
         what = 'no output' if not text else 'output that is not its history JSON'
         exit_word = 'no exit: stopped' if code is None else f'exit {code}'
-        return 502, {'schemaVersion': SCHEMA, 'since': since, 'ok': False, 'readAt': read_at,
+        return 502, {'schemaVersion': SCHEMA, **selection, 'ok': False, 'readAt': read_at,
                      'error': f'oc.sh desk history --json gave {what} ({exit_word})' + (f': {tail}' if tail else '')}

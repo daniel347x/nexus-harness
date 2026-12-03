@@ -92,6 +92,7 @@ SUITES += ('running-strip',)
 # ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
 SUITES += ('desk-history',)
 SUITES += ('desk-conversation',)
+SUITES += ('desk-one',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')

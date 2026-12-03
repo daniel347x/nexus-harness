@@ -4638,13 +4638,14 @@ alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), 
 Read-only: nothing in it changes a ruling.
 - **From the conversation:** a Desk message is a compact sender line and one line per ruling, with its title, program
   and **View ↗**. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
-  exact ruling in this sheet, scrolled into view and highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
+  exact ruling alone in this sheet, highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
   anywhere in the conversation, including a Manager reply, opens it too. A direct link clears incompatible filters
-  and reads a window containing the ruling; it never changes the conversation, draft or Send target. The Manager
+  and reads only that ruling's dated file, never the whole history; it never changes the conversation, draft or Send target. The Manager
   receives the complete stamped ruling record, not the compact display; source Copy remains the exact message.
   Older stamped pass-ups and the Desk's older batch notices use the same compact display, reading their titles from
   the existing history endpoint. Inbox messages are not compacted.
-- **Filters:** the window (**Hour · 6 h · Day · Week · All**, by when the Desk ruled; Day at first), the outcome chips with
+- **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; Day at first). **One** has a
+  `DR-YYYYMMDD-NNN` field and **Open** for reading an individual ruling by hand. Then the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
   every outcome; **Decided** is the Desk's own call as the Manager, needing no words of Dan's, and **To the Manager** is its
   pass-up, with its recommendation, which Dan sees either way), and under
@@ -4668,11 +4669,12 @@ Read-only: nothing in it changes a ruling.
   keeps its filters, readings and open folds.
 - **How it works:** `static/desk-history.js` (`opcDeskHistory.mount`, `createModel`, `levelSummary`, `evidence`,
   `matches`) with `static/desk-history.css` is one host-neutral component, hosted by View's sheet as Boom is (`glimpse.js`
-  `openDesk`, `closeDesk`, `fromDesk`). `GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]` (`server.py`
+  `openDesk`, `closeDesk`, `fromDesk`). `GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]`, or
+  `?id=DR-YYYYMMDD-NNN[&refresh=1]` (`server.py`
   `_desk_history_route`, `desk_history.py` `DeskHistory`) runs one fixed `bash scripts/oc.sh desk history --json --since
-  …` child off the request thread: `oc_desk.cmd_history` over `read_rulings`, the one reader and parser of
+  …` (or `--id DR-…`) child off the request thread: `oc_desk.cmd_history` over `read_rulings`, the one reader and parser of
   `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md` at HEAD (a file that does not read is listed as unreadable, never fatal).
-  The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A window's
+  An id lists only its dated folder and parses only its matching file. The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A selection's
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
   unusable. Nothing is written or stored.
 - **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart the

@@ -441,11 +441,22 @@ def ruling_files(cfg):
     return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
 
 
-def read_rulings(cfg, *, errors=None, since_day=None):
+def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
     """Every committed ruling at HEAD as (path, ruling). since_day ("YYYYMMDD") skips the day folders before it.
+    ruling_id reads only its exact committed file, without listing or parsing the other rulings.
     With errors (a list), a file that does not read is recorded there as {path, error} and skipped, never raised."""
     rulings = []
-    for path in ruling_files(cfg):
+    if ruling_id is not None:
+        match = re.fullmatch(r"DR-(\d{4})(\d{2})(\d{2})-\d+", ruling_id)
+        if not match:
+            raise ValueError("id must be DR-YYYYMMDD-NNN")
+        folder = "memory/rulings/" + "/".join(match.groups()) + "/"
+        paths = [path for path in git(cfg["nexus_data"], "ls-tree", "-r", "--name-only", "HEAD", "--", folder).splitlines()
+                 if (path.rsplit("/", 1)[-1] == ruling_id + ".md"
+                     or (path.rsplit("/", 1)[-1].startswith(ruling_id + "--") and path.endswith(".md")))]
+    else:
+        paths = ruling_files(cfg)
+    for path in paths:
         day = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
         if since_day and day and "".join(day.groups()) < since_day:
             continue
@@ -558,18 +569,22 @@ def cmd_settled(args, cfg):
 #   id=opc-memory@desk_history,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Read-only `desk history [--since 24h|7d|0] [--json]`: every ruling of every outcome and state through read_rulings (day folders before the window skipped; a file that does not read is listed as unreadable, never fatal) whose written.at falls in the window, newest first. --json is {schemaVersion 1, since, count, rulings (each record as parsed), unreadable}; the Manager App's ⚖️ Desk decisions reads it through desk_history.py.,
+#   comment=Read-only `desk history [--since 24h|7d|0 | --id DR-YYYYMMDD-NNN] [--json]`: a window reads every outcome and state through read_rulings with older day folders skipped; --id reads only that exact committed file using its dated path, never the whole history. Unreadable files are listed, never fatal. JSON carries schemaVersion 1, since (one for an id), id when selected, count, rulings and unreadable; the Manager App's ⚖️ Desk decisions reads it through desk_history.py.,
 # ]
 def cmd_history(args, cfg):
-    cutoff = since_cutoff(args.since, everything=True)
+    ruling_id = getattr(args, "id", None)
+    if ruling_id is not None:
+        ruling_id = ruling_id.strip().upper()
+    cutoff = None if ruling_id is not None else since_cutoff(args.since, everything=True)
     since_day = None if cutoff is None else (
         datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
     unreadable = []
-    rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day)
+    rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day, ruling_id=ruling_id)
                if cutoff is None or (written_ms(r) or 0) >= cutoff]
     rulings.sort(key=lambda r: (written_ms(r) or 0, str(r.get("id") or "")), reverse=True)
     if args.json:
-        emit({"schemaVersion": 1, "since": args.since, "count": len(rulings), "rulings": rulings,
+        emit({"schemaVersion": 1, "since": "one" if ruling_id is not None else args.since,
+              **({"id": ruling_id} if ruling_id is not None else {}), "count": len(rulings), "rulings": rulings,
               "unreadable": unreadable}, args)
         return 0
     lines = []
@@ -863,7 +878,9 @@ def build_parser():
     settled = commands.add_parser("settled")
     settled.add_argument("--since", default="24h")
     history = commands.add_parser("history")
-    history.add_argument("--since", default="24h", help="a duration such as 1h, 24h or 7d; 0 for every ruling")
+    history_source = history.add_mutually_exclusive_group()
+    history_source.add_argument("--since", default="24h", help="a duration such as 1h, 24h or 7d; 0 for every ruling")
+    history_source.add_argument("--id", help="read only this DR-YYYYMMDD-NNN ruling")
     talk = commands.add_parser("conversation", help="Dan's recent conversation with the Manager, text only")
     talk.add_argument("--program", action="append", help="only the recent Manager turns naming this program "
                                                          "(repeatable)")
