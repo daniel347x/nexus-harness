@@ -23,6 +23,7 @@ function element(tag = 'BUTTON') {
     setAttribute(name, value) { this.attrs[name] = value; },
     contains(node) { return node === this || (this.kids || []).includes(node); },
     addEventListener(type, fn) { (handlers[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { handlers[type]=(handlers[type]||[]).filter(value=>value!==fn); },
     fire(type, event = {}) { const e = { type, target: this, pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 10, defaultPrevented: false,
       preventDefault() { this.defaultPrevented = true; }, ...event }; for (const fn of handlers[type] || []) fn(e); return e; } };
 }
@@ -80,8 +81,9 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
     return { getTracks: () => [track], getAudioTracks: () => [track] };
   } };
   const queue = [...replies];
-  const listeners = {}, doc = { hidden: false, addEventListener(type, fn) { (listeners[type] ||= []).push(fn); } };
-  const fire = (type, event) => { for (const fn of listeners[type] || []) fn(event); };
+  const listeners = {}, doc = { hidden: false, addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type]=(listeners[type]||[]).filter(value=>value!==fn); } };
+  const fire = (type, event) => { for (const fn of listeners[type] || []) { fn(event); if(event?.immediateStopped)break; } };
   const ctx = vm.createContext({ performance: { now: () => clock }, document: doc, confirm: () => true, queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView,
     addEventListener() {} });
   vm.runInContext(src, ctx);
@@ -106,7 +108,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
         : Promise.resolve({ ok: reply.status < 400, status: reply.status, json: async () => reply.body });
       return reply.delay ? new Promise((res, rej) => timerApi.setTimeout(() => answer().then(res, rej), reply.delay)) : answer();
     } });
-  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, ctx, menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
+  const r = { b, pause, keyboard, recorder, log, advance, doc, fire, ctx, listenerCount:type=>(listeners[type]||[]).length,
+    menu: { root, finish, send, cancel }, node: () => log.nodes.at(-1), draft: 'd1', box: element('TEXTAREA'),
     // The big button: start · ⏸ pause · ▶ resume (and ↻).
     tap: async () => { b.fire('pointerdown'); b.fire('pointerup'); b.fire('click'); await settle(); },
     hold: async () => { b.fire('pointerdown'); await advance(600); b.fire('pointerup'); b.fire('click'); await settle(); },
@@ -127,6 +130,79 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
     zeros: async seconds => { for (let i = 0; i < seconds * 4; i++) { r.node().say(new Int16Array(4000)); await advance(250); } } };
   return r;
 }
+
+test('a touch continuation swallows its retargeted native click once, not a later deliberate control or keyboard click', async () => {
+  const r=rig({deliverMs:2000}); await r.tap(); r.talk(16000); await r.tap();
+  assert.equal(r.recorder.state(),'paused');
+  r.fire('pointerdown',{target:r.pause});
+  r.pause.fire('pointerdown');r.pause.fire('pointerup');await settle();
+  assert.equal(r.pause.hidden,true,'the existing finishing state hides the second button');
+  const other=element();let actions=0;other.addEventListener('click',()=>actions++);
+  const click=detail=>({type:'click',target:other,detail,defaultPrevented:false,immediateStopped:false,
+    preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.immediateStopped=true;}});
+  const late=click(1);r.fire('click',late);if(!late.immediateStopped)other.fire('click');
+  assert.equal(actions,0,'the following touch click cannot activate the control now under that point');
+  assert.equal(late.defaultPrevented,true);
+  r.fire('pointerdown',{target:other});
+  const fresh=click(1);r.fire('click',fresh);if(!fresh.immediateStopped)other.fire('click');
+  assert.equal(actions,1,'a new deliberate press is not swallowed');
+  const keyboard=click(0);r.fire('click',keyboard);if(!keyboard.immediateStopped)other.fire('click');
+  assert.equal(actions,2,'the keyboard-only click path stays available');
+  await r.advance(2500);
+});
+
+test('a pen activation swallows only its ensuing retargeted click and that swallow expires', async () => {
+  const r=rig(); const other=element();
+  const click=()=>({type:'click',target:other,detail:1,defaultPrevented:false,immediateStopped:false,
+    preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.immediateStopped=true;}});
+  r.fire('pointerdown',{target:r.b});r.b.fire('pointerdown',{pointerType:'pen'});r.b.fire('pointerup',{pointerType:'pen'});
+  const first=click();r.fire('click',first);
+  assert.equal(first.defaultPrevented,true);
+  const second=click();r.fire('click',second);
+  assert.equal(second.defaultPrevented,false,'only one click is swallowed');
+  r.fire('pointerdown',{target:r.b});r.b.fire('pointerdown',{pointerType:'pen'});r.b.fire('pointerup',{pointerType:'pen'});
+  await r.advance(500);
+  const expired=click();r.fire('click',expired);
+  assert.equal(expired.defaultPrevented,false,'the touch/pen swallow expires well under a second');
+});
+
+test('keyboard activation immediately after a touch continuation is not mistaken for its native follow-up click', async () => {
+  const r=rig({deliverMs:2000});await r.tap();r.talk(16000);await r.tap();
+  r.fire('pointerdown',{target:r.pause});r.pause.fire('pointerdown');r.pause.fire('pointerup');await settle();
+  const keyboard={type:'click',target:r.b,detail:0,defaultPrevented:false,immediateStopped:false,
+    preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.immediateStopped=true;}};
+  r.fire('click',keyboard);
+  if(!keyboard.immediateStopped)r.b.fire('click',{detail:0});
+  await settle();
+  assert.equal(keyboard.defaultPrevented,false);
+  assert.equal(r.recorder.state(),'recording','the keyboard click starts the next recording immediately');
+  await r.recorder.finish(false,'test');await r.advance(2500);
+});
+
+test('mouse click and mouse hold keep their existing activation and finish-menu behavior', async () => {
+  const r=rig();
+  const mouse=async el=>{
+    r.fire('pointerdown',{target:el});el.fire('pointerdown',{pointerType:'mouse'});el.fire('pointerup',{pointerType:'mouse'});
+    const click={type:'click',target:el,detail:1,defaultPrevented:false,immediateStopped:false,
+      preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.immediateStopped=true;}};
+    r.fire('click',click);if(!click.immediateStopped)el.fire('click',{detail:1});await settle();
+  };
+  await mouse(r.b);assert.equal(r.recorder.state(),'recording');
+  r.talk(16000);await mouse(r.b);assert.equal(r.recorder.state(),'paused');
+  r.fire('pointerdown',{target:r.pause});r.pause.fire('pointerdown',{pointerType:'mouse'});await r.advance(600);
+  r.pause.fire('pointerup',{pointerType:'mouse'});r.pause.fire('click',{detail:1});await settle();
+  assert.equal(r.menu.root.hidden,false);assert.equal(r.recorder.state(),'paused');assert.equal(r.log.sends.length,0);
+  await r.recorder.finish(false,'test');await r.advance(1000);
+});
+
+test('destroy removes the shared tap owner document listeners', async () => {
+  const r=rig();
+  assert.ok(r.listenerCount('click')>=2);
+  assert.ok(r.listenerCount('pointerdown')>=2);
+  await r.recorder.destroy();
+  assert.equal(r.listenerCount('click'),0);
+  assert.equal(r.listenerCount('pointerdown'),0);
+});
 
 test('Read Aloud releases the held microphone and context; the next dictation restores recording and acquires a working stream', async () => {
   const r = rig(), policies = [];

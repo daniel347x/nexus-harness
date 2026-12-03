@@ -106,7 +106,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Generated controls retain their visible idle action label and identify ElevenLabs in the existing title and live Help; icon-only host buttons keep their face. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Generated controls retain their idle action label and ElevenLabs Help. The existing wire owner swallows one touch or pen follow-up click at document capture even if layout retargets it; expiry and a new press release that swallow, and keyboard-only clicks remain available. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -694,7 +694,17 @@
     // beside the box, while paused), a press held HOLD_MS opens the finish menu instead, at once, just above the finger; its
     // lift then does nothing (nor a click it sends to the menu).
     function wire(el, act, holdable = () => false) {
-      let press = null, swallowUntil = 0;
+      let press = null, swallowUntil = 0, swallowTouch = false;
+      // A finishing control can disappear before the native click follows its touch lift. Own that one click
+      // here, not on its former node, so a newly exposed Refine or Send control cannot receive it.
+      listenOn(doc, 'pointerdown', () => { if (swallowTouch) { swallowUntil = 0; swallowTouch = false; } }, true);
+      listenOn(doc, 'click', event => {
+        if (!swallowTouch) return;
+        const late = now() < swallowUntil;
+        swallowUntil = 0; swallowTouch = false;
+        // detail 0 is keyboard or assistive activation, not the touch/pen click being consumed.
+        if (late && event.detail !== 0) { event.preventDefault(); event.stopImmediatePropagation(); }
+      }, true);
       listenOn(el, 'pointerdown', event => {
         event.preventDefault();
         press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now(), held: false };
@@ -705,14 +715,15 @@
       listenOn(el, 'pointerup', event => {
         const p = press; drop();
         if (!p || p.id !== event.pointerId) return;
-        if (p.held) { swallowUntil = now() + 1000; liftedAt = now(); return; }
+        const touch = event.pointerType === 'touch' || event.pointerType === 'pen';
+        if (p.held) { swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000); liftedAt = now(); return; }
         if (event.pointerType === 'mouse' || Math.hypot(event.clientX - p.x, event.clientY - p.y) > 12) return;
-        swallowUntil = now() + 1000;
+        swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000);
         act(now() - p.at >= LONG_PRESS_MS);
       });
       listenOn(el, 'click', event => {
-        if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; event.preventDefault(); return; }
-        swallowUntil = 0; act(false);
+        if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; swallowTouch = false; event.preventDefault(); return; }
+        swallowUntil = 0; swallowTouch = false; act(false);
       });
       listenOn(el, 'contextmenu', event => { event.preventDefault(); if (holdable()) setMenu(true); });
     }

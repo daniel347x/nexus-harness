@@ -5,7 +5,8 @@ async function mobileReplyDictationFixture() {
   'use strict';
   const H = ConversationHarness, assetFetch = window.fetch.bind(window), base = new URL('../static/', location.href);
   const shared = new URL('../../chrome-extension/codenomad-session-watcher/', base);
-  const checks = [], errors = [], observations = [], requests = [], screenshots = [], source = H.makeScaleFixture({source:'host-stored',rows:18});
+  const checks = [], errors = [], observations = [], requests = [], screenshots = [], writers = [], sends = [], passes = [], trace = [], clicks = [],
+    audioReplies = [], writerReplies = [], source = H.makeScaleFixture({source:'host-stored',rows:18});
   const transport = H.makeReader({fixtures:[source]}).actor('phone','reply-visibility');
   const storage = H.makeStorage({refine_provider:'openrouter',refine_openrouter_api_key:'inert-fixture-only'});
   const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -22,7 +23,17 @@ async function mobileReplyDictationFixture() {
     if (!response.ok) throw Error('Missing fixture asset: ' + clean);
     return response.text();
   };
-  let token = 0, captured = 0, worklet = null, calls = 0, chunks = 0;
+  let token = 0, captured = 0, worklet = null, calls = 0, chunks = 0, holdAudio = false, releaseAudio = null,
+    holdStructure = false, releaseStructure = null;
+  const transcription = text => {
+    let best = null;
+    for (const m of text.matchAll(/<transcription>/g)) {
+      const end = text.indexOf('</transcription>',m.index); if(end<0)continue;
+      const span=end-m.index, value=text.slice(m.index+15,end).trim();
+      if(!best||span<best.span)best={span,value};
+    }
+    return best?.value ?? '';
+  };
   const ask = async (key, value, response) => {
     window[key] = value; await until(response, 'Native device action'); window[key] = null;
   };
@@ -31,10 +42,17 @@ async function mobileReplyDictationFixture() {
     await ask('deviceRequest', {width,height,mobile:true,token:current}, () => window.deviceApplied === current);
     await sleep(120);
   };
-  const tap = async node => {
+  const tap = async (node, holdMs = 0) => {
     node.scrollIntoView({block:'nearest'}); await sleep(80);
     const r = node.getBoundingClientRect(); window.tapped = false;
-    await ask('tapAt', {x:r.x+r.width/2,y:r.y+r.height/2,kind:'touch'}, () => window.tapped);
+    await ask('tapAt', {x:r.x+r.width/2,y:r.y+r.height/2,kind:'touch',holdMs}, () => window.tapped);
+    await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+  };
+  const finishOnly = async () => {
+    await tap(document.querySelector('.opc-reply .opc-dictation-chunk'),650);
+    await until(()=>!document.querySelector('.opc-reply .opc-dictation-menu').hidden,'The existing finish menu');
+    await tap(document.querySelector('.opc-reply .opc-dictation-finish'));
+    await until(()=>document.querySelector('.opc-reply .opc-dictation-mic').dataset.state==='idle','Plain Finish');
   };
   const screenshot = async state => {
     const current = ++token, name = 'reply-428-' + state;
@@ -67,6 +85,14 @@ async function mobileReplyDictationFixture() {
     check('The trusted device driver is present', window.nativeTouchDriver === true);
     addEventListener('error', event => errors.push(event.message));
     addEventListener('unhandledrejection', event => errors.push(String(event.reason?.stack || event.reason)));
+    document.addEventListener('click',event=>{
+      const button=event.target.closest?.('.opc-reply button');
+      if(button) {
+        const row={at:performance.now(),trusted:event.isTrusted,detail:event.detail,control:button.className,text:button.textContent,
+          recording:document.querySelector('.opc-reply .opc-dictation-mic')?.dataset.state};
+        clicks.push(row);queueMicrotask(()=>{row.prevented=event.defaultPrevented;});
+      }
+    },true);
     const markup = new DOMParser().parseFromString(await asset('m.html'), 'text/html');
     const scripts = [...markup.scripts].map(s => ({src:s.getAttribute('src'),text:s.textContent}));
     for (const s of [...markup.scripts]) s.remove();
@@ -98,11 +124,34 @@ async function mobileReplyDictationFixture() {
     window.AudioContext = Context; window.AudioWorkletNode = Worklet;
     window.fetch = async (input, options = {}) => {
       const url = new URL(String(input),location.href), method = options.method || 'GET'; requests.push({path:url.pathname,method});
-      if (url.pathname === '/api/dictation') { chunks++; return new Response(JSON.stringify({text:'a raw dictated chunk',seconds:.1})); }
+      if (url.pathname === '/api/dictation') {
+        chunks++; const text=audioReplies.shift() || 'a raw dictated chunk';
+        if(holdAudio)await new Promise(done=>{releaseAudio=done;});
+        trace.push('chunk returned');
+        return new Response(JSON.stringify({text,seconds:.1}));
+      }
       if (url.origin === 'https://openrouter.ai') {
-        calls++;
+        calls++; const body=JSON.parse(options.body), raw=body.messages.map(m=>typeof m.content==='string'?m.content:m.content.map(b=>b.text||'').join('\n')).join('\n'),
+          structure=raw.includes('STRUCTURE MODE'), passage=transcription(raw);
+        passes.push({kind:structure?'structure':'refine',passage,at:performance.now(),...(structure?{}:{stack:new Error('Refine request origin').stack})}); trace.push(structure?'structure entered':'refine');
+        if(structure && holdStructure)await new Promise(done=>{releaseStructure=done;});
+        if(structure)trace.push('structure finished');
         return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{
-          content:String(options.body).includes('STRUCTURE MODE') ? '[]' : 'A dictated reply chunk.'}}]}));
+          content:structure ? '[]' : passage.startsWith('raw flow ') ? passage.replace(/^raw /,'Clean ')+'.' : 'A dictated reply chunk.'}}]}));
+      }
+      if (url.pathname === '/api/item-stars/note-context') {
+        const event=source.events.find(e=>e.star?.key===url.searchParams.get('key')) || source.events.at(-1);
+        return new Response(JSON.stringify({schemaVersion:1,kind:'message',key:event.star.key,item:'ASSISTANT\n'+event.text,
+          history:'[USER]\nEarlier fixture context.',after:'',historyBytes:32,historyBoundaries:[]}));
+      }
+      if (url.pathname === '/api/note-writer') {
+        const body=JSON.parse(options.body); writers.push(body); trace.push('writer');
+        return new Response(JSON.stringify({schemaVersion:1,text:writerReplies.shift() ||
+          '<<<NOTE-BLOCK>>>\n### Fixture topic\nThe earlier fixture topic.\n<<<REPLY-DRAFT>>>\nMy drafted fixture reply.'}));
+      }
+      if (url.pathname === '/api/claude/send') {
+        const body=JSON.parse(options.body); sends.push(body); trace.push('send');
+        return transport.fetch(input,options); // The existing inert reader validates exact target witnesses and duplicate POSTs.
       }
       if (url.pathname === '/api/pane-activity') return new Response('{}');
       if (method !== 'GET') throw Error('Unexpected fixture mutation: ' + url.pathname);
@@ -154,14 +203,97 @@ async function mobileReplyDictationFixture() {
         await tap(mic); await until(()=>mic.dataset.state==='paused','Pause');
         check(prefix+' keeps Resume and Finish visible and reachable',
           observe(prefix+' · resume','.opc-reply .opc-dictation-mic') && observe(prefix+' · finish','.opc-reply .opc-dictation-chunk'));
-        check(prefix+' shows plain Finish while paused',mic.textContent==='▶' && !side.hidden && side.textContent==='■' && side.title.startsWith('Finish:'));
+        check(prefix+' reuses the main Paused and hold: finish interface',mic.textContent==='▶' && !side.hidden && side.textContent==='📤' &&
+          getComputedStyle(mic,'::before').content.includes('PAUSED') && getComputedStyle(side,'::after').content.includes('hold: finish'));
         if (width===428 && attempt==='first open') await screenshot('paused');
-        await tap(document.querySelector('.opc-reply .opc-dictation-chunk')); await until(()=>mic.dataset.state==='idle','Plain Finish');
+        await finishOnly();
+        check(prefix+' keeps plain Finish separate from stage continuation',writers.length===0 && sends.length===0);
         await tap(document.querySelector('.opc-reply-close'));
         check(prefix+' closes through the ordinary control',!document.querySelector('.opc-reply'));
       }
     }
     check('Synthetic audio reaches the actual per-chunk Refine path',chunks===8 && calls>=8);
+    for (const width of [428,375]) for (const action of ['continue','full','rab-short','rab-full']) {
+      await size(width,748);
+      const name=width+' px · '+action, beforeWriters=writers.length, beforeSends=sends.length, beforePasses=passes.length, beforeTrace=trace.length;
+      let opener=[...document.querySelectorAll('.m-head .m-reply:not([hidden])')].at(-1); await tap(opener);
+      await until(()=>document.querySelector('.opc-reply'),'Reply for '+name);
+      // The visibility matrix deliberately kept its draft. Start this distinct clean-instruction case through the
+      // ordinary Delete action, never by clearing storage or replacing Reply's owner.
+      if(document.querySelector('.opc-reply textarea').value || document.querySelector('.opc-reply-pill')) {
+        await tap(document.querySelector('.opc-reply-delete'));
+        await until(()=>!document.querySelector('.opc-reply'),'The previous fixture reply is deleted');
+        opener=[...document.querySelectorAll('.m-head .m-reply:not([hidden])')].at(-1); await tap(opener);
+        await until(()=>document.querySelector('.opc-reply'),'A fresh Reply for '+name);
+      }
+      const mic=document.querySelector('.opc-reply .opc-dictation-mic'),side=document.querySelector('.opc-reply .opc-dictation-chunk'),
+        box=document.querySelector('.opc-reply textarea'), words=[1,2,3].map(n=>'raw flow '+name+' part '+n),
+        clean=words.map(text=>text.replace(/^raw /,'Clean ')+'.');
+      audioReplies.push(...words);
+      const block=(heading,draft)=>'<<<NOTE-BLOCK>>>\n### '+heading+'\nThe earlier fixture topic.\n<<<REPLY-DRAFT>>>\n'+draft;
+      writerReplies.push(action==='rab-full' ? block('First topic','First drafted reply.')+'\n'+block('Second topic','Second drafted reply.')
+        : block('Chosen topic','My drafted reply for '+name+'.'));
+      await tap(mic); await until(()=>mic.dataset.state==='recording',name+' records');
+      const speak=()=>{const pcm=new Int16Array(16000);pcm.fill(7);worklet.port.onmessage({data:pcm});};
+      for (let n=0;n<2;n++) { speak(); await tap(side); await until(()=>box.value.includes(clean[n]),name+' chunk '+(n+1)); }
+      check(name+' submits multiple chunks while recording continues',mic.dataset.state==='recording');
+      await tap(mic); await until(()=>mic.dataset.state==='paused',name+' pauses');
+      await tap(mic); await until(()=>mic.dataset.state==='recording',name+' resumes');
+      holdAudio=true; holdStructure=true; releaseAudio=releaseStructure=null;
+      speak(); await tap(mic); await until(()=>mic.dataset.state==='paused' && releaseAudio,name+' pauses with the last chunk in flight');
+      check(name+' keeps the continuation visible and reachable',observe(name+' · continuation','.opc-reply .opc-dictation-chunk'));
+      if(action==='continue')await tap(side);
+      else if(action==='full')await tap(document.querySelector('.opc-reply-full'));
+      else {
+        await tap(document.querySelector('.opc-reply .opc-note-ras'));
+        await tap(document.querySelector('.opc-reply-rab-whole-'+(action==='rab-full'?'full':'short')));
+      }
+      check(name+' does not start the writer or Send before the last chunk returns',writers.length===beforeWriters && sends.length===beforeSends);
+      holdAudio=false; releaseAudio();
+      await until(()=>releaseStructure,name+' waits for required final structure');
+      check(name+' waits for the final structure result before its existing action',writers.length===beforeWriters && sends.length===beforeSends && clean.every(text=>box.value.includes(text)));
+      holdStructure=false; releaseStructure();
+      await until(()=>writers.length===beforeWriters+1,name+' enters its existing block writer');
+      await until(()=>document.querySelector('.opc-reply-pill') || document.querySelector('.opc-note-picker'),name+' receives blocks');
+      const ownPasses=passes.slice(beforePasses),writer=writers.at(-1),ownTrace=trace.slice(beforeTrace),full=action==='full'||action==='rab-full';
+      check(name+' Refines exactly its three chunks, not the already-refined whole instruction',
+        ownPasses.filter(p=>p.kind==='refine').length===3 && ownPasses.filter(p=>p.kind==='refine').every((p,n)=>p.passage===words[n]));
+      check(name+' keeps the requested Short or Full writer and the exact replied-to turn',
+        writer.system.endsWith(NOTE_WRITER_SHORT_ADDITION)===!full && clean.every(text=>writer.user.includes(text)) &&
+        writer.user.includes(source.events.at(-1).text) && ownTrace.indexOf('structure finished')<ownTrace.indexOf('writer'));
+      const picker=document.querySelector('.opc-note-picker');
+      if(picker) {
+        check(name+' keeps block selection controls visible and reachable',measure(picker.querySelector('.opc-note-picker-ok')).visible || picker.querySelector('.opc-note-picker-ok').disabled);
+        for(const tick of picker.querySelectorAll('.opc-note-block input'))await tap(tick);
+        check(name+' enables the existing picker OK after selection',measure(picker.querySelector('.opc-note-picker-ok')).visible && measure(picker.querySelector('.opc-note-picker-ok')).reachable);
+        await tap(picker.querySelector('.opc-note-picker-ok'));
+        const pills=document.querySelectorAll('.opc-reply-pill');
+        for(const pill of pills)await tap(pill); // Accept the existing unread writer drafts, without manufacturing a Send selection.
+      }
+      const go=document.querySelector('.opc-reply .opc-note-save');
+      await until(()=>go.textContent.startsWith('Send')&&!go.disabled,name+' offers Reply Send');
+      check(name+' exposes a visible, reachable Reply Send rather than an unexplained Finish',measure(go).visible && measure(go).reachable);
+      if(width===428 && action==='continue')await screenshot('reply-stage');
+      if(width===375 && action==='continue') {
+        const topicMic=document.querySelector('.opc-reply .opc-dictation-mic'),topicSide=document.querySelector('.opc-reply .opc-dictation-chunk'),
+          topicRaw='raw flow topic addendum',topicClean='Clean flow topic addendum.';
+        audioReplies.push(topicRaw);
+        await tap(topicMic); await until(()=>topicMic.dataset.state==='recording','Topic-pillar recording starts');
+        speak(); await tap(topicMic);
+        await until(()=>topicMic.dataset.state==='paused' && document.querySelector('.opc-reply textarea').value.includes(topicClean),'The topic chunk is refined');
+        holdStructure=true;releaseStructure=null;
+        await tap(topicSide); await until(()=>releaseStructure,'Topic Send waits for final structure');
+        check('375 px · a topic recorder continuation waits before ordinary Reply Send',sends.length===beforeSends);
+        holdStructure=false;releaseStructure();
+      } else await tap(go);
+      await until(()=>sends.length===beforeSends+1,name+' uses the ordinary Reply Send transport');
+      const sent=sends.at(-1);
+      check(name+' sends the replied-to block and drafted words to the witnessed Manager, never plain chat',
+        sent.executionId===source.descriptor.executionId && sent.targetRef===source.descriptor.targetRef &&
+        sent.submitted.includes('REPLY TO AN EARLIER MESSAGE') && sent.submitted.includes(source.events.at(-1).star.key) &&
+        sent.submitted.includes('Summary of what I am replying to') && sent.submitted.includes('drafted reply'));
+      await until(()=>!document.querySelector('.opc-reply'),name+' completes the existing Reply stage');
+    }
     for (const width of [428,375]) {
       await size(width,748);
       for (const [openerId,formId,closeId] of [
@@ -179,13 +311,15 @@ async function mobileReplyDictationFixture() {
         await tap(document.getElementById(closeId));
       }
     }
-    check('No Send, launch, mark or note write was attempted',requests.every(r=>r.method==='GET' ||
-      r.path==='/api/dictation' || r.path==='/api/v1/chat/completions' || r.path==='/api/pane-activity'));
+    check('Only the declared inert dictation, writer and Reply Send routes were written',requests.every(r=>r.method==='GET' ||
+      ['/api/dictation','/api/v1/chat/completions','/api/pane-activity','/api/note-writer','/api/claude/send'].includes(r.path)) &&
+      sends.length===8 && sends.every(body=>body.submitted.includes('REPLY TO AN EARLIER MESSAGE')));
     check('The actual phone initialization and Reply actions have no JavaScript errors',errors.length===0);
   } catch (error) { checks.push({name:error.stack||String(error),passed:false}); }
   const failed = checks.filter(c=>!c.passed).length, results = document.createElement('pre');
   results.id='results';results.hidden=true;
-  results.textContent=JSON.stringify({checks,passed:checks.length-failed,failed,observations,errors,requests,screenshots,
+  results.textContent=JSON.stringify({checks,passed:checks.length-failed,failed,observations,errors,requests,screenshots,passes,trace,clicks,
+    writers:writers.map(body=>({short:body.system.endsWith(NOTE_WRITER_SHORT_ADDITION),user:body.user})),sends,
     evidence:'Actual top-level phone composition and trusted Chrome touch. Synthetic source, audio and provider; not physical iPhone or keyboard proof.'},null,2);
   document.body.append(results);document.body.dataset.testPassed=String(!failed);
 }

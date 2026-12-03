@@ -658,7 +658,7 @@
   //   id=opc-pane@replyDictation,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount the shared ordered ElevenLabs flow on Reply's existing instruction and topic-pill owners. The captured target keeps late chunks after switching pills or closing Reply, through ordinary Refine and its existing structure lane. Finish structures only; writer chains and Send remain the existing actions. The holding box has no Refine and retains its existing keyboard input.,
+  //   comment=Mount the shared main recorder on Reply's existing instruction and topic-pill owners. The explicit paused continuation waits for its chunks and final structure pass then enters RA&B's Short blocks for an instruction or the existing Reply Send for a pill. Plain Finish and Close never advance a stage. Exact completed Refine text is retained only when the prefix was already clean; RA&B reuses that fact without skipping later edits or unprocessed text. The holding box has no Refine and retains its existing keyboard input.,
   // ]
   function microphone(host) {
     if (!globalThis.opcDictationFlow) return;
@@ -672,14 +672,49 @@
         save(t.r); paint();
       },
       busy: id => { const t = targetOf(id); return jobs.has(id) || !!t && (submitting.has(t.r) || writers.has(t.r.key)); },
-      refine: (id, region, doubted) => { const t = targetOf(id); return t ? refine(t.r, t.target, 'whole', region, doubted) : 'gone'; },
+      refine: async (id, region, doubted) => {
+        const t = targetOf(id); if (!t) return 'gone';
+        const prior = t.target.refined, prefix = region.value.slice(0, region.start).trimEnd(), clean = !prefix || prefix === prior.trimEnd();
+        const outcome = await refine(t.r, t.target, 'whole', region, doubted);
+        // A chunk's apply proves its own region, not an unprocessed prefix or words typed before it.
+        if (outcome === 'applied' && !clean) { t.target.refined = prior; save(t.r); }
+        return outcome;
+      },
       structure: lane, awake: () => engine().holdAwake(),
       landed: id => structured.add(id),
+      finalPass: async (id, binding) => {
+        const result = await lane()?.finalPass(id, binding), t = targetOf(id);
+        if (t && onScreen(t.r, t.target) && !t.target.alt?.parked && !['failed', 'gone', 'cancelled'].includes(result?.outcome)) say(t.r,
+          t.target === t.r.instruction
+            ? t.target.text === t.target.refined
+              ? 'Recording finished. Next: ✍️ Short or ✍️ Full writes the blocks you are replying to without another whole-text Refine. Choose the block, then Send.'
+              : 'Recording finished. Next: RA&B cleans the remaining typed or edited words, then writes Short or Full blocks. Choose the block, then Send.'
+            : 'Recording finished. Send uses this topic and your words through Reply, not plain chat. RA&S still cleans later edits if you choose it.');
+        return result;
+      },
+      captureFinish: id => { const t = targetOf(id); return t ? { target: t.target, bound: t.target === t.r.instruction ? null : captureOrigin(t.r, true) } : null; },
+      finish: (id, binding) => {
+        const t = targetOf(id);
+        if (!t || t.target !== binding?.target) return 'gone';
+        return goReply(t.r, id, binding.bound, true);
+      },
+      finishLabel: 'Continue Reply',
       notice: (text, error) => { if (view) say(view.reply, text, error); else engine().notify(text, { error }); },
     });
     host.prepend(dictation.controls);
   }
   const afterDictation = action => dictation ? dictation.before(action) : action();
+  // Reuse the existing stage entries for ordinary go and the explicit recorder continuation; never plain chat Send.
+  function goReply(r, id = targetId(r, shownTarget(r)), bound = null, automatic = false) {
+    const t = targetOf(id); if (!t || t.r !== r) return 'gone';
+    if (t.target === r.instruction) return automatic ? refineAndBlocks(r, 'whole', 'short', false, preparedInstruction(r)) : writeBlocks(r, 'short');
+    return sendWithStructure(r, automatic ? r.pills.filter(goes) : null, bound);
+  }
+  function preparedInstruction(r) {
+    settle(r);
+    const target = r.instruction;
+    return target.text.trim() && target.text === target.refined ? { target, text: target.text } : null;
+  }
   // The box on screen, once a region Refine has landed in it; none while the sheet is up or the holding box shows.
   function structureActive() {
     if (!view || view.picker) return undefined;
@@ -1110,14 +1145,15 @@
   //   id=opc-pane@replyRefineAndBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&B captures the Reply choice at activation, runs the ordinary whole or break Refine, then uses the same Short or Full writer with that choice. With → Send, land can send the complete set of drafted blocks to the captured destination. The view may close without stopping the chain. Any stopped writer or Refine returns the held words to the instruction as before.,
+  //   comment=RA&B captures the Reply choice at activation then uses the same Short or Full writer. Its optional prepared instruction snapshot reuses completed cleanup only while the exact target text still equals its refined text; omitted calls retain the ordinary whole or break Refine. Both paths keep the existing hold and origins order. With → Send land can send complete drafted blocks to the captured destination; a stopped writer or Refine keeps the held words.,
   // ]
-  async function refineAndBlocks(r, passage = 'break', mode = 'short', through = false) {
+  async function refineAndBlocks(r, passage = 'break', mode = 'short', through = false, prepared = null) {
     if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
     const choice = through ? captureOrigin(r, true) : replyDestination(r);
     if (through) origins.set(r.key, choice); else origins.delete(r.key);
-    const refining = refine(r, r.instruction, passage);
-    if (jobs.has('i:' + r.key)) hold(r, false, through);  // its Refine has started (refine said why if not): the box now holds what he says about a block
+    const ready = prepared?.target === r.instruction && prepared.text === r.instruction.text && prepared.text.trim() && r.instruction.text === r.instruction.refined;
+    const refining = ready ? Promise.resolve('applied') : refine(r, r.instruction, passage);
+    if (ready || jobs.has('i:' + r.key)) hold(r, false, through);  // completed cleanup keeps the same holding and chain ownership
     let outcome = 'stopped';
     try {
       if (await refining === 'applied') outcome = await writeBlocks(r, mode, through, choice.toCurrent);
@@ -1157,10 +1193,10 @@
   const TIPS = {
     instruction: {
       title: 'Asking for summary blocks',
-      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets exactly one. If you also say what you want to ask, Claude drafts your words for the block they belong to.',
+      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets exactly one. If you also say what you want to ask, Claude drafts your words for the block they belong to. With ElevenLabs, pause and tap 📤 to continue to Short blocks; ✍️ Full chooses Full blocks. The chunks and final structure finish first. Hold 📤 for Finish only, without advancing.',
       refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
       after: 'Clean up only the part of your instruction after the last break line (---, ... or …) or the selection; the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Short or ✍️ Full.',
-      chain: 'Refine and Blocks in one tap: choose Refine → Short blocks, Refine → Full blocks, After --- → Short blocks or After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else only after the last break line (---, ... or …) outside code fences, else the whole instruction. Then Claude writes blocks exactly as ✍️ Short or ✍️ Full does, from the complete instruction with only that passage replaced. Your words asking for a full summary still win. → Send beside a choice goes on to Send: once the blocks come, if every block has a draft of your words and you said nothing meanwhile, they go to the Manager as one reply, as written, with no further tap; otherwise it stops at the pills and says why. While it runs, the box is free for what you want to say about a block (the instruction waits above it as one line, with Cancel): one block takes those words at once; with several, tap the pill they go to. You can also close this and go on: it carries on, and the reply\'s ↩ chip shows it working, then sent, or waiting for you. With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
+      chain: 'Refine and Blocks in one tap: choose Refine → Short blocks, Refine → Full blocks, After --- → Short blocks or After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else only after the last break line (---, ... or …) outside code fences, else the whole instruction. An exact completed Refine of the whole instruction is reused; later edits or unprocessed words still take the chosen cleanup. Then Claude writes blocks exactly as ✍️ Short or ✍️ Full does, from the complete instruction with only that passage replaced. Your words asking for a full summary still win. → Send beside a choice goes on to Send: once the blocks come, if every block has a draft of your words and you said nothing meanwhile, they go to the Manager as one reply, as written, with no further tap; otherwise it stops at the pills and says why. While it runs, the box is free for what you want to say about a block (the instruction waits above it as one line, with Cancel): one block takes those words at once; with several, tap the pill they go to. You can also close this and go on: it carries on, and the reply\'s ↩ chip shows it working, then sent, or waiting for you. With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
       rabRefine: 'Selection, else the whole instruction',
       rabBreak: 'Selection, else after the last break line (---, ... or …), else the whole instruction',
       send: 'the same, then Send with no further tap, and this view closes at once: it all runs in the background. If every block comes back with a draft of your words, the drafts go to the Manager as written, as one reply. A block with no draft stops it at the pills: nothing is sent, the ↩ chip says so, and the reply opens on what still needs you.',
@@ -1169,7 +1205,7 @@
     },
     pill: {
       title: 'Replying to this block',
-      lead: 'One pill per block. Tap a pill, say what you want about its block in the box, then Send. ✎ on a pill is a draft of your words, written from your instruction: it goes with Send once you have opened it here.',
+      lead: 'One pill per block. Tap a pill, say what you want about its block in the box, then Send. ✎ on a pill is a draft of your words, written from your instruction: it goes with Send once you have opened it here. With ElevenLabs, pause and tap 📤 to finish the chunks and structure, then use this same Reply Send. Hold 📤 for Finish only.',
       refine: 'Clean up what you are saying about this block, the words the Manager will read under its summary. Nothing is sent yet. It cleans up the selection, or the whole text, with your Refine settings; the turn, its conversation and this block’s summary go as context.',
       after: 'Clean up only the part after the last break line (---, ... or …) or the selection; the text above it stays as it is. Nothing is sent yet.',
       chain: 'Choose Refine, then Send (the selection, else the whole response) or After ---, then Send (the selection, else the text after the last break line: ---, ... or …; else the whole response). That rule cleans up EVERY checked pill not yet refined, in parallel; a selection narrows only the pill in the box. Then it sends exactly those pills. An unchanged draft is already clean. If any Refine fails, or a chosen pill changes meanwhile, nothing is sent.',
@@ -1188,8 +1224,8 @@
     },
     holding: {
       title: 'Your reply, while Claude writes the blocks',
-      lead: 'RA&B has your instruction: it refines it, then Claude writes the blocks from it. The instruction waits above as one line, and nothing you say now can change it. Meanwhile this box takes what you want to say about a block. When the blocks come, one block takes your words at once, into its own box; with several, check the ones you are replying to, then tap the pill your words go to. If RA&B stops or fails, your words go back into the instruction, after a --- line. Closing this view stops nothing: the blocks wait in this reply, behind its ↩.',
-      sendLead: 'RA&B → Send has your instruction: it refines it, Claude writes the blocks from it, and if every block comes back with a draft of your words they go to the Manager as one reply, with no further tap. You can close this view now: it carries on. Anything you say into this box meanwhile stops the Send (they are words still waiting for their block), and so does a block with no draft: then the pills wait for you, behind this reply’s ↩. If RA&B stops or fails, your words go back into the instruction, after a --- line.',
+      lead: 'RA&B has your instruction: it refines it when needed, then Claude writes the blocks from it. The instruction waits above as one line, and nothing you say now can change it. Meanwhile this box takes what you want to say about a block. When the blocks come, one block takes your words at once, into its own box; with several, check the ones you are replying to, then tap the pill your words go to. If RA&B stops or fails, your words go back into the instruction, after a --- line. Closing this view stops nothing: the blocks wait in this reply, behind its ↩.',
+      sendLead: 'RA&B → Send has your instruction: it refines it when needed, Claude writes the blocks from it, and if every block comes back with a draft of your words they go to the Manager as one reply, with no further tap. You can close this view now: it carries on. Anything you say into this box meanwhile stops the Send (they are words still waiting for their block), and so does a block with no draft: then the pills wait for you, behind this reply’s ↩. If RA&B stops or fails, your words go back into the instruction, after a --- line.',
       writerLead: 'Claude is writing the blocks from your instruction, without Refine (an empty instruction means the whole turn). The instruction waits above as one line, and nothing you say now can change it. Meanwhile this box takes what you want to say about a block. When the blocks come, one block takes your words at once; with several, check the ones you are replying to, then tap the pill your words go to. If the writer stops or fails, your words go back into the instruction, after a --- line when it has text.',
       pickLead: 'Your words wait in this box for a block. Tap the pill they go to (the new ones pulse): they move into its box, after any draft of your words already there (a --- line between), and that box is then yours to edit, Refine and Send.',
       placeholder: 'While Claude writes the blocks, say what you want to tell the Manager about one of them. Your words wait here, then go into the block you choose.',
@@ -1220,7 +1256,7 @@
   //   id=opc-pane@replyHelp,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's hover text: there is no hover, so the ? beside ✕ (and on the block sheet, which covers it) lays this step's help over the panel: what the step is, then each control on screen, the step's main action first, with its label and its title, read live, so it is word for word the desktop's tip (TIPS, set in paint) and fits what each button does now. The holding box is a step of its own: the stub's Cancel or Stop Claude, ⤢ and ✕, and how its words find their block; direct ✍️ names the writer without promising a Refine, RA&B's help stays as before. It lives by the view's tap rule: the box keeps its focus and the keyboard stays up (keep, wireLift), a tap anywhere on it closes it, a finger that moved scrolls it. Words reaching the box, a change of step and Escape close it too. Reply view only, phone layout only.,
+  //   comment=The phone's hover text: the ? lays this step's help over the panel with each visible control's live label and title. TIPS explains the main recorder's Continue Reply versus plain Finish and the reuse of exact completed cleanup by RA&B. The holding box remains a separate step with its existing Cancel or Stop Claude and word-placement help. A tap closes help without taking the box's focus; a moved finger scrolls it. Words reaching the box, a change of step and Escape close it too. Reply view only, phone layout only.,
   // ]
   function showHelp() {
     if (view.help) return closeHelp();
@@ -1438,8 +1474,8 @@
       for (const [b, send] of [[item, false], [through, true]]) b.addEventListener('click', () => {
         state.menu(false); if (chainButton.disabled) return;
         void afterDictation(() => {
-          void refineAndBlocks(r, passage, mode, send);
-          if (send && view === state && jobs.has('i:' + r.key)) close();
+          void refineAndBlocks(r, passage, mode, send, preparedInstruction(r));
+          if (send && view === state && (jobs.has('i:' + r.key) || r.holding?.send)) close();
         });
       });
       rabChoices.push(item); rabSends.push(through); rabRows.push(row);
@@ -1497,7 +1533,7 @@
     });
     for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void afterDictation(() => refineAndSend(r, mode)); });
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
-    go.addEventListener('click', () => void afterDictation(() => r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : sendWithStructure(r)));
+    go.addEventListener('click', () => void afterDictation(() => goReply(r)));
     structureUndo.addEventListener('click', () => {
       if (!structure?.undo(targetId(r, shownTarget(r)))) say(r, '🧱 ↶ no longer applies: the text changed above what the pass edited.', true);
       else say(r, '🧱 The text from before the structure pass is back.');

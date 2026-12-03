@@ -28,7 +28,7 @@
   //   id=opc-pane@dictationFlowCreate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Mount the one ordered chunk adapter on an existing text owner: append and persist each chunk then call that scope's ordinary Refine with its exact region and Scribe doubt. Generated controls visibly name the idle Record action in every scope; the existing recorder owns its face and live Help. Every finish drains into the existing structure lane before the host's optional finish action. Controls and playback share opcDictation; no second Refine job or unsent-words store.,
+  //   comment=Mount the one ordered chunk adapter on an existing text owner: append and persist each chunk then call that scope's ordinary Refine with its exact region and Scribe doubt. Generated controls share the main recorder's paused and hold-to-finish presentation and visibly name the idle Record action; the existing recorder owns every transition and live Help. Every finish drains into the existing structure lane before the host's optional stage action. Controls and playback share opcDictation; no second Refine job or unsent-words store.,
   // ]
   function create(o) {
     const timers = o.timers || globalThis, say = o.notice || (() => {}), chunks = new Map();
@@ -38,6 +38,7 @@
     if (!o.button) {
       const doc = o.doc || document, node = doc.createElement('span');
       node.className = 'opc-dictation-controls';
+      if (o.finish) node.dataset.finishAction = 'true';
       const button = (text, cls) => {
         const b = doc.createElement('button'); b.type = 'button'; b.className = 'opc-note-button ' + cls; b.textContent = text; return b;
       };

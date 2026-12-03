@@ -90,7 +90,7 @@ function page(options = {}) {
     history: options.history ?? HISTORY, item: options.item ?? ITEM, after: options.after ?? AFTER,
     refineText: options.refineText ?? 'The cleaned dictated words are here.',
     structureOps: options.structureOps ?? [], saved: [], sends: [], notices: [], bodies: [], fetches: [],
-    dictation: [], tracks: [], nodes: [], contexts: [], gum: 0,
+    dictation: [], tracks: [], nodes: [], contexts: [], gum: 0, writers: [], sendOptions: [], events: [],
   };
   const document = { activeElement: null, hidden: false, addEventListener() {}, removeEventListener() {} };
   document.body = element('body', document); document.activeElement = document.body;
@@ -125,7 +125,11 @@ function page(options = {}) {
     state.fetches.push({ url: u, body: text });
     if (u.startsWith('/api/item-stars/note-context')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
       history: state.history, item: state.item, after: state.after, historyBytes: state.history.length, afterBytes: state.after.length }) };
-    if (u.startsWith('/api/note-writer')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1, text: WRITER }) };
+    if (u.startsWith('/api/note-writer')) {
+      const body = JSON.parse(text); state.writers.push(body); state.events.push('writer');
+      return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
+        text: typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER }) };
+    }
     if (u.startsWith('/api/dictation')) {
       const next = state.dictation.shift() || { text: 'Dictated words.', doubted: null };
       return { ok: true, status: 200, json: async () => ({ text: next.text, doubted: next.doubted ?? null, seconds: 0.5, saved: null }) };
@@ -134,7 +138,14 @@ function page(options = {}) {
       let body = {}; try { body = JSON.parse(text); } catch (_) { body = {}; }
       const said = userText(body), kind = said.includes('STRUCTURE MODE') ? 'structure' : 'refine';
       state.bodies.push({ kind, text: said, body });
-      if (kind === 'structure') { const ops = typeof state.structureOps === 'function' ? state.structureOps(said) : state.structureOps; return answer(JSON.stringify(ops || [])); }
+      if (kind === 'structure') {
+        state.events.push('structure entered');
+        await options.beforeStructure?.();
+        const ops = typeof state.structureOps === 'function' ? state.structureOps(said) : state.structureOps;
+        state.events.push('structure finished'); return answer(JSON.stringify(ops || []));
+      }
+      await options.beforeRefine?.(said);
+      state.events.push('refine');
       return answer(typeof state.refineText === 'function' ? state.refineText(said) : state.refineText);
     }
     throw new Error('unexpected fetch ' + u);
@@ -149,12 +160,20 @@ function page(options = {}) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js',
-    'dictation.js', 'dictation-flow.js', 'note-editor.js', 'reply.js'].map(read).join('\n;\n'), ctx);
+    'dictation.js', 'dictation-flow.js', 'note-editor.js', 'reply.js'].map(name => {
+      const source = read(name);
+      // Argument-contract tests expose the exact existing function; no production function body is replaced.
+      return name === 'reply.js' && options.exposeReplyChain
+        ? source.replace('globalThis.opcReply = Object.freeze({', 'globalThis.replyChainForTest = refineAndBlocks; globalThis.opcReply = Object.freeze({')
+        : source;
+    }).join('\n;\n'), ctx);
   const structureClock = { now: () => c.t, timers: c };
   ctx.opcNoteEditor.configure({ structureClock, notify: (text, error) => state.notices.push({ text, error }) });
   ctx.opcReply.configure({ structureClock, prefix: 'test_replies_v1:',
     host: { target: () => ({ session: 'claude:sess1', name: 'Manager-Session-1' }), focus() {},
-      send: text => { state.sends.push(text); return { id: 'd' + state.sends.length, store: { get: () => null, nameOf: () => 'yellow', mark() {} } }; } } });
+      origin: () => options.origin || null,
+      send: (text, intent) => { state.sends.push(text); state.sendOptions.push(intent); state.events.push('send');
+        return { id: 'd' + state.sends.length, store: { get: () => null, nameOf: () => 'yellow', mark() {} } }; } } });
   const q = sel => document.body.querySelector(sel);
   const tap = async sel => { const el = typeof sel === 'string' ? q(sel) : sel; assertNode(el, sel); el.fire('pointerdown'); el.fire('pointerup'); await settle(10); };
   const hold = async sel => { const el = typeof sel === 'string' ? q(sel) : sel; assertNode(el, sel); el.fire('pointerdown'); await c.advance(600); el.fire('pointerup'); await settle(10); };

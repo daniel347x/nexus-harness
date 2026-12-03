@@ -2989,10 +2989,19 @@ The existing `opcStructure` lane structures the whole settled draft at Finish, a
 |---|---|---|
 | Desktop main draft | Its existing selected conversation | **■ Finish**, no Send |
 | Phone main draft | Its existing selected conversation and captured Finish-and-send binding | Existing **📤 Finish and send**, or hold for Finish |
-| Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **■ Finish**, then use the existing writer or Send |
+| Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **📤 Continue Reply**: Short blocks from an instruction, the existing Reply Send from a topic pill; hold for Finish only |
 | Edit Note | Its item or session; a View note's Refine reads no context | **■ Finish**, then the note's existing Save |
 | New Manager or sub-session extra words | The existing selected conversation; the opening template is not refined | **■ Finish**, then the existing Start or Send |
 | Boom question | The program's standing account or card, never Manager history | **📤 Finish and send** to that program's Boom |
+
+**Reply follows its own stages.** The recorder uses the main composer's **PAUSED** face and **hold: finish** hint.
+After dictating an instruction, pause and tap **📤** for Short blocks; **✍️ Full** chooses Full blocks. The last chunk
+and final structure pass complete before either existing writer starts. Choose the blocks, open their drafted words,
+then **Send**; recording on a topic pill and tapping its paused **📤** takes that same Reply Send, with the topic
+summary and earlier-turn identity, never plain chat. **RA&B** keeps its Short/Full choices and optional → Send chain.
+An exact completed cleanup is reused rather than refining the whole instruction again; later edits, a stale snapshot
+or an unprocessed typed prefix still take the ordinary cleanup. **Hold 📤 → Finish** only finishes and structures:
+the status line names the next Reply action. Close, page hiding and Read Aloud never advance a Reply stage.
 
 **Close keeps a draft.** Reply's ✕ keeps its existing reply record; the Edit Note window now has **✕ Close** as well
 as its existing Cancel. Close keeps its owned recovery and pending dictated chunks, and reopening while audio arrives
@@ -6442,7 +6451,11 @@ production script and its initialization order. Trusted touches open a chat turn
 recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,
 before and after Close/reopen. It checks the visible Record label and live Help, second-button states, viewport
 containment, clipping ancestors and hit-test reachability, with invented chat, audio and provider replies. Its held-state
-screenshots stay outside Git. This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
+screenshots stay outside Git. The same full-page fixture drives multiple chunks, pause/resume, an in-flight last chunk,
+held final structure, Short/Full and RA&B, block selection and the ordinary exact-witness Reply Send at 428 and 375 px.
+It checks that completed chunks are not sent for another whole-instruction cleanup. Node scope checks retain the
+optional prepared-argument default/null proof and dirty-prefix, later-edit, stale-snapshot and unapplied-result cases.
+This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
 The browser runner's `--suite elevenlabs-refine-scopes` exercises real note and Reply modules at desktop and phone
 widths with inert audio/provider replies: all note contexts, Close/reopen during delayed transcription, chunk Refine,
 final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow` and `boom-questions`
