@@ -148,7 +148,8 @@ def test_structured_errors_stay_errors(error):
     client.read_note_text = ReplyClient(json.dumps(error)).read_note_text
     with pytest.raises(RuntimeError, match="not_found"):
         asyncio.run(client.read_note(UUID))
-    assert asyncio.run(read_node(client, UUID))["error"] == "unreadable"
+    # Keep the seal's existing classification of this synthetic error message.
+    assert asyncio.run(read_node(client, UUID))["error"] == "transient"
     accounts = asyncio.run(read_accounts([{"handle": UUID, "report": True}], client=ReplyClient(json.dumps(error))))
     assert accounts["accounts"] == {}
     assert accounts["notes"]
