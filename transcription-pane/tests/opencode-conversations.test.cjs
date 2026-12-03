@@ -72,6 +72,13 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
     set className(v){this.classes.clear();for(const k of String(v).split(/\s+/).filter(Boolean))this.classes.add(k);}get className(){return [...this.classes].join(' ');}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
     append(...nodes){for(const n of nodes){if(n.tag==='fragment'){this.append(...[...n.children]);continue;}n.remove();n.parentNode=this;this.children.push(n);}}
+    insertBefore(node,ref){
+      if(ref==null){this.append(node);return node;}
+      if(!this.children.includes(ref))throw Object.assign(new Error('NotFoundError: reference node is not a child'),{name:'NotFoundError'});
+      if(node===ref)return node;
+      if(node.tag==='fragment'){for(const child of [...node.children])this.insertBefore(child,ref);return node;}
+      node.remove();this.children.splice(this.children.indexOf(ref),0,node);node.parentNode=this;return node;
+    }
     prepend(node){node.remove();node.parentNode=this;this.children.unshift(node);}
     replaceChildren(...nodes){for(const n of this.children)n.parentNode=null;this.children=[];this.append(...nodes);}
     replaceWith(node){const p=this.parentNode,i=p.children.indexOf(this);node.remove();p.children[i]=node;node.parentNode=p;this.parentNode=null;}
