@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Nightly Workflowy text sizes, from the daemon's manifest-named disk cache only.
+"""Nightly Workflowy text sizes and the relay's read-only retained-root report.
 
-The archive slot starts this independent child beside its own work. No daemon
-request, refresh, Workflowy mutation, deletion, write refusal or acknowledgement.
-Bare invocation is a dry measurement; only --scheduled changes local state.
+Text sizes come from the daemon's manifest-named disk cache, without a daemon
+request or refresh. The scheduled child also calls the existing relay report,
+which reads program metadata but never writes Workflowy or deletes relay roots.
+Bare invocation is a dry size measurement; only --scheduled changes local state.
 """
 from __future__ import annotations
 
@@ -314,6 +315,7 @@ def report_text(report, report_path):
     if report.get("repeat_bytes"):
         lines.append(f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
                      f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert.")
+    lines.extend(report.get("relay_artifacts", []))
     lines.append(f"Full local report: {report_path}")
     lines.append("This is a size report, not a halt or a repair order. No acknowledgement is needed.")
     return "\n".join(lines)
@@ -365,8 +367,43 @@ def prune(folder, notices, today):
             path.unlink()
 
 
-def failure(folder, notices, now, error):
-    """Keep the last good budget reading, make this failure visible, and suppress identical failure spam."""
+# @beacon[
+#   id=oc-wfsize@relay_artifact_lines,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Call the relay's existing read-only artifact report once and name each reported root problem with its program and available size. Exit 1 can mean findings, not a failed call; healthy roots stay quiet and a call failure becomes one notice line. No deletion, retry or relay-file threshold.,
+# ]
+def relay_artifact_lines():
+    """Consume oc_relay.retained_artifacts' roots/errors JSON without duplicating its inventory."""
+    try:
+        done = subprocess.run(["/bin/bash", str(LAUNCHER), "relay", "artifacts", "--json"],
+                              capture_output=True, text=True, encoding="utf-8", timeout=240, check=False)
+        if done.returncode not in (0, 1):
+            raise RuntimeError(f"relay artifacts exited with {done.returncode}")
+        report = json.loads(done.stdout)
+        roots, errors = report["roots"], report["errors"]
+        if not isinstance(roots, list) or not isinstance(errors, list):
+            raise ValueError("relay artifacts did not return roots and errors lists")
+        lines = []
+        for row in roots:
+            if not row["problem"]:
+                continue  # The report also lists healthy roots retained until seal.
+            problem = " ".join(row["problem"].split())
+            line = f"Relay artifact root: {row['root']} · program {row['program']} · {problem}"
+            if row.get("bytes") is not None:
+                line += f" · {row['bytes']:,} bytes"
+            lines.append(line)
+        if errors:
+            lines.append("Relay artifact report incomplete: " + "; ".join(" ".join(str(e).split()) for e in errors))
+        if done.returncode and not lines:
+            raise RuntimeError("relay artifacts exited with 1 without reported problems")
+        return lines
+    except Exception as error:  # Only this independent report fails; size measurement still runs.
+        return [f"Relay artifact report failed: {type(error).__name__}: {' '.join(str(error).split())}"]
+
+
+def failure(folder, notices, now, error, *, extra_lines=()):
+    """Keep the last budget reading and new relay findings; suppress unchanged size-failure spam."""
     path = folder / "status.json"
     try:
         old = read_json(path)
@@ -377,10 +414,12 @@ def failure(folder, notices, now, error):
     write_json(path, {**old, "budget_line": base, "line": base + f" · size check failed: {detail}",
                       "error": detail, "checked_at": stamp(now)})
     print(f"Workflowy size check failed: {detail}", file=sys.stderr, flush=True)
-    if detail != old.get("error"):
+    if detail != old.get("error") or extra_lines:
         text = (f"Workflowy size check failed at {stamp(now)}: {detail}\n{base}\n"
                 "No new growth measurement is available. The archive job continues unchanged. "
                 "No acknowledgement is needed.")
+        if extra_lines:
+            text += "\n" + "\n".join(extra_lines)
         return retain_notice(notices, now.date().isoformat(), text, path)
     return None
 
@@ -389,20 +428,23 @@ def failure(folder, notices, now, error):
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Own one nightly local measurement, small stored budget line, compressed previous-size maps and fourteen-night retention. Persist an alert before reusing the archive notice delivery route; baseline and unchanged pages are quiet. Failures are recorded and reported without changing the archive result.,
+#   comment=Own one nightly text measurement, stored budget line, compressed maps and fourteen-night retention; add the relay's read-only root findings to the same Manager notice. Size baselines and unchanged pages stay quiet; a failed relay report becomes one line and never stops measurement or the archive run.,
 # ]
 def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
-    """The scheduled child owns its own errors; callers need no workflow or service setup."""
+    """Isolate relay-report errors and keep its findings even if the separate size measurement fails."""
     path = None
+    relay_lines = relay_artifact_lines()
     try:
         saved = folder / "state.json.gz"
         previous = read_json(saved) if saved.exists() else None
         current = measure(runtime)
         report, state = compare(current, previous, now)
+        if relay_lines:
+            report["relay_artifacts"] = relay_lines
         day = now.date().isoformat()
         report_path = folder / "reports" / f"{day}.json"
         write_json(report_path, report)
-        if report["alerts"]:
+        if report["alerts"] or relay_lines:
             path = retain_notice(notices, day, report_text(report, report_path), report_path)
         write_json(folder / "nights" / f"{day}.json.gz", state["measurement"])
         write_json(saved, state)
@@ -415,7 +457,7 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
         prune(folder, notices, now.date())
     except Exception as error:  # Isolated reporting; never the archive's result or its critical path.
         try:
-            path = failure(folder, notices, now, error)
+            path = failure(folder, notices, now, error, extra_lines=relay_lines)
         except Exception as failed:
             print(f"Workflowy size failure report could not be stored: {failed}", file=sys.stderr, flush=True)
     if path is not None and deliver is not None:
