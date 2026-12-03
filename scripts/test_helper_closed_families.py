@@ -301,7 +301,8 @@ def test_fixed_pool_proofs_use_the_existing_explicit_model_argument(start, capsy
     created, = start["created"]
     assert created["agent"] == "quick-ds41go-flash"
     assert created["model"]["providerID"] == "opencode-go" and created["model"]["variant"] == "high"
-    assert "🎛️" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.count("🎛️") == 1 and "explicit --model keeps this pool" in out
 
 
 def test_program_closed_families_can_pin_the_only_open_subscription_pool(start):
@@ -346,6 +347,13 @@ def test_a_company_facing_helper_stays_on_haiku(start):
 
 
 def test_a_company_facing_request_cannot_be_moved_into_a_chinese_pool(start):
+    sid = oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
+    assert sid.startswith("cc-") and start["created"] == []
+    assert start["claude"][0]["agent"] == "quick-haiku55-max"
+
+
+def test_a_company_facing_request_keeps_its_exclusion_when_the_line_is_unreadable(start):
+    start["closure"] = posture.Closure(warning="the allocator line could not be read")
     sid = oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
     assert sid.startswith("cc-") and start["created"] == []
     assert start["claude"][0]["agent"] == "quick-haiku55-max"

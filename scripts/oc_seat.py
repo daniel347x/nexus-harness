@@ -2011,9 +2011,12 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     if not (by_room or closed or deepseek and company):
         if closure.warning:
             print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
+        elif deepseek and model:
+            print(f"🎛️ this helper starts on {agent} ({family}): explicit --model keeps this pool; "
+                  "program closed families still bind.", flush=True)
         return agent, model, variant
     warning = closure.warning
-    if warning and not closed:
+    if warning and not closed and not company:
         print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
         return agent, model, variant
     bands, at = None, None
