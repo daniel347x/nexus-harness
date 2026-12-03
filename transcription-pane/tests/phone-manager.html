@@ -1775,7 +1775,7 @@
     phoneFixture.providerRelease();await replacing;phoneFixture.providerMode='ok';
     check('that replaced generation does not apply the finished result',box.value==='Keep the whole input.');
     api.bindManager({...A,backend:'claude',scope:'main'});
-    phoneFixture.providerMode='defer';const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;
+    phoneFixture.providerMode='defer';phoneFixture.providerRelease=null;const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;
     check('Refine cannot overwrite a changed box',box.value==='Edited during Refine.');
     phoneFixture.providerRelease=null;const cancelling=api.refine();await until(()=>phoneFixture.providerRelease);await api.refine();await cancelling;
     check('same Refine slot cancels shared core without partial application',box.value==='Edited during Refine.'&&el('refine').textContent==='Refine');
