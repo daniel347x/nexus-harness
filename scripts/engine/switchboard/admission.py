@@ -17,8 +17,9 @@ fails); ``gpt62_launch_guard.check_launch``. The closure is the live set ``oc_se
 the look's ``hard`` and ``closed_routes`` (none while its loop is retired: no ``state.json`` is no look, never doubt),
 unioned with the line in force the program's Conductor records (its ConductorState ``allocator:``, a quick program's
 ``quick_state.allocator``). Where closed_families warns and closes nothing (a helper start goes on as asked), admission
-fails, naming the line it could not read. Inside a keeper pass that line is read under the pass's own deadline, never
-cut shorter, so a Workflowy that does not answer is the pass's miss and ``checks.run`` decides nothing.
+fails, naming the line it could not read. Inside a keeper pass the status page, the program's policy and that line are
+read under the pass's own deadline, never cut shorter, so a Workflowy that does not answer is the pass's miss and
+``checks.run`` decides nothing.
 
 Why not §13's wording (the status page's ``closed:`` and ``lines N`` entries): the page carries neither; a program's
 lines are the allocator's look and its policy (helper [ap:VHV6E7]), its closed families the look and the line its
@@ -29,16 +30,25 @@ from __future__ import annotations
 
 import json
 
-READ_SECONDS = 20.0   # one bounded Workflowy read (the status page, the program's root): the keeper's own deadline is 25 s
+READ_SECONDS = 20.0   # one Workflowy read outside a keeper pass (the status page, the program's root); inside one the
+                      # pass's own deadline bounds it, never this shorter one (the keeper's is 25 s)
 
 
 def _note(handle: str) -> str:
+    """One note (the status page; the program's root, for its policy): bounded by READ_SECONDS outside a keeper pass;
+    inside one, the same read under the pass's own deadline, as ``_recorded`` reads the closed set, because
+    READ_SECONDS is shorter than the pass's and would turn a Workflowy that does not answer into a doubt that fails the
+    commitment, where the pass decides nothing."""
     from oc_common import Workflowy, run_bounded
+    from workflowy_invocation import current_pass_deadline
 
     async def read():
         async with Workflowy(lightweight=True) as wf:
             return (await wf.read_note(handle))[1]
-    return run_bounded(read, READ_SECONDS)
+    if current_pass_deadline() is None:
+        return run_bounded(read, READ_SECONDS)
+    import asyncio
+    return asyncio.run(read())
 
 
 def _recorded(program: str) -> list:
@@ -88,7 +98,7 @@ def _running(program: str, roles: list) -> int:
 #   id=engine-sb@admission,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The admission check's production reader (spec VXED27 §13): may a commitment's seat start now, read without starting anything: the allocator's hold on the status page, the program's implementer lines (the look's decision, else its policy, else the default) against the implementers running now (the allocator's own observe), the seat's family closed for the program or at its wall, and the launcher's model ruling; doubt fails. The closed set is the live one oc_seat_posture.closed_families reads (the allocator's look, none while its loop is retired, unioned with the line in force its Conductor records), but a recorded line it cannot read fails the commitment, named, never closes nothing; inside a keeper pass that line is read under the pass's own deadline, so a Workflowy miss decides nothing (checks.run). A closed family refuses a worker; a helper commitment steps down the helpers ladder instead (the next open rung, whose wall is then read), failing only when no rung is open. §13's source was wrong: the status page carries neither lines nor closed.,
+#   comment=The admission check's production reader (spec VXED27 §13): may a commitment's seat start now, read without starting anything: the allocator's hold on the status page, the program's implementer lines (the look's decision, else its policy, else the default) against the implementers running now (the allocator's own observe), the seat's family closed for the program or at its wall, and the launcher's model ruling; doubt fails. The closed set is the live one oc_seat_posture.closed_families reads (the allocator's look, none while its loop is retired, unioned with the line in force its Conductor records), but a recorded line it cannot read fails the commitment, named, never closes nothing; inside a keeper pass the status page, the program's policy and that line are read under the pass's own deadline, so a Workflowy miss decides nothing (checks.run). A closed family refuses a worker; a helper commitment steps down the helpers ladder instead (the next open rung, whose wall is then read), failing only when no rung is open. §13's source was wrong: the status page carries neither lines nor closed.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
     """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the

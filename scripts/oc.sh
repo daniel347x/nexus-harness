@@ -56,7 +56,14 @@ fi
 
 # Keep the archive timer supervisor and its local notice reader available even when the archive launcher fails.
 _OC_ARCHIVE_LOCAL=0
-if [ "$_OC_NAME" = "archive_schedule" ] && [ "${1:-}" != "--deliver" ]; then _OC_ARCHIVE_LOCAL=1; fi
+if [ "$_OC_NAME" = "archive_schedule" ] && [ "${1:-}" != "--deliver" ] && [ "${1:-}" != "--deliver-size" ]; then _OC_ARCHIVE_LOCAL=1; fi
+# The size reader needs the shared SDK-equipped interpreter for the existing
+# cache reader's imports, but no Workflowy environment, token or connection.
+if [ "$_OC_NAME" = "wfsize" ]; then
+  _OC_SIZE_PY="${OC_PY:-/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python}"
+  [ -x "$_OC_SIZE_PY" ] || _OC_SIZE_PY=python3
+  exec "$_OC_SIZE_PY" -X utf8 "$_OC_SCRIPT" "$@"
+fi
 _OC_MEMORY_LOCAL=0
 # Only delivery needs the full Manager and Workflowy environment.
 if [ "$_OC_NAME" = "memory_cap" ]; then

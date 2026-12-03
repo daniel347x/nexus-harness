@@ -389,17 +389,25 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared Manager directory and its primary/inbox routing: the pages and conversations, the primary adopted and the watch elected into their tenures from that reading, then Seats' one reading of every standing role (read_standing: the keeper's heartbeat, the watch's coverage, the allocator and inbox lines); anything unreadable reads unknown, never covering.,
+#   comment=The shared Manager directory and its primary/inbox routing. Normally read pages and conversations and reconcile primary and watch tenures; local_only notices instead reuse the adopted primary and current runtime conversations without any Workflowy call or election. Unreadable facts stay unknown.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
-                        read=None) -> dict:
+                        read=None, local_only=False) -> dict:
     """Read everything once and assemble it. `session` names the caller explicitly; else its own conversation
-    (caller_identity: `who`, an identity already read, is reused when it is a known non-Manager; `read` as there)."""
+    (caller_identity: `who`, an identity already read, is reused when it is a known non-Manager; `read` as there).
+    local_only reuses the primary's adopted tenure, never reads Workflowy or changes role tenures."""
     import oc_doorbell
     env = os.environ if env is None else env
     notes: list[str] = []
 
     async def pages():
+        if local_only:
+            holder = await asyncio.to_thread(adopt_primary, reading=(None, {}))
+            number = norm(holder.title) if holder else None
+            if number and number.isdigit():
+                return (int(number), {}), []
+            notes.append("Workflowy UNKNOWN (local-only notice; no adopted primary): using existing local duty fallback")
+            return None, []
         try:
             newest, found = await asyncio.wait_for(read_pages(), READ_TIMEOUT_S)
             if newest is None:
@@ -417,6 +425,8 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
     else:
         caller = caller_identity(env, runtime=rt, convs=convs, ok=ok, read=read)
     state = assemble(newest, found, convs, ok, caller, session=session, notes=notes + more, inbox=inbox)
+    if local_only:
+        return state
     try:   # the reading is reconciled into the primary's tenure (§11.3): batches reach it when Workflowy cannot be read
         await asyncio.to_thread(adopt_primary, reading=(newest, convs))
     except Exception as e:  # noqa: BLE001 — never fails the directory
@@ -926,6 +936,8 @@ def render(state: dict) -> str:
     if state.get("archive"):
         lines.append(f"Archive: {state['archive']['line']} (oc.sh archive_schedule --status)")
         lines.extend(f"  needs a fix: {line}" for line in state["archive"].get("fixes") or ())
+    if state.get("workflowy_size"):
+        lines.append(state["workflowy_size"]["line"])
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -937,7 +949,7 @@ def render(state: dict) -> str:
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
     return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "standing",
-                                  "claude_logins", "caller", "may_steer", "notes", "archive") if k in state}
+                                  "claude_logins", "caller", "may_steer", "notes", "archive", "workflowy_size") if k in state}
 
 
 def archive_health() -> dict | None:
@@ -952,10 +964,25 @@ def archive_health() -> dict | None:
 
 
 # @beacon[
+#   id=oc-managers@workflowy_size_health,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Read the nightly sentinel's small stored budget result for the Manager directory; never load the daemon snapshot and never fail the directory when the result is unavailable.,
+# ]
+def workflowy_size_health() -> dict:
+    """Only the sentinel's small stored status; never open or parse the daemon's nodes cache here."""
+    try:
+        import oc_wfsize
+        return oc_wfsize.status()
+    except Exception:  # A size-report failure cannot fail the Manager directory.
+        return {"line": "Workflowy: size unavailable against the 50 MB budget (nightly result could not be read)"}
+
+
+# @beacon[
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing: the engine's keeper line first when it is not running, the watch's coverage from Seats, Allocator, Inbox and any other standing role's lines, current Claude sign-in warnings and the daily archive's health (the Archive line: a dead or failed timer, a missed slot, the held pile-up with real sizes, and every program that needs a fix named beneath it). JSON keeps the separate login statuses. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health and the stored Workflowy text budget line against 50 MB. The size line reads only a small local result, never the nodes cache. JSON includes both health readings. Exit 1 when the current primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
@@ -975,6 +1002,7 @@ def main(argv=None) -> int:
     from claude_headless.accounts import login_statuses
     state["claude_logins"] = login_statuses()
     state["archive"] = archive_health()
+    state["workflowy_size"] = workflowy_size_health()
     print(json.dumps(public(state), ensure_ascii=False, indent=2) if a.json else render(state))
     return 0 if state["current"] else 1
 

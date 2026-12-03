@@ -1610,6 +1610,40 @@ If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: 
 `oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a
 check-in run.
 
+**Workflowy text size.** The same 19:00 UTC slot starts `oc.sh wfsize --scheduled` as an independent child
+before starting the archive command, without waiting for its cache parse or delivery. No new unit or installation
+is needed. It imports the archive measurement reader, follows the coherence manifest's named base snapshot and
+records its timestamp and epoch; it never calls the daemon, refreshes the cache or replays the journal. Size is
+UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest
+`#prog-root`, so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
+`oc.sh wfsize [--output PATH]` is a read-only dry measurement with document totals and the ten largest nodes and
+programs; it never changes the live baseline or sends a notice.
+
+The sentinel reports positive additions beside net change, so a large cut cannot cancel a new dump. Additions
+over 2 MB for the document or 1 MB for a program trigger a notice; MB means 1,000,000 bytes. New nodes and first
+crossings at 100 KiB (102,400 bytes) trigger once; existing large nodes need another accumulated 100 KiB since their baseline or
+last alert, so a steady page or a slowly growing ledger stays quiet between real growth steps. KiB means 1,024
+bytes. After the first new daily `📜 Inbox log · DATE` page is named, the same parent's later logs appear as a
+summary, not fresh node alerts, unless one is another 100 KiB larger. They still count in document and program
+additions. An unchanged snapshot says **no new snapshot since TIME**, never zero growth. A gap compares the
+whole interval with the one-day thresholds, without averaging away a dump, and says that its peak day is unknown.
+
+Local state is outside the repositories and daemon folder, under
+`~/.local/state/opencode-companion/workflowy-size/`: `state.json.gz` is replaced with the latest id-to-size map and
+noise anchors; `nights/` and `reports/` keep 14 calendar nights and the step removes older ones. A report and its
+measurement wait longer only while its notice is undelivered; the next run can remove them after delivery.
+`status.json` is the small stored result behind the standing **Workflowy:** line in `oc.sh managers` (and
+`workflowy_size` in its JSON), showing text MB against Dan's 50 MB budget, the multiple and excess, changes and
+snapshot time; the listing never opens the large cache. A failed or overdue check is named beside its last reading.
+
+Size notices are stored separately as `daily/schedule/notices/YYYY-MM-DD-wfsize.json`, then use the existing
+Manager-on-duty route and archive message allowance (200,000 characters), with an explicit local report pointer
+if all rows cannot be inlined. This variant uses the already adopted primary tenure and current runtime/inbox
+directory, not Workflowy, and captures no steer in Workflowy. A confirmed native receipt clears it; an uncertain
+dispatch is not blindly resent. If no Manager received it, the existing `archive_schedule --pending` displays it
+once and marks it read automatically: **no acknowledgement is required**. It is a size report, not a halt or a
+repair order. Its errors are logged and retained without changing the archive command or its exit result.
+
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
 ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same

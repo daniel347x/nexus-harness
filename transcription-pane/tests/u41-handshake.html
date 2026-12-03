@@ -1,0 +1,77 @@
+<!doctype html><meta charset="utf-8"><title>U41 P3 · Actual editor and frame startup handshake</title>
+<style>body{margin:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre><script src="u41-browser-fixture.js"></script>
+<script>
+(async () => {
+  const checks = [], traces = [];
+  const check = (name, passed, detail) => {
+    checks.push({name, passed:!!passed, ...(detail ? {detail} : {})});
+    if (!passed) throw Error(name);
+  };
+  try {
+    const F = await U41Browser.create(), W = F.world;
+    for (const kind of ['cold editor', 'cold frame', 'editor reload']) {
+      const begin = W.traces.length, owner = 'handshake-' + kind.replaceAll(' ', '-');
+      let page, oldEditorId = null;
+      try {
+        page = await F.editor(owner);
+        if (kind === 'editor reload') {
+          await page.api.initializeTargetState();
+          await page.api.acceptClaudeTarget(W.B.targetRef, page.api.state.targetRevision, () => true);
+          F.type(page, '  Words retained through editor reload 雪  ');
+          oldEditorId = page.api.state.editorId;
+          F.close(page); page = await F.editor(owner);
+        }
+        if (kind === 'cold frame') {
+          F.recordStartupOnBlank(page);
+          await page.api.initializeTargetState(); await F.frames();
+          check('U41 P3 · cold frame receives one editor startup presence before the frame loads',
+            W.traces.slice(begin).filter(row => row.event === 'startup presence').length === 1);
+          await F.mountFrame(page);
+          await F.choose(page, W.B);
+        } else {
+          await F.mountFrame(page);
+          await F.choose(page, W.B);
+          await F.until(() => W.traces.slice(begin).some(row => row.owner === owner &&
+            row.event === 'message' && row.type === 'hello'), 'the early hello reached the cold listener window');
+          const restore = kind === 'editor reload' ? W.hold(request => request.owner === owner &&
+            request.path === '/api/claude/target' && request.query.targetRef === W.B.targetRef) : null;
+          const initializing = page.api.initializeTargetState();
+          await F.frames();
+          const startup = W.traces.slice(begin).filter(row => row.owner === owner + '-frame' &&
+            row.event === 'presence handled' && row.startup);
+          check('U41 P3 · ' + kind + ' receives exactly one startup presence and posts its target there',
+            startup.length === 1 && startup[0].direct && startup[0].sent, {startup});
+          if (restore) {
+            await restore.entered;
+            restore.release();
+          }
+          await initializing;
+        }
+        await F.until(() => W.traces.slice(begin).some(row => row.owner === owner + '-frame' &&
+          row.event === 'presence handled' && row.direct), 'the first direct presence');
+        const presence = W.traces.slice(begin).find(row => row.owner === owner + '-frame' &&
+          row.event === 'presence handled' && row.direct);
+        check('U41 P3 · ' + kind + ' posts target in the first direct presence handler', presence.sent, presence);
+        await F.until(() => page.api.state.claudeTarget?.targetRef === W.B.targetRef &&
+          !page.frameApi.state.targetAction, 'validated target and the exact final ACK');
+        check('U41 P3 · ' + kind + ' reaches the validated chosen Manager with no second press',
+          page.api.state.claudeTarget.targetRef === W.B.targetRef);
+        if (oldEditorId) check('U41 P3 · editor reload creates a fresh editor identity',
+          page.api.state.editorId !== oldEditorId, {oldEditorId, editorId:page.api.state.editorId});
+        check('U41 P3 · ' + kind + ' selection sends no words', W.posts.length === 0);
+      } catch (error) {
+        checks.push({name:'U41 P3 · ' + kind + ' outcome', passed:false, error:String(error.message || error)});
+      } finally {
+        if (page) { traces.push({kind, oldEditorId, ...F.receipt(page, begin)}); F.close(page); }
+        for (const gate of W.holds) gate.release();
+      }
+    }
+    check('U41 P3 · actual pages have no unmodelled routes or source errors', W.errors.length === 0, W.errors);
+  } catch (error) { checks.push({name:'U41 P3 · fixture setup', passed:false, error:String(error.stack || error)}); }
+  const result = {passed:checks.filter(row => row.passed).length, failed:checks.filter(row => !row.passed).length,
+    checks, traces};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>

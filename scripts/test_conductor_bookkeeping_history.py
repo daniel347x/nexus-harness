@@ -145,6 +145,54 @@ def test_history_classifier_preserves_existing_barriers():
     assert independent["history_status"] == "history_invalid"
 
 
+def policy_from_note(text):
+    """Decode a policy block through the production record parser, as _context does."""
+    B = engine()
+    policy = B._record("```yaml\n" + text + "```", "policy")
+    assert isinstance(policy, dict)
+    return policy
+
+
+def test_running_prefix_real_decode_matches_the_authored_string():
+    # The real unquoted YAML line running_prefix: on decodes as Python True; the
+    # decode and the authored string must select the same running-PREFIX meaning,
+    # so an unstamped pending running DRAFT does not falsely forbid its reserved
+    # next RESULT, while every actual forbidden advance still blocks. [ap:KC2WLP]
+    B = engine()
+    decoded_on = policy_from_note("policy:\n  running_prefix: on\n")
+    assert decoded_on["running_prefix"] is True  # the real decode produced the boolean
+    string_on = policy_from_note("policy:\n  running_prefix: 'on'\n")
+    assert string_on["running_prefix"] == "on"
+    tree = barrier_tree(pending=True, advanced=True)
+    pending = next(n for n in tree["nodes"] if n["id"] == "[ap:PENDING]")
+    assert "running_prefix: false" in pending["note"]
+    pending["note"] = pending["note"].replace("  running_prefix: false\n", "")  # literally unstamped
+    tree["nodes"].append(result("[ap:RESERVED]", "[ap:PAST]"))  # the reserved next RESULT socket
+    got = B.derive_inputs(tree, {"scope": "[ap:PAST]", "role": "IMPLEMENTER"}, decoded_on)
+    assert got["history_status"] == "pending PREFIX", got["diagnostics"]
+    assert got["permitted"] and got["diagnostics"] == []
+    same = B.derive_inputs(copy.deepcopy(tree), {"scope": "[ap:PAST]", "role": "IMPLEMENTER"}, string_on)
+    assert same["history_status"] == got["history_status"] and same["permitted"] == got["permitted"]
+    assert same["diagnostics"] == got["diagnostics"]
+    decoded_off = policy_from_note("policy:\n  running_prefix: off\n")
+    assert decoded_off["running_prefix"] is False  # YAML 1.1 decodes unquoted off as False
+    string_off = policy_from_note("policy:\n  running_prefix: 'off'\n")
+    assert string_off["running_prefix"] == "off"
+    for policy in ({}, decoded_off, string_off):
+        blocked = B.derive_inputs(copy.deepcopy(tree), {"scope": "[ap:PAST]", "role": "IMPLEMENTER"}, policy)
+        assert blocked["history_status"] == "history_invalid" and not blocked["permitted"], blocked["diagnostics"]
+        assert any("advanced past a pending PREFIX" in d["message"] for d in blocked["diagnostics"])
+    # An actual forbidden advance stays forbidden under the running policy:
+    # a later PREFIX after the pending running checkpoint is still illegal.
+    advanced = barrier_tree(pending=True, advanced=True)
+    next_pending = next(n for n in advanced["nodes"] if n["id"] == "[ap:PENDING]")
+    next_pending["note"] = next_pending["note"].replace("  running_prefix: false\n", "")
+    advanced["nodes"].append(consolidation("[ap:P2]", "[ap:PAST]", ["[ap:R1]"], status="DRAFT"))
+    later = B.derive_inputs(advanced, {"scope": "[ap:PAST]", "role": "IMPLEMENTER"}, decoded_on)
+    assert later["history_status"] == "history_invalid"
+    assert any("advanced past a pending PREFIX" in d["message"] for d in later["diagnostics"])
+
+
 @pytest.mark.parametrize("mutation", [
     "skipped row", "duplicate finals", "wrong acceptance rev", "unhanded child", "row after final",
 ])

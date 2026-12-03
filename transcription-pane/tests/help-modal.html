@@ -377,7 +377,7 @@
       entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
       icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
       icmd('ib-s-halt')==='oc.sh inbox_agent rule N --text "…"'&&
-      icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text "…" --recommends "…"'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text "…"'&&
+      icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text-file F --recommends-file R'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text-file F'&&
       has(ient('ib-s-urgent'),/A finish, HALT, question, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
         /addressed to you \(it opens `MESSAGE FOR DAN` or `For Dan`\)/,/`RTM question · halt`/,/money warnings \(paid overage possible, a banked click needed, spend near a limit you set\)/,
         /runaway spike/,/the tripwire; the engine check\./,/straight to the primary from their sender, whoever is on duty/,/goes at once by `hold` itself, `--urgent` or not/,

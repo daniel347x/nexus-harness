@@ -8,6 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const {pane, streamResponse, messageEvents} = require('./pane-fixture.cjs');
+const U41 = require('./u41-target-fixture.cjs');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 function owner(name) {
   const start = app.search(new RegExp('(?:async )?function ' + name + '\\('));
@@ -20,36 +21,83 @@ function hold() {
   return {promise, release};
 }
 function focusFixture() {
-  const document = {activeElement: {id: 'body'}}, frame = {}, box = {focuses: 0, focus() { this.focuses++; document.activeElement = this; }};
+  const document = {activeElement: {id: 'body'}}, frame = {}, box = {value: 'unsent words', focuses: 0, focus() { this.focuses++; document.activeElement = this; }};
   const context = vm.createContext({document, $: id => id === 'transcript' ? box : frame, state: {},
     wire() {}, initializeClaudeJournal() {}, status() {}, setInterval() {}, pollClaudeManager() {},
     loadSessions() {}, pollWatcher() {}, renderOlderManager() {}, drafts: null,
     olderManagerView: () => ({choice: {kind: 'go'}, info: {sendable: true, id: 'current'}, verdict: {current: '2'}}),
     currentManagerFrame: () => ({open: () => true}), revokeManagerAuthority() {}});
-  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'main', 'moveToCurrentManager'].map(owner).join('\n'), context);
+  vm.runInContext(__u13Reader+'\n'+['windowOverBox', 'draftText', 'main', 'moveToCurrentManager'].map(owner).join('\n'), context);
   return {document, frame, box, context};
 }
 
-for (const name of ['main', 'moveToCurrentManager']) {
-  for (const covering of ['reply', 'item note', 'session note', 'new focus', 'none']) {
-    test(name + ': held validation preserves ' + covering, async () => {
-      const f = focusFixture(), pending = hold();
-      let entered = false;
-      f.context.initializeTargetState = f.context.currentManagerSelected = async () => { entered = true; await pending.promise; };
-      const done = f.context[name]();
-      assert.equal(entered, true, 'the owner is suspended in its awaited validation');
-      assert.equal(f.box.focuses, 0, 'no early focus while validation is pending');
-      if (covering === 'reply') f.context.opcReply = {isOpen: () => true};
-      if (covering === 'item note') f.context.opcNoteEditor = {isOpen: () => true};
-      if (covering === 'session note') f.frame.contentWindow = {opcNoteEditor: {isOpen: () => true}};
-      if (covering === 'new focus') f.document.activeElement = {id: 'search'};
-      const chosen = f.document.activeElement;
-      pending.release(); await done;
-      assert.equal(f.box.focuses, covering === 'none' ? 1 : 0);
-      assert.equal(f.document.activeElement, covering === 'none' ? f.box : chosen);
-    });
-  }
+for (const covering of ['reply', 'item note', 'session note', 'new focus', 'none']) {
+  test('main: held validation preserves ' + covering, async () => {
+    const f = focusFixture(), pending = hold();
+    let entered = false;
+    f.context.initializeTargetState = async () => { entered = true; await pending.promise; };
+    const done = f.context.main();
+    assert.equal(entered, true, 'the owner is suspended in its awaited validation');
+    assert.equal(f.box.focuses, 0, 'no early focus while validation is pending');
+    if (covering === 'reply') f.context.opcReply = {isOpen: () => true};
+    if (covering === 'item note') f.context.opcNoteEditor = {isOpen: () => true};
+    if (covering === 'session note') f.frame.contentWindow = {opcNoteEditor: {isOpen: () => true}};
+    if (covering === 'new focus') f.document.activeElement = {id: 'search'};
+    const chosen = f.document.activeElement;
+    pending.release(); await done;
+    assert.equal(f.box.focuses, covering === 'none' ? 1 : 0);
+    assert.equal(f.document.activeElement, covering === 'none' ? f.box : chosen);
+  });
+
+  test('moveToCurrentManager: held validation preserves ' + covering, async t => {
+    const shell = await U41.frame(t), f = U41.editor(t, {records:[shell.A, shell.B], older:true});
+    await f.api.acceptClaudeTarget(shell.A.targetRef, 0, () => true);
+    const linked = U41.connect(f, shell);
+    const pending = f.hold(request => request.path === '/api/claude/target' &&
+      request.query.targetRef === shell.B.targetRef);
+    const document = f.ctx.document;
+    document.activeElement = {id:'body'}; f.box.focuses = 0;
+    f.box.focus = () => { f.box.focuses++; document.activeElement = f.box; };
+    f.box.value = 'Unsent words held for the actual Manager choice';
+    const done = f.api.moveToCurrentManager();
+    await U41.drain();
+    assert.match(f.el('status').textContent, /^Waiting for the selected Manager/,
+      'The real move is suspended at the real bound Send wait, not a replacement Send actor');
+    assert.equal(f.box.focuses, 0, 'No early focus while the actual Send waits for validation');
+    assert.equal(f.api.state.pendingTarget?.target.targetRef, shell.B.targetRef);
+    await pending.entered;
+    if (covering === 'reply') f.ctx.opcReply = {isOpen: () => true};
+    if (covering === 'item note') f.ctx.opcNoteEditor = {isOpen: () => true};
+    if (covering === 'session note') f.child.opcNoteEditor = {isOpen: () => true};
+    if (covering === 'new focus') document.activeElement = {id:'search'};
+    const chosen = document.activeElement;
+    pending.release(); await linked.settled(); await done;
+    assert.equal(f.posts.length, 1, 'The real ordinary Send completed to the chosen Manager');
+    assert.equal(f.posts[0].body.targetRef, shell.B.targetRef);
+    assert.equal(f.box.focuses, covering === 'none' ? 1 : 0);
+    assert.equal(document.activeElement, covering === 'none' ? f.box : chosen);
+  });
 }
+
+test('moveToCurrentManager: empty Go returns once the choice is opened, without awaiting validation', async t => {
+  const shell = await U41.frame(t), f = U41.editor(t, {records:[shell.A, shell.B], older:true});
+  await f.api.acceptClaudeTarget(shell.A.targetRef, 0, () => true);
+  const linked = U41.connect(f, shell);
+  const pending = f.hold(request => request.path === '/api/claude/target' &&
+    request.query.targetRef === shell.B.targetRef);
+  f.box.value = ''; f.box.focuses = 0; f.ctx.document.activeElement = {id:'body'};
+  f.box.focus = () => { f.box.focuses++; f.ctx.document.activeElement = f.box; };
+  let returned = false;
+  const done = f.api.moveToCurrentManager().then(() => { returned = true; });
+  await U41.drain();
+  assert.equal(returned, true, 'Empty Go returns without the retired validation polling wait');
+  assert.equal(f.api.state.pendingTarget?.target.targetRef, shell.B.targetRef);
+  assert.equal(f.posts.length, 0, 'An empty Go sends nothing');
+  assert.equal(f.box.focuses, 1, 'The completed navigation restores focus at once');
+  assert.equal(f.ctx.document.activeElement, f.box);
+  await pending.entered; pending.release(); await linked.settled(); await done;
+  assert.equal(f.posts.length, 0);
+});
 
 test('independent startup owners do not share focus permission or validation completion order', async () => {
   const a = focusFixture(), b = focusFixture(), pa = hold(), pb = hold();
