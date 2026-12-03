@@ -1077,3 +1077,80 @@ def test_p4af_03b_arm_metadata_merge_keeps_a_concurrent_arm(lab, monkeypatch):
     assert arms["operation-A:job:main"]["receipts"] == {"receipt": "receipt-A"}
 
 
+def busy_route_completion(lab, monkeypatch, state):
+    watch, route_a, original = paused_return(lab, monkeypatch, state)
+    owner = lab.owner(watch, "return-idle-A")
+    lab.arm("operation-B", "input-B", T0 + 80)
+    lab.turn = completed("input-B", "idle-B")
+    lab.event(T0 + 90)
+    lab.run(route_a, now=T0 + 92)
+    lab.reopen()
+    rows = [dict(row) for row in lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")
+            if row["id"] != route_a]
+    assert len(rows) == 1, "The busy route consumed B's event without retaining its own action."
+    route_b = rows[0]["id"]
+    lab.run(route_b, now=T0 + 100)
+    w = lab.watch(watch)
+    assert w["episode"]["return_id"] == "return-idle-B"
+    assert w["episode"]["arm_keys"] == ["operation-B:job:main"]
+    old = w["return_episodes"][str(route_a)]
+    assert old["return_id"] == original["return_id"] and old["returned_at"] == original["returned_at"]
+    assert old["owner"] == {"action": owner}
+    assert len(lab.adapter.sent) == 1
+
+
+def test_p4af_01a_armed_completion_during_claimed_route(lab, monkeypatch):
+    busy_route_completion(lab, monkeypatch, "claimed")
+
+
+def test_p4af_01a_armed_completion_during_routing(lab, monkeypatch):
+    busy_route_completion(lab, monkeypatch, "routing")
+
+
+def test_p4af_01b_unarmed_and_duplicate_busy_observations_are_preserved(lab, monkeypatch):
+    watch, route, original = paused_return(lab, monkeypatch)
+    lab.event(T0 + 80)
+    lab.turn = completed("unarmed-input", "unarmed-idle")
+    lab.event(T0 + 90)
+    assert len(lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")) == 1
+    episode = lab.watch(watch)["episode"]
+    for key in ("event", "return_id", "returned_at", "snapshot"):
+        assert episode[key] == original[key]
+    assert lab.adapter.sent == []
+
+
+def test_p4af_01c_third_armed_completion_survives_a_pending_candidate(lab, monkeypatch):
+    watch, route_a, original = paused_return(lab, monkeypatch)
+    lab.owner(watch, "return-idle-A")
+    lab.run(route_a, now=T0 + 70)
+    lab.arm("operation-B", "input-B", T0 + 80)
+    lab.turn = completed("input-B", "idle-B")
+    route_b = lab.event(T0 + 90)
+    save = return_lanes._save_episode
+    def interrupted(store, wid, episode, **kw):
+        result = save(store, wid, episode, **kw)
+        if not kw.get("promote") and episode.get("route_action") == route_b and episode.get("snapshot"):
+            raise KeyboardInterrupt("B's candidate witness is durable, before promotion.")
+        return result
+    with monkeypatch.context() as m:
+        m.setattr(return_lanes, "_save_episode", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route_b, now=T0 + 92)
+    lab.arm("operation-C", "input-C", T0 + 100)
+    lab.turn = completed("input-C", "idle-C")
+    lab.event(T0 + 110)
+    lab.reopen()
+    rows = [dict(row) for row in lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")
+            if row["id"] not in (route_a, route_b)]
+    assert len(rows) == 1, "C's completion was dropped because B occupied the candidate slot."
+    route_c = rows[0]["id"]
+    lab.run(route_c, now=T0 + 120)
+    w = lab.watch(watch)
+    assert w["episode"]["return_id"] == "return-idle-C"
+    assert w["episode"]["arm_keys"] == ["operation-C:job:main"]
+    assert w["return_episodes"][str(route_a)]["return_id"] == original["return_id"]
+    assert (w.get("pending_episode") or {}).get("route_action") == route_b \
+        or str(route_b) in w.get("return_episodes", {})
+    assert lab.row(route_b)["state"] == "intended" and len(lab.adapter.sent) == 1
+
+

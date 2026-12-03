@@ -299,7 +299,7 @@ def _is_off(dial) -> bool:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.11): arm() and episode custody merge against committed rows inside the existing short Store transaction; an arm racing delivery closure joins a live watch or opens its successor. event() retains original episode and send identities; the child compares a later arm's native witness before promotion. fire_start() dispatches only its own child; start_outcome() completes the same owner's hand-off; step() handles relay observations and retained notices; clock() dispatches due stored actions. No native or Workflowy I/O runs inside the custody transaction.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.11): arm() and custody updates merge inside the existing short Store transaction. event() records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims and notices through their original children, with no new queue or poller. An arm racing closure joins a live watch or opens its successor. Native and Workflowy I/O stay outside custody transactions.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -503,7 +503,7 @@ class ReturnLanes:
     # -- the event routing (the pass; store and /proc only)
 
     def event(self, w: dict, e: dict, now: float, world: dict) -> list[str]:
-        """Claim the first completion, or retain a newly armed candidate beside the old episode.
+        """Retain each authored input's claim, even while another route or candidate is busy.
 
         The claim and action row are recorded against committed custody in one short sb transaction. Meta carries
         no input generation: only the child compares native witnesses. No spawn or native read runs in that write.
@@ -516,19 +516,25 @@ class ReturnLanes:
             if w.get("state") == "closed" or (w.get("return_target") or {}).get("kind") == "relay":
                 return []
             episode = w.get("episode") or {}
+            records = _episode_records(w)
             arm_keys = list(w.get("return_arms") or {})
-            candidate = bool(episode.get("state") in ("owned", "waking", "handled", "fired")
-                             or (episode.get("route_action") and episode.get("state") is None))
-            if episode.get("event") == e["id"] or episode.get("state") in ("routing", "claimed") \
-                    or w.get("pending_episode") \
+            candidate = bool(episode.get("route_action") and episode.get("state") != "rearmed")
+            if episode.get("event") == e["id"] or any(old.get("event") == e["id"] for old in records.values()) \
                     or (e.get("kind") == "action.done" and episode.get("state") in ("owned", "waking")):
                 return []
             if candidate:
-                consumed = {key for old in [episode, *(w.get("return_episodes") or {}).values()]
+                consumed = {key for old in records.values()
                             for key in old.get("arm_keys", [])}
                 arm_keys = [key for key in arm_keys if key not in consumed]
                 if not arm_keys:
                     return []
+            # The pass may group the already authored input ids, but never decide which native witness returned.
+            # An arm added before the first event must not be consumed by another arm's earlier completion.
+            if arm_keys:
+                arms = w.get("return_arms") or {}
+                first = min(arm_keys, key=lambda key: (arms[key].get("armed_at") or 0, key))
+                input_id = (arms[first].get("target") or {}).get("input_id")
+                arm_keys = [key for key in arm_keys if (arms[key].get("target") or {}).get("input_id") == input_id]
             rule_tag = f"watch:{w['id']}"
             row = actions.intend(self.store, "route_return", event=e["id"], rule=rule_tag, program=w.get("program"),
                                  target=str(w.get("target")), now=now)
@@ -541,7 +547,8 @@ class ReturnLanes:
             claimed = {"event": e["id"], "claimed_at": now, "state": "claimed", "route_action": row["id"],
                        "arm_keys": arm_keys}
             if candidate:
-                watches.update(self.store, w["id"], pending_episode=claimed)
+                _save_episode(self.store, w["id"], {**claimed, "candidate": True,
+                                                     "candidate_of": episode.get("route_action")})
             else:
                 _save_episode(self.store, w["id"], claimed, promote=True)
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
@@ -678,8 +685,8 @@ class ReturnLanes:
     # -- the pass part and the timer case
 
     def step(self, now: float, events: list[dict], world: dict | None = None) -> dict:
-        """The pass's returns part (contract §6.11): a retained notice dispatches its original action's settlement
-        through the existing owner, without a new key, timer or retry policy. UNKNOWN is never a death; a relay
+        """The pass's returns part (contract §6.11): retained claims and notices dispatch their original action's
+        settlement through the existing owner, without a new key, timer, queue or native read. A relay
         target's SeriesStore is read here (never ``relay wait`` in the keeper): an active check or repair is running
         work, not a return; only its exposed stop or finished series is the external return; a dead owner's recovery
         routes to its Conductor, never ``relay start`` again."""
@@ -687,10 +694,10 @@ class ReturnLanes:
         for w in watches.live(self.store):
             if w.get("rule") != RETURN_WATCH_RULE or watches.on_duty(w) or w.get("mode") != "deliver":
                 continue
-            episodes = {str((w.get("episode") or {}).get("route_action")): w.get("episode") or {},
-                        **(w.get("return_episodes") or {})}
+            episodes = _episode_records(w)
             for episode in episodes.values():
-                if episode.get("hold") and episode.get("state") != "owned":
+                if (episode.get("hold") and episode.get("state") != "owned") \
+                        or episode.get("candidate") or episode.get("state") == "claimed":
                     said += self._reroute_hold({**w, "episode": episode}, now)
             target = w.get("return_target") or {}
             if target.get("kind") == "relay" and target.get("series"):
@@ -698,7 +705,7 @@ class ReturnLanes:
         return {"did": said, "errors": []}
 
     def _reroute_hold(self, w: dict, now: float) -> list[str]:
-        """Dispatch the retained episode's existing route, never a lifetime event=None replacement key."""
+        """Retain its original once intent and dispatch that route, never a lifetime event=None replacement key."""
         episode = w.get("episode") or {}
         row = return_actions._row(self.store, episode.get("route_action") or 0, by_id=True)
         if row is None:
@@ -707,6 +714,7 @@ class ReturnLanes:
             row = return_actions._view(rows[0]) if rows else None
         if row is None:
             return []
+        return_actions.intend_once(self.store, row)
         return [return_actions.settle(self.store, row["key"], now=now, alive=self.sb.world.get("alive"),
                                       spawner=self.sb.world.get("spawn_action"))]
 
@@ -760,7 +768,8 @@ class ReturnLanes:
                            "outcome": state.get("outcome"), "ended": state.get("ended"), "route_action": row["id"],
                            "arm_keys": arm_keys}
                 if candidate:
-                    watches.update(self.store, w["id"], pending_episode=claimed)
+                    _save_episode(self.store, w["id"], {**claimed, "candidate": True,
+                                                         "candidate_of": episode.get("route_action")})
                 else:
                     _save_episode(self.store, w["id"], claimed, promote=True)
             row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"],
@@ -979,7 +988,7 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
             patch["handled_at"] = handled_at
         _save_episode(store, w["id"], patch)
         current = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
-        episodes = list((current.get("return_episodes") or {}).values())
+        episodes = list(_episode_records(current).values())
         consumed = {key for old in episodes for key in old.get("arm_keys", [])}
         if "arm_keys" not in episode:
             consumed.update(w.get("return_arms") or {})
@@ -1053,6 +1062,19 @@ def _input_id(turn) -> str | None:
     return record.get("last_input_uuid") or evidence.get("input_id")
 
 
+def _episode_records(w: dict) -> dict:
+    """One existing history of route claims, including a legacy pending pointer's record."""
+    records = dict(w.get("return_episodes") or {})
+    current = w.get("episode") or {}
+    if current.get("route_action"):
+        records.setdefault(str(current["route_action"]), current)
+    pending = w.get("pending_episode") or {}
+    if pending.get("route_action"):
+        records.setdefault(str(pending["route_action"]),
+                           {**pending, "candidate": True, "candidate_of": current.get("route_action")})
+    return records
+
+
 def _save_episode(store: Store, watch_id: int, episode: dict, *, promote: bool = False) -> dict:
     """Merge this route's patch inside the existing sb transaction; never replace another route's history.
 
@@ -1061,20 +1083,18 @@ def _save_episode(store: Store, watch_id: int, episode: dict, *, promote: bool =
     """
     with store.write("sb"):
         w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
-        pending = w.get("pending_episode") or {}
         route_id = episode.get("route_action")
-        if not promote and route_id and pending.get("route_action") == route_id:
-            return watches.update(store, watch_id, pending_episode={**pending, **episode})
-        episodes = dict(w.get("return_episodes") or {})
+        episodes = _episode_records(w)
         previous = w.get("episode") or {}
         previous_id = previous.get("route_action")
-        if previous_id:
-            episodes.setdefault(str(previous_id), previous)
         existing = episodes.get(str(route_id)) or (previous if previous_id == route_id else {})
         episode = {**existing, **episode}
+        if promote:
+            episode["candidate"] = False
         if route_id:
             episodes[str(route_id)] = episode
-        current = not previous_id or previous_id == route_id or (promote and route_id and route_id > previous_id)
+        current = not episode.get("candidate") and (
+            not previous_id or previous_id == route_id or (promote and route_id and route_id > previous_id))
         fields = {"return_episodes": episodes}
         if current:
             fields["episode"] = episode
@@ -1082,8 +1102,8 @@ def _save_episode(store: Store, watch_id: int, episode: dict, *, promote: bool =
             target = next((arms[key].get("target") for key in episode.get("arm_keys", []) if key in arms), None)
             if target:
                 fields["return_target"] = target
-        if promote and pending.get("route_action") == route_id:
-            fields["pending_episode"] = None
+        candidates = [record for record in episodes.values() if record.get("candidate")]
+        fields["pending_episode"] = min(candidates, key=lambda record: record["route_action"]) if candidates else None
         return watches.update(store, watch_id, **fields)
 
 
@@ -1091,9 +1111,7 @@ def _route_watch(store: Store, w: dict, row: dict) -> dict:
     """Read the episode and authored targets belonging to this route, not a later arm's newest target."""
     rows = store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))
     w = watches.view(rows[0]) if rows else w
-    pending = w.get("pending_episode") or {}
-    episode = ((w.get("return_episodes") or {}).get(str(row["id"]))
-               or (pending if pending.get("route_action") == row["id"] else None) or w.get("episode") or {})
+    episode = _episode_records(w).get(str(row["id"])) or w.get("episode") or {}
     arms = w.get("return_arms") or {}
     if "arm_keys" in episode:
         arms = {key: arms[key] for key in episode["arm_keys"] if key in arms}
@@ -1220,7 +1238,7 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     now_now = time.time() if now is None else now
     episode = w.get("episode") or {}
     snapshot = episode.get("snapshot")
-    candidate = (w.get("pending_episode") or {}).get("route_action") == row["id"]
+    candidate = bool(episode.get("candidate"))
     if not snapshot or (candidate and (not _completion_witness(snapshot) or not _awaited_input(w, snapshot))):
         if snapshot:
             episode = {**episode, "unavailable_snapshot": episode.get("unavailable_snapshot") or snapshot}
@@ -1234,8 +1252,9 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
             patch[field] = episode[field]
     _save_episode(store, w["id"], patch)               # durable before the owner's later native read
     raw = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
-    if (raw.get("pending_episode") or {}).get("route_action") == row["id"]:
-        prior = (raw.get("episode") or {}).get("snapshot") or {}
+    if candidate:
+        previous = _episode_records(raw).get(str(episode.get("candidate_of"))) or raw.get("episode") or {}
+        prior = previous.get("snapshot") or {}
         if not _completion_witness(snapshot):
             return _pending(store, row, {"why": "the newly armed completion has no readable native witness yet"})
         same = snapshot.get("identity") == prior.get("identity")
@@ -1244,12 +1263,13 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
         if same:
             with store.write("sb"):
                 current = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
-                previous = current.get("episode") or {}
+                previous = _episode_records(current).get(str(episode.get("candidate_of"))) \
+                    or current.get("episode") or {}
                 _save_episode(store, w["id"], {"route_action": previous.get("route_action"),
                     "arm_keys": list(dict.fromkeys(
                         [*(previous.get("arm_keys") or []), *(episode.get("arm_keys") or [])]))})
-                if (current.get("pending_episode") or {}).get("route_action") == row["id"]:
-                    watches.update(store, w["id"], pending_episode=None)
+                _save_episode(store, w["id"], {"route_action": row["id"], "candidate": False,
+                                               "state": "duplicate", "duplicate_of": previous.get("route_action")})
             return _close(store, row, act, "done",
                           {"duplicate": same, "why": "the candidate is not a newly awaited completion"}, now=now)
         episode.setdefault("returned_at", now_now)
