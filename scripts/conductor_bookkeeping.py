@@ -664,7 +664,26 @@ class _Tree:
                       dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
         if not review or node["id"] in seen:
             return False
-        for target in (gate.get("on"), gate.get("target"), dispatch.get("target")):
+        # A dispatch target is account lineage only for a decision whose whole
+        # named consequence is the account itself. When the decision's ruling
+        # edges already name a consequence outside this consolidation's review
+        # lineage — implementation work beside the account revision it also
+        # dispatched — that work stays activity, and the additional dispatch
+        # cannot launder it into this exemption. [ap:IABDLR] §1.
+        ruling = []
+        for edge in (gate.get("on"), gate.get("target")):
+            edge = edge.get("ap") if isinstance(edge, dict) else edge
+            if not isinstance(edge, str) or not HANDLE.match(edge):
+                continue
+            try:
+                ruling.append(self.resolve(edge))
+            except BookkeepingError:
+                continue
+        mixed = any(not self.consolidation(other) and
+                    not self.lineage(other, consolidation, (*seen, node["id"]))
+                    for other in ruling)
+        targets = (gate.get("on"), gate.get("target")) + (() if mixed else (dispatch.get("target"),))
+        for target in targets:
             target = target.get("ap") if isinstance(target, dict) else target
             if not target:
                 continue

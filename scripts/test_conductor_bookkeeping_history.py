@@ -567,3 +567,183 @@ def test_skipped_rows_missing_and_competing_frontiers_still_fail():
                           assignment(scope="[ap:UNIT]"), {})
     assert got["history_status"] == "history_invalid"
     assert any("compete instead of absorbing" in d["message"] for d in got["diagnostics"])
+
+
+def mixed_lineage_nodes(covers=None, pin=None):
+    """The U2 Implementation-Dock span exactly as retained in the verified
+    read-only diagnosis snapshot
+    /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/cost-plan-027/
+    conductor/history-inventory.json (file SHA-256 d926f4a4c395f742795c57af7625575b
+    d9d72f537f69df17a9294f926db4e34d, nodes SHA-256 14f43a462545e218b8db2417eba37816
+    40ad5b80ede2b1c0d0c873e457304c36, 1,242 nodes, exported 2026-12-03T08:37:25Z).
+    Carried byte-exact: every edge the history walk reads — gate on/target,
+    dispatch role/target, covers, absorption chains and acceptance pins — for
+    [ap:WTC7GG], [ap:NS6563], [ap:JP4EBV], [ap:9LOMET], [ap:034D3A] and their
+    acceptance decisions [ap:APR0RG], [ap:0661PH], [ap:OU823G], [ap:3UWHGC],
+    [ap:M5PJM7]; the pure account revision [ap:CI97G5] and the mixed decisions
+    [ap:ZZJPYO], [ap:ER24DT], [ap:KC2WLP]; the ruling edges of [ap:0ANBWJ],
+    [ap:PH66AS], [ap:593XI7], [ap:PF9S5H] and [ap:49YDWV]. Not carried, and
+    inert to this classification: the Leg RESULT rows' worker prose (notes are
+    empty), the tail of titles captured truncated, the consolidation nodes' own
+    dispatch blocks, the uncaptured field shapes of [ap:0ANBWJ] and [ap:PH66AS]
+    (carried in their minimal walk-read form), and the U2 decisions after
+    [ap:034D3A] (beyond the covered window). [ap:34MFQ0], [ap:ZTD2DB]."""
+    program = node("[ap:PROG]", "PROGRAM")
+    unit = node("[ap:27CKV3]",
+                "Unit U2 · Specification 2a · the return loop: one owner for every wake, "
+                "lanes 1 and 2, clock starts, quiet notes, cold wakes", "[ap:PROG]")
+
+    def row(handle, title, gate=None, dispatch=None):
+        note = ""
+        if gate is not None:
+            note += block({"gate_record": gate})
+        if dispatch is not None:
+            note += block({"dispatch": dispatch})
+        return node(handle, title, "[ap:27CKV3]", None, note=note)
+
+    return [
+        program, unit,
+        row("[ap:19ATVW]", "⚖️ RESULT · U2 stage 0 · Leg 1 · P1 · continues · @5cf6950 (base 2f80b1a0) · contract [ap:YTGG90]"),
+        row("[ap:RIUOAI]", "⚖️ RESULT · U2 stage 0 · Leg 2 · P2 · continues · @671d0008 (base 509a27b9) · contract [ap:YTGG90]"),
+        row("[ap:Q3OKLJ]", "⚖️ RESULT · U2 stage 0 · Leg 3 · P3 · continues · @23565cce (base 671d0008) · contract [ap:YTGG90]"),
+        row("[ap:33Z1DE]", "⚖️ RESULT · U2 stage 0 · Leg 4 · piece-check window · continues · @28fca314 (base 9e8a063e) · contract [ap:YTG"),
+        row("[ap:WTC7GG]", "⚖️ CONSOLIDATION · accepted · PREFIX through U2 Leg 4 · covers U2 · rev 2 · SYNTHESIZE",
+            {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2, "status": "accepted",
+             "covers": {"scope": "[ap:27CKV3]", "absorbs": [],
+                        "rows": ["[ap:19ATVW]", "[ap:RIUOAI]", "[ap:Q3OKLJ]", "[ap:33Z1DE]"]},
+             "target": {"ap": "[ap:27CKV3]", "version": "rev 2"},
+             "sources": ["[ap:19ATVW]", "[ap:RIUOAI]", "[ap:Q3OKLJ]", "[ap:33Z1DE]"],
+             "accepted": {"by": "C", "decision": "[ap:APR0RG]", "cites": "none"}}),
+        row("[ap:APR0RG]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:WTC7GG] · running_prefix: on",
+            {"artifact": "Decision", "target": {"ap": "[ap:WTC7GG]", "version": "rev 2"}}),
+        row("[ap:PI3OM0]", "⚖️ RESULT · U2 stage 0 · Leg 5 · P4 · continues · @d14ffd0e (base 20372f19) · contract [ap:YTGG90]"),
+        row("[ap:NS6563]", "⚖️ CONSOLIDATION · accepted · PREFIX through U2 Leg 5 · covers U2 · rev 1 · SYNTHESIZE",
+            {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 1, "status": "accepted",
+             "covers": {"scope": "[ap:27CKV3]", "absorbs": ["[ap:WTC7GG]"], "rows": ["[ap:PI3OM0]"]},
+             "target": {"ap": "[ap:27CKV3]", "version": "PREFIX through Leg 5, rev 1"},
+             "sources": ["[ap:WTC7GG]", "[ap:PI3OM0]"],
+             "accepted": {"by": "C", "decision": "[ap:0661PH]", "cites": "none"}}),
+        row("[ap:0661PH]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:NS6563] · running_prefix: on",
+            {"artifact": "Decision", "target": {"ap": "[ap:NS6563]", "version": "rev 1"}}),
+        row("[ap:4PWJLG]", "⚖️ RESULT · U2 fix-forward · relay first-input recovery · done · @89445248 (base 0f51634c) · contract [ap:E5HE"),
+        row("[ap:SXS6MG]", "⚖️ RESULT · U2 stage 0 · Leg 6 · P4 completion · continues · @8dc4f1b3 (base f2000239) · contract [ap:YTGG90]"),
+        row("[ap:0GC9VW]", "⚖️ RESULT · U2 stage 0 · Leg 7 · continues · @18b5d71c (base 8d578617) · contract [ap:YTGG90] · targeted passe"),
+        row("[ap:49YDWV]", "⚖️ RESULT · U2 stage 0 · Leg 8 · P4 ownership and recovery correction · continues · @3eca449c (base 0737a4c2) · contract [ap:YTGG90]",
+            {"artifact": "Result", "target": "[ap:49YDWV]",
+             "target_version": "commit 3eca449cabd79b5ed5c4e10ac6b12bd75ed00656; tree 6d6d80caaeba33e8e5d89ee7223d5c14c6661555"}),
+        row("[ap:JP4EBV]", "⚖️ CONSOLIDATION · accepted · PREFIX through U2 Leg 7 · covers U2 · rev 2 · SYNTHESIZE",
+            {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2, "status": "accepted",
+             "covers": {"scope": "[ap:27CKV3]", "absorbs": ["[ap:NS6563]"],
+                        "rows": ["[ap:4PWJLG]", "[ap:SXS6MG]", "[ap:0GC9VW]"]},
+             "target": {"ap": "[ap:27CKV3]", "version": "PREFIX through Leg 7, rev 2"},
+             "sources": ["[ap:NS6563]", "[ap:4PWJLG]", "[ap:SXS6MG]", "[ap:0GC9VW]"],
+             "accepted": {"by": "C", "decision": "[ap:OU823G]", "cites": "none"}}),
+        row("[ap:PH66AS]", "⚖️ DECISION · revise U2 PREFIX to rev 2 · on [ap:JP4EBV] · correct the current C2 success claims before accept",
+            {"artifact": "Decision", "target": "[ap:JP4EBV]"}),
+        row("[ap:OU823G]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:JP4EBV] · running_prefix: on",
+            {"artifact": "Decision", "target": {"ap": "[ap:JP4EBV]", "version": "rev 2"}}),
+        row("[ap:9LOMET]", "⚖️ CONSOLIDATION · accepted · PREFIX through U2 Leg 8 · covers U2 · rev 3 · SYNTHESIZE",
+            {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 3, "status": "accepted",
+             "covers": {"scope": "[ap:27CKV3]", "absorbs": ["[ap:JP4EBV]"], "rows": ["[ap:49YDWV]"]},
+             "target": {"ap": "[ap:27CKV3]", "version": "PREFIX through Leg 8, rev 3"},
+             "sources": ["[ap:JP4EBV]", "[ap:49YDWV]"],
+             "accepted": {"by": "C", "decision": "[ap:3UWHGC]", "cites": "none"}}),
+        row("[ap:PF9S5H]", "⚖️ RESULT · U2 stage 0 · Leg 9 · P4 same-correction follow-through · continues · @8b20d966 (base 52ba4755)",
+            {"artifact": "Result", "target": "[ap:PF9S5H]",
+             "target_version": "8b20d9661535330c5d03184151980ff414c644d9"}),
+        row("[ap:ZZJPYO]", "⚖️ DECISION · finish the same P4 correction and revise its current account · on [ap:LDVZXC] and [ap:9LOMET] · conductor L1",
+            {"artifact": "Decision", "target": "[ap:49YDWV]",
+             "target_version": "3eca449cabd79b5ed5c4e10ac6b12bd75ed00656"},
+            {"role": "CONSOLIDATOR", "target": {"ap": "[ap:9LOMET]", "version": "rev 1 DRAFT to rev 2 DRAFT"}}),
+        row("[ap:ER24DT]", "⚖️ DECISION · hold starts for the pending-PREFIX diagnostic · on [ap:ZZJPYO] · conductor L1",
+            {"artifact": "Decision", "target": "[ap:ZZJPYO]"}),
+        row("[ap:KC2WLP]", "⚖️ DECISION · diagnose the pending-PREFIX refusal without changing records · Inbox-054 under [ap:9YT8P2]",
+            {"artifact": "Decision", "target": "[ap:ER24DT]"}),
+        row("[ap:CI97G5]", "⚖️ DECISION · finish four current-label corrections before account acceptance · on [ap:9LOMET] rev 2 · conductor",
+            {"artifact": "Decision", "target": "[ap:9LOMET]", "target_version": "rev 2 DRAFT"},
+            {"role": "CONSOLIDATOR", "target": {"ap": "[ap:9LOMET]", "version": "rev 2 DRAFT to rev 3 DRAFT"}}),
+        row("[ap:3UWHGC]", "⚖️ DECISION · CONSOLIDATION accepted @rev 3 · on [ap:9LOMET] · running_prefix: on",
+            {"artifact": "Decision", "target": "[ap:9LOMET]", "target_version": "rev 3"}),
+        row("[ap:593XI7]", "⚖️ DECISION · the selected P4 correction condition is met · on [ap:PF9S5H] · conductor L1",
+            {"artifact": "Decision", "target": "[ap:PF9S5H]",
+             "target_version": "8b20d9661535330c5d03184151980ff414c644d9"}),
+        row("[ap:HTAWA2]", "⚖️ DISPATCHED · RESULT · U2 stage 0 · Leg 10 · P4 observations and scheduled PAGE · contract [ap:YTGG90]"),
+        row("[ap:034D3A]", "⚖️ CONSOLIDATION · accepted · PREFIX through U2 Leg 9 and its disposition · covers U2 · rev 1 · SYNTHESIZE",
+            {**{"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 1, "status": "accepted",
+                "target": {"ap": "[ap:27CKV3]", "version": "PREFIX through Leg 9 and [ap:593XI7], rev 1"},
+                "covers": {"scope": "[ap:27CKV3]", "absorbs": ["[ap:9LOMET]"],
+                           "rows": ["[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]"]},
+                "sources": ["[ap:9LOMET]", "[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]"],
+                "accepted": {"by": "C", "decision": "[ap:M5PJM7]", "cites": "none"}},
+             **({"covers": covers} if covers else {})}),
+        row("[ap:M5PJM7]", "⚖️ DECISION · CONSOLIDATION accepted at rev 1 · on [ap:034D3A] · running_prefix: on",
+            {"artifact": "Decision", "target": "[ap:034D3A]", "target_version": pin or "rev 1"}),
+    ]
+
+
+def test_mixed_implementation_dispatch_stays_activity():
+    """U1-LIN1 (Desk-039 DR-20261203-048): a decision whose gate names
+    implementation work stays execution activity even though it also dispatches
+    an account revision; the pure account revision and the acceptance keep
+    their exemption; real coverage and acceptance errors still fail. The
+    fixture is the retained snapshot span (see mixed_lineage_nodes)."""
+    B = engine()
+
+    def activity_and_lineage(nodes):
+        t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+        unit = t.resolve("[ap:27CKV3]")
+        rows = t.rows(unit)
+        consolidations = [r for r in rows if t.consolidation(r)]
+        activity = [t.ref(r) for r in rows if not t.consolidation(r)
+                    and not any(t.lineage(r, c) for c in consolidations)]
+        return t, {t.ref(c) for c in consolidations}, set(activity)
+
+    nodes = mixed_lineage_nodes()
+    t, consolidations, activity = activity_and_lineage(nodes)
+    # The three mixed implementation decisions remain execution activity, and
+    # no auxiliary dispatch launders them into the account's review lineage.
+    three = {"[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]"}
+    assert three <= activity, sorted(three - activity)
+    assert not any(t.lineage(t.resolve(h), t.resolve("[ap:9LOMET]")) for h in three)
+    # The pure account revision and the acceptance keep their exemption.
+    assert t.lineage(t.resolve("[ap:CI97G5]"), t.resolve("[ap:9LOMET]"))
+    assert t.lineage(t.resolve("[ap:3UWHGC]"), t.resolve("[ap:9LOMET]"))
+    assert "[ap:CI97G5]" not in activity and "[ap:CI97G5]" not in consolidations
+    # A valid accepted frontier through the actual derive_inputs path.
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:27CKV3]"], "nodes": nodes}
+    got = B.derive_inputs(tree, {"scope": "[ap:27CKV3]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["diagnostics"] == [] and got["permitted"]
+    assert got["frontier"][0]["prefix"] == "[ap:034D3A]"
+    covered = set(got["frontier"][0]["covered"])
+    assert {"[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]",
+            "[ap:49YDWV]", "[ap:9LOMET]"} <= covered
+    assert not covered & {"[ap:CI97G5]", "[ap:3UWHGC]"}
+    assert [i["ap"] for i in got["frontier"][0]["leaves"]] == ["[ap:034D3A]", "[ap:HTAWA2]"]
+
+    # Strict controls: the passes above cannot come from ignoring coverage or
+    # acceptance errors. A span that omits a mixed row still skips activity;
+    # naming pure review lineage still charges a non-activity row; a wrong
+    # acceptance pin still fails.
+    pruned = B.derive_inputs({"root": "[ap:PROG]", "nodes": mixed_lineage_nodes(
+        covers={"scope": "[ap:27CKV3]", "absorbs": ["[ap:9LOMET]"],
+                "rows": ["[ap:PF9S5H]", "[ap:ER24DT]", "[ap:KC2WLP]", "[ap:593XI7]"]})},
+        {"scope": "[ap:27CKV3]"}, {})
+    assert pruned["history_status"] == "history_invalid"
+    assert any("skips an activity row" in d["message"] for d in pruned["diagnostics"])
+    laundered = B.derive_inputs({"root": "[ap:PROG]", "nodes": mixed_lineage_nodes(
+        covers={"scope": "[ap:27CKV3]", "absorbs": ["[ap:9LOMET]"],
+                "rows": ["[ap:PF9S5H]", "[ap:ZZJPYO]", "[ap:ER24DT]", "[ap:KC2WLP]",
+                         "[ap:593XI7]", "[ap:CI97G5]"]})},
+        {"scope": "[ap:27CKV3]"}, {})
+    assert laundered["history_status"] == "history_invalid"
+    assert any("names a non-activity row" in d["message"] for d in laundered["diagnostics"])
+
+    t2 = B._Tree({"root": "[ap:PROG]", "nodes": mixed_lineage_nodes()})
+    mispinned = [n if n["id"] != "[ap:M5PJM7]" else
+                 {**n, "note": block({"gate_record": {"artifact": "Decision",
+                                                      "target": "[ap:034D3A]", "target_version": "rev 2"}})}
+                 for n in t2.nodes]
+    wrong = B.derive_inputs({"root": "[ap:PROG]", "nodes": mispinned}, {"scope": "[ap:27CKV3]"}, {})
+    assert wrong["history_status"] == "history_invalid"
+    assert any("cites a different rev" in d["message"] for d in wrong["diagnostics"])
