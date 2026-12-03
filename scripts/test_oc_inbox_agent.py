@@ -8,6 +8,8 @@ the relays are stubs: nothing here reaches Workflowy, OpenCode or the Claude hos
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -664,6 +666,58 @@ def test_a_check_in_finding_is_held_once_per_key_and_its_successor_inherits_what
     assert state["findings"] == {}
 
 
+# ------------------------------------------------------------------------------------ the words, from a file (Desk-018)
+
+DOLLARS = "Unit 3's reviewer spent $0.19; a second costs $4.3 an hour, $130 a month, over Dan's $100 (`oc.sh usage`)."
+ADVICE = "Wait: it's $0.19 now; ask Dan before $100."
+
+
+def written(folder: Path, name: str, words: str) -> str:
+    """A file as the taught form writes it, with a quoted heredoc: the shell expands nothing in it."""
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    subprocess.run(["bash", "-c", f"cat > {shlex.quote(str(path))} <<'EOF'\n{words}\nEOF\n"], check=True)
+    return str(path)
+
+
+def test_hold_finding_and_reply_take_their_words_from_a_file_and_every_dollar_survives(world, tmp_path, monkeypatch):
+    s, _ = world
+    seated(s)
+    monkeypatch.setattr(inbox, "STATE_DIR", tmp_path)
+    words = tmp_path / "words"
+    n = message(tmp_path)
+    assert inbox.main(["hold", str(n), "--text-file", written(words, "text.md", DOLLARS),
+                       "--recommends-file", written(words, "advice.md", ADVICE)]) == 0
+    item = inbox.load(tmp_path)["items"][str(n)]
+    assert (item["state"], item["summary"], item["recommends"]) == ("held", DOLLARS, ADVICE)
+    assert inbox.main(["finding", "claude spend", "--program", "[ap:PROGA1]",
+                       "--text-file", written(words, "finding.md", DOLLARS),
+                       "--recommends-file", written(words, "act.md", ADVICE)]) == 0
+    found = inbox.load(tmp_path)["items"][str(inbox.load(tmp_path)["findings"]["claude spend"]["n"])]
+    assert (found["sender_kind"], found["summary"], found["recommends"]) == ("checkin", DOLLARS, ADVICE)
+    batch = inbox.compose_batch("B0001", inbox.waiting(inbox.load(tmp_path)), title="Inbox-001", now=T0 + MIN)
+    assert batch.count(f"{DOLLARS} Recommends: {ADVICE}\n") == 2                 # one line per item, each dollar kept
+    # the words as before, where nothing in them expands
+    m = message(tmp_path, now=T0 + MIN)
+    assert inbox.main(["hold", str(m), "--text", "May it add one test file?", "--recommends", "yes"]) == 0
+    assert (inbox.load(tmp_path)["items"][str(m)]["summary"], inbox.load(tmp_path)["items"][str(m)]["recommends"]) == (
+        "May it add one test file?", "yes")
+    assert inbox.main(["finding", "[ap:PROGA1] -004 stuck", "--text", "stuck since 13:50",
+                       "--recommends", "resume"]) == 0
+    late = inbox.load(tmp_path)["items"][str(inbox.load(tmp_path)["findings"]["[ap:PROGA1] -004 stuck"]["n"])]
+    assert (late["summary"], late["recommends"]) == ("stuck since 13:50", "resume")
+    # reply (and rule) read their --file through the same reader, exactly as before
+    sent = []
+
+    def send(argv):
+        sent.append(Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8"))
+        return 0, "📨 recorded"
+    monkeypatch.setattr(inbox, "steer", send)
+    r = message(tmp_path, now=T0 + 2 * MIN)
+    assert inbox.main(["reply", str(r), "--file", written(words, "reply.md", DOLLARS)]) == 0
+    assert sent == [DOLLARS + "\n"]
+
+
 # ------------------------------------------------------------------------------------ the engine's watches, and a ring
 
 COND, COND2 = "ses_cond000000000000000001", "ses_cond000000000000000002"
@@ -925,7 +979,7 @@ def test_a_halt_nudges_the_inbox_and_a_newer_ring_supersedes_the_older_held_stop
         "halted: May I widen the test list?")
     (nudge,) = backend.sent                       # the halt bar is the inbox model's to apply: one nudge, no batch
     assert nudge["session"] == ONE and "📥1 is a HALT" in nudge["message"] and "apply the halt bar" in nudge["message"]
-    assert '`oc.sh inbox_agent rule 1 --text "…"`' in nudge["message"]            # its ruling, ready to run
+    assert '`oc.sh inbox_agent rule 1 --file F`' in nudge["message"]              # its ruling, ready to run
     # the program moves on and its next stop rings: the older held stop is superseded, never batched
     got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
                     output=stop_output(COND, "Done after the answer."), now=T0 + 3 * MIN)
