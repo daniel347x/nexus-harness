@@ -43,7 +43,10 @@
 // recording writes into the draft in the box: when the box moves to another draft while it records or is paused (＋, a
 // pill's tap, a delete), the page calls follow(), which cuts the chunk so far for the draft it was said into and goes on
 // into the box's draft in the same state; the part said before is a finished recording of its own (its last chunks land
-// there in order, then its plain Finish: nothing sent). The page owns the microphone (held once, paused between
+// there in order, then its plain Finish: nothing sent). The box is re-read at every chunk boundary the recording makes
+// itself as well (toBox: ▶, ⏎, ⏸, a finish), so a box move whose follow() never came (Leg 3: on Dan's phone a paused
+// recording stayed on pill 1 after ＋, and every later word went there) costs at most the words in flight at that
+// moment, never the next ones. The page owns the microphone (held once, paused between
 // recordings), the ONE chunk queue (strictly in recorded order across recordings: an older turn's chunks always land
 // before a younger one's), the transcription pump, and the big button's face, which follows the recording now in
 // progress, else the most recent finish still draining. So Dan may tap ＋ and start the next turn's recording while the
@@ -103,7 +106,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -175,6 +178,7 @@
     // Pause (the big button while recording): the chunk so far goes exactly as ⏎ sends it; the held microphone rests until resume.
     async function pause() {
       const r = rec; if (!r || state !== 'recording') return;
+      toBox(r, 'pause');
       await cut();
       if (rec !== r || state !== 'recording') return;
       try { mic?.node.port.postMessage('pause'); } catch (_) {}
@@ -185,6 +189,7 @@
     // replaced at once, inside this tap; a healthy one simply goes on.
     function resume() {
       const r = rec; if (!r || state !== 'paused') return;
+      toBox(r, 'resume');  // paused, nothing is in flight: every word from here on belongs to the pill in the box
       globalThis.opcReadAloud?.close?.();
       globalThis.opcReadAloud?.applyAudioRoute?.(true);
       try { mic?.node.port.postMessage('resume'); } catch (_) {}
@@ -323,7 +328,8 @@
         return;
       }
       deafened = false; state = 'starting'; paint();
-      const r = { id: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      // seen: the box the recorder last heard of (its start, follow, a split); toBox acts only on a box it never heard of.
+      const r = { id: target, seen: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
       r.done = new Promise(done => { r.resolve = done; }); records.add(r);
       rec = r;
       trace(r, 'recording started');
@@ -528,6 +534,7 @@
       const r = rec;
       if (!r) return;
       if (r.finishing) return r.finishPromise;
+      toBox(r, 'finish');  // the last chunk, and a Finish and send, belong to the pill in the box
       if (send) r.sendContext=options.captureSend?.(r.id); // synchronous in 📤, before the last chunks or any selection change
       trace(r, 'finish requested', { sendRequested: !!send, reason: why || 'unspecified' });
       r.finishing = true; r.sends = !!send; setMenu(false);
@@ -578,6 +585,7 @@
       if (r.following) return r.following;
       const next = draftId();
       if (next == null || next === r.id) return Promise.resolve('same');
+      r.seen = next;  // the recorder has heard of this box: what follow decides here, toBox never overrides
       if (options.busyDraft?.(next)) { trace(r, 'box on a sending draft; recording stays'); return Promise.resolve('busy'); }
       r.following = (async () => {
         // What was said before the switch lands where it was said: one cut at the switch (a ⏎ cut already on its way is
@@ -585,6 +593,7 @@
         if (state === 'recording') await cut();
         if (rec !== r || r.finishing) return 'none';  // its own finish (or a stop) took it meanwhile
         const target = draftId();                      // the box may have moved on again meanwhile: where it is now
+        if (target != null) r.seen = target;
         if (target == null || target === r.id) return 'same';
         if (options.busyDraft?.(target)) { trace(r, 'box on a sending draft; recording stays'); return 'busy'; }
         split(r, target);
@@ -592,13 +601,29 @@
       })().finally(() => { r.following = null; });
       return r.following;
     }
+    // @beacon[
+    //   id=opc-pane@dictationToBox,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The one rule for where a live recording writes, checked at every chunk boundary the recording makes itself (▶ resume, ⏎, ⏸, a finish): the draft in the box. If the box moved and the recorder never heard of it (no follow() came; Leg 3: on Dan's phone a paused recording stayed on pill 1 after ＋ and every later word went there, out of view), the recording moves to the box's draft here (split), so a lost box event costs at most the words in flight at that moment. A move follow() already heard and refused (a pill whose Send still waits) stays refused. Never onto a draft whose finish still sends (busyDraft), and never while its own cut or follow is under way (they settle the move).,
+    // ]
+    function toBox(r, where) {
+      if (!r || rec !== r || r.finishing || r.cutting || r.following) return false;
+      const target = draftId();
+      if (target == null || target === r.id || target === r.seen) return false;  // where it writes, or a box follow() decided on
+      r.seen = target;
+      if (options.busyDraft?.(target)) { trace(r, 'box on a sending draft; recording stays', { at: where }); return false; }
+      trace(r, 'box moved without a follow; recording goes to the box', { at: where, to: target });
+      split(r, target);
+      return true;
+    }
     // The recording so far becomes a finished part on its own draft (Leg 18's per-recording drain); the recording itself
     // goes on into `target`, with its microphone, state, timers and face unchanged.
     function split(r, target) {
       const part = { id: r.id, turn: r.turn, outcomes: r.outcomes, followed: true };
       const mine = queue.filter(item => item.recording === r);
       trace(r, 'recording follows the box', { to: target });
-      r.id = target; r.outcomes = []; r.turn = ++turn;
+      r.id = target; r.seen = target; r.outcomes = []; r.turn = ++turn;
       try { options.began?.(target); } catch (_) {}
       trace(r, 'recording continues');
       if (mine.length || part.outcomes.length) {
@@ -636,7 +661,7 @@
     // The button beside the box: recording, a tap sends this chunk and keeps recording (a long press is a tap); paused, a
     // tap is Finish and send, and a press and hold opens the finish menu instead (wire).
     function actBottom() {
-      if (state === 'recording') return void cut();
+      if (state === 'recording') { toBox(rec, 'chunk'); return void cut(); }
       if (state === 'paused') return void finish(!!sendDraft, 'stop');
     }
 

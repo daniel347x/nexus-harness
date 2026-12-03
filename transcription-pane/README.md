@@ -6034,10 +6034,11 @@ inside itself, so it hears nothing while it is hidden; 🎙 records through the 
 keyboard can stay down the whole time. 🎙 is a big square beside the two rows above the box (the pills and Delete /
 Restore, as tall as both). Tap it and talk while you read and scroll any view. **Since Leg 8 (2026-11-24) the big button
 starts, pauses and resumes:** recording it shows **⏸** (a tap sends the chunk so far and pauses, the microphone held),
-paused **▶** (a tap resumes); it has no press and hold (a long press is a tap). **One button beside the box, by the
+paused **▶** with **PAUSED** under it on dark red (a tap resumes: the recording is still open, so it never looks stopped);
+it has no press and hold (a long press is a tap). **One button beside the box, by the
 state** (Leg 4), as wide as 🎙 in the box's reserved column: ⌨ with nothing recording; **⏎** while recording (**each tap
 sends a chunk**, all since the last one, and keeps recording; the time since the last chunk shows under it); **📤** while
-paused: a tap is **Finish and send** (the last chunk goes in like the others, then Send, once every chunk is in and
+paused (its caption says *hold: finish*): a tap is **Finish and send** (the last chunk goes in like the others, then Send, once every chunk is in and
 refined); **press and hold** it for **Finish and send**, **Finish** (nothing sent: the only stop without a Send) or
 **Cancel** (still paused); the hold's own lift never chooses an item. **While a Send waits** (🎙's last chunks, then the
 final structure pass, or Send pressed while a pass runs), **✕ Cancel send** takes that place beside the box: nothing is
@@ -6056,7 +6057,10 @@ may wait at once, and a Send that finds another Send's POST still open waits for
 live recording writes into the draft in the box:** ＋, a pill's tap, a delete or Restore while it records or is paused
 moves it at a chunk boundary (`dictation.js` `follow`, called from `m.js` `showActiveDraft`): what was said before lands
 in the draft it was said into, which then takes a plain Finish (its final structure pass, nothing sent), and the same
-recording goes on into the box's draft in the same state, so 📤 sends the box's draft. Only a pill whose finish will
+recording goes on into the box's draft in the same state, so 📤 sends the box's draft. The recorder also re-reads the box
+at every chunk boundary it makes itself (`toBox`: ▶, ⏎, ⏸, a finish), and `showActiveDraft` moves it before any
+painting, so a box move whose `follow` was lost (Dan's phone, 12-03 07:40: paused, ＋, ▶, and every later word stayed in
+pill 1) costs at most the words in flight at that moment (`--suite phone-dictation-taps`). Only a pill whose finish will
 still send (or whose Send waits at the gate) is frozen for 🎙 and for a recording following the box (`sendingOn`); a
 plain finish still draining no longer refuses a recording. Dan's report of text landing in the old pill after ＋
 (Manager-Session-355) is `--suite phone-pills`.

@@ -784,6 +784,37 @@ test('paused, ＋ then ▶: the recording resumes into the box\'s draft; a secon
   assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1', 'b1', 'd1']);
 });
 
+test('Leg 3 · a box move whose follow() never came: the recording goes to the box\'s draft at its next chunk boundary (▶, ⏎, a finish); a move follow() already heard is never overridden', async () => {
+  // Dan's phone, 12-03 07:40 EST: paused in pill 1, ＋, ▶, words: they all went to pill 1 (the move never reached it).
+  const r = rig({ deliverMs: 100 });
+  r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });
+  r.talk(16000); await r.tap();                       // ⏸: "testing" goes to a1
+  r.draft = 'b1';                                     // ＋, and no follow() reaches the recorder
+  await r.tap();                                      // ▶
+  assert.equal(r.recorder.target(), 'b1', 'at ▶ the recording re-reads the box');
+  r.talk(16000); await r.tap(); await r.advance(1000); // ⏸
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1'], 'what was said after ＋ is in the box\'s draft');
+  assert.deepEqual(r.log.finished, ['a1'], 'pill 1 keeps its words and takes its plain Finish');
+  await r.tap(); r.talk(16000);                       // ▶, speaking
+  r.draft = 'c1';                                     // the box moves mid-chunk, again with no follow()
+  await r.side(); await r.advance(1000);              // ⏎
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1', 'c1'], 'the chunk in flight goes to the box at ⏎');
+  r.talk(16000); r.draft = 'd1'; await r.tap(); await r.side(); await r.advance(2500);  // a move, ⏸, 📤
+  assert.deepEqual(r.log.delivers.map(d => d.id), ['a1', 'b1', 'c1', 'd1'], 'at ⏸ the chunk goes to the box');
+  assert.deepEqual(r.log.sends.map(s => s.id), ['d1'], '📤 sends the pill in the box');
+  // A move follow() heard and refused (a pill whose Send still waits) stays refused at the next chunk: the recording
+  // keeps writing where it told Dan it writes, even after that Send is cancelled.
+  const q = rig({ deliverMs: 300 });
+  q.draft = 'a1'; await q.tap(); q.node().say({ rate: 16000 });
+  q.talk(16000); await q.stop(); await settle();      // a1: Finish and send, its last chunk on its way
+  q.busy = id => q.recorder.sendingOn(id);
+  q.draft = 'b1'; await q.tap();                      // ＋'s fresh pill records
+  q.draft = 'a1'; assert.equal(await q.recorder.follow(), 'busy');
+  q.recorder.cancelSend('a1');                        // ✕: a1 no longer sends
+  q.talk(16000); await q.tap(); await q.advance(2500); // ⏸
+  assert.deepEqual(q.log.delivers.map(d => d.id), ['a1', 'b1'], 'b1\'s words stay in b1');
+});
+
 test('a live recording never follows onto a pill whose finish will still send; a plain finish does not freeze a pill', async () => {
   const r = rig({ deliverMs: 300 });
   r.draft = 'a1'; await r.tap(); r.node().say({ rate: 16000 });

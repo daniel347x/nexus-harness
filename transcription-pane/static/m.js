@@ -506,24 +506,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowActiveDraft,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one owner of the box showing the active draft (after a switch, ＋, a delete, Restore, a sent draft, an Undo Refine or another tab's change). A live 🎙 recording follows the box from here (dictation.js follow): what was said before lands in the draft it was said into, the rest in the box's draft; a pill whose finish will still send stays frozen and the recording stays where it is, saying so.,
+  //   comment=The one owner of the box showing the active draft (after a switch, ＋, a delete, Restore, a sent draft, an Undo Refine or another tab's change). A live 🎙 recording follows the box from here (dictation.js follow), first, before any painting, so no painter's failure can keep the next words out of the box's draft (the recorder also re-reads the box at every chunk boundary, toBox): what was said before lands in the draft it was said into, the rest in the box's draft; a pill whose finish will still send stays frozen and the recording stays where it is, saying so.,
   // ]
   function showActiveDraft() {
     if (!drafts) return;
-    const d=drafts.active(), box=$('draft');
-    if (shownDraft !== d.id || box.value !== d.text) {
+    const d=drafts.active(), box=$('draft'), moved=shownDraft !== d.id || box.value !== d.text;
+    if (moved) {
       box.value=d.text; box.classList.remove('m-refined'); box.setSelectionRange(d.text.length,d.text.length); box.scrollTop=box.scrollHeight;
       shownDraft=d.id; state.draftRevision++;
       try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
-      fitDraft();
     }
-    syncRefine();
     const following=dictation?.follow?.();
     if (following) void following.then(result=>{
       if (result !== 'busy' || !drafts) return;
       const at=dictation.target();
       notice('🎙 Still recording into the '+drafts.nameOf(at)+' draft: the one in the box is finishing its Send. Tap the '+drafts.nameOf(at)+' pill to see the words.',false);
     });
+    if (moved) fitDraft();
+    syncRefine();
   }
   // The box wears the active draft's colour, flashing while that draft refines; Last original is that draft's.
   function paintDraftBox() {

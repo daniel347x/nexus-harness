@@ -1,0 +1,234 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone dictation through Dan's own taps (2026-12-03, Leg 3): plain dictation lands in the box; paused, ＋, ▶ lands in the new pill</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// The real /m page (m.html, m.js, drafts.js, dictation.js …) with inert transport and fake browser audio, one fresh boot
+// per scenario, driven ONLY through the controls Dan touches, each tap as the phone sends it (pointerdown, pointerup,
+// then click, pointerType touch), never by calling recorder functions. Dan's follow-up [ap:5O7NX8] (12-03 ~07:50 EST):
+// in pill 1, 🎙, say "testing", tap it again (▶: paused); wait a few seconds; ＋ (a new empty pill 2 in the box); tap ▶,
+// speak, tap ⏸: no text lands in pill 2's box. And ~07:58: "I did a bunch of transcription. Nothing entered the text box."
+(async()=>{
+  const checks=[],steps=[],check=(name,ok,info)=>{checks.push({name,passed:!!ok,info});if(!ok)throw Error(name+(info?' · '+JSON.stringify(info):''));};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,tries=800)=>{for(let i=0;i<tries;i++){if(fn())return;await sleep(25);}throw Error(what+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const run=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+' · '+String(e.stack||e.message),passed:false});}};
+  try {
+    const base=new URL('../static/',location.href),read=async n=>(n==='sessions.js'||n==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(n,base))).text();
+    const [html,css,toastCss,draftsCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','dictation-flow.js',
+      'conversation-reader.js','m.js'].map(read));
+    const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
+    if (contextService) scripts[5] += '\n' + contextService;
+    const app=scripts.at(-1);
+    const fixture=window.fx={errors:[]};
+    const uuid='11111111-1111-4111-8111-111111111111';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target',sessionRef:'session',
+      scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-356',createdAt:'2026-12-03T10:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // Real-ish latencies: Scribe ~1 s, a chunk's Refine ~2 s, the structure pass ~1.5 s (Dan's trace: Refine 2.5-4.7 s).
+    const DICT_MS=600,REFINE_MS=1500,STRUCT_MS=1200,SEND_MS=200;
+    const mock=`
+      const fixture=parent.fx;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture-not-a-key'],...(fixture.seed||[])]);
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      fixture.storage=store;
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      const track={stopped:false,muted:false,readyState:'live',stop(){this.stopped=true;this.readyState='ended';},addEventListener(){}};
+      Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}});
+      class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}};}
+        resume(){return Promise.resolve();} close(){this.state='closed';return Promise.resolve();}
+        createMediaStreamSource(s){return {stream:s,connect(){},disconnect(){}};}
+        createGain(){return {gain:{value:1},connect(){},disconnect(){}};}}
+      class Worklet{constructor(){this.port={postMessage:msg=>{ if(msg==='flush') queueMicrotask(()=>this.port.onmessage?.({data:'done'})); },onmessage:null};
+        window.__dictNode=this;} connect(){} disconnect(){}}
+      globalThis.AudioContext=Context; globalThis.webkitAudioContext=Context; globalThis.AudioWorkletNode=Worklet;
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),manager=${JSON.stringify(manager)};
+      fixture.sends=[];fixture.chunks=[];fixture.refine=[];let refineCalls=0;
+      const later=(data,ms)=>new Promise(res=>setTimeout(()=>res(new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}})),ms));
+      window.fetch=async(url,options={})=>{
+        url=String(url);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        const body=options.body&&typeof options.body==='string'?JSON.parse(options.body):null;
+        if(url.startsWith('https://openrouter.ai/')){
+          refineCalls++;
+          const raw=String(options.body||''),structure=/STRUCTURE MODE/.test(raw);
+          const which=/raw chunk (\\d+) words/.exec(raw);
+          fixture.refine.push({structure,at:Math.round(performance.now())});
+          if(structure)return later({choices:[{finish_reason:'stop',message:{content:'[]'}}]},${STRUCT_MS});
+          return later({choices:[{finish_reason:'stop',message:{content:'Refined '+(which?'chunk '+which[1]:'answer '+refineCalls)+' prose.'}}]},${REFINE_MS});
+        }
+        if(u.pathname==='/api/dictation'){
+          const n=fixture.chunks.length+1;
+          fixture.chunks.push(n);
+          return later({text:'raw chunk '+n+' words',seconds:1},${DICT_MS});
+        }
+        if(u.pathname==='/api/claude/sessions')return later(env({sessions:[manager],hasMore:false,status:'complete'}),0);
+        if(u.pathname==='/api/claude/state')return later(env({...manager,liveState:{native_session_state:'idle',primary_turn_open:false,
+          settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied'}}),0);
+        if(u.pathname==='/api/claude/target')return later(env({targetInfo:manager,status:'complete',events:[],diagnostics:[],branches:[]}),0);
+        if(u.pathname==='/api/claude/context'){const text='[USER] Earlier fixture words.';
+          return later(env({status:'stored',source:'host',targetRef:manager.targetRef,sessionRef:manager.sessionRef,
+          executionId:manager.executionId,generation:manager.generation,targetRevision:+(q.targetRevision||1),scope:'main',
+          historyMode:q.historyMode||'whole',text,bytes:new TextEncoder().encode(text).length,historyBoundaries:[],
+          leafRef:'leaf-1',fileEpoch:'epoch',contextIdentity:'identity-1',leafUuid:null}),0);}
+        if(u.pathname==='/api/claude/events')return later(env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
+          targetInfo:{source:'host',role:'Manager',uuid:manager.uuid,executionId:manager.executionId,generation:manager.generation,scope:'main',
+            leafRef:'leaf-1',fileEpoch:'epoch',contextIdentity:'identity-1'}}),0);
+        if(u.pathname==='/api/claude/receipt')return later(env({receipt:null}),0);
+        if(u.pathname==='/api/claude/control-receipt')return later(env({controlReceipt:null}),0);
+        if(u.pathname==='/api/claude/send'){
+          const rec={execution_id:manager.executionId,generation:1,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'accepted'};
+          fixture.sends.push({at:Math.round(performance.now()),submitted:body.submitted});
+          return later(env({...manager,receipt:rec}),${SEND_MS});
+        }
+        if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        if(u.pathname==='/api/pane-activity')return new Response('{}');
+        throw Error('No real transport permitted: '+url);
+      };
+    `;
+    const frame=document.getElementById('phone');
+    async function boot({width='430px',seed=[]}={}){
+      fixture.api=null;fixture.sends=[];fixture.chunks=[];fixture.refine=[];fixture.seed=seed;fixture.errors=[];
+      frame.style.width=width;
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+draftsCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;
+      await until(()=>el('managers').children.length,'Managers');el('managers').children[0].click();
+      await sleep(150);
+      fixture.asked=[];fixture.answer=true;w.confirm=msg=>{fixture.asked.push(String(msg));return fixture.answer;};
+      return {w,d,el,api};
+    }
+    // One tap as iOS sends it: pointerdown, pointerup (touch, same place), then the click; hold=ms keeps the finger down.
+    let pid=10;
+    async function tap(p,node,{hold=60}={}){
+      if(!node)throw Error('nothing to tap');
+      const r=node.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,id=++pid,W=p.w;
+      const ev=(type)=>new W.PointerEvent(type,{bubbles:true,cancelable:true,composed:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:x,clientY:y,button:0,buttons:type==='pointerup'?0:1});
+      node.dispatchEvent(ev('pointerdown'));
+      await sleep(hold);
+      node.dispatchEvent(ev('pointerup'));
+      node.dispatchEvent(new W.MouseEvent('click',{bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,detail:1}));
+      await sleep(40);
+    }
+    const say=(w,n=9000)=>{const node=w.__dictNode;if(!node)throw Error('no worklet node');
+      const data=new w.Int16Array(n);for(let i=0;i<n;i++)data[i]=((i*7919)%55)-27;
+      node.port.onmessage({data});};
+    const speak=async(p,n=3)=>{for(let i=0;i<n;i++){say(p.w);await sleep(30);}};
+    const chip=(d,id)=>[...d.querySelectorAll('#m-drafts .dr-pill .dr-chip')].find(c=>c.dataset.id===id);
+    const mic=p=>p.el('mic'),beside=p=>p.el('mic-pause'),plus=p=>p.d.querySelector('#m-drafts .dr-add');
+    const face=p=>mic(p).dataset.state;
+    const box=p=>p.el('draft').value;
+    const diag=p=>{ try { return (p.api.dictationDiagnostics?.()||[]).slice(-12); } catch(_) { return null; } };
+
+    await run('A',async()=>{ // plain dictation into one pill: record, speak, pause; resume, speak, ⏎; pause, 📤; then record again
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','A records');
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','A paused');
+      await until(()=>box(p).includes('Refined chunk 1'),'chunk 1 lands in the box');
+      check('A · a paused chunk lands in the box',box(p)==='Refined chunk 1 prose.',box(p));
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','A resumes');
+      await speak(p); await tap(p,beside(p)); await sleep(50);        // ⏎: a chunk, still recording
+      await until(()=>box(p).includes('Refined chunk 2'),'chunk 2 lands in the box');
+      check('A · a ⏎ chunk lands in the box',box(p)==='Refined chunk 1 prose.\n\nRefined chunk 2 prose.',box(p));
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','A paused again');
+      await tap(p,beside(p));                                           // 📤 Finish and send
+      await until(()=>fixture.sends.length===1,'A sends',1200);
+      check('A · 📤 sends the box\'s words',/Refined chunk 3 prose\.$/.test(fixture.sends[0].submitted),fixture.sends[0].submitted);
+      await until(()=>box(p)==='','the box clears after the receipt',400);
+      await sleep(3000);
+      const B=api.drafts().activeId();
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','the next turn records');
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','the next turn pauses');
+      await until(()=>box(p).includes('Refined chunk 4'),'the next turn\'s chunk lands in the box',600).catch(e=>{steps.push({A:'after send',box:box(p),active:api.drafts().activeId(),B,diag:diag(p)});throw e;});
+      check('A · after a Send the next recording lands in the box',box(p)==='Refined chunk 4 prose.',box(p));
+      check('A · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('B',async()=>{ // Dan's sequence: pill 1, 🎙, "testing", ⏸ (▶ shows), wait, ＋, ▶, speak, ⏸
+      const p=await boot(),{w,d,el,api}=p;
+      const A=api.drafts().activeId();
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','pill 1 records');
+      await speak(p,2); await tap(p,mic(p)); await until(()=>face(p)==='paused','paused: ▶ shows');
+      check('B · paused shows ▶',mic(p).textContent==='▶',mic(p).textContent);
+      await sleep(4000);                                                // "a few seconds"
+      check('B · "testing" landed in pill 1',box(p)==='Refined chunk 1 prose.',box(p));
+      await tap(p,plus(p)); await sleep(150);
+      const B=api.drafts().activeId();
+      check('B · ＋ put a new empty pill in the box',B!==A&&box(p)==='',{A,B,box:box(p)});
+      check('B · still paused after ＋',face(p)==='paused',face(p));
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','▶ resumes');
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','⏸ pauses');
+      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 2')||api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands somewhere',600)
+        .catch(e=>{steps.push({B:'nowhere',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p),active:api.drafts().activeId(),diag:diag(p)});throw e;});
+      steps.push({B:'landed',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p)});
+      check('B · what Dan said after ＋ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&api.drafts().get(B)?.text==='Refined chunk 2 prose.',{box:box(p),b:api.drafts().get(B)?.text});
+      check('B · pill 1 keeps "testing" alone',api.drafts().get(A)?.text==='Refined chunk 1 prose.',api.drafts().get(A)?.text);
+      await tap(p,chip(d,A)); await sleep(150);
+      check('B · a tap back on pill 1 shows it',api.drafts().activeId()===A&&box(p)==='Refined chunk 1 prose.',{active:api.drafts().activeId(),box:box(p)});
+      check('B · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+
+    await run('C',async()=>{ // the same sequence when the box's move never reaches the recorder (a painter throws during ＋)
+      // Dan's phone, 12-03 07:39-07:45: his 📤 at 07:45:24 sent ONE message holding every chunk from "testing" (07:39:48)
+      // through 07:45:12, including the 07:40:45 chunk he spoke after ＋ and ▶: the recording never left pill 1. A fresh
+      // headless page moves it (B), so the move was lost on the phone. Here it is lost the way the page can lose it: a
+      // painter in showActiveDraft's path (renderOlder → opcReply.refreshDestination) throws while ＋ is handled.
+      const p=await boot(),{w,d,el,api}=p;
+      const fault={on:false};
+      w.opcReply={refreshDestination(){ if(fault.on) throw new Error('fixture painter fault'); },waiting(){ return false; }};
+      const A=api.drafts().activeId();
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','pill 1 records');
+      await speak(p,2); await tap(p,mic(p)); await until(()=>face(p)==='paused','paused');
+      await sleep(4000);
+      check('C · "testing" landed in pill 1',box(p)==='Refined chunk 1 prose.',box(p));
+      { // ＋, as the phone sends it, with the painter failing only while it is handled
+        const node=plus(p),r=node.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,id=++pid;
+        const ev=type=>new w.PointerEvent(type,{bubbles:true,cancelable:true,composed:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:x,clientY:y,button:0});
+        node.dispatchEvent(ev('pointerdown')); node.dispatchEvent(ev('pointerup'));
+        fault.on=true; node.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,detail:1})); fault.on=false;
+      }
+      await sleep(150);
+      const B=api.drafts().activeId();
+      check('C · ＋ put a new empty pill in the box',B!==A&&box(p)==='',{A,B,box:box(p)});
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','▶ resumes');
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','⏸ pauses');
+      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 2')||api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands somewhere',600);
+      steps.push({C:'landed',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p)});
+      check('C · what Dan said after ＋ and ▶ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&api.drafts().get(B)?.text==='Refined chunk 2 prose.',{box:box(p),b:api.drafts().get(B)?.text,a:api.drafts().get(A)?.text});
+      check('C · pill 1 keeps "testing" alone',api.drafts().get(A)?.text==='Refined chunk 1 prose.',api.drafts().get(A)?.text);
+      await tap(p,beside(p));                                           // 📤 Finish and send: the box's pill only
+      await until(()=>fixture.sends.length===1,'pill 2 sends',1200);
+      check('C · 📤 sends the pill in the box, not pill 1',fixture.sends[0].submitted==='Refined chunk 2 prose.',fixture.sends[0].submitted);
+      check('C · no page errors but the injected fault',fixture.errors.every(e=>/fixture painter fault/.test(e)),fixture.errors);
+    });
+
+    await run('D',async()=>{ // the honest paused face, and the stop Dan's 11-24 design gives: hold 📤 → Finish, nothing sent
+      const p=await boot(),{w,d,el,api}=p;
+      await tap(p,mic(p)); await until(()=>face(p)==='recording','records');
+      await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','paused');
+      const css=w.getComputedStyle(mic(p),'::before').content,hint=w.getComputedStyle(beside(p),'::after').content;
+      check('D · paused, the big button says PAUSED under ▶',mic(p).textContent==='▶'&&/PAUSED/.test(css),{face:mic(p).textContent,css});
+      check('D · paused, 📤 says a hold finishes',beside(p).textContent==='📤'&&/hold: finish/.test(hint)&&!beside(p).hidden,{text:beside(p).textContent,hint});
+      await until(()=>box(p).includes('Refined chunk 1'),'the chunk lands');
+      await tap(p,beside(p),{hold:700});                               // press and hold 📤
+      check('D · a hold on 📤 opens the finish menu',!el('mic-menu').hidden);
+      await sleep(500);                                                // past the lift's ghost-click guard
+      await tap(p,el('mic-finish'));                                   // Finish: nothing sent
+      await until(()=>face(p)==='idle','the recording ends',600);
+      await sleep(2500);
+      check('D · Finish ended the recording and sent nothing',face(p)==='idle'&&fixture.sends.length===0&&box(p)==='Refined chunk 1 prose.',{face:face(p),sends:fixture.sends.length,box:box(p)});
+      check('D · no page errors',fixture.errors.length===0,fixture.errors);
+    });
+  }catch(e){checks.push({name:String(e.stack||e.message),passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,1);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

@@ -194,6 +194,10 @@ VIRTUAL_MS['phone-first-dictated-send'] = 60000
 # the row never slides under a finger, the Send line clears with its wait, an old finished record reads as history.
 SUITES += ('phone-pills',)
 VIRTUAL_MS['phone-pills'] = 150000
+# Leg 3 (Dan's follow-up, 12-03 ~07:50 EST): the same page driven only by the taps Dan makes, each as the phone sends it
+# (pointerdown, pointerup, click; touch): plain dictation lands in the box; paused, ＋, ▶ lands in the new pill.
+SUITES += ('phone-dictation-taps',)
+VIRTUAL_MS['phone-dictation-taps'] = 150000
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
