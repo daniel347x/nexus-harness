@@ -206,7 +206,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded), else send a composed batch: offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now, and an urgent batch's at-once copy goes before the Desk runs; a refusal, the primary's turn in progress, is tried again 30 s later), else finish an urgent batch's offer that follows its copy, else read each sent batch's reply once without waiting (ask once when it has no answer line and an item is still the primary's), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded; then the day's log page published — a refused publish raises, so the heartbeat says it, never swallowed), else send a composed batch: offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now, and an urgent batch's at-once copy goes before the Desk runs; a refusal, the primary's turn in progress, is tried again 30 s later), else finish an urgent batch's offer that follows its copy, else read each sent batch's reply once without waiting (ask once when it has no answer line and an item is still the primary's), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -713,10 +713,9 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
                            "due_at": now + every}
     for n in noted:
         log("noted", batch=batch["id"], n=n)
-    try:
-        (publisher or _publish)()
-    except Exception:  # noqa: BLE001 — the Workflowy copy of the log is best effort
-        pass
+    # A refused or failed publish raises here: Seats' step report — the keeper's heartbeat, which `oc.sh engine
+    # status` prints — carries it, never swallowed; log.jsonl stays the record.
+    (publisher or _publish)()
     unconfirmed = sum(1 for e in sent if e.get("sent") == "unknown")
     debt = sum(1 for e in sent if e.get("record_debt"))
     return (f"{batch['id']} settled: {len(sent)} sent, {len(noted)} noted, {len(failed)} failed, "

@@ -71,6 +71,7 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -104,6 +105,9 @@ RECEIPT_WAIT = 2 * 3600.0   # a delivery still pending or unreadable this long a
 ROLE = "inbox"                     # the standing role this agent holds (config/standing_roles.toml)
 QUEUE_KEYS = ("items", "batches", "next_item", "next_batch", "findings", "window")   # the role's queue, in the store
 PUBLISHED = "📜 "                   # a findings key `📜 YYYY-MM-DD`: that day's published log pages {page: handle}
+FAILED_EVENTS = ("unanswered", "unsent", "asked-again", "primary-unread", "conductor.gone",
+                 "seat.halted", "seat.gone", "seat.failed", "seat.stalled")   # log lines that name a failure
+DIGEST_FAILURES = 30               # failure lines the day's digest page carries; the rest stay in log.jsonl
 
 from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
 from engine.meta.rules import HUMAN_POINTER as _HUMAN_POINTER  # noqa: E402 — Meta's one pointer rule (R7)
@@ -1583,6 +1587,56 @@ def render_log(events: list[dict]) -> str:
     return "\n".join(out) if out else "(no inbox history yet)"
 
 
+def _failed(e: dict) -> bool:
+    """One event that names a failure: a nonzero exit (a relay or a ruling that failed) or one of FAILED_EVENTS."""
+    return e.get("rc") not in (None, 0) or e.get("event") in FAILED_EVENTS
+
+
+def _fingerprint(path: Path) -> tuple[str | None, int]:
+    """A file's sha256 hex digest and its size, streamed in chunks (log.jsonl is only ever appended to)."""
+    try:
+        summed, size = hashlib.sha256(), 0
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                summed.update(chunk)
+                size += len(chunk)
+        return summed.hexdigest(), size
+    except OSError:
+        return None, 0
+
+
+# @beacon[
+#   id=oc-inbox-agent@render_digest,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_event's lines, capped at DIGEST_FAILURES), the open items now, and log.jsonl's path, sha256 fingerprint, size and last event. The full history stays on disk; `oc.sh inbox_agent log` reads it whole.,
+# ]
+def render_digest(day: str, events: list[dict], *, state_dir=None, open_now: int | None = None) -> str:
+    """What [ap:LIXS1L] keeps of a day's log: what was learned from it (counts, and every failure by name), plus the
+    path and fingerprint of the log.jsonl the full history stays in. The whole day remains one
+    ``oc.sh inbox_agent log`` away; ``--batch B0141`` prints one batch whole."""
+    counts: dict[str, int] = {}
+    for e in events:
+        kind = str(e.get("event") or "?")
+        counts[kind] = counts.get(kind, 0) + 1
+    what = " · ".join(f"{kind} {n}" for kind, n in counts.items()) or "no events yet"
+    lines = [f"## {day} (UTC) · {len(events)} event{'' if len(events) == 1 else 's'}", "", what, ""]
+    failures = [line for line in ((render_journal(e) if e.get("journal") else None) or render_event(e)
+                                  for e in events if _failed(e)) if line]
+    lines.append(f"Failures ({len(failures)}):" if failures else "Failures: none.")
+    lines += [f"- {line}" for line in failures[:DIGEST_FAILURES]]
+    if len(failures) > DIGEST_FAILURES:
+        lines.append(f"- …and {len(failures) - DIGEST_FAILURES} more, in the log")
+    if open_now is not None:
+        lines += ["", f"Open items now: {open_now} (`oc.sh inbox_agent queue` lists them)."]
+    path = _dir(state_dir) / "log.jsonl"
+    sha, size = _fingerprint(path)
+    lines += ["", f"log.jsonl: {path}",
+              (f"sha256 {sha} · {size:,} bytes" if sha else "(no log.jsonl yet: this day lives in the journal alone)")
+              + (f" · last event {hhmm(events[-1]['at'])} UTC" if events else "")]
+    return "\n".join(lines)
+
+
 def render_batch(batch_id: str, *, state_dir=None) -> str:
     """One batch whole, from the store (its row, while housekeeping keeps it) and log.jsonl (its events, kept for
     good): its text, when it was composed, sent (to whom) and answered, the reply's lines and every relay."""
@@ -1613,43 +1667,51 @@ def render_batch(batch_id: str, *, state_dir=None) -> str:
 #   id=oc-inbox-agent@publish,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Copies one day's inbox history into Workflowy as `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View with no App change. Best effort: log.jsonl stays the record.,
+#   comment=Publishes the day's inbox log page in Workflowy as an authored digest (render_digest: counts, every failure by name, log.jsonl's path and fingerprint) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The full history stays on disk. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: log.jsonl stays the record.,
 # ]
-def publish(day: str | None = None, *, state_dir=None) -> str | None:
+def publish(day: str | None = None, *, state_dir=None) -> str:
     state = load(state_dir)
     holder = seats().holder(ROLE)
     page = holder.page if holder else None
     if not page:
-        return None
+        raise RuntimeError("not published: the inbox has no session page to publish under; log.jsonl stays the record")
     day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
     events = [e for e in read_log(state_dir, since=start) if (e.get("at") or 0) < start + 86400]
-    body = (f"*Written by `oc.sh inbox_agent log --publish` from log.jsonl after each batch; "
-            f"`oc.sh inbox_agent log` reads the same.*\n\n{render_log(events)}\n")
+    body = ("*Written by `oc.sh inbox_agent log --publish` after each batch: the day's digest — what came in, what "
+            "went out, what failed. The full history stays in log.jsonl (path and fingerprint below); "
+            "`oc.sh inbox_agent log` reads it whole.*\n\n"
+            + render_digest(day, events, state_dir=state_dir, open_now=len(open_items(state))) + "\n")
     from oc_common import Workflowy, note_json, find_yaml_key
 
-    async def write() -> str | None:
+    async def write() -> tuple[str | None, str | None]:
         handle = (((state.get("findings") or {}).get(PUBLISHED + day) or {}).get("pages") or {}).get(page)
+        why = None
         async with Workflowy() as wf:
             if handle:
                 reply_text = await wf.call("node", "edit", {"node_handle": handle, "note": body, "diff": "none"})
                 j = note_json(reply_text)
                 if not (j and j.get("success") is False):
-                    return handle
+                    return handle, None
+                why = " ".join(str(j.get("error") or j.get("message") or "the edit was refused").split())[:200]
             reply_text = await wf.call("anchor", "point.capture", {"parent_handle": page, "name": f"📜 Inbox log · {day}",
                                                                   "content": body, "ap_id": "auto"})
             j = note_json(reply_text)
             found = (find_yaml_key(j, "uuid") or find_yaml_key(j, "node_id") or find_yaml_key(j, "ap_id")) if j else None
             if isinstance(found, str) and re.fullmatch(r"[A-Z0-9]{4,8}", found):
                 found = f"[ap:{found}]"
-            return found if isinstance(found, str) else None
+            if not (isinstance(found, str) and found):
+                why = why or " ".join(str((j or {}).get("error") or "the capture returned no page").split())[:200]
+                found = None
+            return found, why
 
-    handle = asyncio.run(asyncio.wait_for(write(), 60))
-    if handle:   # the day's page, remembered as the role's once-per-key memory (pruned with the findings)
-        with transaction(state_dir) as st:
-            seen = st.setdefault("findings", {}).setdefault(PUBLISHED + day, {"at": time.time(), "state": "published",
-                                                                             "pages": {}})
-            seen.setdefault("pages", {})[page] = handle
+    handle, why = asyncio.run(asyncio.wait_for(write(), 60))
+    if not handle:   # a refused or failed publish is never swallowed: the heartbeat carries it (batch._settle)
+        raise RuntimeError(f"not published: {why or 'Workflowy refused'}; log.jsonl stays the record")
+    with transaction(state_dir) as st:   # the day's page, remembered as the role's once-per-key memory (pruned with the findings)
+        seen = st.setdefault("findings", {}).setdefault(PUBLISHED + day, {"at": time.time(), "state": "published",
+                                                                         "pages": {}})
+        seen.setdefault("pages", {})[page] = handle
     return handle
 
 
@@ -1794,7 +1856,8 @@ def main(argv=None) -> int:
     logs = verbs.add_parser("log", help="the history: in, held, settled, answered, ruled, batched, relayed")
     logs.add_argument("--since", default="24h", help="how far back (default 24h; 0 = everything)")
     logs.add_argument("--json", action="store_true")
-    logs.add_argument("--publish", action="store_true", help="also copy today's history into Workflowy")
+    logs.add_argument("--publish", action="store_true",
+                      help="also publish today's digest page into Workflowy (a refusal is printed and exits 2)")
     logs.add_argument("--batch", help="print one batch whole (B0141): its text, sent, answered, its relays")
     verbs.add_parser("queue", help="the open items: what the next batch carries")
     args = parser.parse_args(argv)
@@ -1893,8 +1956,7 @@ def main(argv=None) -> int:
             events = read_log(since=since)
             print(json.dumps(events, indent=1, ensure_ascii=False) if args.json else render_log(events))
             if args.publish:
-                handle = publish()
-                print(f"published: {handle}" if handle else "not published (no inbox page, or Workflowy refused)")
+                print(f"published: {publish()}")   # a refusal raises: the handler below prints it and exits 2
             return 0
         state = load()
         items = open_items(state)
