@@ -101,8 +101,18 @@ def test_a_dry_run_prints_what_it_would_look_at_and_starts_writes_and_sends_noth
                   "the files agree with the databases", "Git:", "archive_schedule --status", "Sizes:",
                   "You may fix documentation, never a script", "This is the first daily pass.",
                   "Dry run: nothing started, nothing written",
-                  "the keeper passing (pass 7 at 07:59 UTC); jobs 20 ok · 1 failing",
+                  f"the keeper passing (pass 7 at 07:59 UTC); jobs {len(oc_engine.JOBS) - 1} ok · 1 failing",
                   "   - oc-export: failing · every run since 07:00 UTC has failed"):
+        assert words in shown
+    # The six with no systemd unit, each named with the status command it already has ([ap:ZHTJD0]'s follow-up).
+    for words in ("3. The six with no systemd unit: the minute check sees only whether each answers",
+                  "OpenCode: ~/.opencode/bin/opencode service status.",
+                  f"The payload proxy: bash {oc_engine.REPO / 'proxy' / 'oc_payload_proxy.sh'} status.",
+                  f"The Manager App: bash {oc_engine.REPO / 'transcription-pane' / 'start.sh'} status.",
+                  f"The Claude host: printf '{{}}' | bash {oc_engine.HERE / 'claude_host.sh'} call health.",
+                  "The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for oc-tripwire-e, wsl-backup-watchdog "
+                  "and agent-ecosystem-start-after-reboot (the sign-in task: Ready means switched on",
+                  "The NEXUS daemon: the Workflowy tools' system.ping and system.broker.status"):
         assert words in shown
     assert not oc_engine.daily_dir().exists()                         # no run folder, no lock, no record
     assert {p.name for p in oc_engine.daily_dir().parent.iterdir()} == before
