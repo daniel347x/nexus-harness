@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 
 MB = 1_000_000
 KIB = 1024
-NODE_STEP = 256 * KIB
+NODE_STEP = 100 * KIB  # Dan's 2026-12-02 ruling: an alert line, never a write limit.
 DOCUMENT_STEP = 2 * MB
 PROGRAM_STEP = MB
 BUDGET = 50 * MB
@@ -175,7 +175,8 @@ def first_report(current):
     return {**{k: v for k, v in current.items() if k not in ("nodes", "identities", "families", "programs")},
             "budget_bytes": BUDGET, "over_budget_bytes": current["text_bytes"] - BUDGET,
             "budget_multiple": current["text_bytes"] / BUDGET,
-            "nodes_at_least_256_kib": sum(n >= NODE_STEP for n in current["nodes"].values()),
+            "nodes_at_least_100_kib": sum(n >= NODE_STEP for n in current["nodes"].values()),
+            "nodes_at_least_256_kib": sum(n >= 256 * KIB for n in current["nodes"].values()),
             "largest_nodes": big[:10],
             "largest_programs": sorted(current["programs"].values(), key=lambda row: (-row["bytes"], row["id"]))[:10]}
 
@@ -184,7 +185,7 @@ def first_report(current):
 #   id=oc-wfsize@compare,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Compare successive base snapshots using positive additions beside net change and retain named growth sources even below the node threshold. Baseline silently; alert first 256 KiB crossings and later accumulated steps. Known daily inbox logs become a summary unless their size takes another step; gaps never dilute an interval below one-day thresholds.,
+#   comment=Compare successive base snapshots using positive additions beside net change and retain named growth sources even below the node threshold. Baseline silently; alert first 100 KiB crossings and later accumulated steps. Known daily inbox logs become a summary unless their size takes another step; gaps never dilute an interval below one-day thresholds.,
 # ]
 def compare(current, previous, now):
     baseline = previous is None
@@ -223,8 +224,9 @@ def compare(current, previous, now):
             size, before = row["bytes"], old["nodes"].get(key, 0)
             if not delta or size < NODE_STEP:
                 continue
-            reason = ("new node" if key not in old["nodes"] else "first 256 KiB crossing" if before < NODE_STEP
-                      else "another 256 KiB of growth" if size - anchors.get(key, before) >= NODE_STEP else None)
+            reason = ("new node" if key not in old["nodes"] else f"first {NODE_STEP // KIB} KiB crossing" if before < NODE_STEP
+                      else f"another {NODE_STEP // KIB} KiB of growth"
+                      if size - anchors.get(key, before) >= NODE_STEP else None)
             family = current["families"].get(key)
             if family:
                 entry = family_state.get(family, {"announced": False, "bytes": 0})

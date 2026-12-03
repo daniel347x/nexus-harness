@@ -127,6 +127,7 @@ def test_baseline_seeds_existing_large_nodes_without_alerting():
 
 @pytest.mark.parametrize("total,expected", [(size.NODE_STEP - 1, False), (size.NODE_STEP, True)])
 def test_new_node_threshold_is_inclusive(total, expected):
+    assert size.NODE_STEP == 102_400
     _, saved = size.compare(measured(records()), None, NOW)
     report, _ = size.compare(measured(records(node(4, total)), 1), saved, NOW + timedelta(days=1))
     assert any(row["kind"] == "node" for row in report["alerts"]) == expected
@@ -136,7 +137,7 @@ def test_new_node_threshold_is_inclusive(total, expected):
 @pytest.mark.parametrize("extra", [0, 1])
 def test_daily_additions_thresholds_are_strict(which, threshold, extra):
     _, saved = size.compare(measured(records()), None, NOW)
-    # Small nodes prove the subtree/document detectors, independently of 256 KiB.
+    # Small nodes prove the subtree/document detectors, independently of 100 KiB.
     nodes = [node(n + 10, 100_000) for n in range(threshold // 100_000)]
     if extra:
         nodes[0] = node(10, 100_001)
@@ -147,20 +148,20 @@ def test_daily_additions_thresholds_are_strict(which, threshold, extra):
 def test_ledger_small_growth_is_quiet_until_an_accumulated_real_step():
     total = 630_000
     _, saved = size.compare(measured(records(node(4, total))), None, NOW)
-    for day in range(1, 14):
+    for day in range(1, 6):
         report, saved = size.compare(measured(records(node(4, total + 20_000 * day)), day),
                                      saved, NOW + timedelta(days=day))
         assert report["alerts"] == []
-    report, saved = size.compare(measured(records(node(4, total + 280_000)), 14), saved, NOW + timedelta(days=14))
-    assert len(report["alerts"]) == 1 and report["alerts"][0]["reason"] == "another 256 KiB of growth"
-    report, _ = size.compare(measured(records(node(4, total + 280_001)), 15), saved, NOW + timedelta(days=15))
+    report, saved = size.compare(measured(records(node(4, total + 120_000)), 6), saved, NOW + timedelta(days=6))
+    assert len(report["alerts"]) == 1 and report["alerts"][0]["reason"] == "another 100 KiB of growth"
+    report, _ = size.compare(measured(records(node(4, total + 120_001)), 7), saved, NOW + timedelta(days=7))
     assert report["alerts"] == []
 
 
 def test_first_crossing_alerts_then_steady_and_shrinking_pages_stay_quiet():
     _, saved = size.compare(measured(records(node(4, size.NODE_STEP - 1))), None, NOW)
     report, saved = size.compare(measured(records(node(4, size.NODE_STEP)), 1), saved, NOW + timedelta(days=1))
-    assert report["alerts"][0]["reason"] == "first 256 KiB crossing"
+    assert report["alerts"][0]["reason"] == "first 100 KiB crossing"
     report, saved = size.compare(measured(records(node(4, size.NODE_STEP)), 2), saved, NOW + timedelta(days=2))
     assert report["alerts"] == []
     report, _ = size.compare(measured(records(node(4, 100)), 3), saved, NOW + timedelta(days=3))
@@ -199,7 +200,7 @@ def test_other_dated_pages_and_other_inbox_parents_are_not_suppressed():
 
 def test_large_same_day_cut_cannot_cancel_new_and_grown_bytes():
     _, saved = size.compare(measured(records(node(4, 12_000_000))), None, NOW)
-    current = measured(records(*(node(n, 250_000) for n in range(10, 22))), 1)
+    current = measured(records(*(node(n, 100_000) for n in range(10, 40))), 1)
     report, _ = size.compare(current, saved, NOW + timedelta(days=1))
     assert report["added_bytes"] == 3_000_000 and report["net_bytes"] == -9_000_000
     assert report["removed_bytes"] == 12_000_000
@@ -211,12 +212,18 @@ def test_large_same_day_cut_cannot_cancel_new_and_grown_bytes():
 
 def test_document_growth_names_the_unknown_writer_outside_every_program():
     _, saved = size.compare(measured(records()), None, NOW)
-    current = measured(records(*(node(n, 250_000, parent=ROOT) for n in range(10, 22))), 1)
+    current = measured(records(*(node(n, 100_000, parent=ROOT) for n in range(10, 40))), 1)
     report, _ = size.compare(current, saved, NOW + timedelta(days=1))
     assert {row["kind"] for row in report["alerts"]} == {"document"}
     text = size.report_text(report, Path("/synthetic/report.json"))
     assert "Addition source: 0000000a Node 10" in text and "program outside a program" in text
-    assert len(report["growth_sources"]) == 12
+    assert len(report["growth_sources"]) == 30
+
+
+def test_first_report_keeps_both_node_counts_after_the_contract_change():
+    report = size.first_report(measured(records(node(10, 102_399), node(11, 102_400),
+                                                node(12, 262_144), node(13, 400_000))))
+    assert report["nodes_at_least_100_kib"] == 3 and report["nodes_at_least_256_kib"] == 2
 
 
 def test_same_snapshot_is_unknown_growth_not_zero():

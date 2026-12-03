@@ -1621,10 +1621,10 @@ programs; it never changes the live baseline or sends a notice.
 
 The sentinel reports positive additions beside net change, so a large cut cannot cancel a new dump. Additions
 over 2 MB for the document or 1 MB for a program trigger a notice; MB means 1,000,000 bytes. New nodes and first
-crossings at 256 KiB trigger once; existing large nodes need another accumulated 256 KiB since their baseline or
+crossings at 100 KiB (102,400 bytes) trigger once; existing large nodes need another accumulated 100 KiB since their baseline or
 last alert, so a steady page or a slowly growing ledger stays quiet between real growth steps. KiB means 1,024
 bytes. After the first new daily `📜 Inbox log · DATE` page is named, the same parent's later logs appear as a
-summary, not fresh node alerts, unless one is another 256 KiB larger. They still count in document and program
+summary, not fresh node alerts, unless one is another 100 KiB larger. They still count in document and program
 additions. An unchanged snapshot says **no new snapshot since TIME**, never zero growth. A gap compares the
 whole interval with the one-day thresholds, without averaging away a dump, and says that its peak day is unknown.
 
