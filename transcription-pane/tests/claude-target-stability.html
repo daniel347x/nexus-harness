@@ -19,11 +19,16 @@
     window.inert={errors:[],requests:[],target:env({targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       uuid,leafUuid:null,source:'host',scope:'main',title:'Fixture Manager',executionId:'cc-'+uuid,generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}})};
     inert.row=()=>({...inert.target,state:'ready',scopes:[{label:'main',scopeRef:inert.target.scopeRef}]});
+    // E50 fixture ordering only: the real target validation GET may complete only after this fixture has seen
+    // both pages' actual discovery presences, so the duplicate-pane warning's ACK is not raced away. Product
+    // delivery is unchanged; this gate is released by the case below, never by a product wait.
+    inert.targetGate=new Promise(resolve=>{inert.releaseTarget=resolve;});
     inert.transport=async url=>{
       inert.requests.push(String(url));const t=inert.target;
       if(String(url).startsWith('/api/claude/sessions'))return new Response(JSON.stringify(env({sessions:[inert.row()],diagnostics:[],hasMore:false})));
       if(String(url)==='/api/pins')return new Response(JSON.stringify({schemaVersion:1,pins:{}}));
-      if(/^\/api\/claude\/(events|target)\?/.test(String(url)))return new Response(JSON.stringify(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[],deltaCursor:ref('D'),change:'snapshot',hasMore:false})));
+      if(/^\/api\/claude\/target\?/.test(String(url))){await inert.targetGate;return new Response(JSON.stringify(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[],deltaCursor:ref('D'),change:'snapshot',hasMore:false})));}
+      if(/^\/api\/claude\/events\?/.test(String(url)))return new Response(JSON.stringify(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[],deltaCursor:ref('D'),change:'snapshot',hasMore:false})));
       throw new Error('No native input or live network allowed: '+url);
     };
     const mock=`window.fixture={errors:[],store:new Map()};addEventListener('error',e=>{fixture.errors.push(e.message);top.inert.errors.push(e.message)});
@@ -51,6 +56,7 @@
     // Actual BroadcastChannel discovery receives both page owners; target authority
     // travels only through the child's actual WindowProxy to editor A.
     await until(()=>targetAction.editors.size>=2,'both actual editor discovery replies');
+    inert.releaseTarget();  // both real presences are now observed; let the held validation GET complete
     await until(()=>apiA.state.claudeTarget?.executionId===inert.target.executionId&&
       /another pane tab is open; target applied here only/.test(w.document.getElementById('target-status').textContent),'the applied ACK and duplicate-pane warning');
     check('target lands in actual parent editor only with another pane open',apiA.state.claudeTarget?.executionId===inert.target.executionId&&apiB.state.claudeTarget===null);

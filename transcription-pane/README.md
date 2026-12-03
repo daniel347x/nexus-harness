@@ -1255,8 +1255,12 @@ with an "OpenCode unavailable" line in the program sections and Quick workers an
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
 sleeping one says nothing is lost: Send reconnects it. Selecting a live or initializing Manager targets only the integrated panel's actual parent;
 history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
-actual same-origin parent editor: hello → parent presence → metadata target →
-validation with an explicit applied/rejected ACK. BroadcastChannel discovers
+actual same-origin parent editor: a Manager choice calls the editor's `opcTargetIntent` in the
+click's own task, which records the choice, retires the previous Manager for new Sends at once and
+grants no authority. The frame's `target` goes on the first direct parent `presence`, and the
+editor posts one start-up `presence`; there is no 1.5 s discovery wait. With no bridge the presence
+alone delivers the target. A Send while a choice is pending waits for that choice's validation and
+goes there, keeping its words with the existing status if it fails. BroadcastChannel discovers
 other pane tabs but never carries target authority; multiple answers produce
 **another pane tab is open; target applied here only** only when another tab actually answers.
 Otherwise the plain confirmation is **Ready: sending to …**. A standalone `/sessions`
@@ -2402,9 +2406,9 @@ Manager works exactly as before, with no confirmation and no extra tap.
   by its row's own path (`openManagerRow`; the phone's `selectManager`), then calls the ordinary Send. The draft keeps its
   colour and clears on its own receipt.
 - **Nothing is offered while a Send, Refine, control or selection is on its way:** a Send's text stays in its draft until
-  its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and the desktop revokes
-  the older target at the tap, so a stray Send cannot land there during the selection's moment. Any stop keeps the words and says
-  so; text edited while moving is not sent.
+  its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and on the desktop
+  the tap's choice retires the older target for new Sends at once (`opcTargetIntent`), so a stray Send waits for the
+  current Manager instead of landing there. Any stop keeps the words and says so; text edited while moving is not sent.
 - **Phone:** the bar sits in the composer, above the draft chips, so it shows under every view and above the maximized box.
   Its button acts on the touch's lift (`LIFT_CONTROLS`, with the action row) and keeps the keyboard up. **Desktop:** in the
   dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
@@ -7484,7 +7488,10 @@ desktop target/race and phone rules are in `opencode-manager-journal.test.cjs`,
 `phone-opencode-managers.test.cjs`. The actual-markup suites `opencode-managers` and
 `phone-opencode-managers` use the real pages with inert protocol/provider fixtures; native Claude
 and old OpenCode suites remain regression checks. Branch receipts retain exact runner selection,
-commit/tree/dirty state and limitations; only a clean matching tree qualifies a whole commit.
+commit/tree/dirty state and limitations; only a clean matching tree qualifies a whole commit. U41's
+Manager-choice handoff cases are the `U41 P‹n› · ` tests in `claude-target-stability.test.cjs`,
+`opencode-manager-target.test.cjs` and `desktop-selection.test.cjs`, the browser suites
+`u41-handshake` and `u41-send-binds`, and the `U41 P4 · ` checks in `session-family-dropdown`.
 
 Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live prompts, credentials or paid calls
 are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/

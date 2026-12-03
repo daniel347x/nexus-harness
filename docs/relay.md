@@ -40,6 +40,8 @@ bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
+bash scripts/oc.sh relay evidence --locator 'COMPLETE_LOCATOR_JSON'
+bash scripts/oc.sh relay artifacts [--json]
 ```
 
 `start` validates the prepared first socket, standing prompt, agents and audit
@@ -73,14 +75,31 @@ applications, repairs, attempts and unresolved causes appear in the series
 report and the pre-screen. Without the two flags, every held stop keeps its
 Conductor stop unchanged.
 
-`--records legacy|compact` (omitted: `legacy`) chooses the series' record
-format, only at `start`. The choice is pinned in the series state
-(`record_format`: 2 for an explicit compact arming, otherwise 1; a state
-without the field is legacy) and `resume` never changes it: an armed series,
-an old stopped series and a deferred audit finish in the format they were
-armed with. Omission or `--records legacy` keeps the old shape. Compact is an
-explicit adoption choice for a program's next series; a lumped close may
-combine formats without upgrading either.
+`--records legacy|compact` (omitted: `compact`) chooses the record format only
+at `start`. Omission and `--records compact` pin format 3; explicit
+`--records legacy` pins 1. Format 2 is no longer chosen for new series.
+Stored formats 1 and 2 keep their writers, including on resume and deferred
+audit completion; a missing field still means 1. Nothing is migrated or
+rewritten. A lumped close can combine formats without upgrading a predecessor.
+
+The read-only `evidence` command prints the exact value named by a file locator:
+strings as decoded UTF-8, other values as canonical JSON, with no added newline.
+It exits 0 when the selected value's `bytes` and `sha256` match. Missing files or
+paths and size or hash differences are reported on stderr with a non-zero exit;
+an available value is still printed on a mismatch. It writes nothing and starts
+nothing. The selected file may be large; only the requested value is printed.
+
+Every new arming, in any format, refuses a scratch root inside a Git work tree
+before saving or running anything. It registers `SCRATCH/relay/CORE/` on the
+receiving program's `🧹 Development artifacts` list, released at that program's
+seal. A failed list write does not stop arming: the printed exact row is added
+by hand. The existing seal cleanup deletes listed released roots; the relay adds
+no retention timer or deletion service.
+
+`relay artifacts` reads the relay state files and reports every retained series
+root with its program, byte size, seal status and list membership. It writes and
+deletes nothing and exits non-zero for a root that outlived the program's seal,
+is not listed, or cannot be accounted for. P2 owns its nightly invocation.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
@@ -207,7 +226,7 @@ The full authoring forms are on the operating pages above.
   `receipts`, `sessions`, `totals`, `tests`, `last_errors`, `claims`, `attempts`,
   `refreshed_at` and `checks`. BACK gets another evaluation, not another leg.
   Missing-by-construction input is `n/a`; a failed read is `unknown` and FLAGs.
-  In a compact series the leg receives only a short `facts:` summary: leg and
+  In stored format 2 the leg receives only a short `facts:` summary: leg and
   evaluation identity, the evidence handle, base/head/tree, a one-line diff
   stat, session and token totals, one-line check rows with their locators,
   done-when counts, and every red or unknown item with its exact command,
@@ -218,12 +237,16 @@ The full authoring forms are on the operating pages above.
   integrity are canonical there (`facts.claims`, `facts.git.value.integrity`);
   published checks refer to them instead of repeating them. Evidence is never
   a child of a leg, either pre-screen summary or the report, so no ordinary
-  delivery of those pages carries it.
+  delivery of those pages carries it. Format 3 retains that report layout but
+  keeps the complete canonical body in a file: check and actionable-item rows
+  carry exact file locators, no output tails, and counts distinguish green,
+  red, unknown and not-reached observations. The evidence Dock holds only the
+  small stable entry points.
 - **Pre-screen:** its note opens with the fixed block below, then the done-when
   trace, base tests, test integrity and acceptance baseline recordings, what
   ran after edits, departures, and process and effort evidence. The cap's held
   causes go to the audit in the pre-screen. Review items are left to the
-  auditor. Commands have no relay-added timeout. In a compact series the
+  auditor. Commands have no relay-added timeout. In stored format 2 the
   pre-screen is two sibling notes. The blind summary (where the
   `‹relay:prescreen›` token lands) opens with the `paths:` block, then the
   complete done-when trace, the base tests, compact test integrity (findings,
@@ -241,7 +264,16 @@ The full authoring forms are on the operating pages above.
   plus JSON key path lead to the complete string. No reader is capped.
   Neither summary holds bulk children, and
   reading the blind note whole delivers no open material. Evaluation evidence
-  and the summaries' own closing-excerpt rule are unchanged.
+  and the summaries' own closing-excerpt rule are unchanged for that format.
+  Format 3 instead stages physically separate blind and open artifacts and
+  publishes report-shaped summaries: status counts per piece, actionable items
+  by stable identity, held causes, open check applications and attempts, final
+  authored Departures and exact collection and item locators. Complete green
+  row sets, inventories and all channel text stay in files. Repeated receipt
+  unavailability is reported once per leg, with its affected count, not pasted
+  onto every test event; unknown stays unknown. Phase 1 reads the blind summary
+  whole and the blind artifact by locator, never the mixed recovery manifest
+  or open artifact. The blind-test commit still separates the phases.
 
 ```yaml
 paths:
@@ -291,10 +323,50 @@ every evaluation's evidence. The complete backing detail (attempts, switches,
 helpers, report-level git totals, pre-evaluation checks) is a canonical
 report evidence item keyed by the retained payload's digest; identical
 payloads adopt the same item after a lost acknowledgement, different payloads
-stay distinct. The Conductor reads the compact report whole on its one wake
-and consults evidence by item.
+stay distinct. In format 3 that detail is a file, histories become counts with
+exact locators, and current actionable check rows and held causes remain in
+the report. Integrity inventories embedded in flags stay in the file too;
+the report names their cause once rather than copying the inventory.
+The Conductor reads the compact report whole on its one wake and consults
+evidence by item.
 
 ## Writes and lifetime
+
+Format-3 evaluation artifacts live at
+`SCRATCH/relay/CORE/evidence/evaluation/leg-M-evaluation-E.json`.
+The canonical JSON object contains `relay_record`, complete `facts` and the
+evaluation's `addendum_snapshot`. C8 and C10 refer to their canonical facts
+sections instead of repeating them. Files use UTF-8 canonical JSON (sorted keys,
+no separator spaces, non-ASCII preserved) and one final newline. The file is
+staged under the existing series lock before its one-capture Workflowy entry
+point and leg summary. Recovery adopts identical bytes; a same-key different
+file, entry point or summary is a publication conflict, never an overwrite.
+
+A file locator is `{handle, key, file, json_path, bytes, sha256}`. The handle
+still names the small citable Workflowy entry point; `file` is absolute and
+`json_path` selects object keys and array indices. Size and digest cover the
+selected value: decoded UTF-8 for a string, canonical JSON otherwise. An entry
+point's `artifact: {file, bytes, sha256}` instead identifies the whole file,
+including its final newline. Entry points contain identity, that artifact entry,
+a small section index and the receiving program's seal as the release event,
+never raw payload. After release the locators honestly report missing files.
+
+Other format-3 files under `SCRATCH/relay/CORE/`:
+
+| File | Complete retained value |
+|---|---|
+| `prescreen/run-RUN.json` | Private mixed recovery manifest, unchanged |
+| `prescreen/run-RUN.blind.json` | Paths, pins, full trace and base runs, aggregate integrity and worktree availability; no open material |
+| `prescreen/run-RUN.open.json` | What ran, process, final Departures, piece checks, cap causes and evaluation references |
+| `evidence/report/PAYLOAD_DIGEST.json` | Report detail, referencing canonical evaluation bodies |
+
+Both phase files are persisted and hashed before their entry points, then the
+open summary, then the blind summary. The three audit tokens are unchanged.
+No published format-3 locator points into the mixed manifest. Evaluation files
+recover from pending facts; phase files recover from the staged manifest without
+running commands. The report stays a Workflowy note, so supersession still
+appends its one pointer line. Mixed-format pointers keep a predecessor's original
+home. Format-3 writers never use the multipart helpers.
 
 The relay creates leg sockets, pre-screens and reports only in the series dock
 (a compact series: the evidence dock and its items, and the two pre-screen
@@ -310,7 +382,7 @@ key and exact staged body is adopted, never duplicated or overwritten (a
 same-key different body is a reported publication error). An owner close
 journals one pending pre-screen run id and stages the run's complete command
 results before publication, so a recovery reuses them instead of re-executing
-the trace. Compact pre-screen evidence and summaries larger than one write
+the trace. Stored format-2 pre-screen evidence and summaries larger than one write
 are captured in parts with no separator. Recovery completes an exact prefix
 in the same node when its run key matches; a same-run non-prefix is a
 publication error. A summary without a readable run key is left untouched:
@@ -320,12 +392,15 @@ alone never identify a run.
 State, its lock and its journal live under the relay state root
 (`~/.local/state/opencode-companion/relay/`), not under `--scratch`. Under
 `--scratch` (default `/tmp/opencode/PROGRAM_CORE`) the relay writes the pinned
-pre-screen worktrees and their staged runs. The Workflowy evidence dock is
-durable record, never scratch: it leaves only by the program's archive
-procedure. Keep every pre-screen directory and both worktrees until the
-applicable verdict is recorded (a lumped pair's included), and a continuing
-publication recovery keeps its staged manifest. The complete compact
-pre-screen manifest stays in the series' scratch until that scratch is
-released at the program's seal, because published excerpts point into it.
-Their owner removes released scratch under DEVELOPMENT ARTIFACTS; the relay
-never deletes it.
+pre-screen worktrees, staged runs and format-3 artifact files. Files never enter
+Git or nexus-data. Keep the worktrees until the applicable verdict is recorded
+(a lumped pair's included): remove released worktrees, not referenced run
+manifests or their artifact entries. Keep manifests and evidence through the
+receiving program's seal, including publication recovery. The existing seal's
+Development-artifacts cleanup deletes the automatically registered root and
+accounts for each row; repeat seals retry failures. Older series need manual
+listing, and `relay artifacts` exposes missed listings or deletions.
+
+Workflowy reports, entry points, pins, counts, hashes and the retention statement
+remain after release; raw-file locators then stop resolving. A `/tmp` scratch can
+also disappear on WSL restart: the reader reports missing files honestly.

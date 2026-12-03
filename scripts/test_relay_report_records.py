@@ -167,14 +167,14 @@ def test_interim_deferred_final_and_lumped_publications_recover(tmp_path, monkey
 def test_format_is_pinned_at_arming_and_legacy_pages_are_untouched(tmp_path, monkeypatch):
     work = git_repo(tmp_path)
     runtime = RecordingRuntime(worktree=work, tmp=tmp_path)
-    # Explicit compact arming persists record_format 2; omitted and legacy arming stay 1.
+    # New compact and omitted arming pin 3; explicit legacy remains 1.
     def start_args(*flags):
         return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
                                       "--agent", "cheap-one", "--round", "--worktree", str(work),
                                       "--scratch", str(tmp_path / "scratch"), *flags])
-    assert R.validate_start(start_args("--records", "compact"), runtime)["record_format"] == 2
-    omitted = R.validate_start(start_args(), runtime)
-    assert omitted["record_format"] == 1
+    assert R.validate_start(start_args("--records", "compact"), runtime)["record_format"] == 3
+    assert R.validate_start(start_args(), runtime)["record_format"] == 3
+    omitted = R.validate_start(start_args("--records", "legacy"), runtime)
     assert R.validate_start(start_args("--records", "legacy"), runtime)["record_format"] == 1
     # A state without the field is legacy, and resume never upgrades it.
     monkeypatch.setattr(R, "state_root", lambda: tmp_path / "relay-state")

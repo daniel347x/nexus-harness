@@ -632,3 +632,244 @@ test('U23-P8 · a refused stale View arrival leaves a newer pending jump current
         'The current source row is centred in the fixture viewport');
     });
 });
+
+// U41 P6 rider (CV-284/CV-285) at the actual sessions.js. The successor link, the archived
+// child link and a starred Show are exercised through their rendered callbacks and the U23
+// fixture's real endpoint actors. Product base 527645fb is unfixed: each red below is the
+// missing press intent or the History-only guard, never a fixture error.
+
+test('U41 P6 · CV-284 a late successor-list answer cannot replace a newer choice', async t => {
+  const successor = H.makeScaleFixture({source:'host-stored', rows:40, seed:'u41-p6-successor'});
+  const successorUuid = '5'.repeat(8) + '-' + '5'.repeat(4) + '-4555-8555-' + '5'.repeat(12);
+  Object.assign(successor.descriptor, {uuid:successorUuid, sessionRef:'u41_p6_successor_session',
+    scopeRef:'u41_p6_successor_scope', executionId:'cc-' + successorUuid, targetRef:'P'.repeat(32),
+    storeRef:'Q'.repeat(32), title:'Live successor Manager', role:'Manager', displayRole:'manager',
+    lifecycle:'live', state:'ready', cwd:'/fixture/conversation',
+    scopes:[{label:'main', scopeRef:'u41_p6_successor_scope'}],
+    capabilities:{nativeInput:true, controls:true, history:true, subagents:false}});
+  successor.sessionKey = 'claude:cc-' + successorUuid;
+  successor.viewId = 'host-stored:' + successor.sessionKey;
+  const f = await fixture(t, {rows:220, references:true, prepare:sample => Object.assign(sample.descriptor, {
+    lifecycle:'ended', state:'exited',
+    successor:{executionId:'cc-' + successorUuid, title:'Live successor Manager', cwd:'/fixture/conversation'},
+  })});
+  f.wire.datasets.set('u41-p6-successor', successor);
+  const link = f.el('history-successor');
+  assert.equal(link.hidden, false);
+  assert.match(link.textContent, /Select live Manager: Live successor Manager/);
+  assert.equal(f.api.state.inventory.length, 0, 'the successor summary has no inventory row yet');
+  f.wire.plan({id:'u41-successor-list', path:'/api/claude/sessions',
+    match:request => request.query.role !== 'Manager', hold:true, ignoreAbort:true});
+  const listStart = f.requests.length;
+  link.onclick();
+  await f.observe(() => held(f, 'u41-successor-list'), 'The successor link reached its held inventory list');
+  f.advance(5);
+  await f.api.browse(copy(f.peer.descriptor), null, null, {readOnly:true});
+  const owner = f.api.u23Fixture.selection();
+  const chosen = capture(f), chosenWords = loadedWords(f);
+  const chosenDescriptor = owner.snapshot().descriptor;
+  const chosenDestination = structuredClone(owner.snapshot().destination);
+  f.wire.release('u41-successor-list');
+  await f.pump(40);
+  const listRequest = f.requests.slice(listStart).find(request =>
+    request.path === '/api/claude/sessions' && request.query.role !== 'Manager');
+  assert.equal(listRequest?.status, 200, 'the late inventory answer was delivered');
+  assert.ok(listRequest.reply.sessions.some(row => row.executionId === successor.descriptor.executionId),
+    'the late answer named the successor row the old callback would browse');
+  assert.ok(f.api.state.inventory.some(row => row.executionId === successor.descriptor.executionId),
+    'the late answer landed in the inventory');
+  sameMountedView(f, chosen);
+  assert.deepEqual(loadedWords(f), chosenWords);
+  assert.equal(f.api.state.session.sessionRef, f.peer.descriptor.sessionRef);
+  assert.equal(f.api.identityOf(f.api.state.session), 'native:windows-history:' + f.peer.descriptor.uuid);
+  assert.equal(f.counts.open, chosen.counts.open);
+  assert.equal(f.counts.close, chosen.counts.close);
+  const after = owner.snapshot();
+  assert.equal(after.descriptor, chosenDescriptor, 'the newer choice keeps its descriptor');
+  assert.deepEqual(structuredClone(after.destination), chosenDestination, 'the late answer changes no Send destination');
+  noTargetSince(f, chosen.messageAt);
+  assert.deepEqual(f.requests.slice(chosen.requestAt).filter(request => request.path === '/api/claude/events' &&
+    request.query.sessionRef === successor.descriptor.sessionRef), [],
+  'the late successor answer never begins the successor conversation');
+
+  // Current-click control: with no newer choice, the same press still opens the resolved successor.
+  await f.api.browse(copy(f.sample.descriptor), null, null, {readOnly:true});
+  f.api.state.inventory = [];
+  f.wire.plan({id:'u41-successor-current', path:'/api/claude/sessions',
+    match:request => request.query.role !== 'Manager', hold:true, ignoreAbort:true});
+  f.el('history-successor').onclick();
+  await f.observe(() => held(f, 'u41-successor-current'), 'The current successor press reached its held inventory list');
+  f.wire.release('u41-successor-current');
+  await f.observe(() => f.api.state.session?.sessionRef === successor.descriptor.sessionRef,
+    'The current successor press opens the resolved successor');
+  await f.pump(20);
+  assert.equal(f.api.identityOf(f.api.state.session), 'host:' + successor.descriptor.executionId);
+});
+
+test('U41 P6 · CV-284 a late archived-child lookup cannot replace a newer choice', async t => {
+  const childUuid = 'a'.repeat(8) + '-aaaa-4aaa-8aaa-' + 'a'.repeat(12);
+  const childKey = 'claude:cc-' + childUuid;
+  const childData = H.makeScaleFixture({source:'history', rows:12, seed:'u41-p6-archived-child'});
+  Object.assign(childData.descriptor, {uuid:childUuid, sessionRef:'u41_p6_child_session',
+    scopeRef:'u41_p6_child_scope', title:'Archived child conversation',
+    scopes:[{label:'main', scopeRef:'u41_p6_child_scope'}],
+    archived:{key:childKey, archivedAt:1792001000, prunedAt:null}, key:childKey});
+  childData.sessionKey = childKey;
+  childData.viewId = 'history:' + childKey;
+  const foundReply = {schemaVersion:1, backend:'history', claude:[copy(childData.descriptor)],
+    opencode:[], missing:[]};
+  const missingReply = {schemaVersion:1, backend:'history', claude:[], opencode:[], missing:[childKey]};
+  let callSeq = null;
+  const archivedFixture = async child => {
+    const f = await fixture(child, {source:'history', rows:220, prepare:sample => {
+      const holder = [...sample.events].reverse().find(event => event.calls?.length);
+      callSeq = holder.seq;
+      Object.assign(holder.calls[0], {childKey});
+    }});
+    f.wire.datasets.set('u41-p6-archived-child', copy(childData));
+    return f;
+  };
+  const childLinkOf = f => {
+    const row = [...f.api.state.rows.values()].find(candidate =>
+      candidate.seq === callSeq && candidate.calls?.some(call => call.child));
+    assert.ok(row, 'the archived call row is mounted with its child link');
+    return row.calls.find(call => call.child).child;
+  };
+  for (const arm of ['found', 'missing', 'rejected']) await t.test(arm, async child => {
+    const f = await archivedFixture(child);
+    const link = childLinkOf(f);
+    assert.match(link.textContent, /↳ Open child conversation ·/);
+    f.wire.plan({id:'u41-archived-child', path:'/api/history/sessions',
+      match:request => request.query.keys === childKey, hold:true, ignoreAbort:true,
+      reply:arm === 'missing' ? missingReply : foundReply});
+    const lookupStart = f.requests.length;
+    link.onclick({stopPropagation(){}});
+    await f.observe(() => held(f, 'u41-archived-child'), 'The archived child link reached its held archive lookup');
+    f.advance(5);
+    await f.api.browse(copy(f.peer.descriptor), null, null, {readOnly:true});
+    const chosen = capture(f), notice = f.el('sessions-notice').textContent;
+    f.wire.release('u41-archived-child', arm === 'rejected' ? {status:503,
+      reply:{schemaVersion:1, backend:'history', status:'unavailable',
+        error:'Fixture archive read failed'}} : undefined);
+    await f.pump(40);
+    const lookup = f.requests.slice(lookupStart).find(request =>
+      request.path === '/api/history/sessions' && request.query.keys === childKey);
+    assert.equal(lookup?.status, arm === 'rejected' ? 503 : 200, 'the late lookup was delivered');
+    sameMountedView(f, chosen);
+    assert.equal(f.api.state.session.sessionRef, f.peer.descriptor.sessionRef);
+    assert.equal(f.api.identityOf(f.api.state.session), 'native:windows-history:' + f.peer.descriptor.uuid);
+    assert.equal(f.counts.open, chosen.counts.open);
+    assert.equal(f.counts.close, chosen.counts.close);
+    assert.equal(f.el('sessions-notice').textContent, notice, 'a superseded archive lookup publishes no notice');
+    assert.doesNotMatch(f.el('sessions-notice').textContent, /not in 📦 History|Cannot open that archived conversation/);
+    noTargetSince(f, chosen.messageAt);
+    assert.equal(f.requests.slice(chosen.requestAt).some(request => request.path === '/api/history/events' &&
+      request.query.key === childKey), false, 'the late lookup never opens the archived child');
+  });
+  await t.test('current child control', async child => {
+    const f = await archivedFixture(child);
+    const link = childLinkOf(f);
+    f.wire.plan({id:'u41-archived-current', path:'/api/history/sessions',
+      match:request => request.query.keys === childKey, hold:true, ignoreAbort:true, reply:foundReply});
+    const start = f.requests.length, messages = f.messages.length;
+    link.onclick({stopPropagation(){}});
+    await f.observe(() => held(f, 'u41-archived-current'), 'The current child click reached its held archive lookup');
+    f.wire.release('u41-archived-current');
+    await f.observe(() => f.api.state.session?.key === childKey, 'The current child click opens the archived child');
+    await f.pump(20);
+    assert.equal(f.api.state.session.backend, 'history');
+    assert.equal(f.api.state.session.archivedBackend, 'claude');
+    assert.equal(f.api.state.target, null, 'the archived child is never a Send target');
+    assert.equal(f.el('history-target').disabled, true);
+    noTargetSince(f, messages);
+    const reads = f.requests.slice(start);
+    assert.ok(reads.some(request => request.path === '/api/history/events' && request.query.key === childKey));
+    assert.equal(reads.some(request => ['/api/claude/events', '/api/opencode/events'].includes(request.path)), false,
+      'the archived child never opens a live copy');
+  });
+  await t.test('live OpenCode child press intent', async child => {
+    const childId = 'ses_u41child00000001';
+    let ocCallSeq = null;
+    const f = await fixture(child, {source:'opencode', rows:220, prepare:sample => {
+      const holder = [...sample.events].reverse().find(event => event.calls?.length);
+      ocCallSeq = holder.seq;
+      Object.assign(holder.calls[0], {childSessionId:childId});
+    }});
+    const row = [...f.api.state.rows.values()].find(candidate =>
+      candidate.seq === ocCallSeq && candidate.calls?.some(call => call.child));
+    assert.ok(row, 'the live OpenCode call row is mounted with its child link');
+    const link = row.calls.find(call => call.child).child;
+    assert.match(link.textContent, /↳ Open child conversation · ses_u41child00000001/);
+    f.wire.plan({id:'u41-oc-child', path:'/api/opencode/events',
+      match:request => request.query.id === childId, hold:true, ignoreAbort:true});
+    const childStart = f.requests.length;
+    link.onclick({stopPropagation(){}});
+    await f.observe(() => held(f, 'u41-oc-child'), 'The live child link reached its held OpenCode read');
+    f.advance(5);
+    await f.api.browse(copy(f.peer.descriptor), null, null, {readOnly:true});
+    const chosen = capture(f);
+    f.wire.release('u41-oc-child');
+    await f.pump(40);
+    sameMountedView(f, chosen);
+    assert.equal(f.api.state.session.sessionRef, f.peer.descriptor.sessionRef);
+    assert.equal(f.api.identityOf(f.api.state.session), 'native:windows-history:' + f.peer.descriptor.uuid);
+    noTargetSince(f, chosen.messageAt);
+    assert.ok(f.requests.slice(childStart).some(request =>
+      request.path === '/api/opencode/events' && request.query.id === childId),
+    'the live child branch issued its exact OpenCode read under the press');
+  });
+});
+
+test('U41 P6 · CV-285 star Show opens a live-only conversation while Programs shows History', async t => {
+  for (const backend of ['claude', 'opencode']) await t.test(backend, async child => {
+    const f = await fixture(child, {source:backend === 'opencode' ? 'opencode' : 'host-stored',
+      rows:220, itemStars:true,
+      transport:record => record.path === '/api/history/programs'
+        ? new Response(JSON.stringify({schemaVersion:1, backend:'history', status:'empty', units:[],
+          claude:[], opencode:[], hasMore:false}))
+        : undefined});
+    const event = f.data.events.find(candidate => candidate.seq === 11);
+    assert.ok(event?.star, 'the live fixture row carries its exact star');
+    await f.api.browse(copy(f.peer.descriptor), null, null, {readOnly:true});
+    const storage = H.makeStorage({pane_draft_v1:'  Full unsent desktop words 雪  ',
+      pane_originals_v1:'The full original stays with the selected Manager.'});
+    f.doc.defaultView.localStorage = storage;
+    await f.api.setView('history');
+    assert.ok(f.api.state.archive, 'Programs now shows 📦 History');
+    assert.equal(f.api.state.view, 'history');
+    const beforeStorage = storage.snapshot(), beforeMarks = JSON.stringify([...f.wire.marks]),
+      beforeEntries = JSON.stringify(f.wire.library.entries), beforeMutations = f.wire.mutations.length;
+    const start = f.requests.length, messages = f.messages.length;
+    const identity = backend === 'opencode' ? 'opencode:' + f.sample.descriptor.sessionRef
+      : 'host:' + f.sample.descriptor.executionId;
+    assert.equal(await f.api.showStar(event.star.key, {label:{program:'SAVE01', title:'Saved live item'}}), true);
+    assert.equal(f.api.identityOf(f.api.state.session), identity);
+    assert.equal(f.api.state.viewOnly, identity, 'the live Show stays view-only');
+    assert.equal(f.api.state.targetAction, null, 'the read-only Show starts no Send target action');
+    assert.deepEqual(storage.snapshot().entries, beforeStorage.entries);
+    assert.equal(JSON.stringify([...f.wire.marks]), beforeMarks);
+    assert.equal(JSON.stringify(f.wire.library.entries), beforeEntries);
+    assert.equal(f.wire.mutations.length, beforeMutations);
+    assert.ok(f.api.state.archive, 'Programs still shows 📦 History');
+    assert.equal(f.api.state.view, 'history');
+    assert.equal(f.api.state.inventory.length, 0, 'Show never returns Programs to its live inventory');
+    assert.equal(f.api.state.oc.rows.length, 0);
+    const reads = f.requests.slice(start);
+    assert.equal(reads.some(request =>
+      ['/api/claude/sessions', '/api/opencode/programs', '/api/history/programs'].includes(request.path)), false,
+      'Show never changes the Programs source');
+    noTargetSince(f, messages);
+    const flashed = [...f.api.state.rows.values()].filter(row => row.node.classList.contains('reveal-flash'));
+    assert.equal(flashed.length, 1, 'only the exact starred row flashes');
+    assert.equal(flashed[0].seq, event.seq);
+    if (backend === 'opencode') {
+      assert.ok(reads.some(request => request.path === '/api/opencode/events' &&
+        request.query.id === f.sample.descriptor.sessionRef));
+    } else {
+      assert.ok(reads.some(request => request.path === '/api/conversation/binding' &&
+        request.query.projection === 'host' &&
+        request.query.sessionKey === 'claude:cc-' + f.sample.descriptor.uuid));
+      assert.ok(reads.some(request => request.path === '/api/claude/events'));
+    }
+  });
+});

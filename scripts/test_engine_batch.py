@@ -1,8 +1,12 @@
 """The inbox's batch duty (spec [ap:D0GOY0] §13.3): a fake keeper advances the state machine one step per call —
 compose at the stored window (at once for an urgent item), send to the primary idle (now when urgent), read the reply
 once without waiting, ask once when it has no answer line, settle every answer line once (a role's address to its
-holder NOW, a program's through the relay). A crash anywhere resumes at the stored state without a second message."""
+holder NOW, a program's through the relay). A crash anywhere resumes at the stored state without a second message.
+After each settle the day's log page is published: a refusal raises to the heartbeat (never swallowed), and the page
+itself is the day's digest ([ap:LIXS1L]) — counts, failures by name, log.jsonl's path and fingerprint."""
 from __future__ import annotations
+
+import hashlib
 
 import pytest
 
@@ -902,3 +906,57 @@ def test_an_offer_whose_process_died_waits_then_sends_the_whole_batch_to_the_pri
 def test_the_default_offer_never_starts_a_real_desk_under_the_test_suite():
     assert batch._desk("/nonexistent/desk-batch.json") == (
         None, "", "not offered: the engine's live sends are off (OC_ENGINE_SENDS=off)")
+
+
+# ------------------------------------------------------------------ the day's log page publish ([ap:LIXS1L])
+
+def test_a_refused_publish_after_a_settle_is_seen_on_the_heartbeat_never_swallowed():
+    """The day's log page is published after each settled batch, and log.jsonl stays the record. A refused publish is
+    never swallowed: the settle itself has already landed (its state is written before the publish runs), and the
+    refusal reaches the keeper's heartbeat as the seats step's error — the row `oc.sh engine status` prints."""
+    from test_engine_keeper import keeper
+
+    def refused():
+        raise RuntimeError("not published: Workflowy refused; log.jsonl stays the record")
+
+    s, _ = seated()
+    n = a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "Run the check"})
+    assert advance(s, T0 + 902, reader=answered("B0001.1 → [ap:PROG01]: Run it.")) == "B0001 answered: 1 line"
+
+    k = keeper(s, seats={"batch": {"primary": lambda seats: seats.holder("primary"),
+                                   "reader": answered("B0001.1 → [ap:PROG01]: Run it."),
+                                   "relay": Relay(), "log": lambda *a, **kw: None, "publisher": refused}})
+    k.run_pass(T0 + 903)
+    errors = [error for name, said in (k.heartbeat()["errors"] or {}).items() for error in said]
+    assert any("inbox:batch" in error and "not published" in error and "log.jsonl stays the record" in error
+               for error in errors), errors
+    doc = queue.read(s.store, "inbox")                     # the settle landed anyway: the record is on disk
+    assert doc["batches"]["B0001"]["state"] == "answered" and doc["items"][str(n)]["state"] == "relayed"
+
+
+def test_the_published_page_is_the_day_s_digest_not_the_copied_history(tmp_path):
+    """The page holds what [ap:LIXS1L] keeps of a day's log: the event counts, every failure by name, the open items
+    now, and the path and sha256 fingerprint of the log.jsonl the full history stays in — never the events
+    themselves: those remain one `oc.sh inbox_agent log` away."""
+    import oc_inbox_agent as ia
+
+    events = [
+        {"at": 1733180000.0, "event": "in", "n": 41, "sender": "Conductor -001 of [ap:PROG01]",
+         "text": "Two pages wait on the plan"},
+        {"at": 1733180100.0, "event": "batched", "batch": "B0001", "items": [41], "to": "Manager-Session-341"},
+        {"at": 1733180200.0, "event": "answered", "batch": "B0001", "lines": 1},
+        {"at": 1733180300.0, "event": "relayed", "batch": "B0001", "target": PROGRAM, "kind": "writes",
+         "text": "Run it.", "rc": 0},
+        {"at": 1733180400.0, "event": "relayed", "batch": "B0001", "target": "[ap:OTHER]", "kind": "rules",
+         "text": "Hold the release.", "rc": 1, "output": "refused at the door\nexit 1"},
+    ]
+    log = tmp_path / "log.jsonl"
+    log.write_text('{"event": "in", "n": 41}\n{"event": "batched"}\n', encoding="utf-8")
+
+    body = ia.render_digest("2026-12-03", events, state_dir=tmp_path, open_now=2)
+
+    assert "in 1 · batched 1 · answered 1 · relayed 2" in body and "Failures (1):" in body
+    assert "FAILED (exit 1)" in body and "Hold the release." in body   # quoting a failure is authoring
+    assert f"log.jsonl: {log}" in body and f"sha256 {hashlib.sha256(log.read_bytes()).hexdigest()}" in body
+    assert "Open items now: 2" in body
+    assert "Two pages wait on the plan" not in body                     # the history itself is not copied

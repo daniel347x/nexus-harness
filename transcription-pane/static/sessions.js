@@ -3078,7 +3078,7 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
+    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then the live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. The live candidates are searched while Programs shows 📦 History too, so an exact star opens its live conversation instead of refusing for the list's mode. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
       let where,missing=false,failure=null;
@@ -3110,9 +3110,9 @@
           if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
             if(found=await turn(state.session,state.scope))return found;
           const live=where.live;
-          if(current() && !state.archive && live?.backend==='opencode')
+          if(current() && live?.backend==='opencode')
             if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
-          if(current() && !state.archive && live?.backend==='claude') {
+          if(current() && live?.backend==='claude') {
             const target={projection:live.executionId?'host':'native',
               sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
             try {
@@ -3149,7 +3149,6 @@
       if(out.outcome==='superseded')return false;
       if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        state.archive && where?.live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
@@ -5078,8 +5077,8 @@
         'Browsing never launches or resumes a process. Inspector, subagent and context-readout notices do not revoke a live Manager’s Send authority.';
       const liveManager=ended(row)?successor(row):null,link=$('history-successor');
       if(link){link.hidden=!liveManager;link.textContent=liveManager?'Select live Manager: '+(liveManager.title || liveManager.executionId):'';
-        link.onclick=()=>{const full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
-          if(full.scopes)void browse(full);else void list().then(()=>{const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row);});};}
+        link.onclick=()=>{const intent=selection.begin('manager'),full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
+          if(full.scopes)void browse(full,null,null,{intent});else void list().then(()=>{if(!selection.current(intent))return;const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row,null,null,{intent});});};}
       const text=host?`Host evidence (not inferred busy/idle): ${evidence(state.liveState ?? row.state)}\nIncidents (last 100 observed; earlier evidence remains paged${state.incidentOverflow?'; older observed entries evicted':''}): ${evidence(state.incidents)}`:'Stored history · no host live-state evidence.';
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};
@@ -5330,7 +5329,15 @@
         session.source==='host' && role(session)==='manager' && (!ended(session) || reconnectable(session))) ||
         (isOpenCode(session) && !!session.managerClaim);
     }
-    function chooseTarget({target,intent}) {
+    function chooseTarget({target,intent,selectionRevision}) {
+      // The deliberate choice reaches the editor in this same click task, before either backend's validation
+      // await: the editor retires the older Manager for new Sends now and records this choice (E1, E6).
+      const intended=isOpenCode(target.session)?{backend:'opencode',sessionId:target.session.id}:
+        ref(target.session.targetRef)?{backend:'claude',targetRef:target.session.targetRef}:null;
+      if(intended && Number.isSafeInteger(selectionRevision)) {
+        clearTimeout(state.targetAction?.timer);state.targetAction=null; // an earlier choice's action never posts after this press
+        targetIntent(selectionRevision,intended);
+      }
       if(isOpenCode(target.session)) {
         // Attachment idles the presenter, not a deliberate Manager choice's existing validation.
         // Validate the mounted session, which need not be the fresh object made by openOpenCode.
@@ -5491,17 +5498,18 @@
     //   id=opc-pane@openArchived,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=An archived tool call's ↳ child link: one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse); a key the archive does not hold says so in the notice line, nothing live is read.,
+    //   comment=An archived tool call's ↳ child link: the press takes a selection intent and one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse) under that same intent. An answer the press no longer owns returns silently before any notice, and the notice line speaks only while the press is current; a key the archive does not hold says so in the notice line, and nothing live is read.,
     // ]
-    async function openArchived(key) {
+    async function openArchived(key,{intent=null}={}) {
       if(sidebarOnly || !HISTORY_KEY.test(key || ''))return;
       try {
         const data=await json('/api/history/sessions?'+new URLSearchParams({keys:key}),{},Infinity);
+        if(intent && !selection.current(intent))return;
         if(!data || data.schemaVersion!==1 || data.backend!=='history' || !Array.isArray(data.claude) || !Array.isArray(data.opencode))throw new Error('invalid History answer');
         const row=[...data.claude,...data.opencode].find(r=>archived(r) && r.archived?.key===key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
         if(!row){notice('That child conversation is not in 📦 History ('+key.slice(key.indexOf(':')+1)+').',true);return;}
-        showPane('conversation');await browse(historySession(row));
-      } catch(e) {notice('Cannot open that archived conversation: '+e.message,true);}
+        showPane('conversation');await browse(historySession(row),null,null,{intent});
+      } catch(e) {if(!intent || selection.current(intent))notice('Cannot open that archived conversation: '+e.message,true);}
     }
     // A root-Manager GET is adoption-ready only when it names this exact full sid and witness with Send authority.
     function openCodeManagerData(data,sid) {
@@ -5538,14 +5546,18 @@
     //   id=opc-pane@validateOpenCodeManager,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. Other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
+    //   comment=GET-only validation of an OpenCode Manager by its full sid, beside a new history read or on a deliberate same-view attachment. Only the current selection intent and mounted session may adopt the witness, model and context or reach the existing parent editor handoff; view-only opens pass autoTarget false. A deliberate choice that finds no Manager, or whose witness changed, is withdrawn through the editor's bridge with its own selectionRevision; other answers and failures keep the editor target untouched. Never launches, resumes, sends or controls anything.,
     // ]
     async function validateOpenCodeManager(session,generation,{autoTarget=true,intent=null}={}) {
       try {
         const data=await json('/api/opencode/manager?'+new URLSearchParams({id:session.id}));
         if(generation!==state.generation || state.session!==session || (intent && !selection.current(intent)))return false;
         if(!openCodeManagerData(data,session.id))throw new Error('OpenCode Manager response schema/identity mismatch');
-        return applyOpenCodeManager(session,data,{autoTarget});
+        const applied=applyOpenCodeManager(session,data,{autoTarget});
+        // A changed witness leaves no target: this press's own choice is withdrawn through the bridge.
+        if(autoTarget && intent && selection.current(intent) && !openCodeManagerTarget(session))
+          targetIntent(selection.snapshot().selectionRevision,null);
+        return applied;
       } catch(e) {
         if(generation===state.generation && state.session===session && (!intent || selection.current(intent))) {
           session.managerError=String(e.message || e).slice(0,200);
@@ -5553,6 +5565,8 @@
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
           // A row that claimed a Manager but did not validate says so; an ordinary bare sid stays plain view-only.
           if(session.managerClaim==='row' || session.manager){disclosure();controls();}
+          // The press's choice found no Manager: withdraw it through the bridge, never leave it pending without end.
+          if(autoTarget && intent && selection.current(intent))targetIntent(selection.snapshot().selectionRevision,null);
         }
         return false;
       }
@@ -6459,7 +6473,7 @@
         if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
         text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
         call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
-        call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
+        call.child.onclick=event=>{event?.stopPropagation?.();const intent=selection.begin('view');void (childKey?openArchived(childKey,{intent}):openOpenCode(child,{intent}));};
       } else if(call.child){call.child.remove();call.child=null;}
     }
     const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
@@ -7084,13 +7098,31 @@
       }} finally {state.posting=false;}
     }
     function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
+    // The click's synchronous choice through the editor's bridge (E1): the frame's own selectionRevision and the
+    // backend-qualified Manager. An absent bridge changes nothing, and the choice then reaches the editor by presence.
+    function targetIntent(selectionRevision, target) {
+      try { return parentEditor?.opcTargetIntent?.({clientId, selectionRevision, target}) === true; } catch (_) { return false; }
+    }
+    // The first direct parent presence carries the target at once (E3): no discovery wait precedes it, and the
+    // action's own 13 s timer bounds the wait for its ACK. A delayed action for another conversation posts nothing.
+    function postTarget(a) {
+      if(!a.live())return;
+      a.sent=true;
+      a.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
+      const payload=a.backend==='opencode'?
+        {schemaVersion:1,type:'target',clientId,editorId:a.editorId,actionId:a.id,actionRevision:a.sequence,targetRevision:a.targetRevision,backend:'opencode',sessionId:a.target.sessionId,...(a.automatic?{automatic:true}:{})}:
+        {schemaVersion:1,type:'target',clientId,editorId:a.editorId,actionId:a.id,actionRevision:a.sequence,targetRevision:a.targetRevision,targetRef:a.target,...(a.automatic?{automatic:true}:{})};
+      parentEditor.postMessage(payload,origin);
+    }
     function targetMessage(event) {
-      const m=event.data,a=state.targetAction;if(!a || !m || m.schemaVersion!==1 || m.clientId!==clientId)return;
+      const m=event.data,a=state.targetAction;if(!a || !m || m.schemaVersion!==1)return;
       const direct=event.source===parentEditor && parentEditor && event.origin===origin;
+      const startup=direct && m.type==='presence' && m.clientId===null && m.requestId===null;
+      if(m.clientId!==clientId && !startup)return;
       if(event.source && !direct)return;
-      if(m.type==='presence' && m.requestId===a.id && typeof m.editorId==='string' && m.editorId.length<=128 && Number.isSafeInteger(m.targetRevision)) {
+      if(m.type==='presence' && (m.requestId===a.id || startup) && typeof m.editorId==='string' && m.editorId.length<=128 && Number.isSafeInteger(m.targetRevision)) {
         a.editors.add(m.editorId);
-        if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;}
+        if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;postTarget(a);}
       } else if(direct && a.sent && m.type==='ack' && m.editorId===a.editorId && m.actionId===a.id && m.actionRevision===a.sequence && typeof m.applied==='boolean') {
         if(m.pending===true && a.automatic && !m.applied){clearTimeout(a.timer);message('target-status',m.reason || 'Connecting · checking the selected Manager again');return;}
         finishTarget((m.applied?(String(m.reason).startsWith('Ready:')?'':'Ready: '):'Target not applied: ')+(m.reason||'explicit parent editor ACK')+
@@ -7101,7 +7133,7 @@
     //   id=opc-pane@useClaudeTarget,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. A validated OpenCode Manager posts its backend-qualified full-id target form with no targetRef or Claude fields; an ordinary OpenCode conversation posts nothing, and a delayed earlier action for the other backend (or another session) is suppressed before it can replace the editor's target.,
+    //   comment=Integrated viewer addresses only its actual same-origin parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. The target goes on the first direct presence (or on the editor's start-up presence, whose clientId and requestId are null) with no discovery wait, and the action's own 13 s ACK timer bounds it. A validated OpenCode Manager posts its backend-qualified full-id target form with no targetRef or Claude fields; an ordinary OpenCode conversation posts nothing, and a delayed earlier action for the other backend (or another session) is suppressed before it can replace the editor's target.,
     // ]
     function useTarget(target=selectionTarget(),automatic=false) {
       if(!automatic)state.viewOnly=null; // Use as Send / Refine target: the deliberate end of a ★ view-only open
@@ -7119,16 +7151,7 @@
         isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId===action.target.sessionId &&
           openCodeManagerTarget(state.session)?.witness===action.target.witness :
         !isOpenCode(state.session) && identityOf(state.session)===action.identity);
-      action.timer=setTimeout(()=>{
-        if(!live())return;
-        if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
-        action.sent=true;
-        action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
-        const payload=action.backend==='opencode'?
-          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,backend:'opencode',sessionId:action.target.sessionId,...(automatic?{automatic:true}:{})}:
-          {schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.target,...(automatic?{automatic:true}:{})};
-        parentEditor.postMessage(payload,origin);
-      },1500);
+      action.live=live;
       message('target-status',automatic?'Connecting to '+(state.session?.title || state.session?.id || state.session?.uuid)+' · checking Send target':'Waiting for this parent editor; target not yet applied');
       const hello={schemaVersion:1,type:'hello',clientId,requestId:action.id};
       parentEditor.postMessage(hello,origin);
@@ -7392,7 +7415,7 @@
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
       $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
-      $('history-target').onclick=()=>useTarget();
+      $('history-target').onclick=()=>{const t=selectionTarget(),intended=isOpenCode(state.session)?(t?{backend:'opencode',sessionId:t.sessionId}:null):(ref(t)?{backend:'claude',targetRef:t}:null);if(intended){selection.begin('manager');targetIntent(selection.snapshot().selectionRevision,intended);}useTarget();};
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();

@@ -658,6 +658,10 @@ class FakeRuntime:
         self.notes = {"[ap:SERIES]": "Series dock", "[ap:SPROMP]": self.prompt, "[ap:FIRSTL]": R.leg_note(first, [])}
         self.names = {"[ap:FIRSTL]": "⏳ Unit · S1 Leg 1"}
         self.child_rows = {"[ap:SERIES]": [{"uuid": "[ap:FIRSTL]", "name": self.names["[ap:FIRSTL]"]}]}
+        self.notes["[ap:DEVLIST]"] = (
+            "/tmp/opencode/PROG/relay/SERIES · Existing fixture registration · at the program's seal\n")
+        self.names["[ap:DEVLIST]"] = "🧹 Development artifacts"
+        self.child_rows["[ap:PROG]"] = [{"uuid": "[ap:DEVLIST]", "name": self.names["[ap:DEVLIST]"]}]
         self.landings = landings or [addendum(pieces_done=["P1"]), addendum(landing="done", pieces_done=["P2", "P3"])]
         self.started, self.running, self.waited, self.captures = [], set(), [], []
         self.on_wait = None
@@ -779,7 +783,8 @@ def fake_prescreen(state, runtime, **kw):
 
 def start_args(*flags):
     return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
-                                 "--agent", "cheap-one,cheap-two", "--round", "--foreground", *flags])
+                                 "--agent", "cheap-one,cheap-two", "--round", "--foreground",
+                                 "--records", "legacy", *flags])
 
 
 def resume_args(*flags):
@@ -1159,7 +1164,8 @@ raise SystemExit(R.main(sys.argv[1:]))
     launcher.write_text(f'#!/bin/bash\nshift\nexec "{sys.executable}" "{runner}" "$@"\n')
     env = {**os.environ, "HOME": str(tmp_path / "home")}
     started = subprocess.run(["bash", str(launcher), "relay", "start", "--series", "[ap:SERIES]",
-        "--program", "[ap:PROG]", "--agent", "cheap", "--round"], env=env, capture_output=True, text=True, timeout=15)
+        "--program", "[ap:PROG]", "--agent", "cheap", "--round", "--records", "legacy"],
+        env=env, capture_output=True, text=True, timeout=15)
     assert started.returncode == 0, started.stderr
     assert "relay wait" in started.stdout
     state = json.loads((Path(env["HOME"]) / ".local/state/opencode-companion/relay/SERIES.json").read_text())
@@ -2989,7 +2995,7 @@ class AuditRuntime(FakeRuntime):
 def audit_args(*flags):
     return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
         "--agent", "cheap-one,cheap-two", "--audit", "[ap:AUDIT]", "--finder-agent", "finder",
-        "--adjudicator-agent", "ruler", "--foreground", *flags])
+        "--adjudicator-agent", "ruler", "--foreground", "--records", "legacy", *flags])
 
 
 def test_rsm02_cli_accepts_exact_quick_twin_and_reports_cast_refusal(resume_store, process_fixture, monkeypatch, capsys):
