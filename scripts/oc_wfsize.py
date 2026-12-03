@@ -184,7 +184,7 @@ def first_report(current):
 #   id=oc-wfsize@compare,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Compare successive base snapshots using positive additions beside net change. Baseline silently; alert first 256 KiB crossings and later accumulated 256 KiB growth steps. Known daily inbox logs become a summary unless their size takes another step; gaps never dilute an interval below one-day thresholds.,
+#   comment=Compare successive base snapshots using positive additions beside net change and retain named growth sources even below the node threshold. Baseline silently; alert first 256 KiB crossings and later accumulated steps. Known daily inbox logs become a summary unless their size takes another step; gaps never dilute an interval below one-day thresholds.,
 # ]
 def compare(current, previous, now):
     baseline = previous is None
@@ -201,7 +201,7 @@ def compare(current, previous, now):
     report = {**first_report(current), "measured_at": stamp(now), "baseline": baseline, "same_snapshot": same,
               "since": old["snapshot_timestamp"] if old else None, "interval_days": None,
               "net_bytes": None, "added_bytes": None, "removed_bytes": None, "alerts": [],
-              "program_growth": [], "repeat_nodes": 0, "repeat_bytes": 0}
+              "program_growth": [], "growth_sources": [], "repeat_nodes": 0, "repeat_bytes": 0}
     if baseline:
         anchors = {key: size for key, size in current["nodes"].items() if size >= NODE_STEP}
         for key, family in current["families"].items():
@@ -218,6 +218,8 @@ def compare(current, previous, now):
         for key, delta in deltas.items():
             row = current["identities"][key]
             growth[row["program"]] += delta
+            if delta:
+                report["growth_sources"].append({**row, "added_bytes": delta})
             size, before = row["bytes"], old["nodes"].get(key, 0)
             if not delta or size < NODE_STEP:
                 continue
@@ -302,6 +304,11 @@ def report_text(report, report_path):
         else:
             lines.append(f"Program additions exceed 1 MB: {row['handle']} {row['title']} · "
                          f"+{row['added_bytes']:,} bytes; {row['bytes']:,} bytes total.")
+    if any(row["kind"] in ("document", "program") for row in report.get("alerts", [])):
+        named = {row["id"] for row in report["alerts"] if row["kind"] == "node"}
+        for row in sorted(report.get("growth_sources", []), key=lambda r: (-r["added_bytes"], r["id"])):
+            if row["id"] not in named:
+                lines.append(f"Addition source: {identity_line(row)} · additions +{row['added_bytes']:,} bytes")
     if report.get("repeat_bytes"):
         lines.append(f"Known daily inbox logs: {report['repeat_nodes']} new page(s), "
                      f"+{report['repeat_bytes']:,} bytes; summary only, not a fresh node alert.")

@@ -206,6 +206,17 @@ def test_large_same_day_cut_cannot_cancel_new_and_grown_bytes():
     assert {row["kind"] for row in report["alerts"]} == {"document", "program"}
     text = size.report_text(report, Path("/synthetic/report.json"))
     assert "additions +3,000,000 bytes" in text and "net -9,000,000 bytes" in text
+    assert "Addition source: 0000000a Node 10" in text
+
+
+def test_document_growth_names_the_unknown_writer_outside_every_program():
+    _, saved = size.compare(measured(records()), None, NOW)
+    current = measured(records(*(node(n, 250_000, parent=ROOT) for n in range(10, 22))), 1)
+    report, _ = size.compare(current, saved, NOW + timedelta(days=1))
+    assert {row["kind"] for row in report["alerts"]} == {"document"}
+    text = size.report_text(report, Path("/synthetic/report.json"))
+    assert "Addition source: 0000000a Node 10" in text and "program outside a program" in text
+    assert len(report["growth_sources"]) == 12
 
 
 def test_same_snapshot_is_unknown_growth_not_zero():
