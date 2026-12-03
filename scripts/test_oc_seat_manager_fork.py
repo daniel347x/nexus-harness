@@ -170,10 +170,11 @@ PINNED_TURN_INTO = (
     "declined by, or say `none`. Beyond that request you steer, wait on, seal, resume, cancel or restart nothing.")
 
 PINNED_HELPER_POOLS = (
-    "(DeepSeek on Dan's OpenCode Go), then `quick-ds41ollama-flash` (Ollama Cloud Max), "
+    "(DeepSeek on Dan's OpenCode Go), `quick-ds41ollama-flash` (Ollama Cloud Max), "
     "`quick-ds41cmdcode-flash` (Command Code GOAT), `quick-ds41opendesign-flash` (Open Design Go Max), "
-    "then `quick-ds41-flash` on OpenRouter and CAST's remaining outage fallbacks [ap:DDXU5A]. "
-    "Each step is for an outage or provider refusal only, including a later provider error, on the same socket. "
+    "coldest open posture band first, with ladder order breaking ties. A closed or wall pool is skipped while "
+    "another has room. `quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and "
+    "refusal fallbacks, including a later provider error, on the same socket. "
     "This applies to quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
 )
 
