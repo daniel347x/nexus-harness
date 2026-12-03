@@ -3723,7 +3723,7 @@ async function awaitPendingChoice(draftId, press) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Its Manager is fixed at the press with its draft (sendWithStructure takes the press before the structure gate's wait, else this call does); another Manager choice or a failure of its choice since that press stops it with the words kept. It waits on the existing target waiters for a pending choice's validation and writes any stop last. Bound Sends and automatic Replies keep their own binding and guards; journals, receipts and legacy focus return are unchanged.,
+//   comment=Ordinary Send of one draft by id through the Claude, integrated OpenCode and legacy adapters. Its Manager is fixed at the press with its draft (sendWithStructure takes the press before the structure gate's wait, else this call does); before dispatch it stops with its words kept when its bound choice failed (even if a retry later validates that Manager), or when a choice is still pending or another Manager holds authority. A Send whose pressed Manager is again the newest validated choice goes there once. It waits on the existing target waiters for a pending choice's validation and writes any stop last. Bound Sends and automatic Replies keep their own binding and guards; journals, receipts and legacy focus return are unchanged.,
 // ]
 async function send(which, automatic = false, chainFocus, origin = null, replyCurrent = null, pressed = null) {
   const chained = chainFocus !== undefined;
