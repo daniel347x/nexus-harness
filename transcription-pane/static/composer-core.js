@@ -231,7 +231,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Captures the destination at Send orders each pill's work serializes Sends applies the real Refine passage and structure edits and returns effects without IO. Snapshot ownership and the named reload gaps stay explicit.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Captures the destination at Send orders each pill's work serializes Sends applies the real Refine passage and structure edits and returns effects without IO. Ownership loss stops the recorder in state as well as in the shell; named reload gaps stay explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -450,7 +450,8 @@
       }
       case 'reload':
         return { state: fromSnapshot(snapshot(s)), effects: [{ do: 'save' }], notes: ['Words restored; nothing runs by itself. In-flight chunks do not land after reload.'], refused: null, ask: null };
-      case 'otherTab': s.owner = false; break;
+      case 'otherTab':
+        s.owner = false; r.mode = 'off'; r.heard = ''; r.audio = false; break;
       case 'takeBack':
         if (s.owner) return no('This tab already owns the pills.');
         s.owner = true; break;

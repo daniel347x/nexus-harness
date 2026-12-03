@@ -108,6 +108,53 @@
     return sharedPlayback;
   }
   // @beacon[
+  //   id=opc-pane@dictationWireButton,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=The shared recorder tap owner for legacy and composer controls. A touch or pen acts on lift within slop and consumes its one following native click even after layout retargets it; a new press expiry or keyboard activation releases that swallow. Optional hold callbacks preserve the paused Finish menu and cleanup removes every listener.,
+  // ]
+  function wireButton(el, act, options = {}) {
+    const doc = options.document || el.ownerDocument || globalThis.document;
+    const timers = options.timers || globalThis, now = options.now || (() => performance.now());
+    const holdable = options.holdable || (() => false), listeners = [];
+    const on = (node, type, fn, capture) => {
+      node?.addEventListener?.(type, fn, capture); listeners.push(() => node?.removeEventListener?.(type, fn, capture));
+    };
+    let press = null, swallowUntil = 0, swallowTouch = false;
+    const drop = () => { if (press) timers.clearTimeout(press.timer); press = null; };
+    on(doc, 'pointerdown', () => { if (swallowTouch) { swallowUntil = 0; swallowTouch = false; } }, true);
+    on(doc, 'click', event => {
+      if (!swallowTouch) return;
+      const late = now() < swallowUntil; swallowUntil = 0; swallowTouch = false;
+      if (late && event.detail !== 0) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+    on(el, 'pointerdown', event => {
+      event.preventDefault();
+      press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now(), held: false };
+      if (holdable()) press.timer = timers.setTimeout(() => {
+        if (press && holdable()) { press.held = true; options.onHold?.(); }
+      }, HOLD_MS);
+    });
+    on(el, 'pointercancel', drop);
+    on(el, 'pointerup', event => {
+      const p = press; drop();
+      if (!p || p.id !== event.pointerId) return;
+      const touch = event.pointerType === 'touch' || event.pointerType === 'pen';
+      if (p.held) {
+        swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000); options.onHeldLift?.(); return;
+      }
+      if (event.pointerType === 'mouse' || Math.hypot(event.clientX - p.x, event.clientY - p.y) > 12) return;
+      swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000);
+      act(now() - p.at >= LONG_PRESS_MS);
+    });
+    on(el, 'click', event => {
+      if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; swallowTouch = false; event.preventDefault(); return; }
+      swallowUntil = 0; swallowTouch = false; act(false);
+    });
+    on(el, 'contextmenu', event => { event.preventDefault(); if (holdable()) options.onHold?.(); });
+    return () => { drop(); for (const remove of listeners) remove(); };
+  }
+  // @beacon[
   //   id=opc-pane@dictationEngine,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
@@ -768,38 +815,8 @@
     // beside the box, while paused), a press held HOLD_MS opens the finish menu instead, at once, just above the finger; its
     // lift then does nothing (nor a click it sends to the menu).
     function wire(el, act, holdable = () => false) {
-      let press = null, swallowUntil = 0, swallowTouch = false;
-      // A finishing control can disappear before the native click follows its touch lift. Own that one click
-      // here, not on its former node, so a newly exposed Refine or Send control cannot receive it.
-      listenOn(doc, 'pointerdown', () => { if (swallowTouch) { swallowUntil = 0; swallowTouch = false; } }, true);
-      listenOn(doc, 'click', event => {
-        if (!swallowTouch) return;
-        const late = now() < swallowUntil;
-        swallowUntil = 0; swallowTouch = false;
-        // detail 0 is keyboard or assistive activation, not the touch/pen click being consumed.
-        if (late && event.detail !== 0) { event.preventDefault(); event.stopImmediatePropagation(); }
-      }, true);
-      listenOn(el, 'pointerdown', event => {
-        event.preventDefault();
-        press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now(), held: false };
-        if (holdable()) press.timer = timers.setTimeout(() => { if (press && holdable()) { press.held = true; setMenu(true); } }, HOLD_MS);
-      });
-      const drop = () => { if (press) timers.clearTimeout(press.timer); press = null; };
-      listenOn(el, 'pointercancel', drop);
-      listenOn(el, 'pointerup', event => {
-        const p = press; drop();
-        if (!p || p.id !== event.pointerId) return;
-        const touch = event.pointerType === 'touch' || event.pointerType === 'pen';
-        if (p.held) { swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000); liftedAt = now(); return; }
-        if (event.pointerType === 'mouse' || Math.hypot(event.clientX - p.x, event.clientY - p.y) > 12) return;
-        swallowTouch = touch; swallowUntil = now() + (touch ? GHOST_MS : 1000);
-        act(now() - p.at >= LONG_PRESS_MS);
-      });
-      listenOn(el, 'click', event => {
-        if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; swallowTouch = false; event.preventDefault(); return; }
-        swallowUntil = 0; swallowTouch = false; act(false);
-      });
-      listenOn(el, 'contextmenu', event => { event.preventDefault(); if (holdable()) setMenu(true); });
+      listeners.push(wireButton(el, act, { document: doc, timers, now, holdable,
+        onHold: () => setMenu(true), onHeldLift: () => { liftedAt = now(); } }));
     }
     wire(button, actTop);
     if (pauser) wire(pauser, actBottom, () => state === 'paused');
@@ -830,5 +847,5 @@
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
 
-  globalThis.opcDictation = { create, engine, wav, preparePlayback: prepareAllPlayback };
+  globalThis.opcDictation = { create, engine, wireButton, wav, preparePlayback: prepareAllPlayback };
 })();

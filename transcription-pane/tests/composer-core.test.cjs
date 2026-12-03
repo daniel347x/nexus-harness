@@ -242,6 +242,14 @@ test('R8: another tab owns the words until the one take-back event', () => {
   r.act({ type: 'takeBack' }); r.type('p1', 'ours again'); assert.equal(r.s.pills.p1.text, 'ours again');
 });
 
+test('ownership transfer stops the recorder in the core as well as in the hardware shell', () => {
+  const r = rig(); r.act({ type: 'record' }); r.act({ type: 'say', audio: true });
+  r.act({ type: 'otherTab' });
+  assert.equal(r.s.recorder.mode, 'off'); assert.equal(r.s.recorder.audio, false);
+  assert.equal(r.s.recorder.heard, ''); assert.equal(r.s.owner, false);
+  r.act({ type: 'takeBack' }); assert.equal(r.s.recorder.mode, 'off', 'taking ownership never restarts a recording');
+});
+
 test('R9/R10: the bin has no expiry and a second delete alone releases its old chunk', () => {
   const r = rig(); r.act({ type: 'record' }); r.cut('first words');
   const ask = r.event({ type: 'delete', pill: 'p1' });
