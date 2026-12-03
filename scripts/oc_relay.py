@@ -4878,15 +4878,48 @@ def prescreen_manifest_path(state, run_id) -> Path:
 
 
 PRESCREEN_OUTPUT_CHARACTERS = 18_000
-PRESCREEN_HEAD_LINES, PRESCREEN_HEAD_CHARACTERS = 20, 1_000
-PRESCREEN_TAIL_LINES, PRESCREEN_TAIL_CHARACTERS = 150, 4_000
+PRESCREEN_HEAD_LINES, PRESCREEN_HEAD_CHARACTERS = 1, 160
+PRESCREEN_TAIL_LINES, PRESCREEN_TAIL_CHARACTERS = 2, 160
+PRESCREEN_TOTALS_CHARACTERS, PRESCREEN_FAILURE_CHARACTERS = 512, 512
+PRESCREEN_FAILURE_NAME_CHARACTERS = 4_000
+RUNNER_TOTAL_LINE = re.compile(
+    r"^\s*(?:(?:[ℹ#]\s+)?(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+\d+\b"
+    r"|(?:=+\s*)?\d+\s+(?:passed|failed|skipped|errors?)\b|(?:Browser checks|Checks|Tests):)")
+RUNNER_FAILURE_LINE = re.compile(
+    r"^\s*(?:not ok\b|✖|FAIL(?:ED)?(?:\s|:)|ERROR(?:\s|:)|E\s+|test at\b"
+    r"|_+\s+test_\S+|(?:[\w.]*Error)(?:\s|:|\[)"
+    r"|(?:#\s*)?(?:error|failureType|code|expected|actual|operator|message):)")
+RUNNER_FAILURE_NAME_LINE = re.compile(r"^\s*(?:not ok\b|✖(?! failing tests:)|FAIL(?:ED)?(?:\s|:)|ERROR(?:\s|:))")
+
+
+def prescreen_runner_excerpt(lines):
+    """Keep exact runner totals and failure lines, not streamed telemetry, plus short source ends.
+
+    Node's spec/TAP reporters, pytest and browser checks retain their totals,
+    failing names and diagnostic lines in separate bounded source excerpts.
+    Repeated identical reporter lines within one channel are shown once, not
+    deduplicated across independent runs. Separate flags expose a clipped
+    selection; the manifest remains the full authority.
+    """
+    totals = "".join(line for line in lines if RUNNER_TOTAL_LINE.match(line))
+    names = "".join(dict.fromkeys(line for line in lines if RUNNER_FAILURE_NAME_LINE.match(line)))
+    failures = "".join(dict.fromkeys(
+        line for line in lines if RUNNER_FAILURE_LINE.match(line) and not RUNNER_FAILURE_NAME_LINE.match(line)))
+    return {"head": "".join(lines[:PRESCREEN_HEAD_LINES])[:PRESCREEN_HEAD_CHARACTERS],
+            "tail": "".join(lines[-PRESCREEN_TAIL_LINES:])[-PRESCREEN_TAIL_CHARACTERS:],
+            "totals": totals[:PRESCREEN_TOTALS_CHARACTERS],
+            "failure_names": names[:PRESCREEN_FAILURE_NAME_CHARACTERS],
+            "failures": failures[:PRESCREEN_FAILURE_CHARACTERS],
+            "totals_excerpted": len(totals) > PRESCREEN_TOTALS_CHARACTERS,
+            "failure_names_excerpted": len(names) > PRESCREEN_FAILURE_NAME_CHARACTERS,
+            "failures_excerpted": len(failures) > PRESCREEN_FAILURE_CHARACTERS}
 
 
 def prescreen_evidence_outputs(value, manifest_path, json_path):
     """Copy a publication projection, bounding only oversized raw stdout/stderr strings.
 
-    Each excerpt retains exact source prefixes/suffixes and original counts,
-    UTF-8 sha256 and a key path into the complete, unchanged staged manifest.
+    Each excerpt retains runner totals and failure lines, short exact source
+    ends, original counts, UTF-8 sha256 and a key path into the unchanged manifest.
     Small channels and all non-output fields remain exact. This projection is
     never fed back into the internal sections or the clean computation.
     """
@@ -4902,9 +4935,7 @@ def prescreen_evidence_outputs(value, manifest_path, json_path):
             lines = item.splitlines(keepends=True)
             raw = item.encode("utf-8")
             projected[key] = {
-                "excerpted": True,
-                "head": "".join(lines[:PRESCREEN_HEAD_LINES])[:PRESCREEN_HEAD_CHARACTERS],
-                "tail": "".join(lines[-PRESCREEN_TAIL_LINES:])[-PRESCREEN_TAIL_CHARACTERS:],
+                "excerpted": True, **prescreen_runner_excerpt(lines),
                 "lines": len(item.splitlines()), "characters": len(item), "bytes": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "manifest": {"path": str(manifest_path), "json_path": path}}
@@ -4917,7 +4948,7 @@ def prescreen_evidence_outputs(value, manifest_path, json_path):
 #   id=oc-relay@publish_compact_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes blind/open evidence with bounded raw-output head and tail plus complete manifest locators, then their summaries; all four use bounded writes and recover by run identity without rerunning commands.,
+#   comment=Publishes blind/open evidence with runner totals, failure lines, short exact source ends and complete manifest locators instead of oversized telemetry dumps, then the unchanged summaries; all four use bounded writes and recover by run identity without rerunning commands.,
 # ]
 def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
                               final_departures, base_value, head_value, *, journal=None) -> dict:
@@ -4929,7 +4960,8 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
     companion for Phase 2). The blind page holds only the paths, the identity,
     the done-when trace, the base tests, test integrity and worktree
     availability. Only oversized raw output channels in the evidence become
-    exact head/tail excerpts with counts, sha256 and complete manifest locators;
+    runner totals, failure lines and short exact ends with counts, sha256 and
+    complete manifest locators instead of streamed telemetry dumps;
     other fields and all internal sections stay exact. The open page
     holds the gate at the cap, what ran, the final-only departures, the
     process facts, the piece-check applications, repairs, attempts and
@@ -5033,7 +5065,7 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned open and blind evidence; format 1 is unchanged; format 2 stages complete outputs, publishes bounded raw-output excerpts with manifest locators and writes both evidence items and summaries in parts; owner recovery reuses its staged run and standalone staging saves no relay state.,
+#   comment=Builds pinned open and blind evidence; format 1 is unchanged; format 2 stages complete outputs, publishes runner totals, failure lines and short raw-output excerpts with manifest locators, and writes oversized evidence items and summaries in parts; owner recovery reuses its staged run and standalone staging saves no relay state.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
@@ -5041,8 +5073,9 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
     Format 1 keeps the single six-section note, captured in parts when it is larger
     than one Workflowy write (capture_in_parts). Format 2 publishes the blind
     and open summaries as siblings plus their backing evidence items, all in
-    bounded writes. Oversized evidence outputs have exact head/tail excerpts
-    and complete staged-manifest locators, while `sections` remains the complete internal
+    bounded writes. Oversized evidence outputs have runner totals, failure lines,
+    short exact source ends and complete staged-manifest locators, while
+    `sections` remains the complete internal
     evaluation the clean computation reads. An owner close passes the journaled
     run_id: the run's complete command results and outgoing data are staged in
     a publication manifest before any capture, and a recovery reuses them

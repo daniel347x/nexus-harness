@@ -234,10 +234,12 @@ The full authoring forms are on the operating pages above.
   row per leg, from its final own addendum — and process and effort, with
   pointers. Their blind and open evidence is in the evidence dock. Raw
   stdout/stderr channels up to 18,000 characters stay exact; larger channels
-  carry the exact first 20 lines up to 1,000 characters and last 150 lines up
-  to 4,000 characters, with original line/character/UTF-8 byte counts, sha256
-  and an absolute staged-manifest path plus JSON key path to the complete
-  string. No reader is capped. Neither summary holds bulk children, and
+  carry exact runner totals (up to 512 characters), failing names (up to 4,000
+  characters) and diagnostic lines (up to 512 characters), plus the first line and last two lines, each
+  up to 160 characters. Clipped selections are marked separately. Original
+  line/character/UTF-8 byte counts, sha256 and an absolute staged-manifest path
+  plus JSON key path lead to the complete string. No reader is capped.
+  Neither summary holds bulk children, and
   reading the blind note whole delivers no open material. Evaluation evidence
   and the summaries' own closing-excerpt rule are unchanged.
 

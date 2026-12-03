@@ -815,8 +815,10 @@ def test_oversized_prescreen_outputs_keep_exact_head_tail_and_manifest_locator(t
             raw = row[channel]
             assert isinstance(raw, dict), "Oversized raw output must become a head and tail with metadata"
             assert raw == {"excerpted": True,
-                           "head": "".join(lines[:20])[:1_000],
-                           "tail": "".join(lines[-150:])[-4_000:],
+                           "head": "".join(lines[:1])[:160],
+                           "tail": "".join(lines[-2:])[-160:],
+                           "totals": "", "failure_names": "", "failures": "",
+                           "totals_excerpted": False, "failure_names_excerpted": False, "failures_excerpted": False,
                            "lines": len(output.splitlines()), "characters": len(output),
                            "bytes": len(output.encode("utf-8")),
                            "sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
@@ -954,3 +956,38 @@ def test_summary_recovery_decides_by_run_key_before_body_comparison(tmp_path):
     intended = prefix + fenced({"pointers": {"open_evidence": {"key": "prescreen/SERIES/new/open"}}})
     written = R.capture_recovering(runtime, "[ap:SERIES]", open_title, intended)
     assert written != orphan and runtime.notes[orphan] == prefix
+
+
+@pytest.mark.parametrize("signals, totals, names, failures", [
+    ("✖ named Node failure (2ms)\n  AssertionError [ERR_ASSERTION]: wrong value\n"
+     "  expected: 2\n  actual: 1\nℹ tests 80\nℹ pass 79\nℹ fail 1\nℹ skipped 0\n",
+     "ℹ tests 80\nℹ pass 79\nℹ fail 1\nℹ skipped 0\n",
+     "✖ named Node failure (2ms)\n",
+     "  AssertionError [ERR_ASSERTION]: wrong value\n  expected: 2\n  actual: 1\n"),
+    ("not ok 1 - named TAP failure\n  error: wrong value\n  expected: 2\n  actual: 1\n"
+     "# tests 80\n# pass 79\n# fail 1\n# skipped 0\n",
+     "# tests 80\n# pass 79\n# fail 1\n# skipped 0\n", "not ok 1 - named TAP failure\n",
+     "  error: wrong value\n  expected: 2\n  actual: 1\n"),
+    ("FAILED tests/test_example.py::test_name - AssertionError: mismatch\n"
+     "E       AssertionError: mismatch\n================ 1 failed, 2 passed in 0.2s ================\n",
+     "================ 1 failed, 2 passed in 0.2s ================\n",
+     "FAILED tests/test_example.py::test_name - AssertionError: mismatch\n", "E       AssertionError: mismatch\n"),
+    ("FAIL: browser selection keeps the wrong target\nBrowser checks: 10 passed, 1 failed\n",
+     "Browser checks: 10 passed, 1 failed\n", "FAIL: browser selection keeps the wrong target\n", ""),
+], ids=["node", "tap", "pytest", "browser"])
+def test_oversized_runner_output_keeps_totals_failure_names_and_diagnostics(
+        tmp_path, monkeypatch, signals, totals, names, failures):
+    output = "runner invocation\n" + ('ℹ {"streamed telemetry": "' + "x" * 200 + '"}\n') * 200 + signals
+    state, run_id, _ = staged_publication(tmp_path, monkeypatch, output)
+    runtime = PartsRuntime(worktree=tmp_path, tmp=tmp_path)
+    result = R.build_prescreen(state, runtime, run_id=run_id)
+    raw = fence_value(runtime.notes[result["blind_evidence"]["handle"]],
+                      "base_tests")["items"][0]["value"]["stdout"]
+    assert raw["totals"] == totals
+    assert raw["failure_names"] == names
+    assert raw["failures"] == failures
+    assert raw["head"] == "runner invocation\n"
+    assert raw["tail"] == "".join(output.splitlines(keepends=True)[-2:])[-160:]
+    assert not raw["totals_excerpted"] and not raw["failure_names_excerpted"] and not raw["failures_excerpted"]
+    assert "streamed telemetry" not in raw["totals"] + raw["failure_names"] + raw["failures"] + raw["head"] + raw["tail"]
+    assert manifest_string(raw["manifest"]) == output
