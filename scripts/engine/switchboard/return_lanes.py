@@ -300,7 +300,7 @@ def _is_off(dial) -> bool:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.11): arm() takes U1's arming request — one return watch per target and one return_start commitment per authored start, keyed by (program, operation, label), a repeat of the identical request adopting and any change an input conflict; event() claims one completion episode per watch and hands it to its own detached route_return child; fire_start() runs a U2 commitment's checks in the pass and dispatches its start only to its own child (never _fire's synchronous start); start_outcome() is the one settlement dispatcher's U2 kind — a completed start opens the next return watch and queues the factual line, never the default doorbell; status() is return-status's projection; step() is the pass part (relay observations and held-delivery retry); clock() is return_clock's own timer case, no due item meaning no action child. The pass reads only the store and /proc; every fresh Workflowy read runs in a child.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.11): arm() retains each authored input and one watch per target; event() retains the original episode and send identity on duplicate observations and dispatches a later arm's candidate without replacing its prior owner. The child compares native witnesses before promoting that candidate. fire_start() dispatches only its own child; start_outcome() completes the one owner's hand-off; step() handles relay observations and retained notices; clock() dispatches due stored actions. The pass reads only the store and /proc; fresh Workflowy and native reads run in a child.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -384,7 +384,7 @@ class ReturnLanes:
 
     def _open_target(self, program: str, target: dict, label: str, key: str, record: dict, *, by: str,
                      now: float) -> dict:
-        """One target's watch and its armed record (contract §5.2: the arm lives in ``sb_watches.body``)."""
+        """Retain each arm's authored input on its existing watch, without replacing an owned episode's target."""
         t = target or {}
         kind = t.get("kind", "seat")
         session, series, socket = t.get("session"), t.get("series"), t.get("socket")
@@ -396,8 +396,9 @@ class ReturnLanes:
         arms = dict(w.get("return_arms") or {})
         arms[key] = record
         watches.update(self.store, w["id"], return_arms=arms,
-                       return_target={"kind": kind, "session": session, "series": series, "socket": socket,
-                                      "job": t.get("job")})
+                       return_target=(w.get("return_target") if w.get("episode") else None) or {
+                           "kind": kind, "session": session, "series": series, "socket": socket,
+                           "job": t.get("job"), "input_id": t.get("input_id")})
         return {"watch": w["id"], "watches": [w["id"]], "record": record, "program": program}
 
     def _commit_then(self, made: dict, *, by: str, now: float) -> dict:
@@ -493,17 +494,24 @@ class ReturnLanes:
     # -- the event routing (the pass; store and /proc only)
 
     def event(self, w: dict, e: dict, now: float, world: dict) -> list[str]:
-        """One U2 watch's completion event (contract §6.1): one handling claim per established episode, then its own
-        detached routing child. A crash between the action's intent and the claim replays harmlessly: the claim and
-        the once key keep it to one child. An episode a provider action owns claims nothing again — a repeated
-        event for the same completion, even under a new event id, is still that return; its owner settles it."""
+        """Claim the first completion, or retain a newly armed candidate beside the old episode.
+
+        Meta carries no input generation. Only the child may compare native witnesses; the pass never replaces
+        an owned or pending notice merely because Meta supplied another event id. An unarmed turn claims nothing.
+        """
         episode = w.get("episode") or {}
-        if episode.get("event") == e["id"] \
-                or episode.get("state") in ("routing", "claimed", "owned") \
-                or (e.get("kind") == "action.done" and "watch:%d" % w["id"] in str(e.get("subject") or "")
-                    and episode.get("state") == "waking"):
-            return []   # a claimed, routed or owned episode is never claimed again; nor by its own route child's
-                        # action.done while its notice is pending — but a newer seat.ended routes as the new completion
+        arm_keys = list(w.get("return_arms") or {})
+        candidate = bool(episode.get("state") in ("owned", "waking"))
+        if episode.get("event") == e["id"] or episode.get("state") in ("routing", "claimed") \
+                or w.get("pending_episode") \
+                or (e.get("kind") == "action.done" and episode.get("state") in ("owned", "waking")):
+            return []
+        if candidate:
+            consumed = {key for old in [episode, *(w.get("return_episodes") or {}).values()]
+                        for key in old.get("arm_keys", [])}
+            arm_keys = [key for key in arm_keys if key not in consumed]
+            if not arm_keys:
+                return []
         rule_tag = f"watch:{w['id']}"
         row = actions.intend(self.store, "route_return", event=e["id"], rule=rule_tag, program=w.get("program"),
                              target=str(w.get("target")), now=now)
@@ -513,10 +521,12 @@ class ReturnLanes:
             row = return_actions._view(rows[0]) if rows else None
             if row is None:
                 return []
-        if (watches.update(self.store, w["id"], episode={"event": e["id"], "claimed_at": now,
-                                                         "state": "claimed"}) or {}).get("episode", {}) \
-                .get("event") != e["id"]:
-            return []
+        claimed = {"event": e["id"], "claimed_at": now, "state": "claimed", "route_action": row["id"],
+                   "arm_keys": arm_keys}
+        if candidate:
+            watches.update(self.store, w["id"], pending_episode=claimed)
+        else:
+            _save_episode(self.store, w["id"], claimed)
         row = return_actions.annotate(self.store, row["id"], process={"intent": "spawn", "watch": w["id"]})
         if row is None:    # claimed or finished meanwhile: its child or the settler owns it
             return []
@@ -876,11 +886,52 @@ def _input_id(turn) -> str | None:
     return record.get("last_input_uuid") or evidence.get("input_id")
 
 
+def _save_episode(store: Store, watch_id: int, episode: dict, *, promote: bool = False) -> dict:
+    """Keep each route's evidence on its watch; a later arm cannot erase an earlier owner's receipt."""
+    w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
+    pending = w.get("pending_episode") or {}
+    route_id = episode.get("route_action")
+    if not promote and route_id and pending.get("route_action") == route_id:
+        return watches.update(store, watch_id, pending_episode={**pending, **episode})
+    episodes = dict(w.get("return_episodes") or {})
+    previous = w.get("episode") or {}
+    existing = episodes.get(str(route_id)) or (previous if previous.get("route_action") == route_id else {})
+    episode = {**existing, **episode}
+    if previous.get("route_action"):
+        episodes[str(previous["route_action"])] = previous
+    if route_id:
+        episodes[str(route_id)] = episode
+    current = promote or not previous.get("route_action") or previous.get("route_action") == route_id
+    return watches.update(store, watch_id, return_episodes=episodes,
+                          **({"episode": episode} if current else {}),
+                          **({"pending_episode": None} if promote else {}))
+
+
+def _route_watch(store: Store, w: dict, row: dict) -> dict:
+    """Read the episode and authored targets belonging to this route, not a later arm's newest target."""
+    pending = w.get("pending_episode") or {}
+    episode = ((w.get("return_episodes") or {}).get(str(row["id"]))
+               or (pending if pending.get("route_action") == row["id"] else None) or w.get("episode") or {})
+    arms = w.get("return_arms") or {}
+    if "arm_keys" in episode:
+        arms = {key: arms[key] for key in episode["arm_keys"] if key in arms}
+    target = (next(iter(arms.values()), {}).get("target") or w.get("return_target") or {})
+    return {**w, "episode": episode, "return_arms": arms, "return_target": target}
+
+
+def _awaited_input(w: dict, snapshot: dict) -> bool:
+    """A supplied input is the authored witness, never replaced by two agreeing latest-turn reads."""
+    expected = (w.get("return_target") or {}).get("input_id")
+    witness = snapshot.get("identity") or {}
+    observed = witness.get("input") if witness.get("backend") == "claude" else witness.get("last_user")
+    return not expected or expected == observed
+
+
 # @beacon[
 #   id=engine-sb@return_identity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The completion episode's stable return id (contract YTGG90 §6.10; U1 identity rule GPD1Z1 §6.12): read in the route child from U1's existing owners (seat_return_evidence / relay_return_evidence) against the claim's own witness, persisted once on the claimed episode — U1's value unchanged, never re-derived; a mismatched or raising read is a qualified absence that can never support owned. U1's observations and U3's fork labels join on this id.,
+#   comment=The completion episode's stable return id (contract YTGG90 §6.10): consume U1's unchanged id against the already durable native witness and authored input; relay evidence uses its terminal basis and U1's normalized ended clock. Replay keeps the original witness and id; newest-turn mismatches remain qualified and cannot support owned.,
 # ]
 def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None) -> dict:
     """The completion episode's stable return id (contract §6.10; U1 identity rule GPD1Z1 §6.12), read in the child
@@ -900,8 +951,8 @@ def _establish_return_id(sb, w: dict, episode: dict, snapshot: dict, *, now=None
             claimed = bookkeeping.relay_return_evidence(str(series), program=program,
                                                         observed_at=(episode or {}).get("claimed_at") or now)
             if claimed and str(claimed.get("series") or "") == str(series or "") \
-                    and claimed.get("ended") == (episode or {}).get("ended") \
-                    and claimed.get("outcome") == (episode or {}).get("outcome"):
+                    and claimed.get("completion_basis") == "The relay owner's terminal outcome and ended clock" \
+                    and claimed.get("returned_at") == bookkeeping._utc((episode or {}).get("ended")):
                 return {"return_id": claimed["return_id"]}
             return {"return_id_why": "the relay owner's stop identity is another episode or unreadable"}
         session = target.get("session") or w.get("target")
@@ -950,10 +1001,11 @@ def _gate_records(note: str) -> list[dict]:
 
 
 def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False) -> str:
-    """The routing child's body (contract §§6.1, 6.10–6.11): gather the fixed evidence and persist it on the claimed
-    return first, then the evidence check, the ordered match, and the matched action — or the no-rule boundary: the
-    policy read fresh here, ``off`` answered by ``lane3_off``, an installed provider routed, everything else lane 2.
-    A settled row is judged from its receipts, never re-run."""
+    """Persist the claimed witness and original clock before U1's identity lookup, then match or route.
+
+    A later arm's candidate is compared here without destroying the earlier episode. A replay reads that same
+    persisted snapshot and id; a durable provider owner precedes policy selection and suppresses a second wake.
+    """
     watches.ensure(store)                         # a child may arrive before any pass created the tables
     sb = _child_board(store)
     watch_id = int(str(row.get("rule") or "watch:0").split(":")[-1])
@@ -961,16 +1013,29 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     if not rows:
         return _close(store, row, act, "failed", {"why": f"its watch {watch_id} is gone"}, now=now)
     w = watches.view(rows[0])
+    w = _route_watch(store, w, row)
     if settle:
         return _settle_route(sb, store, row, act, w, now=now)
     program = w.get("program")
     now_now = time.time() if now is None else now
-    snapshot = _snapshot(sb, w, now=now_now)
-    identity = _establish_return_id(sb, w, w.get("episode") or {}, snapshot, now=now_now)   # before any provider,
-    episode = {**(w.get("episode") or {}), "snapshot": snapshot,                            # so the context can name it
-               "returned_at": now_now, **identity}
-    watches.update(store, w["id"], episode=episode)
-    w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])   # the row as it now stands
+    episode = w.get("episode") or {}
+    snapshot = episode.get("snapshot") or _snapshot(sb, w, now=now_now)
+    episode = {**episode, "snapshot": snapshot, "returned_at": episode.get("returned_at", now_now)}
+    _save_episode(store, w["id"], episode)             # durable before the owner's later native read
+    raw = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
+    if (raw.get("pending_episode") or {}).get("route_action") == row["id"]:
+        prior = (raw.get("episode") or {}).get("snapshot") or {}
+        same = snapshot.get("identity") is not None and snapshot.get("identity") == prior.get("identity")
+        if same or not _awaited_input(w, snapshot):
+            watches.update(store, w["id"], pending_episode=None)
+            return _close(store, row, act, "done",
+                          {"duplicate": same, "why": "the candidate is not a newly awaited completion"}, now=now)
+        _save_episode(store, w["id"], episode, promote=True)
+        watches.update(store, w["id"], return_target=w.get("return_target") or {})
+    identity = _establish_return_id(sb, w, episode, snapshot, now=now_now)
+    episode = {**episode, **identity}
+    _save_episode(store, w["id"], episode)
+    w = _route_watch(store, watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0]), row)
     ctx = checks.Ctx(store, sb.meta, now or time.time(), {"id": row.get("event"), "kind": "route_return"}, w,
                      program, sb.world)
     failed, check = checks.run(["return_outcome_available"], ctx)
@@ -981,6 +1046,8 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     for label in sorted(arms):
         arm = arms[label]
         for rule in arm.get("then", {}).get("rules") or []:
+            if not _awaited_input(w, snapshot):
+                continue
             try:
                 outcome = extract_outcome(snapshot, rule["when"])
             except ReturnRuleError as error:
@@ -998,8 +1065,8 @@ def route_action(store: Store, row: dict, act, *, now=None, settle: bool = False
     snapshot["outcome"] = first_outcome or {
         "available": False, "source": "native_last_line",
         "reason": "no armed source could be read for this episode; the boundary names it"}
-    watches.update(store, w["id"], episode={**episode, "snapshot": snapshot})
-    w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0])
+    _save_episode(store, w["id"], {**episode, "snapshot": snapshot})
+    w = _route_watch(store, watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (w["id"],))[0]), row)
     if matched is None:
         return _boundary(sb, store, row, act, w, episode, snapshot, now=now)
     label, arm, got = matched
@@ -1019,17 +1086,17 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
     line = (f"{w.get('target')} returned: rule {rule_id} matched ({got['source']} = {value!r}); "
             f"{len(got.get('matched_ids') or [])} rule(s) matched, first chosen")
     if kind == "rearm":
-        watches.update(store, w["id"], episode={**episode, "state": "rearmed", "handled_at": now})
+        _save_episode(store, w["id"], {**episode, "state": "rearmed", "handled_at": now})
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: still running; its watch is retained, no paid re-arm"
     if kind == "none":
-        watches.update(store, w["id"], episode={**episode, "state": "handled", "handled_at": now})
+        _save_episode(store, w["id"], {**episode, "state": "handled", "handled_at": now})
         digest.add(store, w.get("program"), line, now=now)
         watches.close_row(store, w["id"], now=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: recorded and queued, no gate and no new decision"
     if kind == "wake":
-        watches.update(store, w["id"], episode={**episode, "state": "waking", "handled_at": now})
+        _save_episode(store, w["id"], {**episode, "state": "waking", "handled_at": now})
         got_delivery = deliver(sb, w.get("program"), line, watch_id=w["id"], event=row.get("event"),
                                rule=f"return:{rule_id}", now=now)
         if "delivered" not in got_delivery:
@@ -1052,8 +1119,7 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
         sb_returns = sb.returns if getattr(sb, "returns", None) is not None else ReturnLanes(sb)
         said = sb_returns.fire_start(c, {"id": row.get("event"), "kind": "route_return", "session": None},
                                      {"id": row.get("event")}, now, sb.world)
-        watches.update(store, w["id"], episode={**episode, "state": "fired", "handled_at": now,
-                                                "rule": rule_id})
+        _save_episode(store, w["id"], {**episode, "state": "fired", "handled_at": now, "rule": rule_id})
         _close(store, row, act, "done", {"rule": rule_id, "action": kind}, now=now)
         return f"{label}:{rule_id}: its armed start dispatched ({'; '.join(said)})"
     return _boundary(sb, store, row, act, w, episode, (episode.get("snapshot") or {}), now=now,
@@ -1076,7 +1142,7 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
         return_actions.intend_once(store, fresh)
         spawner = sb.world.get("spawn_action")
         (spawner or return_actions.spawn)(store, fresh, now=now)
-    watches.update(store, w["id"], episode={**episode, "state": "fired", "handled_at": now})
+    _save_episode(store, w["id"], {**episode, "state": "fired", "handled_at": now})
     digest.add(store, w.get("program"), line, now=now)
     watches.close_row(store, w["id"], now=now)
     _close(store, row, act, "done", {"fired": kind, "action_row": fresh["id"] if fresh else None}, now=now)
@@ -1087,7 +1153,7 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
 #   id=engine-sb@owned_return,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The ownership predicate of the no-rule boundary (contract YTGG90 §6.10; DECISION XFNOKE item 2) — the seam U3 P3 consumes: an owned answer is honoured only when the named action durably owns THIS exact return episode — would=0, this program's, intended-or-done, and its own evidence.returns naming {"watch": id, "return_id": the stable id} exactly as the ReturnContext gave them. Anything else is lane 2 with the failed condition.,
+#   comment=The ownership predicate U3 P3 consumes (contract YTGG90 §6.10): a scalar action id, would=0, this program, intended-or-done, and evidence.returns naming this exact watch and stable return id. Malformed ids and unproved ownership visibly fall back to lane 2. A durable matching owner remains discoverable after interruption before the watch's owned write.,
 # ]
 def owned_return(store: Store, action_id, program: str, watch_id: int, return_id: str | None) -> tuple[bool, str]:
     """The ownership predicate of the no-rule boundary (contract §6.10; DECISION XFNOKE item 2) — **the seam U3 P3
@@ -1099,6 +1165,8 @@ def owned_return(store: Store, action_id, program: str, watch_id: int, return_id
     return id›}`` exactly as the ReturnContext gave them, written by its owner before it answered. Anything else is
     lane 2 with the failed condition: no such row, another program's action, an action naming another return or
     watch, a failed one, or an episode with no established return id."""
+    if not isinstance(action_id, (int, str)) or isinstance(action_id, bool):
+        return False, "the owned action identity is malformed; it names no existing action"
     rows = store.read("SELECT * FROM sb_actions WHERE id=?", (action_id,))
     if not rows:
         return False, "the owned action does not exist in the store"
@@ -1120,19 +1188,31 @@ def owned_return(store: Store, action_id, program: str, watch_id: int, return_id
     return True, ""
 
 
+def _durable_owner(store: Store, w: dict, episode: dict):
+    """Rediscover the already durable provider claim after an interrupted ownership acknowledgement."""
+    if not episode.get("return_id"):
+        return None
+    for row in store.read("SELECT id FROM sb_actions WHERE would=0 AND state IN ('intended','done')"):
+        holds, _ = owned_return(store, row["id"], w.get("program"), w["id"], episode["return_id"])
+        if holds:
+            return {"route": "owned", "action": row["id"]}
+    return None
+
+
 def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot: dict, *, now=None,
               why: str | None = None) -> str:
     """The no-rule boundary (contract §§6.1, 6.10): the program's policy read fresh here through U1's own lookup;
     ``off`` answered by ``lane3_off``; an installed provider routed with the §6.10 context — ``owned`` honoured only
     through ``owned_return``, the durable-ownership predicate, and then **no delivery at all**: the episode claim
-    records ``state: owned`` with ``owner: {action: ID}`` and the route closes done, its owner settling the return
-    (no later event, relay observation or held-delivery re-route claims it again). Everything else — no provider, a
+    records ``state: owned`` with ``owner: {action: ID}`` and the route closes done, its owner settling the return.
+    Duplicate observations do not replace that claim; only a later authored arm can propose a new episode.
+    Everything else — no provider, a
     failure, an unowned or unrelated action, an episode with no established return id, an unreadable policy — lane 2
     with its reason."""
     now = time.time() if now is None else now
     program = w.get("program")
-    policy, policy_why = _policy_map(program)
     route = None
+    policy, policy_why = _policy_map(program)
     if policy is None:
         context = _context_map(sb, w, episode, snapshot, policy=None)
         route = {"route": "conductor", "reason": f"the policy could not be read ({policy_why})"}
@@ -1170,20 +1250,20 @@ def _boundary(sb, store: Store, row: dict, act, w: dict, episode: dict, snapshot
     if why:
         route = {**route, "reason": f"{route.get('reason')}: {why}"}
     if route.get("route") == "owned":
-        watches.update(store, w["id"], episode={**episode, "state": "owned", "owner": {"action": route["action"]},
-                                                "boundary": route, "hold": None})
+        _save_episode(store, w["id"], {**episode, "state": "owned", "owner": {"action": route["action"]},
+                                       "boundary": route, "hold": None})
         _close(store, row, act, "done", {"boundary": route}, now=now)
         return f"owned by action {route['action']}: nothing delivered; its owner settles this return"
     text = f"{w.get('target')} returned: {route.get('reason')}."
-    watches.update(store, w["id"], episode={**episode, "state": "routing", "boundary": route})
+    _save_episode(store, w["id"], {**episode, "state": "routing", "boundary": route})
     got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
                            rule=f"return:{row.get('rule')}", now=now)
     if "delivered" in got_delivery:
         watches.close_row(store, w["id"], now=now)
         said = f"lane 2 to {got_delivery.get('delivered')} ({route.get('reason')})"
     elif "refused" in got_delivery:
-        watches.update(store, w["id"], episode={**episode, "state": "waking", "boundary": route,
-                                                "delivery": got_delivery})   # pending: nothing sent; again= may retry
+        _save_episode(store, w["id"], {**episode, "state": "waking", "boundary": route,
+                                       "delivery": got_delivery})   # pending: nothing sent; again= may retry
         said = f"lane 2 held ({got_delivery.get('refused')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
     else:
         said = f"lane 2 held ({got_delivery.get('held')}: {' '.join(str(got_delivery.get('why') or '').split())[:120]})"
@@ -1215,7 +1295,7 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
         "tenure": tenure,
         "coverage": coverage,
         "return_id": (episode or {}).get("return_id"),
-        "episode": {"event": (episode or {}).get("event"), "generation": (snapshot.get("native") or {}).get("input_id"),
+        "episode": {"event": (episode or {}).get("event"), "generation": snapshot.get("identity"),
                     "returned_at": (episode or {}).get("returned_at")},
         "target": w.get("return_target") or {},
         "fields": {"outcome": (snapshot.get("outcome") or {}) if isinstance(snapshot, dict) else {},
@@ -1237,8 +1317,9 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
 def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str:
     """A dead routing child's settlement, judged from the row's own receipts (contract §6.11): an episode already
     handled, fired, re-armed or waking stays so; an owned episode is settled by checking the same ownership
-    predicate against the store, never a default delivery; a claimed episode whose snapshot is persisted re-routes
-    in place; a claimed episode with no snapshot yields its claim once; and a child interrupted around its lane-2
+    predicate against the store, never a default delivery. A durable provider claim is rediscovered before a
+    claimed episode re-routes under fresh policy, retaining its original snapshot, clock and id. A claimed episode
+    with no snapshot yields its claim once; and a child interrupted around its lane-2
     send settles by the durable Door identity (``_settle_route_delivery``), never a fresh send."""
     episode = w.get("episode") or {}
     state = episode.get("state")
@@ -1247,12 +1328,17 @@ def _settle_route(sb, store: Store, row: dict, act, w: dict, *, now=None) -> str
                                   w["id"], episode.get("return_id"))
         if holds:
             return _close(store, row, act, "done", {"settled": "owned", "owner": episode.get("owner")}, now=now)
-        watches.update(store, w["id"], episode={**episode, "state": None})   # its owner no longer holds it
+        _save_episode(store, w["id"], {**episode, "state": None})   # its owner no longer holds it
         return _close(store, row, act, "done",
                       {"settled": "its owned action no longer holds this return; the episode re-routes", "why": why},
                       now=now)
     if state in ("handled", "fired", "rearmed", "waking"):
         return _close(store, row, act, "done", {"settled": state}, now=now)
+    owner = _durable_owner(store, w, episode)
+    if owner is not None:
+        _save_episode(store, w["id"], {**episode, "state": "owned", "owner": {"action": owner["action"]},
+                                       "boundary": owner, "hold": None})
+        return _close(store, row, act, "done", {"boundary": owner}, now=now)
     if not episode.get("snapshot"):
         watches.update(store, w["id"], episode={"state": None})   # its claim yields: the next event re-routes
         return _close(store, row, act, "done", {"settled": "its claim yielded; the episode re-routes"}, now=now)

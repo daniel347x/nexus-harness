@@ -222,13 +222,17 @@ def test_one_episode_one_rule_one_watch_owner(lanes_board, child_on_lanes_board,
 def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_board, monkeypatch):
     sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
     from relay_piece_checks import ReturnRuleError
+    cases = []
 
     def arm_and_event(**over):
         digest.add(store, P, "an earlier fact", now=T0)       # a queued line the notice must carry and take
         targets = [dict(t) for t in arm_request()["targets"]]
         targets[0].setdefault("input_id", "u-owned")          # the awaited input the identity fixtures mirror
+        # These are independent provider cases, not successive subscriptions to one completed input.
+        cases.append(len(cases) + 1)
+        targets[0]["session"] = f"ses_provider_case_{cases[-1]}"
         got = sb.returns.arm(arm_request(targets=targets, on_return={"route": "fork"}, **over), by=COND, now=T0)
-        base.ended(store, "ses_worker", subject="WORK01", at=T0 + 60)
+        base.ended(store, targets[0]["session"], subject="WORK01", at=T0 + 60)
         sb.step(T0 + 61)
         row, = spawns[-1:]
         return return_actions._row(store, row["id"], by_id=True)
@@ -361,7 +365,7 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
 
     # a repeated event for the owned return claims nothing new, even under a new event id
     before = len(spawns)
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 70)
+    base.ended(store, owned_watch()["target"], subject="WORK01", at=T0 + 70)
     sb.step(T0 + 71)
     assert len(spawns) == before and owned_watch().get("episode", {}).get("owner") == {"action": owner}
 
@@ -398,7 +402,7 @@ def test_lane3_off_and_absent_provider_use_lane2(lanes_board, child_on_lanes_boa
     actions.finish(store, return_actions._row(store, owner3, by_id=True), "failed", evidence={}, now=T0 + 85)
     settle_like_the_spawned_child(route_row3, now=T0 + 95)             # the predicate fails: the claim yields
     assert owned_watch().get("episode", {}).get("state") != "owned"
-    base.ended(store, "ses_worker", subject="WORK01", at=T0 + 96)
+    base.ended(store, owned_watch()["target"], subject="WORK01", at=T0 + 96)
     sb.step(T0 + 97)
     route_child(store, return_actions._row(store, spawns[-1]["id"], by_id=True), turn=owned_turn())
     done = json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (spawns[-1]["id"],))[0]["receipt"])
