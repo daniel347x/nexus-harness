@@ -1265,13 +1265,14 @@
       ctx.aloud,
       ctx.tags && item ? ctx.tags.appearance(item.key) : '',
       ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null,
-      row.decisions?.map(entry => [entry.id, entry.title, entry.program, entry.outcome, entry.state].join('|')).join('\n') || ''];
+      row.decisions?.map(entry => [entry.id, entry.title, entry.program, entry.outcome, entry.state].join('|')).join('\n') || '',
+      !!ctx.tags?.offered?.()];
   }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared keyed desktop and phone Rounds painter: Desk summaries use the existing stamp parser and sibling View links, with blue-orange presentation. Desk/star/note choices OR over the same existing rows, always retaining unread rounds; all off shows every row. Item keys, facts, marks, holds, jump and whole-message commands are unchanged. Tags notes menus dots and optional aloud keep their existing owners; unchanged paint keys touch no row and batched geometry preserves the reading place. No conversation scroll or body read is owned here.,
+  //   comment=The shared keyed desktop and phone Rounds painter: Desk summaries use the existing stamp parser and sibling View links, with blue-orange presentation. Desk/star/note choices OR over existing rows and always retain unread rounds. Desktop rows gain a sibling click-to-tag icon; phone menus and holds stay unchanged. Item keys facts marks jump and whole-message commands keep their owners. Unchanged paint keys touch no row and batched geometry preserves the reading place; no body read is owned here.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, desk = false, notedOnly = false, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null, aloud = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
@@ -1447,6 +1448,10 @@
       if (tagBox) { tagBox.classList.add('round-tags'); if (tagBox !== li.tagBox) li.append(tagBox); }
       if (li.tagBox && li.tagBox !== tagBox) li.tagBox.remove();
       li.tagBox = tagBox;
+      const tagOpen = item && list.id !== 'm-rounds-list' ? tags?.button?.(item.key, doc, li.tagOpen || null, what) || null : null;
+      if (tagOpen) { tagOpen.classList.add('round-tags-open'); if (tagOpen !== li.tagOpen) li.append(tagOpen); }
+      if (li.tagOpen && li.tagOpen !== tagOpen) li.tagOpen.remove();
+      li.tagOpen = tagOpen;
       if (notes && item) {
         if (!li.noteLine) {
           li.noteAdd = store.noteButton(() => li.noteItem, () => li.noteHint, 'opc-item-note-add round-note-add');

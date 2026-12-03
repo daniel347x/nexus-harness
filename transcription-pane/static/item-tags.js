@@ -128,7 +128,7 @@
   //   id=opc-pane@opcItemTags.attach,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,
   //   kind=ast,
-  //   comment=Attaches another existing item list to the same kind and desktop hover binding. The caller supplies its stamped key and title getters and changed-key repaint; it keeps all row painting membership and geometry. No bar filter picker item index or transport is created. The single panel stays inside this surface's host so using it is not an outside press on the rounds popup.,
+  //   comment=Attaches another existing item list to the same tags kind and explicit click entrances. The caller keeps its stamped keys row painting membership and geometry. No hover opens a panel and no bar filter picker item index or transport is created. The one panel stays inside this surface's host so using it is not an outside press on Rounds.,
   // ]
   function attach(items, hooks) {
     let owner = surfaces.get(items);
@@ -332,10 +332,15 @@
   //   id=opc-pane@opcItemTags.row,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Patches only the picker presentation of one existing catalogue row using its supplied entity key. Checkboxes are lazy and toggle transient picks without repainting the list or writing marks. Starred rows and saved-view cards share this implementation; each caller keeps its row and identity. Done or disposal forgets picks.,
+  //   comment=Patches the picker and desktop tag-icon entrance of one existing catalogue row using its supplied entity key. Checkboxes remain lazy transient picks. The Starred heading gains a sibling click icon without changing its tap hold or menus; saved-view actions use decorate. Done or disposal forgets picks, never marks.,
   // ]
   function row(key, li) {
     if (!mount) return;
+    const heading = li.querySelector(':scope > .opc-stars-heading');
+    if (heading && !li.closest('#m-stars,#m-starred')) {
+      const icon = tagButton(key, li.ownerDocument, heading.querySelector(':scope > .opc-tags-entry-open'), mount.hooks.label(key));
+      if (icon && icon.parentNode !== heading) heading.append(icon);
+    }
     let button = li.querySelector(':scope > .opc-tags-entry-pick');
     if (mount.picking && usable()) {
       if (!button) {
@@ -364,13 +369,17 @@
   //   id=opc-pane@opcItemTags.decorate,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Adds the shared chips picker and compact Tags menu entrance to an existing catalogue card. The caller supplies its exact entity key and DOM slots; no card painter saved value identity builder or transport is introduced. Repeated calls patch only changed chips and retain the controls. View calls this from its permitted paintPanel hook.,
+  //   comment=Adds shared chips picking and explicit tag entrances to an existing saved-view card. Desktop actions gain a small tag icon beside the unchanged menu; phone chips and menus stay as before. The caller supplies its exact key and slots, with no new card identity transport or saved-value writer. Repeated calls retain controls.,
   // ]
   function decorate(key, node, {actions, before = null} = {}) {
     const had = node.querySelector(':scope > .opc-stars-tags'), box = chips(key, had, node.ownerDocument);
     if (box && box !== had) node.insertBefore(box, before);
     else if (!box && had) had.remove();
     row(key, node);
+    if (actions && !ownerOf(node)?.hooks.phone) {
+      const icon = tagButton(key, node.ownerDocument, actions.querySelector('.opc-tags-entry-open'), mount?.hooks.title?.(node) || mount?.hooks.label?.(key));
+      if (icon && icon.parentNode !== actions) actions.append(icon);
+    }
     let more = actions?.querySelector('.opc-tags-entry-more');
     if (offered() && actions && !more) {
       more = make(node.ownerDocument, 'button', 'opc-tags-entry-more', '⋯');
@@ -428,40 +437,28 @@
   //   id=opc-pane@opcItemTags.bindEntries,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Delegates desktop mouse dwell from an existing catalogue or rounds list to the one tags panel. Optional row selectors and key/title getters adapt saved-view cards without changing the Starred or rounds defaults. No saved body or membership read. Untouched previews leave on scroll or pointer exit; interaction pins until Close Escape or light dismissal. Phone hover stays absent and existing holds are unchanged.,
+  //   comment=Retains the existing list binding lifecycle without any mouse-dwell listeners. Tag buttons chips and menus open the one persistent editor explicitly. Ordinary row taps and existing phone or Rounds holds remain owned by their painters.,
   // ]
   function bindEntries(owner) {
-    const {items} = owner.hooks, doc = owner.node.ownerDocument, win = doc.defaultView;
-    const rowOf = target => {
-      const li = target?.closest?.(owner.hooks.rowSelector || (owner === mount ? '.opc-stars-item' : 'li'));
-      return li && li.parentElement === items ? li : null;
-    };
-    const keyOf = li => owner.hooks.key ? owner.hooks.key(li) : li.dataset.key;
-    const titleOf = li => owner.hooks.title ? owner.hooks.title(li) : owner.hooks.label(li.dataset.key);
-    const over = event => {
-      if (event.pointerType !== 'mouse' || owner.hooks.phone || items.closest('#m-stars,#m-starred')) return;
-      const li = rowOf(event.target);
-      if (!li || !keyOf(li) || li.contains(event.relatedTarget) || event.target.closest('a,input,button:not(.opc-stars-head,.round-jump)')) return;
-      if (panel?.node.matches(':popover-open') && (!panel.hover || panel.sticky)) return;
-      cancelHover();
-      owner.hoverRow = li;
-      owner.hoverTimer = win.setTimeout(() => {
-        if ((mount === owner || surfaces.get(items) === owner) && owner.hoverRow === li && li.isConnected && usable() && !(panel?.node.matches(':popover-open') && (!panel.hover || panel.sticky))) {
-          openPanel(keyOf(li), li, titleOf(li), true);
-        }
-      }, 350);
-    };
-    const out = event => {
-      const li = rowOf(event.target);
-      if (li && !li.contains(event.relatedTarget)) { owner.hoverRow = null; leaveHover(event.relatedTarget); }
-    };
-    const scroll = event => { if (!panel?.node.contains(event.target)) dismissHover(); };
-    items.addEventListener('pointerover', over);
-    items.addEventListener('pointerout', out);
-    doc.addEventListener('scroll', scroll, {capture: true, passive: true});
-    return () => {
-      items.removeEventListener('pointerover', over); items.removeEventListener('pointerout', out); doc.removeEventListener('scroll', scroll, true);
-    };
+    return () => {};
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemTags.tagButton,
+  //   slice_labels=opc-pane,opc-marks,
+  //   kind=ast,
+  //   comment=Paints a small explicit tag button for an existing item or saved-view key. Its click opens the same persistent editor and never reaches the row tap or hold; no hover listener, store or transport is added. Callers keep the sibling button in their own action rail.,
+  // ]
+  function tagButton(key, doc, held = null, title = '') {
+    if (!offered()) { held?.remove(); return null; }
+    const button = held || make(doc, 'button', 'opc-tags-entry-open', '🏷');
+    if (!held) button.addEventListener('click', event => {
+      event.preventDefault(); event.stopPropagation();
+      edit(button.dataset.tagKey, button, button.tagTitle || 'this entry');
+    });
+    button.dataset.tagKey = key; button.tagTitle = title || 'this entry';
+    button.title = 'Tag ' + button.tagTitle; button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-haspopup', 'dialog');
+    return button;
   }
 
   // A row's chips, painted into its own box (made on its first tag; null while the item carries none, so an untagged
@@ -755,7 +752,7 @@
   //   id=opc-pane@opcItemTags.edit,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Opens the one tags panel on an existing item or saved-view entity key. Cold entrances await the same marks kind; partial commands never write a star saved trail note or version. Catalogue owners keep their positive-filter editing exception and bulk targets; NOT always wins. Rounds stay bulk-free with their backlog explanation and unchanged membership. Desktop hover uses this same editor.,
+  //   comment=Opens the one persistent tags panel from an explicit icon chip or menu. Cold entrances await the same marks kind; partial commands never write a star saved trail note or version. Catalogue owners keep their positive-filter editing exception and bulk targets; NOT always wins. Rounds stay bulk-free with their backlog explanation and unchanged membership.,
   // ]
   function edit(key, anchor, title = '') {
     return entityKey(key) ? openPanel(key, anchor, title) : false;
@@ -845,11 +842,23 @@ html[data-view-embed="desktop"] .opc-tags-entry-more{min-height:26px;font-size:1
 .opc-tags-panel .opc-tags-bulk button.opc-tags-delete{margin-left:auto;color:#ffbdad}
 .opc-tags-new{display:flex;gap:6px;margin:0}
 .opc-tags-new-name{flex:1}
+.opc-tags-entry-open{flex:none;width:24px;min-height:24px;margin:0;padding:1px 2px;border:0;border-radius:5px;background:transparent;color:var(--link,#9ac3ff);font:15px system-ui;cursor:pointer}
+.opc-tags-entry-open:is(:hover,:focus-visible){background:#29405a;outline:1px solid #719bc6}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open){grid-template-columns:minmax(0,1fr) auto auto auto}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open)>.opc-stars-head{grid-area:1/1/4/5}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open)>.opc-tags-entry-open{grid-area:1/3;align-self:center;z-index:1}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open)>.opc-stars-entry-more{grid-area:1/4}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open):has(>.opc-stars-entry-listen:not([hidden])){grid-template-columns:minmax(0,1fr) auto auto auto auto}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open):has(>.opc-stars-entry-listen:not([hidden]))>.opc-stars-head{grid-area:1/1/4/6}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open):has(>.opc-stars-entry-listen:not([hidden]))>.opc-tags-entry-open{grid-area:1/4}
+:is(#item-stars,#stars-pane) .opc-stars-heading:has(>.opc-tags-entry-open):has(>.opc-stars-entry-listen:not([hidden]))>.opc-stars-entry-more{grid-area:1/5}
+#history-rounds-list>li>.round-tags-open{grid-column:2;grid-row:1;justify-self:end;align-self:start;z-index:1;margin-right:52px}
+#history-rounds-list>li:has(>.round-tags-open) .round-head{padding-right:78px}
 `;
     (doc.head || doc.documentElement).append(sheet);
   }
 
-  globalThis.opcItemTags = Object.freeze({bar, admits, signature, appearance, attach, chips, decorate, edit, row, clearFilter, offered, usable,
+  globalThis.opcItemTags = Object.freeze({bar, admits, signature, appearance, attach, chips, decorate, edit, row, button:tagButton, clearFilter, offered, usable,
     tagsOf: key => (usable() ? tagsOf(key) : []).map(tag => ({...tag})), all: () => ordered.map(tag => ({...tag})), COLORS: COLORS.map(([name]) => name)});
   if (recorded()) marks();
 })();

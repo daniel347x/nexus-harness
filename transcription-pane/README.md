@@ -3483,11 +3483,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   and the bottom ⋯; on the phone the press-and-hold menu), or a press on its chips. The panel lists every tag: a press
   puts one on or takes it off at once (no Save, no question), and a name typed under them makes a new tag, with a colour
   no other tag uses, already on that entry. Under a lit chip the entry stays listed while its panel is open and leaves
-  only when the panel closes, so several tags can go on (NOT still hides it at once). **Desktop hover:** dwell briefly
-  over an entry to open that same panel without a menu, its current tags checked. It disappears when you scroll or
-  leave it without using it; moving from the entry into the card keeps it open. A press or keyboard interaction inside
-  makes it persistent while you scroll, with **Close** and Escape. Toggling and New tag apply at once; there is no Save
-  or expiry timer. Explicit menu/chip entrances remain persistent. The phone keeps its entry-head hold menu unchanged.
+  only when the panel closes, so several tags can go on (NOT still hides it at once). **Desktop tagging is click-only:**
+  the small **🏷** at each entry's top right opens that same persistent editor. Hovering or crossing a row opens nothing.
+  The editor stays while you scroll, with **Close** and Escape; toggling and New tag apply at once, without Save or an
+  expiry timer. Menu and chip entrances remain. The phone keeps its entry-head hold menu unchanged.
   **To manage the tags:** the bar's **🏷 Tags** (or **✎ Edit tags**
   in an entry's panel): a press on a tag opens it — its name (a name another tag has is refused), its colour (ten),
   **＋ Tag all N shown** and **− Untag the N shown** (every entry the list shows now, in chunks of 100 keys, with an
@@ -3498,7 +3497,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   vocabulary. Read Aloud walks the ★ list as its chips leave it. Tags stay with an
   item through unstar, restar, trimming and archiving, as its note does. No tag action writes a star, a note or a saved
   copy. **Rounds tagging:** every settled message or reply row with a stamped item key offers **⋯ → 🏷 Tags**, starred
-  or not, on desktop and phone. Its coloured chips reopen that same panel, and desktop dwell opens the same hover card.
+  or not, on desktop and phone. Its coloured chips reopen that same panel; the desktop row's top-right **🏷** opens it on click, never hover.
   The phone's row hold still reads the whole message; use its visible **⋯** for Tags. The card explains that tagging
   does not star the turn or save a copy: ★ Starred can find it by tag once it is starred, or while it keeps a saved note.
   Unstar, restar, trimming and archiving do not remove assignments, but a never-starred tagged turn does not acquire
@@ -3508,7 +3507,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   keyed rounds painter; there is no per-row request or new poll. **Activation for rounds tagging and the removed
   32-tag bound:** the Manager's guarded pane-server restart, then a reload of desktop and `/m`; no worker restart.
   A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
-  multi-select and the hover card need only a reload of the desktop App and `/m`, no new server restart. The original
+  multi-select and click-only tagging need only a reload of the desktop App and `/m`, no new server restart. The original
   `item-tags` kind must already be served; an older server's 404 hides tags for that page until reloaded after its restart.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
@@ -5070,7 +5069,7 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
    does not prove that trail update: the server cannot infer intent. A missing entry still accepts whole creation/Undo.
   Removing a saved view or Recent root, and combined item
   unstar plus note deletion, preserve the displaced note before their existing canonical mutation; no saved body is removed.
-- **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor, partial bulk commands and hover card used by
+- **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor and partial bulk commands used by
   ★ Starred and Rounds, not another metadata channel. Each saved card's new **⋯ → 🏷 Tags**, or its coloured chips,
   tags that view immediately on desktop and phone; tagging never opens it or changes its frozen trail, note, versions
   or ★. The bar's positive chips OR together; right-click a chip on desktop, or press and hold one on the phone,
@@ -5079,8 +5078,8 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   Views and turns share definitions: create, rename, recolour and delete here affect the same vocabulary elsewhere,
   and zero-count definitions remain visible in name order. The delete confirmation counts both kinds separately.
   **☑ Select** picks saved cards for the existing shown/picked bulk path and inverse Undo; unrelated tags survive
-  concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. Desktop dwell
-  opens the same preview: leaving or scrolling dismisses it until used, after which Close or Escape closes it alone.
+  concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. The desktop card's
+  top-right **🏷** opens the editor on click; hovering opens nothing. Close or Escape closes the editor alone.
   On the phone use ⋯ or chips; card holds gain no new behavior. View's positive / NOT choices are remembered in
   `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
   Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
@@ -6512,14 +6511,14 @@ The ★ list's tags: `tests/test_item_tags.py` proves the `item-tags` kind on a 
 marks route), and `--suite starred-tags` drives the actual list, tags module and marks client on a desktop and a phone
 host over an in-memory kind: the list without the module and on an older server, the bar and its counts, a row's
   chips, positive/NOT filters and their device memory, desktop right-click and phone chip holds, individual entry
-  picking and the same partial bulk add/remove with exact Undo, the desktop hover card before and after interaction,
+   picking and the same partial bulk add/remove with exact Undo, no hover opening and the persistent desktop tag-icon entrance,
   an entry's panel, the manage panel, tag-all-shown in chunks with partial Undo preserving concurrent unrelated tags,
   U19's row identity, a way in and no write to the
   item store. `--suite starred-tags-scale-3000` and `-10000` are opt-in real-frame measurements of the tagged list on
   both hosts (mount, one tag change, positive/NOT chips, one picked row and the text filter), observations only.
 `--suite rounds-tags` uses the real shared rounds painter, tags module, item menus and marks client on desktop and phone
 hosts with their actual styles: cold loading before any Starred mount, never-starred message and reply tagging, the
-saved-backlog explanation, chips, changed-key repaint and reading position, last-good / 404 behavior, desktop hover,
+  saved-backlog explanation, chips, changed-key repaint and reading position, last-good / 404 behavior, desktop click-only tagging,
 phone layout and unchanged row hold, Escape, and one panel and kind serving both lists without rounds bulk actions.
 `--suite rounds-tags-scale` is opt-in evidence at 650 rounds / 1,300 visible rows with a 10,000-item tag document:
 without tags, cold delivery and settled painting, warm first paint, unchanged painting and one tag change. These are
@@ -6528,7 +6527,7 @@ suite uses real frames too, keeping its desktop half after the phone sequence ra
 `--suite view-tags` loads the actual View page as both device frames over inert marks transport: saved-key partial
 commands, shared definitions and zero-count chips, OR / NOT and phone holds, catalogue-local preferences across reloads,
 chips and menus that never open a view, picked bulk tagging and concurrent partial Undo, Unstar / Undo, unchanged
-card and note nodes, desktop hover, phone geometry, external definition deletion, last-good and 404 behavior.
+  card and note nodes, desktop click-only tagging, phone geometry, external definition deletion, last-good and 404 behavior.
 `--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
 with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
 preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
