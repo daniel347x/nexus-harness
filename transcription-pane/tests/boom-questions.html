@@ -39,7 +39,7 @@
         if(u.host==='openrouter.ai') {
           f.provider.push(body);
           if(f.hold)await new Promise((resolve,reject)=>{f.release=resolve;options.signal.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true});});
-          return json({choices:[{finish_reason:'stop',message:{content:f.clean}}]});
+          return json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(body).includes('STRUCTURE MODE')?'[]':f.clean}}]});
         }
         if(u.pathname==='/api/dictation'){f.audio++;return json({text:'boon Echelon pipe line',seconds:.1});}
         if(u.pathname==='/api/boom') {
@@ -83,7 +83,7 @@
         document.addEventListener('keydown',event=>{if(event.key==='Enter'&&event.ctrlKey)window.mainSends++;});
       `;
       const loaded=new Promise(resolve=>frame.onload=resolve);
-      frame.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="'+S+'note-editor.css"><link rel="stylesheet" href="'+S+'boom-question.css">'+
+      frame.srcdoc='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="'+S+'note-editor.css"><link rel="stylesheet" href="'+S+'dictation-flow.css"><link rel="stylesheet" href="'+S+'boom-question.css">'+
         '<body style="margin:0;background:#151922;color:#e4e8ef"><textarea id="manager-draft">MAIN MANAGER DRAFT</textarea>'+
         '<iframe id="'+(device==='phone'?'m-glimpse-frame':'desktop-view-frame')+'" style="width:100%;height:740px;border:0"></iframe>'+
         '<script>'+safe(bootstrap)+'<\/script>'+modules.map(name=>'<script src="'+S+name+'"><\/script>').join('')+'</body>';
@@ -166,10 +166,11 @@
         f.complete=false;B('[data-boom-act="question-menu"]').click();B('[data-boom-act="ask-question"]').click();
         await until(()=>d.querySelector('.boom-question'),'question editor, dictated send');
         check('phone: acknowledged question words do not return on reopening',Q('textarea').value==='');
-        Q('.boom-question-mic').click();await until(()=>Q('.boom-question-mic').dataset.state==='recording','microphone');
-        Q('.boom-question-mic').click();await until(()=>f.audio===1&&Q('.boom-question-refine').textContent==='Refine'&&Q('textarea').value.includes('Cleaned Echelon'),'dictated chunk');
-        Q('.boom-question-chunk').click();await until(()=>f.requests.filter(body=>body.mode==='ask').length===3,'dictated Send');
-        check('phone: unchanged dictation recorder transcribes, Refines with program context and sends through Boom only',f.audio===1&&
+        Q('.opc-dictation-mic').click();await until(()=>Q('.opc-dictation-mic').dataset.state==='recording','microphone');
+        Q('.opc-dictation-mic').click();await until(()=>f.audio===1&&Q('.boom-question-refine').textContent==='Refine'&&Q('textarea').value.includes('Cleaned Echelon'),'dictated chunk');
+        Q('.opc-dictation-chunk').click();await until(()=>f.requests.filter(body=>body.mode==='ask').length===3,'dictated Send');
+        check('phone: shared dictation transcribes, Refines and structures with program context, then sends through Boom only',f.audio===1&&
+          f.provider.some(body=>JSON.stringify(body).includes('STRUCTURE MODE'))&&
           f.requests.filter(body=>body.mode==='ask').at(-1).question==='Cleaned Echelon question.'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT');
       }
       check(device+': controls remain within the visible box and the page has no sideways overflow',
