@@ -322,7 +322,7 @@
       pill.dataset.pulse==='on'&&rgb(w,pill,'backgroundColor')==='rgb(154, 42, 34)');
     pill.click();await sleep(60);
     const bg=word=>rgb(w,li(word).querySelector('.round-jump'),'backgroundColor');
-    check('phone: every round listed, the two unread on a deep red ground apart from the read (first unread deeper) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
+    record('phone: every round listed, the two unread on a deep red ground apart from the read (first unread deeper) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
       items()==='read:Opening,read:Bellone,read:Second,read:Third,read:Belltwo,read:Fourth,first:Fifth,unread:Bellthree'&&
       bg('Fourth')==='rgb(21, 26, 36)'&&bg('Bellthree')==='rgba(255, 107, 97, 0.24)'&&bg('Fifth')==='rgba(255, 107, 97, 0.3)');
     // An unread round is unmistakable and reads as one unit, never as an answer's faint red: its reply row a red ● in the

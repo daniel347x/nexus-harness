@@ -196,6 +196,81 @@
     });
   }
 
+  async function pausedRenewalSend() {
+    await report.run('U29-R16', 'P3.1/T17', 'A Send beyond the old newest key arrives during a paused renewal without Following or losing the reading place', async () => {
+      const sample = F.fixture({rows: 1290}), env = F.environment([sample]);
+      const host = await F.mount(env, {id: 'paused-renewal-send'});
+      const firstStates = [];
+      let observer;
+      try {
+        await host.open('host-stored', {manager: true});
+        await host.whole();
+        // Each ten-record fixture turn ends with its reply in slot 7. Read the
+        // previous turn's reply, one turn above the newest, with its head clipped.
+        const readingRow = env.data('host-stored').events[1277];
+        await host.place(readingRow.seq);
+        const before = host.snapshot(), chat = host.chat(), oldNewest = before.coverage.hi;
+        const nodes = [...chat.rows.values()].map(row => row.node), first = host.el('first');
+        const firstState = phase => firstStates.push({phase, pressed: first.getAttribute('aria-pressed')});
+        firstState('paused');
+        observer = new host.w.MutationObserver(records => {
+          for (const record of records) firstStates.push({phase: 'attribute', before: record.oldValue,
+            pressed: first.getAttribute('aria-pressed')});
+        });
+        observer.observe(first, {attributes: true, attributeOldValue: true, attributeFilter: ['aria-pressed']});
+        if (before.following || !before.coverage.atEnd || oldNewest !== 1289 || before.anchor?.uuid !== readingRow.uuid)
+          throw Error('The paused reading row must be one turn above the resident newest turn');
+        const gap = F.serviceGap(host);
+        const during = await F.heldGap(host, gap);
+        // The real inert Send commits while the first fresh repair answer is
+        // held. Its normal wire receipt is held too, not replaced by a mock.
+        const ack = env.wire.plan({id: 'u29_r16_send_ack', path: '/api/claude/send', tab: host.id, hold: true});
+        const words = 'This message arrives beyond the old newest key while I keep reading the previous turn.';
+        host.el('draft').value = words;
+        host.el('draft').dispatchEvent(new host.w.InputEvent('input', {bubbles: true, inputType: 'insertText', data: words}));
+        const sending = host.api.send();
+        Promise.resolve(sending).catch(error => host.errors.push(String(error.stack || error)));
+        await host.until(() => [...env.wire.pending.values()].some(value => value.request.rule === ack), 'the inert Send commits before its ACK');
+        const commits = env.wire.mutations.filter(value => value.kind === 'inert-send');
+        const commit = commits[0], data = env.data('host-stored');
+        if (commits.length !== 1 || commit.body.submitted !== words || data.events.length !== oldNewest + 1)
+          throw Error('The fixture must publish exactly the intended Send after the old newest key');
+        const uuid = 'u29_sent_' + commit.body.messageUuid;
+        const sentRow = {...F.copy(data.events.find(event => event.kind === 'user')), uuid, rowId: uuid,
+          recordRef: 'u29_sent_record', seq: oldNewest + 1, text: words, textBytes: H.bytes(words),
+          time: data.events.at(-1).time + 1, star: {key: 'item:' + data.sessionKey + '@' + uuid}};
+        env.wire.change('host-stored', {insert: [{at: data.events.length, event: sentRow}]});
+        env.wire.release(ack);
+        await host.finish(sending, 'the intended Send receipt');
+        const heldNodes = nodes.every(node => node.isConnected);
+        firstState('Send committed while repair is held');
+        const repaired = await F.completeGap(host, gap);
+        firstState('renewal published');
+        const arrived = () => host.snapshot().rows.some(row => row.uuid === uuid && row.text === words);
+        const ticks = [];
+        for (let tick = 1; tick <= 4 && !arrived(); tick++) {
+          await host.tick();
+          await host.advance(32);
+          ticks.push({tick, arrived: arrived(), following: host.api.state.follow, anchor: host.anchor()});
+          firstState('tick ' + tick);
+        }
+        const after = host.snapshot(), sameChat = host.chat() === chat, sameNodes = F.sameSurvivors(before, after);
+        const place = !after.following && F.held(before.anchor, after.anchor, 2);
+        const notPressed = firstStates.every(value => value.pressed !== 'true' && value.before !== 'true');
+        const staleEpoch = host.reads().slice(gap.readsAt).some(request =>
+          request.status === 409 && request.reply?.status === 'stale-epoch');
+        return {passed: staleEpoch && heldNodes && arrived() && sameChat && sameNodes && place && notPressed &&
+          ticks.every(value => !value.following),
+        detail: {before: compact(before), held: compact(during), repaired: compact(repaired), after: compact(after),
+          oldNewest, sentRow: F.copy(sentRow), commit: F.copy(commit), ticks, firstStates,
+          staleEpoch, heldNodes, arrived: arrived(), sameChat, sameNodes, place, notPressed,
+          reads: host.reads().slice(gap.readsAt).map(request => ({id: request.id, query: request.query,
+            status: request.status, replyEpoch: request.reply?.fileEpoch})),
+          fixtureSha256: await H.hashFixture(sample)}};
+      } finally { observer?.disconnect(); await env.dispose(); }
+    });
+  }
+
   async function geometry() {
     await report.run('U29-R14', 'P3.1/RP1', 'Renewal facts publish during a moving finger but the clipped keyboard/width anchor paints at stillness', async () => {
       window.deviceRequest = {width: 390, height: 844, mobile: true, token: 'u29-renewal-geometry'};
@@ -313,6 +388,7 @@
       await twoInstances();
       await backgroundSend();
       await run('U29-R15', 'An OpenCode Manager renews the same index window and composer', 'middle', {}, {source: 'opencode'});
+      await pausedRenewalSend();
     }
   } catch (error) {
     report.record('U29-renewal-fixture', 'P3.1', 'The renewal fixture completes its declared trace', false, {error: String(error.stack || error)});
