@@ -689,10 +689,20 @@ class _Tree:
         return value
 
 
+def _canonical_running_policy(policy):
+    """The decoded policy as its history readers read it: an unquoted running_prefix
+    on/off really decodes to True/False, and both spellings carry the same canonical
+    meaning. Absent keys, checkpoint stamps and every other field are untouched."""
+    value = (policy or {}).get("running_prefix")
+    if value is True or value is False:
+        return {**policy, "running_prefix": "on" if value else "off"}
+    return policy or {}
+
+
 class _History:
     """The §4 walk and §5 classifier; authored independence only changes delivery."""
     def __init__(self, tree, assignment, policy):
-        self.t, self.assignment, self.policy = tree, assignment, policy
+        self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
         self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
 
@@ -886,6 +896,8 @@ class _History:
             self.barriers.append(("owed", scope, None, False))
         for c in consolidations:
             if not self.t.accepted(c) and (self.t.consolidation(c) or {}).get("kind") == "PREFIX":
+                # The policy's selection arrives canonical (see _canonical_running_policy):
+                # the decode's True and the authored string on are the same running meaning.
                 running = (self.t.consolidation(c) or {}).get("running_prefix") is True or self.policy.get("running_prefix") == "on"
                 self.barriers.append(("pending PREFIX", scope, c, running))
                 later = rows[rows.index(c) + 1:]
