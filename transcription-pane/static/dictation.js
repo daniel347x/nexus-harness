@@ -106,7 +106,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -123,14 +123,35 @@
     let state = 'idle', mic = null, openingMic = null, rec = null, seq = 0, pumping = false, turn = 0;
     let playbackHandoff = null, closingMic = null;
     const diagnostics = [];
+    let traceSeq = 0, tracedTo = 0;  // rows numbered as written; the last one already sent to the server with a chunk
     // Passive evidence only: no text/audio/key capture, storage, IO, timers or effect on dispatch.
     function trace(r, phase, detail = {}) {
       try {
         diagnostics.push({ at: new Date().toISOString(), turn: r?.turn ?? null, draftId: r?.id ?? null,
           managerId: options.targetId?.() ?? null, managerLifecycle: options.targetLifecycle?.() ?? null,
           boxDraftId: draftId(), phase, ...detail });
+        Object.defineProperty(diagnostics.at(-1), 'n', { value: ++traceSeq });  // not copied into the Finish trace
         if (diagnostics.length > 200) diagnostics.shift();
       } catch (_) { /* Diagnostics never stop a recording or Send. */ }
+    }
+    // Leg 3 (12-03): the recorder's own trace rides on each chunk to the pane server, which keeps it beside that recording
+    // (dictation.py pageTrace), so where a chunk went, and why, is never asked of Dan. Ids, states and phases only, no
+    // words or audio: this moment's snapshot and the rows written since the last chunk's (at most 24), under 15 KB.
+    function traceHeader(item) {
+      try {
+        const fresh = diagnostics.filter(row => row.n > tracedTo).slice(-24);
+        if (fresh.length) tracedTo = fresh.at(-1).n;
+        const skip = new Set(['at', 'turn', 'draftId', 'boxDraftId', 'phase', 'managerId', 'managerLifecycle']);
+        const rows = fresh.map(row => [row.at.slice(11, 23), row.turn, row.draftId, row.boxDraftId, row.phase,
+          Object.fromEntries(Object.entries(row).filter(([key]) => !skip.has(key)))]);
+        const snap = { v: 1, chunk: item.seq, chunkDraft: item.id, tries: item.tries, state, box: draftId(),
+          rec: rec ? { id: rec.id, seen: rec.seen, turn: rec.turn } : null, manager: options.targetId?.() ?? null,
+          queue: queue.slice(0, 12).map(i => [i.seq, i.id, i.state]),
+          records: [...records].slice(-8).map(x => [x.id, x.turn, x === rec ? 'live' : x.sends ? 'sending' : 'draining']), rows };
+        let text = encodeURIComponent(JSON.stringify(snap));
+        while (text.length > 15000 && snap.rows.length) { snap.rows.shift(); text = encodeURIComponent(JSON.stringify(snap)); }
+        return text.length > 15000 ? null : text;
+      } catch (_) { return null; }  // never stops a chunk
     }
     const finishes = [];  // each finished recording's drain: {send, recording}, completed on its own (Leg 18)
     let deafened = false;  // the last recording stopped deaf: the big button says so until the next tap (the status line moves on)
@@ -416,7 +437,8 @@
       item.state = 'sending'; item.sentAt = now(); paint();
       try {
         let response;
-        try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: item.body }); }
+        const traced = traceHeader(item);
+        try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav', ...(traced ? { 'X-Dictation-Trace': traced } : {}) }, body: item.body }); }
         catch (error) { throw Object.assign(new Error('could not reach the pane server (' + (error?.message || 'network') + ')'), { retry: true }); }
         const reply = await response.json().catch(() => null);
         if (!response.ok) {
@@ -723,6 +745,8 @@
       target: () => rec?.id ?? null,
       sendingOn: id => [...records].some(x => x.id === id && x !== rec && x.sends),
       diagnostics: () => diagnostics.map(row => ({ ...row, ...(row.outcomes ? { outcomes: [...row.outcomes] } : {}) })),
+      // The page's own row in the recorder's trace (m.js: the box showing a draft while a recording is live). Passive.
+      note: (phase, detail = {}) => trace(rec, phase, detail),
       draining: id => [...records].some(r => r.id === id && r !== rec),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }

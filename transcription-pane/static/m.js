@@ -516,6 +516,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       shownDraft=d.id; state.draftRevision++;
       try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
     }
+    if (dictation?.target?.() != null) dictation.note?.('box shows',{to:d.id,moved});  // the recorder's trace (server-kept)
     const following=dictation?.follow?.();
     if (following) void following.then(result=>{
       if (result !== 'busy' || !drafts) return;

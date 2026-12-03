@@ -3329,11 +3329,24 @@ class Handler(BaseHTTPRequestHandler):
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
                                            'error': str(error)})
 
+    def _dictation_trace(self):
+        """The page recorder's own trace riding on a chunk (X-Dictation-Trace: URI-encoded JSON object, at most 16 KiB),
+        or None. Diagnostics only (Leg 3: the recorder writes its own trace to the server, Dan is never asked): an absent,
+        oversized or unreadable one is ignored and never stops a transcription."""
+        raw = self.headers.get('X-Dictation-Trace')
+        if not raw or len(raw) > 16384:
+            return None
+        try:
+            value = json.loads(unquote(raw))
+        except (ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
     # @beacon[
     #   id=opc-pane@Handler._dictation_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=🎙 behind the /m origin guard. GET /api/dictation answers whether dictation is set up (provider and model, never the key). POST takes one same-origin audio/wav recording within dictation.BODY_LIMIT (a strict Content-Length, no chunked body, no query) and answers {schemaVersion 1, text, provider, model, seconds, audioSeconds, saved} or {status, error, saved} in plain words (503 not set up, 400 not a usable WAV, 413 too long, 502 ElevenLabs, 504 its time). Counted in MUTATION_PATHS, so start.sh restart waits for it. Tests inject server.dictation.,
+    #   comment=🎙 behind the /m origin guard. GET /api/dictation answers whether dictation is set up (provider and model, never the key). POST takes one same-origin audio/wav recording within dictation.BODY_LIMIT (a strict Content-Length, no chunked body, no query) and answers {schemaVersion 1, text, provider, model, seconds, audioSeconds, saved} or {status, error, saved} in plain words (503 not set up, 400 not a usable WAV, 413 too long, 502 ElevenLabs, 504 its time). The page recorder's own trace may ride along in X-Dictation-Trace (_dictation_trace: kept beside the recording as pageTrace, ignored when unreadable, never a refusal). Counted in MUTATION_PATHS, so start.sh restart waits for it. Tests inject server.dictation.,
     # ]
     def _dictation_route(self, query):
         """🎙: the page's recording in, its words out; ElevenLabs and its key belong to dictation.py."""
@@ -3357,7 +3370,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(int(length))
             if len(data) != int(length):
                 raise ReaderError(400, 'schema', 'incomplete audio body')
-            return self._json(200, {'schemaVersion': 1, **engine.transcribe(data)})
+            trace = self._dictation_trace()
+            return self._json(200, {'schemaVersion': 1, **engine.transcribe(data, **({'trace': trace} if trace else {}))})
         except dictation.DictationError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error),
                                            'saved': error.saved})

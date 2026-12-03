@@ -6154,7 +6154,10 @@ WAV per chunk) and
 `POST /api/dictation` (`Handler._dictation_route`, `dictation.py` `transcribe`): ElevenLabs Scribe (`scribe_v3`,
 `no_verbatim`, raw PCM, word timestamps) with the key in WSL `~/.config/opencode-companion/dictation.json` (mode 600; never in the
 browser, a reply or a log); every recording is kept first under `~/.local/state/opencode-companion/dictation/` with
-its outcome (the newest 40), so a failed transcription loses nothing. What it lacks against Wispr: Wispr's own
+its outcome (the newest 40), so a failed transcription loses nothing. Each chunk also carries the recorder's own trace
+(`X-Dictation-Trace`: the draft it goes to, the box's draft, the state, the queue and the trace rows since the last
+chunk; ids and phases, no words), kept in that outcome file as `pageTrace`, so where a chunk went and why is read on
+the server, never asked of Dan (Leg 3, 2026-12-03). What it lacks against Wispr: Wispr's own
 corrections, dictionary and styles (Refine does the cleanup), and the words arrive after the stop, not as you talk
 (about a second for a minute of speech). Activation: the guarded pane restart (the route), then a `/m` reload. Wispr's
 own keyboard still works as before with the keyboard up. The real-phone check for ⌨: `/m?thumbdebug=1`, the box in

@@ -12,6 +12,7 @@ import threading
 import unittest
 import urllib.error
 from http.server import ThreadingHTTPServer
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
@@ -135,6 +136,16 @@ class Module(unittest.TestCase):
         self.assertEqual(len(list(self.state.glob('*.wav'))), 3)
         self.assertEqual(len(list(self.state.glob('*.json'))), 3)
 
+    def test_the_page_recorders_own_trace_is_kept_beside_the_recording_never_returned(self):
+        # Leg 3 (12-03): the phone's recorder writes its own trace to the server, so nobody asks Dan for diagnostics.
+        self.configure()
+        trace = {'v': 1, 'chunk': 4, 'chunkDraft': 'b1', 'box': 'b1', 'rows': [['12:40:30.1', 2, 'a1', 'b1', 'recording follows the box', {}]]}
+        reply = dictation.transcribe(wav(), config_path=self.config, state_dir=self.state, opener=Opener(), trace=trace)
+        self.assertNotIn('pageTrace', reply)
+        self.assertEqual(json.loads((self.state / (reply['saved'] + '.json')).read_text())['pageTrace'], trace)
+        plain = self.run_one(wav(), Opener())
+        self.assertNotIn('pageTrace', json.loads((self.state / (plain['saved'] + '.json')).read_text()))
+
     def test_provider_failures_in_plain_words_never_with_the_key(self):
         self.configure()
         cases = [(urllib.error.HTTPError('u', 401, 'x', {}, io.BytesIO(b'{"detail":{"message":"invalid key"}}')), 502, 'provider-key'),
@@ -233,7 +244,7 @@ class Route(unittest.TestCase):
     """GET and POST /api/dictation over an injected engine."""
 
     def setUp(self):
-        self.calls, self.answer = [], None
+        self.calls, self.answer, self.traces = [], None, []
         test = self
 
         class Engine:
@@ -244,8 +255,9 @@ class Route(unittest.TestCase):
                 return {'ready': True, 'provider': 'elevenlabs', 'model': 'scribe_v3', 'maxSeconds': 1200}
 
             @staticmethod
-            def transcribe(data):
+            def transcribe(data, **kw):
                 test.calls.append(data)
+                test.traces.append(kw.get('trace', 'none'))
                 if callable(test.answer):
                     return test.answer()
                 if isinstance(test.answer, Exception):
@@ -259,13 +271,15 @@ class Route(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
-    def request(self, method='POST', body=b'', content_type='audio/wav', origin=None, path='/api/dictation', length=None):
+    def request(self, method='POST', body=b'', content_type='audio/wav', origin=None, path='/api/dictation', length=None, headers=()):
         connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
         connection.putrequest(method, path)
         connection.putheader('Content-Type', content_type)
         connection.putheader('Content-Length', str(len(body) if length is None else length))
         if origin:
             connection.putheader('Origin', origin)
+        for name, value in headers:
+            connection.putheader(name, value)
         connection.endheaders()
         if body:
             connection.send(body)
@@ -283,6 +297,15 @@ class Route(unittest.TestCase):
         self.assertEqual(self.calls, [wav()])
         self.assertEqual(self.request('GET')[1], {'schemaVersion': 1, 'ready': True, 'provider': 'elevenlabs',
                                                   'model': 'scribe_v3', 'maxSeconds': 1200})
+
+    def test_the_page_recorders_trace_rides_on_a_chunk_and_never_stops_one(self):
+        trace = {'v': 1, 'chunk': 2, 'chunkDraft': 'b1', 'box': 'b1', 'rows': [['12:40:30.1', 2, 'a1', 'b1', 'recording follows the box', {}]]}
+        self.assertEqual(self.request(body=wav(), headers=[('X-Dictation-Trace', quote(json.dumps(trace)))])[0], 200)
+        self.assertEqual(self.request(body=wav(), headers=[('X-Dictation-Trace', '%7Bnot json')])[0], 200)
+        self.assertEqual(self.request(body=wav(), headers=[('X-Dictation-Trace', quote('[1,2]'))])[0], 200)
+        self.assertEqual(self.request(body=wav(), headers=[('X-Dictation-Trace', 'x' * 20000)])[0], 200)
+        self.assertEqual(self.request(body=wav())[0], 200)
+        self.assertEqual(self.traces, [trace, 'none', 'none', 'none', 'none'], 'only a readable object reaches the engine; nothing else is ever refused for it')
 
     def test_refusals(self):
         self.assertEqual(self.request(body=wav(), content_type='application/json')[0], 403)

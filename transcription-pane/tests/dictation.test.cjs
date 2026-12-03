@@ -813,6 +813,13 @@ test('Leg 3 · a box move whose follow() never came: the recording goes to the b
   q.recorder.cancelSend('a1');                        // ✕: a1 no longer sends
   q.talk(16000); await q.tap(); await q.advance(2500); // ⏸
   assert.deepEqual(q.log.delivers.map(d => d.id), ['a1', 'b1'], 'b1\'s words stay in b1');
+  // The recorder's own trace rides on each chunk to the server (kept beside the recording): ids, states, phases, no words.
+  const sent = r.log.fetches.map(f => f.init.headers['X-Dictation-Trace']).filter(Boolean).map(t => JSON.parse(decodeURIComponent(t)));
+  assert.equal(sent.length, r.log.fetches.length, 'every chunk carries the trace');
+  assert.deepEqual(sent.map(s => s.chunkDraft), ['a1', 'b1', 'c1', 'd1']);
+  assert.ok(sent[1].rows.some(row => row[4] === 'box moved without a follow; recording goes to the box' && row[5].to === 'b1'));
+  assert.ok(sent.every(s => s.rows.every(row => !('text' in row[5]))) && !r.log.delivers.some(d => JSON.stringify(sent).includes(d.text)),
+    'no words in the trace');
 });
 
 test('a live recording never follows onto a pill whose finish will still send; a plain finish does not freeze a pill', async () => {

@@ -254,11 +254,14 @@ def _prune(state_dir: Path, keep: int | None = None):
 #   id=opc-pane@dictation.transcribe,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, word timestamps, optional keyterms from dictation.json). Returns the text and, beside it, the words Scribe doubted (doubted: spans below doubt_logprob, for ✨ Refine; [] when none or unreadable). Write the outcome beside the audio and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
+#   comment=🎙's server half: save the recording first, then call ElevenLabs Scribe (scribe_v3 with no_verbatim by default, raw 16 kHz PCM where possible, word timestamps, optional keyterms from dictation.json). Returns the text and, beside it, the words Scribe doubted (doubted: spans below doubt_logprob, for ✨ Refine; [] when none or unreadable). Write the outcome beside the audio, with the page recorder's own trace when it sent one (pageTrace: where its chunks went and why; Leg 3, so nobody asks Dan for diagnostics), and keep the newest KEEP recordings. DictationError carries the saved recording's id, not the key.,
 # ]
 def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path | None = None,
-               opener=urllib.request.urlopen, clock=time.time) -> dict:
-    """Save one recording and return its Scribe transcript and doubted words, using any configured vocabulary hints."""
+               opener=urllib.request.urlopen, clock=time.time, trace: dict | None = None) -> dict:
+    """Save one recording and return its Scribe transcript and doubted words, using any configured vocabulary hints.
+
+    trace: the page recorder's own diagnostic rows (draft ids, states, phases; no words or audio), kept in the outcome
+    file beside the recording only, never returned."""
     wav = parse_wav(data)
     settings = load_config(config_path)
     state_dir = Path(state_dir or STATE_DIR)
@@ -285,7 +288,8 @@ def transcribe(data: bytes, *, config_path: Path | None = None, state_dir: Path 
         if saved is not None:
             try:
                 (state_dir / (saved + ".json")).write_text(json.dumps(
-                    {**outcome, "seconds": round(time.monotonic() - started, 2), "at": stamp}, ensure_ascii=False), encoding="utf-8")
+                    {**outcome, "seconds": round(time.monotonic() - started, 2), "at": stamp,
+                     **({"pageTrace": trace} if isinstance(trace, dict) else {})}, ensure_ascii=False), encoding="utf-8")
                 _prune(state_dir)
             except OSError:
                 pass
