@@ -56,7 +56,7 @@ import sys
 import threading
 import time
 from typing import NamedTuple
-from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
 UNIT = "oc-engine"
@@ -296,7 +296,7 @@ JOBS = (
     Job("oc-upgrade-watch", "the check for software upgrades, weekly", 7 * DAY, user=True),
     Job("oc-base-warm", "the keeper of warm Claude fork bases, every minute", MINUTE, user=True),
     Job("oc-phone-links", "the phone links and HTML reports server, continuous", user=True),
-    Job("opencode", "the OpenCode background service, 127.0.0.1:4096, continuous", answers="127.0.0.1:4096"),
+    Job("opencode", "the OpenCode background service, 127.0.0.1:4096, continuous", answers="opencode"),
     Job("payload-proxy", "the payload proxy for OpenCode provider traffic, 127.0.0.1:4097, continuous",
         answers="127.0.0.1:4097"),
     Job("manager-app", "the Manager App, desktop and phone, 127.0.0.1:9911, continuous", answers="127.0.0.1:9911"),
@@ -313,6 +313,12 @@ STUCK_AFTER = HOUR            # the exporter's bookmark unmoved through an hour 
 RUNS_READ = 200               # the newest runs read from the journal at each look
 POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (its Git, on E:)
 ANSWER_WAIT = 3.0             # seconds a part with no systemd unit has to answer (start_after_reboot.sh gives 3 s)
+# Manager-Session-357's reading under Dan's approval, [ap:D21SGS]; not Dan's own numbers.
+REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a connection or response headers
+CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's live sessions
+CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
+WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host")
+PROC = Path("/proc")
 # systemd's own record of a run's end, by its catalogued message ids (sd-messages.h), never by the words it logs:
 SUCCEEDED = {False: "7ad2d189f7e94e70a38c781354912448",   # a system unit: "Deactivated successfully"
              True: "39f53479d3a045ac8e11786248231fbf"}    # a user manager logs that at debug only: its start job done
@@ -372,14 +378,20 @@ def export_positions() -> dict:
         return {"error": f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"}
 
 
+# @beacon[
+#   id=oc-engine@answer,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its complete live-session count against native processes from proc. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
+# ]
 def answer(job: Job) -> dict:
-    """Whether a part with no systemd unit runs, by the fact its row of ✅ A HEALTHY SYSTEM checks: a port takes a
-    connection within ANSWER_WAIT, nothing sent on it (the payload proxy would forward any request upstream); the Claude
-    host answers its health call (`claude_host.sh call health`, as oc_standing.readiness asks it); the NEXUS daemon's
-    port takes a connection where the Workflowy tools dial it → {ok, said}. A Windows task's file (job.answers
-    'file:‹path›') → {written (its mtime, None when missing), said (the path)}, judged fresh by _job_verdict; {off}
-    when its folder is not here."""
+    """Read a real cheap answer for the three watchdog rows, including full-body latency and count facts.
+
+    job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
+    only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
+    """
     where = job.answers
+    started = time.monotonic()
     try:
         if where.startswith("file:"):
             path = Path(where[5:])
@@ -390,31 +402,120 @@ def answer(job: Job) -> dict:
             except FileNotFoundError:
                 return {"written": None, "said": str(path)}
         if where == "claude-host":
-            from oc_backend import connect
-            connect(require_seats=False, wait=False)
-            return {"ok": True, "said": "it answers its health call"}
+            from oc_backend import connect, question_pages
+            from claude_headless.client import ask_live
+            host = connect(require_seats=False, wait=False)
+            live = len(question_pages(ask_live, host.call, fields="card"))
+            count = claude_processes()
+            elapsed = time.monotonic() - started
+            return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "processes": count, "live": live,
+                    "said": f"its health and live sessions answered in {elapsed:.3f} s; "
+                            f"{count} Claude processes against {live} live sessions"}
+        if where == "opencode":
+            from oc_client import oc_get
+            info = oc_get("/api/info", timeout=REAL_ANSWER_WAIT)
+            if not isinstance(info, dict) or type(info.get("pid")) is not int or info["pid"] <= 0:
+                raise ValueError("OpenCode info returned no process PID")
+            elapsed = time.monotonic() - started
+            return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "pid": info["pid"],
+                    "said": f"its API info answered in {elapsed:.3f} s"}
         if where == "workflowy":
-            from oc_view import _mcp_url
-            url = urlsplit(_mcp_url())
-            where = f"{url.hostname}:{url.port or 8766}"
+            from oc_view import _mcp_url, _token
+            token = _token()
+            request = Request(_mcp_url().rstrip("/") + "/_nexus/drain",
+                              headers={"Accept": "application/json",
+                                       **({"Authorization": f"Bearer {token}"} if token else {})})
+            with urlopen(request, timeout=REAL_ANSWER_WAIT) as response:
+                snapshot = json.load(response)
+                if response.status != 200 or not isinstance(snapshot, dict) or not (
+                        snapshot.get("instance_id") and snapshot.get("pid")):
+                    raise ValueError("the daemon returned no usable control snapshot")
+            elapsed = time.monotonic() - started
+            return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed,
+                    "said": f"its read-only control snapshot answered in {elapsed:.3f} s"}
         host, _, port = where.rpartition(":")
         socket.create_connection((host, int(port)), timeout=ANSWER_WAIT).close()
         return {"ok": True, "said": f"it takes a connection at {where}"}
     except Exception as error:  # noqa: BLE001 — refused, timed out, gone, unreadable: said as the fault, never raised
+        if where in WATCHDOG_ANSWERS:
+            # Do not quote a remote body, URL or auth exception: credentials never belong on the status line.
+            return {"ok": False, "elapsed_s": time.monotonic() - started,
+                    "said": f"its real answer failed ({type(error).__name__})"}
         said = f"{type(error).__name__}: {' '.join(str(error).split())}"[:200]
         return {"ok": False, "said": ("it does not answer its health call" if where == "claude-host" else
                                       f"{where[5:]} cannot be read" if where.startswith("file:") else
                                       f"nothing answers at {where}") + f" ({said})"}
 
 
-def job_readings() -> dict:
+# @beacon[
+#   id=oc-engine@claude_processes,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Count native Claude processes cheaply from proc by exact comm or executable argument basename; never count context MCP children or a shell merely mentioning Claude. Exiting processes are normal races; unreadable coverage is a failed reading rather than a fabricated low count.,
+# ]
+def claude_processes() -> int:
+    """Native Claude count, not its Python context children or shell command substrings."""
+    count = 0
+    for path in PROC.iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            name = (path / "comm").read_text(encoding="utf-8").strip()
+            if name == "claude":
+                count += 1
+            else:
+                argv0 = (path / "cmdline").read_bytes().split(b"\0", 1)[0]
+                count += os.path.basename(os.fsdecode(argv0)) == "claude"
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return count
+
+
+# @beacon[
+#   id=oc-engine@process_cpu,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read OpenCode process CPU ticks and exact boot/PID/start identity from WSL proc without a sleep or PowerShell. A saved identity lets a timed-out API still expose CPU; PID reuse or unreadable proc stays unavailable and never becomes an alarm.,
+# ]
+def process_cpu(pid: int, expected: dict | None = None) -> dict:
+    """One cheap CPU counter sample; interval percent is calculated from the previous minute's same identity."""
+    try:
+        path = PROC / str(pid)
+        stat = (path / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        sample = {"pid": pid, "start_ticks": int(stat[19]), "ticks": int(stat[11]) + int(stat[12]),
+                  "boot": (PROC / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(),
+                  "at": float((PROC / "uptime").read_text(encoding="utf-8").split()[0]),
+                  "hz": os.sysconf("SC_CLK_TCK")}
+        if expected and any(sample[key] != expected.get(key) for key in ("pid", "start_ticks", "boot")):
+            return {"error": "the saved OpenCode process has been replaced"}
+        return sample
+    except (OSError, ValueError, IndexError):
+        return {"error": "OpenCode CPU counters are unavailable in proc"}
+
+
+def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
     (unit_state), and while a timer runs, its job's runs from the journal (job_runs) and the exporter's positions; a
-    part with no systemd unit → {answer}, whether it answers (answer, given twice ANSWER_WAIT)."""
+    watchdog rows → {answer}, a real answer within REAL_ANSWER_WAIT across the complete call. OpenCode CPU comes from
+    proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT."""
+    memory = memory or {}
     readings = {}
     for job in JOBS:
         if job.answers:
-            readings[job.unit] = {"answer": _within(2 * ANSWER_WAIT, lambda job=job: answer(job))}
+            watchdog = job.answers in WATCHDOG_ANSWERS
+            heard = _within(REAL_ANSWER_WAIT if watchdog else 2 * ANSWER_WAIT, lambda job=job: answer(job))
+            if watchdog and "error" in heard:
+                heard = {"ok": False, "elapsed_s": REAL_ANSWER_WAIT,
+                         "said": f"no real answer within {REAL_ANSWER_WAIT:g} s"}
+            if job.answers == "opencode":
+                before = (memory.get(job.unit) or {}).get("answer") or {}
+                old = before.get("cpu_sample") or {}
+                pid = heard.get("pid") or before.get("pid")
+                if pid:
+                    heard.update(pid=pid, cpu_sample=process_cpu(pid, None if heard.get("pid") else old))
+                else:
+                    heard["cpu_sample"] = {"error": "no OpenCode process PID has been read yet"}
+            readings[job.unit] = {"answer": heard}
             continue
         seen = readings[job.unit] = {"service": unit_state(f"{job.unit}.service", user=job.user)}
         if job.every:
@@ -544,7 +645,8 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
     every look; a part with no unit that does not answer, or a Windows task's file older than two of its periods and a
     minute) and unreadable, each once it has lasted five minutes; else watching (a fault not yet past its limit),
     ok (its newest run passed and none has failed for fifteen minutes), off (switched off or not installed: Dan's
-    switch) or halted (the tripwire's halt stands: quiet)."""
+    switch) or halted (the tripwire's halt stands: quiet). The three real-answer watchdogs use FAILING_AFTER and
+    CALM_AFTER, not the older connection-only rows' five-minute rule."""
     return {job.unit: _job_verdict(now, job, readings.get(job.unit) or {}, halt, memory.get(job.unit) or {})
             for job in JOBS}
 
@@ -564,22 +666,70 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
     if halt:
         carry.update({k: memory.get(k) for k in carry if k != "first_look_at"})
         return said("halted", "quiet while the tripwire's halt stands")
-    if job.answers:     # no systemd unit: down once it has not answered for five minutes
+    if job.answers:
         heard = seen.get("answer") or {"off": "not read at this look"}
         if "off" in heard:
             return said("off", heard["off"])
+        watchdog = job.answers in WATCHDOG_ANSWERS
+        if watchdog:
+            carry["answer"] = heard
+            carry["probe_bad_at"] = memory.get("probe_bad_at")
+            carry["probe_good_since"] = memory.get("probe_good_since")
         if "written" in heard:     # a Windows task's file: fresh within two of its periods and a minute
             fresh = heard["written"] is not None and now - heard["written"] <= 2 * job.every + MINUTE
             fact = (f"its {heard['said']} was last written {_when(heard['written'], now)}" if heard["written"]
                     else f"it has never written {heard['said']}")
         else:
             fresh, fact = heard.get("ok") is True, heard.get("said") or heard.get("error") or "no reading"
+        if job.answers == "opencode":
+            sample = heard.get("cpu_sample") or {}
+            old = (memory.get("answer") or {}).get("cpu_sample") or {}
+            cpu = sample.get("error") or "no CPU sample"
+            percent = None
+            if "ticks" in sample:
+                same = all(sample.get(k) == old.get(k) for k in ("pid", "start_ticks", "boot", "hz"))
+                elapsed = sample["at"] - old.get("at", sample["at"])
+                ticks = sample["ticks"] - old.get("ticks", sample["ticks"])
+                if same and elapsed > 0 and ticks >= 0:
+                    percent = 100 * ticks / sample["hz"] / elapsed
+                cpu = (f"{percent:.1f}% of one core" if percent is not None else
+                       f"{sample['ticks'] / sample['hz']:.3f} CPU s total; interval pending")
+            carry["cpu_percent"] = percent
+            fact += f"; CPU: {cpu}"
+        if job.answers == "claude-host":
+            count, live = heard.get("processes"), heard.get("live")
+            previous = memory.get("claude_count") or {}
+            carry["claude_count"] = None
+            if type(count) is int and type(live) is int and count >= 0 and live >= 0:
+                above = count - live >= CLAUDE_PROCESS_EXCESS
+                minute = int(now // MINUTE)
+                consecutive = previous.get("minute") == minute - 1
+                rises = (previous.get("rising_looks", 0) + 1 if consecutive and previous.get("above") and
+                         count > previous["count"] else 1) if above else 0
+                if previous.get("minute") == minute:
+                    rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
+                carry["claude_count"] = {"minute": minute, "count": count, "above": above, "rising_looks": rises}
+                fresh = fresh and not above
+                fact += f"; excess {count - live} (alarm line {CLAUDE_PROCESS_EXCESS})"
+                if rises >= CLAUDE_CLIMB_LOOKS:
+                    fact += f"; count rising across {rises} consecutive minute looks above that line"
+            elif fresh:
+                fresh = False
+                fact += "; the process or live-session count is unreadable"
         if fresh:
+            if watchdog and carry["probe_bad_at"] is not None:
+                carry["probe_good_since"] = memory.get("probe_good_since") or now
+                if now - carry["probe_bad_at"] < CALM_AFTER:
+                    return said("watching", fact + "; well again after fifteen quiet minutes", answer=fact)
+                return said(OK, fact, good=carry["probe_good_since"])
             return said(OK, fact, good=now)
+        if watchdog:
+            carry.update(probe_bad_at=now, probe_good_since=None)
         since = carry["trouble_since"] = memory.get("trouble_since") or now
         words = job_words(job, "down", {"answer": fact}, since, now)
-        if now - since < STALE_AFTER:
-            return said("watching", f"{words}: told if it lasts five minutes", answer=fact)
+        after = FAILING_AFTER if watchdog else STALE_AFTER
+        if now - since < after:
+            return said("watching", f"{words}: told if it lasts {_minutes(after)}", answer=fact)
         return said("down", words, kind="down", since=since, answer=fact)
     error = switch.get("error") or service.get("error") or runs.get("error")
     if not error and not switch.get("installed"):
@@ -770,6 +920,8 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
     if kind == "unreadable":
         return f"systemd's record of it cannot be read since {_when(since, now)}: {facts.get('error')}"
     if facts.get("answer"):     # a part with no systemd unit
+        if job.answers in WATCHDOG_ANSWERS:
+            return f"unhealthy since {_when(since, now)}: {facts['answer']}"
         return f"not seen running since {_when(since, now)}: {facts['answer']}"
     if facts.get("restarts"):
         return f"systemd keeps restarting it ({facts['restarts']} automatic restarts so far) since {_when(since, now)}"
@@ -901,13 +1053,14 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), and so is one whose heartbeat has said at every look for fifteen minutes that its passes cannot reach Workflowy (workflowy; the keeper keeps that error on both beats through an outage), and one whose heartbeat carries a step's error at a look and still at the next, two passes on (step: the keeper says each pass's errors until the next pass ends, so one failing pass never is), each told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. Then, once the keeper's word is out, the background jobs of JOBS (the rows of ✅ A HEALTHY SYSTEM [ap:813C0E]): job_readings reads each from systemd (its unit, a timer's runs from the journal by catalogued message id, the exporter's bookmark), or, for a part with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon, the E: watcher's and the backup watchdog's Windows tasks), whether it answers (answer: its port takes a connection, the host answers its health call, the task's file is fresh), judge_jobs decides (failing, hung, late, stuck, stopped, down, unreadable; quiet when switched off or halted), and each job's outage is told once and once more when it runs well again, every job owed at one look in ONE message. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename; the jobs' under jobs); it never restarts, stops or thaws oc-engine or a job, and never writes the store. --dry-run changes nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies and Claude process/live counts use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery. Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
     """One look → {state, reason, told (alarm · recovery · None), sent, owed, memory, jobs ({unit: state}), jobs_told
     ([(unit, alarm · recovery)]), jobs_sent}. ``world`` (tests) passes the unit's reading (``unit``) and the jobs'
-    (``jobs``), what is read from systemd."""
+    (``jobs``), what is read from systemd or real-answer probes. Prior job memory supplies the CPU baseline and the
+    same stored job verdict machinery carries count trends and sustained trouble; no second alarm path."""
     world = world or {}
     now = time.time() if now is None else now
     with _alone() as alone:
@@ -928,7 +1081,7 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
         # The background jobs, once the keeper's word is out: nothing they read (journalctl, the exporter's Git on E:)
         # can delay or stop it.
         known = memory.get("jobs") or {}
-        jobs = judge_jobs(now, world["jobs"] if "jobs" in world else job_readings(), halt, known)
+        jobs = judge_jobs(now, world["jobs"] if "jobs" in world else job_readings(known), halt, known)
         new["jobs"], told, jobs_sent = _tell_jobs(now, jobs, known, dry_run=dry_run, patience=patience)
         if not dry_run:
             remember(new)
@@ -1275,10 +1428,10 @@ def status(as_json: bool) -> int:
     else:
         counts = Counter((jobs.get(job.unit) or {}).get("state") or "unseen" for job in JOBS)
         print("Jobs: " + " · ".join(f"{n} {state}" for state, n in counts.most_common())
-              + " (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]; ok ones not listed)")
+              + " (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]; other ok ones not listed)")
         for job in JOBS:
             mine = jobs.get(job.unit) or {}
-            if mine.get("state") in (OK, None) and not mine.get("outage"):
+            if mine.get("state") in (OK, None) and not mine.get("outage") and job.answers not in WATCHDOG_ANSWERS:
                 continue
             o = mine.get("outage")
             told = "" if not o else (f" · ⚠️ outage since {_at(o['since'])}, told "
@@ -1295,7 +1448,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status · pass · run · check · daily · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, the engine check's timer and memory (last look, last alarm and recovery, each background job not ok) and the daily pass's timer and newest run; pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table, has not reached Workflowy for fifteen minutes or has a step that raised at one look and still raises at the next, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); daily starts the once-a-day frontier-model pass (daily; --dry-run prints its brief and starts nothing); install writes the keeper's unit, the check's service and timer and the daily pass's (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts both timers (--print changes nothing).,
+#   comment=oc.sh engine status/pass/run/check/daily/install: status reads the keeper heartbeat and unit, check memory and daily pass; includes healthy watchdog latency, Claude counts and OpenCode CPU lines as well as faults. Pass and run own keeper work; check uses the existing primary alarm path and the real-answer watchdogs. Daily starts its frontier-model pass. Install writes and enables the keeper without starting it and starts the two existing timers. Dry-run and drill send nothing.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
