@@ -1570,7 +1570,7 @@ The batch shares the seal command's stdlib HTTP client. Seal child notes use the
 and its owned-file cleanup, so a large live program does not send its subtree as one MCP response. The daemon
 forbids file output from archives, which retain the existing in-band read through the stdlib client; quiescence
 checks and archive eligibility stay unchanged.
-Its timer stays disabled until the daily archive is commissioned (MasterSpec [ap:NMAS6N] §11; the schedule paragraph below has the checks), and `oc.sh archive_schedule --status` shows whether it is on. With `--apply`, it seals done quick programs after two
+Its timer is on: enabled by Dan's go in safe Workflowy archiving [ap:EYKTCP] (the commissioning checks: MasterSpec [ap:NMAS6N] §11, in the schedule paragraph below), it runs daily at 19:00 UTC; `oc.sh archive_schedule --status` shows the live state. With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
 clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
@@ -1612,7 +1612,7 @@ once a day with no catch-up runs, its service runs `oc.sh archive_schedule --app
 the archive step. Bare `oc.sh archive_schedule` stays a preview, and `oc.sh archive_daily --apply` typed by hand still
 never applies the sweep. It is a **system** unit in
 `/etc/systemd/system` running as the installing user (User, Group, HOME), like the backup and History-capture
-timers, so a lost home cannot take it. `--install` is the switch: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It is run only on Dan's word, or inside the commissioning he has authorized (MasterSpec [ap:NMAS6N] §11), from the primary checkout
+timers, so a lost home cannot take it. `--install` is the switch: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It is run only on Dan's word (MasterSpec [ap:NMAS6N] §11), from the primary checkout
 with `bash scripts/oc.sh archive_schedule --install` (as the user, not root: it calls `sudo -n` itself; rewrites a
 unit only when its text changed; keeps the slot clock; disables, never deletes, an old user-unit copy). Stop
 future runs with `sudo systemctl disable --now oc-archive-daily.timer`. Before it is installed §11 must hold, each point checked at that time: the daemon's freeze verbs and journal live, and the refusal doctrine installed; the nexus-data checkpoint on `main` as the first step of the archive's delete, and the export's settings on the machine inspected (`docs/nexus-data.md`: a local repository with no remote, so never an off-machine backup; a failed checkpoint deletes nothing; its own timer is separate and is not switched here); `window_work_days` 2, `release_grace_days` 2 and `idle_release_after_days` 0 in effect; and one attended run: the sweep applied, the cut's plan read, then the cut and the archive step applied, with what ran and what stayed held recorded. The historic backfill, its certification and its pinned scope are not prerequisites: unclear historic material stays live, an unanswered release is no release, and no seal is inferred. The earlier question of pages beneath a live or unclear session's socket is settled in the code: such a socket holds its whole subtree, in the sweep and in the cut. The service needs the Windows Workflowy
@@ -1700,12 +1700,11 @@ The silent baseline still suppresses existing node-size alerts; independent rela
 **Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
 system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
 ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
-verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. Until the timer is commissioned, or while it is switched off on purpose, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
+verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While it is switched off on purpose, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
-to select roots, or pass `--limit N` to bound seals and head exports. The permanent version is Unified archiving
-[ap:ZN65YR].
+to select roots, or pass `--limit N` to bound seals and head exports. It was built and enabled by Dan's go in safe Workflowy archiving [ap:EYKTCP].
 
 ## Carry forward: archive old Manager Sessions
 
@@ -1944,7 +1943,7 @@ Full launches ensure an entry. Quick launches write one only with an optional `-
 `--queue-note-file` or `--queue-hold-file` (`--queue-care`, `--queue-note` and `--queue-hold` remain for short words);
 these same flags on `launch` and `steer` carry later words.
 A quick card's transition to done queues removal without delaying the card; a full done entry is dormant until seal.
-Every seal route removes its entry, including the App and daily quick seal. Archiving's disabled timer stays disabled.
+Every seal route removes its entry, including the App and daily quick seal. A seal never changes the archive timer's enabled state.
 Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.
 A Conductor's `--self-resume` handoff neither lifts a hold nor advances the card's `resumed_at`, so it cannot
 satisfy posture's resume-release backstop. A quick Unseal, confirmed halted-card resume, actual Claude process
