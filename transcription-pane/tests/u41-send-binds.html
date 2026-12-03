@@ -1,0 +1,91 @@
+<!doctype html><meta charset="utf-8"><title>U41 P5 · Actual browser choice and next-task Send</title>
+<style>body{margin:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre><script src="u41-browser-fixture.js"></script>
+<script>
+(async () => {
+  const checks = [], traces = [];
+  const check = (name, passed, detail) => {
+    checks.push({name, passed:!!passed, ...(detail ? {detail} : {})});
+    if (!passed) throw Error(name);
+  };
+  try {
+    const F = await U41Browser.create(), W = F.world;
+    for (const kind of ['B succeeds', 'B fails', 'two tabs']) {
+      const begin = W.traces.length, owner = 'send-' + kind.replaceAll(' ', '-');
+      let page, other, popup, held;
+      try {
+        page = await F.editor(owner);
+        await page.api.initializeTargetState();
+        await page.api.acceptClaudeTarget(W.A.targetRef, page.api.state.targetRevision, () => true);
+        await F.mountFrame(page);
+        const words = '  ' + kind + ' exact words 雪\nThe full second paragraph Ω.  ';
+        F.type(page, words);
+        if (kind === 'two tabs') {
+          const launch = document.createElement('button'); launch.textContent = 'Open the second headless fixture page';
+          document.body.prepend(launch);
+          launch.onclick = () => { popup = window.open('about:blank', 'u41-second-headless-page'); };
+          await F.press(launch); launch.remove();
+          check('U41 P5 · the second tab is an independent headless page', !!popup && popup !== window);
+          popup.u41World = W;
+          other = await F.editor(owner + '-other', popup.document.body);
+          await other.api.initializeTargetState();
+          await other.api.acceptClaudeTarget(W.A.targetRef, other.api.state.targetRevision, () => true);
+          await F.mountFrame(other); F.type(other, 'Other tab words stay exactly here 雪');
+        }
+        held = W.hold(request => request.owner === owner && request.path === '/api/claude/target' &&
+          request.query.targetRef === W.B.targetRef);
+        const click = await F.choose(page, W.B);
+        check('U41 P5 · ' + kind + ' records B and retires A in the trusted choice task',
+          click.trusted && click.pending?.target.targetRef === W.B.targetRef && click.oldAuthority === null, click);
+        await held.entered;
+        check('U41 P5 · ' + kind + ' keeps Send available during B validation',
+          !page.doc.getElementById('send-btn').disabled);
+        await F.send(page); // A separate trusted browser input task after the choice.
+        await F.frames();
+        check('U41 P5 · ' + kind + ' Send waits instead of refusing or posting to A',
+          page.doc.getElementById('status').textContent ===
+            'Waiting for the selected Manager to be confirmed; this Send goes there · draft retained' &&
+          W.posts.filter(post => post.owner === owner).length === 0);
+        if (other) {
+          await F.until(() => page.frameApi.state.targetAction?.editors.size >= 2,
+            'both real editor BroadcastChannel discoveries while the GET is held');
+          check('U41 P5 · two tabs discover distinct editor identities without sharing authority',
+            other.api.state.editorId !== page.api.state.editorId &&
+            other.api.state.claudeTarget?.targetRef === W.A.targetRef);
+        }
+        held.release(kind === 'B fails' ? {status:503, data:{schemaVersion:1, backend:'claude',
+          error:'The inert B validation failed'}} : undefined);
+        if (kind === 'B fails') {
+          await F.until(() => /Not sent: the selected Manager is not confirmed/.test(
+            page.doc.getElementById('status').textContent), 'the validation-failure Send stop');
+          check('U41 P5 · B fails and keeps every word without a Send',
+            page.doc.getElementById('transcript').value === words &&
+            W.posts.filter(post => post.owner === owner).length === 0);
+        } else {
+          await F.until(() => W.posts.some(post => post.owner === owner), 'the waiting Send to B');
+          const posts = W.posts.filter(post => post.owner === owner);
+          check('U41 P5 · ' + kind + ' posts once only to B with the full original',
+            posts.length === 1 && posts[0].body.targetRef === W.B.targetRef &&
+            posts[0].body.original === words && posts[0].body.submitted === words.trim());
+        }
+        if (other) check('U41 P5 · another tab keeps its target and words and receives no Send',
+          other.api.state.claudeTarget?.targetRef === W.A.targetRef &&
+          other.doc.getElementById('transcript').value === 'Other tab words stay exactly here 雪' &&
+          W.posts.every(post => post.owner !== other.owner));
+        check('U41 P5 · ' + kind + ' adds no confirmation', W.confirms === 0);
+      } catch (error) {
+        checks.push({name:'U41 P5 · ' + kind + ' outcome', passed:false, error:String(error.message || error)});
+      } finally {
+        held?.release();
+        if (page) { traces.push({kind, ...F.receipt(page, begin)}); F.close(page); }
+        if (other) F.close(other); popup?.close();
+      }
+    }
+    check('U41 P5 · actual pages have no unmodelled routes or source errors', W.errors.length === 0, W.errors);
+  } catch (error) { checks.push({name:'U41 P5 · fixture setup', passed:false, error:String(error.stack || error)}); }
+  const result = {passed:checks.filter(row => row.passed).length, failed:checks.filter(row => !row.passed).length,
+    checks, traces};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>

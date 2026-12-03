@@ -244,6 +244,52 @@
     observations.checkedChoices=checkedChoices;
     record('checked entry only closes: no open/read, same session, reading place, focus and Send/Refine targets on both backends',
       checkedChoices.every(c=>c.closed&&c.focusReturned&&c.opens===0&&c.requests.length===0&&c.sameSession&&c.wasReading&&c.topAfter===c.topBefore&&c.sameTargets),checkedChoices);
+    // U41 observes the real click task; only the inert endpoint response is held.
+    const u41 = [], ordinaryTransport = inert.transport;
+    observations.u41 = u41;
+    for (const member of [fresh, oa]) {
+      const starting = member.id ? fresh : oa;
+      if (starting.id) await api.openOpenCode(starting); else await api.browse(starting);
+      await until(() => (starting.id ? editor.state.ocManagerTarget?.sessionId === starting.id :
+        editor.state.claudeTarget?.targetRef === starting.targetRef) && !state.targetAction,
+      'U41 starting authority and its final ACK');
+      const releases = [];
+      inert.transport = async (url, options) => {
+        const request = new URL(url, 'http://inert'), query = request.searchParams;
+        const validation = member.id ? request.pathname === '/api/opencode/manager' && query.get('id') === member.id :
+          request.pathname === '/api/claude/target' && query.get('targetRef') === member.targetRef;
+        if (validation) await new Promise(resolve => releases.push(resolve));
+        return ordinaryTransport(url, options);
+      };
+      await press(name); await frames();
+      const entry = entries().find(node => node.textContent === member.title);
+      let snapshot;
+      entry.addEventListener('click', event => {
+        const pending = editor.state.pendingTarget;
+        snapshot = {backend:member.id ? 'opencode' : 'claude', trusted:event.isTrusted,
+          pending:pending ? JSON.parse(JSON.stringify(pending.target)) : null,
+          authority:editor.state.ocManagerTarget?.sessionId || editor.state.claudeTarget?.targetRef || null,
+          selectionRevision:pending?.selectionRevision ?? null};
+      }, {once:true});
+      await press(entry);
+      record('U41 P4 · family choice reaches the bridge in the click task · ' + (member.id ? 'OpenCode' : 'Claude'),
+        !!snapshot?.trusted && snapshot.authority === null && (member.id ?
+          snapshot.pending?.backend === 'opencode' && snapshot.pending.sessionId === member.id :
+          snapshot.pending?.backend === 'claude' && snapshot.pending.targetRef === member.targetRef), snapshot);
+      u41.push(snapshot);
+      inert.transport = ordinaryTransport;
+      for (const release of releases) release();
+      await until(() => (member.id ? editor.state.ocManagerTarget?.sessionId === member.id :
+        editor.state.claudeTarget?.targetRef === member.targetRef) && !state.targetAction,
+      'U41 chosen authority and its final ACK');
+      const pending = editor.state.pendingTarget, revision = editor.state.targetRevision, reads = inert.requests.length;
+      await press(name); await frames();
+      await press(menu().querySelector('[aria-checked="true"]')); await frames();
+      record('U41 P4 · checked family entry only closes without another bridge choice · ' + (member.id ? 'OpenCode' : 'Claude'),
+        !menu().matches(':popover-open') && editor.state.pendingTarget === pending &&
+        editor.state.targetRevision === revision && inert.requests.length === reads);
+    }
+    inert.transport = ordinaryTransport;
     window.fixtureTimings=timings;
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});}
   const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings,observations};
