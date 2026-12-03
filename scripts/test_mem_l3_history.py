@@ -48,18 +48,22 @@ def test_archive_only_conversation_selection_reuses_the_excluded_seat_rule(tmp_p
     assert info["reason"] == "archive-only read"
 
 
-def test_normal_level_three_ingest_runs_both_the_history_and_git_readers(tmp_path, monkeypatch):
+def test_normal_level_three_ingest_runs_history_git_and_app_notes_readers(tmp_path, monkeypatch):
     db = store.open_index(tmp_path / "index.sqlite3")
     called = []
     def lazy(module, name):
         def ingest(args, cfg):
             called.append((module, args.levels))
-            return {"messages": 2} if module == "l3_history" else {"files": 3}
+            return {
+                "l3_history": {"messages": 2},
+                "l3_nexus": {"files": 3},
+                "app_notes": {"notes": 4},
+            }[module]
         return ingest
     monkeypatch.setattr(oc_mem, "lazy", lazy)
     args = SimpleNamespace(store=db, levels=[3], l6_dock=[], no_embed=True, full=False)
     assert oc_mem.cmd_ingest(args, {"state_dir": str(tmp_path / "state")}) == 0
-    assert called == [("l3_history", [3]), ("l3_nexus", [3])]
+    assert called == [("l3_history", [3]), ("l3_nexus", [3]), ("app_notes", [3])]
     logged = json.loads((tmp_path / "state/ingest.log").read_text())
     assert logged["levels"]["3"]["history"] == {"messages": 2}
     db.close()
