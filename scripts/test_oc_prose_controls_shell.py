@@ -2,13 +2,14 @@
 
 Every changed flag registers its prose through oc_common.prose_flag over read_text_source, so --X TEXT keeps
 working while --X-file PATH (and '-' for stdin) writes the same destination. The two self-fork words whose
-caller proof reads the shell call itself (quick --title, fork --self --note) stay inline, and a test pins that
+caller proof reads the shell call itself (quick --fork-self --title, fork --self --note) stay inline, and a test pins that
 a file spelling never satisfies that proof. The shell tests run the taught command through the real launcher
 and a quoted heredoc, with Dan's $58, $0.19, backtick and apostrophe; each checks the stored text through an
 offline domain fixture, never a live service or Manager state.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
@@ -57,15 +58,54 @@ def test_seat_note_title_and_line_files_reach_the_same_destination(tmp_path):
                                 "--human-file", "h", "--report-file", "r"])
     assert report.title == WORDS
     assert parser.parse_args(["quick", "--title", "short", "--socket", "s", "--row", "R"]).title == "short"
+    assert parser.parse_args(["quick", "--title-file", str(source), "--socket", "s"]).title == WORDS
     # The self-fork forms stay inline: their caller proofs match these words in the shell call itself.
-    for argv in (["quick", "--fork-self", "--forklift", "--title-file", str(source)],
-                 ["fork", "--self", "--note-file", str(source)]):
-        with pytest.raises(SystemExit):
-            parser.parse_args(argv)
+    args = parser.parse_args(["quick", "--fork-self", "--forklift", "--title-file", str(source)])
+    with pytest.raises(SystemExit, match="--fork-self refuses --title-file.*Nothing started"):
+        args.fn(args)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["fork", "--self", "--note-file", str(source)])
     with pytest.raises(SystemExit):
         parser.parse_args(["cancel", "cc-1", "--note", "x", "--note-file", str(source)])
     with pytest.raises(SystemExit):
         parser.parse_args(["report", "--receipt", "[ap:R]", "--human-file", "h", "--report-file", "r"])
+
+
+def test_quick_title_parser_keeps_defaults_inline_bytes_and_pair_exclusivity(tmp_path, monkeypatch):
+    from test_oc_seat_manager_fork import NoStdin
+
+    source = words_file(tmp_path)
+    parser = oc_seat.parser()
+    monkeypatch.setattr("sys.stdin", NoStdin())
+    assert parser.parse_args(["quick"]).title is None
+    inline = parser.parse_args(["quick", "--fork-self", "--title", "  short title  "])
+    assert inline.title == "  short title  " and inline.title_from_file is False
+    loaded = parser.parse_args(["quick", "--title-file=" + str(source)])
+    assert loaded.title == WORDS and loaded.title_from_file is True
+    for pair in (["--title", "short", "--title-file", str(source)],
+                 ["--title-file", str(source), "--title", "short"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["quick", *pair])
+
+
+@pytest.mark.parametrize("file_first", [False, True])
+def test_self_fork_title_file_reads_stdin_during_parsing_then_refuses_without_starting(monkeypatch, file_first):
+    """The authorized invalid-input timing is explicit; valid inline self-forks still read no stdin."""
+    reads, starts = [], []
+
+    class Input(io.StringIO):
+        def read(self, *args):
+            reads.append("read during parsing")
+            return super().read(*args)
+
+    monkeypatch.setattr("sys.stdin", Input(WORDS + "\n"))
+    monkeypatch.setattr(oc_seat, "start_manager_fork", lambda **kwargs: starts.append(kwargs))
+    forms = ["--title-file", "-", "--fork-self"] if file_first else ["--fork-self", "--title-file", "-"]
+    args = oc_seat.parser().parse_args(["quick", *forms])
+    assert args.title == WORDS and reads == ["read during parsing"] and starts == []
+    with pytest.raises(SystemExit, match="caller proof matches the inline title.*Nothing started"):
+        args.fn(args)
+    assert reads == ["read during parsing"] and starts == []
 
 
 def test_self_fork_proofs_match_only_the_inline_note_words():
@@ -209,6 +249,54 @@ def test_notices_version_switchboard_and_delete_guard_pairs(monkeypatch, tmp_pat
 
 
 # ---------------------------------------------------------------- through the real launcher and a quoted heredoc
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+@pytest.mark.parametrize("fork_self", [False, True])
+def test_the_launcher_keeps_ordinary_quick_title_files_but_refuses_self_fork_files(tmp_path, source, fork_self):
+    """Desk-034: the common title funnel is for ordinary starts, never a new self-fork proof."""
+    words_file(tmp_path)
+    setup = setup_text(
+        """
+        import oc_seat_posture
+        starts = []
+        def no_live_call(*args, **kwargs):
+            raise AssertionError("the offline title test reached a live adapter")
+        def start(**kwargs):
+            starts.append(kwargs)
+            return "ses_offline_title"
+        cli.Workflowy = cli.WorkflowyHTTP = no_live_call
+        cli.start_manager_fork = cli.start_quick_fork = no_live_call
+        cli.start_quick = start
+        cli.seal_warning = lambda *args: None
+        oc_seat_posture.posture_lines = lambda *args, **kwargs: []
+        """, tmp_path)
+    if fork_self:
+        setup += textwrap.dedent(
+            """
+            try:
+                cli.main()
+            except SystemExit as stopped:
+                message = str(stopped)
+                assert "--fork-self refuses --title-file" in message, message
+                assert "caller proof matches the inline title" in message, message
+                assert "single-quoted" in message and "Nothing started" in message, message
+            else:
+                raise AssertionError("the self-fork file form was not refused")
+            assert starts == [], starts
+            """)
+        arguments = "seat quick --fork-self"
+    else:
+        setup += setup_text(
+            """
+            assert cli.main() == 0, "the ordinary quick start exited non-zero"
+            assert len(starts) == 1 and starts[0]["title"] == «WORDS», starts
+            assert starts[0]["agent"] == "quick-offline" and starts[0]["socket"] == "[ap:SOCKET]", starts
+            """, tmp_path)
+        arguments = ("seat quick --agent quick-offline --socket '[ap:SOCKET]' --program '[ap:PROG]' "
+                     "--model openai/gpt-6.1-sol --no-map --no-wait")
+    arguments += " --title-file " + ("words.md" if source == "file" else "-")
+    run_prose_command(tmp_path, arguments, setup)
+
 
 def test_the_launcher_keeps_dans_words_in_a_seat_cancel_note(tmp_path):
     setup = setup_text(

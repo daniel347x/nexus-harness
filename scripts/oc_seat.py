@@ -4479,12 +4479,13 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; forward explicit GPT-6.2 replay overrides and read no stdin for self-forks. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles load during parsing and refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
-    Read no stdin on --fork-self; reject its old socket form first with the stale-prompt teaching line; allow variant
-    and model/login (start_manager_fork checks the runtime).
+    Valid inline --fork-self calls read no stdin. File titles load during argparse, then refuse here before any
+    start; the old socket form retains its stale-prompt teaching line. Allow variant and model/login
+    (start_manager_fork checks the runtime).
     None rings nothing; a foreground call returns
     its warning/re-arm; a background call owns its bell. getattr defaults also support direct Namespace callers."""
     from oc_common import map_arguments
@@ -4510,6 +4511,9 @@ def cmd_quick(a) -> int:
             raise SystemExit(f"❌ {', '.join(stray)} belong to the one-call `--fork-self` (no socket or job text); a "
                              "quick helper names its lead with --parent-seat. Nothing started.")
     if fork_self:
+        if getattr(a, "title_from_file", False):
+            raise SystemExit("❌ --fork-self refuses --title-file: its caller proof matches the inline title in the "
+                             "shell call. Use --title 'short words' (one line, single-quoted). Nothing started.")
         if socket is not None:
             raise SystemExit("❌ --fork-self has no socket form: the fork is this conversation, and its job is what "
                               "was just asked. Run oc.sh seat quick --fork-self [--forklift] --title 'short words' in the "
@@ -6193,20 +6197,24 @@ def cmd_list(a) -> int:
     return 0
 
 
-# @beacon[
-#   id=oc-seat@parser,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Build the seat CLI without executing an owner (prose flags through oc_common.prose_flag); bookkeeping preflight reuses these exact options and defaults.,
-# ]
 THEN_START_HELP = ("stage 2, an opted-in program only (oc.sh switchboard on --program): the author started "
                    "here has its socket's prompt_for armed as commitments, so the Switchboard starts each worker it "
                    "wrote for when it lands clear, waking you only if a check fails or once that worker lands; the "
                    "call returns at once (no wait of your own). Checked before the start: nothing starts on a refusal")
 
 
+# @beacon[
+#   id=oc-seat@parser,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Build the seat CLI without executing an owner using oc_common.prose_flag for prose pairs including ordinary quick titles; remember the quick title source spelling for the inline-only self-fork refusal. Bookkeeping preflight reuses these exact options and defaults.,
+# ]
 def parser() -> argparse.ArgumentParser:
-    """Construct the seat CLI without starting work or changing a registry."""
+    """Construct the seat CLI without starting work or changing a registry.
+
+    Ordinary quick titles use the shared file/stdin reader. A local action remembers only their source spelling
+    so cmd_quick can refuse file titles on --fork-self without changing a caller proof or scanning argv.
+    """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--session", help="Manager session stamped on the seat (before the subcommand); default "
                                       "scripts/.oc_config.json. A sub-session passes NNN-x, e.g. 084-b")
@@ -6332,8 +6340,17 @@ def parser() -> argparse.ArgumentParser:
                    "(level the Manager's unless given; a cold cache)")
     q.add_argument("--variant", choices=VARIANTS, help="thinking level; default the agent file's")
     q.add_argument("--target", type=float, help="this session's context target as a fraction of its window")
-    q.add_argument("--title", help="this session's title; inline only on --fork-self, because its caller proof "
-                   "matches the title in the shell call")
+    class QuickTitle(argparse.Action):
+        """Store the shared reader's title and its option spelling, not file provenance."""
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            namespace.title_from_file = option_string == "--title-file"
+
+    prose_flag(q, "--title", action=QuickTitle,
+               help="this session's title; ordinary starts accept --title-file PATH (or - for stdin). "
+                    "With --fork-self, use only --title 'short words' (one line, single-quoted): "
+                    "its caller proof matches the inline title in the shell call")
     q.add_argument("--no-wait", action="store_true")
     q.add_argument("--timeout", type=int, help="how long to wait for the session (default 540)")
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
