@@ -192,7 +192,9 @@ order. An older Manager's own family follows below a divider; the current family
 Choosing the checked entry just closes the menu, keeping the reading place and Send/Refine target.
 Choosing another uses the same conversation / validated Send and Refine selection as its Programs row,
 without opening Programs or changing pane sizes. Archived names stay plain; the phone is unchanged. The open menu
-stays mounted through clock and list repaints and uses the summaries already loaded. It keeps the ticking
+stays mounted through clock and list repaints and uses the summaries already loaded. Its entries keep their nodes
+through a repaint or a name update, so the entry a press is holding is never replaced; a window resize closes the menu;
+same-name members show their backend after the name. It keeps the ticking
 last-event age (OpenCode: read age), context and as-of time, without activity words or
 background counts. Offline/observation failures, sleeping/ended states and settings-unverified
 warnings remain because they describe a real limitation, not routine activity. The phone's
@@ -265,7 +267,9 @@ a Claude conversation by its exact binding (fresh handles, found by its stable i
 generation included; else the transcript; a subagent through its parent), an OpenCode one by its `ses_` id and a History
 one by its archived key; only a host main-scope Manager's Send target asks the inventory once for its `targetRef` in the
 same pass. With nothing selected it reads the list once and takes the newest Manager (a live one first). It clears the
-fold's stale Inspect/history lines and reloads it at its newest turn, Following. It takes its press before the first
+fold's stale Inspect/history lines and renews the shown conversation in place: the loaded rows stay and
+the binding is renewed, then Following to its newest turn. A failed renewal keeps the place, and **⟳ Reload**
+in the ribbon remains the one control that reopens a view fresh. It takes its press before the first
 read: if another conversation is chosen while a Reconnect is still opening, that Reconnect stops, and it never reopens
 the first one over the one chosen. The orange
 "Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
@@ -6472,6 +6476,12 @@ late Undo M1–M7), `u27-p6-commands.test.cjs` (one display press for jump and W
 captured playlist and the listening commands) and `u27-p8-aloud.test.cjs` (the row 🔊's paint slot and dispatch). Their
 named page checks run through `u26_named_checks.py --prefix 'U27 P‹n› '` over `rounds-list`, `rounds-pane`,
 `round-reads`, `rounds-map` and `read-aloud-next`.
+
+U28's desktop closure has its own targeted files: `node --test transcription-pane/tests/u28-p3-reconnect.test.cjs`
+(Reconnect renews the shown conversation in place), `u28-p4-ownership.test.cjs` (every desktop route reaches the
+shared owner) and `u28-p4-reachability.test.cjs` (the retired names are absent or thin delegates, `reset` has one
+call site and Reconnect cannot reload). Their named page checks run through `u26_named_checks.py` with the prefixes
+`U28 P1 ` … `U28 P6 ` over `session-family-dropdown`, `u28-desktop-routes` and `u28-desktop-traces`.
 
 For Read Aloud scaling, Contents and playlists, targeted offline checks are `node --test transcription-pane/tests/read-aloud.test.cjs`,
 `node --test transcription-pane/tests/read-aloud-headings.test.cjs` and
