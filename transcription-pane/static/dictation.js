@@ -85,13 +85,23 @@
   const clock = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   const words = text => text.split(/\s+/).filter(Boolean).length;
 
+  const playbackOwners = new Set();
+  let sharedPlayback = null;
+  function prepareAllPlayback() {
+    if (sharedPlayback) return sharedPlayback;
+    const work = [...playbackOwners].map(prepare => prepare()).filter(Boolean);
+    if (!work.length) return null;
+    sharedPlayback = Promise.all(work).finally(() => { sharedPlayback = null; });
+    return sharedPlayback;
+  }
   // @beacon[
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone microphone owner with ordered chunks and per-draft detached finishes. Finish-and-send captures an optional opaque host binding at its own tap and carries it through later chunk delivery final structure and Send; the recorder never interprets or selects a Manager. Unapplied chunks still downgrade to plain Finish. Existing pause resume held-stream playback handoff retries cancellation focus menus busy-draft checks and passive diagnostics remain unchanged.,
+  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
+    const doc = options.document || globalThis.document;
     const button = options.button, say = options.notice || (() => {});
     const deliver = options.deliver || (async () => 'appended'), sendDraft = options.send || null, menu = options.menu || null;
     const pauser = options.pauseButton || null, keyboard = options.keyboardButton || null;
@@ -118,6 +128,10 @@
     let deafened = false;  // the last recording stopped deaf: the big button says so until the next tap (the status line moves on)
     let liftedAt = -Infinity, menuPressed = false;  // the hold's lift, and a press of the menu's own since it opened
     const queue = [];  // chunks in recorded order: {seq, id, recording, body, seconds, state sending|ready|failed|delivering, text, tries}
+    const records = new Set(), listeners = [];
+    const finishLabel = options.finishLabel || 'Finish and send';
+    const listenOn = (node, type, fn, capture) => { node?.addEventListener?.(type, fn, capture); listeners.push(() => node?.removeEventListener?.(type, fn, capture)); };
+    const settled = () => Promise.all([...records].map(r => r.done));
 
     function paint() {
       button.dataset.state = state;
@@ -132,7 +146,8 @@
         idle: ['🎙', deafened ? '🎙 isn\'t hearing you: tap to reconnect (a new microphone)' : 'Dictate: tap to record with this page\'s microphone'],
         starting: ['🎙', 'Opening the microphone…'],
         recording: ['⏸', 'Recording ' + clock(seconds) + out + ': tap to pause (the chunk so far goes now); ⏎ beside the box sends this chunk and keeps recording'],
-        paused: ['▶', 'Paused' + out + ': tap to resume recording; 📤 beside the box finishes and sends (press and hold it for Finish and send · Finish · Cancel)'],
+        paused: ['▶', 'Paused' + out + ': tap to resume recording; the button beside the box ' +
+          (sendDraft ? 'finishes with ' + finishLabel : 'finishes and structures the draft without sending') + ' (press and hold for the finish menu)'],
         finishing: ['…', 'Finishing: the last chunks are coming in' + out + (finishes.find(f => f.recording === subject)?.send ? ', then Send' : '') + '. Tap to start the next turn\'s recording meanwhile'],
         failed: ['↻', 'A chunk\'s words did not come back; it is kept: tap to try again, press and hold to discard it'],
       }[state];
@@ -145,9 +160,9 @@
       if (pauser) {
         pauser.hidden = !live;
         const word = state === 'paused'
-          ? 'Finish and send: the last chunk goes in, then Send once every chunk is in and refined; press and hold for Finish and send · Finish · Cancel'
+          ? (sendDraft ? finishLabel + ': the last chunk goes in, then the whole draft is structured before the action; press and hold for ' + finishLabel + ' · Finish · Cancel' : 'Finish: the last chunk goes in, then the whole draft is structured; nothing is sent')
           : 'Send this chunk (' + clock(seconds) + ') and keep recording';
-        pauser.textContent = state === 'paused' ? '📤' : '⏎'; pauser.title = word; pauser.setAttribute('aria-label', word);
+        pauser.textContent = state === 'paused' ? (sendDraft ? '📤' : '■') : '⏎'; pauser.title = word; pauser.setAttribute('aria-label', word);
         pauser.dataset.state = state === 'paused' ? 'paused' : 'recording';
         if (state === 'recording') pauser.dataset.clock = clock(seconds); else delete pauser.dataset.clock;
       }
@@ -205,8 +220,8 @@
       })().finally(() => { playbackHandoff = null; });
       return playbackHandoff;
     }
-    // This page has one recorder. The player calls the module delegate for every entrance, including Starred playlists.
-    globalThis.opcDictation.preparePlayback = preparePlayback;
+    // Several scopes may mount recorders. Read Aloud releases all of them through the one module delegate.
+    playbackOwners.add(preparePlayback);
     function idleLater() { if (!mic || rec) return; timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(releaseMic, IDLE_MS); }
     const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
     const current = (m, track) => (m.stream?.getAudioTracks?.() || []).includes(track);
@@ -304,6 +319,7 @@
       }
       deafened = false; state = 'starting'; paint();
       const r = { id: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      r.done = new Promise(done => { r.resolve = done; }); records.add(r);
       rec = r;
       trace(r, 'recording started');
       try { options.began?.(r.id); } catch (_) {}  // m.js: the draft this recording targets is not empty for a sweep
@@ -321,6 +337,8 @@
         else {
           m = openingMic = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
           const resumed = m.ctx.resume?.();
+          const others = [...playbackOwners].filter(prepare => prepare !== preparePlayback).map(prepare => prepare()).filter(Boolean);
+          if (others.length) await Promise.all(others);
           m.stream = await media().getUserMedia(AUDIO);
           if (rec !== r) { closeMic(m); globalThis.opcReadAloud?.applyAudioRoute?.(); return; }
           await resumed;
@@ -342,11 +360,13 @@
         r.ticker = timers.setInterval(paint, 500);
         listen(r);
         say((retook ? '🎙 A new microphone stream (the held one was dead: ' + DEAD_WHY[retook] + '). ' : '🎙 ') +
-          'Recording: ⏎ beside the box sends each chunk and keeps recording; ⏸ above pauses, then 📤 beside the box finishes and sends.', false);
+          'Recording: ⏎ beside the box sends each chunk and keeps recording; ⏸ above pauses, then the button beside the box ' +
+          (sendDraft ? 'runs ' + finishLabel : 'finishes and structures the draft without sending') + '.', false);
       } catch (error) {
         if (m && m !== mic) closeMic(m);
         if (rec !== r) return;  // cancelled meanwhile
         rec = null; state = 'idle'; paint();
+        records.delete(r); r.resolve();
         try { options.ended?.(r.id); } catch (_) {}
         const name = error?.name || '';
         say(name === 'NotAllowedError' || name === 'SecurityError'
@@ -471,11 +491,16 @@
         trace(f.recording, 'plain Finish entered', { sendStopped: !!stopped });
         if (text) say(text, error);
         if (stopped) try { options.pending?.(id, false); } catch (_) {}  // a Finish and send that will not send
-        try { options.finished?.(id,f.recording.sendContext); } catch (_) {}  // the final structure pass (m.js), nothing sent
+        return Promise.resolve().then(() => options.finished?.(id,f.recording.sendContext));  // final structure, nothing sent
       };
-      if (!f.send) return unsent(outcomes.length ? '🎙 Finished: every chunk is in the draft.' : '', false, false);
-      if (!outcomes.some(o => o !== 'empty')) return unsent('🎙 Finished; nothing was sent: no chunk had words.', false, true);
-      if (bad >= 0) return unsent('🎙 Finished; nothing was sent: chunk ' + (bad + 1) + '\'s Refine ' + outcomes[bad] + '. Check the draft, then tap Send.', true, true);
+      const done = () => { records.delete(f.recording); f.recording.resolve(); };
+      if (!f.send || !outcomes.some(o => o !== 'empty') || bad >= 0) {
+        const work = !f.send ? unsent(outcomes.length ? '🎙 Finished: every chunk is in the draft.' : '', false, false)
+          : !outcomes.some(o => o !== 'empty') ? unsent('🎙 Finished; nothing was sent: no chunk had words.', false, true)
+          : unsent('🎙 Finished; nothing was sent: chunk ' + (bad + 1) + '\'s Refine ' + outcomes[bad] + '. Check the draft, then tap Send.', true, true);
+        void work.catch(error => say('🎙 Finish failed: ' + (error?.message || error) + '. Your words are kept.', true)).finally(done);
+        return;
+      }
       // The chunks-phase pending carries on into the Send's own wait (the final pass) without a gap: its ✕ never
       // flickers and its guard never restarts. A press that finds this finish already spent is taken by that wait
       // (the gate's cancel falls through when cancelSend reports false).
@@ -489,7 +514,7 @@
         trace(f.recording, 'automatic Send threw');
         say('🎙 Finished, but Send failed: ' + (error?.message || error), true);
         try { options.pending?.(id, false); } catch (_) {}
-      });
+      }).finally(done);
     }
 
     function finish(send, why) {
@@ -541,7 +566,7 @@
       if (state === 'idle' || state === 'finishing') return void start();
       if (state === 'recording') return void pause();
       if (state === 'paused') return resume();
-      if (state === 'starting') { const r = rec; rec = null; if (r) { state = 'idle'; paint(); try { options.ended?.(r.id); } catch (_) {} } return; }
+      if (state === 'starting') { const r = rec; rec = null; if (r) { records.delete(r); r.resolve(); state = 'idle'; paint(); try { options.ended?.(r.id); } catch (_) {} } return; }
       if (state === 'failed') {
         const failed = queue.filter(item => item.state === 'failed');
         if (!long) { for (const item of failed) { item.tries = 0; void transcribe(item); } settle(); return; }
@@ -557,7 +582,7 @@
     // tap is Finish and send, and a press and hold opens the finish menu instead (wire).
     function actBottom() {
       if (state === 'recording') return void cut();
-      if (state === 'paused') return void finish(true, 'stop');
+      if (state === 'paused') return void finish(!!sendDraft, 'stop');
     }
 
     // The tap rule both buttons use (⌨'s): the press is cancelled so it never takes the draft's focus (on iOS a press on a
@@ -567,14 +592,14 @@
     // lift then does nothing (nor a click it sends to the menu).
     function wire(el, act, holdable = () => false) {
       let press = null, swallowUntil = 0;
-      el.addEventListener('pointerdown', event => {
+      listenOn(el, 'pointerdown', event => {
         event.preventDefault();
         press = { id: event.pointerId, x: event.clientX, y: event.clientY, at: now(), held: false };
         if (holdable()) press.timer = timers.setTimeout(() => { if (press && holdable()) { press.held = true; setMenu(true); } }, HOLD_MS);
       });
       const drop = () => { if (press) timers.clearTimeout(press.timer); press = null; };
-      el.addEventListener('pointercancel', drop);
-      el.addEventListener('pointerup', event => {
+      listenOn(el, 'pointercancel', drop);
+      listenOn(el, 'pointerup', event => {
         const p = press; drop();
         if (!p || p.id !== event.pointerId) return;
         if (p.held) { swallowUntil = now() + 1000; liftedAt = now(); return; }
@@ -582,40 +607,42 @@
         swallowUntil = now() + 1000;
         act(now() - p.at >= LONG_PRESS_MS);
       });
-      el.addEventListener('click', event => {
+      listenOn(el, 'click', event => {
         if (swallowUntil && now() < swallowUntil) { swallowUntil = 0; event.preventDefault(); return; }
         swallowUntil = 0; act(false);
       });
-      el.addEventListener('contextmenu', event => { event.preventDefault(); if (holdable()) setMenu(true); });
+      listenOn(el, 'contextmenu', event => { event.preventDefault(); if (holdable()) setMenu(true); });
     }
     wire(button, actTop);
     if (pauser) wire(pauser, actBottom, () => state === 'paused');
     if (menu?.root) {
-      menu.root.addEventListener('pointerdown', event => { event.preventDefault(); menuPressed = true; });  // the draft keeps its focus
+      listenOn(menu.root, 'pointerdown', event => { event.preventDefault(); menuPressed = true; });  // the draft keeps its focus
       // The menu opens just above the finger that held 📤: iOS may still send that finger's lift as a click on an item.
       // A click with no press of its own on the menu, that soon after the lift, is that one: ignored.
       const chosen = fn => () => { if (!menuPressed && now() - liftedAt < GHOST_MS) return; fn(); };
-      menu.send?.addEventListener('click', chosen(() => void finish(true, 'menu')));
-      menu.finish?.addEventListener('click', chosen(() => void finish(false, 'menu')));
-      menu.cancel?.addEventListener('click', chosen(() => setMenu(false)));
-      globalThis.document?.addEventListener?.('pointerdown', event => {
+      listenOn(menu.send, 'click', chosen(() => void finish(!!sendDraft, 'menu')));
+      listenOn(menu.finish, 'click', chosen(() => void finish(false, 'menu')));
+      listenOn(menu.cancel, 'click', chosen(() => setMenu(false)));
+      listenOn(doc, 'pointerdown', event => {
         if (!menu.root.hidden && !menu.root.contains?.(event.target) && event.target !== (pauser || button)) setMenu(false);
       }, true);
-      globalThis.document?.addEventListener?.('keydown', event => { if (event.key === 'Escape') setMenu(false); });
+      listenOn(doc, 'keydown', event => { if (event.key === 'Escape') setMenu(false); });
     }
     const away = () => { if (rec) void finish(false, 'hidden').then(releaseMic); else releaseMic(); };
-    globalThis.document?.addEventListener?.('visibilitychange', () => { if (globalThis.document.hidden) away(); });
-    globalThis.addEventListener?.('pagehide', away);
-    globalThis.document?.addEventListener?.('focusin', event => {
+    listenOn(doc, 'visibilitychange', () => { if (doc.hidden) away(); });
+    listenOn(doc?.defaultView || globalThis, 'pagehide', away);
+    listenOn(doc, 'focusin', event => {
       const node = event.target;
       if (!rec && mic && node && /^(TEXTAREA|INPUT)$/.test(node.tagName || '') && !ownBox(node)) releaseMic();
     });
     paint();
-    return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, sending: () => finishes.some(f => f.send),
+    return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, preparePlayback, settled,
+      async destroy() { await preparePlayback(); await settled(); playbackOwners.delete(preparePlayback); for (const remove of listeners) remove(); },
+      sending: () => finishes.some(f => f.send),
       diagnostics: () => diagnostics.map(row => ({ ...row, ...(row.outcomes ? { outcomes: [...row.outcomes] } : {}) })),
-      draining: id => finishes.some(f => f.recording.id === id),
+      draining: id => [...records].some(r => r.id === id && r !== rec),
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
 
-  globalThis.opcDictation = { create, wav };
+  globalThis.opcDictation = { create, wav, preparePlayback: prepareAllPlayback };
 })();

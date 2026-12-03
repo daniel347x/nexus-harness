@@ -4,8 +4,7 @@
 (() => {
   'use strict';
   const buffers = new Map();
-  let view = null, records = null, recorder = null, micButton = null, chunkButton = null, micMenu = null;
-  let previousPlayback = null, questionPlayback = null;
+  let view = null, records = null, recorder = null, flow = null, structure = null;
   const engine = () => globalThis.opcNoteEditor.engine;
   const el = (tag, cls, text) => {
     const node = document.createElement(tag); if (cls) node.className = cls; if (text != null) node.textContent = text; return node;
@@ -45,9 +44,9 @@
   //   id=opc-pane@refineBoomQuestion,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One Boom question's Refine adapter over the unchanged shared passage, settings, prompts and provider engine. Every call reads program context through readProgram, best effort, never Manager history. Selection and After --- keep the surrounding draft; Cancel retains words and a result overtaken by edits is parked with its original. Phone chunks use this same adapter in recorded order.,
+  //   comment=The existing Boom question Refine for manual passages and shared dictated regions, with one Scribe doubt block and marker cleanup. Structure mode uses this same program-context settings and provider call but returns edits to opcStructure rather than applying JSON as prose. Complete normal output still applies or parks through its existing edit owner; never Manager history.,
   // ]
-  async function refine(r, mode = 'refine', region = null, doubted = null) {
+  async function refine(r, mode = 'refine', region = null, doubted = null, signal = null) {
     if (r.run) { r.run.controller.abort(); return 'cancelled'; }
     sync(r);
     const core = globalThis.opcRefineCore, settings = engine().refineSettings();
@@ -57,7 +56,8 @@
       region?.end ?? box?.selectionEnd ?? 0, mode === 'break');
     if (!passage.transcription.trim()) return 'refused';
     const controller = new AbortController(), run = { controller };
-    r.run = run; keep(r, { original: passage.original }); paint(r);
+    if (signal) { if (signal.aborted) controller.abort(); else signal.addEventListener('abort', () => controller.abort(), { once: true }); }
+    r.run = run; if (mode !== 'structure') keep(r, { original: passage.original }); paint(r);
     say(r, 'Reading this program’s context…');
     try {
       let context = null;
@@ -67,11 +67,13 @@
       } catch (error) { if (controller.signal.aborted) throw error; }
       const history = context?.text || '', said = history ? 'with this program’s standing account or card' : 'without program context (unavailable)';
       say(r, 'Refining the question ' + said + '…');
-      const request = core.buildRequest({ transcription: passage.transcription, parts: engine().refineParts(), history,
+      const doubt = region && mode !== 'structure' ? core.doubtedWords(passage.transcription, doubted) : '';
+      const request = mode === 'structure' ? opcStructure.request({ core, parts: engine().refineParts(), history,
+        historyBoundaries: context?.historyBoundaries || [], draft: passage.original }) : core.buildRequest({ transcription: passage.transcription, parts: engine().refineParts(), history,
         historyBoundaries: context?.historyBoundaries || [],
         draftBefore: passage.usingSelection ? passage.original.slice(0, passage.start) : '',
         draftAfter: passage.usingSelection ? passage.original.slice(passage.end) : '',
-        ...(doubted?.length && core.doubtedWords ? { between: core.doubtedWords(passage.transcription, doubted) } : {}) });
+        ...(doubt ? { between: [{ text: doubt }] } : {}) });
       r.request = request;
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
         thinking: settings.thinking, ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
@@ -79,15 +81,17 @@
         cacheKey: 'boom:' + r.handle, signal: controller.signal });
       const paid = engine().spent(result);
       if (controller.signal.aborted) return 'cancelled';
+      if (mode === 'structure') return result;
       sync(r);
-      const next = passage.original.slice(0, passage.start) + String(result.text).trimEnd() + passage.original.slice(passage.end);
+      const cleaned = core.unmarkDoubted(String(result.text).trimEnd(), doubt, passage.transcription);
+      const next = passage.original.slice(0, passage.start) + cleaned + passage.original.slice(passage.end);
       const applied = r.text === passage.original;
       keep(r, applied ? { text: next, parked: null } : { parked: next });
       if (applied && view?.buffer === r) {
-        view.box.value = next;
-        const end = passage.start + String(result.text).trimEnd().length;
-        view.box.setSelectionRange(end, end);
+        if (region) opcDictationFlow.keepCaret(view.box, passage.original, next, passage.start, passage.end);
+        else { view.box.value = next; const end = passage.start + cleaned.length; view.box.setSelectionRange(end, end); }
       }
+      if (applied && (region || passage.usingSelection || passage.sinceBreak)) structure?.landed(r.handle);
       say(r, (applied ? 'Refined ' : 'Refine result is waiting; your later edits are kept. ') + said + paid);
       return applied ? 'applied' : 'parked';
     } catch (error) {
@@ -100,19 +104,15 @@
   //   id=opc-pane@submitBoomQuestion,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Submit one question and its cast to the captured program callback, never the Manager; omitted roles send no cast field, so the boom's own defaults decide. The window's pickers are read at send time. An already finishing recording drains its own chunks before submission. One in-flight submission and a stable operation id — bound to the words and the cast together, so a changed picker is a new request — let a lost reply be joined without starting a second request. Acknowledgement clears only the unchanged question buffer; later edits, cast changes and failed submissions keep their words.,
+  //   comment=Submit the existing question and cast to its program callback after the shared recorder has drained and structured its chunks. Recorder completion calls the same submission without waiting on itself. Stable question-and-cast operation ids receipt handling unchanged-text clearing and failed-word retention keep their existing owners; never the Manager's Send.,
   // ]
-  async function send(r) {
+  async function send(r, drained = false) {
+    if (!drained && flow) return flow.before(() => send(r, true));
     sync(r);
     if (r.sending) return;
     if (r.run) { say(r, 'Refine is still running; send the question once it has finished.'); return; }
     r.sending = true; paint(r);
     try {
-      if (recorder?.draining(r.handle)) {
-        say(r, 'Waiting for this recording’s last chunks and Refine…');
-        while (recorder.draining(r.handle)) await new Promise(done => setTimeout(done, 50));
-        sync(r);
-      }
       if (!r.text.trim()) { say(r, 'Dictate or type a question first.'); return; }
       const submitted = r.text;
       const cast = view?.buffer === r ? { answer: view.answerSelect?.value || '', research: view.gatherSelect?.value || '' }
@@ -138,54 +138,45 @@
   //   id=opc-pane@boomQuestionMicrophone,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Host another instance of the unchanged phone recorder on a program question buffer. Ordered chunks append and use the ordinary question Refine; Finish and send uses only that program callback. The existing microphone playback handoff is composed while this window is open and restored on close; no main-draft adapter is replaced.,
+  //   comment=Mount the one shared dictation adapter on the existing program question buffer on both desktop and phone. Ordinary question Refine handles every exact chunk and Scribe doubt; the existing structure engine runs idle and final passes from program-only context. Finish-and-send reaches only the existing Boom submit callback. All recorders share the module playback handoff.,
   // ]
   function microphone() {
-    if (recorder) return recorder;
-    micButton = el('button', 'opc-note-button boom-question-mic', '🎙'); micButton.type = 'button';
-    chunkButton = el('button', 'opc-note-button boom-question-chunk', '⏎'); chunkButton.type = 'button';
-    micMenu = el('div', 'boom-question-mic-menu'); micMenu.hidden = true;
-    const choices = ['Finish and send', 'Finish', 'Cancel'].map(words => {
-      const b = el('button', 'opc-note-button', words); b.type = 'button'; micMenu.append(b); return b;
-    });
-    previousPlayback = globalThis.opcDictation.preparePlayback;
-    recorder = globalThis.opcDictation.create({
-      button: micButton, pauseButton: chunkButton,
-      menu: { root: micMenu, send: choices[0], finish: choices[1], cancel: choices[2] },
-      ownBox: node => node === view?.box, draftId: () => view?.buffer.handle,
-      busyDraft: id => !!buffers.get(id)?.sending,
-      notice: (words, error) => { if (view) say(view.buffer, words, error); },
-      deliver: async (words, id, doubted) => {
-        const r = buffers.get(id); if (!r) return 'failed';
-        while (r.run) await new Promise(done => setTimeout(done, 50));
-        sync(r);
-        const before = r.text, start = before.length + (before.trim() ? 2 : 0);
-        keep(r, { text: before + (before.trim() ? '\n\n' : '') + words });
-        if (view?.buffer === r) { view.box.value = r.text; view.box.scrollTop = view.box.scrollHeight; }
-        return refine(r, 'refine', { start, end: r.text.length }, doubted);
+    if (flow) return flow;
+    structure = globalThis.opcStructure?.lane({
+      active: () => view?.buffer.handle, text: id => { const r = buffers.get(id); if (r) sync(r); return r?.text ?? null; },
+      busy: id => !!buffers.get(id)?.run || !!buffers.get(id)?.sending || flow?.busy(id),
+      write: (id, text, map) => {
+        const r = buffers.get(id); if (!r) return;
+        const box = view?.buffer === r ? view.box : null, a = box?.selectionStart, b = box?.selectionEnd, top = box?.scrollTop;
+        keep(r, { text });
+        if (box) { box.value = text; box.setSelectionRange(map ? map(a) : text.length, map ? map(b) : text.length); box.scrollTop = top; }
       },
-      send: id => { const r = buffers.get(id); return r ? send(r) : undefined; },
+      request: (id, text, signal) => refine(buffers.get(id), 'structure', { value: text, start: 0, end: text.length }, null, signal),
+      say: (text, error) => { if (view) say(view.buffer, text, error); },
     });
-    questionPlayback = globalThis.opcDictation.preparePlayback;
-    globalThis.opcDictation.preparePlayback = previousPlayback;
-    return recorder;
+    flow = opcDictationFlow.create({
+      id: () => view?.buffer.handle, text: id => { const r = buffers.get(id); if (r) sync(r); return r?.text ?? null; },
+      box: id => view?.buffer.handle === id ? view.box : null,
+      write: (id, text) => { const r = buffers.get(id); if (!r) return; keep(r, { text }); if (view?.buffer === r) view.box.value = text; },
+      busy: id => !!buffers.get(id)?.run || !!buffers.get(id)?.sending,
+      refine: (id, region, doubted) => { const r = buffers.get(id); return r ? refine(r, 'refine', region, doubted) : 'gone'; },
+      structure, finish: id => { const r = buffers.get(id); return r ? send(r, true) : undefined; },
+      notice: (words, error) => { if (view) say(view.buffer, words, error); },
+      awake: () => engine().holdAwake(),
+    });
+    recorder = flow.recorder;
+    return flow;
   }
 
   function close() {
     const v = view; if (!v) return false;
     sync(v.buffer); view = null;
-    if (v.sheet && recorder) {
-      void Promise.resolve(questionPlayback?.()).finally(() => {
-        if (!view && globalThis.opcDictation.preparePlayback === combinedPlayback)
-          globalThis.opcDictation.preparePlayback = previousPlayback;
-      });
-    }
+    void flow?.close();
     v.entry.abort(); window.removeEventListener('keydown', v.onKey, true); v.layer.remove();
     if (!document.querySelector('.opc-note-editor')) document.body.classList.remove('opc-note-open');
     v.opener?.focus?.({ preventScroll: true });
     return true;
   }
-  function combinedPlayback() { return Promise.all([previousPlayback?.(), questionPlayback?.()]); }
 
   // The cast block: one native select per role, options grouped by model, each option one level with the agent name
   // as its value, Default preselected. The offered entries and the resolved defaults come from the server (the
@@ -259,7 +250,7 @@
       keep(r, { text: next, original: old, parked: null }); box.value = next; paint(r);
     });
     const sendButton = button('Send question', 'opc-note-save boom-question-send', () => {
-      if (sheet && recorder && ['recording', 'paused', 'starting'].includes(recorder.state())) void recorder.finish(true, 'send');
+      if (recorder && ['recording', 'paused', 'starting'].includes(recorder.state())) void recorder.finish(true, 'send');
       else void send(r);
     });
     const closeButton = button('Close', 'boom-question-close', close);
@@ -285,11 +276,9 @@
     box.addEventListener('input', () => keep(r, { text: box.value }));
     window.addEventListener('keydown', onKey, true);
     document.body.classList.add('opc-note-open'); document.body.append(layer);
-    if (sheet && globalThis.opcDictation?.create) {
+    if (globalThis.opcDictationFlow?.create) {
       microphone();
-      void previousPlayback?.();
-      globalThis.opcDictation.preparePlayback = combinedPlayback;
-      actions.prepend(micButton, chunkButton, micMenu);
+      actions.prepend(flow.controls);
     }
     paint(r); box.focus({ preventScroll: true }); box.setSelectionRange(box.value.length, box.value.length);
     return true;
@@ -298,7 +287,7 @@
     const v = view;
     if (!v?.sheet || !engine().keyboardUp(v.box) || !v.layer.contains(event.target)) return null;
     const control = event.target.closest?.('.opc-note-button');
-    return control && control !== micButton && control !== chunkButton && !control.classList.contains('opc-note-kbd') ? control : null;
+    return control && !control.closest?.('.opc-dictation-controls') && !control.classList.contains('opc-note-kbd') ? control : null;
   });
   globalThis.opcBoomQuestion = Object.freeze({ open, close, isOpen: () => !!view, request: () => view?.buffer.request || null });
 })();

@@ -299,37 +299,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@deliverDictated,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One ordered dictated chunk lands in its own draft and ordinary phoneRefine refines that passage with earlier draft context. A Finish-and-send binding keeps later chunks on the Manager captured at the finish tap even when another is selected. Detached draft routing exact-passage apply keyboard caret preservation doubtedWords ordering and structure scheduling remain unchanged; a missing original draft still says where its words went.,
+  //   comment=The phone main box's adapter to the one shared dictated delivery function: its existing draft id routing persistence and chunking exclusion then ordinary phoneRefine of the explicit region. Finish bindings detached drafts Scribe doubt and existing apply-or-park stay on phoneRefine; no duplicated append flow or second Refine job.,
   // ]
   async function deliverDictated(text, id, doubted=null, binding=null) {
     const words=String(text || '').trim(); if (!words) return 'empty';
     const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
     if (drafts && id && key !== id) notice('🎙 The draft this recording began on is gone: its words went to the end of the draft in the box.',true);
-    chunking++;  // the structure lane neither reads nor edits the draft while a chunk is on its way in
-    try {
-      while (jobs.has(key)) await new Promise(done=>setTimeout(done,300));
-      const join=before=>(before=before.replace(/\s+$/,'')) ? before+'\n\n'+words : words;
-      if (drafts && key !== drafts.activeId()) {
-        // The draft left the box (＋ opened the next turn's pill): the chunk still lands and REFINES on its own draft,
-        // out of the box — its passage the appended words, its context the text above them (phoneRefine's forDraft).
-        const base=(drafts.get(key)?.text || '').replace(/\s+$/,''), whole=join(drafts.get(key)?.text || '');
-        drafts.setText(key,whole);
-        const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,
-          {id:key,value:whole,start:base ? base.length+2 : 0,end:whole.length},doubted,binding?.target))();
-        return await refining;
-      }
-      const box=$('draft'), before=box.value.replace(/\s+$/,''), start=before ? before.length+2 : 0;
-      const typing=document.activeElement === box, a=box.selectionStart, b=box.selectionEnd;
-      box.value=join(box.value); changedDraft(); markBreakButton();
-      box.setSelectionRange(start,box.value.length); box.scrollTop=box.scrollHeight;  // no focus(): no keyboard
-      const refining=paneActivity('refine',()=>phoneRefine('refine',false,null,null,null,doubted,binding?.target))();  // it reads its passage (the chunk) at once
-      // The keyboard up (⌨, Wispr): the selected chunk would be replaced by the next key or by Wispr's words. Dan's caret
-      // comes back instead; one at the old end goes past the chunk, so what he says or types next follows it.
-      if (typing && document.activeElement === box) {
-        if (b >= before.length) box.setSelectionRange(box.value.length,box.value.length); else box.setSelectionRange(a,b);
-      }
-      return await refining;
-    } finally { chunking--; structure?.landed(key); }
+    return opcDictationFlow.deliver({
+      selectChunk:true,
+      text:draftText, box:id=>!drafts || id === drafts.activeId() ? $('draft') : null,
+      write:(id,text)=>{ if (drafts && id !== drafts.activeId()) drafts.setText(id,text);
+        else { $('draft').value=text; changedDraft(); markBreakButton(); } },
+      busy:id=>jobs.has(id), chunking:(id,on)=>{ chunking+=on ? 1 : -1; }, landed:id=>structure?.landed(id),
+      refine:(id,region,spans,origin)=>paneActivity('refine',()=>phoneRefine('refine',false,null,null,{id,...region},spans,origin?.target))(),
+    },words,key,doubted,binding);
   }
   // 🎙's Finish and send (paused, a tap on 📤 beside the box or the hold menu's item), once every chunk is in and refined:
   // the final structure pass (Send waits for it; Send now ends the wait; ✕ Cancel send ends it with nothing sent), then the
@@ -4124,31 +4107,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : '',
       ...(doubt ? {between:[{text:doubt}]} : {})});
   }
-  const DOUBTED_MAX=60, DOUBTED_AROUND=5;  // spans one chunk's block names at most (dictation.py MAX_DOUBTED); words either side
   // @beacon[
   //   id=opc-pane@phoneDoubtedWords,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=🎙 → ✨ The words ElevenLabs doubted in one dictated chunk (dictation.py doubted_spans: {start, end, text} in UTF-16 offsets into the chunk) as the read-only block Refine reads (refine-defaults.js REFINE_DOUBTED_WORDS_PREAMBLE: likely mis-transcriptions, to change readily where the context points elsewhere): one line per span, marked ⟦…⟧ among up to DOUBTED_AROUND words either side. Only spans that match the passage exactly, in order, count, so an old reply without the field, a malformed one or a passage that is not the chunk gives no block and Refine runs exactly as before. The marks live in that block alone: unmarkDoubted takes out any the model echoes, so none reaches the box or Send.,
+  //   comment=Compatibility delegate to opcRefineCore.doubtedWords so the phone main Refine uses the same Scribe doubt template and span checks as every other scope. Its existing phoneRefine caller and marker-removal seam stay unchanged.,
   // ]
   function doubtedWords(transcription, spans) {
-    if (!Array.isArray(spans) || !spans.length || typeof REFINE_DOUBTED_WORDS_PREAMBLE !== 'string') return '';
-    const text=String(transcription ?? ''), tokens=[...text.matchAll(/\S+/g)].map(m=>[m.index,m.index+m[0].length]), lines=[];
-    let past=0;
-    for (const s of spans.slice(0,DOUBTED_MAX)) {
-      if (!s || !Number.isInteger(s.start) || !Number.isInteger(s.end) || s.start < past || s.end <= s.start || s.end > text.length
-        || typeof s.text !== 'string' || text.slice(s.start,s.end) !== s.text || /[⟦⟧\n]/.test(s.text)) continue;
-      const first=tokens.findIndex(t=>t[1] > s.start);
-      if (first < 0) continue;
-      let last=first; while (last+1 < tokens.length && tokens[last+1][0] < s.end) last++;
-      const from=tokens[Math.max(0,first-DOUBTED_AROUND)][0], to=Math.max(s.end,tokens[Math.min(tokens.length-1,last+DOUBTED_AROUND)][1]);
-      lines.push('- '+((from > 0 ? '…' : '')+text.slice(from,s.start)+'⟦'+s.text+'⟧'+text.slice(s.end,to)+(to < text.length ? '…' : '')).replace(/\s+/g,' '));
-      past=s.end;
-    }
-    return lines.length ? REFINE_DOUBTED_WORDS_PREAMBLE.replace('{{doubted_words}}',()=>lines.join('\n')) : '';
+    return opcRefineCore.doubtedWords(transcription,spans);
   }
   // A Refine result never keeps a ⟦ ⟧ mark the DOUBTED WORDS block put in front of the model (unless the passage had one).
-  const unmarkDoubted=(text,doubt,passage)=>doubt && !/[⟦⟧]/.test(passage) ? text.replace(/[⟦⟧]/g,'') : text;
+  const unmarkDoubted=(text,doubt,passage)=>opcRefineCore.unmarkDoubted(text,doubt,passage);
   // @beacon[
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
@@ -5477,6 +5446,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Each box's running Refine ({controller, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
   // applied Refine, ⋯ → Undo Refine; 'refined' = a result that came after an edit, or the refined text after Undo: Use Refine result).
   const addedRuns=new Map(), addedAlt=new Map();
+  // Each box's one 🎙 chunk-and-structure adapter (dictation-flow.js) and its one structure lane: chunks append to this
+  // box and Refine their own passage, and every Finish structures the whole box; nothing here sends or starts a launch.
+  const addedFlows=new Map(), addedLanes=new Map();
   function addedSay(which, value, error=false) { notice(value,error,ADDED[which].status); }
   function setAddedMenu(which, open=null) {
     for (const name of ['more','ras']) {
@@ -5510,19 +5482,71 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (run) setAddedMenu(which);
     paintAddedWarning(which);
   }
+  // The box's one write: a chunk lands as text; a structure pass keeps the caret and selection as the phone's box does.
+  function phoneAddedWrite(which, text, map) {
+    const box=$(which+'-added'); if (!box) return;
+    if (!map) { box.value=text; return; }
+    const a=box.selectionStart, b=box.selectionEnd, end=box.scrollHeight-box.clientHeight-box.scrollTop<2, top=box.scrollTop;
+    box.value=text;
+    try { box.setSelectionRange(map(a),map(b)); box.scrollTop=end ? box.scrollHeight : top; } catch (_) { /* not focusable */ }
+  }
+  function phoneAddedLane(which) {
+    const held=addedLanes.get(which); if (held) return held;
+    if (!globalThis.opcStructure || !globalThis.opcRefineCore) return null;
+    const lane=opcStructure.lane({
+      active:()=>which,
+      enabled:()=>!$(which+'-form')?.hidden,
+      text:()=>{ const box=$(which+'-added'); return box ? box.value : null; },
+      busy:()=>!!addedFlows.get(which)?.busy(which) || addedRuns.has(which) || !!$(ADDED[which].send)?.disabled,
+      write:(id,text,map)=>phoneAddedWrite(which,text,map),
+      request:(id,text,signal)=>phoneRefineAdded(which,'structure',false,{value:text,start:0,end:text.length},null,signal),
+      say:(text,error)=>addedSay(which,text,error),
+    });
+    addedLanes.set(which,lane);
+    return lane;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneAddedFlow,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Mount the one chunk-and-structure adapter (dictation-flow.js opcDictationFlow.create) on a phone session-start box: this box's id text write and box, its own Refine busy, phoneRefineAdded for the chunk's exact region and Scribe doubt, and phoneAddedLane (one opcStructure.lane over this box's text alone) for every finish. Plain Finish only: no finish action here, so nothing is sent or started; the form's own Start/Send and its Close (which stops capture) stay unchanged.,
+  // ]
+  function phoneAddedFlow(which) {
+    const box=$(which+'-added'); if (!box || !globalThis.opcDictationFlow || !globalThis.opcDictation) return null;
+    const held=addedFlows.get(which); if (held) return held;
+    const flow=opcDictationFlow.create({
+      doc:box.ownerDocument,
+      id:()=>which,
+      text:()=>{ const live=$(which+'-added'); return live ? live.value : null; },
+      write:(id,text,map)=>phoneAddedWrite(which,text,map),
+      box:()=>$(which+'-added'),
+      busy:()=>addedRuns.has(which),
+      refine:(id,region,doubted)=>paneActivity('refine',()=>phoneRefineAdded(which,'refine',false,region,doubted))(),
+      structure:()=>phoneAddedLane(which),
+      notice:(text,error)=>addedSay(which,text,error),
+      awake:holdScreenAwake,
+    });
+    addedFlows.set(which,flow);
+    flow.guard($(ADDED[which].send));
+    return flow;
+  }
   // @beacon[
   //   id=opc-pane@phoneRefineAdded,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this job's activation snapshot (provider, model, key, thinking and output cap), Last Refine's record. A host Claude target that is not the explicit no-context choice re-checks phoneRefine's frozen pin (hostContextPin, revalidatePhonePin) at two checkpoints, and its one pin read carries targetRef, leafRef and fileEpoch, never leafUuid: after the context read and before the provider (a stale pin is refused, words kept; an outage fails, words kept), and again after inference and before apply (a stale pin, its own Manager's new generation while selected, or an edit parks in ⋯ → Use Refine result and never applies; with drafts selecting another Manager meanwhile neither parks nor retargets it; an outage fails, except an edited box, which takes that same park). OpenCode and explicit no-context take no pin read. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this job's activation snapshot (provider, model, key, thinking and output cap), Last Refine's record. A host Claude target that is not the explicit no-context choice re-checks phoneRefine's frozen pin (hostContextPin, revalidatePhonePin) at two checkpoints, and its one pin read carries targetRef, leafRef and fileEpoch, never leafUuid: after the context read and before the provider (a stale pin is refused, words kept; an outage fails, words kept), and again after inference and before apply (a stale pin, its own Manager's new generation while selected, or an edit parks in ⋯ → Use Refine result and never applies; with drafts selecting another Manager meanwhile neither parks nor retargets it; an outage fails, except an edited box, which takes that same park). OpenCode and explicit no-context take no pin read. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. A 🎙 dictated chunk comes as an exact region of the box it just wrote (dictation-flow.js o.refine), with ElevenLabs' doubted words as the one shared DOUBTED WORDS block (doubtedWords; unmarkDoubted after) and applies with keepCaret so typing can continue, never the result selected. mode 'structure' is this box's own phoneAddedLane only: the same settings, validation and context read, then opcStructure.request instead of the Refine request, returning the raw provider result and touching neither the box nor Undo. Resolves applied, cancelled, discarded, failed or refused.,
   // ]
-  async function phoneRefineAdded(which, mode='refine', chained=false) {
+  async function phoneRefineAdded(which, mode='refine', chained=false, region=null, doubted=null, signal=null) {
     const host=ADDED[which], box=$(which+'-added'); if (!host || !box) return 'refused';
-    const running=addedRuns.get(which);
-    if (running) { running.controller.abort(); return 'cancelled'; }
+    const structureMode=mode === 'structure';
+    if (!structureMode) {
+      const running=addedRuns.get(which);
+      if (running) { running.controller.abort(); return 'cancelled'; }
+    }
     const lead=chained ? 'Refine & '+host.start+' · ' : '', stopped=chained ? 'Refine & '+host.start+' stopped · ' : '', after=chained ? ' Nothing started.' : '';
-    const stop=(value,error=true)=>{ addedSay(which,(chained ? 'Refine & '+host.start+' stopped · ' : '')+value+after,error); return 'refused'; };
-    const passage=mode === 'break' ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage;
+    const stop=(value,error=true)=>{ if (structureMode) throw new Error(value); addedSay(which,(chained ? 'Refine & '+host.start+' stopped · ' : '')+value+after,error); return 'refused'; };
+    // A 🎙 chunk is an exact region of the box it just wrote; anything else is the shared passage rule (caret or selection).
+    const passage=region ? opcRefineCore.passage(region.value,region.start,region.end) : mode === 'break' ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage;
     const t=state.target, selection=state.selectionRevision, omit=noContext();
     // Bound to the Manager selected now, as phoneRefine is: selecting another meanwhile neither stops nor retargets it.
     const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
@@ -5533,7 +5557,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
     const sub=opcRefineResolver.substitutionNote(resolved), stated=text=>sub ? text+' · '+sub : text;
     if (!apiKey) return stop('Refine needs its key: Chat → Refine setup (under the text box) · your words are kept.');
-    const controller=new AbortController(), what=passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSelection ? 'the selection' : host.what;
+    const what=region ? 'the dictated chunk' : passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSelection ? 'the selection' : host.what;
+    const doubt=doubtedWords(transcription,doubted);
+    // This box's structure pass (phoneAddedLane): the same settings, validation and context read, then STRUCTURE MODE's
+    // request; its raw result is the lane's (it applies the edits and owns Undo), so the box and ⋯ are untouched here.
+    if (structureMode) {
+      const controller=new AbortController();
+      if (signal) { if (signal.aborted) controller.abort(); else signal.addEventListener('abort',()=>controller.abort(),{once:true}); }
+      const ctx=omit ? null : await refineContext(t,selection,controller.signal,resolved.budget*1024).catch(()=>null);
+      if (controller.signal.aborted) throw new Error('Structure pass cancelled');
+      const request=opcStructure.request({parts:shapedParts(resolved),history:ctx ? ctx.text : '',historyBoundaries:ctx ? historyBoundaries(ctx) : [],draft:transcription});
+      return await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,
+        system:request.system,user:request.user,anthropicUser:request.anthropicUser,routerCache:true,
+        cacheKey:'structure:'+(omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid)),signal:controller.signal});
+    }
+    const controller=new AbortController();
     addedRuns.set(which,{controller,mode,chained}); renderNewManager();
     try {
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context (explicit choice)…' : '… reading this Manager’s context'));
@@ -5551,12 +5589,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         }
       }
       if (!holds()) throw new Error('the selected Manager changed');
-      const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved));
+      const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved),doubt);
       addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context' : ' with this Manager’s context')+'…');
       const result=await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,system:request.system,user:request.user,anthropicUser:request.anthropicUser,
         routerCache:true,cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled');
-      const cleaned=String(result.text).replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end), cache=cacheLine(result.cache);
+      const cleaned=unmarkDoubted(String(result.text).replace(/\s+$/,''),doubt,transcription), next=original.slice(0,start)+cleaned+original.slice(end), cache=cacheLine(result.cache);
       if (!cleaned.trim()) throw new Error('the provider answered with no text');
       recordLastRefine(cache,result);
       // Checkpoint 2: the same pin, after inference and before apply. A stale pin, a changed Manager or
@@ -5581,9 +5619,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           ? 'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'
           : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after),true);
       } else {
-        box.value=next; addedAlt.set(which,{text:original,kind:'original'});
-        if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
-        else box.setSelectionRange(start,start+cleaned.length);
+        if (region) {
+          // A dictated chunk: typing may have moved the caret while it ran, so the caret is kept and the result never selected.
+          if (globalThis.opcDictationFlow?.keepCaret) opcDictationFlow.keepCaret(box,original,next,start,end); else box.value=next;
+        } else {
+          box.value=next;
+          if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
+          else box.setSelectionRange(start,start+cleaned.length);
+        }
+        addedAlt.set(which,{text:original,kind:'original'});
         addedSay(which,stated(lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.')));
       }
       const warn=opcRefineCore.thinkingReminder(thinking); if (warn) $(host.status).append(element('span',warn,'m-think-warn'));
@@ -5635,6 +5679,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         if ((!node('more-menu').hidden || !node('ras-menu').hidden) && !event.target.closest?.('#m-'+which+'-more, #m-'+which+'-more-menu, #m-'+which+'-ras, #m-'+which+'-ras-menu')) setAddedMenu(which);
       },true);
       paintAdded(which);
+      // 🎙 This box's own recorder (dictation-flow.js phoneAddedFlow): its mic, ⏎ and finish menu sit beside the box. A
+      // chunk appends here and Refines its own passage, and Finish structures this box; Start/Send stay the form's own,
+      // and its Close stops capture (the last chunk still lands and is structured).
+      const flow=phoneAddedFlow(which);
+      if (flow?.controls && flow.controls.parentNode !== box.parentNode) box.parentNode?.insertBefore(flow.controls,box.nextSibling);
+      node('close')?.addEventListener('click',()=>{ void phoneAddedFlow(which)?.close(); });
     }
   }
   // A first message that could not go out: a Sendable draft, never over Dan's existing words.

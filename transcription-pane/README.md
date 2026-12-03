@@ -2251,8 +2251,8 @@ stop/start and same-origin reload; no OpenCode/proxy/Workflowy restart is needed
 Dan's dictation pane, beside CodeNomad in a Chrome **split view** (right-click the CodeNomad tab → New split
 view → open `http://127.0.0.1:9911` on the other side). He works only in this pane:
 
-1. **Dictate** into the box. Wispr Flow does the listening and types into whatever box has focus, so the pane
-   needs no microphone; on the phone, **🎙** records through the page's own microphone instead (*Phone Manager page*).
+1. **Dictate** into the box. Wispr Flow still types into whatever box has focus. **🎙** also records through the page's
+   own microphone on desktop and phone, with ordered chunk Refine and a final structure pass (*Refine*, below).
 2. **✨ Refine** (Alt+R) cleans the selection, or everything, with a frontier model, using the open
    conversation as context.
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
@@ -2969,6 +2969,32 @@ API, so simultaneous changes from another client cannot be transactionally exclu
 models/targets in another client during Send. Nothing edits CodeNomad's installed npm files or the payload proxy.
 
 ## Refine
+
+**🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
+window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
+words, and Boom's question box share `static/dictation-flow.js` over the existing `opcDictation.create` recorder.
+Tap **🎙** to start, **⏎** to submit a chunk while recording continues, and **⏸** to submit and pause; **▶** resumes.
+While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
+its ordinary Refine cleans only that chunk with the earlier words as context. Scribe's doubted words use one shared
+block in `refine-core.js`, from `refine-defaults.js`; manual typed and Wispr requests carry no such block.
+The existing `opcStructure` lane structures the whole settled draft at Finish, as well as during idle gaps.
+
+| Box | Refine context | Paused finish action |
+|---|---|---|
+| Desktop main draft | Its existing selected conversation | **■ Finish**, no Send |
+| Phone main draft | Its existing selected conversation and captured Finish-and-send binding | Existing **📤 Finish and send**, or hold for Finish |
+| Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **■ Finish**, then use the existing writer or Send |
+| Edit Note | Its item or session; a View note's Refine reads no context | **■ Finish**, then the note's existing Save |
+| New Manager or sub-session extra words | The existing selected conversation; the opening template is not refined | **■ Finish**, then the existing Start or Send |
+| Boom question | The program's standing account or card, never Manager history | **📤 Finish and send** to that program's Boom |
+
+**Close keeps a draft.** Reply's ✕ keeps its existing reply record; the Edit Note window now has **✕ Close** as well
+as its existing Cancel. Close keeps its owned recovery and pending dictated chunks, and reopening while audio arrives
+reattaches that same note buffer. Cancel still drops the edit by its existing rule; Save and Delete retain their
+existing acknowledgement ownership. New Manager and sub-session Close keep their mounted words. Wispr remains available.
+All recorders share one Read Aloud microphone handoff. No additional unsent-words store or general draft-pill strip is
+added inside Reply or notes; Reply's existing topic pills and the main draft strip are unchanged.
+Browser assets only: reload the desktop App and `/m`, including View. No pane-server restart is needed.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
@@ -4530,8 +4556,8 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 - **Question booms:** the dropdown below the program's header offers **Standing account**, then every stored question
   about this program, newest answered first, whoever asked it, with its date and first words. A choice reads the whole
   stored answer through `--answer RUN --json`, not a new summary. **⋯ → Ask a new question** opens a separate instance of
-  the App's shared text-entry and Refine components: Wispr Flow types into it on desktop; on the phone its **🎙**, pause
-  and chunk/finish controls use the existing ElevenLabs recorder. Refine reads this program's standing account or card
+  the App's shared text-entry and Refine components: Wispr Flow remains available, and **🎙**, pause and chunk/finish
+  controls use the shared ElevenLabs flow on both devices, with a final structure pass. Refine reads this program's standing account or card
   through the context service, best effort, never the selected Manager's history. Selection, After --- and Undo work
   as in the other boxes. Close keeps unsent words on this device. **Send question** (also Ctrl/⌘+Enter, F4 or Shift+F11)
   runs a tool question on this program, bypassing the Manager; the Manager's draft and target stay untouched. The
@@ -6372,6 +6398,13 @@ Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
+`desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
+The browser runner's `--suite elevenlabs-refine-scopes` exercises real note and Reply modules at desktop and phone
+widths with inert audio/provider replies: all note contexts, Close/reopen during delayed transcription, chunk Refine,
+final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow` and `boom-questions`
+retain their own routing and Send coverage. These are offline fixtures, not live ElevenLabs or native iPhone evidence.
 
 Phone draft pressure checks: `draft-storage-pressure.test.cjs` covers bounded current/alternate retention,
 legacy original hand-off, index failure, Undo and exact journal snapshots. Browser suites

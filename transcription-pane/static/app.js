@@ -1473,9 +1473,9 @@ function breakSelection(box) { return passageOf(box, true); }
 //   id=opc-pane@refineRequest,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The one PC Refine request assembly (chat history with its per-block boundaries, draft-before/after of a selection, prompt parts) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+//   comment=The one desktop Refine request assembly and preview through opcRefineCore.buildRequest. The optional doubt block is supplied only by an ElevenLabs dictated region; ordinary typed and Wispr requests retain their exact bytes and saved parts. History boundaries and draft surroundings stay unchanged.,
 // ]
-function refineRequest(full, a, b, usingSel, ctx) {
+function refineRequest(full, a, b, usingSel, ctx, doubt = '') {
   const history = ctx && ctx.text.trim() ? ctx.text : '';
   // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
   const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
@@ -1483,7 +1483,7 @@ function refineRequest(full, a, b, usingSel, ctx) {
   // Boundaries describe the history blocks (UTF-16 ends in history); they are empty whenever no history is sent.
   const historyBoundaries = history && Array.isArray(ctx?.historyBoundaries) ? ctx.historyBoundaries : [];
   return opcRefineCore.buildRequest({ transcription: full.substring(a, b), parts: part, history, historyBoundaries,
-    draftBefore, draftAfter });
+    draftBefore, draftAfter, ...(doubt ? { between: [{ text: doubt }] } : {}) });
 }
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
@@ -1580,19 +1580,23 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background, bound to its starting Manager. Complete plain Refine output also lands after edits elsewhere when its exact submitted passage (at least 80 characters and 12 words) occurs once in the current box or stored draft; target and frozen-context revalidation still precede that synchronous replacement. It waits out IME composition, keeps focus and maps the caret/selection and scroll without highlighting the result; Undo Refine keeps the entire text just before apply, including later edits. A missing, repeated or short passage, or an invalid target/pin, parks the result as Use Refine result. RA&S (mode 'send') still requires an unchanged draft and sends nothing after an edit. Requests use refineRequest and the shared provider core, Anthropic text-block caching, selection-side context bounds, original recovery and the existing Cancel/+30s deadline (2/4/6 min); costs and cache figures are provider-reported. An applied region Refine schedules desktopStructure. A chain's captured focus/origin stays on chainFocus so its Send never steals a newer editor. A read that meets a dead Manager handle (a server restart) starts a Send's recovery through refineTargetLost and says so, text retained, never retrying; a Claude read's 401/403 never clears the provider key. Resolves applied, cancelled, discarded or failed (undefined when refused before running); routine progress and clean success are quiet Status messages.,
+//   comment=The existing desktop per-draft Refine job and apply-or-park sequence, bound to its starting Manager. Optional forDraft names a captured dictated draft and exact region as the phone seam does; its Scribe doubt alone reaches refineRequest and its echoed markers alone are removed. Without that argument requests and behavior are unchanged. Existing exact-passage matching composition caret Undo deadlines target checks RA&S and the no-drafts fallback retain their owners. Dictated regions use the same jobs and recovery and schedule the existing structure lane.,
 // ]
-async function refine(mode, passage, chainFocus) {
+async function refine(mode, passage, chainFocus, forDraft = null) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
   if (state.sending) return status('a Send is running', 'err');
   if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   // With drafts this job is bound to the conversation selected now: a later selection never retargets or stops it.
-  const frozen = freezeRefineTarget(undefined, true), targetRevision = frozen.targetRevision;
+  const frozen = freezeRefineTarget(forDraft ? forDraft.id : undefined, true), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
-  const { full, a, b, usingSel, target, sinceBreak } = chained && passage === 'break' ? breakSelection(box) : refineSelection(box);
+  const { full, a, b, usingSel, target, sinceBreak } = forDraft
+    ? { full: forDraft.value, a: forDraft.start, b: forDraft.end, usingSel: forDraft.start > 0 || forDraft.end < forDraft.value.length,
+      target: forDraft.value.slice(forDraft.start, forDraft.end) }
+    : chained && passage === 'break' ? breakSelection(box) : refineSelection(box);
+  const doubt = forDraft ? opcRefineCore.doubtedWords(target, forDraft.doubted) : '';
   if (!full.trim()) return status('nothing to refine' + unsent, 'err');
   if (!target.trim()) return status((sinceBreak ? 'nothing after the last break line (---, ... or …)' : 'the selection is empty') + unsent, 'err');
   const p = getProvider(), model = getModel(p);
@@ -1631,7 +1635,7 @@ async function refine(mode, passage, chainFocus) {
       $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · ' + (usingSel ? 'conversation context read' : 'submitted context') + replayExclusions(ctx);
     }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    const request = refineRequest(full, a, b, usingSel, ctx);
+    const request = refineRequest(full, a, b, usingSel, ctx, doubt);
     const { history, draftBefore, draftAfter } = request;
     // The one invalid-value policy stated in the outcome: substitutions the resolver made
     // (settings lines only, away from the focus/apply witnesses of this function).
@@ -1644,7 +1648,7 @@ async function refine(mode, passage, chainFocus) {
       + (substitutions ? ' · ' + substitutions : ''), 'info', null, true);
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     const edited = () => !draftUnchanged(frozen) || draftText(id) !== full;
-    const cleaned = (res.text || '').replace(/\s+$/, '');
+    const cleaned = opcRefineCore.unmarkDoubted((res.text || '').replace(/\s+$/, ''), doubt, target);
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const copied = here() ? await copyText(cleaned) : false;
@@ -1693,6 +1697,8 @@ async function refine(mode, passage, chainFocus) {
           // Native 'preserve' may select the replacement for a caret inside it. Both inside endpoints go to its end.
           box.setSelectionRange(map(selectionStart), map(selectionEnd), selectionDirection);
           box.scrollTop = scrollTop; box.scrollLeft = scrollLeft;
+        } else if (forDraft) {
+          opcDictationFlow.keepCaret(box, full, next, a, b);
         } else {
           box.value = next;
           if (!windowOverBox() && document.activeElement === focused) box.focus({ preventScroll: true });
@@ -1733,12 +1739,32 @@ async function refine(mode, passage, chainFocus) {
 }
 
 // 🧱 The desktop structure pass (startStructure) and the wait before a Send (sendGate).
-let structure = null, sendGate = null;
+let structure = null, sendGate = null, mainDictation = null;
+// @beacon[
+//   id=opc-pane@desktopDictation,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Add the shared microphone flow beside the desktop's existing Wispr input. Its captured draft id and region go to the optional forDraft seam on the ordinary Refine job; the existing text recovery and structure lane own all results. Finish runs a final pass only and never invokes Send. Draft holds last only while audio chunks drain.,
+// ]
+function startDictation() {
+  const host = $('desktop-dictation');
+  if (!host || !globalThis.opcDictationFlow || !globalThis.opcDictation?.create || mainDictation) return;
+  mainDictation = opcDictationFlow.create({
+    id: () => drafts ? drafts.activeId() : null, text: draftText,
+    box: id => !drafts || id === drafts.activeId() ? $('transcript') : null,
+    write: (id, text) => structureWrite(id, text, pos => pos),
+    busy: id => jobs.has(id) || !!state.refineAbort || !!state.sending,
+    refine: (id, region, doubted) => paneActivity('refine', () => refine(undefined, undefined, undefined, { id, ...region, doubted }))(),
+    structure: () => structure, began: id => drafts?.hold(id), ended: id => drafts?.unhold(id),
+    notice: (text, error) => status(text, error ? 'err' : 'info', null, !error),
+  });
+  host.append(mainDictation.controls);
+}
 // @beacon[
 //   id=opc-pane@desktopStructure,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop's 🧱 background structure pass on the main box's drafts (structure-pass.js opcStructure.lane and gate, as /m's phoneStructure; Leg 10): a pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs on that draft (busy: its Refine, a Send in flight, a bound or Reply Send waiting, or a receipt awaited); a whole-box Refine triggers none. Its request is the main Refine's own: provider, model, parts (a saved system prompt included) and the same conversation context (buildContext, never refreshContext, which repaints the context line; a dead Manager handle there starts recovery, refineTargetLost, and the pass runs without context), then STRUCTURE MODE, with its own deadline and its cost in the Refine total. An applied pass keeps the caret, flashes the box and offers ↶ in #structure; Send (its button and keys) and RA&S's Send wait there for a pass running on their draft, with Send now and ✕ Cancel send. startStructure(clock) builds the lane and the gate (a test passes its clock).,
+//   comment=The existing desktop structure lane and Send gate over the main drafts. Applied region Refines schedule idle passes and the shared microphone requests a final pass at Finish; chunk delivery excludes structure reads and apply. Requests keep the main Refine settings parts conversation deadline and cost owner. Caret flash Undo Send-now and Cancel-send retain their existing behavior. startStructure(clock) accepts the test clock.,
 // ]
 function startStructure(clock = {}) {
   structure = globalThis.opcStructure && globalThis.opcRefineCore ? opcStructure.lane({ active: () => drafts ? drafts.activeId() : null,
@@ -1749,7 +1775,7 @@ function startStructure(clock = {}) {
     show: pending => { const x = $('structure-cancel'); if (x) x.hidden = !pending; }, ...clock }) : null;
 }
 function structureBusy(id) {
-  return jobs.has(id) || (!drafts && !!state.refineAbort) || !!state.sending || replySends.has(id) || drafts?.get(id)?.mark === 'sending';
+  return mainDictation?.busy(id) || jobs.has(id) || (!drafts && !!state.refineAbort) || !!state.sending || replySends.has(id) || drafts?.get(id)?.mark === 'sending';
 }
 async function structureRequest(id, text, signal) {
   const p = getProvider(), model = getModel(p), apiKey = ls.get(K.key[p]) || '';
@@ -2540,12 +2566,15 @@ async function launchNewManagerBox() {
 // context read and checks (buildContext, revalidateRefineTarget without the main draft), refineRequest and the page's
 // callWithRetry, as refine() uses them. The first message itself never goes to Refine. Ids: ‹prefix›-added, -refine, …
 const ADDED = Object.freeze({
-  sub: Object.freeze({prefix: 'claude-new-sub', send: 'claude-new-sub-send', what: 'the reason', start: 'Send', launch: () => launchNewSub()}),
-  manager: Object.freeze({prefix: 'claude-new-manager', send: 'claude-new-launch', what: 'your paragraphs', start: 'Launch', launch: () => launchNewManagerBox()}),
+  sub: Object.freeze({prefix: 'claude-new-sub', send: 'claude-new-sub-send', what: 'the reason', start: 'Send', launch: () => launchNewSub(), close: 'claude-new-sub-cancel'}),
+  manager: Object.freeze({prefix: 'claude-new-manager', send: 'claude-new-launch', what: 'your paragraphs', start: 'Launch', launch: () => launchNewManagerBox(), close: 'claude-new-cancel'}),
 });
 // Each box's running Refine ({ctrl, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
 // applied Refine, ⋯ → Undo Refine; 'refined' = a result that came after an edit, or the refined text after Undo: Use Refine result).
 const addedRuns = new Map(), addedAlt = new Map();
+// Each box's one 🎙 chunk-and-structure adapter (dictation-flow.js) and its one structure lane ({doc, flow}): chunks append
+// to this box and Refine their own passage, and every Finish structures the whole box; nothing here sends or launches.
+const addedFlows = new Map(), addedLanes = new Map();
 function addedNode(which, part) { return nm(ADDED[which].prefix + '-' + part); }
 function setAddedMenu(which, open = null) {
   for (const name of ['more', 'ras']) {
@@ -2587,50 +2616,129 @@ function addedSpent(res) {
   globalThis.opcRefineTotal?.add(res?.cost);
   return '';
 }
+// The added box's own Refine request: the main box's assembly (refineRequest) exactly as it was, plus, for a 🎙 chunk, the
+// one shared DOUBTED WORDS block (opcRefineCore.doubtedWords) as buildRequest's `between` (after the history, never
+// cached); without doubt the request is refineRequest's own.
+function addedRequest(full, a, b, usingSel, ctx, doubt = '') {
+  return refineRequest(full, a, b, usingSel, ctx, doubt);
+}
+// A dictated chunk is an exact region of the box the adapter just wrote, never the caret or selection.
+function addedPassage(region) {
+  const p = opcRefineCore.passage(region.value, region.start, region.end);
+  return {full: p.original, a: p.start, b: p.end, usingSel: p.usingSelection, target: p.transcription};
+}
+// The box's one write: a chunk lands as text; a structure pass keeps the caret and selection as the main box's pass does.
+function addedWrite(which, text, map) {
+  const box = addedNode(which, 'added'); if (!box) return;
+  if (!map) { box.value = text; return; }
+  const a = box.selectionStart, b = box.selectionEnd, end = box.scrollHeight - box.clientHeight - box.scrollTop < 2, top = box.scrollTop;
+  box.value = text;
+  try { box.setSelectionRange(map(a), map(b)); box.scrollTop = end ? box.scrollHeight : top; } catch (_) { /* not focusable */ }
+}
+function addedStructureLane(which) {
+  const held = addedLanes.get(which); if (held) return held;
+  if (!globalThis.opcStructure || !globalThis.opcRefineCore) return null;
+  const lane = opcStructure.lane({
+    active: () => which,
+    enabled: () => !nm(ADDED[which].prefix + '-form')?.hidden,
+    text: () => { const box = addedNode(which, 'added'); return box ? box.value : null; },
+    busy: () => !!addedFlows.get(which)?.flow.busy(which) || addedRuns.has(which) || !!nm(ADDED[which].send)?.disabled,
+    write: (id, text, map) => addedWrite(which, text, map),
+    request: (id, text, signal) => refineAdded(which, 'structure', false, {value: text, start: 0, end: text.length}, null, signal),
+    say: (text, error) => newManagerStatus(text, error),
+  });
+  addedLanes.set(which, lane);
+  return lane;
+}
+// @beacon[
+//   id=opc-pane@addedFlow,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Mount the one chunk-and-structure adapter (dictation-flow.js opcDictationFlow.create) on a session-start box: this box's id text write and box, its own Refine busy, refineAdded for the chunk's exact region and Scribe doubt, and addedStructureLane (one opcStructure.lane over this box's text alone) for every finish. Plain Finish only: no finish action here, so nothing is sent or launched; the form's own Send/Launch and its Close (which stops capture) stay unchanged.,
+// ]
+function addedFlow(which) {
+  const box = addedNode(which, 'added');
+  if (!box || !globalThis.opcDictationFlow || !globalThis.opcDictation) return null;
+  const held = addedFlows.get(which);
+  if (held && held.doc === box.ownerDocument) return held.flow;
+  if (held) void held.flow.destroy?.();  // the sessions frame reloaded: its old document's controls are done
+  const flow = opcDictationFlow.create({
+    doc: box.ownerDocument,
+    id: () => which,
+    text: () => { const live = addedNode(which, 'added'); return live ? live.value : null; },
+    write: (id, text, map) => addedWrite(which, text, map),
+    box: () => addedNode(which, 'added'),
+    busy: () => addedRuns.has(which),
+    refine: (id, region, doubted) => refineAdded(which, 'refine', false, region, doubted),
+    structure: () => addedStructureLane(which),
+    notice: (text, error) => newManagerStatus(text, error),
+  });
+  addedFlows.set(which, {doc: box.ownerDocument, flow});
+  flow.guard(nm(ADDED[which].send));
+  return flow;
+}
 // @beacon[
 //   id=opc-pane@refineAdded,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target (origin-bound: selecting another Manager meanwhile neither stops nor retargets it) and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). A dead Manager handle starts a Send's recovery (refineTargetLost) and says so, never retrying. chained = RA&S's Refine, its stops saying nothing was started. Resolves applied, cancelled, discarded, failed or refused.,
+//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target (origin-bound: selecting another Manager meanwhile neither stops nor retargets it) and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). A dead Manager handle starts a Send's recovery (refineTargetLost) and says so, never retrying. chained = RA&S's Refine, its stops saying nothing was started. A 🎙 dictated chunk comes as an exact region of the box it just wrote (dictation-flow.js o.refine), with ElevenLabs' doubted words turned into the one shared DOUBTED WORDS block (doubtedWords, buildRequest's between; unmarkDoubted after) and applies with keepCaret so typing can continue, never the result selected. mode 'structure' is this box's own addedStructureLane only: the same target, context read and checks, then opcStructure.request instead of the Refine request, returning the raw provider result and touching neither the box nor Undo. Resolves applied, cancelled, discarded, failed or refused.,
 // ]
-async function refineAdded(which, mode = 'refine', chained = false) {
+async function refineAdded(which, mode = 'refine', chained = false, region = null, doubted = null, signal = null) {
   const host = ADDED[which], box = addedNode(which, 'added'); if (!host || !box) return 'refused';
+  const structureMode = mode === 'structure';
   const running = addedRuns.get(which);
-  if (running) { running.ctrl.reason_ = 'user'; running.ctrl.abort(); return 'cancelled'; }
-  const stop = (text, error = true) => { newManagerStatus((chained ? 'Refine & ' + host.start + ' stopped · ' : '') + text + (chained ? ' Nothing started.' : ''), error); return 'refused'; };
+  if (running && !structureMode) { running.ctrl.reason_ = 'user'; running.ctrl.abort(); return 'cancelled'; }
+  const stop = (text, error = true) => {
+    if (structureMode) throw new Error(text);  // the structure lane's own report; never the form's Refine status
+    newManagerStatus((chained ? 'Refine & ' + host.start + ' stopped · ' : '') + text + (chained ? ' Nothing started.' : ''), error); return 'refused';
+  };
   if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext, 'false') !== 'true')
     return stop('Connecting to the selected Manager; try again in a moment · your words are kept.', false);
   // Bound to the Manager selected now (its conversation is the context), as the main box's background Refine is.
   const frozen = freezeRefineTarget(undefined, true);
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext)
     return stop('Refine reads the selected Manager’s conversation as its context: select a Manager, or tick Refine without conversation context · your words are kept.');
-  const {full, a, b, usingSel, target, sinceBreak} = passageOf(box, mode === 'break');
+  // A 🎙 chunk is an exact region of the box it just wrote; anything else is the shared passage rule (caret or selection).
+  const passage = region ? addedPassage(region) : passageOf(box, mode === 'break');
+  const {full, a, b, usingSel, target, sinceBreak} = passage;
   if (!full.trim()) return stop('Nothing to Refine yet.', chained);
   if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last break line (---, ... or …)' : 'The selection is empty') + '; your words are kept.');
-  const p = getProvider(), model = getModel(p), apiKey = ensureKey(p);
+  const p = getProvider(), model = getModel(p), apiKey = structureMode ? (ls.get(K.key[p]) || '') : ensureKey(p);
   const substitutions = opcRefineResolver.substitutionNote(refineResolved());
   const stated = text => substitutions ? text + ' · ' + substitutions : text;
   if (!apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
-  if (!retainOriginal(full, 'Refine of ' + host.what)) return stop('Your words could not be kept in ↩ Originals (browser storage), so Refine did not run · they stay in the box.');
+  if (!structureMode && !retainOriginal(full, 'Refine of ' + host.what)) return stop('Your words could not be kept in ↩ Originals (browser storage), so Refine did not run · they stay in the box.');
   const ctrl = new AbortController(), lead = chained ? 'Refine & ' + host.start + ' · ' : '', stopped = chained ? 'Refine & ' + host.start + ' stopped · ' : '';
   ctrl.end = Date.now() + refineDeadlineMs();
-  addedRuns.set(which, {ctrl, mode, chained}); renderNewManager();
-  const what = sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSel ? 'the selection' : host.what;
+  if (signal) { if (signal.aborted) ctrl.abort(); else signal.addEventListener('abort', () => ctrl.abort(), {once: true}); }
+  if (!structureMode) { addedRuns.set(which, {ctrl, mode, chained}); renderNewManager(); }
+  const what = region && !structureMode ? 'the dictated chunk' : sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSel ? 'the selection' : host.what;
+  const doubt = region && doubted ? opcRefineCore.doubtedWords(target, doubted) : '';
   let outcome = 'failed';
   try {
-    newManagerStatus(lead + 'Refining ' + what + '… reading its context');
+    newManagerStatus(structureMode ? '🧱 Structuring ' + host.what + '…' : lead + 'Refining ' + what + '… reading its context');
     const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
       !frozen.target ? null : !frozen.origin || state.target?.id === frozen.target.id ? await refreshContext(false) :
       await buildContext(frozen.target.id).catch(() => null);
     await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
     if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
-    const request = refineRequest(full, a, b, usingSel, ctx);
+    if (structureMode) {
+      // This box's structure pass: the same parts, history and checks, then STRUCTURE MODE's request. Its raw result is
+      // the lane's (it applies the edits and owns Undo), so the box and ⋯ are untouched here.
+      const request = opcStructure.request({parts: Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)])), draft: full,
+        history: ctx && ctx.text.trim() ? ctx.text : '', historyBoundaries: ctx && Array.isArray(ctx.historyBoundaries) ? ctx.historyBoundaries : []});
+      const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, 'structure:' + refineCacheKey(frozen));
+      if (ctrl.signal.aborted) throw Object.assign(new Error('Structure pass canceled.'), {userCanceled: true});
+      addedSpent(res);
+      return res;
+    }
+    const request = addedRequest(full, a, b, usingSel, ctx, doubt);
     newManagerStatus(lead + 'Refining ' + what + ' via ' + PROVIDERS[p].label + ' · ' + model +
       (ctx ? ' · with ' + (frozen.target?.title ? frozen.target.title + '’s' : 'its') + ' conversation, ' + kb(ctx.bytes) : ' · without conversation context'));
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
     await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
-    const cleaned = (res.text || '').replace(/\s+$/, '');
+    const cleaned = opcRefineCore.unmarkDoubted((res.text || '').replace(/\s+$/, ''), doubt, target);
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     const paid = addedSpent(res), next = full.substring(0, a) + cleaned + full.substring(b);
     if (box.value !== full) {
@@ -2639,21 +2747,28 @@ async function refineAdded(which, mode = 'refine', chained = false) {
       newManagerStatus(stated(stopped + 'Refined, but ' + host.what + ' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result' + paid + (chained ? '. Nothing started.' : '.')), true);
       outcome = 'discarded';
     } else {
-      box.value = next; addedAlt.set(which, {text: full, kind: 'original'});
-      try { if (b === full.length || sinceBreak) box.setSelectionRange(next.length, next.length); else box.setSelectionRange(a, a + cleaned.length); } catch (_) { /* not focusable */ }
+      if (region) {
+        // A dictated chunk: typing may have moved the caret while it ran, so the caret is kept and the result never selected.
+        if (globalThis.opcDictationFlow?.keepCaret) opcDictationFlow.keepCaret(box, full, next, a, b); else box.value = next;
+      } else {
+        box.value = next;
+        try { if (b === full.length || sinceBreak) box.setSelectionRange(next.length, next.length); else box.setSelectionRange(a, a + cleaned.length); } catch (_) { /* not focusable */ }
+      }
+      addedAlt.set(which, {text: full, kind: 'original'});
       newManagerStatus(stated(lead + '✨ Refined ' + what + paid + (chained ? ' · starting…' : ' · ⋯ → Undo Refine puts back your words; ' + host.start + ' when ready.')));
       outcome = 'applied';
     }
     const warn = opcRefineCore.thinkingReminder(think), line = nm('claude-new-status');
     if (warn && typeof line?.ownerDocument?.createElement === 'function') { const note = line.ownerDocument.createElement('span'); note.className = 'think-warn'; note.textContent = warn; line.append(note); }
   } catch (err) {
+    if (structureMode) throw err;  // the lane owns that report and the box
     const lost = err.userCanceled || ctrl.signal.aborted ? null : refineTargetLost(frozen, err);
     if (err.userCanceled || ctrl.signal.aborted) { newManagerStatus(lead + 'Refine cancelled · your words are kept' + (chained ? '. Nothing started.' : '.')); outcome = 'cancelled'; }
     else if (lost) newManagerStatus(stopped + 'Refine stopped: ' + lost + ' · reconnecting to it now · Refine again in a moment · your words are kept' + (chained ? '. Nothing started.' : '.'), true);
     else if (!err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
     else newManagerStatus(stated(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.')), true);
   } finally {
-    addedRuns.delete(which); renderNewManager();
+    if (!structureMode) { addedRuns.delete(which); renderNewManager(); }
   }
   return outcome;
 }
@@ -2712,6 +2827,13 @@ function wireAdded() {
       if ([node('more-menu'), node('ras-menu')].some(m => m && !m.hidden) && !e.target?.closest?.('#' + ADDED[which].prefix + '-more, #' + ADDED[which].prefix + '-more-menu, #' + ADDED[which].prefix + '-ras, #' + ADDED[which].prefix + '-ras-menu')) setAddedMenu(which);
     }, true);
     paintAdded(which);
+    // 🎙 This box's own recorder (dictation-flow.js addedFlow): its mic, ⏎ and finish menu sit beside the box. A chunk
+    // appends here and Refines its own passage, and Finish structures this box; Send/Launch stay the form's own, and its
+    // Close stops capture (the last chunk still lands and is structured).
+    const flow = addedFlow(which);
+    if (flow?.controls && flow.controls.parentNode !== box.parentNode) box.parentNode?.insertBefore(flow.controls, box.nextSibling);
+    const cancel = nm(ADDED[which].close);
+    if (cancel) cancel.addEventListener?.('click', () => { void addedFlow(which)?.close(); });
   }
 }
 // A first message that could not go out: a Sendable draft, never over Dan's existing words.
@@ -4080,6 +4202,7 @@ function wire() {
   $('refine-btn').onclick = refine;
   // 🧱 The structure pass (desktopStructure): Send waits for a pass running on its draft; #structure's ↶ and ✕ Cancel send.
   startStructure();
+  startDictation();
   $('send-btn').onclick = () => sendWithStructure();
   if ($('structure-undo')) $('structure-undo').onclick = () => {
     if (!structure?.undo(drafts ? drafts.activeId() : null)) status('🧱 ↶ no longer applies: the draft changed above what the pass edited.', 'err');

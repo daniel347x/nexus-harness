@@ -74,7 +74,7 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-02 · the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
+  checked: '2026-12-03 · shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
     + '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
     + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
@@ -1227,7 +1227,7 @@ window.opcHelpContent = {
               {title: 'What it is', lines: [
                 'The compact boom, each program’s standing account and every question boom about it, whoever asked. Pick a dated question to read its stored answer.',
                 'Refresh opens two choices: Fetch the latest, or Run a new standing account. The account keeps its own age while a newer one is being written.',
-                'Beside the question list, ⋯ → Ask a new question opens the App’s standard edit and Refine components, with this program’s context best effort. Dictate with Wispr Flow on desktop or 🎙 on the phone. Send question goes directly to the program’s boom, never the Manager.',
+                'Beside the question list, ⋯ → Ask a new question opens the App’s standard edit and Refine components, with this program’s context best effort. Wispr Flow remains available; 🎙 on desktop and phone shares the ordered chunk Refine and final structure flow used by the other boxes. Send question goes directly to the program’s boom, never the Manager.',
                 'The question window offers a model and thinking level for the answering agent and the question gatherer, from the boom’s permitted cast (one select per role, grouped by model, Default preselected). Choosing nothing keeps the boom’s own defaults; a choice applies to a new question only — the same question answered within the hour, or one already building, returns its original agents.',
               ]},
             ],

@@ -532,7 +532,31 @@
     throw lastErr || new Error('Refine request failed');
   }
 
-  globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry,
+  // @beacon[
+  //   id=opc-pane@doubtedWords,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One Scribe doubt block for every Refine scope: validate ordered UTF-16 spans against the exact chunk and show each among five surrounding words through the fixed template in refine-defaults.js. Invalid spans add nothing. unmarkDoubted removes echoed doubt marks only when the original passage had none.,
+  // ]
+  function doubtedWords(transcription, spans) {
+    if (!Array.isArray(spans) || !spans.length || typeof REFINE_DOUBTED_WORDS_PREAMBLE !== 'string') return '';
+    const text = String(transcription ?? ''), tokens = [...text.matchAll(/\S+/g)].map(m => [m.index, m.index + m[0].length]), lines = [];
+    let past = 0;
+    for (const s of spans.slice(0, 60)) {
+      if (!s || !Number.isInteger(s.start) || !Number.isInteger(s.end) || s.start < past || s.end <= s.start || s.end > text.length
+        || typeof s.text !== 'string' || text.slice(s.start, s.end) !== s.text || /[⟦⟧\n]/.test(s.text)) continue;
+      const first = tokens.findIndex(t => t[1] > s.start);
+      if (first < 0) continue;
+      let last = first; while (last + 1 < tokens.length && tokens[last + 1][0] < s.end) last++;
+      const from = tokens[Math.max(0, first - 5)][0], to = Math.max(s.end, tokens[Math.min(tokens.length - 1, last + 5)][1]);
+      lines.push('- ' + ((from > 0 ? '…' : '') + text.slice(from, s.start) + '⟦' + s.text + '⟧' + text.slice(s.end, to) + (to < text.length ? '…' : '')).replace(/\s+/g, ' '));
+      past = s.end;
+    }
+    return lines.length ? REFINE_DOUBTED_WORDS_PREAMBLE.replace('{{doubted_words}}', () => lines.join('\n')) : '';
+  }
+  const unmarkDoubted = (text, doubt, passage) => doubt && !/[⟦⟧]/.test(passage) ? text.replace(/[⟦⟧]/g, '') : text;
+
+  globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry, doubtedWords, unmarkDoubted,
     refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

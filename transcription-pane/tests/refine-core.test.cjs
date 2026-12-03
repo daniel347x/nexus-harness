@@ -35,7 +35,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
     'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder',
-    'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary'].sort());
+    'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary', 'doubtedWords', 'unmarkDoubted'].sort());
   assert.deepEqual(f.effects, []);
 });
 

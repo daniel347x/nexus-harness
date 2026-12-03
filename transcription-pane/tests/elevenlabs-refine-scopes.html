@@ -1,0 +1,102 @@
+<!doctype html><meta charset="utf-8"><title>Shared ElevenLabs flow: real note and Reply modules, inert audio and providers</title>
+<style>body{margin:0;background:#151922;color:#e4e8ef}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
+<div id="hosts"></div><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], check = (name, passed) => { checks.push({name, passed:!!passed}); if (!passed) throw Error(name); };
+  const sleep = ms => new Promise(done => setTimeout(done, ms));
+  const until = async (fn, name) => { for (let i = 0; i < 400; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
+  const read = async name => (await fetch('/transcription-pane/static/' + name)).text(), safe = s => s.replace(/<\/script/gi, '<\\/script');
+  const names = ['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js',
+    'dictation.js','dictation-flow.js','note-editor.js','reply.js'];
+  const [noteCss, replyCss, micCss, ...scripts] = await Promise.all(['note-editor.css','reply.css','dictation-flow.css',...names].map(read));
+  window.scopeFixtures = {};
+  try {
+    for (const device of ['desktop','phone']) {
+      const f = scopeFixtures[device] = { errors:[], calls:[], writes:[], audio:[], hold:false, releases:[], notes:[] };
+      const frame = document.createElement('iframe'); frame.style.width = device === 'phone' ? '390px' : '1200px'; frame.style.height = '844px';
+      document.getElementById('hosts').append(frame);
+      const bootstrap = `
+        const f = parent.scopeFixtures.${device};
+        addEventListener('error', e => f.errors.push(e.message));
+        addEventListener('unhandledrejection', e => f.errors.push(String(e.reason?.stack || e.reason)));
+        const store = new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
+        Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:i=>[...store.keys()][i]??null,
+          getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+        Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=> {
+          const track={muted:false,readyState:'live',stop(){this.readyState='ended'},addEventListener(){}};
+          return {getTracks:()=>[track],getAudioTracks:()=>[track]};
+        }}});
+        class Context { constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}
+          resume(){return Promise.resolve()}close(){this.state='closed';return Promise.resolve()}
+          createMediaStreamSource(){return {connect(){},disconnect(){}}}createGain(){return {gain:{value:1},connect(){},disconnect(){}}}}
+        class Worklet { constructor(){this.port={postMessage:m=>{if(m==='flush')queueMicrotask(()=>this.port.onmessage?.({data:'done'}))}};window.testAudio=this}
+          connect(){}disconnect(){} }
+        globalThis.AudioContext=Context;globalThis.AudioWorkletNode=Worklet;
+        const json=d=>new Response(JSON.stringify(d));
+        window.fetch=async(url,options={})=>{
+          if(String(url)==='/api/dictation'){
+            const text=f.audio.shift();if(f.hold)await new Promise(done=>f.releases.push(done));
+            return json({text,seconds:.1,doubted:[]});
+          }
+          if(String(url).startsWith('https://openrouter.ai/')){
+            const raw=String(options.body),structure=raw.includes('STRUCTURE MODE');f.calls.push({raw,structure});
+            const text=structure?JSON.stringify([{op:'heading',find:'This is the first dictated chunk.',replace:'# Dictated notes\\n\\nThis is the first dictated chunk.'}]):
+              raw.includes('and this is the second dictated chunk')?'This is the second dictated chunk.':'This is the first dictated chunk.';
+            return json({choices:[{finish_reason:'stop',message:{content:text}}]});
+          }
+          if(String(url).startsWith('/api/item-stars/note-context'))return json({schemaVersion:1,
+            history:'[USER]\\nEarlier context.',item:'ASSISTANT\\nThe exact turn being answered.',after:'',historyBytes:29,historyBoundaries:[]});
+          throw Error('No live transport permitted: '+url);
+        };
+      `;
+      frame.srcdoc = '<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#151922;color:#e4e8ef}' + noteCss + replyCss + micCss +
+        '</style><textarea id="ordinary">A quick normal chat message.</textarea>' +
+        [bootstrap,...scripts].map(source=>'<script>'+safe(source)+'<\/script>').join('');
+      await new Promise(done => frame.onload = done);
+      const w = frame.contentWindow, d = w.document, sheet = device === 'phone';
+      w.opcNoteEditor.configure({sheet,notify:(text)=>f.notes.push(text)});
+      w.opcReply.configure({sheet,host:{target:()=>null,focus:()=>{}},notify:(text)=>f.notes.push(text)});
+      const q = selector => d.querySelector('.opc-note-editor ' + selector);
+      const samples = () => { const pcm = new w.Int16Array(16000); pcm.fill(7); w.testAudio.port.onmessage({data:pcm}); };
+      for (const kind of ['item','call','session','view','reply']) {
+        const label = device + ' · ' + kind, key = 'item:claude:11111111-1111-4111-8111-111111111111@m:fixture-' + kind;
+        const context = kind === 'view' ? {view:{title:'Saved view',renders:[]}} : kind === 'session' ? {session:'session:claude:fixture'} : {item:key,...(kind==='call'?{call:true}:{})};
+        const args = {key:kind==='session'?'session:claude:fixture':kind==='view'?'saved-view:fixture':key,context,text:'',
+          save:async text=>{f.writes.push(text);return {text};}};
+        const open = () => kind === 'reply' ? w.opcReply.open({star:{key},who:'assistant',text:'The exact turn being answered.'}) : w.opcNoteEditor.open(args);
+        check(label + ' opens its existing editor',open());
+        const layer = d.querySelector('.opc-note-editor');
+        check(label + ' has one shared microphone control pair',layer.querySelectorAll('.opc-dictation-mic').length===1&&layer.querySelectorAll('.opc-dictation-chunk').length===1);
+        f.audio.push('so this is the first dictated chunk');
+        q('.opc-dictation-mic').click();
+        await until(()=>q('.opc-dictation-mic')?.dataset.state==='recording',label+' records');
+        samples();q('.opc-dictation-chunk').click();
+        await until(()=>q('textarea')?.value==='This is the first dictated chunk.',label+' first Refine');
+        check(label + ' remains writable while recording',!q('textarea').readOnly);
+        f.hold=true;f.audio.push('and this is the second dictated chunk');
+        samples();q('.opc-dictation-mic').click();
+        await until(()=>f.releases.length,label+' held second chunk');
+        q(kind==='reply'?'.opc-reply-close':'.opc-note-close').click();
+        check(label + ' closes without changing the ordinary chat box',!d.querySelector('.opc-note-editor')&&d.getElementById('ordinary').value==='A quick normal chat message.');
+        check(label + ' reopens its owned words while audio arrives',open()&&q('textarea').value==='This is the first dictated chunk.'&&
+          (kind==='reply'||d.querySelector('.opc-note-editor')===layer));
+        f.hold=false;for(const done of f.releases.splice(0))done();
+        await until(()=>q('textarea')?.value.includes('This is the second dictated chunk.'),label+' second Refine');
+        await until(()=>q('textarea')?.value.startsWith('# Dictated notes'),label+' final structure');
+        check(label + ' final structure keeps both chunks',q('textarea').value.includes('This is the first dictated chunk.')&&q('textarea').value.includes('This is the second dictated chunk.'));
+        check(label + ' plain Finish never saves or sends',f.writes.length===0);
+        check(label + ' controls fit the visible frame',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
+          [...d.querySelectorAll('.opc-note-editor .opc-dictation-controls button:not([hidden])')].filter(b=>b.getClientRects().length).every(b=>b.getBoundingClientRect().right<=w.innerWidth+1));
+        q(kind==='reply'?'.opc-reply-close':'.opc-note-close').click();
+        await sleep(20);
+      }
+      check(device + ' has no module errors',f.errors.length===0);
+      frame.remove();
+    }
+  } catch (error) { checks.push({name:error.stack||String(error),passed:false}); }
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({checks,failed,passed:checks.length-failed,diagnostics:scopeFixtures},null,2);
+  document.body.dataset.testPassed=String(!failed);
+})();
+</script>

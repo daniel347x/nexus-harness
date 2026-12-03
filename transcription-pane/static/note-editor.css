@@ -233,13 +233,13 @@ body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-actions .opc-note-button { padding: 6px 7px; }
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-delete { margin-left: 0; padding: 0; min-width: 38px; font-size: 0; }
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-delete::before { content: '🗑'; font-size: 16px; }
-body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message] .opc-note-top:has(.opc-note-count:empty) { display: none; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message] .opc-note-top:has(.opc-note-count:empty) > :not(.opc-note-close) { display: none; }
 /* With the keyboard up nothing in it may take a selection, and with it the focus, from the box. */
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-msg-body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] .opc-msg { flex: 1 1 0; }
 .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] .opc-note-text { flex: 0 0 4.4em; }
 .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] > :is(.opc-note-where, .opc-note-writer, .opc-note-restored) { display: none; }
-.opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message="large"] > .opc-note-top { display: none; }
+.opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message="large"] > .opc-note-top > :not(.opc-note-close) { display: none; }
 
 /* Every phone reply/note box reserves the main draft's right column for ⌨. The column stays the same width with the
    keyboard up, so opening it never rewraps text under a finger; textEntry measures visibility, never focus alone. */

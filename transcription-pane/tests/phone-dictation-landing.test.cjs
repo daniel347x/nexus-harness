@@ -64,7 +64,7 @@ function fixture() {
     } };
   vm.createContext(ctx);
   vm.runInContext(read('conversation-reader.js') + '\n' + read('conversation-selection.js') + '\n' + read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' +
-    read('refine-core.js') + '\n' + read('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' +
+    read('refine-core.js') + '\n' + read('dictation-flow.js') + '\n' + read('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const drafts = ctx.phone.drafts();
   assert.ok(drafts, 'drafts store present');

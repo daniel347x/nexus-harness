@@ -62,6 +62,9 @@
   // RA&S's background runs by note key: one per note (its window cannot open again until it has landed), any number of
   // notes at once. Each lives in this page; a reload or a closed page ends it, its text kept on this device.
   const runs = new Map();
+  // A closed presentation with audio still arriving keeps its existing edit object and controls, not another text store.
+  // Reopening that note reattaches the same window, so failed audio still has its recorder's Retry button.
+  const closedDictation = new Map();
   // What a note's row shows meanwhile (status): 'pending' from the window's close until the save lands, then 'done' for
   // DONE_MS, then nothing; a failure sets 'failed' (red) until the note is opened — its reason went to the host's status
   // line. Row painters read it as they paint and hear every change through subscribe, so the outline survives any repaint.
@@ -634,7 +637,7 @@
     if (busy) open.menu(false);
     open.undo.hidden = !open.undoState || running || writing;
     open.undo.textContent = open.undoState?.what === 'parked' ? 'Use result' : open.undoState?.redo ? 'Redo' : 'Undo';
-    open.saveButton.disabled = busy; open.deleteButton.disabled = busy; open.box.readOnly = busy;
+    open.saveButton.disabled = busy; open.deleteButton.disabled = busy; open.box.readOnly = open.saving || writing || (running && !open.run.dictated);
     if (open.write) {
       for (const [button, mode] of [[open.write, 'short'], [open.writeFull, 'full']]) {
         const mine = open.writing?.mode === mode;
@@ -649,17 +652,18 @@
 
   // What a Refine starts from, read from the window at the tap: this browser's settings and the passage (opcRefineCore.passage:
   // including the shared break rule for After ---), or {refused, error} saying why not.
-  function begin(open, mode) {
+  function begin(open, mode, region = null, doubted = null) {
     const core = globalThis.opcRefineCore;
     if (!core?.buildRequest || !core.callWithRetry || !core.passage) return { refused: 'Refine is not available on this page; your note is unchanged.', error: true };
     const settings = refineSettings();
     if (!settings.apiKey) return { refused: 'Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.', error: true };
-    const { start: from, end: to } = selection(open), passage = core.passage(open.box.value, from, to, mode === 'break');
+    const { start: from, end: to } = region || selection(open), passage = core.passage(region?.value ?? open.box.value, from, to, mode === 'break');
     if (!passage.original.trim()) return { refused: 'Nothing to Refine yet.' };
     if (!passage.transcription.trim()) return { refused: passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); your note is unchanged.' : 'The selection is empty; your note is unchanged.' };
     const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
     keepText(open, { original: passage.original });
-    return { core, settings, thinking, passage, what: passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : passage.usingSelection ? 'the selection' : 'the whole note' };
+    return { core, settings, thinking, passage, doubt: region ? core.doubtedWords(passage.transcription, doubted) : '',
+      what: passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : passage.usingSelection ? 'the selection' : 'the whole note' };
   }
   const cancelled = () => Object.assign(new Error('Refine canceled.'), { userCanceled: true });
   // One Refine of a begun passage, the window's and a background Refine & Save's alike: the note's context first
@@ -684,7 +688,8 @@
       ? core.noteContext({ kind: 'session', shown: !!history.trim(), title: open.context.title })
       : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.view ? 'view' : open.context?.item ? 'item' : 'session' });
     const request = core.buildRequest({ transcription, parts: refineParts(), history, historyBoundaries: data?.historyBoundaries,
-      draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
+      draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note,
+      ...(job.doubt ? { between: [...(note.between || []), { text: job.doubt }] } : {}) });
     open.lastRequest = request;  // for checks: exactly what went
     const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
       ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
@@ -692,7 +697,7 @@
       signal });
     const paid = spent(result);  // billed once it answered, whatever happens to its text
     if (signal.aborted) throw cancelled();
-    const cleaned = String(result.text).replace(/\s+$/, '');
+    const cleaned = core.unmarkDoubted(String(result.text).replace(/\s+$/, ''), job.doubt, transcription);
     return { cleaned, next: original.slice(0, start) + cleaned + original.slice(end), said, paid };
   }
 
@@ -702,14 +707,15 @@
   //   id=opc-pane@noteStructure,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Edit Note window's 🧱 background structure pass (structure-pass.js opcStructure.lane and gate, one per window over its one box; Leg 15), for every note it edits: a chat message's or tool call's, a session's (a program's, on the Programs pane), a saved view's or Recent root's. A pass follows a region Refine (a selection or After ---) that applied, about 9 s later once nothing runs in the window (busy: its Refine, a Save, Claude writing, the picker); a whole-note Refine triggers none. Its request is that note's own Refine context (structureRequest: the same settings, parts, conversation and noteContext blocks, NOTE MODE kept: its heading guidance for notes is a structure rule), then STRUCTURE MODE, its cost on the grand total. An applied pass keeps the caret, flashes the box and offers ↶ in the bar under it; Save (its button, its keys and the in-window RA&S's) waits there for a running pass, with Save now and ✕ Cancel save; a window closed meanwhile saves nothing. Delete note drops the pass. config.structureClock: a test's clock.,
+  //   comment=The existing note structure lane and Save gate for all note subjects. Region Refines schedule idle passes and every microphone Finish requests a final pass with the same NOTE MODE and context. Chunk delivery excludes structure reads and applies. Closing keeps the owned edit alive for its remaining chunks and final pass; an ordinary closed window still saves nothing. Caret Undo costs and the test clock retain their owners.,
   // ]
   function startStructure(open) {
     const S = globalThis.opcStructure;
     if (!S?.lane || !S.gate || !S.request || !globalThis.opcRefineCore?.buildRequest) return;
     const here = () => current === open, clock = config.structureClock || {};
-    open.structure = S.lane({ active: () => here() ? NOTE_ID : undefined, text: () => here() ? open.box.value : null,
-      busy: () => !!(open.run || open.saving || open.writing || open.picker),
+    const alive = () => here() || open.dictationClosing;
+    open.structure = S.lane({ active: () => here() ? NOTE_ID : undefined, text: () => alive() ? open.box.value : null,
+      busy: () => !!(open.run || open.saving || open.writing || open.picker || open.dictation?.busy(NOTE_ID)),
       write: (id, text, map) => structureWrite(open, text, map), request: (id, text, signal) => structureRequest(open, text, signal),
       applied: (id, info) => structureApplied(open, info), say: (text, error) => { if (here()) say(open, text, error); }, ...clock });
     open.sendGate = S.gate({ lane: open.structure, ...clock,
@@ -742,7 +748,7 @@
   // Applied edits keep the caret and selection; a box scrolled to its end stays there. The edit record takes the text, so
   // Undo (Refine's) still swaps with the text from before that Refine.
   function structureWrite(open, text, map) {
-    if (current !== open) return;
+    if (current !== open && !open.dictationClosing) return;
     const box = open.box, a = box.selectionStart, b = box.selectionEnd, end = box.scrollHeight - box.clientHeight - box.scrollTop < 2, top = box.scrollTop;
     box.value = text; writeDraft(open); count(open);
     if (map) box.setSelectionRange(map(a), map(b)); else box.setSelectionRange(text.length, text.length);
@@ -767,8 +773,27 @@
   // Save (its button and keys, and the in-window RA&S's) waits for a pass running in this window, then saves this window's
   // note; a second Save meanwhile is Save now. A window closed during the wait saves nothing.
   function saveWithStructure(open) {
-    if (!open.sendGate) return save(open);
-    return open.sendGate.send(NOTE_ID, () => current === open ? save(open) : false);
+    const perform = () => !open.sendGate ? save(open) : open.sendGate.send(NOTE_ID, () => current === open ? save(open) : false);
+    return open.dictation ? open.dictation.before(perform) : perform();
+  }
+
+  // @beacon[
+  //   id=opc-pane@noteDictation,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Host the shared ElevenLabs flow on the note editor's existing edit tuple and Refine call for every note subject. Finish is a final structure pass only; Save remains the existing note Save. Closing releases capture while pending chunks persist and refine in that same owned recovery record. No note draft store or pill strip is added.,
+  // ]
+  function microphone(open, host) {
+    if (!globalThis.opcDictationFlow) return;
+    open.dictation = opcDictationFlow.create({
+      id: () => NOTE_ID, text: () => open.box.value, box: () => current === open ? open.box : null,
+      write: (id, text) => { open.box.value = text; writeDraft(open); count(open); },
+      busy: () => !!(open.run || open.saving || open.writing || open.picker),
+      refine: (id, region, doubted) => refine(open, 'whole', false, region, doubted),
+      structure: () => open.structure, awake: holdAwake,
+      notice: (text, error) => current === open ? say(open, text, error) : notify(open.name + ' · ' + text, { error }),
+    });
+    host.prepend(open.dictation.controls);
   }
 
   // ---- Claude writes the note: its settings, its request (the fixed prompt in refine-defaults.js), the reply's blocks.
@@ -1109,32 +1134,37 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window (begin, then cleanPassage, the one pipeline a background Refine & Save also runs). begin captures the full original through the shared edit owner. The passage is opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); context is this note's own (a starred item and its conversation, a session's whole conversation; a View note's Refine reads nothing). Each billed call's cost is added to the grand total (spent). applyResult publishes current, original and parked together and parks a valid result if later input exists. Undo survives reopening; a failed local write keeps the complete memory record and says not kept locally without blocking Save. The box is read-only while it runs. chained (RA&S in this window) saves only an applied result. An applied region Refine (a selection or After ---) schedules the window's 🧱 structure pass (noteStructure); a whole-note one none. Resolves applied, parked, cancelled, failed, refused or closed. No Send exists here.,
+  //   comment=The existing note Refine pipeline for manual passages background Refine-and-Save and exact dictated regions. Recorded chunks carry the one shared Scribe doubt block and keep the editor writable; their complete result applies or parks through the existing edit tuple even after Close. Ordinary manual behavior and cancellation stay unchanged. An applied region schedules the existing structure lane. No Send or new job state machine.,
   // ]
-  async function refine(open, mode, chained = false) {
+  async function refine(open, mode, chained = false, region = null, doubted = null) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
     if (open.writing || open.picker) return 'refused';
     const stopped = text => chained ? 'Refine & Save stopped · ' + text + ' Nothing was saved.' : text;
-    const job = begin(open, mode);
+    const job = begin(open, mode, region, doubted);
     if (job.refused) { say(open, stopped(job.refused), job.error); return 'refused'; }
     const controller = new AbortController(), { core, thinking, passage, what } = job, { original, start, end } = passage;
-    open.run = { controller, mode, chained }; paintButtons(open);
+    open.run = { controller, mode, chained, dictated: !!region }; paintButtons(open);
     let outcome = 'failed';
     try {
       const { cleaned, next, said, paid } = await cleanPassage(open, job, controller.signal, text => { if (current === open) say(open, text); });
-      if (current !== open) return outcome = 'closed';
+      if (current !== open && !region) return outcome = 'closed';
+      const caret = region && current === open ? { a: open.box.selectionStart, b: open.box.selectionEnd, top: open.box.scrollTop } : null;
       if (!applyResult(open, original, next, 'refine')) {
         say(open, 'Refine’s result is parked beside your later words; Use result brings it back. Nothing was saved.');
         return outcome = 'parked';
       }
-      if (end === original.length || passage.sinceBreak) open.box.setSelectionRange(next.length, next.length);
+      if (caret) {
+        open.box.setSelectionRange(caret.a, caret.b); open.box.scrollTop = caret.top;
+        opcDictationFlow.keepCaret(open.box, original, next, start, end);
+      }
+      else if (end === original.length || passage.sinceBreak) open.box.setSelectionRange(next.length, next.length);
       else open.box.setSelectionRange(start, start + cleaned.length);
       open.selection = null;
       say(open, 'Refined ' + what + ' ' + (said.startsWith('(') ? said : '(' + said + ')') + paid + (chained ? '; saving…' : '. Undo puts back the text from before; nothing is saved until Save.'),
         false, core.thinkingReminder?.(thinking) || '');
       return outcome = 'applied';
     } catch (e) {
-      if (current !== open) return outcome = 'closed';
+      if (current !== open && !region) return outcome = 'closed';
       if (controller.signal.aborted || e.userCanceled) { say(open, stopped('Refine cancelled; your note is unchanged.')); return outcome = 'cancelled'; }
       say(open, stopped('Refine failed: ' + (e.message || 'unknown error') + ' · your note is unchanged.'), true);
       return outcome = 'failed';
@@ -1375,6 +1405,17 @@
     if (current) close();
     const saved = String(text ?? '');
     const noteKeyEarly = typeof key === 'string' && key ? key : null;
+    const retained = noteKeyEarly && closedDictation.get(noteKeyEarly);
+    if (retained) {
+      current = retained; retained.dictationClosing = false; closedDictation.delete(noteKeyEarly);
+      window.addEventListener('keydown', retained.onKey, true);
+      window.addEventListener('storage', retained.onStorage);
+      document.addEventListener('selectionchange', retained.onSelection);
+      document.body.classList.add('opc-note-open'); document.body.append(retained.layer);
+      paintButtons(retained); count(retained); paintRecovery(retained);
+      try { retained.box.focus({ preventScroll: true }); } catch (_) { /* not focusable */ }
+      return true;
+    }
     const drafts = readDraft(key);
     // U06's automatic candidate: newest unresolved revision per edit, a higher text-equals-base revision shadowing
     // older history. A supplied edit id resumes that record so Escape, reopen and the background error's Open keep it.
@@ -1413,7 +1454,10 @@
     const top = el('div', 'opc-note-top'), heading = el('h2', 'opc-note-title', String(title)), counter = el('span', 'opc-note-count');
     const versionsButton = el('button', 'opc-note-versions-btn', ''); versionsButton.type = 'button'; versionsButton.hidden = true;
     versionsButton.title = 'Exact kept versions of this note. Looking at them does not change the note.';
-    top.append(heading, counter, versionsButton); work.append(top);
+    const shut = el('button', 'opc-note-button opc-note-close', '✕'); shut.type = 'button';
+    shut.title = 'Close without saving; your draft stays on this device';
+    shut.addEventListener('pointerdown', event => event.preventDefault()); shut.addEventListener('click', close);
+    top.append(heading, counter, versionsButton, shut); work.append(top);
     if (subtitle) work.append(el('p', 'opc-note-where', String(subtitle)));
     // ✍️ Claude writes it: only where the note has a subject Claude can read (an item, a session), as two buttons, short
     // first, then full; its model and thinking chip opens the two settings, saved on this device.
@@ -1485,7 +1529,7 @@
       const item = choice(WRITER_MODES[mode] + ', then Save', hint, 'opc-note-ras-write opc-note-ras-write-' + mode);
       item.title += '. The window closes at once; the text in the box is read as ' + WRITER_MODES[mode] + ' reads it, and blank means the whole subject.';
       item.addEventListener('pointerdown', event => event.preventDefault());
-      item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void writeAndSave(state, mode); });
+      item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void afterDictation(() => writeAndSave(state, mode)); });
       return item;
     });
     rasMenu.append(rasRefine, rasBreak, ...writeThen); rasSlot.append(rasMenu, rasButton);
@@ -1523,6 +1567,7 @@
       structureBar: structureNode, structureText, structureNow, structureCancel, structureUndo, structure: null, sendGate: null, structureTimer: null };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     startStructure(state);
+    microphone(state, tools);
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
     for (const b of [refineButton, afterButton, undoButton, cancel, deleteButton, rasButton, rasRefine, rasBreak, saveButton, versionsButton,
       structureNow, structureCancel, structureUndo]) b.addEventListener('pointerdown', event => event.preventDefault());
@@ -1533,8 +1578,9 @@
     });
     structureCancel.addEventListener('click', () => void state.sendGate?.cancel());
     versionsButton.addEventListener('click', () => void toggleVersions(state));
-    refineButton.addEventListener('click', () => void refine(state, 'whole'));
-    afterButton.addEventListener('click', () => void refine(state, 'break'));
+    const afterDictation = action => state.dictation ? state.dictation.before(action) : action();
+    refineButton.addEventListener('click', () => void afterDictation(() => refine(state, 'whole')));
+    afterButton.addEventListener('click', () => void afterDictation(() => refine(state, 'break')));
     undoButton.addEventListener('click', () => undo(state));
     // Cancel ends this edit at once, except typed words this window's Save still has in flight: those stay that Save's, settled
     // by its acknowledgement (finishOwned), and a Save that fails leaves them for the next open, as Escape does.
@@ -1544,7 +1590,7 @@
     });
     // RA&S opens its menu, or, while its Refine runs here, cancels it (no menu).
     rasButton.addEventListener('click', () => { if (state.run?.chained) void refineAndSave(state); else state.menu(rasMenu.hidden); });
-    for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void refineAndSave(state, mode); });
+    for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!rasButton.disabled) void afterDictation(() => refineAndSave(state, mode)); });
     // A press anywhere else in the window closes the menu.
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
     saveButton.addEventListener('click', () => void saveWithStructure(state));
@@ -1552,7 +1598,7 @@
     deleteButton.addEventListener('click', () => { if (!deleteButton.disabled && !deleteButton.hidden && globalThis.confirm('Delete this note?')) { state.structure?.forget(NOTE_ID); void save(state, ''); } });
     for (const [b, mode] of writeButton ? [[writeButton, 'short'], [writeFull, 'full']] : []) {
       b.addEventListener('pointerdown', event => event.preventDefault());
-      b.addEventListener('click', () => void writeNote(state, mode));
+      b.addEventListener('click', () => void afterDictation(() => writeNote(state, mode)));
     }
     box.addEventListener('input', () => { writeDraft(state); count(state); remember(state); });
     recovery.addEventListener('toggle', () => { if (recovery.open) paintRecovery(state); });
@@ -1601,17 +1647,32 @@
   function close() {
     const open = current;
     if (!open) return false;
+    const waiting = open.dictation && (['starting', 'recording', 'paused'].includes(open.dictation.state()) ||
+      open.dictation.recorder.pending() || open.dictation.draining(NOTE_ID));
+    open.dictationClosing = !!waiting;
+    if (waiting && open.key) closedDictation.set(open.key, open);
+    if (open.dictation) {
+      void open.dictation.close();
+      void open.dictation.recorder.settled().then(() => {
+        if (current === open) return;
+        if (closedDictation.get(open.key) === open) closedDictation.delete(open.key);
+        open.dictationClosing = false; open.structure?.forget(NOTE_ID);
+        open.shown?.abort(); open.entry.abort(); void open.dictation.destroy();
+      });
+    }
     current = null;
     try { open.unwatchVersions?.(); } catch (_) { /* already gone */ }
-    open.run?.controller.abort(); open.writing?.controller.abort(); open.shown?.abort(); open.entry.abort();
-    clearTimeout(open.structureTimer); open.structure?.forget(NOTE_ID);  // its pass ends with the window (a waiting Save saves nothing)
+    if (!open.run?.dictated) open.run?.controller.abort();
+    open.writing?.controller.abort();
+    if (!waiting) { open.shown?.abort(); open.entry.abort(); }
+    clearTimeout(open.structureTimer); if (!waiting) open.structure?.forget(NOTE_ID);
     window.removeEventListener('keydown', open.onKey, true);
     window.removeEventListener('storage', open.onStorage);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
     if (open.edit?.outcome === 'memoryOnly' || open.recoveryUnverified) notify(open.name + ': not kept locally; this page still holds the complete edit. A reload cannot recover memory-only words.',
       { reopen: () => globalThis.opcNoteEditor.open({ ...open.args, afterSave: null }) });
-    if (open.edit && open.edit.record.text === open.edit.record.base && open.edit.record.original === null && open.edit.record.parked == null)
+    if (!waiting && open.edit && open.edit.record.text === open.edit.record.base && open.edit.record.original === null && open.edit.record.parked == null)
       edits().clear(open.edit.record.id, open.edit.witness);
     if (!document.querySelector('.opc-note-editor')) document.body.classList.remove('opc-note-open');
     // Back to the button that opened it (never a text field: that would raise a keyboard again).

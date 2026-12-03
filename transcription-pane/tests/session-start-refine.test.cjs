@@ -63,6 +63,26 @@ function desktop({fail = false} = {}) {
   return {f, server, provider: () => f.requests.filter(([u]) => u.startsWith('https://')).map(([, b]) => JSON.stringify(b))};
 }
 
+test('desktop added boxes: dictated regions use shared doubt and preserve the earlier words; structure mode never writes JSON into the box', async () => {
+  const {f, provider, server} = desktop();
+  vm.runInContext(read('dictation-flow.js') + '\n' + read('structure-pass.js'), f.ctx);
+  for (const which of ['manager', 'sub']) {
+    const box = f.el(which === 'sub' ? 'claude-new-sub-added' : 'claude-new-manager-added');
+    const prefix = 'Earlier words.\n\n', chunk = 'check the overnight test run', full = prefix + chunk, at = chunk.indexOf('overnight');
+    box.value = full;
+    assert.equal(await f.api.refineAdded(which, 'refine', false, {value:full,start:prefix.length,end:full.length},
+      [{start:at,end:at+9,text:'overnight'}]), 'applied');
+    assert.equal(box.value, prefix + 'Check the overnight test run.');
+    assert.match(provider().at(-1), /WORDS THE SPEECH RECOGNISER DOUBTED/);
+    const before = box.value;
+    const result = await f.api.refineAdded(which, 'structure', false, {value:before,start:0,end:before.length});
+    assert.equal(result.text, 'Check the overnight test run.');
+    assert.equal(box.value, before);
+    assert.match(provider().at(-1), /STRUCTURE MODE/);
+  }
+  assert.equal(server.launches.length, 0);
+});
+
 test('desktop ↳: the reason box refines alone (the first message never goes to Refine), and Send starts the sub-session with the opening then the refined reason', async () => {
   const {f, server, provider} = desktop();
   vm.runInContext('wireNewManager()', f.ctx);
@@ -170,6 +190,25 @@ function phone() {
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   return {ctx, api, el, calls, launches};
 }
+
+test('phone added boxes: dictated regions use shared doubt and structure mode keeps JSON out of their text', async () => {
+  const p = phone();
+  vm.runInContext(read('dictation-flow.js') + '\n' + read('structure-pass.js'), p.ctx);
+  for (const which of ['new', 'sub']) {
+    const box = p.el('m-' + which + '-added'), prefix = 'Earlier words.\n\n', chunk = 'check the overnight test run', full = prefix + chunk, at = chunk.indexOf('overnight');
+    box.value = full;
+    assert.equal(await p.api.test.refineAdded(which, 'refine', false, {value:full,start:prefix.length,end:full.length},
+      [{start:at,end:at+9,text:'overnight'}]), 'applied');
+    assert.equal(box.value, prefix + 'Check the overnight test run.');
+    assert.match(p.calls.at(-1).user, /WORDS THE SPEECH RECOGNISER DOUBTED/);
+    const before = box.value;
+    const result = await p.api.test.refineAdded(which, 'structure', false, {value:before,start:0,end:before.length});
+    assert.equal(result.text, 'Check the overnight test run.');
+    assert.equal(box.value, before);
+    assert.match(p.calls.at(-1).user, /STRUCTURE MODE/);
+  }
+  assert.equal(p.launches.length, 0);
+});
 
 test('phone ↳: the reason refines alone, RA&S starts the sub-session with the opening then the refined reason; a failed Refine starts nothing', async () => {
   const p = phone();

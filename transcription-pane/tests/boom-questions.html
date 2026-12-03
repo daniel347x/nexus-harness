@@ -11,7 +11,7 @@
   const baseProgram=()=>{const data=structuredClone(E.programReady);data.asOf=NOW-60000;data.servedAt=NOW;
     const s=data.entries[0].detail.summary;s.text='Echelon pipeline standing account.';s.at=NOW-43200000;s.cache={ageSeconds:43200};return data;};
   const viewHtml=await read('glimpse.html');
-  const modules=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','note-editor.js','dictation.js','boom-question.js'];
+  const modules=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js','note-editor.js','dictation.js','dictation-flow.js','boom-question.js'];
   window.fixtures={};
   try {
     for(const device of ['desktop','phone']) {
@@ -126,8 +126,8 @@
         Q('.boom-question-cast-note').textContent.includes('Choices apply when this starts a new question boom')&&
         Q('.boom-question-cast-note').textContent.includes('returns its original agents')&&
         Q('.boom-question-cast-note').textContent.includes('reopening a stored answer or a running boom never changes them'));
-      check(device+': the outer host uses the standard text box and, on phone, the existing microphone',
-        box.classList.contains('opc-note-text')&&(device==='desktop'||!!Q('.boom-question-mic'))&&Q('.opc-note-where').textContent.includes('[ap:ABC123]'));
+      check(device+': the outer host uses the standard text box and shared microphone on both devices',
+        box.classList.contains('opc-note-text')&&!!Q('.opc-dictation-mic')&&Q('.opc-note-where').textContent.includes('[ap:ABC123]'));
       box.value='Before.\n\nraw question\n\nAfter.';box.dispatchEvent(new w.Event('input'));box.setSelectionRange(9,21);
       Q('.boom-question-refine').click();await until(()=>f.provider.length&&Q('.boom-question-refine').textContent==='Refine','question Refine');
       check(device+': Refine uses this program’s terms and the shared selection pipeline, not Manager context',

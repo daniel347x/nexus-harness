@@ -94,7 +94,8 @@
     engine().liftTaps(event => {
       const on = view && config.sheet && keyboardUp() && view.layer.contains(event.target);
       const control = on ? event.target.closest?.('a, button, label, .opc-reply-help-sheet') : null;
-      return control && control.tagName !== 'A' && !control.classList.contains('opc-note-kbd') ? control : null;  // ⌨ acts on its own lift and click (textEntry)
+      return control && control.tagName !== 'A' && !control.closest?.('.opc-dictation-controls') &&
+        !control.classList.contains('opc-note-kbd') ? control : null;  // microphone controls and ⌨ own their lift
     });
   }
 
@@ -550,16 +551,17 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the shared selection and After --- rules), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider, each billed call's cost added once to the grand total under the editor's Refine tab (engine spent; RA&B's parallel pills each their own) and shown with its cache read/write on the completion line. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed. An applied region Refine (a selection or After ---) schedules that box's 🧱 structure pass (replyStructure); a whole-box one none.,
+  //   comment=The existing per-target Reply Refine for its instruction and topic pills, extended with an optional exact dictated region and the shared Scribe doubt block. Manual requests retain their bytes and behavior. Recorded results keep the caret and use the same unchanged-text apply or parked alternate even with the view closed. Context prompts costs cancellation and region-triggered structure retain their existing owners; no second Refine job.,
   // ]
-  async function refine(r, target, mode) {
+  async function refine(r, target, mode, region = null, doubted = null) {
     const id = targetId(r, target), running = jobs.get(id);
     if (running) { running.controller.abort(); return 'cancelled'; }
     const core = globalThis.opcRefineCore, E = engine(), settings = E.refineSettings();
     if (!settings.apiKey) { say(r, 'Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your text is unchanged.', true); return 'refused'; }
     const here = view?.reply === r && shownTarget(r) === target;
     if (here) target.text = view.box.value;
-    const { start: from, end: to } = here ? selectionOf() : { start: 0, end: 0 }, passage = core.passage(target.text, from, to, mode === 'break');
+    const { start: from, end: to } = region || (here ? selectionOf() : { start: 0, end: 0 }),
+      passage = core.passage(region?.value ?? target.text, from, to, mode === 'break');
     if (!passage.original.trim()) { say(r, 'Nothing to Refine yet.'); return 'refused'; }
     if (!passage.transcription.trim()) { say(r, passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); your text is unchanged.' : 'The selection is empty; your text is unchanged.'); return 'refused'; }
     const controller = new AbortController(), { signal } = controller, { original, usingSelection, start, end, transcription } = passage, release = E.holdAwake();
@@ -569,8 +571,10 @@
       say(r, 'Refining… reading the turn’s conversation');
       const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '', call: turn.kind === 'call' });
       say(r, 'Refining… ' + turn.said);
+      const doubt = region ? core.doubtedWords(transcription, doubted) : '';
       const request = core.buildRequest({ transcription, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries,
-        draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', between: block.between });
+        draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '',
+        between: [...block.between, ...(doubt ? [{ text: doubt }] : [])] });
       if (view) view.lastRequest = request;  // for checks: exactly what went
       const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
@@ -578,7 +582,7 @@
         system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal });
       const paid = E.spent(result);  // billed once it answered, whatever happens to its text
       if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
-      const cleaned = String(result.text).replace(/\s+$/, ''), next = original.slice(0, start) + cleaned + original.slice(end);
+      const cleaned = core.unmarkDoubted(String(result.text).replace(/\s+$/, ''), doubt, transcription), next = original.slice(0, start) + cleaned + original.slice(end);
       const live = view?.reply === r && shownTarget(r) === target, tail = end === original.length || passage.sinceBreak;
       if (live) target.text = view.box.value;
       if (target.text !== original) {
@@ -589,7 +593,10 @@
       // As the main box: a result in the middle of the text stays selected, for another pass; one at the end leaves the caret there. A pill
       // that refined in the background shows the same when he comes back to it.
       carets.set(target, tail ? { start: next.length, end: next.length } : { start, end: start + cleaned.length });
-      if (live) { view.box.value = next; place(target); }
+      if (live) {
+        if (region) { opcDictationFlow.keepCaret(view.box, original, next, start, end); leave(target); }
+        else { view.box.value = next; place(target); }
+      }
       if (!save(r)) say(r, 'Refined, but this device would not keep it: it is on this page only.', true);
       else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + paid + '.');
       applied = true;
@@ -614,7 +621,7 @@
   }
 
   // ---- 🧱 The background structure pass on the reply's own boxes (structure-pass.js; app.js startStructure on the main box).
-  let structure = null, sendGate = null;
+  let structure = null, sendGate = null, dictation = null;
   const structured = new Set();  // the targets a region Refine has landed in on this page: only they get a pass
   // A target by its lane id: the view's reply first (the live one), then the stored ones; the holding box never.
   function targetOf(id) {
@@ -647,6 +654,32 @@
     return structure;
   }
   const lane = () => structure || startStructure();
+  // @beacon[
+  //   id=opc-pane@replyDictation,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Mount the shared ordered ElevenLabs flow on Reply's existing instruction and topic-pill owners. The captured target keeps late chunks after switching pills or closing Reply, through ordinary Refine and its existing structure lane. Finish structures only; writer chains and Send remain the existing actions. The holding box has no Refine and retains its existing keyboard input.,
+  // ]
+  function microphone(host) {
+    if (!globalThis.opcDictationFlow) return;
+    dictation ||= opcDictationFlow.create({
+      id: () => view ? targetId(view.reply, shownTarget(view.reply)) : null,
+      text: id => { const t = targetOf(id); return t ? onScreen(t.r, t.target) ? view.box.value : t.target.text : null; },
+      box: id => { const t = targetOf(id); return t && onScreen(t.r, t.target) ? view.box : null; },
+      write: (id, text) => {
+        const t = targetOf(id); if (!t) return;
+        t.target.text = text; if (onScreen(t.r, t.target)) view.box.value = text;
+        save(t.r); paint();
+      },
+      busy: id => { const t = targetOf(id); return jobs.has(id) || !!t && (submitting.has(t.r) || writers.has(t.r.key)); },
+      refine: (id, region, doubted) => { const t = targetOf(id); return t ? refine(t.r, t.target, 'whole', region, doubted) : 'gone'; },
+      structure: lane, awake: () => engine().holdAwake(),
+      landed: id => structured.add(id),
+      notice: (text, error) => { if (view) say(view.reply, text, error); else engine().notify(text, { error }); },
+    });
+    host.prepend(dictation.controls);
+  }
+  const afterDictation = action => dictation ? dictation.before(action) : action();
   // The box on screen, once a region Refine has landed in it; none while the sheet is up or the holding box shows.
   function structureActive() {
     if (!view || view.picker) return undefined;
@@ -655,7 +688,7 @@
   }
   function structureBusy(id) {
     const t = targetOf(id);
-    return !!t && (jobs.has(id) || submitting.has(t.r) || (id === 'i:' + t.r.key && writers.has(t.r.key)));
+    return !!t && (dictation?.busy(id) || jobs.has(id) || submitting.has(t.r) || (id === 'i:' + t.r.key && writers.has(t.r.key)));
   }
   // The box's own Refine context, then STRUCTURE MODE: THE TURN and the chat after it as replyContext gives them to Refine;
   // REPLY MODE (always its last block: how to clean the text, his instruction to the block writer or his words on a block's
@@ -1194,7 +1227,8 @@
     const r = view.reply, step = stepOf(r), words = TIPS[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
     const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
       : step === 'holding' ? [view.holdStop, view.message.grow, view.remove, view.shut]
-      : [view.go, view.full, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.remove, view.shut];
+      : [view.go, view.full, view.chainButton, ...(dictation?.controls?.querySelectorAll('.opc-dictation-mic, .opc-dictation-chunk') || []),
+        view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.remove, view.shut];
     for (const control of controls) if (!control.hidden) list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
     const lead = step === 'picker' && r.holding ? TIPS.picker.leadHeld : step === 'holding' ? (r.holding.pick ? TIPS.holding.pickLead : r.holding.writeOnly ? TIPS.holding.writerLead : r.holding.send ? TIPS.holding.sendLead : words.lead) : words.lead;
     sheet.dataset.step = step; sheet.setAttribute('role', 'note');
@@ -1321,6 +1355,7 @@
     view.more.disabled = !pill || writing || sheet;
     // The holding box has no buttons under it: its only control is the stub's Cancel (or Stop Claude), and every shortcut waits.
     view.actions.hidden = holding;
+    if (dictation?.controls) dictation.controls.hidden = holding;
     paintThinkingWarning();
     paintHold(r, writing, sheet);
     if (view.help && view.help.dataset.step !== stepOf(r)) closeHelp();
@@ -1402,8 +1437,10 @@
       // without it, as they always did after ✕; a refusal before the Refine (nothing to refine, no key) leaves the view open saying why.
       for (const [b, send] of [[item, false], [through, true]]) b.addEventListener('click', () => {
         state.menu(false); if (chainButton.disabled) return;
-        void refineAndBlocks(r, passage, mode, send);
-        if (send && view === state && jobs.has('i:' + r.key)) close();
+        void afterDictation(() => {
+          void refineAndBlocks(r, passage, mode, send);
+          if (send && view === state && jobs.has('i:' + r.key)) close();
+        });
       });
       rabChoices.push(item); rabSends.push(through); rabRows.push(row);
     }
@@ -1443,9 +1480,10 @@
         }
       }, rasMenu, rabChoices, rabSends, rabRows, rasChoices: [rasRefine, rasBreak] };
     view.menu(false);
+    microphone(tools);
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
-    refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
-    afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
+    refineButton.addEventListener('click', () => void afterDictation(() => refine(r, shownTarget(r), 'whole')));
+    afterButton.addEventListener('click', () => void afterDictation(() => refine(r, shownTarget(r), 'break')));
     undoButton.addEventListener('click', () => undo(r));
     shut.addEventListener('click', close);
     remove.addEventListener('click', () => discardSaying(r.key));
@@ -1457,16 +1495,16 @@
       else if (state.chain) void refineAndSend(r);  // Cancel still acts at once, no menu
       else state.menu(rasMenu.hidden);
     });
-    for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void refineAndSend(r, mode); });
+    for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void afterDictation(() => refineAndSend(r, mode)); });
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
-    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : sendWithStructure(r)));
+    go.addEventListener('click', () => void afterDictation(() => r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : sendWithStructure(r)));
     structureUndo.addEventListener('click', () => {
       if (!structure?.undo(targetId(r, shownTarget(r)))) say(r, '🧱 ↶ no longer applies: the text changed above what the pass edited.', true);
       else say(r, '🧱 The text from before the structure pass is back.');
       structureBar('');
     });
     structureCancel.addEventListener('click', () => void sendGate?.cancel());
-    full.addEventListener('click', () => void (r.instruction === shownTarget(r) && writeBlocks(r, 'full')));
+    full.addEventListener('click', () => void afterDictation(() => r.instruction === shownTarget(r) && writeBlocks(r, 'full')));
     box.addEventListener('input', () => { closeHelp(); shownTarget(r).text = box.value; if (!save(r)) say(r, 'This device would not keep this text: it is on this page only.', true); paintPills(r); paint(); remember(); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, remember);
     state.onSelection = remember; document.addEventListener('selectionchange', remember);
@@ -1498,6 +1536,7 @@
   function close() {
     const open = view; if (!open) return false;
     const r = open.reply;
+    void dictation?.close();
     settle(r); leave(shownTarget(r));
     open.message.abort(); open.entry.abort();
     save(r);
