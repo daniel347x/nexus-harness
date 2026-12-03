@@ -2241,7 +2241,7 @@ def validate_start(args, runtime: Runtime) -> dict:
     except ValueError:
         words = []  # A shell expression that shlex cannot read adds no new arming condition.
     operands = words[1:]
-    if words and words[0] in ("bash", "sh", "python", "python3", "node") and "--test" not in words:
+    if words and Path(words[0]).name in ("bash", "sh", "python", "python3", "node") and "--test" not in words:
         operands = operands[1:]  # The interpreter's runner script is not a test selection.
     test_roots = {path.partition("/")[0] for path in parsed["series"]["tests"]["paths"]}
     if any(not word.startswith("-") and ("/" in word or any(c in word for c in "*?[")

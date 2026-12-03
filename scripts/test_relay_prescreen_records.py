@@ -915,6 +915,18 @@ def test_start_warns_once_for_a_runner_with_a_lane_path(tmp_path, monkeypatch, c
                         "node --test transcription-pane/tests/*.test.cjs"]
 
 
+def test_start_does_not_warn_for_an_absolute_interpreter_running_a_runner_script(tmp_path, monkeypatch, capsys):
+    work = git_repo(tmp_path)
+    runtime = RecordingRuntime(worktree=work, tmp=tmp_path)
+    runtime.notes["[ap:SPROMP]"] = runtime.notes["[ap:SPROMP]"].replace(
+        "bash scripts/run_tests.sh", "/opt/venv/bin/python scripts/run_tests.py -q")
+    parsed_header = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    parsed_header["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.notes["[ap:SPROMP]"])
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(parsed_header, [])
+    arm(tmp_path, monkeypatch, runtime)
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("Warning:")] == []
+
+
 def test_standalone_stages_full_outputs_without_changing_relay_state(tmp_path, monkeypatch):
     work = git_repo(tmp_path)
     head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"],
