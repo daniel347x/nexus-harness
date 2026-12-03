@@ -314,7 +314,7 @@
       // own drain (a finish, send or plain) or its gate wait. ＋ opens a fresh pill to record at once.
       const target = draftId();
       if (options.busyDraft?.(target)) {
-        say('🎙 This turn is still sending: tap ＋ for a fresh pill (✕ cancels the send).', false);
+        say(options.busyMessage || '🎙 This turn is still sending: tap ＋ for a fresh pill (✕ cancels the send).', false);
         return;
       }
       deafened = false; state = 'starting'; paint();
