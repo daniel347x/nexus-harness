@@ -23,7 +23,6 @@ TO_PROGRAM = ("settled", "going-ahead", "decided", "returned")
 CARDS = ("to-dan", "to-manager")
 # Settled without Dan, as `oc.sh desk settled` lists them.
 WITHOUT_DAN = ("settled", "going-ahead", "decided")
-MANAGER_BOUND = 1300   # a to-manager message's body; oc_steer adds its head and tail under the 1,500 limit
 DEFAULT_MODES = {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}}
 EASTERN = ZoneInfo("America/New_York")
 
@@ -266,11 +265,12 @@ OPENINGS = {
 
 def compose_message(ruling) -> str:
     """Compose the stamped body only; oc_steer supplies its sender head and tail. A to-manager message goes to the
-    primary and stays under MANAGER_BOUND: its whole text is the card (`oc.sh desk cards --open`).
-    The closing hint takes its fate note through the shared file/stdin form."""
+    primary and stays within oc_steer.INBOX_CAP, the Desk's bound there: its whole text is the card
+    (`oc.sh desk cards --open`). The closing hint takes its fate note through the shared file/stdin form."""
     rid, outcome = ruling["id"], ruling["outcome"]
     opening = OPENINGS.get(outcome, OPENINGS["settled"])
     if outcome == "to-manager":
+        from oc_steer import INBOX_CAP   # the one number on the Desk's route to the primary, never a copy
         item = ruling.get("item") or {}
         tail = [f"Recommended: {ruling.get('recommend')}",
                 "Dan sees this either way, even if you act on it.",
@@ -278,12 +278,12 @@ def compose_message(ruling) -> str:
                  f"Whole card: oc.sh desk cards --open · when done: oc.sh desk close {rid} --note-file F",
                 f"[/desk:{rid}]"]
         head = f"[desk:{rid}] {opening}\n"
-        room = MANAGER_BOUND - len(head) - len("\n".join(tail)) - 1
+        room = INBOX_CAP - len(head) - len("\n".join(tail)) - 1
         matter = str(ruling["ruling"]).strip()
         if len(matter) > room:
             matter = matter[:max(0, room - 1)].rstrip() + "…"
         body = head + matter + "\n" + "\n".join(tail)
-        return body if len(body) <= MANAGER_BOUND else body[:MANAGER_BOUND - len(tail[-1]) - 2] + "…\n" + tail[-1]
+        return body if len(body) <= INBOX_CAP else body[:INBOX_CAP - len(tail[-1]) - 2] + "…\n" + tail[-1]
     lines = [f"[desk:{rid}] {opening}", ruling["ruling"]]
     for note in ruling.get("notes", []):
         if note["basis"] == "quoted" and note.get("load_bearing"):
@@ -344,23 +344,33 @@ def card_text(ruling) -> str:
 
 
 def card_notice(run, cards, settled=0, shown=()) -> str:
-    """One Manager notice per run, below the transport's 1,500-character bound: the run's cards for Dan, then what
-    the Desk did itself that Dan should see (show_dan). A pointer, never a second card: whole cards are not cropped."""
+    """One Manager notice per run, at most oc_steer.INBOX_CAP characters (the Desk's bound to the primary, an inbox
+    batch's): the run's cards for Dan, then what the Desk did itself that Dan should see (show_dan), each row whole.
+    Over that bound it is cut, and its last line says so, naming each cut ruling and where it reads whole. A pointer,
+    never a second card: whole cards are not cropped."""
+    from oc_steer import INBOX_CAP   # the one number on the Desk's route to the primary, never a copy
     head = (f"🃏 From {run.get('desk') or 'the Desk'}, batch {run.get('batch')} "
             f"({settled} settled or decided without Dan):\n")
     tail = ("\nWhole cards: oc.sh desk cards --open · everything settled or decided without him: "
             "oc.sh desk settled --since 24h")
-    rows = []
+    rows = []   # (its ruling's id, None for a section line; the row)
     if cards:
-        rows.append(f"For Dan to decide ({len(cards)}):")
-        rows += [f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} "
-                 f"Recommended: {r.get('recommend') or r['ruling']} (yes accepts)." for r in cards]
+        rows.append((None, f"For Dan to decide ({len(cards)}):"))
+        rows += [(r["id"], f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} "
+                           f"Recommended: {r.get('recommend') or r['ruling']} (yes accepts).") for r in cards]
     if shown:
-        rows.append(f"Done by the Desk; Dan should see ({len(shown)}):")
-        rows += [f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} · {r['outcome']}: "
-                 f"{' '.join(str(r.get('ruling') or '').split())}" for r in shown]
-    budget = 1499 - len(head) - len(tail)
-    body = "\n".join(rows)
-    if len(body) > budget:
-        body = body[:max(0, budget - 1)] + "…"
+        rows.append((None, f"Done by the Desk; Dan should see ({len(shown)}):"))
+        rows += [(r["id"], f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} · {r['outcome']}: "
+                           f"{' '.join(str(r.get('ruling') or '').split())}") for r in shown]
+    budget = INBOX_CAP - len(head) - len(tail)
+    body = "\n".join(row for _, row in rows)
+    if len(body) > budget:   # a limit still, never a silent one
+        line = "…\n✂️ Cut at {:,} characters: {}. Each reads whole in oc.sh desk history --json"
+        keep = budget - len(line.format(INBOX_CAP, ", ".join(rid for rid, _ in rows if rid)))
+        end, cut = -1, []
+        for rid, row in rows:   # a row is cut unless it ends within the kept text
+            end += len(row) + 1
+            if rid and end > keep:
+                cut.append(rid)
+        body = body[:max(0, keep)] + line.format(INBOX_CAP, ", ".join(cut))
     return head + body + tail

@@ -208,7 +208,8 @@ STANDING_SENDER = "Standing seats"      # the engine's own messages (a stand-dow
 SWITCHBOARD_SENDER = "Switchboard"      # the Switchboard's wakes (spec [ap:VXED27] §14): stamped engine · script, so a
                                         # wake it makes reads cause `notice` (logged, never a ring) in unit 1's table
 TRIPWIRE_CAP = 8000         # characters of a trip message (Dan's ruling [ap:9P73OJ] is quoted in it whole)
-INBOX_CAP = 8000            # characters of one inbox agent batch to the primary (the batch carries every item inline)
+INBOX_CAP = 8000            # characters of a standing agent's notice to the primary, every item inline: one inbox
+                            # agent batch, or one Desk message (--desk; memory.desk_records reads this number)
 ARCHIVE_CAP = 200_000       # the daily archive's notice names every held program whole (Dan's ruling [ap:32YZXP])
 INBOX_PERMISSION = "[ap:9YT8P2]"   # the one delegation the inbox agent rules under: Dan's standing permission (halts)
 DESK_PERMISSION = "[ap:9CZAZP]"    # the memory's Desk's one delegation: Dan's standing permission (piece D step 0)
@@ -1482,7 +1483,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table (delivery_class, engine.seats.policy): at once goes straight to the primary whoever is on duty (the tripwire, the allocator's money and runaway kinds, an opening for Dan or an RTM halt), log only is journalled and never sent, batch goes to the Manager on duty as before (its item records the class). Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. The memory's Desk keeps its fixed Desk-NNN sender for card notices to the primary. Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
+#   comment=Route Manager steers with their true caller and existing target rights. A non-Manager's structured message to the Manager on duty takes its class from the delivery table (delivery_class, engine.seats.policy): at once goes straight to the primary whoever is on duty (the tripwire, the allocator's money and runaway kinds, an opening for Dan or an RTM halt), log only is journalled and never sent, batch goes to the Manager on duty as before (its item records the class). Accept a duty directory already read by automation and thread its pre-dispatch and admission hooks to the native send. Explicit conversation IDs and the inbox and allocator's own routes are unchanged. The memory's Desk keeps its fixed Desk-NNN sender for its messages to the primary, capped like an inbox batch (INBOX_CAP, never a program question's MANAGER_CAP). Automated memory alerts retain their own record, and ordinary non-Manager steers still capture on delivery.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
@@ -1499,8 +1500,9 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     who = state["caller"]
     allocator = getattr(args, "allocator", False)
     tripwire = getattr(args, "tripwire", False)
+    desk = getattr(args, "desk", None)
     fixed = ALLOCATOR_SENDER if allocator else TRIPWIRE_SENDER if tripwire else (
-        f"Desk-{int(args.desk):03d}" if getattr(args, "desk", None) else None)   # automation, never the caller
+        f"Desk-{int(desk):03d}" if desk else None)   # automation, never the caller
     kind = oc_managers.kind_of(who)
     non = bool(fixed) or kind in oc_managers.NON_MANAGER
     caller_label = fixed or who.get("label", "the caller")
@@ -1585,7 +1587,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
                        "Dan, through a Manager", tid)
     from_inbox = not fixed and kind == "inbox"
     cap = (TRIPWIRE_CAP if tripwire else ARCHIVE_CAP if getattr(args, "archive_notice", False)
-           else INBOX_CAP if from_inbox else MANAGER_CAP)
+           else INBOX_CAP if from_inbox or desk else MANAGER_CAP)
     if non and len(text) > cap:
         return refused(f"the message is {len(text):,} characters, and one from {caller_label} to a Manager is at most "
                        f"{cap:,}: put the detail in a node and pass its handle", tid)
@@ -1986,7 +1988,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "to the current primary itself (never the inbox's batch), up to 8,000 characters")
     ap.add_argument("--desk", metavar="NNN",
                     help="speak as Desk-NNN, the memory's Desk (oc_desk.py): --rules only with --under "
-                         "DESK_PERMISSION, to a program; --asks to a program or --manager primary; never Dan's")
+                         "DESK_PERMISSION, to a program; --asks to a program or --manager primary (there up to "
+                         f"{INBOX_CAP:,} characters, like an inbox batch); never Dan's")
     ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
                                                       "delegation X names, 'Manager-Session-‹yours› rules, under "
                                                       "[ap:X]:' (never Dan's); from the inbox agent, only "

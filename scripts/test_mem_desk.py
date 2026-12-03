@@ -9,6 +9,7 @@ from memory import desk_records as records, formats, store
 from memory.gitwriter import MemoryWriter
 from oc_export_git import Repo
 import oc_desk
+import oc_steer
 
 NOW = 1796211000000
 WORDS = "No shadow. Just bring it live."
@@ -208,17 +209,40 @@ def test_batch_required_fields_and_optional_pass_through(tmp_path):
         records.batch_from_inbox("B9999", events)
 
 
-def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path):
+def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path, monkeypatch):
     result = records.evaluate(draft, db, modes())
     card = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:31RYU5]"},
         ruling_id="DR-20261202-001", desk="Desk-014", run="DK-20261202-111830", session="cc-fake", now=NOW)
     card.update(question="A long question " * 100, recommend="A long recommendation " * 100)
-    assert len(records.card_notice({"batch": "B0231"}, [card] * 100, 3)) < 1500
+    cards = [{**card, "id": f"DR-20261202-{n:03d}"} for n in range(1, 101)]
+    notice = records.card_notice({"batch": "B0231"}, cards, 3)
+    # Over the inbox batch's cap it is still cut, never silently: its last line names each cut ruling and its read.
+    assert len(notice) <= oc_steer.INBOX_CAP and notice.endswith("oc.sh desk settled --since 24h")
+    kept, line = notice.split(f"…\n✂️ Cut at {oc_steer.INBOX_CAP:,} characters: ")
+    cut = line.split(". Each reads whole in oc.sh desk history --json\nWhole cards: oc.sh desk cards --open")[0]
+    whole = [row.split(" · ")[1] for row in kept.split("\n") if row.startswith("· ") and row.endswith("accepts).")]
+    ids = [c["id"] for c in cards]
+    assert whole and whole == ids[:len(whole)] and cut.split(", ") == ids[len(whole):]
+    monkeypatch.setattr(oc_steer, "INBOX_CAP", 3000)   # the one number, read from oc_steer, never a copy
+    small = records.card_notice({"batch": "B0231"}, cards[:3], 3)
+    assert len(small) <= 3000 and "✂️ Cut at 3,000 characters: DR-20261202-001, DR-20261202-002, DR-" in small
     assert "answer: tell the Manager" in records.card_text(card)
     path = tmp_path / "memory"
     path.mkdir()
     (path / "desk-modes.yaml").write_text("default: {bar: [1], grill: required}\n")
     assert records.load_modes(tmp_path)["default"]["bar"] == [1]
+
+
+def test_a_shown_ruling_the_size_of_dr_025_reaches_the_manager_whole():
+    """DR-20261203-025 (2,654 characters, decided, show_dan) was cut mid-sentence by the notice's old 1,499 budget.
+    Within the inbox batch's INBOX_CAP, read from oc_steer, the notice carries it whole and cuts nothing."""
+    ruling = ("Routed to you. Run it beside P3–P7; it waits on none of them.\n\n" * 50)[:2654]
+    assert len(ruling) == 2654
+    shown = {"id": "DR-20261203-025", "item": {"program": "[ap:KAGHVA]"}, "question": "Who packs nexus-data?",
+             "outcome": "decided", "ruling": ruling}
+    notice = records.card_notice({"desk": "Desk-029", "batch": "B0295"}, [], 1, [shown])
+    assert " ".join(ruling.split()) in notice and "…" not in notice and "✂️" not in notice
+    assert oc_steer.MANAGER_CAP < len(notice) <= oc_steer.INBOX_CAP
 
 
 @pytest.fixture
@@ -595,7 +619,7 @@ def test_decided_needs_no_words_at_the_bar_but_keeps_the_gate_and_the_quotation_
 def test_to_manager_needs_its_matter_and_a_recommendation_and_fits_the_managers_bound(db, draft):
     draft.update(outcome="to-manager", recommend=None)
     assert "recommendation for the Manager" in "\n".join(records.evaluate(draft, db, modes()).reasons)
-    draft.update(recommend="Act now on Dan's behalf: merge; then tell him.", ruling="A long matter. " * 400)
+    draft.update(recommend="Act now on Dan's behalf: merge; then tell him.", ruling="A long matter. " * 600)
     result = records.evaluate(draft, db, modes())
     assert result.allowed
     ruling = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:KAGHVA]",
@@ -603,12 +627,14 @@ def test_to_manager_needs_its_matter_and_a_recommendation_and_fits_the_managers_
         run="DK-20261202-111830", session="cc-fake", now=NOW, to="primary", label="Desk-014 asks")
     assert ruling["sent"]["state"] == "sending" and ruling["sent"]["to"] == "primary"
     message = records.compose_message(ruling)
-    assert len(message) <= records.MANAGER_BOUND
+    assert len(message) <= oc_steer.INBOX_CAP   # the Desk's one bound to the primary, read from oc_steer
     assert message.startswith("[desk:DR-20261202-021] Passed up to the Manager by the Desk")
     assert "Recommended: Act now on Dan's behalf" in message and "Dan sees this either way" in message
     assert "oc.sh desk close DR-20261202-021" in message and message.endswith("[/desk:DR-20261202-021]")
     card = records.card_text(ruling)
-    assert "Recommended to the Manager: Act now" in card and ("A long matter. " * 400).strip() in card   # whole
+    assert "Recommended to the Manager: Act now" in card and ("A long matter. " * 600).strip() in card   # whole
+    basic = "A basic matter, the size of DR-20261203-025. " * 59   # 2,655 characters: whole, never cut at 1,300
+    assert basic.strip() in records.compose_message({**ruling, "ruling": basic})
     assert "show_dan must be true or false" in records.validate_draft({**draft, "show_dan": "yes"})
 
 

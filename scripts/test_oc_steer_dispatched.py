@@ -664,6 +664,22 @@ def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
     assert env.sent == [] and env.recorded == []
 
 
+def test_a_desk_message_to_the_primary_is_capped_like_an_inbox_batch(env, monkeypatch):
+    """The Desk's message to the primary (oc_desk.manager_argv: --manager primary --desk NNN --asks) carries its
+    rulings inline, like an inbox batch: up to INBOX_CAP, never a program question's MANAGER_CAP, at which
+    DR-20261203-025 was cut mid-sentence."""
+    mgrs = manager_world(env, monkeypatch, oc_managers.caller_identity(env={}, runtime=None))
+    notice = "🃏 From Desk-029, batch B0295 (1 settled or decided without Dan): " + "A basic ruling, whole. " * 120
+    assert oc_steer.MANAGER_CAP < len(notice) < oc_steer.INBOX_CAP
+    env.file.write_text(notice, encoding="utf-8")
+    code, out = ask_manager(env, manager="primary", desk="029")
+    assert code == 0, out
+    assert env.sent == [(mgrs["260"]["id"], f"Desk-029 writes: {notice.strip()} (from Desk-029, not Dan)", "steer")]
+    env.file.write_text("x" * (oc_steer.INBOX_CAP + 1), encoding="utf-8")
+    code, out = ask_manager(env, manager="primary", desk="029")
+    assert code == 1 and f"is at most {oc_steer.INBOX_CAP:,}" in out and len(env.sent) == 1
+
+
 def special_world(env, monkeypatch, who, primary=True):
     """260 (the current primary, unless `primary` is False: no conversation carries it), 260-a (an old page still
     tagged #mgr-inbox, which routes nothing) and 259-b (the watch, of an earlier primary), all OpenCode Manager
