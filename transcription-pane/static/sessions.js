@@ -5695,58 +5695,106 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect allocates its selection intent before acquisition, renews the selected Claude conversation's exact binding and named scope, then reloads newest Following with fresh handles and same-key recorded facts. Only an auto-targeting Manager reads inventory once for its targetRef; neither renewal nor reconnect walks lists for identity. No selection opens the newest Manager; OpenCode and History reopen their same identity directly. Every continuation stops under a newer press; binding failures keep the current view and say why.,
+    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one Claude inventory read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer press. Only ⟳ Reload reopens a loaded view fresh.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;
       const intent=selection.begin('reconnect');
       state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
+      const shownScope=was?.scopes?.find(s=>s.label===scopeLabel) || null;
       try {
-        if(isOpenCode(was) || archived(was)) {
-          const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
+        if(!was) {
+          const before=state.inventoryAt;await list();
+          if(!selection.current(intent))return;
+          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
+          const row=newestManager();
+          if(!selection.current(intent))return;
+          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row,null,null,{intent,reload:true});
+          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent});
           if(!selection.current(intent))return;
-          notice('Reconnected: '+sessionName(row)+' · its newest turn');
+          notice('Opened the newest Manager: '+sessionName(row)+' · its newest turn');
           return;
         }
-        let row;
-        if(was) {
+        if(!snapshot().binding || !snapshot().order.length){
+          if(isOpenCode(was) || archived(was)) {
+            const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
+            state.failed=null;state.pending=null;mark();
+            message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+            model.setFollow(true);state.newCount=0;
+            await browse(row,null,null,{intent,reload:true});
+            if(!selection.current(intent))return;
+            notice('Reconnected: '+sessionName(row)+' · its newest turn');
+            return;
+          }
           const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
             {scope:scopeLabel || 'main'},{intent});
+          if(!selection.current(intent))return;
           if(r.superseded)return;
           if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
           if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
           // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
-          if(autoTargets(was,was.scopes?.find(s=>s.label===scopeLabel) || null)) {
+          if(autoTargets(was,shownScope)) {
             try{await list();}catch(_){/* retain the resident or previous target handle */}
             if(!selection.current(intent))return;
           }
           const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
           const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
-          row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+          const row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
             generation:r.binding.generation ?? was.generation,
             scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
             targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
-        } else {
-          const before=state.inventoryAt;await list();
+          // The fold's lines from the old handles start again from neutral; the orange subagent line
+          // refreshes by itself once its discovery succeeds.
+          state.failed=null;state.pending=null;mark();
+          message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+          model.setFollow(true);state.newCount=0;
+          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
           if(!selection.current(intent))return;
-          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
-          row=newestManager();
-          if(!selection.current(intent))return;
-          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
+          notice('Reconnected: '+sessionName(row)+' · its newest turn');
+          return;
         }
-        // The fold's lines from the old handles start again from neutral; the orange subagent line
-        // refreshes by itself once its discovery succeeds.
-        state.failed=null;state.pending=null;mark();
-        message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-        model.setFollow(true);state.newCount=0;
-        await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
+        let r=null;
+        if(!isOpenCode(was) && !archived(was)) {
+          r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
+            {scope:scopeLabel || 'main'},{intent});
+          if(!selection.current(intent))return;
+          if(r.superseded)return;
+          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
+          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
+        }
         if(!selection.current(intent))return;
-        notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
+        await model.resync('reconnect');
+        if(!selection.current(intent))return;
+        if(snapshot().renewal)return;
+        let row=was;
+        if(autoTargets(was,shownScope)) {
+          let scope=null;
+          if(isOpenCode(was))row=openCodeSession(was);
+          else {
+            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            if(!selection.current(intent))return;
+            const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+            const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
+            row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+              generation:r.binding.generation ?? was.generation,
+              scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
+              targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
+            scope=row.scopes.find(s=>s.label===scopeLabel) || null;
+          }
+          if(selection.attached(viewIdOfSession(row,scope,null))) {
+            await browse(row,scope,null,{intent});
+            if(!selection.current(intent))return;
+          }
+        }
+        if(!state.accepted && !state.pending)message('inspect-status','Inspect selects one held call in the existing editor.');
+        if(!selection.current(intent))return;
+        model.setFollow(true);
+        notice('Reconnected: '+sessionName(row)+' · its newest turn');
+        return;
       } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
     }
@@ -6309,7 +6357,7 @@
       const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
       text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
         (state.selectionPause?'Paused · text selected':'Paused')+(state.roundsNote?' · '+state.roundsNote:'')+(behind?' · newer below':''));
-      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
+      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) renews it in place and follows its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
