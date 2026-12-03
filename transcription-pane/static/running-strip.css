@@ -83,6 +83,7 @@ body:not(.claude-mode) :is(.running-pane, #running-divider) { display: none; }
 /* Nine digit widths fit practical spans (88w 6d, 23h 59m, even 888w 6d); unknown text keeps the same box.
    At 10px the units need a real hue/lightness difference: weeks in brighter soft red, days neutral, hours softer, minutes clearly faint. */
 .rs-span { grid-column: 2; grid-row: 1; width: 9ch; margin-right: 6px; text-align: right; white-space: nowrap; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
+@media (hover:hover) { .running-pane .rs-span:hover { cursor: help; background: #29405a; border-radius: 3px; outline: 1px solid #719bc6; } }
 .rs-u-w { color: color-mix(in srgb, var(--red) 70%, var(--text)); opacity: 1; }
 .rs-u-d { color: var(--dim); opacity: 1; }
 .rs-u-h { opacity: .75; }

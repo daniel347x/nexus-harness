@@ -99,7 +99,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Reports keep their sibling button and existing owner. A pinned program card (phone tap, desktop Details) carries the program's shape (spec VXED27 §25 MA) through opcSidebar.programShape, drawn by program-shape.js with Meta's as-of time: read on the pin, then again from paint's repaint of that card only when the pinned item's own facts changed in that list read, one read in flight, its children replaced in place; never on the 1 s tick or a hover. Recently finished remembers its Programs Pinned Favorites All choice, off-by-default Hide sealed, window and count through 100. The existing shared seal marker admits rows before the count limit, with one local line snapshot per tick reused for painting. No report painter server read store or poll here.,
+    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Desktop Programs rollover is attached only to the time widget, not the row body; spark gauges and keyboard focus keep their existing handlers. Reports keep their sibling button and owner. A pinned program card carries its shape through opcSidebar.programShape, read on pin and refreshed only when that item's list facts change, never on a tick or hover. Recently finished keeps its existing filters windows and counts, and shared seal markers admit before counting. No new server read store or poll here.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -274,7 +274,9 @@
     }
     // The hover and the click every entry shares, running or recently finished.
     function wire(row) {
-      row.onpointerenter = () => { if (!touch && !hover?.pinned) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
+      const span = parts.get(row).span;
+      span.onpointerenter = () => { if (!touch && !hover?.pinned) { timers.clearTimeout(hoverTimer); hoverTimer = timers.setTimeout(() => showCard(row.dataset.key, row), HOVER_MS); } };
+      span.onpointerleave = () => { if (!touch && !hover?.pinned) hideCard(); };
       row.onpointerleave = () => { if (!hover?.pinned) { overGauge = false; hideCard(); } };
       row.onfocus = () => { if (!touch && !hover?.pinned) showCard(row.dataset.key, row); }; row.onblur = () => { if (!hover?.pinned) hideCard(); };
       parts.get(row).main.onfocus = row.onfocus; parts.get(row).main.onblur = row.onblur;
@@ -602,10 +604,10 @@
       tick(true);
     };
     recentToggle.title = 'Show or hide the recently finished entries (remembered): programs and freestanding workers not running now, last active within the window at the right, newest first together; ' +
-      (touch ? 'tap one for its full Programs details; press and hold for its actions.' : 'hover one for its Programs entry, click to open its Conductor or the worker.');
+      (touch ? 'tap one for its full Programs details; press and hold for its actions.' : 'hover its time widget for Programs details; click the entry to open its Conductor or the worker.');
     toggle.title = 'Show or hide the running lines (remembered). One line per running item, busy or waiting, from the Programs pane: ' +
       'orange = full program, yellow = quick program, blue = quick worker or fork worker, violet = forklift (a fork that launched a program). Managers are not listed. ' +
-      (touch ? 'Tap a line for its full Programs details; press and hold for its actions. ' : 'Hover a line for its Programs entry; click it to open its one active session (else its Conductor) in the Conversation pane. ') +
+      (touch ? 'Tap a line for its full Programs details; press and hold for its actions. ' : 'Hover the time widget for Programs details; click the entry to open its one active session (else its Conductor) in the Conversation pane. ') +
       'At the left of each line, its tokens over the range chosen in the key above the list, a bar per time bucket, stacked by seat role, every gauge on one scale; ' + (touch ? 'tap' : 'hover') + ' a gauge for its numbers. ' +
       'Between the gauge and the name, a small gray span from first to latest activity: weeks and days, days and hours, hours and minutes (1h 0m), else whole minutes or <1m. Its fixed-width box right-aligns the time and stays empty when unknown; names line up, including entries without a gauge. The same span appears on Recently finished entries. ' +
       'On a second line under a program\'s name, its Conductor\'s rough progress from the program\'s 📇 Card: a small bar and the number when it is a percentage, else its words, then how old it is; hover for the whole line. ' +

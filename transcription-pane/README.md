@@ -2440,8 +2440,9 @@ status, marks, reports and **⋯** sit together below it, followed by any progre
 height of its own (2026-11-26, Manager-Session-331): a draggable bar under it sets it (remembered), the lines scroll inside
 it, and the strip emptying, refilling or hiding never moves the box below; folded, it is its header line and the bar goes.
 
-- **Hover** a line for its Programs entry: the name, its handle, kind, Manager Session and session count, first and last
-  turn, then each active session with its role and what it waits on.
+- **Hover the time widget** just left of a desktop entry's name for its Programs details: the name, handle, kind,
+  Manager Session and session count, first and last turn, then each active session and what it waits on. The widget
+  highlights on hover; crossing the row's name or body opens nothing. The spark gauge keeps its own rollover.
 - **Click** a line to open its one active session in the Conversation pane (shown if it was hidden), or the Conductor when
   several are active (a freestanding tree: its lead). An entry gone idle meanwhile says so on the header.
 - **★ / 📌**, beside an entry's activity status, show its current program or freestanding-session star and pin, in both
@@ -2476,7 +2477,7 @@ it, and the strip emptying, refilling or hiding never moves the box below; folde
   the scale (*full bar = 657 K / 1 h*). The bucket is automatic: the widest that still
   gives twelve bars (5 min, 15 min, 1 h, 6 h, a day). **Hover a gauge** for its numbers (the entry, the range, the largest
   bar, the total by seat role and, beside each role in the card's free room, a bar of its tokens split by model, as long as
-  its share of the largest role, with the models' key under them; a pane server from before models shows the roles alone); the rest of the line keeps its Programs hover. A program is matched by its handle and is the
+  its share of the largest role, with the models' key under them; a pane server from before models shows the roles alone); the time widget keeps the Programs rollover. A program is matched by its handle and is the
   Tokens pane's own program row; a freestanding entry (a quick worker or fork with everything under it) by its sessions; a
   standing agent (the inbox agent, the allocator) is its whole lane, every session of it in the range. No tokens in the
   range is an empty gauge (its baseline alone), never a bar; an entry the ledger does not hold has a dashed baseline and says
