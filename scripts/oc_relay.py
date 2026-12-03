@@ -1732,6 +1732,14 @@ class Runtime:
         """The one thin Dock adapter: the canonical anchor.dock.create surface, local."""
         return asyncio.run(self._create_dock(parent, topic, description))
 
+    def sealed_program(self, program) -> tuple[str, str]:
+        """Use the existing seal-status owner, including reopened and archived programs."""
+        import oc_seal_status
+        async def read():
+            _, note = await self._read(program)
+            return await oc_seal_status.sealed_now(series_core(program), note, self._read)
+        return asyncio.run(read())
+
     def validate_agent(self, agent: str) -> None:
         import oc_backend
         import oc_quick
@@ -2163,7 +2171,7 @@ def validate_cast(cast: dict, runtime: Runtime) -> None:
 
 
 def validate_start(args, runtime: Runtime) -> dict:
-    """Validate every arming input; warn, without stopping, when the runner already selects a lane."""
+    """Validate arming, including scratch outside Git; the selected-runner warning never stops it."""
     require(bool(args.audit) != bool(args.round), "Give exactly one of --audit and --round")
     require(1 <= args.legs <= 16, "--legs is between 1 and 16")
     require(not (args.lump and args.lump_with), "--lump and --lump-with are alternatives")
@@ -2237,7 +2245,10 @@ def validate_start(args, runtime: Runtime) -> dict:
                   if paths and baseline is not None else [])
     options = vars(args).copy()
     options["worktree"] = worktree
-    options["scratch"] = str(Path(args.scratch).expanduser()) if args.scratch else f"/tmp/opencode/{series_core(args.program)}"
+    options["scratch"] = str(Path(args.scratch or f"/tmp/opencode/{series_core(args.program)}").expanduser().resolve())
+    records_root = Path(options["scratch"]) / "relay" / series_core(args.series)
+    repository = scratch_git_repository(records_root)
+    require(repository is None, f"Scratch root {records_root} is inside Git work tree {repository}")
     runner = parsed["series"]["tests"]["run"]
     try:
         words = shlex.split(runner)
@@ -2331,6 +2342,107 @@ def series_records_root(state: dict) -> Path:
     """The absolute series scratch root shared by staged runs and evidence files."""
     return (Path(state["options"]["scratch"]).expanduser().resolve()
             / "relay" / series_core(state["series"]))
+
+
+def scratch_git_repository(root: Path) -> str | None:
+    """The one arming refusal: resolve an existing ancestor to its enclosing Git work tree."""
+    root = root.expanduser().resolve()
+    while not root.is_dir() and root != root.parent:
+        root = root.parent
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True, timeout=30)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def development_artifact_lists(runtime: Runtime, program: str) -> list:
+    """Use the seal cleanup's existing list-name grammar, not a second inventory."""
+    import oc_dev_artifacts
+    return [child for child in runtime.children(program)
+            if oc_dev_artifacts.development_list(child.get("name") or "")]
+
+
+# @beacon[
+#   id=oc-relay@register_series_artifacts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Registers the exact series scratch root on the receiving program's Development artifacts list at arming for existing seal cleanup; deduplicates paths and reports a failed write without stopping arming.,
+# ]
+def register_series_artifacts(state: dict, runtime: Runtime) -> None:
+    """List the series files for the program's seal; failure leaves arming successful."""
+    import oc_dev_artifacts as artifacts
+    root = series_records_root(state)
+    row = (f"{root} · relay series {state['series']} records: staged runs, phase artifacts "
+           "and evidence files that published locators name · at the program's seal")
+    try:
+        lists = development_artifact_lists(runtime, state["program"])
+        if len(lists) > 1:
+            raise RuntimeError("More than one Development artifacts list")
+        if lists:
+            handle = lists[0].get("uuid") or lists[0].get("id")
+            _, note = runtime.read(handle)
+            if any(artifacts.path_key(item["path"]) == artifacts.path_key(root)
+                   for item in artifacts.listed_roots(note)):
+                return
+            runtime.append(handle, "- " + row + "\n")
+        else:
+            runtime.capture(state["program"], artifacts.LIST_NAME, "- " + row + "\n")
+    except Exception as error:
+        detail = str(error).replace("\n", " ")
+        print(f"Warning: relay artifact registration failed ({detail}); add this row by hand: {row}", flush=True)
+
+
+# @beacon[
+#   id=oc-relay@retained_artifacts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Reports retained relay roots from state files with sizes, seal status and Development artifacts membership; returns nonzero for missed release or listing and never writes or deletes anything.,
+# ]
+def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
+    """Read-only missed-deletion report for the existing seal cleanup and P2's nightly caller."""
+    import oc_dev_artifacts as artifacts
+    runtime = runtime or Runtime()
+    rows, errors, programs = [], [], {}
+    for state_path in sorted(state_root().glob("*.json")):
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            root = series_records_root(state)
+            if not root.exists():
+                continue
+            program = state["program"]
+            if program not in programs:
+                sealed, why = runtime.sealed_program(program)
+                lists = development_artifact_lists(runtime, program)
+                listed = []
+                if len(lists) == 1:
+                    _, note = runtime.read(lists[0].get("uuid") or lists[0].get("id"))
+                    listed = [artifacts.path_key(row["path"]) for row in artifacts.listed_roots(note)]
+                programs[program] = sealed, why, listed
+            sealed, why, listed = programs[program]
+            membership = artifacts.path_key(root) in listed
+            size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+            problems = []
+            if sealed == "sealed":
+                problems.append("root outlived the program's seal")
+            elif sealed == "unknown":
+                problems.append("program seal status unknown: " + why)
+            if not membership:
+                problems.append("root not listed on the program's Development artifacts list")
+            rows.append({"series": state["series"], "program": program, "root": str(root), "bytes": size,
+                         "sealed": sealed, "listed": membership, "problem": "; ".join(problems)})
+        except Exception as error:
+            errors.append(f"{state_path}: {str(error).replace(chr(10), ' ')}")
+    report = {"roots": rows, "errors": errors}
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    else:
+        for row in rows:
+            print(f"{row['series']} · {row['program']} · {row['root']} · {row['bytes']} bytes · "
+                  f"{row['sealed']} · listed: {row['listed']} · {row['problem'] or 'retained until seal'}")
+        for error in errors:
+            print("Unknown retained root: " + error)
+        if not rows and not errors:
+            print("No retained relay roots.")
+    return 1 if errors or any(row["problem"] for row in rows) else 0
 
 
 def stage_record_artifact(store: SeriesStore, state: dict, relative: str, payload: dict) -> dict:
@@ -2802,7 +2914,7 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Validates and arms one locked series then detaches its owner or runs it in the test foreground.,
+#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -2813,9 +2925,9 @@ def start(args, *, runtime: Runtime | None = None) -> int:
         require(store._load(lock) is None, "This series is already armed; use relay resume")
         if args.foreground:
             state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
-            store._save(lock, state)
-        else:
-            store._save(lock, state)
+        store._save(lock, state)
+        register_series_artifacts(state, runtime)
+        if not args.foreground:
             state["ownerPid"], state["ownerStart"] = spawn_owner(store)
             store._save(lock, state)
     if args.foreground:
@@ -2941,14 +3053,14 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes measured legs, landing holds, orders, acceptance recordings and retained piece-check rows with the pre-screen and audit verdict; format 2 adopts the complete backing detail by payload digest before the decision-first summary.,
+#   comment=Publishes the decision-first report with unchanged semantic judgments; format 2 retains its note detail and format 3 stages report detail in a file before its small entry point and fingerprinted history summary.,
 # ]
 def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
     state = store.read()
     payload = report_payload(state, outcome)
     title = f"📊 Series report · S{state['n']} · {outcome['reason']}"
-    if record_format_of(state) == 2:
+    if record_format_of(state) in (2, 3):
         return publish_compact_report(store, runtime, state, outcome, payload, title)
     note = "```yaml\n" + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True) + "```\n"
     # Recover a capture acknowledged just before an owner died, without editing any node.
@@ -2975,7 +3087,8 @@ def evaluation_pointers(leg: dict) -> list:
                "abandoned": bool(evaluation.get("abandoned")),
                "credited": bool(evaluation.get("credited"))}
         if receipt.get("handle"):
-            row["evidence"] = {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")}
+            row["evidence"] = (copy.deepcopy(receipt) if receipt.get("file") else
+                               {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")})
         else:
             row.update(socket=leg["socket"],
                        note="Legacy evaluation: read the leg's own facts fence by evaluation number")
@@ -2983,18 +3096,49 @@ def evaluation_pointers(leg: dict) -> list:
     return rows
 
 
-def report_check_refs(detail: dict) -> dict:
-    """Point the detail's big check bodies at the canonical evaluations, never repeat them."""
-    for row in detail["series_report"]["legs"]:
+def report_check_refs(detail: dict, state: dict | None = None) -> dict:
+    """Point big check bodies at canonical evaluations; format-3 file references stand alone."""
+    for index, row in enumerate(detail["series_report"]["legs"]):
+        leg = state["legs"][index] if state is not None else {}
+        evaluations = leg.get("evaluations") or []
+        latest = evaluations[-1] if evaluations else {}
+        receipt = latest.get("evidence") or {}
         for check in row.get("checks") or []:
-            if check.get("id") == "C8" and check.get("data") is not None:
-                check["data"] = {"ref": "facts.claims"}
-            elif check.get("id") == "C10" and check.get("data") is not None:
-                check["data"] = {"ref": "facts.git.value.integrity"}
+            path = (["facts", "claims"] if check.get("id") == "C8" else
+                    ["facts", "git", "value", "integrity"] if check.get("id") == "C10" else None)
+            if path is not None and check.get("data") is not None:
+                reference = ".".join(path)
+                if receipt.get("file"):
+                    body = {"facts": latest.get("facts") or {}}
+                    try:
+                        reference = file_records.file_locator(receipt["handle"], check["id"], receipt, body, path)
+                    except (KeyError, TypeError):
+                        # An incomplete retained evaluation keeps its canonical
+                        # facts pointer and availability, never an invented value.
+                        reference = copy.deepcopy(receipt)
+                elif receipt.get("handle"):
+                    reference = {"handle": receipt["handle"], "section": ".".join(path), "key": check["id"]}
+                check["data"] = {"ref": reference}
     return detail
 
 
-def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_handle: str, detail_key: str) -> dict:
+def report_collection(rows: list, evidence: str, artifact: dict, payload: dict, path: list,
+                       key, *, include=None, status_field="status") -> dict:
+    """Counts and exact locators for a whole row set, plus every selected actionable row."""
+    counts = {}
+    selected = []
+    for index, row in enumerate(rows):
+        status = str(row.get(status_field) or "unspecified") if isinstance(row, dict) else "unspecified"
+        counts[status] = counts.get(status, 0) + 1
+        if include is not None and include(row):
+            selected.append({**row, "evidence": file_records.file_locator(
+                evidence, key, artifact, payload, path + [index])})
+    return {"count": len(rows), "counts": counts, "items": selected,
+            "evidence": file_records.file_locator(evidence, key, artifact, payload, path)}
+
+
+def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_handle: str, detail_key: str, *,
+                            artifact=None, payload=None) -> dict:
     """The decision-first compact series report, in the contract's fixed order.
 
     exit, audit, clean, then, series_result; held checks and causes with the
@@ -3007,7 +3151,8 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
     locators — every evaluation of the leg, not only the latest. A leg row
     never carries full check data, command output, refresh bodies or complete
     test inventories: those stay in the backing detail and the canonical
-    evidence.
+    evidence. Format 3 keeps complete histories in the file, with status counts,
+    actionable rows and exact collection locators in this Workflowy report.
     """
     report = detail["series_report"]
     legs = []
@@ -3042,12 +3187,51 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
     if "piece_checks" in report:
         fields["piece_checks"] = report["piece_checks"]
     fields["legs"] = legs
+    if artifact is not None:
+        base_path = ["series_report"]
+        for index, row in enumerate(legs):
+            checks = report["legs"][index].get("checks") or []
+            # Keep meaningful statuses and held explanations, never check data.
+            projected = [{key: check.get(key) for key in ("id", "status", "reason", "detail")}
+                         for check in checks]
+            collection = report_collection(
+                projected, detail_handle, artifact, payload, base_path + ["legs", index, "checks"], detail_key,
+                include=lambda check: check.get("status") not in ("pass", "n/a"))
+            # Row locators hash the complete original check, not this projection.
+            for item in collection["items"]:
+                position = next(i for i, check in enumerate(checks) if check.get("id") == item["id"])
+                item["evidence"] = file_records.file_locator(
+                    detail_handle, item["id"], artifact, payload, base_path + ["legs", index, "checks", position])
+            row["checks"] = collection
+        for field in ("reopen_orders", "ordered_hand_ups", "acceptance_recordings"):
+            fields[field] = report_collection(
+                report[field], detail_handle, artifact, payload, base_path + [field], detail_key,
+                include=(lambda row: row.get("piece") in state["pending"]) if field == "ordered_hand_ups" else None)
+        totals = dict(fields["totals"])
+        files = totals.get("files")
+        totals["files"] = ({"count": len(files), "evidence": file_records.file_locator(
+            detail_handle, detail_key, artifact, payload, base_path + ["totals", "files"])}
+                          if isinstance(files, list) else files)
+        totals["diff_stat"] = diff_stat_total(totals.get("diff_stat"))
+        fields["totals"] = totals
+        if "piece_checks" in report:
+            unresolved = report["piece_checks"].get("unresolved") or []
+            keys = {(row.get("series"), row.get("piece"), row.get("check")) for row in unresolved}
+            fields["piece_checks"] = {
+                name: report_collection(
+                    rows, detail_handle, artifact, payload, base_path + ["piece_checks", name], detail_key,
+                    include=(lambda row: True) if name == "unresolved" else
+                            (lambda row: (row.get("series"), row.get("piece"), row.get("check")) in keys))
+                for name, rows in report["piece_checks"].items()
+            }
+        fields["report"] = file_records.file_locator(
+            detail_handle, detail_key, artifact, payload, ["series_report"])
     return {"series_report": fields}
 
 
 def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, outcome: dict,
                            payload: dict, title: str) -> str:
-    """Publish the complete backing detail first, then the decision-first summary (format 2).
+    """Publish complete backing detail before its decision-first summary, in the pinned format.
 
     The detail's identity key is the SHA-256 of the retained semantic payload
     as canonical JSON, before any publication handle, so an identical report —
@@ -3056,20 +3240,27 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
     immutable publications. No test or command is re-run to construct a
     report; the detail's big check bodies refer to the canonical evaluations.
     The detail and summary serialize without anchors or aliases, like every
-    record body.
+    record body. Format 3 stages a canonical report file, captures a small entry
+    point and summarizes histories with exact file locators; format 2 is unchanged.
     """
-    detail = report_check_refs(copy.deepcopy(payload))
+    fmt = record_format_of(state)
+    projected = lumped_projection(state)
+    detail = report_check_refs(copy.deepcopy(payload), projected if fmt == 3 else None)
     digest = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":"))
                             .encode("utf-8")).hexdigest()
     key = f"report/{series_core(state['series'])}/{digest}"
     home = ensure_evidence_home(store, runtime)
-    record = {"record_format": 2, "kind": "report", "series": state["series"], "key": key}
-    body = (fenced_note({"relay_record": record})
-            + "```yaml\n" + record_yaml(detail) + "```\n")
+    record = {"record_format": fmt, "kind": "report", "series": state["series"], "key": key}
+    artifact, file_payload = None, None
+    if fmt == 3:
+        file_payload = {"relay_record": record, **detail}
+        artifact = stage_record_artifact(store, state, f"evidence/report/{digest}.json", file_payload)
+    body = (artifact_entry_note(state, record, artifact, file_payload) if artifact is not None else
+            fenced_note({"relay_record": record}) + "```yaml\n" + record_yaml(detail) + "```\n")
     detail_handle = publish_evidence_item(runtime, home, f"🧾 Report evidence · S{state['n']}",
                                           record, body)
-    projected = lumped_projection(state)
-    summary = compact_report_summary(projected, outcome, detail, detail_handle, key)
+    summary = compact_report_summary(projected, outcome, detail, detail_handle, key,
+                                     artifact=artifact, payload=file_payload)
     note = "```yaml\n" + record_yaml(summary) + "```\n"
     # Recover a capture acknowledged just before an owner died, without editing any node.
     for child in runtime.children(state["series"]):
@@ -3077,6 +3268,10 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
             _, existing = runtime.read(child["uuid"])
             if existing.strip() == note.strip():
                 return child["uuid"]
+            if fmt == 3:
+                prior = relay_identity(existing, "series_report") or {}
+                if (prior.get("report") or {}).get("key") == key:
+                    raise RuntimeError(f"Summary publication conflict: {key} has a different body")
     return runtime.capture(state["series"], title, note)
 
 
@@ -4957,7 +5152,8 @@ def evaluation_reference(record: dict, leg: dict, evaluation: dict) -> dict:
     receipt = evaluation.get("evidence") or {}
     row = {"series": record["series"], "leg": leg["leg"], "evaluation": evaluation.get("number")}
     if receipt.get("handle"):
-        row["evidence"] = {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")}
+        row["evidence"] = (copy.deepcopy(receipt) if receipt.get("file") else
+                           {"handle": receipt["handle"], "section": "facts", "key": receipt.get("key")})
     else:
         row.update(socket=leg["socket"],
                    note="Legacy evaluation: read the leg's own facts fence by evaluation number")
@@ -4991,6 +5187,46 @@ def prescreen_manifest_path(state, run_id) -> Path:
     """The absolute path of this run's complete staged pre-screen record."""
     return (Path(state["options"]["scratch"]).expanduser().resolve() / "relay"
             / series_core(state["series"]) / "prescreen" / f"run-{run_id}.json")
+
+
+# @beacon[
+#   id=oc-relay@stage_prescreen_artifacts,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Derives immutable physically separate blind and open JSON artifacts from one complete staged manifest under the existing series lock; runs no commands and publishes no Workflowy notes.,
+# ]
+def stage_prescreen_artifacts(store: SeriesStore, state: dict, staged: dict, *, records=None) -> dict:
+    """Stage phase-specific complete values without exposing the mixed recovery manifest."""
+    sections = staged["sections"]
+    core, run = series_core(state["series"]), staged["run_id"]
+    identity = {"record_format": 3, "kind": "prescreen", "series": state["series"], "run": run}
+    integrity = sections["test_integrity"]
+    blind = {
+        "relay_record": {**identity, "key": f"prescreen/{core}/{run}/blind"},
+        "paths": staged["paths"], "base": staged["base"], "head": staged["head"],
+        "done_when_trace": sections["done_when_trace"], "base_tests": sections["base_tests"],
+        "test_integrity": {key: integrity.get(key) for key in (
+            "status", "changes", "acceptance", "acceptance_recordings", "detail")},
+        "worktrees": staged["trees"],
+    }
+    departures = staged["final_departures"]
+    opened = {
+        "relay_record": {**identity, "key": f"prescreen/{core}/{run}/open"},
+        "what_ran": sections["what_ran"], "process": sections["process"],
+        "departures": {"status": ("unknown" if any(row["status"] == "unknown" for row in departures)
+                                  else "available" if any(row["status"] == "available" for row in departures) else "n/a"),
+                       "items": departures},
+        "test_integrity": {"evaluations": [
+            evaluation_reference(record, leg, evaluation)
+            for record in (records or report_records(state)) for leg in record["legs"]
+            for evaluation in leg.get("evaluations", [])]},
+        "cap_gate": copy.deepcopy(state.get("closing") or {}),
+    }
+    if "piece_checks" in sections:
+        opened["piece_checks"] = sections["piece_checks"]
+    return {phase: {"payload": body, "artifact": stage_record_artifact(
+                        store, state, f"prescreen/run-{run}.{phase}.json", body)}
+            for phase, body in (("blind", blind), ("open", opened))}
 
 
 PRESCREEN_OUTPUT_CHARACTERS = 18_000
@@ -5410,6 +5646,8 @@ def parser() -> argparse.ArgumentParser:
     screen.add_argument("--head")
     reader = commands.add_parser("evidence", help="Print and verify an exact file-locator value; read only")
     reader.add_argument("--locator", required=True, help="The complete locator JSON")
+    retained = commands.add_parser("artifacts", help="Report retained relay roots and missed seal cleanup; read only")
+    retained.add_argument("--json", action="store_true")
     return cli
 
 
@@ -5420,7 +5658,8 @@ def main(argv=None) -> int:
             return owner(SeriesStore(argv[1]))
         args = parser().parse_args(argv)
         return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
-                "seats": seats, "prescreen": prescreen, "evidence": evidence}[args.command](args)
+                "seats": seats, "prescreen": prescreen, "evidence": evidence,
+                "artifacts": retained_artifacts}[args.command](args)
     except FormError as exc:
         print(f"Usage error: {exc}", file=sys.stderr)
         return 1

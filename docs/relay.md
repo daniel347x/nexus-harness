@@ -41,6 +41,7 @@ bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
 bash scripts/oc.sh relay evidence --locator 'COMPLETE_LOCATOR_JSON'
+bash scripts/oc.sh relay artifacts [--json]
 ```
 
 `start` validates the prepared first socket, standing prompt, agents and audit
@@ -90,6 +91,18 @@ paths and size or hash differences are reported on stderr with a non-zero exit;
 an available value is still printed on a mismatch. It writes nothing and starts
 nothing. The format-3 evaluation publisher recognizes persisted format-3 states;
 public arming remains as above until all format-3 writers are delivered together.
+
+Every new arming, in any format, refuses a scratch root inside a Git work tree
+before saving or running anything. It registers `SCRATCH/relay/CORE/` on the
+receiving program's `🧹 Development artifacts` list, released at that program's
+seal. A failed list write does not stop arming: the printed exact row is added
+by hand. The existing seal cleanup deletes listed released roots; the relay adds
+no retention timer or deletion service.
+
+`relay artifacts` reads the relay state files and reports every retained series
+root with its program, byte size, seal status and list membership. It writes and
+deletes nothing and exits non-zero for a root that outlived the program's seal,
+is not listed, or cannot be accounted for. P2 owns its nightly invocation.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
@@ -323,6 +336,16 @@ point's `artifact: {file, bytes, sha256}` instead identifies the whole file,
 including its final newline. Entry points contain identity, that artifact entry,
 a small section index and the receiving program's seal as the release event,
 never raw payload. After release the locators honestly report missing files.
+
+Format-3 report detail lives at
+`SCRATCH/relay/CORE/evidence/report/PAYLOAD_DIGEST.json`, with its own small entry
+point. The decision-first report remains a Workflowy note, so deferred-report
+supersession still appends its one pointer line. Histories and green reached-check
+rows become counts and exact whole-set locators; current held causes and
+actionable non-green rows remain by name. Mixed-format evaluation pointers retain
+the predecessor's original home. Complete pre-screen phase artifacts can be
+derived from the unchanged staged manifest into `run-RUN.blind.json` and
+`run-RUN.open.json`; this derivation runs no commands and publishes no notes.
 
 The relay creates leg sockets, pre-screens and reports only in the series dock
 (a compact series: the evidence dock and its items, and the two pre-screen

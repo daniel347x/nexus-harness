@@ -94,7 +94,10 @@ class RecordingRuntime(R.Runtime):
                       "[ap:FIRSTL]": R.leg_note(first, []),
                       "[ap:SYMR]": "registers changed symbols"}
         self.names = {"[ap:FIRSTL]": "⏳ Unit · S1 Leg 1", "[ap:SYMR]": "📇 SymbolRegister"}
+        self.notes["[ap:DEVLIST]"] = ""
+        self.names["[ap:DEVLIST]"] = "🧹 Development artifacts"
         self.child_rows = {"[ap:SERIES]": [{"uuid": "[ap:FIRSTL]", "name": "⏳ Unit · S1 Leg 1"}],
+                           "[ap:PROG]": [{"uuid": "[ap:DEVLIST]", "name": "🧹 Development artifacts"}],
                            "[ap:FIRSTL]": [{"uuid": "[ap:SYMR]", "name": "📇 SymbolRegister"}]}
         self.landings = landings or [addendum(pieces_done=["P1"]),
                                      addendum(landing="done", pieces_done=["P2", "P3"])]
