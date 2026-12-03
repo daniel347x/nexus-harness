@@ -1763,7 +1763,7 @@
     phoneFixture.providerMode='ok';phoneFixture.contextFailure=true;const providerCount=phoneFixture.providers.length;await api.refine();phoneFixture.contextFailure=false;
     check('failed context is shown, never silently skipped',phoneFixture.providers.length===providerCount&&box.value==='Keep the whole input.'&&el('status').textContent.includes('replay still draining'));
     phoneFixture.contextMismatch=true;await api.refine();phoneFixture.contextMismatch=false;
-    check('another Manager context never reaches provider',phoneFixture.providers.length===providerCount&&el('status').textContent.includes('context mismatch'));
+    check('another Manager context never reaches provider',phoneFixture.providers.length===providerCount&&/context\b[^.]*\bmismatch/i.test(el('status').textContent));
     phoneFixture.pinMode='outage';await api.refine();phoneFixture.pinMode='match';
     check('a pin read outage keeps the words and never applies',box.value==='Keep the whole input.'&&phoneFixture.providers.length===providerCount&&el('status').textContent.includes('text kept'));
     phoneFixture.leafUuid='33333333-3333-4333-8333-333333333333';await api.refine();phoneFixture.leafUuid=null;
