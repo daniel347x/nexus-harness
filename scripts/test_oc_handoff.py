@@ -924,3 +924,28 @@ def test_repeated_handoff_identity_is_independent_of_ap_case(tmp_path):
     first = execute(runtime, request)
     second = asyncio.run(B.execute_handoff("[ap:prog]", request, runtime=runtime))
     assert first["produce"] == second["produce"] and len(runtime.launched) == 1
+
+
+def test_handoff_unhandled_return_reaches_seat_evidence(tmp_path, monkeypatch):
+    """WO2-1: the hand-over's unhandled-return path reaches the same production
+    evidence through the same returned_observation method."""
+    import oc_claude
+    monkeypatch.setattr(oc_claude, "status", lambda target: {
+        "phase": "done",
+        "record": {"last_input_uuid": "native-input-7",
+                   "last_activity_at": "2026-12-01T05:55:00Z"},
+        "last_result": {"cursor": 70},
+    })
+    runtime = HandoffRuntime(tmp_path)
+    runtime.returned_observation = B.BookkeepingRuntime.returned_observation.__get__(runtime)
+    request = request_for(runtime, unhandled_returns=[{"socket": "[ap:OLD]", "expected": "Still unread."}])
+    result = execute(runtime, request)
+    assert result["outcome"] == "completed"
+    path = Path(result["observations"]["path"])
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if path.exists() else []
+    seat = [r for r in rows if r.get("target_session") == "cc-worker"]
+    assert seat, "no observation of the unhandled returned seat reached returns.jsonl"
+    assert seat[-1]["program"] == "[ap:PROG]" and seat[-1]["kind"] == "seat"
+    assert not any("Unhandled return 1 has no established completion episode" in str(line)
+                   for line in result["observations"].get("limitations", []))

@@ -960,3 +960,33 @@ def test_returned_socket_alias_resolves_the_same_row(tmp_path, spelling):
         assert state["support"][0]["state"] == "resolved"
     else:
         assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"] == []
+
+
+def test_step_records_the_ordinary_return(tmp_path, monkeypatch):
+    """WO2-1(c): a page whose returned entry names the in-flight ordinary seat
+    worker, with no pre-written observation and the production producer bound,
+    publishes that return's incoming episode and its handled record under one
+    canonical return id, with no unavailable-completion limitation."""
+    import oc_claude
+    monkeypatch.setattr(oc_claude, "status", lambda target: {
+        "phase": "done",
+        "record": {"last_input_uuid": "native-input-7",
+                   "last_activity_at": "2026-12-01T05:55:00Z"},
+        "last_result": {"cursor": 70},
+    })
+    runtime = StepRuntime(tmp_path)
+    runtime.returned_observation = B.BookkeepingRuntime.returned_observation.__get__(runtime)
+    install(runtime, run_block())
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    path = Path(result["observations"]["path"])
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if path.exists() else []
+    seat = [r for r in records if r.get("target_session") == "cc-worker"]
+    assert seat, "no observation of the returned ordinary seat reached returns.jsonl"
+    assert len({r["return_id"] for r in seat}) == 1
+    handled = [r for r in seat if r.get("handled_at")]
+    assert handled and all(r["program"] == "[ap:PROG]" for r in handled)
+    assert handled[-1]["handler"] == "Conductor" and handled[-1]["base_session"] == "cc-conductor"
+    assert not any("completion episode for [ap:OLD]" in str(line)
+                   for line in result["observations"].get("limitations", []))

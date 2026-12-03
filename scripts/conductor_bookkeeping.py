@@ -4575,6 +4575,9 @@ class BookkeepingRuntime:
         return {"raw_exit": code, "output": output, "observation": observation}
 
     async def returned_observation(self, returned, *, plan):
+        """Route one returned socket to its evidence: a relay series first, then
+        the seat producer with the canonical program; an unmatched row, or one
+        without a session, stays None."""
         t = _Tree(plan["context"]["tree"])
         program = plan["context"]["root"].get("ap_id") or plan["program"]
         rows = plan["state"]["value"].get("in_flight", []) if plan["state"]["kind"] == "full" else [
@@ -4596,7 +4599,7 @@ class BookkeepingRuntime:
                     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
                     return next((r for r in reversed(records) if r.get("kind") == "relay" and r.get("series") == row["series"]), None)
             return None
-            return await asyncio.to_thread(seat_return_evidence, target, program=program) if target else None
+        return await asyncio.to_thread(seat_return_evidence, target, program=program) if target else None
 
     async def handler_join(self, producer):
         # The page's author is provenance. Join only an actual matching native caller,

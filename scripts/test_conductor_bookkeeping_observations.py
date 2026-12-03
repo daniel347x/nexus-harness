@@ -217,3 +217,53 @@ def test_program_alias_yields_one_return_id(tmp_path, monkeypatch):
     assert completed["outcome"] == "completed"
     assert {row["return_id"] for row in records} == {original["return_id"]}
     assert all(row["program"] == "[ap:PROG]" for row in records)
+    # WO2-1(b): the canonical id is not enough — its handled record must exist,
+    # so this test fails when the ordinary producer is unreachable.
+    handled = [r for r in records if r["return_id"] == original["return_id"] and r.get("handled_at")]
+    assert handled and handled[-1]["handler"] == "Conductor" and handled[-1]["base_session"] == "cc-conductor"
+    assert all(r["program"] == "[ap:PROG]" for r in handled)
+
+
+def observation_plan(rows, *, kind="full"):
+    """A minimal plan for direct returned_observation calls: one matched socket."""
+    tree = {"root": "[ap:PROG]", "nodes": [
+        {"id": "[ap:PROG]", "ap_id": "[ap:PROG]", "parent": None, "name": "[ap:PROG] P", "note": ""},
+        {"id": "[ap:OLD]", "ap_id": "[ap:OLD]", "parent": "[ap:PROG]", "name": "[ap:OLD] R", "note": ""}]}
+    value = {"in_flight": rows} if kind == "full" else {
+        "support": rows, "active_socket": "[ap:NONE]", "worker_sessions": []}
+    return {"program": "[ap:PROG]", "context": {"tree": tree, "root": {"ap_id": "[ap:PROG]"}},
+            "state": {"kind": kind, "value": value}}
+
+
+@pytest.mark.parametrize("kind", ["full", "quick"])
+def test_returned_observation_reaches_seat_evidence(monkeypatch, kind):
+    """WO2-1(a): a matched state row without a series reaches seat_return_evidence
+    exactly once, with the matched session and the canonical program."""
+    calls = []
+    monkeypatch.setattr(B, "seat_return_evidence",
+                        lambda target, program: calls.append((target, program)) or {"seat": target, "program": program})
+    row = {"socket": "[ap:OLD]", "session_id": "cc-worker"} if kind == "full" else {
+        "socket": "[ap:OLD]", "session": "cc-author", "state": "running"}
+    value = asyncio.run(B.BookkeepingRuntime(None).returned_observation(
+        {"socket": "[ap:OLD]"}, plan=observation_plan([row], kind=kind)))
+    assert calls == [("cc-worker" if kind == "full" else "cc-author", "[ap:PROG]")]
+    assert value == {"seat": calls[0][0], "program": "[ap:PROG]"}
+
+
+def test_returned_observation_relay_series_control(monkeypatch):
+    """Control: relay-series rows keep this round's behaviour."""
+    monkeypatch.setattr(B, "relay_return_evidence", lambda series, program: {"series": series, "program": program})
+    value = asyncio.run(B.BookkeepingRuntime(None).returned_observation(
+        {"socket": "[ap:OLD]"}, plan=observation_plan([{"socket": "[ap:OLD]", "series": "[ap:SERIES]"}])))
+    assert value == {"series": "[ap:SERIES]", "program": "[ap:PROG]"}
+
+
+@pytest.mark.parametrize("case", ["no session", "unmatched"])
+def test_returned_observation_without_a_session_returns_none(monkeypatch, case):
+    """Control: an unmatched row, or a matched row without a session, stays None."""
+    monkeypatch.setattr(B, "seat_return_evidence",
+                        lambda target, program: (_ for _ in ()).throw(AssertionError("The producer must not run.")))
+    rows = [{"socket": "[ap:OLD]"}] if case == "no session" else [{"socket": "[ap:OTHER]", "session_id": "cc-x"}]
+    value = asyncio.run(B.BookkeepingRuntime(None).returned_observation(
+        {"socket": "[ap:OLD]"}, plan=observation_plan(rows)))
+    assert value is None
