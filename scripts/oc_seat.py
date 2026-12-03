@@ -43,11 +43,12 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                            → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
-                                                             The helper default is quick-ds41go-flash
-                                                              (DeepSeek on OpenCode Go), then quick-ds41ollama-flash,
+                                                             Helpers use the four DeepSeek pools by room left at start:
+                                                              quick-ds41go-flash (OpenCode Go), quick-ds41ollama-flash,
                                                               quick-ds41cmdcode-flash, quick-ds41opendesign-flash,
-                                                              then quick-ds41-flash on OpenRouter and CAST's remaining
-                                                              outage fallbacks, for quick helpers and seat helpers in
+                                                              coldest open pool first, ladder order breaking ties;
+                                                              quick-ds41-flash on OpenRouter and CAST's remaining
+                                                              steps stay outage and refusal fallbacks, in
                                                              every program, quick job, fork, forklift and
                                                              Manager-direct job; quick-haiku55-high is the
                                                              exception for company-facing programs Dan
@@ -1824,7 +1825,7 @@ def wait_quick_mcp(max_s: int = 90) -> None:
 
 def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list[str]) -> str:
     """The QUICK PROGRAM fork worker's message: Manager context is background, the enclosed socket note is authority;
-    cross-check every Project Map; helpers try all four DeepSeek pools before OpenRouter, outage-only;
+    cross-check every Project Map; helpers use all four DeepSeek subscription pools by room left at start;
     the company-facing exception is unchanged;
     clean pieces report in their own sockets, interrupted pieces resume in place."""
     async def read_socket():
@@ -1854,10 +1855,12 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list
             + cross +
             "Then do the job. You may start quick helpers for legwork, with "
             f'`bash …/oc_seat.sh quick --agent quick-ds41go-flash --socket "[ap:HELPER]" --parent-seat {sid} --no-wait`: '
-            "the helper default is `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go), then "
+            "helpers use the four DeepSeek pools by room left, chosen at start: "
+            "`quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go), "
             "`quick-ds41ollama-flash` (Ollama Cloud Max), `quick-ds41cmdcode-flash` (Command Code GOAT), "
-            "`quick-ds41opendesign-flash` (Open Design Go Max), then `quick-ds41-flash` on OpenRouter and CAST's "
-            "remaining outage fallbacks [ap:DDXU5A]. Each step is for an outage or provider refusal only, "
+            "`quick-ds41opendesign-flash` (Open Design Go Max). The coldest open posture band wins, with ladder order "
+            "breaking ties; closed or wall pools are skipped while another has room. "
+            "`quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, "
             "including a later provider error, on the same socket. This applies to quick helpers and seat helpers "
             "in every program, quick job, "
             "fork, forklift and Manager-direct job. `quick-haiku55-high` is the exception for company-facing programs "
@@ -3012,7 +3015,7 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every fork's one first-message text: the reader-keyed FORK head (Dan's own words versus the Manager's reading, an Interpretations and decisions item included) and call line, its own low-context choice, the job, the quick worker's rules, what this fork may turn into (answer itself, engage programs, offer a chosen program which may decline, start quick programs after the launch reads; a full program only on Dan's words; PROGRAM ENGAGEMENT, a routing read, named as the guidelines), the held-back routing and launch groups read through seat fork-reads, overlap routing, helpers, and the report: ROUTE, the Worker id line, a Purpose per launch, the Programs block, the human child through seat report (--no-human for a boom). The --forklift hint only asks for both groups in the first batch.,
+#   comment=Every fork's one first-message text: the reader-keyed FORK head and call line, its low-context choice, the job, quick-worker rules, routing and launch reads, overlap routing, and helper pools chosen by room left at start with later outage fallbacks. Preserve ROUTE, the Worker line, a Purpose per launch, the Programs block and seat report's human child; --forklift only asks for both read groups in the first batch.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -3027,7 +3030,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     The final message's first lines: the AP-ID, ROUTE and its comparison, the Worker line (the fork's id, by which
     the Manager asks it again), a Purpose per launch, the Programs block. Seat report creates the human child and
     prints the linked report verbatim as the final message; a fork boom keeps its own byte-exact output. Helpers try
-    Go, Ollama, Command Code and Open Design before OpenRouter on outages only; the company-facing exception stays.
+    Go, Ollama, Command Code and Open Design by room left at start; only OpenRouter and later steps are outage fallbacks.
+    The company-facing exception stays.
     This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged. The starters append the
     `always` group (the quick worker's rules) and the held-back menu after this text, so every sentence the readers
     key on stays first and the packet is never respelled."""
@@ -3152,11 +3156,13 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "End the steer with the clause's close line. Name this session's "
         "Dock and number in the steer. This grants no restart or other management of that program. Never pass "
         f"{manager} to any script. Leave the Agent and SendMessage tools unused; start quick helpers with "
-        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: the helper default is `quick-ds41go-flash` "
-        "(DeepSeek on Dan's OpenCode Go), then `quick-ds41ollama-flash` (Ollama Cloud Max), "
+        f"`oc.sh seat quick … --parent-seat {sid} --no-wait`: helpers use the four DeepSeek pools by room left, "
+        "chosen at start: `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go), "
+        "`quick-ds41ollama-flash` (Ollama Cloud Max), "
         "`quick-ds41cmdcode-flash` (Command Code GOAT), `quick-ds41opendesign-flash` (Open Design Go Max), "
-        "then `quick-ds41-flash` on OpenRouter and CAST's remaining outage fallbacks [ap:DDXU5A]. "
-        "Each step is for an outage or provider refusal only, including a later provider error, on the same socket. "
+        "coldest open posture band first, with ladder order breaking ties. A closed or wall pool is skipped while "
+        "another has room. `quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and "
+        "refusal fallbacks, including a later provider error, on the same socket. "
         "This applies to quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
         "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
         "where no Chinese model may run there), and Dan may change the default or name a "
@@ -6207,7 +6213,7 @@ THEN_START_HELP = ("stage 2, an opted-in program only (oc.sh switchboard on --pr
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the seat CLI without executing an owner using oc_common.prose_flag for prose pairs including ordinary quick titles; remember the quick title source spelling for the inline-only self-fork refusal. Bookkeeping preflight reuses these exact options and defaults.,
+#   comment=Build the seat CLI without executing an owner using oc_common.prose_flag for prose pairs including ordinary quick titles; teach helper pools by room left at start and retain the inline-only self-fork title proof. Bookkeeping preflight reuses these exact options and defaults.,
 # ]
 def parser() -> argparse.ArgumentParser:
     """Construct the seat CLI without starting work or changing a registry.
@@ -6286,10 +6292,11 @@ def parser() -> argparse.ArgumentParser:
                    "quick-ds41go-flash · quick-ds41ollama-flash · quick-ds41cmdcode-flash · quick-ds41opendesign-flash · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› · quick-fable52-‹level› (medium|high|xhigh|max) · "
                    "quick-haiku55-‹level› "
-                   "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription; a quick helper defaults to "
-                   "quick-ds41go-flash (OpenCode Go), then quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash "
-                   "(Command Code), quick-ds41opendesign-flash (Open Design), then quick-ds41-flash on OpenRouter "
-                   "and CAST's remaining outage fallbacks [ap:DDXU5A], in every program, "
+                   "(low|medium|high|xhigh|max) on Claude Code, Dan's Max subscription; helpers use the four DeepSeek "
+                   "pools by room left at start: quick-ds41go-flash (OpenCode Go), quick-ds41ollama-flash (Ollama), "
+                   "quick-ds41cmdcode-flash (Command Code), quick-ds41opendesign-flash (Open Design); coldest open "
+                   "band first, ladder order breaking ties; quick-ds41-flash on OpenRouter and CAST's remaining "
+                   "steps [ap:DDXU5A] stay outage and refusal fallbacks, in every program, "
                    "quick job, fork, forklift and Manager-direct job, and to "
                    "quick-haiku55-high only in a restricted/company-facing program (e.g. rule:no_chinese, "
                    "where no Chinese model may run there)); "

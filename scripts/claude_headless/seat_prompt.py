@@ -104,7 +104,7 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   retyped. `bash {OC_SEAT}` routes `cc-` ids to the Claude host (`quick --parent-seat`, `wait`,
   `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
 - **Helpers, when your instructions let you start them:** choose the agent exactly as §6 above
-  says: its default, its outage fallbacks and its company-facing exception (CAST [ap:DDXU5A] owns
+  says: DeepSeek pools by room left at start, then outage fallbacks and its company-facing exception (CAST [ap:DDXU5A] owns
   them). The start command prints the new session's id, `ses_…` or `cc-…`: copy it.
   You have no Agent tool: never try to start a native subagent.
 """ + _SEAT_TOOLS_BASH_WAIT
@@ -328,7 +328,7 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     launch and steer, choose `quick-sol61-fast-‹level›` (priority tier: 2 times the Standard rate in
     API pricing; subscription points unmeasured) or ordinary `quick-sol61-‹level›` at the same thinking level by the week's
     program load and risk of running out before the next reset. A quick **helper**'s agent follows CAST [ap:DDXU5A]: its current
-    default, its outage fallbacks and its company-facing exception. Name a helper agent in a prompt
+    DeepSeek pools by room left at start, then outage fallbacks and its company-facing exception. Name a helper agent in a prompt
     only when this program's choice differs; otherwise say nothing, because the worker's doctrine
     carries it.
   - **A follow-up** to an idle script-started worker, in its own session: pass this run's instruction

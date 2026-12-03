@@ -95,8 +95,9 @@ quick-worker body. Name files for model and route (`ds41go-flash`, `quick-ds41go
   `quick-worker/AGENTS.md` §6 (the quick-worker repository), then the copies in `scripts/oc_seat.py`,
   `scripts/claude_headless/manager.py`, `scripts/claude_headless/quick_agent.py`, agent descriptions and their
   maintained docs. Regenerate `agents/agent/manager-quick.md` with `scripts/build_manager_quick_agent.py`.
-  The order is Go → Ollama → Command Code → Open Design → OpenRouter, then CAST's remaining outage fallbacks;
-  it does not balance work while Go has room. Relay step-down defaults live in the Workflowy templates,
+  Helpers choose among Go, Ollama, Command Code and Open Design by room left at start: coldest open posture band
+  first, with ladder order breaking ties. OpenRouter and CAST's later steps stay outage and refusal fallbacks.
+  Relay step-down defaults live in the Workflowy templates,
   not in `scripts/oc_relay.py`.
 - **Company-facing programs** (rule:no_chinese): no Chinese model on any provider.
 

@@ -152,6 +152,36 @@ def test_rungs_that_cannot_start_are_passed_over_by_name(tmp_path):
     assert rung.passed == ("missing-flash (no quick agent file)", "odd-flash (family unknown)")
 
 
+@pytest.mark.parametrize("bands,closed,expected", [
+    ({"go": "wall", "ollama": "cold", "cmdcode": "cold", "opendesign": "cold"}, set(), "ds41ollama-flash"),
+    ({"go": "on line", "ollama": "hot", "cmdcode": "cold", "opendesign": "on line"}, set(), "ds41cmdcode-flash"),
+    ({"go": "on line", "ollama": "on line", "cmdcode": "on line", "opendesign": "cold"}, set(), "ds41opendesign-flash"),
+    (dict.fromkeys(("go", "ollama", "cmdcode", "opendesign"), "cold"), set(), "ds41go-flash"),
+    (dict.fromkeys(("go", "ollama", "cmdcode", "opendesign"), "cold"), {"go", "ollama"}, "ds41cmdcode-flash"),
+    ({"go": "wall", "ollama": "wall", "cmdcode": "hot", "opendesign": "wall"}, set(), "ds41cmdcode-flash"),
+    ({"go": None, "ollama": "hot"}, set(), "ds41ollama-flash"),
+    (dict.fromkeys(("go", "ollama", "cmdcode", "opendesign"), "wall"), set(), "glm53sub-flash-high"),
+])
+def test_deepseek_pools_use_the_coldest_open_band_then_ladder_order(bands, closed, expected):
+    # Asking for a lower pool does not turn ladder ties into requested-route preference.
+    rung = posture.step_down("quick-ds41opendesign-flash", closed, LADDERS, FAMILIES, bands=bands)
+    assert rung.agent == f"quick-{expected}"
+
+
+def test_company_facing_uses_its_own_ladder_not_cold_deepseek_pools():
+    rung = posture.step_down("quick-ds41go-flash", set(), LADDERS, FAMILIES, company_facing=True,
+                             bands=dict.fromkeys(("go", "ollama", "cmdcode", "opendesign"), "cold"))
+    assert rung.agent == "quick-haiku55-max"
+
+
+def test_one_unlaunchable_cold_pool_does_not_hide_another_pool_with_room(tmp_path):
+    (tmp_path / "quick-ds41go-flash.md").write_text("model: opencode-go/deepseek-v4.1-flash#max\n")
+    (tmp_path / "quick-ds41ollama-flash.md").write_text("model: ollama-cloud/deepseek-v4.1-flash#max\n")
+    rung = posture.step_down("quick-ds41go-flash", set(), LADDERS, FAMILIES, agents=tmp_path,
+                             bands={"go": "wall", "ollama": "hot", "cmdcode": "cold", "opendesign": "cold"})
+    assert rung.agent == "quick-ds41ollama-flash"
+
+
 # ---------------------------------------------------------------------------------------------- the start
 
 def no_workflowy(*a, **k):

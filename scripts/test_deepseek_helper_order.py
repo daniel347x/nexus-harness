@@ -19,12 +19,14 @@ def assert_order(text, names=QUICK_ORDER):
     assert positions == sorted(positions)
 
 
-def test_shared_doctrine_and_generated_manager_keep_the_full_outage_order():
+def test_shared_doctrine_and_generated_manager_choose_subscription_pools_by_room():
     source = generator.SOURCE.read_text(encoding="utf-8")
     section = source.split("## 6 · Helpers:", 1)[1].split("## 7 · Context:", 1)[0]
     assert_order(section)
-    assert_order(section[section.index("After Go:"):], QUICK_ORDER[1:] + TAIL)
-    assert "The fallbacks are for outages only" in section
+    assert_order(section[section.index("OpenRouter and everything after it"):], QUICK_ORDER[-1:] + TAIL)
+    assert "by room left, chosen at start" in section
+    assert "ladder order breaks ties" in section
+    assert "The fallbacks are for outages only" not in section
     assert "later ends in a provider error" in section and "same socket" in section
     assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
     assert generator.TARGET.read_text(encoding="utf-8") == generator.HEADER + generator.PREAMBLE + source
@@ -37,8 +39,10 @@ def test_manager_fork_openings_try_subscription_pools_before_cash(runtime, forkl
         sid="ses_child", manager="ses_parent", session="305", model="openai/gpt-6.1-sol",
         effort="max", cwd="/fixture", title="Helper order fixture", tool_use_id="call_fixture",
         forklift=forklift, bell="auto", runtime=runtime)
-    assert_order(text.split("the helper default is", 1)[1])
-    assert "Each step is for an outage or provider refusal only" in text
+    assert_order(text.split("helpers use the four DeepSeek pools", 1)[1])
+    assert "by room left, chosen at start" in text
+    assert "stay outage and refusal fallbacks" in text
+    assert "Each step is for an outage or provider refusal only" not in text
     assert "including a later provider error, on the same socket" in text
     assert "exception for company-facing programs" in text and "Sample Swarm" in text
 
@@ -48,27 +52,42 @@ def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
         raise OSError("Socket unavailable")
     monkeypatch.setattr(oc_seat, "Workflowy", unavailable)
     text = oc_seat.fork_prompt(sid="ses_child", socket="[ap:SOCKET]", program="[ap:PROG]", map_handles=[])
-    assert_order(text.split("the helper default is", 1)[1])
-    assert "Each step is for an outage or provider refusal only" in text
+    assert_order(text.split("helpers use the four DeepSeek pools", 1)[1])
+    assert "by room left, chosen at start" in text
+    assert "stay outage and refusal fallbacks" in text
+    assert "Each step is for an outage or provider refusal only" not in text
     assert "Sample Swarm" in text
 
 
 @pytest.mark.parametrize("text", [manager.NATIVE_RUNTIME, quick_agent.PREAMBLE])
 def test_native_manager_prompts_keep_pool_order_and_company_exception(text):
-    assert_order(" ".join(text.split()).split("the helper default is", 1)[1])
+    assert_order(" ".join(text.split()).split("helpers use the four DeepSeek pools", 1)[1])
+    assert "by room left, chosen at start" in " ".join(text.split())
     assert "same socket" in text
     assert "--no-chinese" in text and "no" in text and "Chinese model" in text
 
 
-def test_deepseek_agent_descriptions_no_longer_skip_subscription_fallbacks():
+def test_deepseek_agent_descriptions_teach_room_not_outage_only_for_subscriptions():
     root = Path(oc_seat.REPO) / "agents/agent"
     for prefix in ("", "quick-"):
         for pool in ("ollama", "cmdcode", "opendesign"):
             text = (root / f"{prefix}ds41{pool}-flash.md").read_text(encoding="utf-8")
-            assert "outage fallback after Go" in text
+            assert "by room left at start" in text
+            assert "outage fallback after Go" not in text
+            assert "Not yet proved live" not in text
             assert "not a new helper default or fallback" not in text
             assert "never in restricted/company-facing programs (rule:no_chinese)" in text
     for name in ("quick-ds41go-flash", "quick-ds41-flash"):
         text = (root / f"{name}.md").read_text(encoding="utf-8")
         assert_order(text, QUICK_ORDER[1:] if name == "quick-ds41go-flash" else QUICK_ORDER[:-1])
         assert "first fallback of the default helper" not in text
+
+
+def test_maintained_prompts_and_docs_do_not_restore_the_old_subscription_rule():
+    root = Path(oc_seat.REPO)
+    for name in ("docs/subscription-providers.md", "docs/claude-headless-host.md",
+                 "docs/claude-headless-manager.md", "scripts/claude_headless/seat_prompt.py"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert "by room left" in text
+        assert "Each step is outage-only" not in text
+        assert "it does not balance work while Go has room" not in text

@@ -12,10 +12,13 @@ Go, Command Code and Open Design use the posture's stored ledger estimates; a po
 (including OpenRouter cash) has no band and counts as open.
 
 Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
+DeepSeek helpers use the four subscription pools on their ladder by room left: cold, on line, then hot, with ladder
+order breaking ties. A wall or a program closure skips that pool; the remaining ladder is the refusal fallback.
 
 A helper's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
 program's allocator line closes, and `step_down` gives the next rung of the helpers ladder on an open family, the rung
 a helper whose own family is closed starts on (oc_seat.helper_seat; the engine's admission for a helper commitment).
+The same `step_down` owns the by-room choice when given the posture bands; no second helper selector.
 """
 from __future__ import annotations
 
@@ -38,6 +41,7 @@ POSTURE_TIMEOUT_S = 25
 LADDERS_READ_S = 8
 ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
 HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
+DEEPSEEK_POOLS = frozenset(("go", "ollama", "cmdcode", "opendesign"))
 CLOSED_READ_S = 10         # a helper start's one bounded read of its program's line in force (root note, then state)
 FAMILY_WORDS = {"gpt": "chatgpt", "z.ai": "glm", "opencode go": "go", "command code": "cmdcode",
                 "open design": "opendesign"}   # spoken names a line may use, beside the family and provider names
@@ -419,11 +423,13 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False) -> list[str]:
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The rung a helper starts on when its own family is closed: the helpers ladder (company-facing: its company_facing order) walked from the rung after the asked seat (its own rung, else its family's first rung), then the rungs above it, to the first whose quick agent file has a known family that is not closed. None when every rung is closed or unreadable: the caller stops loudly, never invents a seat.,
+#   comment=One helper choice for starts and admission: with bands a DeepSeek subscription request takes the coldest open subscription pool on the helpers ladder with ladder order breaking ties; wall and program-closed families are skipped. Otherwise retain the existing next-open-rung refusal order and the company-facing ladder. Unknown bands are named and never treated as a wall; no usable rung returns None.,
 # ]
 def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
-              model: str | None = None, agents: Path = AGENTS) -> Rung | None:
-    """The next open rung for a helper asked on `agent` (or `model`) whose family is in `closed` → a Rung, or None."""
+              model: str | None = None, agents: Path = AGENTS, bands=None) -> Rung | None:
+    """A helper's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
+    existing refusal order. Program closures always bind; company-facing programs use only their own ladder.
+    A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
     def quick(seat: str) -> str:
         return seat if seat.startswith("quick-") else f"quick-{seat}"
 
@@ -437,12 +443,25 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
 
     seats = helper_rungs(ladders, company_facing=company_facing)
     own = family_of(model or model_of_agent(agent, agents), families)
+    checked = [(seat, *family(seat)) for seat in seats]
+    closed = set(closed)
+    if bands is not None:
+        closed.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
+        if own in DEEPSEEK_POOLS and not company_facing:
+            pools = [(seat, fam) for seat, _, fam in checked if fam in DEEPSEEK_POOLS and fam not in closed]
+            if pools:
+                order = {"cold": 0, "on line": 1, "hot": 2}
+                seat, fam = min(pools, key=lambda row: order.get(bands.get(row[1]), 3))
+                passed = tuple(f"{other} ({other_fam} "
+                               f"{'closed' if other_fam in closed else bands.get(other_fam) or 'unknown'})"
+                               for other, _, other_fam in checked
+                               if other != seat and other_fam in DEEPSEEK_POOLS)
+                return Rung(quick(seat), seat, fam, passed)
     at = next((i for i, s in enumerate(seats) if agent in (s, quick(s))), None)
     if at is None and own:
-        at = next((i for i, s in enumerate(seats) if family(s)[1] == own), None)
+        at = next((i for i, (_, _, fam) in enumerate(checked) if fam == own), None)
     passed = []
-    for seat in (seats[at + 1:] + seats[:at] if at is not None else seats):
-        found, fam = family(seat)
+    for seat, found, fam in (checked[at + 1:] + checked[:at] if at is not None else checked):
         if fam and fam not in closed:
             return Rung(quick(seat), seat, fam, tuple(passed))
         passed.append(f"{seat} ({f'{fam} closed' if fam else 'family unknown' if found else 'no quick agent file'})")

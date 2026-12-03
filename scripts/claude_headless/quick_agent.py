@@ -16,11 +16,13 @@ Conductor or an OpenCode session. The following differences override the doctrin
    there. Give every command and file an absolute path in the repository your task names.
 3. **You have no OpenCode `ses_…` id and no `cc-…` id of your own.** Claude Code subagents
    cannot start subagents. If helpers are authorized, start each as a quick helper, a top-level
-   session: the helper default is `quick-ds41go-flash` (DeepSeek on Dan's OpenCode Go), then
+   session: helpers use the four DeepSeek pools by room left, chosen at start: `quick-ds41go-flash`
+   (DeepSeek on Dan's OpenCode Go),
    `quick-ds41ollama-flash` (Ollama Cloud Max), `quick-ds41cmdcode-flash` (Command Code GOAT),
-   `quick-ds41opendesign-flash` (Open Design Go Max), then `quick-ds41-flash` on OpenRouter and
-   CAST's remaining outage fallbacks [ap:DDXU5A]. Each step is for an outage or provider refusal
-   only, including a later provider error, on the same socket. This applies to quick helpers and seat helpers
+   `quick-ds41opendesign-flash` (Open Design Go Max). The coldest open posture band wins, with ladder
+   order breaking ties; a closed or wall pool is skipped while another has room. `quick-ds41-flash`
+   on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, including
+   a later provider error, on the same socket. This applies to quick helpers and seat helpers
    in every program, quick job, fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude
    Code on Dan's Max) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
    where no Chinese model may run; a job inspecting a restricted program
