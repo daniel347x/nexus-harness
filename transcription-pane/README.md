@@ -1586,13 +1586,16 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `{action:"cancel", ids | batch}` (entries not yet started), `{action:"resume"}` and `{action:"dismiss", ids}`, and
   answers the `seals` block. The route never runs the seal script itself: one `SealQueue` worker (`seal_queue.py`)
   does, one `oc.sh seal … --via app:… --json` child at a time, two seconds apart, each with a 10-minute
-  process-group deadline. The queue lives in the Library (`app-marks/seal-queue.json`, lock
+  process-group deadline. On Linux, seal and status-scan children die with the pane thread that
+  started them; a deadline or abandoned read kills and reaps only that child's process group.
+  The queue lives in the Library (`app-marks/seal-queue.json`, lock
   `seal-queue.json.lock` under `lock_dir`) and survives a restart: an entry that was running is looked at again ten
   minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
   is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
   again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
-  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and every
-    `universe_idle_scan_minutes`, with `--seal-notes` hourly, keeping the last answer when one fails.
+  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and
+  every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute process-group
+  deadline and `--seal-notes` hourly, keeping the last answer when one fails.
 - **Release uses that same queue and route**, not a release store or another poll. In Programs and the shared Running
   strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
   **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,

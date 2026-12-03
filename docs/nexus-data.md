@@ -155,6 +155,44 @@ systemd without enabling anything. **Dan's word turns it on:** `oc.sh export tim
 - What a program held at a moment: `git log -- programs/…/` and `git show ‹commit›:programs/…/‹file›`.
 - Any Markdown reader (Obsidian, VS Code) opens the folder as it is: the README index links every record.
 
+## Report server: one-time setup
+
+`oc-phone-links.service` is a separate **user** unit, not part of `oc.sh export timer --install`
+or `start_after_reboot.sh`. It serves HTML reports at `/r/‹AP›/` from nexus-data and the older
+phone links from `oc-scratch/opencode-companion/phone-links/`, on loopback port 8505.
+There is no dedicated installer or repository unit template. For the stock checkout, create
+`~/.config/systemd/user/oc-phone-links.service` with the installed unit's contents:
+
+```ini
+[Unit]
+Description=Phone links: static files for Dan's phone (127.0.0.1:8505, behind Tailscale Serve :8505)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/phone_links_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Create the parent directory first if absent. In WSL, as the App user:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now oc-phone-links.service
+```
+
+User lingering is the shared setup step ([ap:MESGYS] row 14). On Windows, after Tailscale
+is connected, add the report mapping with
+`tailscale serve --bg --https=8505 http://127.0.0.1:8505`.
+Keep the actual HTTPS origin in `~/.config/opencode-companion/pane-remote.json`;
+the report address adds `:8505` to that origin. This is separate from the App's port 9911 mapping.
+Check `systemctl --user is-active oc-phone-links`, the local 8505 listener, and
+`tailscale serve status`; open a landed report's `/r/‹AP›/` address on the phone.
+The engine check watches this unit's state, not the HTTPS mapping or a report's contents.
+
 ## Limits
 
 - **As fresh as the daemon's cache.** An agent's write is seen at once; a hand edit in Workflowy only after a

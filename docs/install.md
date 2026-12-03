@@ -183,6 +183,7 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     sudo systemctl start oc-engine
     oc export run
     oc export timer --install
+    oc mem timers --install
     ```
 
     Backup setup includes History's 15-minute capture. For that pair alone
@@ -204,9 +205,21 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     and starts nothing. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
-    word. **Check:** `oc backup units`,
-    `oc history status`, `oc archive_schedule --status`, `oc engine status`, `oc export status`, and
-    `systemctl --user list-timers --all`. On a fresh install, a registered
+    word. The separate Manager memory pairs, `oc-mem-ingest` (:13, :28, :43,
+    :58) and `oc-mem-claims` (12:30 UTC), are also installed without enabling
+    them. Check the memory paths and source handles in `config/memory.json`
+    and the user's `~/.config/opencode-companion/memory.json` overlay.
+    The first `oc mem ingest` fills the index; hosted embeddings use the
+    saved OpenCode OpenRouter credential, and the claim writer uses the
+    Claude host. After the first fill, `oc mem timers --on` enables both;
+    `--off` stops both. See [Manager memory](memory.md#the-two-timers).
+    For HTML reports and phone links, also follow the separate
+    [report server setup](nexus-data.md#report-server-one-time-setup);
+    neither the export installer nor the reboot script installs that user unit.
+    **Check:** `oc backup units`, `oc history status`,
+    `oc archive_schedule --status`, `oc engine status`, `oc export status`,
+    `oc mem timers --status`, `systemctl --user list-timers --all` and
+    `systemctl --user is-active oc-phone-links`. On a fresh install, a registered
     timer can be healthy before its first run; check the run result once due
     (`oc backup status` for the backup).
     These backups end on E:. A copy off this machine (another disk, the cloud)
@@ -260,6 +273,6 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     Manager** or resume your existing primary. The Manager Sessions and
     Program Conductor Toolkit are Workflowy outlines: use your existing
     authorized copy, not another local install. **Check:** `oc managers`,
-    then the one-minute check in [ap:813C0E]. For the optional project-specific
+     then the manual quick check in [ap:813C0E]. For the optional project-specific
     local commit hook, see your repository's hook setup. The separate
     dashboard tunnel is an optional local tunnel.
