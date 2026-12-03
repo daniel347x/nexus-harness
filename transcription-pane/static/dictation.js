@@ -1,3 +1,8 @@
+// engine() is the shared microphone/PCM/transcription owner, with no draft or Send.
+// create() below retains the existing recorder view and draft routing for callers
+// not yet on the composer, including the deferred desktop main and start boxes.
+// The following control description is that retained view, not the composer's machine.
+//
 // 🎙 Dictation through this page's own microphone (the phone's /m; m.js mounts it on #m-mic).
 //
 // Since 2026-11-23 Wispr Flow's iPhone keyboard records inside itself, so it hears nothing while it is hidden. Here the
@@ -103,10 +108,240 @@
     return sharedPlayback;
   }
   // @beacon[
+  //   id=opc-pane@dictationEngine,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=The shared microphone engine only: held stream worklet PCM boundaries WAV dead-stream replacement transcription retries and server trace headers. Owns no words pills destinations work list or Send. The composer drives it directly; the deferred desktop recorder delegates to the same engine.,
+  // ]
+  function engine(options = {}) {
+    const doc = options.document || globalThis.document, timers = options.timers || globalThis;
+    const now = options.now || (() => performance.now()), say = options.notice || (() => {});
+    const media = () => options.mediaDevices || globalThis.navigator?.mediaDevices;
+    const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
+    const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
+    const post = options.fetch || ((...args) => fetch(...args)), listeners = [];
+    let mic = null, openingMic = null, closingMic = null, recording = null, playbackHandoff = null;
+    const boundaries = [];
+    const listenOn = (node, type, fn) => {
+      node?.addEventListener?.(type, fn); listeners.push(() => node?.removeEventListener?.(type, fn));
+    };
+    const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
+    function closeMic(m) {
+      if (!m) return;
+      timers.clearTimeout(m.idle);
+      try { m.node && (m.node.port.onmessage = null); } catch (_) {}
+      stopAll(m.stream);
+      try { m.source?.disconnect(); m.node?.disconnect(); m.mute?.disconnect(); } catch (_) {}
+      try { closingMic = Promise.resolve(m.ctx?.close?.()).catch(() => {}); } catch (_) {}
+    }
+    function release() {
+      if (recording || !mic) return;
+      if (boundaries.length) return Promise.all(boundaries.map(b => b.done)).then(release);
+      const m = mic; mic = null; closeMic(m);
+    }
+    function idleLater() {
+      if (!mic || recording) return;
+      timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(release, IDLE_MS);
+    }
+    function deadMic(m) {
+      if (!m) return null;
+      if (m.dead) return m.dead;
+      for (const track of m.stream?.getAudioTracks?.() || []) {
+        if (track.readyState === 'ended') return 'ended';
+        if (track.muted === true) return 'muted';
+      }
+      return null;
+    }
+    function fault(r, why, error) {
+      if (recording !== r || r.finishing) return;
+      if (mic) mic.dead = mic.dead || why;
+      const detail = DEAD_WHY[why] + (error ? '; ' + (error.message || error.name || error) : '');
+      say(why === 'nosound' && !r.sound
+        ? '🎙 isn\'t hearing you: the microphone gave no sound, so nothing was recorded. Tap 🎙 to reconnect.'
+        : '🎙 isn\'t hearing you (' + detail + '): recording stopped. Tap 🎙 to reconnect; what it heard before goes in as usual.', true);
+      options.onStop?.('deaf');
+    }
+    function listen(r) {
+      r.heard = false; timers.clearTimeout(r.silent);
+      r.silent = timers.setTimeout(() => { if (recording === r && !r.paused && !r.heard) fault(r, 'nosound'); }, SILENT_MS);
+    }
+    function watchTracks(m) {
+      for (const track of m.stream?.getAudioTracks?.() || []) {
+        const current = () => mic === m && (m.stream?.getAudioTracks?.() || []).includes(track);
+        track.addEventListener?.('mute', () => {
+          if (!current() || recording?.reconnecting) return;
+          m.dead = 'muted'; if (recording && !recording.paused) void reconnect(recording, 'muted');
+        });
+        track.addEventListener?.('unmute', () => { if (current() && m.dead === 'muted') m.dead = null; });
+        track.addEventListener?.('ended', () => {
+          if (!current() || recording?.reconnecting) return;
+          m.dead = 'ended'; if (recording && !recording.paused) void reconnect(recording, 'ended'); else if (!recording) release();
+        });
+      }
+    }
+    async function reconnect(r, why) {
+      const m = mic;
+      if (!m || recording !== r || r.reconnecting || r.finishing) return;
+      if (r.reconnected) return fault(r, why);
+      r.reconnecting = true; let stream = null;
+      try {
+        if (!media()?.getUserMedia) throw new Error('this browser gives the page no microphone');
+        globalThis.opcReadAloud?.applyAudioRoute?.(true);
+        stream = await media().getUserMedia(AUDIO);
+        if (recording !== r || mic !== m || r.finishing) { stopAll(stream); return; }
+        const source = m.ctx.createMediaStreamSource(stream);
+        try { m.source?.disconnect(); } catch (_) {}
+        stopAll(m.stream); m.stream = stream; m.source = source; m.dead = null;
+        source.connect(m.node); watchTracks(m);
+        r.reconnected = true; r.zeros = 0; listen(r);
+        say('🎙 The microphone had gone silent (' + DEAD_WHY[why] + '); it is reconnected and recording. Say again anything from the last few seconds.', true);
+      } catch (error) {
+        if (stream && m.stream !== stream) stopAll(stream);
+        if (recording === r) fault(r, why, error);
+      } finally { r.reconnecting = false; }
+    }
+    function packet(r, rate) {
+      const chunks = r.chunks, samples = r.samples, live = r.live;
+      r.chunks = []; r.samples = 0; r.live = 0;
+      if (samples / rate < MIN_CHUNK) return null;
+      return { body: wav(chunks, rate), seconds: samples / rate, silent: live < samples / 1000 };
+    }
+    function completeBoundary(boundary) {
+      const at = boundaries.indexOf(boundary); if (at < 0) return;
+      boundaries.splice(at, 1); timers.clearTimeout(boundary.timer);
+      boundary.resolve(packet(boundary.recording, boundary.rate));
+    }
+    function heard(m, data) {
+      if (data && typeof data === 'object' && !(data instanceof Int16Array) && 'rate' in data) { m.rate = data.rate; return; }
+      if (data === 'done') { if (boundaries[0]) completeBoundary(boundaries[0]); return; }
+      const r = boundaries[0]?.recording || recording;
+      if (!r || mic !== m || !(data instanceof Int16Array) || !data.length) return;
+      r.chunks.push(data); r.samples += data.length; r.heard = true;
+      let live = 0, last = -1;
+      for (let i = 0; i < data.length; i++) if (data[i] !== 0) { live++; last = i; }
+      r.live += live;
+      if (last >= 0) { r.zeros = data.length - 1 - last; r.sound = true; r.reconnected = false; }
+      else r.zeros += data.length;
+      if (recording === r && !r.paused && r.zeros >= DEAD_MS / 1000 * m.rate) { m.dead = 'silent'; void reconnect(r, 'silent'); }
+      if (!boundaries.length && r.samples >= (options.maxSeconds || 1200) * m.rate) options.onCut?.();
+    }
+    async function start() {
+      const r = { chunks: [], samples: 0, live: 0, zeros: 0, sound: false, heard: false, reconnected: false, paused: false };
+      recording = r;
+      let m = mic;
+      try {
+        if (!media()?.getUserMedia || !Context || !Worklet) throw new Error('this browser gives the page no microphone recorder');
+        globalThis.opcReadAloud?.close?.(); globalThis.opcReadAloud?.applyAudioRoute?.(true);
+        const retook = m && (deadMic(m) || (m.ctx.state === 'closed' ? 'closed' : null));
+        if (retook) { mic = null; closeMic(m); m = null; }
+        if (m) { timers.clearTimeout(m.idle); m.ctx.resume?.()?.catch?.(() => {}); }
+        else {
+          m = openingMic = { ctx: new Context(), rate: RATE };
+          const resumed = m.ctx.resume?.();
+          const others = [...playbackOwners].filter(prepare => prepare !== preparePlayback).map(prepare => prepare()).filter(Boolean);
+          if (others.length) await Promise.all(others);
+          m.stream = await media().getUserMedia(AUDIO);
+          if (recording !== r) { closeMic(m); globalThis.opcReadAloud?.applyAudioRoute?.(); return; }
+          await resumed; await m.ctx.audioWorklet.addModule(options.workletUrl || '/dictation-worklet.js');
+          m.source = m.ctx.createMediaStreamSource(m.stream);
+          m.node = new Worklet(m.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
+          m.mute = m.ctx.createGain(); m.mute.gain.value = 0;
+          m.node.port.onmessage = event => heard(m, event.data);
+          m.source.connect(m.node); m.node.connect(m.mute); m.mute.connect(m.ctx.destination);
+          watchTracks(m);
+          m.ctx.onstatechange = () => {
+            if (mic === m && recording && !recording.paused && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') options.onStop?.('interrupted');
+          };
+          if (recording !== r) { closeMic(m); return; }
+          mic = m;
+        }
+        if (recording !== r) return;
+        r.awake = options.awake?.();
+        if (!r.paused) { m.node.port.postMessage('resume'); listen(r); }
+      } catch (error) {
+        if (m && m !== mic) closeMic(m);
+        if (recording !== r) return;
+        recording = null; throw error;
+      } finally { if (openingMic === m) openingMic = null; }
+    }
+    function cut() {
+      const r = recording, m = mic;
+      if (!r || !m) return Promise.resolve(null);
+      const boundary = { recording: r, rate: m.rate };
+      boundary.done = new Promise(resolve => { boundary.resolve = resolve; });
+      boundaries.push(boundary);
+      try { m.node.port.postMessage('flush'); } catch (_) { completeBoundary(boundary); }
+      if (boundaries.includes(boundary)) boundary.timer = timers.setTimeout(() => completeBoundary(boundary), 400);
+      return boundary.done;
+    }
+    function pause() {
+      const r = recording; if (!r) return;
+      r.paused = true; timers.clearTimeout(r.silent);
+      try { mic?.node.port.postMessage('pause'); } catch (_) {}
+    }
+    function resume() {
+      const r = recording; if (!r) return;
+      globalThis.opcReadAloud?.close?.(); globalThis.opcReadAloud?.applyAudioRoute?.(true);
+      r.paused = false; r.zeros = 0; r.reconnected = false;
+      try { mic?.node.port.postMessage('resume'); } catch (_) {}
+      listen(r); const why = deadMic(mic); if (why) void reconnect(r, why);
+    }
+    function stop() {
+      const r = recording; recording = null;
+      if (r) { r.finishing = true; timers.clearTimeout(r.silent); try { r.awake?.(); } catch (_) {} }
+      try { mic?.node.port.postMessage('pause'); } catch (_) {}
+      idleLater();
+    }
+    async function transcribe(body, { trace, attempts = 3 } = {}) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          let response;
+          try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav',
+            ...(trace ? { 'X-Dictation-Trace': trace } : {}) }, body: body.body }); }
+          catch (error) { throw Object.assign(new Error('could not reach the pane server (' + (error?.message || 'network') + ')'), { retry: true }); }
+          const reply = await response.json().catch(() => null);
+          if (!response.ok) throw Object.assign(new Error(response.status === 404 ? 'the pane server needs restarting once for 🎙 (its route is new)'
+            : reply?.error || 'the pane server answered ' + response.status), { retry: response.status === 429 || response.status >= 500 });
+          return { ...reply, text: String(reply?.text || '').trim(), doubted: Array.isArray(reply?.doubted) ? reply.doubted : null };
+        } catch (error) {
+          if (!error.retry || attempt + 1 >= attempts) throw error;
+          await new Promise(resolve => timers.setTimeout(resolve, RETRIES[attempt]));
+        }
+      }
+    }
+    function preparePlayback() {
+      if (playbackHandoff) return playbackHandoff;
+      if (!mic && !recording && !openingMic) return null;
+      playbackHandoff = (async () => {
+        await options.beforePlayback?.();
+        stop(); await release(); if (openingMic) closeMic(openingMic); await closingMic;
+      })().finally(() => { playbackHandoff = null; });
+      return playbackHandoff;
+    }
+    playbackOwners.add(preparePlayback);
+    const away = () => {
+      if (recording) Promise.resolve(options.onStop?.('hidden')).then(release);
+      else release();
+    };
+    listenOn(doc, 'visibilitychange', () => { if (doc.hidden) away(); });
+    listenOn(doc?.defaultView || globalThis, 'pagehide', away);
+    listenOn(doc, 'focusin', e => {
+      if (!recording && mic && /^(TEXTAREA|INPUT)$/.test(e.target?.tagName || '') && !options.ownBox?.(e.target)) release();
+    });
+    return { start, cut, pause, resume, stop, transcribe, release, preparePlayback,
+      hasAudio: () => !!recording && !recording.paused && !!mic,
+      hasMic: () => !!mic || !!openingMic,
+      dead: () => deadMic(mic),
+      async destroy() {
+        await preparePlayback(); playbackOwners.delete(preparePlayback);
+        for (const remove of listeners) remove();
+      } };
+  }
+  // @beacon[
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Generated controls retain their idle action label and ElevenLabs Help. The existing wire owner swallows one touch or pen follow-up click at document capture even if layout retargets it; expiry and a new press release that swallow, and keyboard-only clicks remain available. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+  //   comment=Legacy recorder view and ordered delivery retained for the deferred desktop callers. Delegates held microphone worklet PCM health WAV and transcription IO to the shared engine. Existing per-draft finishes follow semantics trace controls and the shared touch-click correction remain until those callers migrate; the composer never calls this draft owner.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -115,13 +350,7 @@
     const pauser = options.pauseButton || null, keyboard = options.keyboardButton || null;
     const draftId = options.draftId || (() => null), ownBox = options.ownBox || (() => false);
     const timers = options.timers || globalThis, now = options.now || (() => performance.now());
-    const post = options.fetch || ((url, init) => fetch(url, init));
-    const media = () => options.mediaDevices || globalThis.navigator?.mediaDevices;
-    const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
-    const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
-    const worklet = options.workletUrl || '/dictation-worklet.js', limit = options.maxSeconds || 1200;
-    let state = 'idle', mic = null, openingMic = null, rec = null, seq = 0, pumping = false, turn = 0;
-    let playbackHandoff = null, closingMic = null;
+    let state = 'idle', rec = null, seq = 0, pumping = false, turn = 0;
     const diagnostics = [];
     let traceSeq = 0, tracedTo = 0;  // rows numbered as written; the last one already sent to the server with a chunk
     // Passive evidence only: no text/audio/key capture, storage, IO, timers or effect on dispatch.
@@ -161,6 +390,11 @@
     const finishLabel = options.finishLabel || 'Finish and send';
     const listenOn = (node, type, fn, capture) => { node?.addEventListener?.(type, fn, capture); listeners.push(() => node?.removeEventListener?.(type, fn, capture)); };
     const settled = () => Promise.all([...records].map(r => r.done));
+    const capture = engine({ ...options,
+      onStop: why => { if (why === 'deaf') deafened = true; return finish(false, why); },
+      onCut: () => void cut(),
+      beforePlayback: () => rec ? finish(false, 'playback') : null,
+    });
 
     function paint() {
       button.dataset.state = state;
@@ -203,7 +437,7 @@
       toBox(r, 'pause');
       await cut();
       if (rec !== r || state !== 'recording') return;
-      try { mic?.node.port.postMessage('pause'); } catch (_) {}
+      capture.pause();
       timers.clearInterval(r.ticker); timers.clearTimeout(r.silent); r.heard = true;
       state = 'paused'; paint();
     }
@@ -212,133 +446,21 @@
     function resume() {
       const r = rec; if (!r || state !== 'paused') return;
       toBox(r, 'resume');  // paused, nothing is in flight: every word from here on belongs to the pill in the box
-      globalThis.opcReadAloud?.close?.();
-      globalThis.opcReadAloud?.applyAudioRoute?.(true);
-      try { mic?.node.port.postMessage('resume'); } catch (_) {}
+      capture.resume();
       r.started = now(); r.zeros = 0; r.reconnected = false; state = 'recording'; paint();
       r.ticker = timers.setInterval(paint, 500);
-      listen(r);
-      const dead = deadMic(mic); if (dead) void reconnect(r, dead);
-    }
-    // No samples at all within SILENT_MS of a start or resume: the page's audio is not running.
-    function listen(r) {
-      r.heard = false; timers.clearTimeout(r.silent);
-      r.silent = timers.setTimeout(() => { if (rec === r && state === 'recording' && !r.heard) deaf(r, 'nosound'); }, SILENT_MS);
     }
 
     // ---- The held microphone
-    function closeMic(m) {
-      timers.clearTimeout(m.idle);
-      try { m.node && (m.node.port.onmessage = null); } catch (_) {}
-      for (const track of m.stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} }
-      try { m.source?.disconnect(); m.node?.disconnect(); m.mute?.disconnect(); } catch (_) {}
-      try { closingMic = Promise.resolve(m.ctx?.close?.()).catch(() => {}); } catch (_) {}
-    }
-    function releaseMic() { const m = mic; if (!m || rec) return; mic = null; closeMic(m); }
+    function releaseMic() { capture.release(); }
     // @beacon[
     //   id=opc-pane@dictationPreparePlayback,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Read Aloud handoff: finish and flush any current recording without sending then release all held capture tracks and await context closure. Concurrent playback calls share one handoff. A permission request already in flight is cancelled by recording identity and its late stream is stopped by start. Transcription Refine and detached Send drains keep running on their captured drafts.,
+    //   comment=The deferred recorder's Read Aloud handoff delegates to the shared microphone engine. Its beforePlayback hook finishes without Send before that engine releases the stream and context; text and finish drains stay with their original drafts.,
     // ]
     function preparePlayback() {
-      if (playbackHandoff) return playbackHandoff;
-      if (!mic && !rec && !openingMic) return null;
-      playbackHandoff = (async () => {
-        if (rec) await finish(false, 'playback');
-        releaseMic();
-        if (openingMic) closeMic(openingMic);
-        await closingMic;
-      })().finally(() => { playbackHandoff = null; });
-      return playbackHandoff;
-    }
-    // Several scopes may mount recorders. Read Aloud releases all of them through the one module delegate.
-    playbackOwners.add(preparePlayback);
-    function idleLater() { if (!mic || rec) return; timers.clearTimeout(mic.idle); mic.idle = timers.setTimeout(releaseMic, IDLE_MS); }
-    const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
-    const current = (m, track) => (m.stream?.getAudioTracks?.() || []).includes(track);
-    // Why the held stream is dead (its own track's word, or the zero check's), or null: a healthy stream, however quiet.
-    function deadMic(m) {
-      if (!m) return null;
-      if (m.dead) return m.dead;
-      for (const track of m.stream?.getAudioTracks?.() || []) {
-        if (track.readyState === 'ended') return 'ended';
-        if (track.muted === true) return 'muted';
-      }
-      return null;
-    }
-    // The track's own signs. Muted (iOS gave the microphone to another app) or ended: while recording it is replaced at once;
-    // otherwise it is marked, and the next start or resume replaces it inside its own tap. Unmuted by itself, it is live again.
-    // A reconnect's own request may mute the old track (WebKit): that one is no longer current and is ignored.
-    function watchTracks(m) {
-      for (const track of m.stream?.getAudioTracks?.() || []) {
-        track.addEventListener?.('mute', () => {
-          if (mic !== m || !current(m, track) || rec?.reconnecting) return;
-          m.dead = 'muted'; if (rec && state === 'recording') void reconnect(rec, 'muted');
-        });
-        track.addEventListener?.('unmute', () => { if (mic === m && current(m, track) && m.dead === 'muted') m.dead = null; });
-        track.addEventListener?.('ended', () => {
-          if (mic !== m || !current(m, track) || rec?.reconnecting) return;
-          m.dead = 'ended'; if (rec && state === 'recording') void reconnect(rec, 'ended'); else if (!rec) releaseMic();
-        });
-      }
-    }
-    // A dead stream while recording, replaced at once: a new getUserMedia stream into the same capture node and audio context,
-    // so the recording (and its chunk) carries on. Only ever a dead one (see the top). Dead again before any sound came, or
-    // refused: deaf.
-    async function reconnect(r, why) {
-      const m = mic;
-      if (!m || rec !== r || r.reconnecting || r.finishing) return;
-      if (r.reconnected) return deaf(r, why);  // the new stream is no better: never record silence unknowingly
-      r.reconnecting = true;
-      let stream = null;
-      try {
-        if (!media()?.getUserMedia) throw new Error('this browser gives the page no microphone');
-        globalThis.opcReadAloud?.applyAudioRoute?.(true);
-        stream = await media().getUserMedia(AUDIO);
-        if (rec !== r || mic !== m || r.finishing) {
-          stopAll(stream);
-          if (!mic && !rec) globalThis.opcReadAloud?.applyAudioRoute?.();
-          return;
-        }
-        const source = m.ctx.createMediaStreamSource(stream);
-        try { m.source?.disconnect(); } catch (_) {}
-        stopAll(m.stream);
-        m.stream = stream; m.source = source; m.dead = null;
-        source.connect(m.node); watchTracks(m);
-        r.reconnected = true; r.zeros = 0; listen(r);
-        say('🎙 The microphone had gone silent (' + DEAD_WHY[why] + '); it is reconnected and recording. Say again anything from the last few seconds.', true);
-      } catch (error) {
-        if (stream && m.stream !== stream) stopAll(stream);
-        if (rec === r) deaf(r, why, error);
-      } finally { r.reconnecting = false; }
-    }
-    // The microphone is not hearing Dan and could not be brought back: the recording stops (its chunks so far still land, in
-    // order), the microphone is let go, and the next tap on 🎙 opens a new one inside that tap.
-    function deaf(r, why, error) {
-      if (rec !== r || r.finishing) return;
-      if (mic) mic.dead = mic.dead || why;
-      deafened = true;
-      const detail = DEAD_WHY[why] + (error ? '; ' + (error.message || error.name || error) : '');
-      say(why === 'nosound' && !r.sound
-        ? '🎙 isn\'t hearing you: the microphone gave no sound, so nothing was recorded. Tap 🎙 to reconnect.'
-        : '🎙 isn\'t hearing you (' + detail + '): recording stopped. Tap 🎙 to reconnect; what it heard before goes in as usual.', true);
-      void finish(false, 'deaf');
-    }
-    function heard(m, data) {
-      if (data && typeof data === 'object' && !(data instanceof Int16Array) && 'rate' in data) { m.rate = data.rate; return; }
-      if (data === 'done') { const done = m.flushed; m.flushed = null; done?.(); return; }
-      const r = rec;
-      if (!r || mic !== m || !(data instanceof Int16Array) || !data.length) return;
-      r.chunks.push(data); r.samples += data.length; r.heard = true;
-      // Exact digital zeros: how many end what came in. A live microphone's noise floor never gives DEAD_MS of them.
-      let live = 0, last = -1;
-      for (let i = 0; i < data.length; i++) if (data[i] !== 0) { live++; last = i; }
-      r.live += live;
-      if (last >= 0) { r.zeros = data.length - 1 - last; r.sound = true; r.reconnected = false; }
-      else r.zeros += data.length;
-      if (state === 'recording' && r.zeros >= DEAD_MS / 1000 * m.rate) { m.dead = 'silent'; void reconnect(r, 'silent'); }
-      if (r.samples >= limit * m.rate) void cut();  // a very long chunk ends by itself; the recording goes on
+      return capture.preparePlayback();
     }
 
     async function start() {
@@ -351,52 +473,21 @@
       }
       deafened = false; state = 'starting'; paint();
       // seen: the box the recorder last heard of (its start, follow, a split); toBox acts only on a box it never heard of.
-      const r = { id: target, seen: target, turn: ++turn, chunks: [], samples: 0, started: now(), outcomes: [], heard: false, live: 0, zeros: 0, sound: false };
+      const r = { id: target, seen: target, turn: ++turn, started: now(), outcomes: [] };
       r.done = new Promise(done => { r.resolve = done; }); records.add(r);
       rec = r;
       trace(r, 'recording started');
       try { options.began?.(r.id); } catch (_) {}  // m.js: the draft this recording targets is not empty for a sweep
-      let m = mic, retook = null;
+      const retook = capture.dead();
       try {
-        if (!media()?.getUserMedia || !Context || !Worklet) throw new Error('this browser gives the page no microphone recorder');
-        // Playback can leave a playback-only session. Switch before getUserMedia or AudioContext creation, not after.
-        globalThis.opcReadAloud?.close?.();
-        globalThis.opcReadAloud?.applyAudioRoute?.(true);
-        // A held stream known dead (its track muted or ended, or found so by the zero check) is not reused: a new one is
-        // opened inside this tap. A healthy one is reused as it is, never re-taken (see the top).
-        retook = m && (deadMic(m) || (m.ctx.state === 'closed' ? 'closed' : null));
-        if (retook) { mic = null; closeMic(m); m = null; }
-        if (m) { timers.clearTimeout(m.idle); m.ctx.resume?.()?.catch?.(() => {}); }  // inside the tap, as iOS wants
-        else {
-          m = openingMic = { ctx: new Context(), rate: RATE };  // inside the tap: iOS starts audio only from a user gesture
-          const resumed = m.ctx.resume?.();
-          const others = [...playbackOwners].filter(prepare => prepare !== preparePlayback).map(prepare => prepare()).filter(Boolean);
-          if (others.length) await Promise.all(others);
-          m.stream = await media().getUserMedia(AUDIO);
-          if (rec !== r) { closeMic(m); globalThis.opcReadAloud?.applyAudioRoute?.(); return; }
-          await resumed;
-          await m.ctx.audioWorklet.addModule(worklet);
-          m.source = m.ctx.createMediaStreamSource(m.stream);
-          m.node = new Worklet(m.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
-          m.mute = m.ctx.createGain(); m.mute.gain.value = 0;  // pulled by the destination, heard by nobody
-          m.node.port.onmessage = event => heard(m, event.data);
-          m.source.connect(m.node); m.node.connect(m.mute); m.mute.connect(m.ctx.destination);
-          watchTracks(m);
-          m.ctx.onstatechange = () => { if (mic === m && rec && state === 'recording' && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') void finish(false, 'interrupted'); };
-          if (rec !== r) { closeMic(m); return; }  // cancelled while the permission prompt was up
-          mic = m;
-        }
+        await capture.start();
         if (rec !== r) return;
-        m.node.port.postMessage('resume');
-        r.awake = options.awake ? options.awake() : null;
         r.started = now(); state = 'recording'; paint();
         r.ticker = timers.setInterval(paint, 500);
-        listen(r);
         say((retook ? '🎙 A new microphone stream (the held one was dead: ' + DEAD_WHY[retook] + '). ' : '🎙 ') +
           'Recording: ⏎ beside the box sends each chunk and keeps recording; ⏸ above pauses, then the button beside the box ' +
           (sendDraft ? 'runs ' + finishLabel : 'finishes and structures the draft without sending') + '.', false);
       } catch (error) {
-        if (m && m !== mic) closeMic(m);
         if (rec !== r) return;  // cancelled meanwhile
         rec = null; state = 'idle'; paint();
         records.delete(r); r.resolve();
@@ -406,28 +497,20 @@
           ? '🎙 The microphone was not allowed. Allow it for this site in Chrome, then tap 🎙 again.'
           : name === 'NotFoundError' ? '🎙 No microphone was found.'
           : '🎙 Could not start recording: ' + (error?.message || name || 'unknown error'), true);
-      } finally { if (openingMic === m) openingMic = null; }
+      }
     }
 
     // One chunk: everything heard since the last cut (or the start), up to the worklet's flush, where the next chunk
     // begins with no gap. The timer starts again at the tap.
     function cut() {
-      const r = rec, m = mic;
-      if (!r || !m) return;
+      const r = rec;
+      if (!r) return;
       if (r.cutting) return r.cutting;
       r.started = now(); paint();
       r.cutting = (async () => {
-        await new Promise(done => {
-          m.flushed = done;
-          try { m.node.port.postMessage('flush'); } catch (_) { done(); }
-          timers.setTimeout(done, 400);
-        });
-        const chunks = r.chunks, samples = r.samples, live = r.live;
-        r.chunks = []; r.samples = 0; r.live = 0;
-        if (samples / m.rate < MIN_CHUNK) return;  // a tap with (almost) nothing said
-        // silent: (almost) every sample an exact zero, a dead stream's chunk, so an empty answer can say why.
-        const item = { seq: ++seq, id: r.id, recording: r, body: wav(chunks, m.rate), seconds: samples / m.rate, state: 'sending', tries: 0,
-          silent: live < samples / 1000 };
+        const packet = await capture.cut();
+        if (!packet) return;
+        const item = { seq: ++seq, id: r.id, recording: r, ...packet, state: 'sending', tries: 0 };
         queue.push(item); paint();
         void transcribe(item);
       })().finally(() => { r.cutting = null; });
@@ -437,16 +520,8 @@
     async function transcribe(item) {
       item.state = 'sending'; item.sentAt = now(); paint();
       try {
-        let response;
         const traced = traceHeader(item);
-        try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav', ...(traced ? { 'X-Dictation-Trace': traced } : {}) }, body: item.body }); }
-        catch (error) { throw Object.assign(new Error('could not reach the pane server (' + (error?.message || 'network') + ')'), { retry: true }); }
-        const reply = await response.json().catch(() => null);
-        if (!response.ok) {
-          if (response.status === 404) throw new Error('the pane server needs restarting once for 🎙 (its route is new)');
-          throw Object.assign(new Error(reply?.error || ('the pane server answered ' + response.status)),
-            { retry: response.status >= 500 || response.status === 429 });
-        }
+        const reply = await capture.transcribe(item, { trace: traced, attempts: 1 });
         item.text = String(reply?.text || '').trim(); item.state = 'ready'; item.saved = reply?.saved || null;
         trace(item.recording, 'chunk transcribed', { chunk: item.seq, words: words(item.text) });
         item.doubted = Array.isArray(reply?.doubted) ? reply.doubted : null;  // the words ElevenLabs doubted, for Refine
@@ -503,7 +578,7 @@
       if (rec) { paint(); return; }
       if (queue.some(item => item.state === 'failed')) { state = 'failed'; paint(); return; }
       if (finishes.some(f => queue.some(item => item.recording === f.recording))) { state = 'finishing'; paint(); return; }
-      state = 'idle'; paint(); idleLater();
+      state = 'idle'; paint();
     }
     // Each finish completes when none of ITS recording's chunks is on its way any more (a failed one waits for its ↻
     // retry): the send (or the plain finish's options.finished) then runs on its own draft, even while a younger
@@ -565,8 +640,7 @@
         await cut();  // the last chunk, as the others; an in-flight ⏎ flush is shared, not bypassed
         if (rec === r) rec = null;
         timers.clearInterval(r.ticker); timers.clearTimeout(r.silent);
-        try { mic?.node.port.postMessage('pause'); } catch (_) {}
-        try { r.awake?.(); } catch (_) {}
+        capture.stop();
         finishes.push({ send, recording: r });
         if (send) try { options.pending?.(r.id, true); } catch (_) {}  // m.js: ✕ Cancel send while the last chunks come in
         const reason = { hidden: ' (the page went to the background)', ended: ' (the microphone stopped)',
@@ -669,7 +743,7 @@
       if (state === 'idle' || state === 'finishing') return void start();
       if (state === 'recording') return void pause();
       if (state === 'paused') return resume();
-      if (state === 'starting') { const r = rec; rec = null; if (r) { records.delete(r); r.resolve(); state = 'idle'; paint(); release(r); } return; }
+      if (state === 'starting') { const r = rec; rec = null; capture.stop(); if (r) { records.delete(r); r.resolve(); state = 'idle'; paint(); release(r); } return; }
       if (state === 'failed') {
         const failed = queue.filter(item => item.state === 'failed');
         if (!long) { for (const item of failed) { item.tries = 0; void transcribe(item); } settle(); return; }
@@ -742,16 +816,9 @@
       }, true);
       listenOn(doc, 'keydown', event => { if (event.key === 'Escape') setMenu(false); });
     }
-    const away = () => { if (rec) void finish(false, 'hidden').then(releaseMic); else releaseMic(); };
-    listenOn(doc, 'visibilitychange', () => { if (doc.hidden) away(); });
-    listenOn(doc?.defaultView || globalThis, 'pagehide', away);
-    listenOn(doc, 'focusin', event => {
-      const node = event.target;
-      if (!rec && mic && node && /^(TEXTAREA|INPUT)$/.test(node.tagName || '') && !ownBox(node)) releaseMic();
-    });
     paint();
     return { state: () => state, act: actTop, beside: actBottom, cut, finish, cancelSend, preparePlayback, settled, follow,
-      async destroy() { await preparePlayback(); await settled(); playbackOwners.delete(preparePlayback); for (const remove of listeners) remove(); },
+      async destroy() { await preparePlayback(); await settled(); await capture.destroy(); for (const remove of listeners) remove(); },
       sending: () => finishes.some(f => f.send),
       // The draft the live recording writes into (null with none), and whether a finished one on `id` will still send.
       target: () => rec?.id ?? null,
@@ -763,5 +830,5 @@
       pending: () => queue.length, held: () => queue.filter(i => i.state === 'failed') };
   }
 
-  globalThis.opcDictation = { create, wav, preparePlayback: prepareAllPlayback };
+  globalThis.opcDictation = { create, engine, wav, preparePlayback: prepareAllPlayback };
 })();

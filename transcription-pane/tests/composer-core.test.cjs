@@ -133,6 +133,25 @@ test('real Refine passage: After --- ignores fenced break lines and keeps bounda
   assert.equal(r.s.pills.p1.text, 'keep\n\n---\n\nClean.\n\n');
 });
 
+test('RA&S carries the real selection through its queued Refine and sends the whole pill', () => {
+  const r = rig(), text = 'prefix\n\nrough words\n\nsuffix', from = text.indexOf('rough');
+  r.type('p1', text);
+  r.act({ type: 'send', pill: 'p1', refineFirst: true, selectionStart: from, selectionEnd: from + 11, afterBreak: true });
+  assert.equal(r.s.pills.p1.work[0].passage, 'rough words');
+  r.done('p1', 'Clean words.');
+  assert.equal(r.s.pills.p1.text, 'prefix\n\nClean words.\n\nsuffix');
+  assert.equal(r.s.pills.p1.phase, 'sending');
+});
+
+test('RA&S After --- uses the real break passage before its one Send', () => {
+  const r = rig(); r.type('p1', 'keep this\n\n---\n\nrough words\n');
+  r.act({ type: 'send', pill: 'p1', refineFirst: true, afterBreak: true });
+  assert.equal(r.s.pills.p1.work[0].passage, 'rough words');
+  r.done('p1', 'Clean words.');
+  assert.equal(r.s.pills.p1.text, 'keep this\n\n---\n\nClean words.\n');
+  assert.equal(r.s.pills.p1.phase, 'sending');
+});
+
 test('real structure plan/apply runs at Finish, with one Undo and no background pass', () => {
   const r = rig(), text = 'one two three four';
   r.type('p1', text); r.act({ type: 'record' }); r.act({ type: 'finish', send: false });

@@ -201,7 +201,8 @@
     // with the same id to whichever Manager happens to be selected after a reload.
     if (!p.sendId) p.to = clone(opts.to === undefined ? target(s, p.box) : opts.to);
     p.phase = 'waiting'; p.note = '';
-    if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', afterBreak: !!opts.afterBreak });
+    if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued',
+      selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd, afterBreak: !!opts.afterBreak });
     enqueue(ctx, p, { kind: 'send', stage: 'queued', ...(opts.parts?.length ? { parts: opts.parts } : {}) });
     if (kind.closes) { if (s.stack.includes(p.box)) closeBoxNow(ctx, p.box, true); }
     else if (s.shown[p.box] === id) showFresh(ctx, p.box);
@@ -351,7 +352,8 @@
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
         if (FROZEN.has(p.phase)) return no('This pill is already ' + p.phase + '.');
         if (front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, 'Send');
-        const why = sendPill(ctx, p.id, { to: e.to, refineFirst: !!e.refineFirst, afterBreak: !!e.afterBreak });
+        const why = sendPill(ctx, p.id, { to: e.to, refineFirst: !!e.refineFirst, afterBreak: !!e.afterBreak,
+          selectionStart: e.selectionStart, selectionEnd: e.selectionEnd });
         if (why) return no(why);
         break;
       }

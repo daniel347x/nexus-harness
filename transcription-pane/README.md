@@ -6462,6 +6462,10 @@ The shared composer's pure reducer is `static/composer-core.js`. Its targeted No
 `composer-core.test.cjs` (ordering, ownership, real passage/structure application, snapshots and the bin)
 and `composer-walkthroughs.test.cjs` (the twelve accepted tap sequences). These checks use inert IO;
 they do not establish either transport adapter's at-most-once delivery or physical iPhone behavior.
+`composer-shell.test.cjs` checks the one-snapshot shell, tab ownership and acknowledgement boundary.
+`dictation-engine.test.cjs` checks the extracted `opcDictation.engine`, including the shell's real
+audio-to-work-list path. The existing recorder view delegates to that same engine; its deferred
+desktop callers keep their current controls and delivery behavior.
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
