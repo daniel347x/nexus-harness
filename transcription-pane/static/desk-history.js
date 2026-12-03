@@ -24,7 +24,7 @@ const opcDeskHistory = (() => {
   const STATES = [['active', 'Active'], ['answered', 'Answered'], ['confirmed', 'Confirmed'], ['overruled', 'Overruled'], ['wiped', 'Wiped']];
   const LEVELS = {1: 'Dan\'s own words', 2: 'the Manager\'s Anchor Points', 3: 'program records', 4: 'claims', 5: 'Desk rulings', 6: 'Dan\'s Anchor Docks'};
   const EVIDENCE = [['any', 'Any evidence'], ['l1', 'Rests on Dan\'s own words (L1)'], ['lower', 'Quoted words below L1 only'], ['none', 'No quoted words']];
-  const FILTERS = {since: '24h', outcomes: [], state: '', program: '', evidence: 'any', text: ''};
+  const FILTERS = {since: '6h', outcomes: [], state: '', program: '', evidence: 'any', text: ''};
 
   // ---- time: the server's clock (servedAt) ages what the phone shows, as in Boom
   const known = ms => typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
@@ -48,7 +48,7 @@ const opcDeskHistory = (() => {
     if (days < 7) return at.toLocaleDateString([], {weekday: 'short'}) + ' ' + time;
     return at.toLocaleDateString([], {month: 'short', day: 'numeric'}) + ' ' + time;
   }
-  const spanOf = since => (WINDOWS.find(w => w[0] === since) || WINDOWS[2])[2];
+  const spanOf = since => (WINDOWS.find(w => w[0] === since) || WINDOWS[1])[2];
   const written = r => millis(r?.written?.at);
   const programOf = r => (typeof r?.item?.program === 'string' && r.item.program) || 'none';
   const usable = data => !!data && data.schemaVersion === SCHEMA && data.ok === true && Array.isArray(data.rulings);
@@ -139,14 +139,14 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Desk view's DOM-free model: filters kept on this device, one ordered reading slot per window or exact ruling id, and the existing last-good/error handling. shown() uses a window's own or narrowest wider reading, cut by written.at; One never borrows a window and shows only its selected id. reveal(id) clears incompatible filters, selects One and asks only that id, answering id/good/found. Different ids have independent slots, so a late reply never changes the selected ruling.,
+  //   comment=The Desk view's DOM-free model: six hours initially, non-window filters kept on this device, and one ordered reading slot per window or exact ruling id with last-good/error handling. shown(since) uses that window's own or narrowest wider reading, cut by written.at, without changing filters or reading; this also gives a cheap snapshot count before Week/All. One never borrows a window. reveal(id) clears incompatible filters and asks only that id; different ids have independent slots.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}, storage = null} = {}) {
     const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots, id: ''};
     try {
       const kept = JSON.parse(storage?.getItem?.(STORE_KEY) || 'null');
       if (kept && typeof kept === 'object') {
-        if (WINDOWS.some(w => w[0] === kept.since && w[0] !== 'one')) filters.since = kept.since;
+        // A saved Week or All is not the next opening's window; only the other filters are kept.
         if (Array.isArray(kept.outcomes)) filters.outcomes = kept.outcomes.filter(o => OUTCOMES.some(x => x[0] === o));
         for (const k of ['state', 'program', 'text']) if (typeof kept[k] === 'string') filters[k] = kept[k];
         if (EVIDENCE.some(e => e[0] === kept.evidence)) filters.evidence = kept.evidence;
@@ -182,14 +182,14 @@ const opcDeskHistory = (() => {
     }
     const now = () => clock() + state.offset;
     // The payload to show for the selected window: its own, else the narrowest wider window's, cut to this span.
-    function shown() {
-      const at = WINDOWS.findIndex(w => w[0] === filters.since), own = slot(filters.since);
-      if (filters.since === 'one') return {slot: own, source: own.payload ? own : null,
+    function shown(since = filters.since) {
+      const at = WINDOWS.findIndex(w => w[0] === since), own = slot(since);
+      if (since === 'one') return {slot: own, source: own.payload ? own : null,
         rulings: (own.payload?.rulings || []).filter(r => rulingId(r?.id) === state.id)};
       let source = own.payload ? own : null;
       for (let i = at + 1; !source && i < WINDOWS.length; i++) { if (WINDOWS[i][0] === 'one') continue; const s = slots.get(WINDOWS[i][0]); if (s?.payload) source = s; }
       if (!source) return {slot: own, source: null, rulings: []};
-      const span = spanOf(filters.since), cut = now() - span;
+      const span = spanOf(since), cut = now() - span;
       const rulings = source.payload.rulings.filter(r => r && typeof r === 'object' && (span === Infinity || (written(r) ?? 0) >= cut));
       return {slot: own, source, rulings};
     }
@@ -233,7 +233,7 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the host-neutral read-only Desk sheet with its existing cards, filters, evidence, Copy and handle opener. Hour/6 h/Day/Week/All are joined by One with a DR id field and Open button. reveal(id) shows only that ruling through createModel.reveal, preserving the highlight, exact-card placement and latest-tap ownership; absent rulings get one plain line. A normal show clears the target and leaves One for the default window. Returns show/hide/reveal/refresh/model/element/isShown.,
+  //   comment=Mounts the host-neutral read-only Desk sheet with its existing cards, evidence, Copy and handle opener. Normal show always starts on six hours, keeping non-window filters; links and the manual One field read only their exact ruling. Only Week and All ask one confirmation before loading, with a count from an already-held reading when available and no preliminary history load. The highlight, exact-card placement, latest-tap ownership and plain missing line remain. Optional confirm is the native confirmation seam for hosts and tests.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -512,7 +512,16 @@ const opcDeskHistory = (() => {
       const kind = target.dataset.deskAct, f = model.filters;
       if (kind === 'refresh') return void model.load({refresh: true});
       if (kind === 'close') return void closer?.();
-      if (kind === 'since') return void model.set({since: target.dataset.since});
+      if (kind === 'since') {
+        const since = target.dataset.since;
+        if (since === '7d' || since === 'all') {
+          const held = model.shown(since), label = since === 'all' ? 'all Desk decisions' : 'the last week of Desk decisions';
+          const count = held.source ? ' The last reading has ' + held.rulings.length + ' ruling' + (held.rulings.length === 1 ? '' : 's') + ' in this window.' : '';
+          const confirm = options.confirm || (message => win.confirm(message));
+          if (!confirm('Load ' + label + '?' + count + ' This may take a little while to load.')) return;
+        }
+        return void model.set({since});
+      }
       if (kind === 'outcome') {
         const o = target.dataset.outcome, list = f.outcomes.includes(o) ? f.outcomes.filter(x => x !== o) : [...f.outcomes, o];
         return void model.set({outcomes: list});
@@ -532,10 +541,11 @@ const opcDeskHistory = (() => {
     });
     root.addEventListener('input', event => { if (event.target?.dataset?.deskFilter === 'text') model.set({text: event.target.value}); });
     function show() {
-      ui.revealSeq++; ui.target = null;  // a normal open: the held filters, no link mark
-      ui.shown = true; paint();
+      ui.revealSeq++; ui.target = null;  // a normal open: six hours, held non-window filters, no link mark
+      ui.shown = true;
       if (!ui.timer) ui.timer = win.setInterval(tick, TICK_MS);
-      if (model.filters.since === 'one') return model.set({since: FILTERS.since});
+      if (model.filters.since !== FILTERS.since) return model.set({since: FILTERS.since});
+      paint();
       return model.load();
     }
     function hide() { ui.shown = false; ui.revealSeq++; ui.target = null; if (ui.timer) { win.clearInterval(ui.timer); ui.timer = 0; } }

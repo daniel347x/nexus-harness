@@ -4647,15 +4647,17 @@ Read-only: nothing in it changes a ruling.
   receives the complete stamped ruling record, not the compact display; source Copy remains the exact message.
   Older stamped pass-ups and the Desk's older batch notices use the same compact display, reading their titles from
   the existing history endpoint. Inbox messages are not compacted.
-- **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; Day at first). **One** has a
+- **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; six hours on every normal opening). **One** has a
   `DR-YYYYMMDD-NNN` field and **Open** for reading an individual ruling by hand. Then the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
   every outcome; **Decided** is the Desk's own call as the Manager, needing no words of Dan's, and **To the Manager** is its
   pass-up, with its recommendation, which Dan sees either way), and under
   **More** (open on the desktop, folded on a phone) the state (active, answered, confirmed, overruled, wiped), the
   program, the evidence (*rests on Dan's own words (L1)*, *quoted words below L1 only*, *no quoted words*) and words in
-  the question, ruling or notes; **Clear filters**. The filters are kept in this browser. A narrower window shows at
-  once from a wider reading already held, cut to its span, while its own reading is asked.
+  the question, ruling or notes; **Clear filters**. Non-window filters are kept in this browser. A narrower window shows at
+  once from a wider reading already held, cut to its span, while its own reading is asked. **Week** and **All** alone ask one
+  confirmation before reading. If this sheet already holds that window or a wider reading, it gives that snapshot's count;
+  otherwise it confirms without a count, rather than load the history just to count it. No other choice asks.
 - **A card:** the outcome and (when not active) state badges, the id and its age, the title, **📄 [ap:…]** (the program,
   opened in View), who asked and which Desk ruled, then the level line: the stamp **L5 · a proxy ruling · Not Dan**, then
   one badge per level the ruling rests on with its count (green **L1 · Dan's own words**, L2 the Manager's Anchor Points,

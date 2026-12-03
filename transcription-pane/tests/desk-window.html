@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>Six hours and exactly one Week or All confirmation</title>
+<link rel="stylesheet" href="/transcription-pane/static/desk-history.css">
+<style>body{margin:0;background:#151922;color:#eee}#host{height:800px;width:390px}</style>
+<div id="host"></div><pre id="results">running…</pre>
+<script src="/transcription-pane/static/desk-history.js"></script>
+<script>
+(async () => {
+  const checks = [], requests = [], confirmations = [];
+  const check = (name, passed) => { checks.push({name, passed: !!passed}); if (!passed) throw Error(name); };
+  const sleep = () => new Promise(resolve => setTimeout(resolve, 0));
+  try {
+    const fixture = await (await fetch('fixtures/desk/history.json')).json(), now = 1800000000000;
+    const root = document.getElementById('host'), storage = {getItem: () => JSON.stringify({since: 'all'}), setItem() {}};
+    let accept = false;
+    const desk = opcDeskHistory.mount(root, {storage, clock: () => now,
+      confirm: message => { confirmations.push(message); return accept; },
+      transport: async body => { requests.push(body); return {status: 200, data: fixture}; }});
+    const choose = since => root.querySelector('[data-since="' + since + '"]').click();
+    await desk.show();
+    check('a normal opening ignores saved All and requests six hours', requests.length === 1 && requests[0].since === '6h');
+    choose('7d'); await sleep();
+    check('Week asks once before any load; cancel keeps six hours', confirmations.length === 1 && requests.length === 1 && desk.model.filters.since === '6h');
+    check('a cold Week confirmation does not pretend to know its count', !/last reading/.test(confirmations[0]));
+    accept = true; choose('all'); await sleep();
+    check('All asks once, then reads only after acceptance', confirmations.length === 2 && requests.length === 2 && requests[1].since === 'all');
+    choose('6h'); await sleep(); const before = confirmations.length;
+    choose('1h'); await sleep(); choose('24h'); await sleep(); choose('one'); await sleep();
+    check('Hour, six hours, Day and One add no confirmations', confirmations.length === before);
+    choose('7d'); await sleep();
+    check('a held wider reading provides a labelled snapshot count', confirmations.length === before + 1 &&
+      /The last reading has 6 rulings in this window/.test(confirmations.at(-1)));
+    desk.hide(); await desk.show();
+    check('reopening after Week returns to six hours without a confirmation', desk.model.filters.since === '6h' && requests.at(-1).since === '6h' && confirmations.length === before + 1);
+    await desk.reveal(fixture.rulings[0].id);
+    check('a ruling link still selects One without a confirmation', desk.model.filters.since === 'one' && requests.at(-1).id === fixture.rulings[0].id && confirmations.length === before + 1);
+    desk.hide();
+  } catch (error) { checks.push({name: String(error.stack || error), passed: false}); }
+  const result = {passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks, requests, confirmations};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>
