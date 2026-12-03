@@ -45,6 +45,7 @@
               raw.includes('and this is the second dictated chunk')?'This is the second dictated chunk.':'This is the first dictated chunk.';
             return json({choices:[{finish_reason:'stop',message:{content:text}}]});
           }
+          if(String(url)==='/api/note-writer')return json({schemaVersion:1,text:'<<<NOTE-BLOCK>>>\\n### Fixture topic\\nThe topic being answered.'});
           if(String(url).startsWith('/api/item-stars/note-context'))return json({schemaVersion:1,
             history:'[USER]\\nEarlier context.',item:'ASSISTANT\\nThe exact turn being answered.',after:'',historyBytes:29,historyBoundaries:[]});
           throw Error('No live transport permitted: '+url);
@@ -59,13 +60,18 @@
       w.opcReply.configure({sheet,host:{target:()=>null,focus:()=>{}},notify:(text)=>f.notes.push(text)});
       const q = selector => d.querySelector('.opc-note-editor ' + selector);
       const samples = () => { const pcm = new w.Int16Array(16000); pcm.fill(7); w.testAudio.port.onmessage({data:pcm}); };
-      for (const kind of ['item','call','session','view','reply']) {
+      for (const kind of ['item','call','session','view','recent','reply','pill']) {
         const label = device + ' · ' + kind, key = 'item:claude:11111111-1111-4111-8111-111111111111@m:fixture-' + kind;
-        const context = kind === 'view' ? {view:{title:'Saved view',renders:[]}} : kind === 'session' ? {session:'session:claude:fixture'} : {item:key,...(kind==='call'?{call:true}:{})};
-        const args = {key:kind==='session'?'session:claude:fixture':kind==='view'?'saved-view:fixture':key,context,text:'',
+        const isView = kind === 'view' || kind === 'recent', isReply = kind === 'reply' || kind === 'pill';
+        const context = isView ? {view:{title:kind==='recent'?'Recent root':'Saved view',renders:[]}} : kind === 'session' ? {session:'session:claude:fixture'} : {item:key,...(kind==='call'?{call:true}:{})};
+        const args = {key:kind==='session'?'session:claude:fixture':isView?kind+':fixture':key,context,text:'',
           save:async text=>{f.writes.push(text);return {text};}};
-        const open = () => kind === 'reply' ? w.opcReply.open({star:{key},who:'assistant',text:'The exact turn being answered.'}) : w.opcNoteEditor.open(args);
+        const open = () => isReply ? w.opcReply.open({star:{key},who:'assistant',text:'The exact turn being answered.'}) : w.opcNoteEditor.open(args);
         check(label + ' opens its existing editor',open());
+        if (kind==='pill') {
+          q('.opc-note-save').click();
+          await until(()=>q('.opc-reply-pill') && q('.opc-note-save').textContent.startsWith('Send'),label+' has a topic pill');
+        }
         const layer = d.querySelector('.opc-note-editor');
         check(label + ' has one shared microphone control pair',layer.querySelectorAll('.opc-dictation-mic').length===1&&layer.querySelectorAll('.opc-dictation-chunk').length===1);
         const fits = node => { const r=node.getBoundingClientRect(); return r.width>=40 && r.height>=34 &&
@@ -84,10 +90,10 @@
         f.hold=true;f.audio.push('and this is the second dictated chunk');
         samples();q('.opc-dictation-mic').click();
         await until(()=>f.releases.length,label+' held second chunk');
-        q(kind==='reply'?'.opc-reply-close':'.opc-note-close').click();
+        q(isReply?'.opc-reply-close':'.opc-note-close').click();
         check(label + ' closes without changing the ordinary chat box',!d.querySelector('.opc-note-editor')&&d.getElementById('ordinary').value==='A quick normal chat message.');
         check(label + ' reopens its owned words while audio arrives',open()&&q('textarea').value==='This is the first dictated chunk.'&&
-          (kind==='reply'||d.querySelector('.opc-note-editor')===layer));
+          (isReply||d.querySelector('.opc-note-editor')===layer));
         f.hold=false;for(const done of f.releases.splice(0))done();
         await until(()=>q('textarea')?.value.includes('This is the second dictated chunk.'),label+' second Refine');
         await until(()=>q('textarea')?.value.startsWith('# Dictated notes'),label+' final structure');
@@ -95,7 +101,7 @@
         check(label + ' plain Finish never saves or sends',f.writes.length===0);
         check(label + ' controls fit the visible frame',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
           [...d.querySelectorAll('.opc-note-editor .opc-dictation-controls button:not([hidden])')].filter(b=>b.getClientRects().length).every(b=>b.getBoundingClientRect().right<=w.innerWidth+1));
-        q(kind==='reply'?'.opc-reply-close':'.opc-note-close').click();
+        q(isReply?'.opc-reply-close':'.opc-note-close').click();
         await sleep(20);
       }
       check(device + ' has no module errors',f.errors.length===0);

@@ -106,7 +106,7 @@
   //   id=opc-pane@opcDictation.create,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
+   //   comment=Shared microphone owner with ordered chunks and per-target detached finishes. Generated controls retain their visible idle action label and identify ElevenLabs in the existing title and live Help; icon-only host buttons keep their face. A live recording follows the box (follow): the chunk so far lands where it was said and the part before finishes there as a plain Finish; the box is re-read at every chunk boundary too (toBox: ▶ ⏎ ⏸ finish), so a lost box event never sends the next words out of view. Each chunk POST carries the recorder's own trace (traceHeader: ids, states, phases, no words) for the server to keep beside the recording. Finish captures the host's opaque binding and uses its existing action only after applied chunks; failures downgrade to plain Finish. sendingOn(id) names a draft whose finish will still send. All mounted scopes share the playback handoff. Settled and destroy release listeners only after owned chunks and the final structure action finish. Existing pause resume retries focus and diagnostics remain.,
   // ]
   function create(options) {
     const doc = options.document || globalThis.document;
@@ -172,7 +172,7 @@
       const seconds = rec ? (now() - rec.started) / 1000 : 0, out = waiting ? ' · ' + waiting + ' on the way' : '';
       if (deafened && state === 'idle') button.dataset.deaf = 'true'; else delete button.dataset.deaf;
       const [face, label] = {
-        idle: ['🎙', deafened ? '🎙 isn\'t hearing you: tap to reconnect (a new microphone)' : 'Dictate: tap to record with this page\'s microphone'],
+        idle: ['🎙', deafened ? '🎙 isn\'t hearing you: tap to reconnect (a new microphone)' : 'Record with ElevenLabs using this page\'s microphone. Wispr\'s keyboard is separate. The chunk button appears once recording starts.'],
         starting: ['🎙', 'Opening the microphone…'],
         recording: ['⏸', 'Recording ' + clock(seconds) + out + ': tap to pause (the chunk so far goes now); ⏎ beside the box sends this chunk and keeps recording'],
         paused: ['▶', 'Paused' + out + ': tap to resume recording; the button beside the box ' +
@@ -180,7 +180,8 @@
         finishing: ['…', 'Finishing: the last chunks are coming in' + out + (finishes.find(f => f.recording === subject)?.send ? ', then Send' : '') + '. Tap to start the next turn\'s recording meanwhile'],
         failed: ['↻', 'A chunk\'s words did not come back; it is kept: tap to try again, press and hold to discard it'],
       }[state];
-      button.textContent = face; button.title = label; button.setAttribute('aria-label', label);
+      button.textContent = face + (state === 'idle' && button.dataset.idleLabel ? ' ' + button.dataset.idleLabel : '');
+      button.title = label; button.setAttribute('aria-label', label);
       button.setAttribute('aria-pressed', String(state === 'recording'));
       // Beside the box, one button by the state: ⌨ unless a recording is on; ⏎ while recording (its face also shows the time
       // since the last chunk); 📤 while paused.

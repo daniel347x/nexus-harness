@@ -17,6 +17,7 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
+    const [dictation,dictationFlow,noteCSS,flowCSS]=await Promise.all(['dictation.js','dictation-flow.js','note-editor.css','dictation-flow.css'].map(read));
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, draftsJS, editRecords, historyHTML, model, viewer, historyCSS, order, marksJs, itemStars, marked, purify, markdown]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', 'marks.js', 'item-stars.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const historyJS=model+'\n'+viewer;
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -69,9 +70,9 @@
     const notify="postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*')";
     if(!app.includes(notify))throw new Error('notifySessions changed: update this fixture');
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineSettings + '\n' + contextService,refineView,ocJournal,draftsJS,editRecords,conversationReader,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineSettings + '\n' + contextService,refineView,ocJournal,draftsJS,editRecords,conversationReader,dictation,dictationFlow,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState,adoptLaunchedManager};wire();initializeTargetState();'])+'</body>');
-    const viewerMarkup=owner=>historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+historyCSS+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+    const viewerMarkup=owner=>historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+historyCSS+noteCSS+flowCSS+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock(owner),shared,preview,marked,purify,markdown,marksJs,itemStars,order,conversationReader,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
 
     // The sessions page on its own has no editor around it: nothing wires the box, and nothing shows it.
@@ -87,6 +88,13 @@
     const toggle=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),shown=pane=>toggle(pane).getAttribute('aria-pressed')==='true';
     const panes=async want=>{for(const [pane,on] of Object.entries(want))if(shown(pane)!==on)toggle(pane).click();await frames();};
     const seen=node=>!!node.getClientRects().length,rect=node=>node.getBoundingClientRect();
+    const recordControl=(name,doc,root)=>{
+      const mic=root.querySelector('.opc-dictation-mic'),r=mic?.getBoundingClientRect(),win=doc.defaultView;
+      record(name+': the shared Record label names ElevenLabs and stays visible, unwrapped and reachable',
+        !!r&&mic.textContent==='🎙 Record'&&mic.title.includes('ElevenLabs')&&r.left>=0&&r.right<=win.innerWidth+1&&
+        r.top>=0&&r.bottom<=win.innerHeight+1&&mic.scrollWidth<=mic.clientWidth+1&&
+        mic.contains(doc.elementFromPoint(r.left+r.width/2,r.top+r.height/2))&&root.querySelector('.opc-dictation-chunk').hidden);
+    };
     const [plus,arrow,slot,bar,topbar,viewport]=['history-new-manager','history-new-sub','history-new-slot','history-activity','history-topbar','history-viewport'].map(he);
     const programsRow=he('claude-new-manager-row'),box=he('claude-new-box'),status=he('claude-new-status'),newForm=he('claude-new-manager-form'),subForm=he('claude-new-sub-form');
     const point=node=>{const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),c=rect(node);return {x:a.left+b.left+c.left+c.width/2,y:a.top+b.top+c.top+c.height/2};};
@@ -97,6 +105,10 @@
     const opened=form=>seen(form)&&slot.contains(form)&&seen(slot);
 
     await panes({tool:false,sidebar:false,view:false,stars:false});
+    recordControl('Desktop main draft',d,d.getElementById('desktop-dictation'));
+    frame.style.width='1000px';await frames(4);
+    recordControl('Desktop main draft at reduced width',d,d.getElementById('desktop-dictation'));
+    frame.style.width='1400px';await frames(4);
     await until(()=>state.inventory?.some(r=>r.uuid===newest.uuid),'the session list');
     await api.browse(state.inventory.find(r=>r.uuid===newest.uuid));await until(()=>he('history-events').children.length>=60,'the conversation');
     await until(()=>editor.state.claudeTarget?.uuid===newest.uuid,'the Send target');await frames();
@@ -139,6 +151,7 @@
 
     // ＋ with Programs hidden: the real box, the same section.
     await press(plus);await until(()=>opened(newForm)&&he('claude-new-name').value,'the box');
+    recordControl('Desktop New Manager extra words',hd,newForm);
     const thinking=d.getElementById('think-select');
     const expectWarning=(color)=>['manager','sub'].every(which=>{
       const btn=part=>he('claude-new-'+which+'-'+part);
@@ -164,6 +177,7 @@
 
     // ↳ with Programs hidden.
     await press(arrow);await until(()=>opened(subForm)&&he('claude-new-sub-text').value,'the sub-session box');
+    recordControl('Desktop sub-session extra words',hd,subForm);
     record('↳ with Programs hidden names the newest Manager’s next letter, from the list it cannot see',he('claude-new-sub-title').textContent==='Sub-session 247-a of Manager-Session-247'&&he('claude-new-sub-text').value.startsWith('Sub-session 247-a.'));
     record('↳ offers New Manager’s own choices, moved into its box',he('claude-new-sub-choices-slot').contains(he('manager-new-choices'))&&seen(he('claude-new-effort')));
     await shot('sub-session-box');

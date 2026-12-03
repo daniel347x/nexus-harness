@@ -28,7 +28,7 @@
   //   id=opc-pane@dictationFlowCreate,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount the one ordered chunk adapter on an existing text owner: append and persist each chunk then call that scope's ordinary Refine with its exact region and Scribe doubt. Every finish drains into the existing structure lane before the host's optional finish action. Controls and playback share opcDictation; no second Refine job or unsent-words store.,
+   //   comment=Mount the one ordered chunk adapter on an existing text owner: append and persist each chunk then call that scope's ordinary Refine with its exact region and Scribe doubt. Generated controls visibly name the idle Record action in every scope; the existing recorder owns its face and live Help. Every finish drains into the existing structure lane before the host's optional finish action. Controls and playback share opcDictation; no second Refine job or unsent-words store.,
   // ]
   function create(o) {
     const timers = o.timers || globalThis, say = o.notice || (() => {}), chunks = new Map();
@@ -41,7 +41,8 @@
       const button = (text, cls) => {
         const b = doc.createElement('button'); b.type = 'button'; b.className = 'opc-note-button ' + cls; b.textContent = text; return b;
       };
-      const mic = button('🎙', 'opc-dictation-mic'), chunk = button('⏎', 'opc-dictation-chunk');
+      const mic = button('🎙 Record', 'opc-dictation-mic'), chunk = button('⏎', 'opc-dictation-chunk');
+      mic.dataset.idleLabel = 'Record';
       const menu = doc.createElement('span'); menu.className = 'opc-dictation-menu'; menu.hidden = true;
       const send = button(o.finishLabel || 'Finish and send', 'opc-dictation-send');
       const finish = button('Finish', 'opc-dictation-finish'), cancel = button('Cancel', 'opc-dictation-cancel');

@@ -64,7 +64,7 @@
         if(u.pathname.startsWith('/api/marks/')||u.pathname==='/api/view/roots')return json({error:'not configured'},404);
         throw new Error('No real network permitted: '+url);
       };
-      const frame=document.createElement('iframe');frame.style.width=device==='phone'?'390px':'1200px';frame.style.height='820px';
+      const frame=document.createElement('iframe');frame.style.width=device==='phone'?'375px':'1200px';frame.style.height='820px';
       document.getElementById('hosts').append(frame);
       const bootstrap=`
         window.fx=parent.fixtures.${device};window.fetch=(...args)=>fx.fetch(...args);
@@ -128,6 +128,11 @@
         Q('.boom-question-cast-note').textContent.includes('reopening a stored answer or a running boom never changes them'));
       check(device+': the outer host uses the standard text box and shared microphone on both devices',
         box.classList.contains('opc-note-text')&&!!Q('.opc-dictation-mic')&&Q('.opc-note-where').textContent.includes('[ap:ABC123]'));
+      const mic=Q('.opc-dictation-mic'),mr=mic.getBoundingClientRect();
+      check(device+': the shared Record label names ElevenLabs and is visible, unwrapped and reachable',
+        mic.textContent==='🎙 Record'&&mic.title.includes('ElevenLabs')&&mr.left>=0&&mr.right<=w.innerWidth+1&&
+        mr.top>=0&&mr.bottom<=w.innerHeight+1&&mic.scrollWidth<=mic.clientWidth+1&&
+        mic.contains(d.elementFromPoint(mr.left+mr.width/2,mr.top+mr.height/2))&&Q('.opc-dictation-chunk').hidden);
       box.value='Before.\n\nraw question\n\nAfter.';box.dispatchEvent(new w.Event('input'));box.setSelectionRange(9,21);
       Q('.boom-question-refine').click();await until(()=>f.provider.length&&Q('.boom-question-refine').textContent==='Refine','question Refine');
       check(device+': Refine uses this program’s terms and the shared selection pipeline, not Manager context',
@@ -192,7 +197,7 @@
   }catch(error){checks.push({name:error.stack||String(error),passed:false});}
   const diagnostics=[...document.querySelectorAll('#hosts > iframe')].map(frame=>({
     errors:frame.contentWindow.errors,status:frame.contentDocument.querySelector('.boom-question .opc-note-status')?.textContent,
-    fixture:fixtures[frame.style.width==='390px'?'phone':'desktop']?.requests,
+    fixture:fixtures[frame.style.width==='375px'?'phone':'desktop']?.requests,
   }));
   const failed=checks.filter(item=>!item.passed).length;
   document.getElementById('results').textContent=JSON.stringify({checks,failed,passed:checks.length-failed,diagnostics},null,2);

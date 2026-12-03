@@ -1,5 +1,6 @@
 .opc-dictation-controls { display: inline-flex; position: relative; align-items: center; gap: 6px; flex: 0 0 auto; }
 .opc-dictation-controls button { min-width: 44px; min-height: 44px; touch-action: manipulation; }
+.opc-dictation-mic { white-space: nowrap; }
 .opc-dictation-mic[data-state="recording"], .opc-dictation-chunk[data-state="recording"] { border-color: #e76868; color: #ffaaaa; }
 .opc-dictation-mic[data-state="paused"], .opc-dictation-mic[data-state="finishing"] { border-color: #d6a550; color: #ffce80; }
 .opc-dictation-mic[data-deaf], .opc-dictation-mic[data-state="failed"] { outline: 2px solid #e76868; }

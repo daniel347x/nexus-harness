@@ -2976,8 +2976,10 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 **🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
 window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
 words, and Boom's question box share `static/dictation-flow.js` over the existing `opcDictation.create` recorder.
-Tap **🎙** to start, **⏎** to submit a chunk while recording continues, and **⏸** to submit and pause; **▶** resumes.
-While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
+The shared control says **🎙 Record** while idle (the phone main box keeps its large 🎙). In Reply it is the leftmost
+button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap **🎙 Record** to
+start; the second button then appears: **⏎** submits a chunk while recording continues. **⏸** submits and pauses;
+**▶** resumes. While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
 its ordinary Refine cleans only that chunk with the earlier words as context. Scribe's doubted words use one shared
 block in `refine-core.js`, from `refine-defaults.js`; manual typed and Wispr requests carry no such block.
 The existing `opcStructure` lane structures the whole settled draft at Finish, as well as during idle gaps.
@@ -6436,9 +6438,10 @@ The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
 production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
-recording, chunk, pause and Finish controls at phone and short viewport sizes, before and after Close/reopen.
-It checks viewport containment, clipping ancestors and hit-test reachability, with invented chat, audio and
-provider replies. This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
+recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,
+before and after Close/reopen. It checks the visible Record label and live Help, second-button states, viewport
+containment, clipping ancestors and hit-test reachability, with invented chat, audio and provider replies. Its held-state
+screenshots stay outside Git. This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
 The browser runner's `--suite elevenlabs-refine-scopes` exercises real note and Reply modules at desktop and phone
 widths with inert audio/provider replies: all note contexts, Close/reopen during delayed transcription, chunk Refine,
 final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow` and `boom-questions`

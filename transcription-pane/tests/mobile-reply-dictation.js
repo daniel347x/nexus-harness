@@ -145,9 +145,9 @@ async function mobileReplyDictationFixture() {
         check(prefix+' keeps both recording controls visible and reachable',
           observe(prefix+' · recording microphone','.opc-reply .opc-dictation-mic') && observe(prefix+' · chunk','.opc-reply .opc-dictation-chunk'));
         check(prefix+' shows the chunk action while recording',!side.hidden && side.textContent==='⏎');
-        if (width===428 && attempt==='first open') await screenshot('recording');
         const box = document.querySelector('.opc-reply textarea'), before = box.value.length, pcm = new Int16Array(16000);
         pcm.fill(7); worklet.port.onmessage({data:pcm});
+        if (width===428 && attempt==='first open') await screenshot('recording');
         await tap(document.querySelector('.opc-reply .opc-dictation-chunk'));
         await until(()=>box.value.length>before && box.value.endsWith('A dictated reply chunk.'),'The ordinary Reply chunk Refine');
         check(prefix+' keeps its text box writable',!box.readOnly);
@@ -162,6 +162,23 @@ async function mobileReplyDictationFixture() {
       }
     }
     check('Synthetic audio reaches the actual per-chunk Refine path',chunks===8 && calls>=8);
+    for (const width of [428,375]) {
+      await size(width,748);
+      for (const [openerId,formId,closeId] of [
+        ['m-new','m-new-form','m-new-close'],['m-new-sub','m-sub-form','m-sub-close']]) {
+        await tap(document.getElementById('m-chat-more'));
+        await tap(document.getElementById(openerId));
+        const form = document.getElementById(formId);
+        await until(()=>!form.hidden,formId+' opens');
+        const mic = form.querySelector('.opc-dictation-mic');
+        mic.scrollIntoView({block:'nearest'}); await sleep(80);
+        check(width+' px · '+formId+' shares the visible Record label without wrapping or clipping',
+          mic.textContent==='🎙 Record' && mic.title.includes('ElevenLabs') && measure(mic).visible &&
+          measure(mic).reachable && mic.scrollWidth<=mic.clientWidth+1 &&
+          form.querySelector('.opc-dictation-chunk').hidden);
+        await tap(document.getElementById(closeId));
+      }
+    }
     check('No Send, launch, mark or note write was attempted',requests.every(r=>r.method==='GET' ||
       r.path==='/api/dictation' || r.path==='/api/v1/chat/completions' || r.path==='/api/pane-activity'));
     check('The actual phone initialization and Reply actions have no JavaScript errors',errors.length===0);
