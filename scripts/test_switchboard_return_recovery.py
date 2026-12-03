@@ -6,15 +6,17 @@ The fake native backend deliberately survives that caller restart.
 from __future__ import annotations
 
 import copy
+import contextlib
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 import conductor_bookkeeping as B
 from engine.door import Door, Native
-from engine.store import Store
+from engine.store import Store, patience
 from engine.switchboard import Switchboard, actions, commitments, digest, return_actions, return_lanes, watches
 from seat_turn import TurnEnd
 import test_engine_switchboard as base
@@ -811,3 +813,267 @@ def test_p4chk_12a_incomplete_u1_receipt_keeps_missing_bookkeeping_owned(lab, mo
     assert len(runtime.started) == 2
     assert runtime.events.count("start main") == runtime.events.count("start second") == 1
     assert lab.row(row["id"])["receipt"]["operation_receipt"]["outcome"] == "completed"
+
+
+# Leg 9: each interleaving uses distinct real SQLite connections and deterministic events, never sleeps.
+
+def race_watch_writers(lab, monkeypatch, writer_a, writer_b, install_pause):
+    ready, attempted, finished_b = threading.Event(), threading.Event(), threading.Event()
+    errors, results, trace = [], {}, []
+    with patience(1.0):
+        other = Store.open()
+    board_b = Switchboard(other, Seats(Door(other, {"claude": lab.adapter})), Meta(), world=lab.sb.world)
+    original_write = other.write
+    observed = {"paused": False}
+
+    def pause():
+        if threading.current_thread().name != "custody-A" or observed["paused"]:
+            return
+        observed["paused"] = True
+        # If A owns the existing write transaction, B must wait for A to commit. Otherwise force the witnessed
+        # stale-read schedule: B commits before A resumes. Inspecting this test connection prevents a deliberate
+        # deadlock; both writers still run on real connections and all outcome assertions are unchanged.
+        observed["inside_transaction"] = lab.store._tx is not None
+        trace.append("A read")
+        ready.set()
+        assert attempted.wait(3), "B never attempted its real transaction."
+        if not observed["inside_transaction"]:
+            assert finished_b.wait(5), "B did not complete outside A's transaction."
+
+    @contextlib.contextmanager
+    def announced_write(module):
+        trace.append("B attempted")
+        attempted.set()
+        with original_write(module) as tx:
+            yield tx
+
+    def run_a():
+        try:
+            results["A"] = writer_a(lab.store, lab.sb)
+            trace.append("A finished")
+        except BaseException as error:
+            errors.append(error)
+
+    def run_b():
+        try:
+            assert ready.wait(3), "A never reached its controlled read."
+            results["B"] = writer_b(other, board_b)
+            trace.append("B finished")
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished_b.set()
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(other, "write", announced_write)
+            m.setattr(return_lanes, "BOARD", lambda store: lab.sb if store is lab.store else board_b)
+            install_pause(m, pause)
+            a = threading.Thread(target=run_a, name="custody-A", daemon=True)
+            b = threading.Thread(target=run_b, name="custody-B", daemon=True)
+            b.start()
+            a.start()
+            a.join(8)
+            b.join(8)
+            assert not a.is_alive() and not b.is_alive(), "A controlled writer did not finish."
+            assert not errors, f"The interleaving failed before its outcome assertion: {errors!r}"
+            assert observed["paused"] and attempted.is_set()
+    finally:
+        ready.set()
+        finished_b.set()
+        other.close()
+    return results, observed, trace
+
+
+def pause_watch_read(store, *, active=lambda: True):
+    def install(m, pause):
+        read = store.read
+        def controlled(sql, args=()):
+            rows = read(sql, args)
+            if "FROM sb_watches" in sql and active():
+                pause()
+            return rows
+        m.setattr(store, "read", controlled)
+    return install
+
+
+def pause_handled_save(store):
+    def install(m, pause):
+        saving = {"handled": False}
+        save = return_lanes._save_episode
+        def controlled_save(store_, watch, episode, **kw):
+            previous = saving["handled"]
+            saving["handled"] = store_ is store and episode.get("state") == "handled"
+            try:
+                return save(store_, watch, episode, **kw)
+            finally:
+                saving["handled"] = previous
+        m.setattr(return_lanes, "_save_episode", controlled_save)
+        pause_watch_read(store, active=lambda: saving["handled"])(m, pause)
+    return install
+
+
+def paused_return(lab, monkeypatch, state="claimed"):
+    watch = lab.arm()
+    route = lab.event()
+    with monkeypatch.context() as m:
+        if state == "claimed":
+            m.setattr(return_lanes, "_boundary", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        else:
+            m.setattr(return_lanes, "deliver", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            lab.run(route)
+    return watch, route, copy.deepcopy(lab.watch(watch)["episode"])
+
+
+def interleaved_owned_return(lab, monkeypatch):
+    lab.adapter.state = "refused"
+    watch = lab.arm()
+    route_a = lab.event()
+    lab.run(route_a)
+    original = copy.deepcopy(lab.watch(watch)["episode"])
+    lab.arm("operation-B", "input-B", T0 + 80)
+    lab.turn = completed("input-B", "idle-B")
+    lab.event(T0 + 90)
+    route_b = next(row["id"] for row in lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")
+                   if row["id"] != route_a)
+    owner = lab.owner(watch, "return-idle-B")
+    lab.policy = {}
+    lab.adapter.state = "delivered"
+    monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+        route=lambda context: {"route": "owned", "action": owner}))
+    race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: return_actions.run(route_a, store=store, now=T0 + 100, alive=lambda claim: False),
+        lambda store, sb: return_actions.run(route_b, store=store, now=T0 + 101, alive=lambda claim: False),
+        pause_handled_save(lab.store))
+    return watch, route_a, route_b, owner, original
+
+
+def test_p4af_03a_concurrent_route_history_keeps_the_owned_current(lab, monkeypatch):
+    watch, route_a, route_b, owner, original = interleaved_owned_return(lab, monkeypatch)
+    lab.reopen()
+    w = lab.watch(watch)
+    episodes = w.get("return_episodes") or {}
+    assert str(route_b) in episodes, "A's stale save erased B's committed episode."
+    assert w["episode"]["route_action"] == route_b and w["episode"]["state"] == "owned"
+    assert episodes[str(route_b)]["return_id"] == "return-idle-B"
+    assert episodes[str(route_b)]["owner"] == {"action": owner}
+    assert episodes[str(route_b)]["arm_keys"] == ["operation-B:job:main"]
+    assert episodes[str(route_a)]["return_id"] == original["return_id"]
+    assert episodes[str(route_a)]["returned_at"] == original["returned_at"]
+
+
+def test_p4af_03a_concurrent_save_cannot_restore_a_default_wake(lab, monkeypatch):
+    watch, route_a, route_b, owner, original = interleaved_owned_return(lab, monkeypatch)
+    lab.reopen()
+    lab.policy = {"conductor_fork": "off"}
+    before = set(lab.spawns)
+    lab.sb.step(T0 + 150)
+    for route in set(lab.spawns) - before:
+        lab.run(route, now=T0 + 151)
+    assert len(lab.adapter.sent) == 2, "A's action.done bought a default B wake after B was already owned."
+    assert lab.watch(watch)["episode"]["owner"] == {"action": owner}
+    assert len(lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")) == 2
+
+
+def racing_owner_patch(lab, monkeypatch, *, prepare=False):
+    watch, route, original = paused_return(lab, monkeypatch)
+    owner = lab.owner(watch, "return-idle-A")
+    if prepare:
+        writer_a = lambda store, sb: return_lanes._prepare_notice(
+            sb, lab.row(route), watch, COND, P, "The authored notice.", event=lab.row(route)["event"],
+            rule="return:authored")
+    else:
+        writer_a = lambda store, sb: return_lanes._hold(sb, watch, "unknown", "A temporary registry gap.", now=T0 + 80)
+    race_watch_writers(
+        lab, monkeypatch, writer_a,
+        lambda store, sb: return_actions.run(route, store=store, now=T0 + 81, alive=lambda claim: False),
+        pause_watch_read(lab.store))
+    lab.reopen()
+    return watch, route, owner, original
+
+
+def test_p4af_03b_stale_hold_does_not_roll_back_ownership(lab, monkeypatch):
+    watch, route, owner, original = racing_owner_patch(lab, monkeypatch)
+    episode = lab.watch(watch)["episode"]
+    assert episode["state"] == "owned", "A stale hold rolled a committed owned episode back to claimed."
+    assert episode["owner"] == {"action": owner} and episode["return_id"] == original["return_id"]
+    assert episode["returned_at"] == original["returned_at"] and lab.adapter.sent == []
+
+
+def test_p4af_03b_stale_notice_preparation_does_not_roll_back_ownership(lab, monkeypatch):
+    watch, route, owner, original = racing_owner_patch(lab, monkeypatch, prepare=True)
+    episode = lab.watch(watch)["episode"]
+    assert episode["state"] == "owned", "A stale notice save rolled a committed owned episode back to claimed."
+    assert episode["owner"] == {"action": owner} and episode["returned_at"] == original["returned_at"]
+    assert episode["notice"]["rule"] == "return:authored"
+    assert lab.adapter.sent == []
+
+
+def test_p4af_03b_arm_and_delivery_close_keep_the_new_wait(lab, monkeypatch):
+    watch, route, original = paused_return(lab, monkeypatch)
+    def install(m, pause):
+        saved = {"done": False}
+        save = return_lanes._save_episode
+        def controlled_save(*args, **kw):
+            result = save(*args, **kw)
+            if threading.current_thread().name == "custody-A":
+                saved["done"] = True
+            return result
+        m.setattr(return_lanes, "_save_episode", controlled_save)
+        pause_watch_read(lab.store, active=lambda: saved["done"])(m, pause)
+    request = arm_request(operation="operation-B")
+    request["targets"][0]["input_id"] = "input-B"
+    result, _, _ = race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: return_lanes._finish_delivery(store, lab.watch(watch), original, now=T0 + 80),
+        lambda store, sb: sb.returns.arm(request, by=COND, now=T0 + 81),
+        install)
+    lab.reopen()
+    target = result["B"]["watches"][0]
+    assert lab.watch(target)["state"] != "closed", "Delivery closed the row after the new arm had landed on it."
+    assert lab.watch(target)["return_arms"]["operation-B:job:main"]["target"]["input_id"] == "input-B"
+    lab.turn = completed("input-B", "idle-B")
+    lab.run(lab.event(T0 + 100), now=T0 + 102)
+    assert lab.watch(target)["episode"]["return_id"] == "return-idle-B"
+
+
+def test_p4af_03b_concurrent_arms_merge_their_records(lab, monkeypatch):
+    watch = lab.arm()
+    request_b, request_c = arm_request(operation="operation-B"), arm_request(operation="operation-C")
+    request_b["targets"][0]["input_id"], request_c["targets"][0]["input_id"] = "input-B", "input-C"
+    def install(m, pause):
+        open_row = watches.open_row
+        def controlled(store, **kw):
+            result = open_row(store, **kw)
+            if store is lab.store:
+                pause()
+            return result
+        m.setattr(watches, "open_row", controlled)
+    race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: sb.returns.arm(request_b, by=COND, now=T0 + 80),
+        lambda store, sb: sb.returns.arm(request_c, by=COND, now=T0 + 81),
+        install)
+    lab.reopen()
+    assert set(lab.watch(watch)["return_arms"]) == {
+        "operation-A:job:main", "operation-B:job:main", "operation-C:job:main"}, "One arm replaced the other's committed record."
+
+
+def test_p4af_03b_arm_metadata_merge_keeps_a_concurrent_arm(lab, monkeypatch):
+    watch = lab.arm()
+    record = lab.watch(watch)["return_arms"]["operation-A:job:main"]
+    request = arm_request(operation="operation-B")
+    request["targets"][0]["input_id"] = "input-B"
+    race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: sb.returns._merge_arm(record, receipts={"receipt": "receipt-A"}),
+        lambda store, sb: sb.returns.arm(request, by=COND, now=T0 + 81),
+        pause_watch_read(lab.store))
+    lab.reopen()
+    arms = lab.watch(watch)["return_arms"]
+    assert "operation-B:job:main" in arms, "A stale metadata merge erased a newly committed arm."
+    assert arms["operation-A:job:main"]["receipts"] == {"receipt": "receipt-A"}
+
+
