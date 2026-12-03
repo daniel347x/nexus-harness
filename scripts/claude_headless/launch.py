@@ -184,6 +184,7 @@ recorded (``request_env`` in ``launch.json``), and the fork's first call still r
 _CLAUDE_PARENT_ENV_NAMES = (
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_CODE_ENTRYPOINT",
     "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -197,7 +198,7 @@ _CLAUDE_PARENT_ENV_NAMES = (
 """Context of the Claude process that started the host, not of a host-owned conversation.
 
 The host may itself start inside a Claude tool call and retain that environment for days. Passing
-the caller's session ID, PID, messaging capability or effort into every independent child is wrong
+the caller's session ID, PID, child notes directory, messaging capability or effort into every independent child is wrong
 and makes the collector refuse the launch as unknown feature enablement. Strip these exact inherited
 names, do not allowlist them in the feature envelope or drop unknown feature gates indiscriminately.
 An explicit profile value is still applied as configured (and the envelope refuses it as unknown),
@@ -293,7 +294,7 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Copies a Max-only child's environment without the host starter's session context or memory adapter binding and without auth or secure-storage overrides. Records dropped names only; the next child gets its own login and shell identity.,
+#   comment=Copies a Max-only child's environment without the host starter's session identity or child notes directory, memory adapter binding, auth or secure-storage overrides. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -301,7 +302,7 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     Returns ``(sanitized, removed_names)``: the copy to build the child environment from, and the
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. Unknown variables are kept; only the named parent-session context (a Claude or an
-    OpenCode caller's, :data:`_PARENT_SESSION_ENV_NAMES`),
+    OpenCode caller's, including its child notes directory, :data:`_PARENT_SESSION_ENV_NAMES`),
     auth/credential-directory/provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget variables are
     removed. Parent-context removal is inheritance-only: explicit profile values remain configured
     and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults

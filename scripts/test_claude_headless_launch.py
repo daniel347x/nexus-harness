@@ -448,6 +448,7 @@ def test_sanitize_environment_refuses_non_string_entries():
 PARENT_SESSION_ENVIRONMENT = {
     "CLAUDECODE": "1",
     "CLAUDE_CODE_CHILD_SESSION": "parent-child-sentinel",
+    "CLAUDE_CODE_CHILD_NOTES_DIR": "/parent/notes-directory-sentinel",
     "CLAUDE_CODE_ENTRYPOINT": "parent-entrypoint-sentinel",
     "CLAUDE_CODE_EXECPATH": "/parent/runtime-sentinel",
     "CLAUDE_CODE_MESSAGING_SOCKET": "/parent/messaging-sentinel.sock",
@@ -488,6 +489,30 @@ def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_
     for name, value in PARENT_SESSION_ENVIRONMENT.items():
         if name != "CLAUDECODE":  # the ubiquitous '1' is not a unique value sentinel
             assert value not in recorded
+
+
+@pytest.mark.parametrize("mode", ["resume", "fork"])
+def test_old_parent_notes_envelope_is_not_reused_for_a_new_generation(tmp_path, monkeypatch, mode):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    name = "CLAUDE_CODE_CHILD_NOTES_DIR"
+    inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+                 name: PARENT_SESSION_ENVIRONMENT[name]}
+    with monkeypatch.context() as before:
+        before.setattr(launch, "_PARENT_SESSION_ENV_NAMES",
+                       tuple(key for key in launch._PARENT_SESSION_ENV_NAMES if key != name))
+        first = build(old, environ=inherited)
+    assert first["safe"]["collector_envelope"]["eligible"] is False
+    assert first["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == [name]
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    extra = ({"resume": True} if mode == "resume" else
+             {"fork_from": SESSION_ID, "native_uuid": FORK_ID})
+    result = build(new, environ=inherited, snapshot_source=str(old), **extra)
+    assert name not in result["env"]
+    assert name in result["safe"]["removed_env_names"]
+    assert result["safe"]["collector_envelope"]["eligible"] is True
+    for filename in ("prompt.md", "settings.json", "mcp.json"):
+        assert (new / filename).read_bytes() == (old / filename).read_bytes()
 
 
 # The host was started from an OpenCode agent's shell (OpenCode 2.3.0 sets these on it).

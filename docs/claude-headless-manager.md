@@ -1081,6 +1081,7 @@ Native task terminals match **task_id + run_id** so an old notification cannot r
 
 A host started inside a Claude tool call can inherit that caller's session context for its entire
 lifetime. Every fresh launch, resume and fork strips `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`,
+`CLAUDE_CODE_CHILD_NOTES_DIR`,
 `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_MESSAGING_SOCKET`,
 `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_SESSION_ID`,
 `CLAUDE_EFFORT` and `CLAUDE_PID` before computing its envelope. These belong to the parent, not the
