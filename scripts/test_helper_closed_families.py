@@ -2,8 +2,10 @@
 the program's allocator line closes steps down the helpers ladder [ap:UM3CSW] to the next open family and starts there,
 never refused; a program with that family open, and every worker, start exactly as asked. The engine's admission reads
 the same live closed set: a worker on a closed family is refused, a helper steps down, and a recorded line it cannot
-read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer decides nothing)."""
+read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer that line, the status page or
+the program's policy decides nothing)."""
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -392,3 +394,55 @@ def test_inside_a_keeper_pass_a_recorded_line_workflowy_does_not_answer_decides_
     assert reach.first == f"no answer to node read within {DEADLINE:g} s"
     assert checks.run(["admission"], ctx) == ("admission", checks.Check(
         False, f"{PROG}'s allocator line in force could not be read (no reply within 1s)"))
+
+
+NOTE, LINES, BOUND = admission._note, admission._lines, admission.READ_SECONDS   # the real ones, before admit fakes them
+
+
+@pytest.fixture
+def pages(admit, monkeypatch):
+    """admit with admission's own note reader real (the status page, the program's policy: its client and run_bounded's
+    thread, against the synthetic daemon, which now holds the status page) and READ_SECONDS held below the pass's
+    deadline, as 20 s is below the keeper's 25 s."""
+    monkeypatch.setattr(admission, "_note", NOTE)
+    monkeypatch.setattr(admission, "READ_SECONDS", 1.0)
+    admit.notes[oc_posture.QUEUE_PAGE] = "the allocator's status page"
+    return admit
+
+
+def test_inside_a_keeper_pass_a_status_page_workflowy_does_not_answer_decides_nothing(pages):
+    """The status page, the first read, is read under the pass's own deadline, never cut at READ_SECONDS: a Workflowy
+    that does not answer it is the pass's miss (the commitment is matched again next pass, never failed on it). Outside
+    a pass READ_SECONDS, still 20 s, bounds the same read: the silence is doubt, and fails, named."""
+    assert BOUND == 20.0
+    ctx = checks.Ctx(None, None, 0.0, commitment=commitment(agent="quick-ds41ollama-flash"))
+    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: the commitment is decided
+        assert checks.run(["admission"], ctx) == (None, checks.Check(True, OPEN))
+    assert pages.reads == [oc_posture.QUEUE_PAGE, PROG, "[ap:ST]"]             # the status page first, live
+    pages.mode = "hang"                                                       # Workflowy stops answering
+    reach = I.PassDeadline(DEADLINE)
+    with I.pass_deadline(reach):
+        began = time.monotonic()
+        with pytest.raises(I.WorkflowyUnreachable, match="the check admission could not reach Workflowy"):
+            checks.run(["admission"], ctx)
+        took = time.monotonic() - began
+    assert took >= DEADLINE                                                   # never cut at READ_SECONDS
+    assert (reach.first, reach.misses) == (f"no answer to node read within {DEADLINE:g} s", 1)   # the status page's
+    assert checks.run(["admission"], ctx) == ("admission", checks.Check(
+        False, "the allocator's status page could not be read (no reply within 1s)"))
+
+
+def test_inside_a_keeper_pass_the_policy_read_waits_for_the_pass_too(pages):
+    """The program's policy (its lines, where no look decided them) is read by the same reader: inside a pass under the
+    pass's own deadline, its miss; outside one under READ_SECONDS."""
+    pages.notes[PROG] = ROOT + "```yaml\npolicy:\n  hold_lines: 3\n```\n"
+    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: its policy's lines
+        assert LINES(PROG, {}) == (3, [])
+    pages.mode = "hang"
+    reach = I.PassDeadline(DEADLINE)
+    with I.pass_deadline(reach):
+        with pytest.raises(I.WorkflowyUnreachable, match=f"no answer to node read within {DEADLINE:g} s"):
+            LINES(PROG, {})
+    assert reach.first == f"no answer to node read within {DEADLINE:g} s"
+    with pytest.raises(TimeoutError, match="no reply within 1s"):
+        LINES(PROG, {})

@@ -36,7 +36,7 @@ Each leg has its own socket and complete prompt: read the previous Result and cu
 
 ## 2 · Workflowy, the essentials
 
-Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persists. Your tools' own descriptions teach the calls; these are the rules that bite.
+A program's Workflowy records go into Git, so write there what a careful engineer would commit; put process output in files outside Git with their cleanup, and keep the result, path and fingerprint in the note. What belongs where: [ap:LIXS1L]. Your tools' own descriptions teach the calls; these are the rules that bite.
 
 - **Handles:** pass what you have, an AP-ID `[ap:K7M2QF]`, a full UUID, or its 8-hex first segment (`3f3754e2`, the house style and a complete handle). Never resolve one first; never search for a node by its title when you hold its handle.
 - **Every call is `family(verb=…, params={…})`; `params` is a required object.** Unsure of a parameter: `family(verb='describe', params={'detail': 'full', 'of': '‹verb›'})`.

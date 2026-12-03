@@ -3389,7 +3389,7 @@ window.opcHelpContent = {
             '# 1 · a Conductor asks; the inbox receives it as item 7',
             'Conductor -001 of [ap:PROG] writes: 📥7 · Unit 3 needs a second reviewer; may I start one? (from Conductor -001 of [ap:PROG], not Dan; reply with oc.sh steer "[ap:PROG]")',
             '# 2 · the inbox holds it for the batch',
-            'oc.sh inbox_agent hold 7 --text "Unit 3 asks to start a second reviewer." --recommends "a Haiku reviewer"',
+            'oc.sh inbox_agent hold 7 --text-file F --recommends-file R    # F holds: Unit 3 asks to start a second reviewer.  R holds: a Haiku reviewer',
             '# 3 · at 14:27 the keeper sends the batch, once the primary\'s turn has closed',
             'Inbox-001 writes: 📦 Batch B0007 · 1 item · Inbox-001 · 14:27 UTC',
             'B0007.1 · Conductor -001 of [ap:PROG] · 📥7 14:12 · Unit 3 asks to start a second reviewer. Recommends: a Haiku reviewer',
@@ -3470,7 +3470,7 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ib-r-checkin', cat: 'ib-in', name: 'Its own hourly check-in', toc: 'Its check-in', cmd: 'oc.sh inbox_agent finding KEY --text "…"',
+            id: 'ib-r-checkin', cat: 'ib-in', name: 'Its own hourly check-in', toc: 'Its check-in', cmd: 'oc.sh inbox_agent finding KEY --text-file F',
             in: 'While no `#mgr-watch` page is open, the inbox is the [[watch]]: about hourly it checks that every program is alive, and quota.',
             lives: 'Each finding (a program stuck or stalled, a HALT nobody asked about, a quota line crossed) is held for the batch once; a quiet check sends nothing.',
             back: '**The inbox** checks; the batch carries what it finds.',
@@ -3552,7 +3552,7 @@ window.opcHelpContent = {
           },
           {group: 'Anything in doubt: it holds it for the primary', cat: 'ib-batch'},
           {
-            id: 'ib-s-hold', cat: 'ib-batch', name: 'Hold it for the batch', cmd: 'oc.sh inbox_agent hold N --text "…" --recommends "…"',
+            id: 'ib-s-hold', cat: 'ib-batch', name: 'Hold it for the batch', cmd: 'oc.sh inbox_agent hold N --text-file F --recommends-file R',
             in: 'Anything in doubt: a question, a request for a grant or a permission, a HALT the bar does not clearly answer, a handoff asking for a successor, an act only the primary does (a launch, a seal, a restart, a login), the allocator\'s notices.',
             lives: 'One or two lines the primary can answer without opening anything, every handle the sender gave kept, and the sender\'s recommendation when it gave one.',
             back: '**The inbox** writes the summary; the batch carries it.',
@@ -3561,7 +3561,7 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text "…"',
+            id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text-file F',
             in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
             lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire; the engine check.',
             back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',

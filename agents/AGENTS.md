@@ -8,7 +8,7 @@ The Workflowy tools in your tool list (`node`, `anchor`, `glimpse`, `beacon` and
 
 ## Workflowy is the durable blackboard
 
-The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy — the permanent, cross-session record of the work. Chat transcripts die with their sessions; Workflowy persists. Operating principles:
+The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy, the shared record agents hand on. A program's Workflowy records go into Git, so write there what a careful engineer would commit; put process output in files outside Git with their cleanup, and keep the result, path and fingerprint in the note. What belongs where: [ap:LIXS1L]. Operating principles:
 
 - Durable findings, decisions, and deliverables belong in Workflowy as **Anchor Points**, captured under the relevant **Anchor Dock** and cited everywhere by handle: `[ap:XXXXXX]`.
 - **Read by handle:** a prompt or dispatch that names Anchor Points means read them by that handle (`node.read`, or `anchor.point.read` for an Anchor Point with its metadata). **Pass the handle straight in: you never need to resolve it to a UUID first.** Never rely on a prompt's restatement of a document when the handle is available — the handle is the source of truth.
