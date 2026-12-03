@@ -109,7 +109,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
         return 0
 
-    from engine.switchboard import ReturnRuleError, Switchboard, SwitchboardError
+    from conductor_return_rules import ReturnRuleError   # as return_lanes does: engine.switchboard never exported it
+    from engine.switchboard import Switchboard, SwitchboardError
     sb = Switchboard.open()
     by = _caller() or "terminal"
     try:
