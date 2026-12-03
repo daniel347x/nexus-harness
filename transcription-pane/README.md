@@ -6469,6 +6469,8 @@ desktop callers keep their current controls and delivery behavior.
 `composer-view.test.cjs` checks the shared box binding against core state with an inert DOM; it is
 not a browser layout check. Both recorder views use `opcDictation.wireButton` for the existing
 touch/pen follow-up-click correction, mouse/keyboard activation and paused Finish hold.
+`phone-composer-adapter.test.cjs` checks the phone's Refine/structure ports over the real shared
+request engines. This adapter has no Send or loader; it is not a claim of live phone migration.
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.

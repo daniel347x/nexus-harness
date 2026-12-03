@@ -1,0 +1,53 @@
+/* The phone main box's Refine/structure adapter. The page supplies its existing
+ * settings/context/pin/request owners; the composer alone owns words and work.
+ * Deliberately no Send adapter or loader: live Send wiring awaits [ap:FDRTH6].
+ */
+(function (root) {
+  'use strict';
+  const clone = value => value == null ? value : JSON.parse(JSON.stringify(value));
+
+  // @beacon[
+  //   id=opc-pane@createPhoneComposerAdapter,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=The phone main composer's Refine and final-structure job adapter. Refine uses the existing settings context pin and request owners with the shared provider and doubt engine; structure delegates to the existing structureRequest owner before parsing operations. Takes a captured Send destination when present otherwise reads the selected target once. Returns results without writing words storage DOM selection or Send.,
+  // ]
+  function createPhoneComposerAdapter(host, { refine = root.opcRefineCore, structure = root.opcStructure } = {}) {
+    const call = host.call || (options => refine.callWithRetry(options));
+    async function request(context) {
+      const settings = host.resolve(), target = clone(context.to || host.target());
+      const omit = host.noContext(), key = host.key(settings.provider);
+      // These are the same page owners phoneRefine already uses. They are ports,
+      // not replacement context readers or a second target/selection mechanism.
+      const history = omit ? null : await host.context(target, settings, context);
+      const native = target && (target.backend === 'claude' || target.source === 'host');
+      if (!omit && native) await host.validatePin(target, history, context);
+      const doubt = refine.doubtedWords(context.job.passage, context.doubted);
+      const parts = host.parts(settings);
+      const payload = host.refineRequest(context.job.region, history?.text || '', host.boundaries(history), parts, doubt);
+      const result = await call({ provider: settings.provider, model: settings.model, apiKey: key,
+        thinking: settings.thinking, outputTokens: settings.outputTokens, system: payload.system,
+        user: payload.user, anthropicUser: payload.anthropicUser, routerCache: true,
+        cacheKey: omit ? 'no-context' : target?.backend === 'opencode'
+          ? 'opencode:' + target.sessionId : 'claude:' + (target?.executionId || target?.uuid) });
+      if (!omit && native) await host.validatePin(target, history, context);
+      host.completed?.(result, settings, 'refine');
+      return refine.unmarkDoubted(result.text.replace(/\s+$/, ''), doubt, context.job.passage);
+    }
+    async function finalStructure(context) {
+      const target = clone(context.to || host.target());
+      // Preserve structureRequest's existing context policy rather than introducing
+      // a second reader or adding the ordinary Refine's pin gates to structure.
+      const result = await host.structureRequest(context.pill, context.text, undefined, { target });
+      const ops = structure.parseOps(result.text);
+      if (!ops) throw new Error('The structure answer was not a list of edits; words stay.');
+      return ops;
+    }
+    return Object.freeze({
+      refine: request,
+      structure: finalStructure,
+    });
+  }
+  root.opcPhoneComposer = Object.freeze({ create: createPhoneComposerAdapter });
+  if (typeof module === 'object' && module.exports) module.exports = root.opcPhoneComposer;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
