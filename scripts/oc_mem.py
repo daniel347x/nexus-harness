@@ -168,10 +168,10 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates sources and keywords under the ingest lock then debounces changed vectors across every needed level; records fresh settled and deferred pages and advances only this ingest's covered page observations.,
+#   comment=Updates all sources and keywords under the ingest lock then applies immediate L1-L2 and hourly L3-L6 vectors across every needed level; records fresh and deferred pages and advances only covered source observations.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index every change now; select vectors before advancing ingest observations."""
+    """Index every change now; apply vector cadence before recording covered pages."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)

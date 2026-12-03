@@ -19,7 +19,8 @@
     "provider": "openrouter", "model": "perplexity/pplx-embed-v2-context-9b",
     "space": "pplx-ctx-2048", "dimensions": 2048, "context_rows": true,
     "max_request_tokens": 60000, "max_request_pages": 200,
-    "max_page_tokens": 24000, "concurrency": 4, "reembed_interval_minutes": 60
+    "max_page_tokens": 24000, "concurrency": 4,
+    "reembed_interval_minutes": 60
   },
   "seats": {
     "desk": {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6},

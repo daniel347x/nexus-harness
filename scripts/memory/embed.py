@@ -212,10 +212,14 @@ class Page:
 
 
 def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=None, now=None):
-    """Select immediate levels and new L3 pages; debounce only rewritten L3 text."""
+    """Keep L1/L2 immediate; refresh every other document at most once per interval.
+
+    First sight is immediate. An interrupted refresh may resume the same page,
+    but a newer page waits even if the previous attempt never completed.
+    """
     now = int(time.time() * 1000) if now is None else now
     terms, values = ["c.retrievable=1",
-        "(v.chunk_id IS NULL OR (d.level!=3 AND v.page_sha IS NOT NULL AND v.page_sha!=d.page_sha))"], [
+        "(v.chunk_id IS NULL OR (d.level IN (1,2) AND v.page_sha IS NOT NULL AND v.page_sha!=d.page_sha))"], [
         space.name, space.model, space.dimensions * 2]
     for column, selected in (("level", getattr(args, "levels", None)),
                              ("kind", getattr(args, "kinds", None))):
@@ -238,23 +242,23 @@ def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=Non
         state = db.execute("SELECT * FROM embedding_docs WHERE doc_key=? AND space=?",
                            (row["key"], space.name)).fetchone()
         last = state["embedded_ts"] if state else None
-        latest = max(last or 0, (state["refresh_ts"] or 0) if state else 0)
-        if row["level"] != 3:
+        timestamps = [value for value in (
+            last, state["refresh_ts"] if state else None) if value is not None]
+        latest = max(timestamps) if timestamps else None
+        if row["level"] in (1, 2):
             reason = "immediate level"
-        elif last is None:
-            reason = "new document"
-        elif state["refresh_sha"] == row["page_sha"]:
+        elif state and state["refresh_sha"] == row["page_sha"]:
             reason = "resume current page"
-        elif getattr(args, "ingest", False) and state["observed_sha"] == row["page_sha"]:
-            reason = "settled since previous ingest"
+        elif latest is None:
+            reason = "new document"
         elif now - latest >= interval_minutes * 60_000:
             reason = "interval elapsed"
         else:
-            reason = "deferred while changing"
+            reason = "deferred until interval"
         plan = {"key": row["key"], "level": row["level"], "page_sha": row["page_sha"],
                 "pending_chunks": len(wanted), "decision": reason, "embedded_ts": last,
                 "observed_sha": state["observed_sha"] if state else None}
-        if reason == "deferred while changing":
+        if reason == "deferred until interval":
             deferred += len(wanted)
         elif remaining is None or remaining:
             selected = wanted if remaining is None else set(sorted(wanted)[:remaining])
@@ -271,7 +275,7 @@ def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=Non
         plans.append(plan)
     if record is not None:
         record.update(documents=plans, deferred_documents=sum(
-            p["decision"] == "deferred while changing" for p in plans), deferred_chunks=deferred,
+            p["decision"] == "deferred until interval" for p in plans), deferred_chunks=deferred,
             reembed_interval_minutes=interval_minutes)
     return documents
 
@@ -280,10 +284,10 @@ def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=Non
 #   id=opc-memory@observe_documents,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Remembers each covered document's page after an ingest for the next run's settled-page exception; does not embed anything or count a manual embed as an ingest.,
+#   comment=Records covered source pages and adopts legacy vector dates after ingest; observations never bypass the hourly cadence and a manual embed is not an ingest.,
 # ]
 def observe_documents(db, args, *, space=HOSTED):
-    """Advance observations only after source readers and embedding selection finish."""
+    """Record covered pages after ingest without releasing an early settled refresh."""
     levels = getattr(args, "levels", None) or list(range(1, 7))
     db.execute("""INSERT INTO embedding_docs(doc_key,space,embedded_ts,observed_sha)
         SELECT d.key,?,CASE WHEN EXISTS(
@@ -418,7 +422,7 @@ def make_client(cfg, provider=None):
 
 
 def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
-    """Commit page-witnessed vectors and stamp cadence only for fully refreshed pages."""
+    """Commit witnessed vectors and stamp the interval only after a refresh completes."""
     np = numpy_module()
     if model != space.model or matrix.shape != (
             sum(len(page.texts) for page in batch), space.dimensions):
@@ -453,7 +457,7 @@ def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
                             SELECT 1 FROM chunks c LEFT JOIN vec v ON v.chunk_id=c.chunk_id
                             AND v.space=? AND v.model=? AND length(v.v)=?
                             WHERE c.doc_id=d.doc_id AND c.retrievable=1 AND
-                            (v.chunk_id IS NULL OR (d.level!=3 AND v.page_sha IS NOT NULL
+                            (v.chunk_id IS NULL OR (d.level IN (1,2) AND v.page_sha IS NOT NULL
                                                     AND v.page_sha!=d.page_sha))))""",
                     (int(time.time() * 1000), key, space.name, sha, key, sha,
                      space.name, model, space.dimensions * 2))
@@ -508,10 +512,10 @@ def probe(args, cfg) -> dict:
 #   id=opc-memory@embed_pending,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Embeds L1 and L2 and other immediate levels on every run while debouncing rewritten L3 text; skips unchanged contextual page cuts and logs per-document decisions and token estimates with resumable named-space vectors and no local fallback.,
+#   comment=Keeps L1 and L2 immediate and first-seen documents current while limiting L3-L6 refreshes to the configured interval; retains unchanged text vectors and logs per-document choices with resumable named-space vectors and no local fallback.,
 # ]
 def embed_pending(args, cfg) -> dict:
-    """Debounce changed pages, fill fresh ones resumably, or maintain derived caches."""
+    """Apply per-document cadence, resume unfinished pages, or maintain derived caches."""
     started, db, client = time.monotonic(), args.store, None
     record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
               "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
@@ -592,7 +596,7 @@ def embed_pending(args, cfg) -> dict:
                 if not db.execute("""SELECT 1 FROM vec v JOIN chunks c USING(chunk_id)
                     JOIN docs d USING(doc_id) WHERE v.chunk_id=? AND v.space=?
                     AND v.model=? AND length(v.v)=? AND
-                    (d.level=3 OR v.page_sha IS NULL OR v.page_sha=d.page_sha)""",
+                    (d.level NOT IN (1,2) OR v.page_sha IS NULL OR v.page_sha=d.page_sha)""",
                     (cid, space.name, space.model, space.dimensions * 2)).fetchone())
     except Exception as exc:
         record.update(reason="embedding failed: " + failure_name(exc), exit_code=1)

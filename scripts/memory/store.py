@@ -208,10 +208,10 @@ def delete_doc(db, key: str):
 #   id=opc-memory@upsert_doc,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Atomically refreshes changed documents and FTS and owned edges; carries L3 cadence and previous vectors only for byte-identical equally classified chunks while all other changed levels get fresh vectors. Equal content hashes write nothing.,
+#   comment=Atomically refreshes documents and FTS and owned edges; carries cadence and byte-identical equally classified vectors across L3-L6 rewrites while L1 and L2 get fresh vectors. Equal content hashes write nothing.,
 # ]
 def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
-    """Replace source rows immediately, retaining witnessed unchanged-text vectors."""
+    """Replace source rows now; retain unchanged meaning only at the hourly levels."""
     from memory.quote import normalize
     d = dict(doc)
     chunks = [dict(c) for c in chunks]
@@ -235,7 +235,7 @@ def upsert_doc(db, doc: dict, chunks: list[dict], edges=()) -> bool:
                     (old["doc_id"],)):
                 vector = dict(row)
                 vector["page_sha"] = vector["page_sha"] or old["page_sha"]
-                if d["level"] == old["level"] == 3:
+                if d["level"] == old["level"] and d["level"] not in (1, 2):
                     retained[(row["text"], row["class"], row["retrievable"])].append(vector)
                 space = SPACES.get(row["space"])
                 if (space and row["space"] not in seeded and row["model"] == space.model

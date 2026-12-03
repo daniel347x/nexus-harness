@@ -38,38 +38,44 @@ def run(db, cfg, *, ingest=True):
     return result
 
 
-def test_new_l3_document_is_immediate_then_busy_changes_wait_for_interval(db, cfg, clock, client):
-    rewrite(db, "First version.")
+@pytest.mark.parametrize("level", [3, 4, 5, 6])
+def test_new_document_is_immediate_then_busy_changes_wait_for_interval(db, cfg, clock, client, level):
+    rewrite(db, "First version.", level=level)
     assert run(db, cfg)["chunks"] == 2
     for minute in (15, 30, 45):
         clock[0] += 15 * 60_000
-        rewrite(db, f"Version at minute {minute}.")
+        rewrite(db, f"Version at minute {minute}.", level=level)
         result = run(db, cfg)
         assert result["chunks"] == 0 and result["deferred_documents"] == 1
         assert result["deferred_chunks"] == 1
     clock[0] += 15 * 60_000
-    rewrite(db, "Version at minute 60.")
+    rewrite(db, "Version at minute 60.", level=level)
     result = run(db, cfg)
     assert result["chunks"] == 1
     assert result["documents"][0]["decision"] == "interval elapsed"
     assert len(client.calls) == 4  # A probe and one request per paid run.
 
 
-def test_settled_page_embeds_on_next_ingest_inside_interval(db, cfg, clock, client):
-    rewrite(db, "First version.")
+@pytest.mark.parametrize("level", [3, 4, 5, 6])
+def test_settled_page_still_waits_for_interval(db, cfg, clock, client, level):
+    rewrite(db, "First version.", level=level)
     run(db, cfg)
     clock[0] += 15 * 60_000
-    rewrite(db, "Settled new vocabulary.")
+    rewrite(db, "Settled new vocabulary.", level=level)
     assert run(db, cfg)["deferred_documents"] == 1
     clock[0] += 15 * 60_000
     result = run(db, cfg)
+    assert result["chunks"] == 0 and result["deferred_documents"] == 1
+    assert result["documents"][0]["decision"] == "deferred until interval"
+    clock[0] += 30 * 60_000
+    result = run(db, cfg)
     assert result["chunks"] == 1
-    assert result["documents"][0]["decision"] == "settled since previous ingest"
+    assert result["documents"][0]["decision"] == "interval elapsed"
     assert run(db, cfg)["selected"] == 0
 
 
-@pytest.mark.parametrize("level", [1, 2, 4, 5, 6])
-def test_only_rewritten_l3_is_debounced_other_levels_stay_immediate(db, cfg, clock, client, level):
+@pytest.mark.parametrize("level", [1, 2])
+def test_priority_levels_stay_immediate(db, cfg, clock, client, level):
     rewrite(db, "First version.", level=level)
     assert run(db, cfg)["chunks"] == 2
     clock[0] += 1_000
@@ -79,26 +85,27 @@ def test_only_rewritten_l3_is_debounced_other_levels_stay_immediate(db, cfg, clo
     assert result["documents"][0]["decision"] == "immediate level"
 
 
-def test_keyword_changes_and_old_meaning_only_for_exact_unchanged_text(db, cfg, clock, client, monkeypatch):
-    old = rewrite(db, "Obsolete vocabulary.")
+@pytest.mark.parametrize("level", [3, 4, 5, 6])
+def test_keyword_changes_and_old_meaning_only_for_exact_unchanged_text(db, cfg, clock, client, monkeypatch, level):
+    old = rewrite(db, "Obsolete vocabulary.", level=level)
     run(db, cfg)
     original = bytes(db.execute("SELECT v FROM vec WHERE chunk_id=?", (old[1]["chunk_id"],)).fetchone()[0])
     clock[0] += 15 * 60_000
-    current = rewrite(db, "Instantly findable quasar.", context="Updated context")
+    current = rewrite(db, "Instantly findable quasar.", level=level, context="Updated context")
     result = run(db, cfg)
     assert result["deferred_chunks"] == 1
     kept = db.execute("SELECT * FROM vec WHERE chunk_id=?", (current[1]["chunk_id"],)).fetchone()
     assert bytes(kept["v"]) == original
     assert not db.execute("SELECT 1 FROM vec WHERE chunk_id=?", (current[2]["chunk_id"],)).fetchone()
-    assert not db.execute("SELECT 1 FROM fts_l3 WHERE fts_l3 MATCH 'Obsolete'").fetchone()
-    answer = search.search(db, search.Query("quasar", levels=[3], no_vectors=True), cfg)
-    hit = answer["levels"]["3"][0]
-    assert hit["level"] == 3 and hit["author"] == "program-agent" and hit["kind"] == "result"
+    assert not db.execute(f"SELECT 1 FROM fts_l{level} WHERE fts_l{level} MATCH 'Obsolete'").fetchone()
+    answer = search.search(db, search.Query("quasar", levels=[level], no_vectors=True, history=True), cfg)
+    hit = answer["levels"][str(level)][0]
+    assert hit["level"] == level and hit["author"] == "program-agent" and hit["kind"] == "result"
     assert hit["event_ts"] == 1 and "quasar" in hit["text"]
     q = np.frombuffer(original, dtype="<f2").copy()[None]
     monkeypatch.setattr(embed, "query_vectors", lambda *a, **kw: {
         "vectors": q, "space": embed.SPACE, "mode": "contextual", "model": "fixture"})
-    meaning = vectors.source(db, ["different vocabulary"], [3], cfg=cfg)["lists"][3][0]
+    meaning = vectors.source(db, ["different vocabulary"], [level], cfg=cfg)["lists"][level][0]
     assert [cid for cid, score in meaning] == [current[1]["chunk_id"]]
 
 
@@ -145,6 +152,47 @@ def test_partial_failure_retries_missing_vectors_without_losing_previous_meaning
     monkeypatch.setattr(embed, "make_client", lambda *a: client)
     resumed = run(db, cfg, ingest=False)
     assert resumed["chunks"] == 1 and resumed["documents"][0]["decision"] == "resume current page"
+
+
+@pytest.mark.parametrize("level", [3, 4, 5, 6])
+def test_failed_first_refresh_resumes_same_page_but_newer_page_waits(db, cfg, clock, client, monkeypatch, level):
+    class Fails(FakeClient):
+        def embed(self, pages, **kwargs):
+            if not pages[0][0].startswith("A synthetic"):
+                raise embed.EmbeddingError("503", status=503)
+            return super().embed(pages, **kwargs)
+    rewrite(db, "First version.", level=level)
+    monkeypatch.setattr(embed, "make_client", lambda *a: Fails())
+    assert run(db, cfg)["exit_code"] == 1
+    clock[0] += 15 * 60_000
+    retry = run(db, cfg)
+    assert retry["documents"][0]["decision"] == "resume current page"
+    rewrite(db, "A different page after the failed first attempt.", level=level)
+    monkeypatch.setattr(embed, "make_client", lambda *a: client)
+    deferred = run(db, cfg)
+    assert deferred["chunks"] == 0 and deferred["deferred_documents"] == 1
+    clock[0] += 45 * 60_000
+    assert run(db, cfg)["chunks"] == 2
+
+
+def test_document_intervals_are_independent_and_settling_never_resets_them(db, cfg, clock, client):
+    rewrite(db, "First A.", key="nx:a")
+    run(db, cfg)
+    clock[0] += 15 * 60_000
+    rewrite(db, "First B.", key="nx:b")
+    rewrite(db, "Changed A.", key="nx:a")
+    result = run(db, cfg)
+    assert result["chunks"] == 2 and result["deferred_documents"] == 1
+    clock[0] += 15 * 60_000
+    rewrite(db, "Changed B.", key="nx:b")
+    assert run(db, cfg)["chunks"] == 0
+    clock[0] += 30 * 60_000
+    result = run(db, cfg)
+    assert result["chunks"] == 1 and result["deferred_documents"] == 1
+    assert next(p for p in result["documents"] if p["key"] == "nx:a")["decision"] == "interval elapsed"
+    clock[0] += 15 * 60_000
+    result = run(db, cfg)
+    assert result["chunks"] == 1 and result["deferred_documents"] == 0
 
 
 def test_only_page_cuts_with_changed_targets_are_sent(db, cfg, clock, client):
@@ -222,5 +270,8 @@ def test_ingest_advances_covered_observations_even_with_embedding_disabled(db, c
     clock[0] += 15 * 60_000
     assert oc_mem.main(["ingest", "--levels", "3"]) == 0
     receipt = json.loads(store.get_meta(db, "last_ingest"))
-    assert receipt["embed"]["chunks"] == 1
-    assert receipt["embed"]["documents"][0]["decision"] == "settled since previous ingest"
+    assert receipt["embed"]["chunks"] == 0
+    assert receipt["embed"]["documents"][0]["decision"] == "deferred until interval"
+    clock[0] += 30 * 60_000
+    assert oc_mem.main(["ingest", "--levels", "3"]) == 0
+    assert json.loads(store.get_meta(db, "last_ingest"))["embed"]["chunks"] == 1

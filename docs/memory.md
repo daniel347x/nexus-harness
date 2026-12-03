@@ -33,12 +33,13 @@ recency weighting so old words are not discounted. For what he wants now, keep
 recency. This is guidance for choosing a search, not a change to search defaults.
 
 Ingest updates every document and its keywords immediately. Levels 1 and 2
-embed on every run, as do new documents. Rewritten level-3 text re-embeds after
-`embed.reembed_interval_minutes` (default 60), or at the next ingest if unchanged
-since the previous one. Byte-identical equally classified level-3 chunks retain
-their previous meaning vectors; changed or removed text never inherits them.
-Only contextual page cuts containing a changed target are sent again. Embedding
-receipts list selected and deferred pages, token estimates, and the actual run bill.
+embed on every run, as do first-seen documents. Levels 3 through 6 re-embed
+at most once per `embed.reembed_interval_minutes` (default 60), even when a
+record stops changing. An interrupted refresh can resume the same page; a newer
+page waits for its interval. Byte-identical equally classified chunks at these
+levels retain their previous meaning vectors; changed or removed text never
+inherits them. Only contextual page cuts containing a changed target are sent
+again. Receipts list selected and deferred pages, token estimates and the run bill.
 
 `oc.sh mem embed` resumes pending chunks in the configured space. After a full
 space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
