@@ -2,7 +2,8 @@
 pass, with no long-lived process anywhere, so a handover strands nothing in a retired holder's shell.
 
 A batch (``seats_batches``) moves ``composed`` → ``sent`` → ``replied`` → ``answered``, or ends ``unanswered``, or
-ends ``desk`` when the Desk took every item of a batch with nothing urgent in it:
+ends ``desk`` when the Desk took every item of a batch with no at-once copy (nothing urgent in it but the allocator's
+own notices):
 
 | state      | ``advance`` does                                                                  | then        |
 |------------|-----------------------------------------------------------------------------------|-------------|
@@ -13,7 +14,8 @@ ends ``desk`` when the Desk took every item of a batch with nothing urgent in it
 |            | what the Desk accepts stays with it (item state ``desk``; all of it: ``desk``);   | (or desk)   |
 |            | then sends the rest to ``holder("primary")`` through the Door, key                |             |
 |            | ``batch:B0141``, never into a turn in progress (``when="idle"``; urgent: ``now``,  |             |
-|            | its at-once copy first and the Desk's offer after the send);                      |             |
+|            | its at-once copy first, when it keeps an urgent item, and the Desk's offer after  |             |
+|            | the send);                                                                        |             |
 |            | a busy primary: again 30 s later (the clock's ``RETRY_AFTER``), each try one      |             |
 |            | Claude gate read                                                                  |             |
 | sent       | finishes an urgent batch's offer first (and its note, ``batch:B0141:desk``); then | replied     |
@@ -33,17 +35,24 @@ unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an 
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
 
-The Desk's offer is made once per batch: its open items that carry an address and are no standing role's are written
-as ``desk-batch/1`` (an urgent one marked ``urgent``) and handed to ``oc.sh desk run --batch-file F --json``. A batch
-with nothing urgent in it is offered before the primary sees any of it: exit 0, the items the Desk accepted are its own,
-and the primary is sent the rest, each under its own position in the batch (``B0141.2``). A batch that carries an
-urgent item (one the delivery table sends at once: a finish Dan waits on) goes to the primary first, so no Desk run can
-hold it: its at-once copy names each urgent item the Desk is offered as the Desk's to answer, the copy for Dan's eyes,
-and leaves out the other items the Desk is offered; the offer follows the send, and an urgent item the Desk accepts is
-its own. Exit 3 (the Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the whole batch goes
-to the primary as composed (after an at-once copy, as one more message, ``batch:B0141:desk``, from which the batch's
-reply is read). An item a standing role answers (``role:allocator``) is never offered, and a line the primary writes
-for an item the Desk took is still sent: a later word of Dan's or the Manager's overrides the Desk's.
+The Desk's offer is made once per batch: its open items that carry an address and are no standing role's, and the
+allocator's own notices (Dan's ruling [ap:F8AWGW]; the item's ``sender_kind`` says so, whatever its reply address),
+are written as ``desk-batch/1`` (an urgent one marked ``urgent``) and handed to ``oc.sh desk run --batch-file F
+--json``. An allocator's notice goes in it under the allocator holder's page (``oc.sh steer "[ap:PAGE]"``,
+[ap:IOIC99]), which the Desk's command can take and answer (it keeps ``role:allocator`` for the Manager), while the
+stored item keeps ``role:allocator``; with nobody holding the allocator it is not offered. A batch with nothing urgent
+in it is offered before the primary sees any of it: exit 0, the items the Desk accepted are its own, and the primary
+is sent the rest, each under its own position in the batch (``B0141.2``). A batch that carries an urgent item (one
+the delivery table sends at once: a finish Dan waits on) goes to the primary first, so no Desk run can hold it: its
+at-once copy names each urgent item the Desk is offered as the Desk's to answer, the copy for Dan's eyes, and leaves
+out the other items the Desk is offered and every notice of the allocator's own, urgent or not; the offer follows the
+send, and an item the Desk accepts is its own. A batch whose only urgent items are the allocator's own has no copy
+(never an empty one): it is offered first, as a batch with nothing urgent is, and the rest goes at once. Exit 3 (the
+Desk could not start), any other exit, or no answer within ``DESK_TIMEOUT``: the whole batch goes to the primary as
+composed (after an at-once copy, as one more message, ``batch:B0141:desk``, from which the batch's reply is read). Any
+other item a standing role answers is never offered, nor is a message another sender addresses to the allocator
+(``role:allocator``, the allocator's page); and a line the primary writes for an item the Desk took is still sent: a
+later word of Dan's or the Manager's overrides the Desk's.
 
 ``advance(seats, role)`` is the keeper's step for duty kind ``batch`` (S-B's registry calls it); ``oc.sh inbox_agent
 tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` are the batch's two text formats;
@@ -328,7 +337,7 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
 #   id=engine-seats@offer_to_desk,
 #   slice_labels=opc-engine,opc-memory,
 #   kind=ast,
-#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page) are written as desk-batch/1 (refs by batch position; an urgent one marked) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). A batch with nothing urgent in it is offered before the primary sees it: exit 0, the items the Desk accepted are its own (state desk) and the text is recomposed without them; all of them: the batch ends desk, nothing for the primary. A batch that carries an urgent item (the delivery table sends it at once: a finish Dan waits on) goes first, so no Desk run can hold it (Dan's at-once rule): its at-once copy is written and owed (_copy_first), _send sends it, and this offer then runs on the sent batch; an urgent item the Desk accepts is its own, the copy for Dan's eyes. Whatever the copy left to the Desk that the Desk did not take (exit 3, any other exit, no answer, an offer that died) is owed to the primary as one more message (_owe_note, _desk_note): the whole batch as composed when it took none. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
+#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page), and the allocator's own notices (sender_kind allocator, Dan's ruling F8AWGW; a message another sender addresses to the allocator stays with the primary), are written as desk-batch/1 (refs by batch position; an urgent one marked; an allocator notice readdressed to its holder's page, `oc.sh steer "[ap:PAGE]"`, which the Desk can take and answer, recorded as routed, the stored item keeping role:allocator; nobody holding the allocator: not offered, _as_offered) and handed to `oc.sh desk run --batch-file F --json` (DESK_TIMEOUT). A batch with no at-once copy (nothing urgent in it but the allocator's own notices) is offered before the primary sees it: exit 0, the items the Desk accepted are its own (state desk) and the text is recomposed without them; all of them: the batch ends desk, nothing for the primary. A batch with another urgent item (the delivery table sends it at once: a finish Dan waits on) goes first, so no Desk run can hold it (Dan's at-once rule): its at-once copy, never empty and never carrying an allocator notice, is written and owed (_copy_first, _left_to_desk), _send sends it, and this offer then runs on the sent batch; an urgent item the Desk accepts is its own, the copy for Dan's eyes. Whatever the copy left to the Desk that the Desk did not take (exit 3, any other exit, no answer, an offer that died) is owed to the primary as one more message (_owe_note, _desk_note): the whole batch as composed when it took none. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
 # ]
 def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) -> dict | None | str:
     """A composed batch → the batch row as it now goes to the primary (its ``desk`` record says what the offer came
@@ -369,25 +378,28 @@ def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) 
         log("desk", batch=bid, **{k: v for k, v in outcome.items() if k not in ("at", "note")})
         row = queue.read(seats.store, role)["batches"][bid]
         return _desk_note(seats, role, row, now=now, log=log) if after else row
-    if after:   # exactly what the at-once copy left to the Desk, still open
+    if after:   # exactly what the at-once copy left to the Desk, still open (as stored, if no longer readdressable)
         refs = {ref: n for ref, n in _held_refs(held).items() if (items.get(n) or {}).get("state") in queue.OPEN}
-        offered = [(ref, n, items[n]) for ref, n in refs.items()]
+        offered = [(ref, n, _as_offered(seats, items[n]) or items[n]) for ref, n in refs.items()]
     else:
         offered, refs = [], {}
         for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
-            item = items[n]
-            if (item.get("state") in queue.OPEN and (item.get("program") or item.get("reply"))
-                    and _role_of(seats, item) is None):
+            given = _as_offered(seats, items[n]) if items[n].get("state") in queue.OPEN else None
+            if given is not None:
                 refs[f"{bid}.{k}"] = n
-                offered.append((f"{bid}.{k}", n, item))
-        if offered and any(i.get("state") == "urgent" for i in items.values()) and not _desk_off(desk):
-            return _copy_first(seats, role, bid, refs, now=now, log=log)   # the copy goes first; the offer follows
+                offered.append((f"{bid}.{k}", n, given))
+        left = _left_to_desk(items, refs)
+        if (offered and any(i.get("state") == "urgent" and n not in left for n, i in items.items())
+                and not _desk_off(desk)):   # an urgent item the copy keeps: the copy goes first; the offer follows
+            return _copy_first(seats, role, bid, refs, now=now, log=log)
+    routed = {ref: given["reply"] for ref, n, given in offered if given.get("reply") != items[n].get("reply")}
     if offered:
         rc, out, err = _offer(desk or _desk, desk_batch(bid, offered, now=now))
-        outcome = _outcome(rc, out, err, refs)
+        outcome = {**_outcome(rc, out, err, refs), **({"routed": routed} if routed else {})}
     else:
-        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's, has no "
-                                              "address, or is settled"}
+        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's (the "
+                                              "allocator's own notices too, while nobody holds it), has no address, "
+                                              "or is settled"}
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
         taken = [n for n in outcome.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
@@ -423,14 +435,15 @@ def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) 
 
 def _copy_first(seats, role: str, bid: str, refs: dict, *, now: float, log) -> dict:
     """An urgent batch's at-once copy, written before any Desk runs (Dan's at-once rule; the offer follows the send):
-    every item of the batch but those the Desk is offered that are not urgent, under their own positions, its head
-    naming each urgent item the Desk is offered as the Desk's to answer, the copy for Dan's eyes. The batch's Desk
-    record becomes ``owed``, with exactly the refs the offer will carry → the row, for ``_send``."""
+    every item of the batch but those it leaves to the Desk (``_left_to_desk``: what is offered and not urgent, and
+    the allocator's own notices, urgent or not), under their own positions, its head naming each other urgent item
+    the Desk is offered as the Desk's to answer, the copy for Dan's eyes. ``offer_to_desk`` writes it only when it
+    keeps an urgent item, so it is never empty. The batch's Desk record becomes ``owed``, with exactly the refs the
+    offer will carry → the row, for ``_send``."""
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
-        urgent = {n for n in row["items"] if (doc["items"].get(str(n)) or {}).get("state") == "urgent"}
-        named = [ref for ref, n in refs.items() if n in urgent]
-        withheld = [n for n in refs.values() if n not in urgent]
+        withheld = _left_to_desk({n: doc["items"].get(str(n)) or {} for n in row["items"]}, refs)
+        named = [ref for ref, n in refs.items() if n not in withheld]   # offered, urgent, and not the allocator's
         keep = [n for n in row["items"] if n not in withheld]
         position = {n: k for k, n in enumerate(row["items"], 1)}
         row["text"] = compose_batch(
@@ -521,7 +534,8 @@ def _desk_owed(batch: dict) -> bool:
 
 def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
     """The Desk's input, ``desk-batch/1`` (spec [ap:UPUFQU] §2.8): ``offered`` is each (ref, item number, item) the
-    batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it."""
+    batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it, the
+    item as the offer carries it (``_as_offered``: an allocator's own notice under its holder's page)."""
     items = []
     for ref, n, item in offered:
         entry = {"ref": ref, "inbox_n": n, **({"at": _iso(item["at"])} if item.get("at") is not None else {})}
@@ -531,10 +545,60 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
     return {"format": "desk-batch/1", "batch": batch_id, "source": "engine", "made_at": _iso(now), "items": items}
 
 
+def _as_offered(seats, item: dict) -> dict | None:
+    """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
+    a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
+    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), under the allocator holder's page now as its
+    reply address (``oc.sh steer "[ap:PAGE]"``, [ap:IOIC99]): the Desk's command keeps a role target for the Manager
+    (spec [ap:UPUFQU] §8.10), and ``oc.sh steer`` delivers a holder's page to the holder now, so the Desk can take it
+    and answer the allocator. Only the offer's copy is readdressed, the page its only address (no ``program`` or
+    ``sid`` beside it, which the Desk would answer instead); the stored item keeps ``role:allocator``. With nobody
+    holding the allocator, its notice is not offered and stays with the primary. A message another sender addresses to
+    the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays with the
+    primary, as every item another standing role answers does."""
+    if not (item.get("program") or item.get("reply")):
+        return None
+    answered_by = _role_of(seats, item)
+    if answered_by is None:
+        return item
+    if answered_by != "allocator" or not _allocator_notice(item):
+        return None
+    page = _allocator_page(seats)
+    if not page:
+        return None
+    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": f'oc.sh steer "{page}"'}
+
+
+def _allocator_page(seats) -> str | None:
+    """The allocator holder's page now, or None: nobody holds the allocator, its tenure has no page, or the holder
+    cannot be read (its notices then keep the primary's path)."""
+    try:
+        holder = seats.holder("allocator")
+    except Exception:  # noqa: BLE001 — an unreadable holder offers nothing of the allocator's: the primary's path
+        return None
+    return holder.page if holder is not None and holder.page else None
+
+
+def _allocator_notice(item: dict) -> bool:
+    """The allocator's own notice, read from the item's structured sender kind (``allocator``), which only the
+    allocator's own admission writes (oc_steer.run_inbox for ``oc.sh steer --manager --allocator``, and the queue's
+    migration of its legacy items); never from a display phrase or from the item's address."""
+    return item.get("sender_kind") == "allocator"
+
+
+def _left_to_desk(items: dict, refs: dict) -> list[int]:
+    """The offered items (``refs``: {ref: item number}) an urgent batch's at-once copy leaves to the Desk, in the refs'
+    order: each that is not urgent, and the allocator's own notices, urgent or not (Dan's ruling [ap:F8AWGW]: they go
+    to the Desk, not to his eyes). ``items``: item number → item. The copy keeps every other item of the batch."""
+    return [n for n in refs.values()
+            if (items.get(n) or {}).get("state") != "urgent" or _allocator_notice(items.get(n) or {})]
+
+
 def _role_of(seats, item: dict) -> str | None:
-    """The standing role an item's answer goes to, or None. Such an item is never offered to the Desk and stays with
-    the primary (spec [ap:UPUFQU] §8.10): its reply address names a role (``role:allocator``, the ``→ allocator`` form,
-    a steer line to ``--manager``), or its target is a role holder's page or session (``seats.resolve``)."""
+    """The standing role an item's answer goes to, or None. Such an item stays with the primary and is never offered to
+    the Desk (spec [ap:UPUFQU] §8.10), except the allocator's own notice (``_as_offered``): its reply address names a
+    role (``role:allocator``, the ``→ allocator`` form, a steer line to ``--manager``), or its target is a role
+    holder's page or session (``seats.resolve``)."""
     route, program = str(item.get("reply") or ""), str(item.get("program") or "")
     for text in (route, program):
         if text.lower().startswith("role:"):
