@@ -5,6 +5,7 @@ the same live closed set: a worker on a closed family is refused, a helper steps
 read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer that line, the status page or
 the program's policy decides nothing)."""
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -431,10 +432,22 @@ def admit(tmp_path, monkeypatch):
     monkeypatch.setattr(admission, "_running", lambda program, roles: 0)
     monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
     daemon = Records({PROG: ROOT, "[ap:ST]": conductor_state([])})
+    earlier = set(threading.enumerate())
     with serving(daemon) as url:
         monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
         monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
-        yield daemon
+        try:
+            yield daemon
+        finally:
+            # run_bounded deliberately leaves a timed-out HTTP read finishing on its daemon thread.
+            # Finish this fixture's reads against THIS server before the next fixture changes _mcp_url;
+            # otherwise a late retry reads the next daemon's root and state and corrupts its exact read ledger.
+            daemon.mode = "ok"
+            daemon.release.set()
+            for thread in set(threading.enumerate()) - earlier:
+                if thread.name == "workflowy-bounded":
+                    thread.join(timeout=6)
+                    assert not thread.is_alive(), "the fixture's bounded Workflowy read did not finish"
 
 
 def commitment(*flags, agent="quick-ds41go-flash"):
