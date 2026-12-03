@@ -1,13 +1,19 @@
 """The seal queue and its route: a fake seal child, isolated Library stores, never the live pane or Workflowy."""
 import scratch_settings  # noqa: F401  (a scratch Library before any project import)
 from dataclasses import replace
+import contextlib
 import http.client
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import shlex
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -334,6 +340,137 @@ class Scan(unittest.TestCase):
             answer = scan.run_once()
         assert summary.call_count == 1 and 'notes unconfirmed' in summary.call_args.args[0]
         assert answer['notes_as_of'] is None and answer['seal_notes'] == []
+
+
+class ChildLifecycle(unittest.TestCase):
+    """The subprocess lifecycle: parent death, the deadline, and every abandoned read end the owned group."""
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            stat = Path(f'/proc/{pid}/stat').read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        return stat.split()[2] not in ('Z', 'X')
+
+    def _wait_dead(self, pid, seconds=10):
+        limit = time.monotonic() + seconds
+        while self._alive(pid) and time.monotonic() < limit:
+            time.sleep(0.02)
+        return not self._alive(pid)
+
+    def _wait_started(self, pidfile, proc=None):
+        limit = time.monotonic() + 15
+        while time.monotonic() < limit and not pidfile.exists():
+            if proc is not None and proc.poll() is not None:
+                self.fail(f'the pane-side helper died early: {proc.stderr.read().decode()[-500:]}')
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists(), 'the child never started')
+        return int(pidfile.read_text().strip())
+
+    @staticmethod
+    def _kill(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/proc').is_dir(),
+                         'the parent-death tie is the Linux PR_SET_PDEATHSIG contract')
+    def test_child_dies_with_the_pane_that_started_it(self):
+        """Kill the process running _child; its sleeping child must be gone, not orphaned."""
+        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as root:
+            pidfile = Path(root) / 'child.pid'
+            pane = Path(seal_queue.__file__).resolve().parent
+            scripts = pane.parent / 'scripts'
+            sleep = f'echo $$ > {shlex.quote(str(pidfile))}; exec sleep 60'
+            helper = ('import sys\n'
+                      f'sys.path[:0] = [{str(pane)!r}, {str(scripts)!r}]\n'
+                      'import seal_queue\n'
+                      f'seal_queue._child(["bash", "-c", {sleep!r}], 120)\n')
+            pane_proc = subprocess.Popen([sys.executable, '-c', helper],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            pid = None
+            try:
+                pid = self._wait_started(pidfile, pane_proc)
+                pane_proc.kill()
+                pane_proc.wait(timeout=10)
+                self.assertTrue(self._wait_dead(pid), 'the seal-scan child outlived the pane that started it')
+            finally:
+                if pid is not None:
+                    self._kill(pid)
+                if pane_proc.poll() is None:
+                    pane_proc.kill()
+                    pane_proc.wait(timeout=10)
+
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/proc').is_dir(),
+                         'the parent-death tie is the Linux PR_SET_PDEATHSIG contract')
+    def test_deadline_kills_and_reaps_the_whole_owned_group(self):
+        """A deadline stops both the owned leader and a descendant that inherits its pipes."""
+        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as root:
+            pidfile = Path(root) / 'child.pid'
+            script = f'sleep 60 & child=$!; echo $$ $child > {shlex.quote(str(pidfile))}; wait'
+            argv = ['bash', '-c', script]
+            started = time.monotonic()
+            code, out, err = seal_queue._child(argv, 0.5)
+            self.assertEqual(code, 'deadline')
+            self.assertLess(time.monotonic() - started, 30)
+            pids = [int(value) for value in pidfile.read_text().split()]
+            self.assertEqual(len(pids), 2)
+            try:
+                for pid in pids:
+                    self.assertTrue(self._wait_dead(pid), 'the deadline left an owned process running')
+            finally:
+                for pid in pids:
+                    if self._alive(pid):
+                        self._kill(pid)
+
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/proc').is_dir(),
+                         'the parent-death tie is the Linux PR_SET_PDEATHSIG contract')
+    def test_an_abandoned_read_kills_and_reaps_only_its_own_group(self):
+        """A read exception through _child preserves the exception and reaps its actual spawned child."""
+        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as root:
+            pidfile = Path(root) / 'child.pid'
+            original_popen = subprocess.Popen
+            spawned = []
+
+            def start(*args, **kwargs):
+                self.assertNotIn('preexec_fn', kwargs)
+                child = original_popen(*args, **kwargs)
+                spawned.append(child)
+                communicate = child.communicate
+
+                def interrupted(*args, **kwargs):
+                    self._wait_started(pidfile, child)
+                    child.communicate = communicate
+                    raise OSError('Fixture read was abandoned')
+
+                child.communicate = interrupted
+                return child
+
+            try:
+                with mock.patch.object(seal_queue.subprocess, 'Popen', start):
+                    with self.assertRaisesRegex(OSError, 'Fixture read was abandoned'):
+                        seal_queue._child(
+                            ['bash', '-c', f'echo $$ > {shlex.quote(str(pidfile))}; exec sleep 60'], 30)
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].returncode)
+                self.assertTrue(self._wait_dead(spawned[0].pid), 'the abandoned read left its child running')
+            finally:
+                for child in spawned:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'the parent-death tie uses Linux prctl')
+    def test_parent_death_before_bootstrap_never_executes_the_command(self):
+        """An already-changed parent is detected after prctl, before the real command can start."""
+        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as root:
+            marker = Path(root) / 'must-not-run'
+            command = ['bash', '-c', f'touch {shlex.quote(str(marker))}']
+            result = subprocess.run(
+                [seal_queue._PYTHON, '-c', seal_queue._DIE_WITH_PARENT, '0', *command],
+                capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 70)
+            self.assertFalse(marker.exists())
 
 
 class Route(unittest.TestCase):

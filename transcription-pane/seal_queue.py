@@ -4,9 +4,11 @@
 
 Every press is an entry, a single Seal and every row of a Seal all alike. The worker runs the locked seal contract
 (`scripts/oc_seal.py`, `oc.sh seal ‹core› --via app:… --json …`) as a child in its own process group, reads its JSON
-reply and exit code, and waits two seconds before the next. The queue file (`app-marks/seal-queue.json`, written
-atomically under a bounded WSL lock) survives a pane restart: an entry that was running when the pane stopped is
-looked at again ten minutes later (the script looks before it writes, so a retry never doubles a seal).
+reply and exit code, and waits two seconds before the next. The child is also tied to the pane thread that started
+it: a pane killed while a child runs leaves no orphan retrying a daemon that never answers. The queue file
+(`app-marks/seal-queue.json`, written atomically under a bounded WSL lock) survives a pane restart: an entry that was
+running when the pane stopped is looked at again ten minutes later (the script looks before it writes, so a retry
+never doubles a seal).
 
 Classes, as the queue sees them (the script's refusal classes):
 - account (WFB, blocked writes, a rate limit, an unexpected 403): everything pauses until Dan presses Resume;
@@ -28,6 +30,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -39,6 +42,7 @@ REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
 GAP = 2.0                     # seconds between children
 DEADLINE = 600.0              # a child's wall-clock deadline
+REAP_GRACE = 15.0             # seconds a killed child group gets to be reaped before its pipes are closed
 RETRY_AFTER = 600.0           # an uncertain entry runs again no sooner than this
 LOCKED_AFTER = 60.0           # "Still sealing elsewhere": back of the queue, this much later
 KEEP_FINISHED = 400           # finished entries kept for their rows and toasts
@@ -50,27 +54,83 @@ class QueueError(Exception):
     """A refused queue change (bad request, or the queue file's lock not free in time)."""
 
 
+_PYTHON = sys.executable or 'python3'
+
+# A fixed stdlib bootstrap, started by -c in the child's own PID: mark the process to die with the pane that started
+# it (PR_SET_PDEATHSIG), close the one race left by Popen's ordinary fork/exec — the pane dying before the mark lands
+# is caught by comparing getppid() to the pane PID captured before Popen — then exec the real argv in that same PID.
+# No Python code runs between fork and exec, so a threaded pane cannot deadlock in a preexec hook.
+_DIE_WITH_PARENT = (
+    "import ctypes, os, signal, sys\n"
+    "expected = int(sys.argv[1])\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:\n"
+    "    raise OSError(ctypes.get_errno(), 'Could not bind seal child to its pane parent')\n"
+    "if os.getppid() != expected:\n"
+    "    os._exit(70)\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def _kill_and_reap(child):
+    """Kill only this child's own process group and reap it; every abandoned read ends here."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            child.kill()
+        except OSError:
+            pass
+    try:
+        out, err = child.communicate(timeout=REAP_GRACE)
+        return out or '', err or ''
+    except Exception:  # noqa: BLE001 — an abandoned read must still not leave the child running
+        for pipe in (child.stdout, child.stderr):
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            child.wait(timeout=REAP_GRACE)
+        except Exception:  # noqa: BLE001
+            pass
+        return '', ''
+
+
+# @beacon[
+#   id=opc-pane@_child,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Runs one seal or scan child under its existing process-group deadline. On Linux a fresh stdlib bootstrap checks PR_SET_PDEATHSIG and the captured pane PID before execing the real argv in the same PID; no threaded preexec hook or silent untied launch. Deadline and abandoned-read cleanup target only this owned group.,
+# ]
 def _child(argv, deadline):
-    """Run one seal child in its own process group → (returncode | 'deadline', stdout, stderr)."""
-    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    """Run one seal child in its own process group → (returncode | 'deadline', stdout, stderr).
+
+    On Linux the command is started through the _DIE_WITH_PARENT bootstrap: the process is tied to the pane thread
+    that started it, then execs the real argv in the same PID, so a pane killed mid-scan leaves no orphan (exactly
+    how stuck seal scans accumulated before). While the pane lives, the process-group deadline still bounds a daemon
+    that never answers. A child killed this way is the same 'uncertain' case the queue already recovers: an entry
+    running at a restart is looked at again before anything is written.
+    """
+    command = [_PYTHON, '-c', _DIE_WITH_PARENT, str(os.getpid()), *argv] if sys.platform == 'linux' else argv
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, encoding='utf-8', errors='replace', start_new_session=True)
     try:
         out, err = child.communicate(timeout=deadline)
         return child.returncode, out, err
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        out, err = child.communicate()
+        out, err = _kill_and_reap(child)
         return 'deadline', out, err
+    except BaseException:
+        _kill_and_reap(child)
+        raise
 
 
 # @beacon[
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release and Revoke release (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal or release --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release and Revoke release (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal or release --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, path=None, lock=None, *, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -356,7 +416,7 @@ NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will
 #   id=opc-pane@SealScan,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes, never the shared universe_idle_scan_minutes) one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the kept full-row answer feeds the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows and is published before one concise sweep summary (programs, errors, notes confirmation, elapsed, as-of), never a per-program success line. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread.,
+#   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes, never the shared universe_idle_scan_minutes) one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the kept full-row answer feeds the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows and is published before one concise sweep summary (programs, errors, notes confirmation, elapsed, as-of), never a per-program success line. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a pane killed mid-scan leaves no orphan.,
 # ]
 class SealScan:
     def __init__(self, *, runner=None, clock=time.time, every=None, delay=60.0, deadline=SCAN_DEADLINE):
