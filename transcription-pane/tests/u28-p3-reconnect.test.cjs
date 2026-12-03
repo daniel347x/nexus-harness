@@ -336,3 +336,90 @@ test('U28 P3 shown conversation, model never bound, is reopened under its intent
         'The selected unbound Claude view reacquires its own exact handles');
   });
 });
+
+test('U28 P3 shown conversation, first page refused, is reopened under its intent', async t => {
+  // T14: drive a real open through the same 403 wire as the refused-read renewal
+  // test. The first read fails after open has bound the model, before any rows land.
+  for (const source of D.SOURCES) await t.test(source, async child => {
+    const f = await fixture(child, {source, rows:1290, references:true});
+    async function refusedViewer() {
+      const empty = newEmptyViewer(child, f);
+      const viewer = {...f, ...empty, doc:empty.dom.doc, el:empty.dom.el};
+      const row = source === 'opencode' ? viewer.api.openCodeSession(copy(f.data.descriptor)) :
+        copy(f.data.descriptor);
+      const at = f.requests.length;
+      f.wire.plan({path:pathFor(f), match:request => !request.query.lean, status:403,
+        reply:{schemaVersion:1, backend:f.data.descriptor.backend, status:'unavailable',
+          error:'The inert source refused this first page'}});
+      await viewer.api.browse(row, null, null, {readOnly:true});
+      await f.pump(4);
+      assert.equal(historyReads(f, at)[0]?.status, 403, 'The real open receives a refused first page');
+      assert.ok(viewer.model.snapshot().binding, 'The refused first page leaves the model bound');
+      assert.equal(viewer.model.snapshot().binding.sessionKey, f.sample.sessionKey);
+      assert.equal(viewer.model.snapshot().order.length, 0, 'No row landed before the first-page refusal');
+      assert.equal(viewer.api.conversationKey(), f.sample.sessionKey, 'That conversation is still shown');
+      return viewer;
+    }
+
+    const viewer = await refusedViewer();
+    const selection = viewer.api.u23Fixture.selection(), opens = f.counts.open;
+    fresh(f);
+    const operation = viewer.api.reconnect(), intent = selection.snapshot().intent;
+    assert.equal(intent.kind, 'reconnect', 'Reconnect takes its intent before its first await');
+    await operation;
+    await f.pump(4);
+    assert.equal(f.counts.open, opens + 1, 'Reconnect reopens the bound but empty model');
+    const newest = f.data.events.at(-1);
+    // Native replay opens at the start and reaches newest through ordinary Following
+    // polls. Do not call Latest here: that would conceal a missing Reconnect landing.
+    for (let page = 0; page < f.data.events.length &&
+      viewer.model.snapshot().coverage.hi < newest.seq; page++) {
+      f.advance();
+      await viewer.api.poll();
+      await f.pump(2);
+    }
+    const run = viewer.model.snapshot(), last = viewer.model.lookupRow(run.order.at(-1));
+    assert.equal(selection.snapshot().intent, intent, 'The reopen carries the original Reconnect intent');
+    assert.ok(selection.current(intent), 'The successful Reconnect still owns its landing');
+    assert.equal(run.binding.sessionKey, f.sample.sessionKey, 'Recovery keeps the exact conversation');
+    assert.equal(run.coverage.hi, newest.seq, 'Recovery reaches the newest turn');
+    assert.equal(last?.event.rowId, newest.rowId, 'The newest turn is actually resident');
+    assert.ok(viewer.api.state.rows.get(last.key)?.node, 'The newest turn is mounted by the real presenter');
+    assert.equal(run.follow.on, true, 'Successful recovery follows the newest turn');
+
+    const boundaries = source === 'host-stored' || source === 'host-replay' ?
+      ['acquisition', 'page'] : ['page'];
+    for (const boundary of boundaries) await child.test('later choice during ' + boundary, async () => {
+      const later = await refusedViewer(), owner = later.api.u23Fixture.selection();
+      const id = 'u28-empty-departed-' + source + '-' + boundary;
+      const match = boundary === 'page' ?
+        request => request.path === pathFor(f) && !request.query.lean : acquisition;
+      f.wire.plan({id, match, hold:true, ignoreAbort:true});
+      const reconnect = later.api.reconnect(), oldIntent = owner.snapshot().intent;
+      try {
+        await f.observe(() => held(f, id), 'The empty-view Reconnect reached its held ' + boundary);
+        assert.equal(oldIntent.kind, 'reconnect');
+        later.api.u23Fixture.openManagerRow(copy(f.peer.descriptor));
+        await f.observe(() => later.model.snapshot().binding?.sessionKey === f.peer.sessionKey &&
+          later.model.snapshot().order.length && !later.model.snapshot().loading,
+        'The later family choice has opened its own conversation');
+        await f.pump(4);
+        later.api.setFollow(false, {byScroll:true});
+        later.el('history-viewport').scrollTop = 240;
+        const chosen = capture(later), version = later.model.snapshot().version;
+        const chosenIntent = owner.snapshot().intent, notice = later.el('sessions-notice').textContent;
+        assert.ok(!owner.current(oldIntent), 'The newer press supersedes the recovery intent');
+        f.wire.release(id);
+        await reconnect;
+        await f.pump(4);
+        assert.equal(owner.snapshot().intent, chosenIntent, 'The late recovery cannot replace the newer intent');
+        unchangedView(later, chosen, version);
+        assert.equal(later.el('sessions-notice').textContent, notice,
+          'The late recovery cannot publish its notice over the newer choice');
+      } finally {
+        if (held(f, id)) f.wire.release(id);
+        await reconnect;
+      }
+    });
+  });
+});

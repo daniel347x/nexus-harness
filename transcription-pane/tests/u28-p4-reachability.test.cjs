@@ -8,7 +8,8 @@
  * the real slice for the reported text.
  *
  * Plan: [ap:VGXNT2] rev 1 F3 §3 (adapter bodies and their mechanical rule, writer sets), P4,
- * §5 P4 static rows (T2, T3, T6). Base: 2ce2a885 (tree a3013e73).
+ * §5 P4 static rows (T2, T3, T6), with the F5 nothing-loaded guard (T13, T15).
+ * Base: 2ce2a885 (tree a3013e73).
  * The reset/reconnect row is red at the base; the other five rows are preserved behaviour.
  */
 'use strict';
@@ -283,13 +284,13 @@ test('U28 P4 reset is confined to presentation and Reconnect cannot reload', () 
   assert.deepEqual(calls.map(call => call.owner), ['presentView'],
     'reset() has one call site, inside presentView: ' + JSON.stringify(calls));
 
-  // Every reload:true inside reconnect is nested in its unbound-model branch.
+  // Every reload:true inside reconnect is nested in its nothing-loaded branch.
   const reconnect = body('reconnect');
   assert.doesNotMatch(reconnect.masked, /\bpresentView\s*\(/,
     'Reconnect never reaches the presentation adapter directly');
   const reloads = [...reconnect.masked.matchAll(/reload\s*:\s*true/g)]
     .map(match => ({at:match.index, line:lineOf(reconnect.start + match.index)}));
-  const guardPattern = /if\s*\(\s*!\s*snapshot\s*\(\s*\)\s*\.\s*binding\s*\)\s*\{/g;
+  const guardPattern = /if\s*\(\s*!\s*snapshot\s*\(\s*\)\s*\.\s*binding\s*\|\|\s*!\s*snapshot\s*\(\s*\)\s*\.\s*order\s*\.\s*length\s*\)\s*\{/g;
   const guards = [];
   let guard;
   while ((guard = guardPattern.exec(reconnect.masked))) {
@@ -299,11 +300,13 @@ test('U28 P4 reset is confined to presentation and Reconnect cannot reload', () 
   }
   if (reloads.length) {
     assert.ok(guards.length,
-      'Reconnect keeps one if(!snapshot().binding) branch for a shown conversation whose open never bound ' +
+      'Reconnect confines fresh opens to if(!snapshot().binding || !snapshot().order.length){ ... } ' +
+      'for a shown conversation with nothing loaded ' +
       '(reload:true at ' + reloads.map(reload => 'line ' + reload.line).join(', ') + ')');
     for (const reload of reloads)
       assert.ok(guards.some(branch => reload.at > branch.open && reload.at < branch.close),
-        'reload:true at line ' + reload.line + ' sits inside if(!snapshot().binding)');
+        'reload:true at line ' + reload.line +
+        ' sits inside if(!snapshot().binding || !snapshot().order.length){ ... }');
   }
   // The reconnect body may not reach a fresh presentation by any other reload spelling.
   assert.doesNotMatch(reconnect.masked, /\breload\s*:\s*(?:1|!0)\b/,
