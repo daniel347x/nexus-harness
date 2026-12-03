@@ -762,7 +762,7 @@ def first_line(text: str, width=140) -> str:
 
 def _card_lines(card: dict | None) -> list[str]:
     if not card:
-        return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose … writes one)"]
+        return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose-file F writes one)"]
     out = []
     for key in ("purpose", "progress", "result", "reports", "owed"):
         part = card.get(key)

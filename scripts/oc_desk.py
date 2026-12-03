@@ -827,6 +827,7 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
 
 
 def build_parser():
+    from oc_common import prose_flag
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
@@ -872,7 +873,7 @@ def build_parser():
         fate = commands.add_parser(command)
         fate.add_argument("ruling")
         fate.add_argument("--by-turn")
-        fate.add_argument("--note")
+        prose_flag(fate, "--note")
     for command in commands.choices.values():
         command.add_argument("--json", action="store_true")
     return parser

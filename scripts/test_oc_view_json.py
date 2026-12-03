@@ -630,7 +630,10 @@ def test_file_hint_does_not_enable_a_summary_or_change_other_output(world, capsy
 
 @pytest.mark.parametrize("inline", ["Question", ""])
 @pytest.mark.parametrize("file_first", [False, True])
-def test_hint_sources_are_mutually_exclusive_usage_errors(world, capsys, inline, file_first):
+def test_hint_sources_are_mutually_exclusive_usage_errors(world, capsys, monkeypatch, inline, file_first):
+    # The shared argparse file type reads its source during parsing. Supply valid
+    # input so this test isolates the same exclusivity check in either order.
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Question\n"))
     focus = [["--hint", inline], ["--hint-file", "-"]]
     if file_first:
         focus.reverse()
@@ -650,7 +653,7 @@ def test_unreadable_hint_file_has_one_path_error_and_exit_two(world, monkeypatch
     elif failure == "permission":
         def denied(*args, **kwargs):
             raise PermissionError("permission denied")
-        monkeypatch.setattr(V, "open", denied, raising=False)
+        monkeypatch.setattr(__import__("pathlib").Path, "read_text", denied)
     elif failure == "utf8":
         path.write_bytes(b"\xff")
     with pytest.raises(SystemExit) as raised:

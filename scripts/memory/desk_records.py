@@ -266,7 +266,8 @@ OPENINGS = {
 
 def compose_message(ruling) -> str:
     """Compose the stamped body only; oc_steer supplies its sender head and tail. A to-manager message goes to the
-    primary and stays under MANAGER_BOUND: its whole text is the card (`oc.sh desk cards --open`)."""
+    primary and stays under MANAGER_BOUND: its whole text is the card (`oc.sh desk cards --open`).
+    The closing hint takes its fate note through the shared file/stdin form."""
     rid, outcome = ruling["id"], ruling["outcome"]
     opening = OPENINGS.get(outcome, OPENINGS["settled"])
     if outcome == "to-manager":
@@ -274,7 +275,7 @@ def compose_message(ruling) -> str:
         tail = [f"Recommended: {ruling.get('recommend')}",
                 "Dan sees this either way, even if you act on it.",
                 f"From {item.get('from') or 'its sender'} on {item.get('program') or 'no program'} ({item.get('ref')}). "
-                f"Whole card: oc.sh desk cards --open · when done: oc.sh desk close {rid} --note \"…\"",
+                 f"Whole card: oc.sh desk cards --open · when done: oc.sh desk close {rid} --note-file F",
                 f"[/desk:{rid}]"]
         head = f"[desk:{rid}] {opening}\n"
         room = MANAGER_BOUND - len(head) - len("\n".join(tail)) - 1
@@ -322,6 +323,7 @@ def batch_from_inbox(batch, events) -> dict:
 
 
 def card_text(ruling) -> str:
+    """Render the ruling card with a literal file/stdin closing-note hint."""
     item = ruling["item"]
     if ruling.get("outcome") == "to-manager":
         lines = [f"{ruling['id']} · for the Manager, passed up by the Desk · {ruling['question']}",
@@ -331,7 +333,7 @@ def card_text(ruling) -> str:
         lines += [formats.render_grill_note(n) for n in ruling.get("notes", [])]
         lines += [f"Recommended to the Manager: {ruling.get('recommend')}",
                   "Dan sees this either way, even if the Manager acts on it. "
-                  f"When done: oc.sh desk close {ruling['id']} --note \"…\""]
+                   f"When done: oc.sh desk close {ruling['id']} --note-file F"]
         return "\n".join(lines)
     lines = [f"{ruling['id']} · {ruling['question']}", f"Program: {item.get('program') or item.get('from') or 'none'}",
              f"Waiting: {ruling.get('waiting', {}).get('what', 'not stated')}", "His words so far and settled premises:"]

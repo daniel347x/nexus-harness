@@ -162,23 +162,23 @@ class Switchboard:
     #   id=engine-sb@then_start,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=--then-start on oc_seat.sh quick, dispatch and fork (spec VXED27 §10, §18): the hand-offs a prompt author writes for, read from its socket's prompt_for (each entry's target socket and quick agent; command quick unless the entry says dispatch). Without after, a check made before the author starts (refused: the program not opted in, no prompt_for, an entry with no socket or agent, a target already armed); with after (the author's session), one commitment armed per entry on the author's watch.,
+    #   comment=--then-start on oc_seat.sh quick, dispatch and fork: read the author's prompt_for hand-offs, check them before launch and arm one commitment per entry on the author's watch afterwards. A target already armed points to cancel with --why-file F; no words are interpolated into that command.,
     # ]
     def then_start(self, program: str, author_socket: str, *, after: str | None = None, by: str | None = None,
                    now: float | None = None) -> list[dict]:
         """``--then-start`` (§18): the entries of ``author_socket``'s ``prompt_for`` (``{socket, agent, command}``),
         checked; with ``after``, each armed as a commitment (``commit``) → the commitments. Raises SwitchboardError,
-        changing nothing, on any refusal."""
+        changing nothing, on any refusal; cancellation reasons use the shared file/stdin form."""
         ensure(self.store)
         if not self.opted_in(program):
             raise SwitchboardError(f"{program or 'no program'} is not opted into stage 2: --then-start arms a hand-off "
-                                   f"only there (oc.sh switchboard on --program \"{program}\" opts it in)")
+                                   f"only there (oc.sh switchboard on --program \"{program}\" --why-file F opts it in)")
         entries = self._prompt_for(author_socket)
         for e in entries:
             held = commitments.armed_on(self.store, e["socket"])
             if held:
                 raise SwitchboardError(f"{e['socket']} is already armed by {held['label']} ({held['state']}): cancel it "
-                                       f"first (oc.sh switchboard cancel {held['id']} --why \"…\")")
+                                       f"first (oc.sh switchboard cancel {held['id']} --why-file F)")
         if after is None:
             return entries
         return [self.commit(program, after=after, start=e["socket"], agent=e["agent"], command=e["command"], by=by,

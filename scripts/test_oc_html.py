@@ -427,7 +427,7 @@ def test_a_landing_end_to_end(world):
     sha = world['repo'].head()
     assert lines == [line, f'commit   {sha[:12]}', 'page     [ap:RPT001] · landed', f'card     [ap:PROGAA] · The design · '
                      f"[ap:RPT001] · {ADDRESS.format('RPT001')}", 'linked   For the human [ap:HUMAN1]',
-                     'next     oc.sh card "[ap:PROGAA]" --result "…" --report "[ap:RPT001]"   (the done call names it)']
+                     'next     oc.sh card "[ap:PROGAA]" --result-file R --report "[ap:RPT001]"   (R holds the result; the done call names it)']
     assert int(world['repo'].git('rev-list', '--count', 'HEAD')) == before + 1
     assert world['repo'].head_message().startswith('RPT001 · HTML report · The design\n')
     page = note(world, '[ap:RPT001]')

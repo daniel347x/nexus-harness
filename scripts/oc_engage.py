@@ -367,7 +367,7 @@ def state_of(look: dict, conductor: dict) -> dict:
 
 
 def moves_of(card: dict) -> list[dict]:
-    """The nine moves, each {"move", "open", and "command" (+ "first", "note") | "why"}, in MOVES order."""
+    """The nine moves in MOVES order, teaching literal file/stdin forms for prose."""
     P = f'"{card["handle"]}"'
     archived, seal = card["root"] == "archived", card["sealed"]
     c = card["conductor"]
@@ -388,7 +388,7 @@ def moves_of(card: dict) -> list[dict]:
     halted = "; it waits behind its question unless his words answer it" if card["state"]["word"] == "waiting" else ""
     model = c.get("model") or "‹provider/model›"
     variant = c.get("variant") or "‹level›"
-    resume = (f'{OC_SH} launch {P} --resume --authority "‹Dan\'s words, the session and time›" --model {model} '
+    resume = (f'{OC_SH} launch {P} --resume --authority-file A --model {model} '
               f"--variant {variant}")
     out = []
 
@@ -404,7 +404,7 @@ def moves_of(card: dict) -> list[dict]:
     worker_note = "; a worker, for its own piece: the same with its id (workers:)" if askable else ""
     if live and roomy:
         opened("ask", f"{OC_SH} ask {target} --max 540 --when-idle 300",
-               "the question on stdin" + ("; mid-turn: --when-idle waits up to 5 minutes for its turn to close"
+               "the question on stdin with a quoted heredoc" + ("; mid-turn: --when-idle waits up to 5 minutes for its turn to close"
                                           if status == "mid-turn" else "") + worker_note)
     elif askable:
         opened("ask", f"{OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300",
@@ -413,7 +413,7 @@ def moves_of(card: dict) -> list[dict]:
         closed("ask", (full_room if live else not_live + ": the boom reads its history"))
     opened("boom", f'{OC_SH} view {P} -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:‹socket›]"'
            + (" --no-chinese" if card["company_facing"] else ""),
-           "the question on stdin; about 15 minutes, in the background" + (
+               "the question on stdin with a quoted heredoc; about 15 minutes, in the background" + (
                "; company-facing: --no-chinese stays" if card["company_facing"] else ""))
     if archived:
         closed("tell", "its root is archived: nothing can be written to it")
@@ -440,7 +440,7 @@ def moves_of(card: dict) -> list[dict]:
             opened("follow-up", f"{OC_SH} steer {P} --rules --file -",
                    f"on stdin: follow-up [ap:‹F›]: ‹his words›{halted}", first=child)
         else:
-            opened("follow-up", resume, f"{not_live}: the resume carries it, his words in --authority{halted}",
+            opened("follow-up", resume, f"{not_live}: the resume carries it, his words in file A{halted}",
                    first=child)
     elif live:
         opened("follow-up", f"{OC_SH} steer {P} --rules --record --file -", f"his request in his words on stdin{halted}")
@@ -466,20 +466,21 @@ def moves_of(card: dict) -> list[dict]:
     elif status == "unknown":
         closed("resume", f"{not_live}: `oc.sh launch` refuses until that is known")
     else:
-        opened("resume", resume, "work Dan asked for, his words in --authority; never just to get an answer"
+        opened("resume", resume, "work Dan asked for, his words in file A; never just to get an answer"
                + (f" (the model and level of row -{number:03d})" if c.get("model") and number else ""))
     if seal["state"] == "sealed" and not archived:
-        opened("reopen", f'{OC_SH} seal {P} --reopen --via manager --authority "‹Dan\'s words and where he said them›"',
-               "on Dan's words only; then the follow-up and a resume")
+        opened("reopen", f'{OC_SH} seal {P} --reopen --via manager --authority-file A',
+               "A holds Dan's words and where he said them; then the follow-up and a resume")
     elif seal["state"] == "sealed":
         closed("reopen", "its root is archived: a sealed program reopens only while its root is live (new)")
     elif seal["state"] == "unknown":
         closed("reopen", seal_closed)
     else:
         closed("reopen", "not sealed")
-    opened("new", f'{OC_SH} quick --parent "‹your session Dock›" --title "‹4–20 words›" --job ‹job file› '
-                  f'--route ‹fresh|fork|scouted› --row ‹CODE› --authority "‹Dan\'s words›" --purpose "‹for Dan›"',
-           f"after your launch reads; the job names {card['handle']} under *Materials* as reading")
+    opened("new", f'{OC_SH} quick --parent "‹your session Dock›" --title-file T --job ‹job file› '
+                  f'--route ‹fresh|fork|scouted› --row ‹CODE› --authority-file A --purpose-file P',
+           f"after your launch reads; T holds the title, A Dan's words, P the purpose; the job names "
+           f"{card['handle']} under *Materials* as reading")
     return out
 
 

@@ -11,6 +11,7 @@ Nothing in here decides anything. Contract: [ap:VQSHUJ]; brief: [ap:SBDNUT].
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
@@ -83,7 +84,7 @@ __all__ = [
     "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
     "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
-    "program_short_name", "today", "hms", "read_text_source", "parse_model",
+    "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
     "SUB_SESSIONS_CONTAINER", "sub_session_pages",
@@ -474,21 +475,65 @@ def hms(ms: int | None, seconds: bool = False) -> str:
 # ----------------------------------------------------------------------------- arguments
 
 
-def read_text_source(path: str | None) -> str:
-    """`--file PATH` (UTF-8) or `--file -` for stdin. No JSON on the command line, ever."""
+def read_text_source(path: str | None, *, strip: bool = True, allow_empty: bool = False) -> str:
+    """Read literal UTF-8 from a path or stdin (-); refuse empty input.
+
+    Existing message callers trim their outer whitespace. A caller with its own
+    normalization, such as the boom's question keys, can retain it with strip=False.
+    allow_empty preserves fields whose existing grammar uses a blank value.
+    """
     if not path:
         raise SystemExit("give the text with --file PATH (or --file - for stdin)")
     if path == "-":
-        data = sys.stdin.buffer.read().decode("utf-8", "replace")
+        source = getattr(sys.stdin, "buffer", sys.stdin).read()
+        data = source.decode("utf-8-sig", "replace") if isinstance(source, bytes) else source
     else:
         p = Path(path)
         if not p.exists():
             raise SystemExit(f"--file {path}: not found")
         data = p.read_text(encoding="utf-8-sig")
-    text = data.strip()
-    if not text:
+    if not allow_empty and not data.strip():
         raise SystemExit(f"--file {path}: empty")
-    return text
+    return data.strip() if strip else data
+
+
+# @beacon[
+#   id=oc-common@prose_flag,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Register one prose flag and its file/stdin twin over read_text_source, preserving the destination, defaults, repeat action, exclusivity and meaningful empty values. Existing file spellings remain aliases; short argv text stays available without a second reader.,
+# ]
+def prose_flag(parser, flag, *, file_flags=(), group=None, required=False, strip=True, allow_empty=False, **kwargs):
+    """Add --X TEXT / --X-file PATH (- is stdin), preserving argparse semantics.
+
+    Pass group= for an existing cross-field exclusive group, otherwise this pair
+    gets its own. Repeatable flags use action='append' on either form. A call
+    chooses one form per flag; several file flags can each name a different file.
+    file_flags replaces the generated spelling, for compatibility aliases.
+    An existing positional prose input may use its name instead of --X; it stays
+    positional and gains --X-file without a second parser or reader.
+    """
+    positional = not flag.startswith("-")
+    files = file_flags or (("--" if positional else "") + flag.replace("_", "-") + "-file",)
+    if positional:
+        kwargs.update(nargs="?", default=argparse.SUPPRESS)
+
+    def from_file(path):
+        try:
+            return read_text_source(path, strip=strip, allow_empty=allow_empty)
+        except (OSError, UnicodeError, SystemExit) as error:
+            parser.exit(2, f"{parser.prog}: error: {files[0]} {path!r}: {error}\n")
+
+    target = group if group is not None else parser.add_mutually_exclusive_group(required=required)
+    inline = target.add_argument(flag, **kwargs)
+    file_options = dict(kwargs)
+    file_options.pop("nargs", None)
+    file_options.update(dest=inline.dest, default=argparse.SUPPRESS, metavar="PATH",
+                        type=from_file,
+                        help=f"{kwargs.get('help', 'the same text')}; UTF-8 file, or - for stdin. "
+                             "Use a file or a quoted heredoc for long prose or $, backticks and quotes.")
+    target.add_argument(*files, **file_options)
+    return inline
 
 
 def parse_model(spec: str) -> tuple[str, str]:

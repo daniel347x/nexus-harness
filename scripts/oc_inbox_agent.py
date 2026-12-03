@@ -13,11 +13,12 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
   and a retired holder's verbs below are refused (`You are retired: Inbox-037 holds the inbox; end your turn.`).
   The inbox's own verbs (run from its session). Its words go in a file it writes first (F, and R for a recommendation),
   never inside the command's quotes: the shell expands $ inside double quotes ($0.19 arrived as /bin/bash.19), and an
-  apostrophe ends single quotes. --text and --recommends still take words with no $ or backquote in them.
+  apostrophe ends single quotes. Use a file or a quoted heredoc for long prose or $, backticks and quotes;
+  short uncomplicated phrases may still use --text or --recommends. Every file flag accepts - for stdin.
     oc.sh inbox_agent hold N --text-file F [--recommends-file R] [--urgent]
                                                        item N into the next batch: F what it asks, R what its
                                                        sender recommends, if it said
-    oc.sh inbox_agent done N [--note "…"]              item N settled with no reply and no batch
+    oc.sh inbox_agent done N [--note-file F]           item N settled with no reply and no batch
     oc.sh inbox_agent reply N --file F                 its own bookkeeping answer to item N's sender
     oc.sh inbox_agent finding KEY --text-file F [--program "[ap:P]"] [--recommends-file R] [--urgent] [--again | --known]
                                                        its hourly check-in's finding, held for the batch once per KEY
@@ -1778,14 +1779,8 @@ def render_watches(report: dict) -> str:
     return "\n".join(lines)
 
 
-def _text_of(text: str | None, path: str | None) -> str | None:
-    """A verb's words as given (--text, --recommends), else read whole from the file its caller wrote (--file,
-    --text-file, --recommends-file): the one reader of reply, rule, hold and finding. A file's words never pass
-    through a shell's double quotes, which expand $ ($0.19 arrived as /bin/bash.19)."""
-    return text if text is not None else None if path is None else Path(path).read_text(encoding="utf-8")
-
-
 def main(argv=None) -> int:
+    from oc_common import prose_flag
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -1807,40 +1802,30 @@ def main(argv=None) -> int:
     beats.add_argument("--session")
     holds = verbs.add_parser("hold", help="item N into the next batch to the primary")
     holds.add_argument("n", type=int)
-    said = holds.add_mutually_exclusive_group(required=True)
-    said.add_argument("--text", help="one or two lines: what it asks, for the primary (no $ or backquote in it)")
-    said.add_argument("--text-file", help="the same, read from a file you wrote: $0.19 survives")
-    recs = holds.add_mutually_exclusive_group()
-    recs.add_argument("--recommends", help="what the sender recommends, if it said (no $ or backquote in it)")
-    recs.add_argument("--recommends-file", help="the same, read from a file you wrote")
+    prose_flag(holds, "--text", required=True, help="one or two lines: what it asks, for the primary")
+    prose_flag(holds, "--recommends", help="what the sender recommends, if it said")
     holds.add_argument("--urgent", action="store_true", help="straight to the primary, now (what the delivery table "
                                                              "sends at once, read from a message's own words)")
     holds.add_argument("--session")
     finds = verbs.add_parser("finding", help="a check-in finding into the next batch, once per KEY")
     finds.add_argument("key", help="the problem's identity, e.g. '[ap:P] -003 stuck since 13:50'")
-    said = finds.add_mutually_exclusive_group(required=True)
-    said.add_argument("--text", help="one or two lines for the primary: what, since when, what you checked (no $ or "
-                                     "backquote in it)")
-    said.add_argument("--text-file", help="the same, read from a file you wrote: $0.19 survives")
+    prose_flag(finds, "--text", required=True,
+               help="one or two lines for the primary: what, since when, what you checked")
     finds.add_argument("--program", help="the program it concerns, [ap:P]")
-    recs = finds.add_mutually_exclusive_group()
-    recs.add_argument("--recommends", help="the act you think is needed (the primary acts; no $ or backquote in it)")
-    recs.add_argument("--recommends-file", help="the same, read from a file you wrote")
+    prose_flag(finds, "--recommends", help="the act you think is needed (the primary acts)")
     finds.add_argument("--urgent", action="store_true", help="straight to the primary (the urgent rules only)")
     finds.add_argument("--again", action="store_true", help="hold a KEY already reported once more, as a reminder")
     finds.add_argument("--known", action="store_true", help="record KEY as known (the baseline): never batched")
     finds.add_argument("--session")
     dones = verbs.add_parser("done", help="item N settled: no reply, no batch")
     dones.add_argument("n", type=int)
-    dones.add_argument("--note")
+    prose_flag(dones, "--note")
     dones.add_argument("--session")
     for verb, says in (("reply", "the inbox's own bookkeeping answer to item N's sender"),
                        ("rule", "its own ruling on item N under Dan's standing permission [ap:9YT8P2] (the halt bar)")):
         replies = verbs.add_parser(verb, help=says)
         replies.add_argument("n", type=int)
-        body = replies.add_mutually_exclusive_group(required=True)
-        body.add_argument("--text")
-        body.add_argument("--file")
+        prose_flag(replies, "--text", required=True, file_flags=("--text-file", "--file"), strip=False)
         replies.add_argument("--session")
     ticks = verbs.add_parser("tick", help="a by-hand pass of the batch duty (the keeper runs it every pass)")
     ticks.add_argument("--now", action="store_true", help="compose what waits now, as urgent")
@@ -1893,14 +1878,14 @@ def main(argv=None) -> int:
             print("Inbox: " + line(report))
             return 0
         if args.verb == "hold":
-            result = hold(args.n, _text_of(args.text, args.text_file),
-                          recommends=_text_of(args.recommends, args.recommends_file), urgent=args.urgent,
+            result = hold(args.n, args.text,
+                          recommends=args.recommends, urgent=args.urgent,
                           session=args.session)
             _print_hold(result)
             return 0
         if args.verb == "finding":
-            result = finding(args.key, _text_of(args.text, args.text_file), program=args.program,
-                             recommends=_text_of(args.recommends, args.recommends_file), urgent=args.urgent,
+            result = finding(args.key, args.text, program=args.program,
+                             recommends=args.recommends, urgent=args.urgent,
                              again=args.again, known=args.known, session=args.session)
             if result.get("held"):
                 _print_hold(result)
@@ -1918,9 +1903,8 @@ def main(argv=None) -> int:
             print(f"{TOKEN}{args.n} settled: no reply, no batch.")
             return 0
         if args.verb in ("reply", "rule"):
-            text = _text_of(args.text, args.file)
             rules = args.verb == "rule"
-            rc = reply(args.n, text, rules=rules, session=args.session)
+            rc = reply(args.n, args.text, rules=rules, session=args.session)
             print(f"{TOKEN}{args.n} {'ruled' if rules else 'answered'} by the inbox." if rc == 0 else
                   f"{TOKEN}{args.n}: the {'ruling' if rules else 'reply'} was not sent (exit {rc}); the item stays "
                   "open.")

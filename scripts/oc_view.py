@@ -78,7 +78,7 @@ Usage:
     oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
                                                  #   Grok gathers, a Grok refusal falls back to Haiku, never GLM; automatic
                                                  #   for company-facing programs (e.g. programs carrying rule:no_chinese)
-    oc.sh view --find "the program about …"      # find a program, live, trimmed or archived: zero, one or a few
+    oc.sh view --find-file F                    # F holds the question: find a program, live, trimmed or archived
                                                  #   matches with the commands to look closer (oc_view_find; '-' reads
                                                  #   the question from stdin; --find-agent AGENT, default quick-ds41go-flash;
                                                  #   --since narrows; waits --wait, default 540 s)
@@ -1853,7 +1853,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     return 0 if status_ok else 2
 
 
-FIND_FLAGS = {"--find", "--find-agent", "--since", "--wait", "--wait-on", "--refresh", "--no-chinese"}
+FIND_FLAGS = {"--find", "--find-file", "--find-agent", "--since", "--wait", "--wait-on", "--refresh", "--no-chinese"}
 
 
 def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str], finds: list[str]) -> None:
@@ -1867,7 +1867,7 @@ def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list
     if stray:
         ap.error(f"{stray[0]} does not combine with --find; it takes only " + ", ".join(sorted(FIND_FLAGS - {'--find'})))
     if args.program:
-        ap.error("--find takes one question: quote it, or pass - and give it on stdin (a quoted heredoc)")
+        ap.error("--find takes one question: use --find-file PATH, or --find-file - with a quoted heredoc")
     if args.wait is not None and args.wait < 0:
         ap.error("--wait expects a nonnegative number of seconds")
     if args.since:
@@ -1878,7 +1878,8 @@ def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list
             ap.error(str(error))
     if args.find is not None:
         from oc_view_cache import normalize_hint
-        question = sys.stdin.read() if args.find == "-" else args.find
+        from oc_common import read_text_source
+        question = read_text_source("-", strip=False) if args.find == "-" else args.find
         args.find = normalize_hint(question)
         if not (args.find or "").strip():
             ap.error("--find needs a question: what Dan remembers about the program")
@@ -1999,10 +2000,10 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route the boom's history (--asked, --answer RUN: route_history, read-only), the existing selectors and --find, the sealed standing account with -v, and tool questions with one named program (--keep-under keeps the answer as a node). --standalone is accepted and ignored with one line. --no-summary wins; --wait-on restores the receipt without resending.,
+#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route history, selectors and find, the standing account with -v, and tool questions for one named program. Prose flags share the file/stdin funnel; question-key normalization stays with normalize_hint. --standalone is ignored with one line, --no-summary wins and --wait-on restores the receipt without resending.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route usage, classic selectors, standing accounts and tool questions."""
+    """Route usage, selectors and accounts; load literal prose through the shared funnel."""
     argv = list(sys.argv[1:] if argv is None else argv)
     flags = argv[:argv.index("--")] if "--" in argv else argv
     if "--usage" in flags:
@@ -2011,6 +2012,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
     from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
+    from oc_common import prose_flag
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal; "
                                              "--usage for ledger burn (oc.sh view --usage --help)")
@@ -2090,7 +2092,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v: the standing account's writer (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL}); "
                          "not with a question, which never calls it (the combiner has --combiner-model)")
-    ap.add_argument("--find", metavar="QUESTION", default=None,
+    prose_flag(ap, "--find", metavar="QUESTION", default=None, strip=False,
                     help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
                          "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
                          "from stdin; a finder seat reads an index of every program and digs only when it must; waits "
@@ -2100,11 +2102,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="--find: the finder, any registered quick agent (default: OC_VIEW_FIND_AGENT, else "
                          "quick-ds41go-flash, DeepSeek on OpenCode Go; a frontier one, e.g. quick-opus55-high); an "
                          "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
-    hints = ap.add_mutually_exclusive_group()
-    hints.add_argument("--hint", metavar="TEXT", default=None,
+    prose_flag(ap, "--hint", metavar="TEXT", default=None, strip=False, allow_empty=True,
                        help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); the question selector attaches the earlier question it repeats or nearly repeats (answered as a delta on that answer) and every other whose answer looked into what it asks (a mere mention never counts), whoever asked them, and their keys join its own; also --json -v; no effect without a summary")
-    hints.add_argument("--hint-file", metavar="PATH",
-                       help="the same question from a UTF-8 file, or - for stdin (agents: a quoted heredoc); every form drops CR line endings and trailing newlines, so the same words make one key")
     ap.add_argument("--standalone", action="store_true",
                     help="accepted and ignored (it prints one line saying so): every question joins the program's "
                          "shared history")
@@ -2139,7 +2138,7 @@ def main(argv: list[str] | None = None) -> None:
                          "root says records: unknown; replaces --verify-programs' live enrichment; default running stays "
                          "Workflowy-free")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
-    ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
+    prose_flag(ap, "--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit session id, OpenCode ses_… or Claude cc-… (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
     ap.add_argument("--recent", "--r", type=int, default=0, help="lean N logical entries by update/activity, NOT creation: active sessions or newest conductor/lead + up to two workers; grouping and Manager exclusion precede limiting; --detail restores blocks")
@@ -2189,15 +2188,6 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--find-agent belongs to --find")
     if args.tools is not None:
         args.verbose = True
-    if args.hint_file is not None:
-        try:
-            if args.hint_file == "-":
-                args.hint = sys.stdin.read()
-            else:
-                with open(args.hint_file, encoding="utf-8", newline="") as source:
-                    args.hint = source.read()
-        except (OSError, UnicodeError) as error:
-            ap.exit(2, f"{ap.prog}: error: --hint-file {args.hint_file!r}: {error}\n")
     from oc_view_cache import normalize_hint
     args.hint = normalize_hint(args.hint)
     if args.wait is not None and args.wait < 0:
@@ -2265,7 +2255,7 @@ def main(argv: list[str] | None = None) -> None:
                                           ("-v", args.verbose), ("--all", args.all),
                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
-                                          ("--hint-file" if args.hint_file is not None else "--hint", args.hint),
+                                           ("--hint", args.hint),
                                           ("--keep-under", args.keep_under),
                                           ("--prompt-author", args.prompt_author), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]

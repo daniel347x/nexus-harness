@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """oc.sh html: the one door of an HTML report. A report is one Anchor Point with one folder and one address.
 
-    oc.sh html open --about "[ap:X]" --name "‹60 characters at most›" --trigger stop|wave|discretion|request
+    oc.sh html open --about "[ap:X]" --name-file N --trigger stop|wave|discretion|request
                     [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                     [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
-    oc.sh html land "[ap:‹ID›]" [--name "…"] [--human "[ap:…]" …] [--also "[ap:…]" …]
+    oc.sh html land "[ap:‹ID›]" [--name-file N] [--human "[ap:…]" …] [--also "[ap:…]" …]
+
+N holds the name (60 characters at most). Short uncomplicated names may still use --name TEXT.
+Words never go inside a command's quotes: long prose or $, backticks and quotes go by file or quoted heredoc.
 
 open finds the home (the program X sits in: live, sealed, archived or none), mints the report page (🖼️ HTML report ·
 ‹name›, #prog-html; its own AP-ID is the report's identifier) under the home's root or --under, writes its head, the
@@ -703,9 +706,10 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
 def _next(trigger, home, ident, line) -> str:
     root = f"[ap:{home['core']}]" if home.get('core') else '[ap:‹ROOT›]'
     if trigger == 'stop':
-        return f'oc.sh card "{root}" --result "…" --report "[ap:{ident}]"   (the done call names it)'
+        return f'oc.sh card "{root}" --result-file R --report "[ap:{ident}]"   (R holds the result; the done call names it)'
     if trigger == 'wave':
-        return f'mention it in your next progress line: oc.sh card "{root}" --progress "… · HTML report [ap:{ident}]"'
+        return (f'mention it in your next progress line: oc.sh card "{root}" --progress-file P'
+                f'   (P includes: HTML report [ap:{ident}])')
     if trigger == 'discretion':
         return f'tell the Manager once: oc.sh steer --manager --writes --file -   (this line: {line})'
     return 'give Dan the line above: it opens your answer'
@@ -714,11 +718,12 @@ def _next(trigger, home, ident, line) -> str:
 # ----------------------------------------------------------------------------- the CLI
 
 def parser() -> argparse.ArgumentParser:
+    from oc_common import prose_flag
     p = argparse.ArgumentParser(prog='oc.sh html', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='verb', required=True)
     o = sub.add_parser('open', help='open (or take up again) one HTML report')
     o.add_argument('--about', required=True, help='[ap:X]: what the report explains; its program is the home')
-    o.add_argument('--name', required=True, help=f'the report\'s name, {NAME_CHARS} characters at most')
+    prose_flag(o, '--name', required=True, help=f'the report\'s name, {NAME_CHARS} characters at most')
     o.add_argument('--trigger', required=True, choices=TRIGGERS)
     o.add_argument('--brief-file', help="what only the taker holds, a UTF-8 file; '-' = standard input. Optional at "
                    'stop and wave (none: one standing line); required at discretion and request')
@@ -726,7 +731,7 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument('--reuse', help='[ap:ID]: take an existing report up again (nothing minted)')
     land = sub.add_parser('land', help='check the page and publish it: page, cards, For-the-human pages, Git')
     land.add_argument('report', help='[ap:ID]')
-    land.add_argument('--name', help='a new name for the report')
+    prose_flag(land, '--name', help='a new name for the report')
     for verb in (o, land):
         verb.add_argument('--human', action='append', default=[], help='[ap:…] a For-the-human page; repeatable')
         verb.add_argument('--also', action='append', default=[], help='[ap:…] another program; repeatable')
@@ -734,11 +739,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 async def _run(args) -> list[str]:
-    from oc_common import WorkflowyHTTP
+    from oc_common import WorkflowyHTTP, read_text_source
     async with WorkflowyHTTP() as wf:
         if args.verb == 'open':
-            brief = ('' if args.brief_file is None else sys.stdin.read() if args.brief_file == '-'
-                     else Path(args.brief_file).read_text(encoding='utf-8'))
+            brief = '' if args.brief_file is None else read_text_source(args.brief_file, strip=False, allow_empty=True)
             return await open_report(wf, about=args.about, name=args.name, trigger=args.trigger, brief=brief,
                                      human=args.human, also=args.also, under=args.under, reuse=args.reuse)
         return await land_report(wf, args.report, name=args.name, human=args.human, also=args.also)

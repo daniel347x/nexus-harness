@@ -9,7 +9,12 @@
 # ‹name› is the script without its oc_ prefix and .py (oc_view.py → view); the full file name works too.
 # Workflowy-backed commands pick a Python with fastmcp and use the Windows daemon setup (_oc_wsl_env.sh).
 # Database/telemetry/search and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
-# (--file steer.md) mean what you meant. On Windows, run the .py files directly instead.
+# (--file steer.md) mean what you meant. On Windows, put wsl in front of this launcher.
+#
+# Short, uncomplicated one-line values may use --X TEXT. Words never go inside a command's
+# quotes: anything longer than a short phrase, or carrying $, a backtick or a quote, goes
+# through --X-file PATH, or --X-file - with a quoted heredoc (<<'EOF', text, EOF).
+# Existing file-only spellings, such as steer --file, keep their names. One stdin source per command.
 set -euo pipefail
 _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -17,6 +22,7 @@ if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, standing, preflight, seal, peek, search, session, shelves, seat)"
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done
   echo "  (freeze also answers as: unfreeze, frozen, pin, unpin, release)"
+  echo "free text: use --X-file PATH, or --X-file - with a quoted heredoc; short uncomplicated argv values remain valid"
   exit 2
 fi
 

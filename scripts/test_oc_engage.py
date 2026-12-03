@@ -3,6 +3,7 @@ Workflowy, host or OpenCode. Covers [ap:NO3P6I] §2.8's card in its order, round
 archived, a dead Conductor, mid-turn, company-facing), unknown sources said as unknown, one unreadable handle never
 sinking the rest, and every printed command parsed by its own script's parser."""
 import argparse
+import io
 import json
 import shlex
 import sys
@@ -161,8 +162,8 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     assert not m["ask"]["open"] and not m["tell"]["open"] and not m["offer"]["open"]
     assert "Conductor -003 is gone" in m["ask"]["why"] and "the boom reads its history" in m["ask"]["why"]
     assert m["resume"]["open"] and "--force" not in m["resume"]["command"]
-    assert m["resume"]["command"] == (f'{e.OC_SH} launch "{PROG}" --resume --authority "‹Dan\'s words, the session and '
-                                      'time›" --model anthropic/claude-opus-5-5 --variant xhigh')
+    assert m["resume"]["command"] == (f'{e.OC_SH} launch "{PROG}" --resume --authority-file A '
+                                      '--model anthropic/claude-opus-5-5 --variant xhigh')
     assert card["state"]["text"] == "running · no live Conductor"
     assert m["follow-up"]["command"] == m["resume"]["command"] and m["follow-up"]["first"] == "a Brief carrying his request"
 
@@ -280,6 +281,7 @@ def parse(command, monkeypatch):
     def capture(self, args=None, namespace=None):
         raise Parsed(real(self, args, namespace))
     with monkeypatch.context() as m:
+        m.setattr(sys, "stdin", io.StringIO("A literal question\n"))
         m.setattr(argparse.ArgumentParser, "parse_args", capture)
         m.setattr(sys, "argv", [argv[2], *argv[3:]])
         with pytest.raises(Parsed) as caught:
@@ -290,7 +292,10 @@ def parse(command, monkeypatch):
     return caught.value.args[0]
 
 
-def test_every_printed_command_runs_as_printed(host, monkeypatch):
+def test_every_printed_command_runs_as_printed(host, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for name in ("A", "P", "T"):
+        (tmp_path / name).write_text("A literal phrase", encoding="utf-8")
     sealed = {"state": "sealed", "why": "x"}
     cards = [card_for(look(), standard_window()), card_for(look(seal=sealed), standard_window()),
              card_for(look(), window(session(WORK, "w", socket="[ap:SOCK01]"))),
@@ -303,7 +308,7 @@ def test_every_printed_command_runs_as_printed(host, monkeypatch):
                 ns = parse(move["command"], monkeypatch)
                 seen.add(move["move"])
                 if move["move"] == "boom":
-                    assert ns.hint_file == "-" and ns.wait == 3000 and ns.keep_under == ["[ap:SOCK01]"]
+                    assert ns.hint == "A literal question\n" and ns.wait == 3000 and ns.keep_under == ["[ap:SOCK01]"]
                 if move["move"] in ("ask", "offer"):
                     assert ns.max == 540 and ns.when_idle == 300 and ns.file == "-"
                 if move["move"] == "resume":
