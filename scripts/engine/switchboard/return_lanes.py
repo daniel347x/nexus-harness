@@ -696,9 +696,16 @@ class ReturnLanes:
                 continue
             episodes = _episode_records(w)
             for episode in episodes.values():
-                if (episode.get("hold") and episode.get("state") != "owned") \
-                        or episode.get("candidate") or episode.get("state") == "claimed":
+                if episode.get("hold") and episode.get("state") != "owned":
                     said += self._reroute_hold({**w, "episode": episode}, now)
+                elif episode.get("candidate") or episode.get("state") == "claimed":
+                    row = return_actions._row(self.store, episode.get("route_action") or 0, by_id=True)
+                    evidence = (row or {}).get("evidence") or {}
+                    # A recorded spawn or claim stays with the existing once settler. Repair only a dispatch gap
+                    # here, not a second launch of an action the event reader already dispatched in this pass.
+                    if row and row["state"] == "intended" and not evidence.get("spawn") \
+                            and not evidence.get("claim"):
+                        said += self._reroute_hold({**w, "episode": episode}, now)
             target = w.get("return_target") or {}
             if target.get("kind") == "relay" and target.get("series"):
                 said += self._relay(w, target["series"], now, world or self.sb.world)

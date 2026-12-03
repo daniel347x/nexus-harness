@@ -1125,6 +1125,8 @@ def busy_route_completion(lab, monkeypatch, state):
             if row["id"] != route_a]
     assert len(rows) == 1, "The busy route consumed B's event without retaining its own action."
     route_b = rows[0]["id"]
+    lab.sb.step(T0 + 99)
+    assert route_b in lab.spawns, "The retained claim had no dispatcher on the later ordinary pass."
     lab.policy = {"conductor_fork": "off"}
     lab.adapter.state = "delivered"
     lab.run(route_b, now=T0 + 100)
@@ -1196,6 +1198,8 @@ def test_p4af_01c_third_armed_completion_survives_a_pending_candidate(lab, monke
             if row["id"] not in (route_a, route_b)]
     assert len(rows) == 1, "C's completion was dropped because B occupied the candidate slot."
     route_c = rows[0]["id"]
+    lab.sb.step(T0 + 119)
+    assert route_c in lab.spawns, "The occupied-slot continuation had no effective next dispatcher."
     lab.run(route_c, now=T0 + 120)
     w = lab.watch(watch)
     assert w["episode"]["return_id"] == "return-idle-C"

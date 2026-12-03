@@ -700,7 +700,9 @@ def test_commitment_start_reuses_the_engine_owner(lanes_board, child_on_lanes_bo
     cid2, = got2["commitments"]
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
     sb.step(T0 + 81)
-    child2 = return_actions._row(store, spawns[-1]["id"], by_id=True)
+    child2, = [return_actions._row(store, s["id"], by_id=True) for s in spawns
+               if s["kind"] == "run_return_start"
+               and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid2]
     run_child(store, child2, runner=lambda argv, env: (1, "no such agent"), sessions_on=lambda s: [], now=T0 + 82)
     sb.step(T0 + 83)                                       # the settlement dispatcher: failed, the Conductor told
     assert commitments.get(store, cid2)["state"] == "failed"
@@ -757,10 +759,13 @@ def test_prepared_job_is_not_an_unwritten_author_target(lanes_board, child_on_la
     meta.sockets[S3] = {"status": "done"}
     notes[S3] = "session_role: IMPLEMENTER\nBuild it, version one."
     got = sb.returns.arm(start_request(operation="op-3", input_sha256="3" * 64, socket=S3), by=COND, now=T0 + 10)
+    cid3, = got["commitments"]
     notes[S3] = "session_role: IMPLEMENTER\nBuild it, version two — changed since arming."
     base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
     sb.step(T0 + 91)
-    assert [s["kind"] for s in spawns[-1:]] == ["run_return_start"]   # dispatched: changed since arming is fine
+    current_starts = [s for s in spawns if s["kind"] == "run_return_start"
+                      and return_actions._row(store, s["id"], by_id=True).get("commitment") == cid3]
+    assert [s["kind"] for s in current_starts] == ["run_return_start"]   # exactly this job, not incidental spawn order
 
     # an unwritten prompt is still a failure (the author's own rule keeps its authored-output checks)
     S4 = "[ap:WORK04]"
