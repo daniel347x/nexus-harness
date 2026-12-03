@@ -37,9 +37,10 @@ simply run again:
 
 It tolerates OpenCode, the host or Workflowy being down: a step that cannot read says so in its errors and the next
 pass runs it again; nothing is decided from an unreadable source. **Workflowy has a deadline:** every call a pass makes
-into the Workflowy daemon gets ``WORKFLOWY_DEADLINE`` seconds (``workflowy_invocation.PassDeadline``), and the first
-that gets no answer (a daemon sitting through its own retries of Workflowy's 502s, a hung or a dead daemon) makes every
-later call of that pass fail at once. The pass goes on without Workflowy, so every duty that does not need it still
+into the Workflowy daemon gets at most ``WORKFLOWY_DEADLINE`` seconds (``workflowy_invocation.PassDeadline``), and all
+its Workflowy waiting together gets ``WORKFLOWY_TOTAL`` seconds. The first call with no answer, or a spent total
+(a daemon that answers slowly but inside each call's bound), makes every later call of that pass fail at once through
+the same path. The pass goes on without Workflowy, so every duty that does not need it still
 runs (the allocator's wake, the inbox's nudge and its batch to the last adopted primary, the coverage notice, the
 watches' rings from Meta's index); what does need it waits whole for the next pass (Meta's journal lines, a
 Switchboard event a rule must read for, a relay, the mirror, a recovery), and the pass's errors say ``workflowy:
@@ -64,6 +65,10 @@ PASS_SECONDS = 5.0        # P3: one pass every five seconds
 # under the 30 s the keeper's own page reads allow themselves (adopt_primary, the status page), so the pass's bound is
 # the one that fires and trips the rest of the pass.
 WORKFLOWY_DEADLINE = 25.0
+# Total Workflowy waiting per pass, inside the same PassDeadline, not a timer on unrelated work. The journal's
+# consecutive healthy pass-end gaps on 2026-12-03 15:26–16:00 UTC were at most 16.849 s (31 pairs), an upper bound
+# on a pass's Workflowy waiting. The choice and broader journal evidence are recorded at [ap:ORH7AS], on [ap:XIMNDR].
+WORKFLOWY_TOTAL = 60.0
 WORKFLOWY = health.WORKFLOWY   # the pass's error key while Workflowy cannot be reached
 JOURNAL_DAYS = 30         # the journal's rows (engine_events) are kept this long; `inbox_agent log` reads them
 SETTLE_AFTER = 60.0       # an intent younger than this may still be another process's send in flight
@@ -95,16 +100,18 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends, its first beat saying the last pass's errors again (a step that raised, Workflowy unreachable; carried across a restart too) until it ends and says its own, so the engine check never reads them cleared mid-pass; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. Every Workflowy daemon call of the pass carries one PassDeadline (WORKFLOWY_DEADLINE s each): the first without an answer trips the rest of the pass, which runs on without Workflowy and reports workflowy: unreachable, on its end beat and on the first beat of every pass after it until one ends without a miss (so the row says it all through an outage and the engine check can count fifteen minutes of it); the next pass tries again.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends, its first beat saying the last pass's errors again (a step that raised, Workflowy unreachable; carried across a restart too) until it ends and says its own, so the engine check never reads them cleared mid-pass; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. One PassDeadline bounds each Workflowy call by WORKFLOWY_DEADLINE and all Workflowy waiting by WORKFLOWY_TOTAL: a miss or spent total trips the same path; the pass runs on without Workflowy and names the cause on its workflowy: unreachable line, on its end beat and on the next passes' first beats until one ends without a miss (the engine check's fifteen-minute outage rule is unchanged); the next pass tries again.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
     ``gone(session) → bool`` and ``seats`` (Seats.step's world: recover, batch, wake, nudge). ``deadline``: the
-    seconds one Workflowy daemon call of a pass may take (``WORKFLOWY_DEADLINE``)."""
+    seconds one Workflowy daemon call may take (``WORKFLOWY_DEADLINE``); ``workflowy_total``: the pass's total Workflowy
+    waiting (``WORKFLOWY_TOTAL``), inside that same PassDeadline."""
 
     def __init__(self, store: Store, seats: Seats | None = None, *, boot_at=READ, world: dict | None = None,
-                 clock=time.time, deadline: float = WORKFLOWY_DEADLINE):
+                 clock=time.time, deadline: float = WORKFLOWY_DEADLINE, workflowy_total: float = WORKFLOWY_TOTAL):
         self.deadline = float(deadline)
+        self.workflowy_total = float(workflowy_total)
         self.store = store
         self.seats = seats if seats is not None else Seats(store)
         self.world = dict(world or {})
@@ -129,8 +136,9 @@ class Keeper:
 
     def run_pass(self, now: float | None = None) -> dict:
         """One pass (§5's order) → {pass, started_at, ended_at, steps: {name: [what it did]}, errors: {name: [...]}}.
-        Its Workflowy daemon calls share one PassDeadline: when one gets no answer, the rest of the pass runs without
-        Workflowy and ``errors["workflowy"]`` says so, on its end beat and on the next pass's first beat, which a pass
+        Its Workflowy daemon calls share one PassDeadline: when one gets no answer or their total Workflowy waiting is
+        spent, the rest of the pass runs without Workflowy and ``errors["workflowy"]`` names the cause, on its end beat
+        and on the next pass's first beat, which a pass
         in an outage writes at once (no pause after a pass that waited out the deadline); a pass that ends without a
         miss clears it. So the heartbeat says it for as long as no pass reaches Workflowy. Every other error of a pass
         (a step that raised) is said on its end beat and on the next pass's first beat too, so a reader that looks
@@ -141,7 +149,7 @@ class Keeper:
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._step(report, health.TABLE, self._table)   # before the first beat: both beats of every pass say it
         self._beat(now, None, {**report, "errors": {**self.carried, **report["errors"]}})   # the last pass's said again
-        reach = PassDeadline(self.deadline)
+        reach = PassDeadline(self.deadline, total=self.workflowy_total)
         with pass_deadline(reach):
             self._step(report, "intents", lambda: self._settle(now))
             self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
