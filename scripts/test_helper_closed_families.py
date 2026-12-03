@@ -1,6 +1,8 @@
 """A program's closed families bind at helper start (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): a helper whose family
 the program's allocator line closes steps down the helpers ladder [ap:UM3CSW] to the next open family and starts there,
-never refused; a program with that family open, and every worker, start exactly as asked."""
+never refused; a program with that family open, and every worker, start exactly as asked. The engine's admission reads
+the same live closed set: a worker on a closed family is refused, a helper steps down, and a recorded line it cannot
+read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer decides nothing)."""
 import json
 from types import SimpleNamespace
 
@@ -10,7 +12,10 @@ import oc_common
 import oc_posture
 import oc_seat
 import oc_seat_posture as posture
-from engine.switchboard import admission
+import oc_view
+import workflowy_invocation as I
+from engine.switchboard import admission, checks
+from test_engine_deadline import Daemon, serving
 
 PROG = "[ap:PROG]"
 LADDERS = {"helpers": {     # the seat ladders page's helpers ladder, as it reads today
@@ -264,40 +269,126 @@ def test_oc_sh_seat_quick_helper_binds_through_the_same_start(start, monkeypatch
 
 # ---------------------------------------------------------------------------------------------- the engine's admission
 
+class Records(Daemon):
+    """test_engine_deadline's synthetic daemon (the MCP wire only: the stdlib client, run_bounded's thread and the
+    keeper's PassDeadline stay real, [ap:RVDI86]) answering each node read with its note in ``notes``; a node it does
+    not hold is the daemon's error."""
+
+    def __init__(self, notes: dict):
+        super().__init__()
+        self.notes, self.reads = notes, []
+
+    def reply(self, family, verb, params):
+        if (family, verb) != ("node", "read"):
+            return super().reply(family, verb, params)
+        handle = params.get("node_handle")
+        self.reads.append(handle)
+        text = (f"{handle} a node\n{self.notes[handle]}" if handle in self.notes else
+                json.dumps({"success": False, "error": {"code": "not_found", "message": f"{handle} is not a node"}}))
+        return {"content": [{"type": "text", "text": text}]}
+
+
+def conductor_state(closed) -> str:
+    """A ConductorState note recording the allocator line in force: its ``closed:`` list."""
+    return f"```yaml\nconductor_state:\n  version: 3\n  allocator: {{state: running, closed: {json.dumps(closed)}}}\n```\n"
+
+
 @pytest.fixture
 def admit(tmp_path, monkeypatch):
-    """admission.read offline: the look is a state.json closing Go; the status page, bands, ladder and lines faked."""
+    """admission.read with its live closed-set read whole, against the synthetic daemon holding the program's root
+    (naming ConductorState [ap:ST], which closes nothing until a test says) and no look (no state.json: the retired
+    loop); the status page, bands, ladder and lines faked."""
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "state.json").write_text(json.dumps({"programs": {PROG: {"rule": {"hard": ["opencode-go:main"]}}}}),
-                                         encoding="utf-8")
     monkeypatch.setattr(admission, "_note", lambda handle: "")
     monkeypatch.setattr(oc_posture, "parse_queue", lambda note: {"entries": []})
     monkeypatch.setattr(posture, "read_bands", lambda: ({"go": "wall", "ollama": "cold"}, "21:00 UTC", None))
     monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "[ap:UM3CSW]"))
     monkeypatch.setattr(admission, "_lines", lambda program, rule: (2, ["implementer"]))
     monkeypatch.setattr(admission, "_running", lambda program, roles: 0)
-    return tmp_path
+    monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
+    daemon = Records({PROG: ROOT, "[ap:ST]": conductor_state([])})
+    with serving(daemon) as url:
+        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
+        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
+        yield daemon
 
 
-def commitment(*flags):
-    return {"program": PROG, "agent": "quick-ds41go-flash", "command": [
-        "quick", "--agent", "quick-ds41go-flash", "--socket", "[ap:S]", "--program", PROG, *flags, "--no-wait"]}
+def commitment(*flags, agent="quick-ds41go-flash"):
+    return {"program": PROG, "agent": agent, "command": [
+        "quick", "--agent", agent, "--socket", "[ap:S]", "--program", PROG, *flags, "--no-wait"]}
 
 
-def test_admission_still_refuses_a_worker_on_a_closed_family(admit):
-    assert admission.read(commitment()) == (False, f"the allocator has go closed for {PROG} (opencode-go:main)")
+OPEN = "0 of 2 implementer line(s) in use · ollama cold"
+ON_GO = f"the allocator has go closed for {PROG} (ConductorState [ap:ST])"
+DEADLINE = 2.0
+
+
+def test_admission_refuses_a_worker_on_a_family_the_recorded_line_closes_with_no_look(admit, tmp_path):
+    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    assert not (tmp_path / "state.json").exists()
+    assert admission.read(commitment()) == (False, ON_GO)
+    assert admit.reads == [PROG, "[ap:ST]"]                                    # the root, then its ConductorState, live
+
+
+def test_admission_lets_a_worker_on_an_open_family_through(admit):
+    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
 
 
 @pytest.mark.parametrize("flags", [("--helper",), ("--parent-seat", "ses_lead"), ("--parent-seat=ses_lead",)])
 def test_admission_steps_a_helper_commitment_down_instead(admit, flags):
-    ok, found = admission.read(commitment(*flags))
-    assert ok and found == ("0 of 2 implementer line(s) in use · ollama cold · the helper steps down from "
-                            f"quick-ds41go-flash to quick-ds41ollama-flash (the allocator has go closed for {PROG} "
-                            "(opencode-go:main))")
+    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    assert admission.read(commitment(*flags)) == (
+        True, f"{OPEN} · the helper steps down from quick-ds41go-flash to quick-ds41ollama-flash ({ON_GO})")
+
+
+def test_admission_still_counts_the_allocators_look_where_one_has_run(admit, tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({"programs": {PROG: {"rule": {"hard": ["opencode-go:main"]}}}}),
+                                         encoding="utf-8")
+    assert admission.read(commitment()) == (False, f"the allocator has go closed for {PROG} (the allocator's look)")
 
 
 def test_admission_names_a_helper_commitment_with_no_open_rung(admit):
-    (admit / "state.json").write_text(json.dumps({"programs": {PROG: {"rule": {
-        "hard": [f"{account}:main" for account in oc_posture.METER_FAMILIES]}}}}), encoding="utf-8")
+    admit.notes["[ap:ST]"] = conductor_state(sorted(set(FAMILIES.values())))
     ok, found = admission.read(commitment("--helper"))
     assert not ok and found.endswith("no rung of the helpers ladder is on an open family: no helper seat to start")
+
+
+def test_a_missing_state_json_alone_is_no_failure(admit, tmp_path):
+    assert not (tmp_path / "state.json").exists()                              # the retired loop: no look at all
+    assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
+    admit.notes["[ap:ST]"] = "```yaml\nconductor_state:\n  version: 3\n```\n"   # read, and it records no line
+    assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
+
+
+@pytest.mark.parametrize("notes,why", [
+    ({PROG: "no records here"}, f"{PROG}'s root names no quick_state and no ConductorState"),
+    ({PROG: ROOT, "[ap:ST]": "no state here"}, "its ConductorState [ap:ST] does not parse"),
+    ({PROG: ROOT}, "[ap:ST] is not a node"),
+])
+@pytest.mark.parametrize("agent,flags", [("quick-ds41ollama-flash", ()), ("quick-ds41go-flash", ("--helper",))])
+def test_an_unreadable_recorded_line_fails_the_commitment_named_never_closed_to_nothing(admit, notes, why, agent, flags):
+    """Read as closed to nothing, the open worker would pass and the helper would start as asked: each fails instead."""
+    admit.notes.clear()
+    admit.notes.update(notes)
+    ok, found = admission.read(commitment(*flags, agent=agent))
+    assert not ok and found.startswith(f"{PROG}'s allocator line in force could not be read (") and why in found
+
+
+def test_inside_a_keeper_pass_a_recorded_line_workflowy_does_not_answer_decides_nothing(admit, monkeypatch):
+    """checks.run's contract: a read that met the pass's deadline decides nothing (the commitment is matched again next
+    pass, never failed on it). The line is read under the pass's own deadline, never cut at recorded_blocks' bound,
+    held below it here as 10 s is below the keeper's 25 s; outside a pass the same silence is doubt: it fails, named."""
+    monkeypatch.setattr(posture, "CLOSED_READ_S", 1.0)
+    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    ctx = checks.Ctx(None, None, 0.0, commitment=commitment())
+    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: the refusal is a decision
+        assert checks.run(["admission"], ctx) == ("admission", checks.Check(False, ON_GO))
+    admit.mode = "hang"                                                       # Workflowy stops answering
+    reach = I.PassDeadline(DEADLINE)
+    with I.pass_deadline(reach):
+        with pytest.raises(I.WorkflowyUnreachable, match="the check admission could not reach Workflowy"):
+            checks.run(["admission"], ctx)
+    assert reach.first == f"no answer to node read within {DEADLINE:g} s"
+    assert checks.run(["admission"], ctx) == ("admission", checks.Check(
+        False, f"{PROG}'s allocator line in force could not be read (no reply within 1s)"))
