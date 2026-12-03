@@ -6219,13 +6219,19 @@
       const said=lib?.listSummary?lib.listSummary($('history-rounds-list'),s):{text:lib?lib.summary(s):'',label:''};
       text(head,said.text);if(typeof head.setAttribute==='function'){if(said.label)head.setAttribute('aria-label',said.label);else head.removeAttribute('aria-label');}
     }
+    // @beacon[
+    //   id=opc-pane@paintRoundsPanel,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=Paints the existing desktop Rounds host through the shared painter, passing independent OR'd Desk/star/note display choices and keeping the existing unread counts, commands, placement and marks owners. Header controls only change that presentation.,
+    // ]
     function paintRoundsPanel() {
       // A different view can temporarily lack rows; do not paint an empty window over the docked list.
       if(state.roundsDocked && !state.roundItems && state.roundsShown?.size)return;
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
-      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},desk:!!state.roundsDesk,notedOnly:!!state.roundsNoted,reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
         hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource,
         // B1 listening: each readable row's 🔊 and its ⋯'s first Read aloud open that exact message through the one rounds
         // owner (no mark, no jump). Without the player loaded there is no icon and no menu action.
@@ -6239,8 +6245,10 @@
       // Red while any round is unread, and then a click target (Enter too) that brings the first unread round into view.
       const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
         if(typeof sum.removeAttribute==='function'){if(s.total){sum.tabIndex=0;sum.title='Show the first unread round';}else{sum.removeAttribute('tabindex');sum.removeAttribute('title');}}}
-      text($('history-rounds-empty'),only?'No starred round here.':archived(state.session)?'No finished round in this conversation.':'No finished round here yet.');
+      text($('history-rounds-empty'),only || state.roundsDesk || state.roundsNoted?'No row matches these choices.':archived(state.session)?'No finished round in this conversation.':'No finished round here yet.');
       const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
+      $('history-rounds-desk')?.setAttribute('aria-pressed',String(!!state.roundsDesk));
+      $('history-rounds-noted')?.setAttribute('aria-pressed',String(!!state.roundsNoted));
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
       if(state.roundsPlace==='note')aimRounds();
     }
@@ -7309,7 +7317,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer. Reload explicitly reopens through the selection owner rather than attaching the shown view. Deliberate scroll input retires the pending owned write before native delivery; the shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer, including the independent Desk/star/note Rounds display toggles on the existing filter seam. Reload reopens through the selection owner. Deliberate scroll input retires the pending owned write before native delivery; shared Rounds pills, badge updates and edge policy keep their existing handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7440,7 +7448,7 @@
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
         // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
         // round while any is unread, else at your place (seen-latest.js placeOpening).
-        if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
+        for(const [id,key] of [['starred','roundsStarred'],['desk','roundsDesk'],['noted','roundsNoted']]) if($('history-rounds-'+id))$('history-rounds-'+id).onclick=()=>{state[key]=!state[key];
           if(state.roundsPlace==='note')state.roundsPlace=readingPlace();
           if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
             globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();state.roundsAim=true;}};

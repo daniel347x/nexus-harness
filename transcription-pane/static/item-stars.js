@@ -855,7 +855,7 @@
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
     // A null in gone is a view-only cleared row. An active star overrides it; leaving the pane forgets it.
     const fits = ([key, e]) => !!e && (scope === 'all' || (scope === 'conversation' ? e.session === here.session :
-      !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
+      !!here.program && e.label?.program === here.program)) && (!list.deskOnly || deskEntries(e).length > 0) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
     const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && (!isStarred(key) || stars.get(key)?.pending) && !!noteOf(key)).filter(fits);
     // Positive and NOT tag chips (item-tags.js) narrow what scope, kinds and the text filter admit; pool, when asked for, is
@@ -1011,7 +1011,7 @@
   //   id=opc-pane@opcItemStars.paintList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reconciles the shared mounted ★ list by item key. Changed entries patch their own rows; scope order and positive or NOT tag chips reconcile membership through scoped and each reconcile hands the tag bar its wider count pool. Transient picker controls patch rows directly and do not reconcile this list. Press text selection and pane visibility hold queued changes. Reads keep the current head and blank tail; an unchanged callback touches no rows.,
+  //   comment=Reconciles the shared mounted Starred list by item key. Scope order Desk-only star/note choices and positive or NOT tags reconcile the same pool through scoped; changed entries patch only their own rows. Transient picker controls stay local. Press selection and pane visibility hold queued changes; reads keep the head and blank tail and unchanged callbacks touch no rows.,
   // ]
   function paintList(force = false, keys = [], structure = false) {
     if (!list) return;
@@ -1024,7 +1024,7 @@
     const scope = open.shown = (open.scope === 'conversation' && !here.session) || (open.scope === 'program' && !here.program) ? 'all' : open.scope;
     const where = scope + '\n' + (scope === 'all' ? '' : scope === 'program' ? here.program : here.session);
     const chosen = tagging()?.signature() || '';  // positive and NOT chips: a change of them is a change of membership
-    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter, chosen]), otherMode = mode !== open.mode;
+    const otherScope = where !== open.where, mode = JSON.stringify([open.kinds, open.sort, open.filter, chosen, open.deskOnly]), otherMode = mode !== open.mode;
     const reconcile = open.structure || otherScope || otherMode;
     if (otherScope) { open.anchor = null; open.tail.remove(); items.scrollTop = 0; }
     const anchor = !otherScope && (reconcile || patches.size) ? listAnchor() : null;
@@ -1386,7 +1386,7 @@
   //   id=opc-pane@opcItemStars.paintListRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Patches one keyed Starred row while retaining its heading menus reader and note nodes. A user message recognized by the existing Desk-stamp parser gains data-desk for the shared cobalt and burnt-orange presentation; ordinary rows and saved source stay unchanged. Tags notes reading and action state still come from their existing owners.,
+  //   comment=Patches one keyed Starred row while retaining its heading menus reader and note nodes. User messages recognized by the existing Desk-stamp parser gain cobalt and burnt-orange presentation, a compact ruling summary and sibling View links opening exact DR ids. Ordinary rows and saved source stay unchanged; tags notes reading and actions keep their existing owners.,
   // ]
   function paintListRow(row, entry, noted) {
     const {key, owner, li, head, line, excerpt, where, el} = row, doc = li.ownerDocument;
@@ -1408,7 +1408,24 @@
         const when = entryWhen(entry, el);
         if (line.children.length > 1) line.lastChild.replaceWith(when); else line.append(when);
       }
-      textOf(excerpt, entry.excerpt || '(no text)');
+      const decisions = deskEntries(entry);
+      textOf(excerpt, decisions.length ? decisions.map(item => 'ℹ️ ' + (item.title || item.id) +
+        (item.program ? ' · ' + item.program : '')).join('\n') : entry.excerpt || '(no text)');
+      if (decisions.length && !row.deskLinks) {
+        row.deskLinks = el('div', undefined, 'opc-stars-desk-links');
+        for (const item of decisions) {
+          const link = el('a', 'View ↗', 'opc-desk-view'); link.href = '/glimpse.html?handle=' + encodeURIComponent(item.id);
+          link.title = 'Open ' + item.id + ' in View';
+          link.addEventListener('click', event => {
+            event.stopPropagation();
+            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+            const win = doc.defaultView || globalThis, open = win.opcHandleLinks?.openInView || win.opcOpenInView;
+            if (open) { event.preventDefault(); open(item.id, {node: link}); }
+          });
+          row.deskLinks.append(link);
+        }
+        li.insertBefore(row.deskLinks, li.children[1]);
+      } else if (!decisions.length && row.deskLinks) { row.deskLinks.remove(); row.deskLinks = null; }
     }
     textOf(where, place(entry) + (off ? ' · unstarred' : ''));
     Object.assign(row, {entry, noted});
@@ -1538,20 +1555,20 @@
     try { const kept = JSON.parse(localStorage.getItem(LIST_KEY)); return kept && typeof kept === 'object' ? kept : {}; } catch (_) { return {}; }
   }
   function rememberList() {
-    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds, sort: list.sort})); } catch (_) { /* display preference only */ }
+    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds, sort: list.sort, deskOnly: list.deskOnly})); } catch (_) { /* display preference only */ }
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts one keyed list on either host, with one map of mounted rows and a scroller observer for visible note Markdown. Retains scope sort grey rows saved readers and shared note folds. Where the page loads item-tags.js it mounts the shared bar and hands it repaint shown keys labels and the existing scroller for transient picking and desktop hover; no second list is made. Press text selection and pane visibility hold row and Markdown updates. The mount also carries the unchanged items playlist and listenable entrances which read saved copies only through loadBody.,
+  //   comment=Mounts the shared keyed Starred list on either host with its existing scope sort star/note choices readers note folds tag bar and reading holds. A remembered Desk toggle narrows the same starred or noted pool through the existing stamp parser, without a new entry kind store or read. The items playlist follows that same filtered list; saved bodies still load only through loadBody.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
     closeList();
     const doc = host.ownerDocument, el = maker(doc), kept = rememberedList();
     list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted', 'none'].includes(kept.kinds) ? kept.kinds : 'both', sort: kept.sort === 'date' ? 'date' : 'manager',
-      filter: '', here, show, open: new Set(), bodies: new Map(), reading: new Map(), gone: new Map(), rows: new Map(),
+      filter: '', deskOnly:kept.deskOnly === true, here, show, open: new Set(), bodies: new Map(), reading: new Map(), gone: new Map(), rows: new Map(),
       patches: new Set(), dirty: false, pressed: false, anchor: null, where: null};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top');
     const scopes = el('div', undefined, 'opc-stars-scopes'), kinds = el('div', undefined, 'opc-stars-kinds'), filter = el('input', undefined, 'opc-stars-filter');
@@ -1577,6 +1594,10 @@
       });
       kinds.append(b);
     }
+    const deskFilter = el('button', '⚖️ Desk', 'opc-stars-desk-filter'); deskFilter.type = 'button';
+    deskFilter.title = 'Show only Desk decisions among the starred or noted items';
+    deskFilter.setAttribute('aria-pressed', String(list.deskOnly));
+    deskFilter.addEventListener('click', () => { list.deskOnly = !list.deskOnly; deskFilter.setAttribute('aria-pressed', String(list.deskOnly)); list.anchor = null; rememberList(); paintList(true); });
     filter.type = 'search'; filter.placeholder = 'Filter'; filter.autocomplete = 'off'; filter.spellcheck = false; filter.setAttribute('aria-label', 'Filter the starred items');
     filter.addEventListener('input', () => { list.filter = filter.value; list.anchor = null; paintList(); });
     const sort = el('select', undefined, 'opc-stars-sort'); sort.setAttribute('aria-label', 'Sort Starred');
@@ -1595,7 +1616,7 @@
     unavailable.hidden = true; unavailable.setAttribute('role', 'status');
     group.title = 'Items you unstarred that still carry a note: tap an entry for its saved copy, Note, Delete note, or ☆ Star to restore it exactly';
     tail.setAttribute('aria-hidden', 'true'); tail.style.flex = 'none';
-    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
+    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, deskFilter, kinds, sort, filter);
     panel.append(top, items, empty, unavailable);
     if (globalThis.opcSeenLatest?.roundNoteFolds) {
       const actions = el('div', undefined, 'round-note-actions');
@@ -1747,16 +1768,17 @@
   //   id=opc-pane@opcItemStars.aimList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears the text filter and every positive or NOT tag chip through clearFilter and reconciles the same keyed rows in place; an unchanged aim does not initiate a row update.,
+  //   comment=An entry point selects scope and lights its requested kind without turning off the other. Clears Desk-only text and positive or NOT tag filters so the entrance shows what it promises, then reconciles the same keyed rows; an unchanged aim initiates no row update.,
   // ]
   function aimList({scope = null, kind = null} = {}) {
     if (!list) return false;
-    const before = list.scope + list.kinds + list.filter;
+    const before = list.scope + list.kinds + list.filter + list.deskOnly;
     if (scope) list.scope = scope;
     if (kind && list.kinds !== kind && list.kinds !== 'both') list.kinds = list.kinds === 'none' ? kind : 'both';
     if (list.filter) list.filter = list.filterBox.value = '';
+    if (list.deskOnly) { list.deskOnly = false; list.host.querySelector('.opc-stars-desk-filter')?.setAttribute('aria-pressed', 'false'); }
     const untagged = !!list.tagBar && !!tagging()?.clearFilter();  // a way in shows what it promises: no tag filter either
-    if (untagged || list.scope + list.kinds + list.filter !== before) { list.anchor = null; rememberList(); paintList(true); }
+    if (untagged || list.scope + list.kinds + list.filter + list.deskOnly !== before) { list.anchor = null; rememberList(); paintList(true); }
     return true;
   }
   // @beacon[

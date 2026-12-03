@@ -2930,17 +2930,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const said=lib?.listSummary ? lib.listSummary($('rounds-list'),s) : {text:lib ? lib.summary(s) : '',label:''};
     text(head,said.text); if (said.label) head.setAttribute('aria-label',said.label); else head.removeAttribute('aria-label');
   }
+  // @beacon[
+  //   id=opc-pane@phonePaintRoundsSheet,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Paints the existing phone Rounds sheet through the shared painter with independent OR'd Desk/star/note choices. Keeps existing counts placement note behavior marks and commands; the header choices are presentation only.,
+  // ]
   function paintRoundsSheet() {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
     const chat=shown(), reads=roundReads(chat), opened=state.roundsOpened?.key === (chat && thinkingMemory(chat).conversation) ? state.roundsOpened.id : null;
-    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},reads,opened,you:chat?.you || 'You',
+    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},desk:!!state.roundsDesk,notedOnly:!!state.roundsNoted,reads,opened,you:chat?.you || 'You',
       hold:globalThis.opcItemStars?.readWhole ? phoneRoundWhole : null,onNoteLayout:()=>{ roundsHead(); growRounds(); }}) : 0;
     $('rounds-empty').hidden=listed > 0; roundsHead(s);
     if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unread
     // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
     const all=$('rounds-seen'); if (all) { all.hidden=!reads; all.disabled=!reads || !outlineSettled(chat) || !s.total; }
-    text($('rounds-empty'),only ? 'No starred round here.' : shown()?.reader.backend === 'history' ? 'No finished round in this conversation.' : 'No finished round here yet.');
+    text($('rounds-empty'),only || state.roundsDesk || state.roundsNoted ? 'No row matches these choices.' : shown()?.reader.backend === 'history' ? 'No finished round in this conversation.' : 'No finished round here yet.');
     const filter=$('rounds-starred'); if (filter) { filter.hidden=!store; filter.setAttribute('aria-pressed',String(only)); }
+    $('rounds-desk')?.setAttribute('aria-pressed',String(!!state.roundsDesk));
+    $('rounds-noted')?.setAttribute('aria-pressed',String(!!state.roundsNoted));
     if (state.roundsPlace === 'note' && state.roundsAim) state.roundsAimDue=true;
     growRounds();
   }
@@ -2948,8 +2956,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // every unread round, which the filter never hides), or all, in a sheet fitted afresh to them and placed again as it
   // opened, at the earliest unread round else Dan's place (fitRounds): turning ★ off after a few starred rows gives every
   // round the sheet's whole height again.
-  function starredRounds() {
-    state.roundsStarred=!state.roundsStarred;
+  function starredRounds(filter = 'starred') {
+    const key = filter === 'desk' ? 'roundsDesk' : filter === 'noted' ? 'roundsNoted' : 'roundsStarred';
+    state[key]=!state[key];
     if (!roundsOpen()) return;
     if (state.roundsPlace === 'note') state.roundsPlace=readingPlace();
     state.roundsShown=new Set(); $('rounds-list').replaceChildren(); $('rounds-panel').style.height=''; paintRoundsSheet(); fitRounds();
@@ -7356,6 +7365,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open sheet and the dots.
     globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>{ if (shown()) offerLatest(shown()); });
     $('rounds-starred')?.addEventListener('click',starredRounds);
+    $('rounds-desk')?.addEventListener('click',()=>starredRounds('desk'));
+    $('rounds-noted')?.addEventListener('click',()=>starredRounds('noted'));
     // The head's red "N unread": a tap brings the first unread round into the list's view (seen-latest.js placeRounds).
     $('rounds-summary').addEventListener('click',()=>{ if (roundsOpen() && state.rounds?.total) { globalThis.opcSeenLatest?.placeRounds($('rounds-list'),'first'); roundsHead(); } });
     // A finger on the open sheet, or its list still moving (a drag, a fling, the wheel): growRounds waits.

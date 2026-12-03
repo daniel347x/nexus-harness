@@ -887,6 +887,13 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list .round-star { flex: none; width: 44px; padding: 0; font-size: 21px; border: 0; border-radius: 10px; background: #151a24; color: var(--dim); }
 #m-rounds-list .round-star[aria-pressed="true"], #m-rounds-starred[aria-pressed="true"] { color: #ffd75e; }
 #m-rounds-starred { flex: none; padding: 7px 12px; font-size: 15px; }
+#m-rounds-desk, #m-rounds-noted { flex: none; padding: 7px 10px; font-size: 15px; }
+#m-rounds-desk[aria-pressed="true"] { color: var(--desk-accent); border-color: var(--desk-border); }
+#m-rounds-noted[aria-pressed="true"] { color: #ffd75e; }
+#m-rounds-list > li > .round-desk-links { grid-column: 2; grid-row: 1; justify-self: end; align-self: end; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 2px 8px 5px; color: #b8d7ff; font-size: 13px; }
+#m-rounds-list > li[data-desk="true"] > .round-jump { padding-bottom: 28px; }
+.opc-stars-desk-links { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 4px 0; color: #b8d7ff; }
+.opc-stars-desk-filter[aria-pressed="true"] { color: var(--desk-accent); border-color: var(--desk-border); }
 #m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
 #m-rounds-panel .round-note-actions button { min-height: 36px; padding: 4px 8px; font-size: 14px; }
 #m-rounds-list .round-note-fold, #m-starred .opc-stars-note-fold { font-size: 14px; line-height: 1.4; }

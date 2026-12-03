@@ -4648,6 +4648,12 @@ Read-only: nothing in it changes a ruling.
   receives the complete stamped ruling record, not the compact display; source Copy remains the exact message.
   Older stamped pass-ups and the Desk's older batch notices use the same compact display, reading their titles from
   the existing history endpoint. Inbox messages are not compacted.
+- **Rounds and Starred:** Rounds has independent **⚖️ Desk**, **📝 Notes** and **★ Stars** choices on desktop and phone.
+  Lit choices are OR'd, every unread round stays listed, and all off shows the ordinary full list. This is a filter over
+  the same existing rows, not new round membership or read marks. Desk rows show their compact title and program in the
+  same blue-orange palette, with sibling **View ↗** links that open one ruling without jumping. Notes, replies and holds
+  keep their existing actions. Starred's **⚖️ Desk** choice narrows its existing starred or noted pool; it never adds an
+  unstarred, unnoted item. The star/notes split uses the same presentation predicate seam, with no store change.
 - **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; six hours on every normal opening). **One** has a
   `DR-YYYYMMDD-NNN` field and **Open** for reading an individual ruling by hand. Then the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is

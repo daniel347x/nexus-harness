@@ -1,0 +1,65 @@
+<!doctype html><meta charset="utf-8"><title>Desk decisions in the shared Rounds painter</title>
+<style>body{background:#111;color:#eee}iframe{display:block;border:0;margin:8px}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], evidence = [];
+  const check = (name, passed) => { checks.push({name, passed: !!passed}); if (!passed) throw Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    const names = ['sessions.css', 'm.css', 'seen-latest.js', 'message-markdown.js'];
+    const files = Object.fromEntries(await Promise.all(names.map(async name => [name, await (await fetch('../static/' + name)).text()])));
+    const source = '[desk:DR-20261203-001]\nTitle: Keep the current plan\nProgram: [ap:ABC123]\nOutcome: settled\nState: active\nRuling:\nKeep it.\n[/desk:DR-20261203-001]';
+    for (const phone of [false, true]) {
+      const frame = document.createElement('iframe'); frame.style.width = (phone ? 390 : 900) + 'px'; frame.style.height = '700px'; document.body.append(frame);
+      await new Promise(resolve => { frame.onload = resolve; frame.srcdoc = '<!doctype html><meta charset="utf-8"><body><ol id="' +
+        (phone ? 'm-rounds-list' : 'history-rounds-list') + '" style="height:650px"></ol></body>'; });
+      const w = frame.contentWindow, d = w.document, label = phone ? 'phone' : 'desktop', list = d.querySelector('ol');
+      const style = d.createElement('style'); style.textContent = files[phone ? 'm.css' : 'sessions.css']; d.head.append(style);
+      for (const name of ['seen-latest.js', 'message-markdown.js']) { const script = d.createElement('script'); script.textContent = files[name]; d.body.append(script); }
+      const opened = [], jumps = [], marked = [];
+      w.opcOpenInView = id => opened.push(id);
+      const message = (seq, head) => ({seq, uuid: 'message-' + seq, time: 1800000000 + seq, head, tail: head,
+        star: {key: 'item:opencode:ses_fixture256@message-' + seq, ref: 'ref-' + seq}});
+      const desk = message(0, source), starred = message(2, 'A starred ordinary message.'), noted = message(4, 'An ordinary message with a note.');
+      const reply = seq => message(seq, 'The reply.');
+      const round = (id, user, seq, read) => ({id, read, info: {you: user ? [user] : [], reply: reply(seq),
+        star: reply(seq).star, whole: true, final: true, tools: 0, start: 1800000000 + seq, end: 1800000000 + seq,
+        seq, epoch: 'fixture', readKey: reply(seq).star.key}});
+      const rounds = {rounds: [round('r1', desk, 1, true), round('r2', starred, 3, true), round('r3', noted, 5, true),
+        round('r4', null, 6, false)], first: 'r4', live: null, total: 1};
+      const store = {available: true, isStarred: key => key === starred.star.key, noteOf: key => key === noted.star.key ? 'Keep this note.' : ''};
+      const reads = {available: true, set: (...args) => marked.push(args)};
+      const paint = (deskOn, starsOn, notesOn) => w.opcSeenLatest.paintRounds(list, rounds, {shown: new Set(),
+        jump: (...args) => jumps.push(args), stars: {store, only: starsOn}, desk: deskOn, notedOnly: notesOn, reads});
+      const keys = () => [...list.children].map(li => li.dataset.key);
+      paint(false, false, false);
+      check(label + ' all choices off retains every existing row', list.children.length === 7);
+      const deskRow = [...list.children].find(li => li.dataset.desk === 'true');
+      check(label + ' Desk row has its summary and a blue-orange background instead of a blank stub', deskRow &&
+        deskRow.querySelector('.round-line').textContent.includes('Keep the current plan') &&
+        w.getComputedStyle(deskRow.querySelector('.round-jump')).backgroundImage.includes('linear-gradient') &&
+        deskRow.getBoundingClientRect().height > 30);
+      deskRow.querySelector('.opc-desk-view').click();
+      check(label + ' View opens only the ruling without jumping or marking', opened.join() === 'DR-20261203-001' && jumps.length === 0 && marked.length === 0);
+      paint(true, false, false);
+      check(label + ' Desk alone shows its row and keeps the unread reply', keys().join() === 'you:message-0,r4');
+      paint(false, true, false);
+      check(label + ' star alone shows its row and keeps the unread reply', keys().join() === 'you:message-2,r4');
+      paint(true, true, false);
+      check(label + ' Desk and star are OR choices', keys().join() === 'you:message-0,you:message-2,r4');
+      paint(false, false, true);
+      check(label + ' the independent notes choice shows its row and keeps unread', keys().join() === 'you:message-4,r4');
+      paint(true, true, true);
+      check(label + ' all three choices OR without changing the ledger', keys().join() === 'you:message-0,you:message-2,you:message-4,r4' &&
+        rounds.rounds.length === 4 && marked.length === 0 && desk.head === source);
+      const jump = list.querySelector('.round-jump'); jump.click();
+      check(label + ' ordinary row taps retain their jump', jumps.length === 1 && marked.length === 0);
+      evidence.push({host: label, keys: keys(), opened, jumps, marked});
+      await sleep(10);
+    }
+  } catch (error) { checks.push({name: String(error.stack || error), passed: false}); }
+  const result = {passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks, evidence};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2); document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>

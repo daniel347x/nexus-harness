@@ -42,6 +42,19 @@
       check(label + ' Starred recognizes the same stamp parser and shares the palette', starred.dataset.desk === 'true' &&
         paint(starred).backgroundImage === paint(desk.node).backgroundImage && paint(starred).borderLeftColor === 'rgb(245, 155, 82)');
       check(label + ' presentation makes no write', requests.every(request => request.method === 'GET'));
+      const filter = d.querySelector('.opc-stars-desk-filter');
+      filter.click();
+      check(label + ' Starred Desk toggle narrows the existing pool', d.querySelectorAll('.opc-stars-item').length === 1 &&
+        d.querySelector('.opc-stars-item').dataset.key === deskKey && filter.getAttribute('aria-pressed') === 'true');
+      const opened = []; w.opcOpenInView = id => opened.push(id);
+      d.querySelector('.opc-stars-desk-links a').click();
+      check(label + ' Starred View opens one ruling without expanding the saved copy', opened.join() === 'DR-20261203-001' &&
+        !d.querySelector('.opc-stars-item[data-open="true"]'));
+      filter.click();
+      check(label + ' turning off the Desk choice restores the same starred pool', d.querySelectorAll('.opc-stars-item').length === 2 &&
+        requests.every(request => request.method === 'GET'));
+      filter.click(); w.opcItemStars.aimList({scope: 'all'});
+      check(label + ' a deliberate way in clears the Desk filter with the other filters', filter.getAttribute('aria-pressed') === 'false' && d.querySelectorAll('.opc-stars-item').length === 2);
       evidence.push({host: label, background: paint(desk.node).backgroundImage, edge: paint(desk.node).borderLeftColor, requests});
     }
   } catch (error) { checks.push({name: String(error.stack || error), passed: false}); }

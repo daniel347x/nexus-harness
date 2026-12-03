@@ -1264,15 +1264,16 @@
       !!ctx.store, ctx.notes, ctx.menus, !!ctx.marks, !!ctx.press.open, ctx.you, ctx.width,
       ctx.aloud,
       ctx.tags && item ? ctx.tags.appearance(item.key) : '',
-      ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null];
+      ctx.notes && item ? (ctx.store.noteOf?.(item.key) || '') : null,
+      row.decisions?.map(entry => [entry.id, entry.title, entry.program, entry.outcome, entry.state].join('|')).join('\n') || ''];
   }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The shared keyed desktop and phone Rounds painter. Stars notes menus and dots retain last-good marks. The optional one tags module attaches its existing kind and hover card, supplies each row's chips and Tags menu action, and notifies this same painter by changed key; tags never filter rounds or imply a star. An optional aloud callback gives every row whose whole message has a string uuid one 🔊 before its ⋯ (or where the ⋯ would sit) that reads that exact message and never jumps, holds or marks; its one boolean paint slot sits just after the width. Unchanged paint keys touch no row. Geometry is read before writes then in batches after them, preserving the reading place and the phone's scrollbar pin. Jump receives the row's whole-message item as its reset-time fallback; Copy text and hold remain host callbacks. No conversation scroll or body request is owned here.,
+  //   comment=The shared keyed desktop and phone Rounds painter: Desk summaries use the existing stamp parser and sibling View links, with blue-orange presentation. Desk/star/note choices OR over the same existing rows, always retaining unread rounds; all off shows every row. Item keys, facts, marks, holds, jump and whole-message commands are unchanged. Tags notes menus dots and optional aloud keep their existing owners; unchanged paint keys touch no row and batched geometry preserves the reading place. No conversation scroll or body read is owned here.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null, aloud = null}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null, desk = false, notedOnly = false, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null, aloud = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
     const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
@@ -1282,7 +1283,7 @@
       key: li => li.noteItem?.key, title: li => li.what || 'this turn', phone: list.id === 'm-rounds-list',
       changed(keys, all) {
         if (!all && ![...list.children].some(li => keys.has(li.noteItem?.key))) return;
-        paintRounds(list, rounds, {shown, jump, stars, reads, opened, you, hold, onNoteLayout, rowSource, aloud});
+        paintRounds(list, rounds, {shown, jump, stars, desk, notedOnly, reads, opened, you, hold, onNoteLayout, rowSource, aloud});
         onNoteLayout?.();
       },
     });
@@ -1300,10 +1301,17 @@
         key: 'you:' + (message.uuid || round.info.epoch + ':' + message.seq)})),
       ...(round.info.reply ? [{round, key: round.id, item: round.state !== 'live' ? round.info.star : null, whole: wholeAt(round.info.reply, 'assistant')}] : [])
     ]);
+    for (const row of rows) {
+      const message = row.message;
+      row.decisions = message ? globalThis.opcMessageMarkdown?.deskMessageEntries?.(
+        message.head + (message.tail && message.tail !== message.head ? '\n' + message.tail : '')) || [] : [];
+    }
     // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed. An
     // unread round is always listed whole: the ★ view must never hide what the Rounds pill counts (open threads).
     const fresh = state => state === 'first' || state === 'unread';
-    for (const row of rows) if (!only || row.item && store.isStarred(row.item.key) || fresh(row.round.state)) shown.add(row.key);
+    const filtering = only || desk || notedOnly;
+    for (const row of rows) if (!filtering || only && row.item && store.isStarred(row.item.key) ||
+      desk && row.decisions.length || notedOnly && row.item && !!store?.noteOf?.(row.item.key) || fresh(row.round.state)) shown.add(row.key);
     // The pass's plan, from the paint keys alone: an entry whose key is unchanged is reused with no DOM call of any kind.
     const view = list.getBoundingClientRect?.(), width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -1331,7 +1339,7 @@
       if (!anchor && step.before.bottom <= scrollBefore) above.push(step);
     }
     const starts = [], rewritten = [];
-    const nodes = plan.map(({row: {round: {id, info, state, read}, message, key, item, whole}, li: kept, sig, reuse, before}, i) => {
+    const nodes = plan.map(({row: {round: {id, info, state, read}, message, key, item, whole, decisions}, li: kept, sig, reuse, before}, i) => {
       if (reuse) return kept;
       starts.push([measure.length, i]);
       let li = kept;
@@ -1372,7 +1380,30 @@
         li.dataset.state = state; delete li.dataset.wake; delete li.dataset.unread; li.message = null;
         called = ({live: 'Round under way', read: 'Read round', first: 'First unread round'}[state] || 'Unread round') + ': ';
       }
-      text(wake, what); fill(button.lastChild, said, width, measure); li.what = what;
+      const isDesk = decisions.length > 0;
+      if (isDesk) { li.dataset.desk = 'true'; what = '⚖️ Desk'; } else delete li.dataset.desk;
+      const summary = isDesk ? decisions.map(entry => (entry.outcome === 'to-dan' && entry.state === 'active' ? '✋ ' : 'ℹ️ ') +
+        (entry.title || entry.id) + (entry.program ? ' · ' + entry.program : '')).join('\n') : null;
+      text(wake, what); fill(button.lastChild, isDesk ? {head: summary, tail: summary} : said, width, measure); li.what = what;
+      // View is a sibling of the jump button: no nested controls and no change to the row's tap or hold.
+      if (isDesk) {
+        if (!li.deskLinks) { li.deskLinks = doc.createElement('div'); li.deskLinks.className = 'round-desk-links'; li.append(li.deskLinks); }
+        const linksKey = decisions.map(entry => entry.id).join('|');
+        if (li.deskLinks.dataset.ids !== linksKey) {
+          li.deskLinks.dataset.ids = linksKey;
+          li.deskLinks.replaceChildren(...decisions.map(entry => {
+            const link = doc.createElement('a'); link.className = 'opc-desk-view'; link.textContent = 'View ↗';
+            link.href = '/glimpse.html?handle=' + encodeURIComponent(entry.id); link.title = 'Open ' + entry.id + ' in View';
+            link.addEventListener('click', event => {
+              event.stopPropagation();
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              const win = doc.defaultView || globalThis, open = win.opcHandleLinks?.openInView || win.opcOpenInView;
+              if (open) { event.preventDefault(); open(entry.id, {node: link}); }
+            });
+            return link;
+          }));
+        }
+      } else if (li.deskLinks) { li.deskLinks.remove(); li.deskLinks = null; }
       button.setAttribute('aria-label', called + what + '. ' + (firstLine(said.head) || '—') + '. ' + meta.textContent + '. Jump to it' +
         (press.open && whole ? '; press and hold (or the context menu) to read it whole' : ''));
       // The read dot, a sibling in a left gutter before the jump (never inside it): with a store, on a finished round's
