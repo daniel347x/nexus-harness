@@ -1321,7 +1321,7 @@ def test_missing_summary_fields_read_state_for_this_managers_forks_only(forking)
 
 
 NO_SOCKET_FORM = ('❌ --fork-self has no socket form: the fork is this conversation, and its job is what was just asked. '
-                  'Run oc.sh seat quick --fork-self [--forklift] --title "‹what›" in the background '
+                  "Run oc.sh seat quick --fork-self [--forklift] --title 'short words' in the background "
                   '(Bash run_in_background: true, timeout: 3600000): the call is its doorbell. '
                   'A Manager meeting this refusal has an old system prompt, started before the merge; '
                   'a fresh Manager Session has the new one. Nothing started.')
