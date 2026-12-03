@@ -34,6 +34,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import config, edges, labels, quote, refs, search, store
+from oc_common import prose_flag
 
 PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l3_history": "P1", "l45_files": "A2", "embed": "B",
           "claims": "C", "units": "E"}
@@ -53,9 +54,11 @@ def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
     p = sub.add_parser("search", help="search evidence in labelled level blocks")
-    p.add_argument("question")
-    p.add_argument("--also", action="append", default=[])
-    p.add_argument("--exact", action="append", default=[])
+    prose_flag(p, "question", required=True, help="the words to look for")
+    prose_flag(p, "--also", action="append", default=[],
+               help="another phrase the hit may contain instead; repeatable")
+    prose_flag(p, "--exact", action="append", default=[],
+               help="a phrase that must appear in the hit; repeatable")
     p.add_argument("--levels", type=numbers)
     p.add_argument("--for", dest="for_", choices=("decide", "card", "precedent", "any"), default="any")
     p.add_argument("--bar", type=numbers)
@@ -80,7 +83,7 @@ def build_parser():
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("verify", help="verify an exact quotation against a whole L1 turn")
-    p.add_argument("quotation")
+    prose_flag(p, "quotation", required=True, help="the exact words to verify")
     p.add_argument("--source")
     p.add_argument("--session")
     p.add_argument("--json", action="store_true")
@@ -129,7 +132,7 @@ def build_parser():
     q.add_argument("--dry-run", action="store_true")
     q = commands.add_parser("revoke")
     q.add_argument("id")
-    q.add_argument("--reason", required=True)
+    prose_flag(q, "--reason", required=True, help="why the claim is withdrawn")
     q.add_argument("--by-turn")
     q = commands.add_parser("confirm")
     q.add_argument("id")

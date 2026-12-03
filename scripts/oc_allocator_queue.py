@@ -2,7 +2,8 @@
 """Dan's allocator overlay: show, add, set, hold, lift, remove, move, spike and check.
 
 Run through oc.sh. --page selects a scratch copy; the default is the live status page.
-Only --note and --why carry supplied words. Automatic lifecycle calls print facts.
+Only --words, --care, --note and --why carry supplied words; every prose flag also takes a
+--X-file PATH, or - for stdin, read literally. Automatic lifecycle calls print facts.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import yaml
 
-from oc_common import WorkflowyHTTP, note_json
+from oc_common import WorkflowyHTTP, note_json, prose_flag
 from oc_posture import QUEUE_PAGE, iso, parse_queue
 
 
@@ -198,8 +199,11 @@ async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_que
 
 
 def queue_flags(parser, *, keep=False):
-    for field in ("class", "care", "note", "hold"):
-        parser.add_argument(f"--queue-{field}", help=f"allocator entry {field}; optional, never a launch requirement")
+    """The shared allocator-entry flags; care, note and hold carry prose with a file/stdin twin."""
+    parser.add_argument("--queue-class", help="allocator entry class; optional, never a launch requirement")
+    for field in ("care", "note", "hold"):
+        prose_flag(parser, f"--queue-{field}",
+                   help=f"allocator entry {field}; optional, never a launch requirement")
     if keep:
         parser.add_argument("--keep-hold", action="store_true", help="keep the allocator hold across this resume")
 
@@ -234,7 +238,7 @@ def card_done(program):
 #   id=oc-allocator-queue@lifecycle,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. Automatic output is factual.,
+#   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. Automatic output is factual; prose repair hints teach a quoted heredoc.,
 # ]
 async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=False, remove=False,
                     fact=None, page=QUEUE_PAGE, show_rules=False):
@@ -269,11 +273,12 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
             if show_rules and entry:
                 print(f"🎛️ {program}: {json.dumps(entry, ensure_ascii=False, default=str)}")
                 command = "lift" if entry["held"] else "set"
-                option = '--why "…"' if entry["held"] else '--note "…"'
-                print(f'  Change it: oc.sh allocator_queue {command} "{program}" {option}')
+                option = "--why-file -" if entry["held"] else "--note-file -"
+                print(f'  Change it: oc.sh allocator_queue {command} "{program}" {option} <<\'EOF\'   '
+                      "# the literal words, then EOF alone on its own line")
             if ensure and not changes.get("note") and not (entry or {}).get("note"):
-                warn(f'{program}: no queue note; add Dan’s words with '
-                     f'oc.sh allocator_queue set "{program}" --note "…"')
+                warn(f"{program}: no queue note; add Dan’s words with "
+                     f"oc.sh allocator_queue set \"{program}\" --note-file - <<'EOF'   # the literal words, then EOF alone on its own line")
         if remove and fact and changed:
             print(f"🎛️ {program}: {fact}, {iso(time.time())}")
     except Exception as error:
@@ -327,11 +332,14 @@ def parser():
         child = sub.add_parser(name)
         child.add_argument("program")
         if name in ("add", "set"):
-            for field in ("words", "class", "care", "note", "release"):
-                child.add_argument(f"--{field}", dest="klass" if field == "class" else field)
+            child.add_argument("--class", dest="klass")
+            for field in ("words", "care", "note"):
+                prose_flag(child, f"--{field}", help=f"allocator entry {field}")
+            child.add_argument("--release")
             child.add_argument("--unlined", type=lambda x: x.lower() == "true", choices=(True, False))
         if name in ("hold", "lift"):
-            child.add_argument("--why", required=name == "hold")
+            prose_flag(child, "--why", required=name == "hold",
+                       help="why the hold, in a word or a line" if name == "hold" else "why it is lifted")
         if name == "hold":
             child.add_argument("--release", default="resume")
         if name == "move":
@@ -342,8 +350,9 @@ def parser():
     spike.add_parser("remove").add_argument("number", type=int, help="one-based spike number from show")
     add = spike.add_parser("add")
     add.add_argument("--for", dest="programs", nargs="+", required=True)
-    for field in ("from", "pace", "release_by", "why"):
+    for field in ("from", "pace", "release_by"):
         add.add_argument("--" + field.replace("_", "-"), dest=field, required=True)
+    prose_flag(add, "--why", required=True, help="why this spike, in a word or a line")
     add.add_argument("--on", nargs="+")
     return p
 
@@ -400,7 +409,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show/check and targeted entry edits share the posture parser. Failures warn and never block a lifecycle caller.,
+#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show/check and targeted entry edits share the posture parser. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
 # ]
 def main(argv=None):
     try:

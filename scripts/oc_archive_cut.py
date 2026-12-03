@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -941,7 +942,9 @@ def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
         ("system", "archives.list", {}),
     ):
         if verb == "delete":
-            print(f'  bash {Path(__file__).resolve().parent / "oc.sh"} export now "{dock_id}" --reason "{name}" '
+            command = shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "export", "now",
+                                  dock_id, "--reason", name])
+            print(f'  {command} '
                   "(nexus-data: exit 1 stops here, nothing deleted; exit 2, not set up: go on)")
             print("  Only after export returns verified: true and freeze.verify answers equal for every root, "
                   "and the export now line above, delete the Dock:")

@@ -75,6 +75,13 @@ def test_desk_fate_note_is_written_intact_to_the_ruling_file(tmp_path):
         """)
 
 
+def test_desk_hand_authored_item_uses_the_same_stdin_reader(tmp_path):
+    run_prose_command(tmp_path, "desk run --item-file - --program '[ap:PROGAA]' --dry-run", f"""
+        batch = cli.load_batch(cli.build_parser().parse_args(arguments))
+        assert batch["items"][0]["text"].strip() == {WORDS!r}
+        """)
+
+
 @pytest.mark.parametrize("form", ["--find-file -", "--find -"])
 def test_program_search_saves_the_literal_question_in_its_run_record(tmp_path, form):
     run_prose_command(tmp_path, f"view {form}", f"""

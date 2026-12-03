@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """oc_tripwire.py — the sentinel tripwire: the instant a sentinel file goes, halt every agent, reversibly.
 
-Run in WSL through the launcher (standard library only; root verbs re-run themselves under `sudo -n`):
+Run in WSL through the launcher (the installed copy is standard library only; root verbs re-run themselves under
+`sudo -n`):
 
     oc.sh tripwire status                    each sentinel present and watched, the mode, the watcher, any halt
     oc.sh tripwire mode off|observe|halt     switch the mode (the watcher reloads its config at once)
@@ -11,6 +12,9 @@ Run in WSL through the launcher (standard library only; root verbs re-run themse
     oc.sh tripwire drill [--popup]           the drill: test sentinels and a dummy process tree, nothing real touched
     oc.sh tripwire install [--dest DIR]      install the service as root (--dest: write its files under DIR only)
     oc.sh tripwire watch                     the watcher itself (the system service runs this, as root)
+
+`trip` also takes --reason-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and for anything
+holding $, a backtick or a quote.
 
 Modes: off (events ignored) · observe (record and alert only) · halt (freeze every agent's tool processes,
 interrupt every running turn, pause the timers that could delete or rotate copies out, record, alert).
@@ -1653,6 +1657,17 @@ def trip_by_hand(cfg: Config, reason: str, path: str | None, source: str | None 
     return 0
 
 
+def _prose_reason(parser) -> None:
+    """`trip --reason`: the repo copy uses oc_common's shared flag pair; the installed watcher is copied alone
+    into /usr/local/lib/oc-tripwire/ and run with `python3 -I`, so it keeps the plain flag and changes nothing."""
+    try:
+        from oc_common import prose_flag
+    except ImportError:
+        parser.add_argument('--reason', required=True)
+        return
+    prose_flag(parser, '--reason', required=True, help='why you are tripping it, in your own words')
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog='oc.sh tripwire', description=__doc__.split('\n\n')[0])
@@ -1666,7 +1681,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument('--force', action='store_true')
     sub.add_parser('place')
     t = sub.add_parser('trip')
-    t.add_argument('--reason', required=True)
+    _prose_reason(t)
     t.add_argument('--path')
     t.add_argument('--source', help='the outside watcher that saw it (windows)')
     d = sub.add_parser('drill')

@@ -16,19 +16,22 @@ from conductor_bookkeeping import (
 def parser():
     command = argparse.ArgumentParser(description=__doc__)
     command.add_argument("program", help="The existing program root")
-    command.add_argument("--file", required=True, help="Absolute path to the small UTF-8 hand-over request")
+    command.add_argument("--file", required=True, help="Absolute path to the small UTF-8 hand-over request, or - "
+                                                       "for stdin")
     command.add_argument("--dry-run", action="store_true", help="Print the complete read-only plan; write and start nothing")
     command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
     return command
 
 
 async def run(args, *, runtime=None):
-    path = Path(args.file)
-    if not path.is_absolute():
-        raise BookkeepingError("--file must be an absolute path to the UTF-8 hand-over request.")
+    if args.file != "-":
+        path = Path(args.file)
+        if not path.is_absolute():
+            raise BookkeepingError("--file must be an absolute path to the UTF-8 hand-over request, or - for stdin.")
     try:
-        request = parse_handoff_file(path.read_text(encoding="utf-8"), args.program)
-    except (OSError, UnicodeError) as error:
+        from oc_common import read_text_source
+        request = parse_handoff_file(read_text_source(args.file, strip=False), args.program)
+    except (OSError, UnicodeError, SystemExit) as error:
         raise BookkeepingError(f"The hand-over request could not be read: {error}") from error
     async def carry(owner):
         operation = plan_handoff if args.dry_run else execute_handoff
@@ -97,7 +100,7 @@ def render(receipt):
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public hand-over command executes the authored facts file by default or prints the complete read-only plan; expose receipts actual successor evidence kept inventory HTML and measuring-only sizes without deciding what to keep or weakening doubtful-launch recovery.,
+#   comment=The public hand-over command executes the authored facts file (or stdin) by default or prints the complete read-only plan; expose receipts actual successor evidence kept inventory HTML and measuring-only sizes without deciding what to keep or weakening doubtful-launch recovery.,
 # ]
 def main(argv=None):
     """The shared engine owns the operation; this adapter reads, prints and maps exits."""

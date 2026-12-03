@@ -299,7 +299,7 @@ def test_inline_or_bare_yaml_is_not_a_refusal_or_a_page_rewrite(page, body):
 def test_full_launch_defaults_warn_but_existing_note_does_not(page, capsys):
     asyncio.run(queue.lifecycle(page, "[ap:NEWONE]", ensure=True, words="new full", page="[ap:SCRTCH]"))
     assert entry(page, "[ap:NEWONE]")["words"] == "new full"
-    assert 'allocator_queue set "[ap:NEWONE]" --note' in capsys.readouterr().err
+    assert 'allocator_queue set "[ap:NEWONE]" --note-file -' in capsys.readouterr().err
     args = SimpleNamespace(queue_note="Dan, 334: speed")
     asyncio.run(queue.lifecycle(page, "[ap:NEWONE]", args, ensure=True, page="[ap:SCRTCH]"))
     capsys.readouterr()

@@ -249,5 +249,5 @@ def test_the_hand_path_prints_the_export_line_before_the_delete(capsys, monkeypa
     lines = capsys.readouterr().out.splitlines()
     export = next(i for i, l in enumerate(lines) if "oc.sh export now" in l)
     delete = next(i for i, l in enumerate(lines) if "verb='delete'" in l)
-    assert export < delete and 'export now "dock-9"' in lines[export]
+    assert export < delete and 'export now dock-9 ' in lines[export]
     assert "exit 1 stops here, nothing deleted" in lines[export]

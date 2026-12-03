@@ -2,9 +2,14 @@
 """oc_launch.py — seat a Conductor session end to end: registry reserve → fixed ignition → bind.
 
     oc.sh launch "[ap:PROG]" (--seeded | --resume) --model providerID/modelID [--variant high]
-                                [--purpose "‹for Dan; required at birth›"] [--owed "Dan: …"]
-                                [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
-                                [--force] [--dry-run]
+                                [--purpose-file FILE] [--owed-file FILE]
+                                [--brief "[ap:X]" ...] [--authority-file FILE | --authority "[ap:Y]"]
+                                [--human-present] [--name-file FILE] [--force] [--dry-run]
+
+Each prose flag also has its direct form (--purpose ‹for Dan›, --owed ‹Dan: …›, --authority ‹an AP or
+Dan's words›, --name ‹short name›, --queue-note ‹words›, --queue-care ‹word›, --queue-hold ‹words›):
+give it directly, from a --X-file PATH, or from standard input with `-`. Use a file or a quoted
+heredoc for long text, $ signs, backticks and quotes.
 
 The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
   1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with no binding of either kind (no
@@ -20,7 +25,7 @@ The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
      A full program's first --seeded row 001 is its scripted birth: star it in SessionPins (Favorite programs),
      with an inert reservation comment claiming the attempt so a failed unbound launch cannot re-star on retry.
-      Require/validate inline --purpose (and optional --owed) before any birth write; write its first-child card
+       Require/validate purpose (and optional Owed items), from either input form, before any birth write; write its first-child card
       after the star. A failed card warns with its exact repair command and never abandons the launch.
       Quick programs were starred and carded when oc_quick created their root. Resumes, promotions and later launches never star;
      a failed star only warns, never blocks the launch. No Manager App/server is needed.
@@ -98,6 +103,7 @@ from oc_common import (
     oc_update_session,
     parse_model,
     program_short_name,
+    prose_flag,
     quick_policy,
     registry_from_note,
     row_backend,
@@ -1256,9 +1262,12 @@ def main() -> None:
     mode.add_argument("--seeded", action="store_true", help="first session of a seeded program: 'Seeded program at [ap:PROG]'")
     mode.add_argument("--resume", action="store_true", help="a successor session: 'Resuming from [ap:PROG]'")
     ap.add_argument("--brief", action="append", default=[], help="brief AP the session reads at start (repeatable)")
-    ap.add_argument("--authority", help="launch/ruling reference for the registry row, e.g. [ap:BECYMO] (required unless --self-resume)")
-    ap.add_argument("--purpose", help="required at a full program's first seeded birth: what it is for and why Dan wants it")
-    ap.add_argument("--owed", action="append", help="birth card's Dan: … / Manager: … items, repeatable, or none")
+    prose_flag(ap, "--authority",
+               help="launch/ruling reference for the registry row, e.g. [ap:BECYMO] (required unless --self-resume)")
+    prose_flag(ap, "--purpose",
+               help="required at a full program's first seeded birth: what it is for and why Dan wants it")
+    prose_flag(ap, "--owed", action="append",
+               help="birth card's Dan: … / Manager: … items, repeatable, or none")
     ap.add_argument("--model", help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED unless --self-resume (no default model, ever). "
                                     "anthropic/… (e.g. anthropic/claude-opus-5-5) seats a Claude Code Conductor on Dan's Max subscription")
     ap.add_argument("--self-resume", action="store_true",
@@ -1281,7 +1290,8 @@ def main() -> None:
                     help="assert the root is a QUICK PROGRAM (policy.profile quick); such a root gets the quick ignition "
                          f"(Read {QUICK_PAGE} …, root and job named) with or without this flag")
     ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
-    ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
+    prose_flag(ap, "--name",
+               help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
     ap.add_argument("--dry-run", action="store_true", help="print row, edit, title, ignition and model; write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)

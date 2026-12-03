@@ -8,15 +8,17 @@ the Library seal index appended, and the root's remaining session rows closed in
 THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interface* says the same)
 
     oc.sh seal ‹program› [--via manager|app:phone|app:desktop] [--outcome completed|stopped|auto]
-                         [--authority TEXT] [--evidence H …] [--account FILE] [--session NNN] [--board H]
-                         [--clear-star] [--no-archive] [--json] [--dry-run]
-    oc.sh seal ‹program› --reopen [--via …] [--authority TEXT] [--session NNN] [--json]
-    oc.sh seal ‹program› --root-missing --authority TEXT [--outcome …] [--json]            (Manager only)
+                         [--authority TEXT | --authority-file FILE] [--evidence H …] [--account FILE] [--session NNN]
+                         [--board H] [--clear-star] [--no-archive] [--json] [--dry-run]
+    oc.sh seal ‹program› --reopen [--via …] [--authority TEXT | --authority-file FILE] [--session NNN] [--json]
+    oc.sh seal ‹program› --root-missing [--authority TEXT | --authority-file FILE] [--outcome …] [--json] (Manager only)
     oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]                      (read-only)
 
-‹program› is `[ap:CORE]` or `CORE`.
+‹program› is `[ap:CORE]` or `CORE`. `--authority-file` reads the same text from a UTF-8 file ('-' is stdin): use it,
+or a quoted heredoc, for long prose and for anything holding $, a backtick or a quote.
 
-  --via        who pressed. `manager` (default): a Manager acting on Dan's word; `--authority` required; the
+  --via        who pressed. `manager` (default): a Manager acting on Dan's word; `--authority` (or
+               `--authority-file`) required; the
                Manager-session stamp is checked as before. `app:phone` / `app:desktop`: Dan's own press in the
                Manager App; actor "Dan via the Manager App", no session stamp (`.oc_config.json` is never read or
                written), the account composed automatically, the outcome rule enforced.
@@ -106,6 +108,7 @@ from oc_common import (
     load_config,
     note_json,
     program_short_name,
+    prose_flag,
     read_text_source,
     row_session_id,
     today,
@@ -1334,7 +1337,7 @@ def parser() -> argparse.ArgumentParser:
                                              "(the locked contract is in this script's docstring)")
     ap.add_argument("program", nargs="?", help="program ROOT handle, [ap:CORE] or CORE")
     ap.add_argument("--via", default="manager", choices=["manager", "app:phone", "app:desktop"])
-    ap.add_argument("--authority", help="the human's words and where they were said (required with --via manager)")
+    prose_flag(ap, "--authority", help="the human's words and where they were said (required with --via manager)")
     ap.add_argument("--outcome", choices=["completed", "stopped", "auto"],
                     help="completed (Manager default) · stopped · auto (app default)")
     ap.add_argument("--evidence", action="append", help="record handle(s) the seal cites (repeatable)")

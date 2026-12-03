@@ -2,7 +2,8 @@
 """oc.sh standing: the standing seats (spec [ap:D0GOY0]): who holds each role, handovers, and recovery.
 
     oc.sh standing holder ROLE [--json]          who holds the role now (number, session, page, since)
-    oc.sh standing hand-over ROLE [--to SESSION] [--page P] [--agent quick-…] [--carry FILE] [--dry-run]
+    oc.sh standing hand-over ROLE [--to SESSION] [--page P] [--agent quick-…] [--carry FILE|-]
+                                  [--title TEXT | --title-file PATH] [--dry-run]
                                                  end the tenure and open the next: the ladder's seat, a page from the
                                                  role's launch template, the start, the predecessor's stand-down line
     oc.sh standing stop ROLE                     stand the role down (no successor; programs reach the primary)
@@ -20,6 +21,9 @@
                                                  waited on now
     oc.sh standing delivery [--json]             the delivery table (config/delivery.toml), in words: what reaches
                                                  Dan at once, in the batch (its window) or only in the log
+
+Prose: --carry is a file or - for stdin; --title takes a short phrase, and --title-file PATH (or -) takes long text
+or any $, backtick or quote, so Bash never rewrites Dan's words.
 """
 from __future__ import annotations
 
@@ -316,9 +320,10 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing: holder (who holds a role now), hand-over (Seats.hand_over: the ladder's seat, a page from the role's launch template, the start, the predecessor's stand-down line; --to adopts a given session), stop (stand down), health (one reading per role), done (a holder's duty complete, from its own session; a retired one refused, exit 6), ack (the primary acknowledges the watch's coverage notice), migrate (the registries into the store; --apply once), ensure (one recovery pass by hand; at boot it first waits for OpenCode, the Claude host and a Workflowy tab), wait-on (the Manager's mark that Dan waits on a program; --clear) and delivery (the delivery table in words).,
+#   comment=oc.sh standing: holder, hand-over, stop, health, done, ack, migrate, ensure, wait-on and delivery over the existing Seats owner. Hand-over titles and predecessor notes use the shared literal file/stdin reader. Holder-only completion, retired-holder refusal, role ladders, adoption and startup recovery behavior stay unchanged.,
 # ]
 def main(argv=None) -> int:
+    from oc_common import prose_flag
     parser = argparse.ArgumentParser(prog="oc.sh standing", description=__doc__.split("\n\n")[0])
     verbs = parser.add_subparsers(dest="verb", required=True)
     repair = verbs.add_parser("ensure", help="one recovery pass: hand over a holder proved gone or at its wall")
@@ -333,8 +338,9 @@ def main(argv=None) -> int:
     hand.add_argument("--to", help="adopt this exact session (cc-… or ses_…) instead of starting one")
     hand.add_argument("--page", help="the new holder's page (default: a new page from the role's template)")
     hand.add_argument("--agent", help="the seat to start (default: the role's ladder)")
-    hand.add_argument("--carry", help="a short note for the successor, under 'From your predecessor' (a file)")
-    hand.add_argument("--title", help="an adopted role's tenure title (e.g. Manager-Session-342)")
+    hand.add_argument("--carry", help="a short note for the successor, under 'From your predecessor' (a file, or - "
+                                       "for stdin)")
+    prose_flag(hand, "--title", help="an adopted role's tenure title (e.g. Manager-Session-342)")
     hand.add_argument("--dry-run", action="store_true", help="say what would happen; change nothing")
     stops = verbs.add_parser("stop", help="stand the role down (no successor)")
     stops.add_argument("role")
@@ -437,7 +443,14 @@ def main(argv=None) -> int:
                 print(f"{args.role}: would hand over from {current.title if current else 'nobody'} to "
                       f"{args.to or nxt} ({'adopted' if args.to else 'started from the ladder and the template'})")
                 return 0
-            carry = Path(args.carry).read_text(encoding="utf-8") if args.carry else None
+            carry = None
+            if args.carry:
+                from oc_common import read_text_source
+                try:
+                    carry = read_text_source(args.carry, strip=False, allow_empty=True)
+                except (OSError, UnicodeError, SystemExit) as error:
+                    print(f"oc.sh standing hand-over --carry: {error}", file=sys.stderr)
+                    return 2
             done = s.hand_over(args.role, to=args.to, page=args.page, agent=args.agent, carry=carry, title=args.title,
                                expect=current.number if current else 0,
                                ending="adopted" if s.roles.role(args.role).how != "held" else "handover")

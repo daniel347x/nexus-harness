@@ -1,6 +1,7 @@
 """The allocator's only Workflowy reader and correction writer (slow path).
 
 Use ``oc.sh allocator_statements read | settings | pin | never | hold | set | publish``.
+``publish --file PATH`` publishes a cockpit note (``-`` reads stdin), so a $ or backtick in it stays literal.
 The shared Workflowy client and block reader remain the authorities. YAML node
 marks are used only to edit the selected block without reformatting its other
 keys, comments, or the rest of Dan's note.
@@ -23,7 +24,7 @@ from yaml.nodes import MappingNode, SequenceNode
 from yaml.tokens import FlowEntryToken
 from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, SequenceStartEvent, SequenceEndEvent, ScalarEvent
 
-from oc_common import Workflowy, extract_yaml_block
+from oc_common import Workflowy, extract_yaml_block, read_text_source
 from oc_view_research import company_facing
 from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, _jsonable
 from oc_allocator import AGENTS_DIR, READ_TIMEOUT, _launch
@@ -520,7 +521,7 @@ async def never(wf, seat, target, configured=None, *, agents_dir=AGENTS_DIR):
 #   id=oc-allocator-statements@publish,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes the supplied cockpit file in one note edit to the configured cockpit node; the fast path reaches this writer only through the launcher.,
+#   comment=Publishes the supplied cockpit note (a file or - for stdin) in one note edit to the configured cockpit node; the fast path reaches this writer only through the launcher.,
 # ]
 async def publish(wf, file, configured=None):
     try:
@@ -530,7 +531,7 @@ async def publish(wf, file, configured=None):
     handle = configured.get("cockpit_node")
     if not handle:
         raise ValueError("Allocator settings are missing cockpit_node; set it with allocator_statements settings --cockpit-node HANDLE.")
-    text = Path(file).read_text(encoding="utf-8")
+    text = read_text_source(file, strip=False, allow_empty=True)
     await wf.read_note(handle)
     answer = await wf.call("node", "edit", {"node_handle": handle, "note": text, "diff": "none"})
     _acknowledged(answer, handle)
@@ -584,7 +585,7 @@ async def _run(args):
 #   id=oc-allocator-statements@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The slow-path statements command dispatches reads settings four exact-key corrections and cockpit publication through the existing Workflowy client; all verbs answer help without opening a client.,
+#   comment=The slow-path statements command dispatches reads settings four exact-key corrections and cockpit publication through the existing Workflowy client. Publication's file or stdin uses the shared literal reader; all verbs answer help without opening a client.,
 # ]
 def main(argv=None):
     """Dispatch the slow-path statement commands through the one shared client."""
@@ -611,7 +612,7 @@ def main(argv=None):
     set_parser.add_argument("key", choices=["class", "care"])
     set_parser.add_argument("value")
     publish_parser = verbs.add_parser("publish", help="publish a cockpit file to the configured cockpit node")
-    publish_parser.add_argument("--file", required=True)
+    publish_parser.add_argument("--file", required=True, help="the cockpit note: a UTF-8 file, or - for stdin")
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run(args))

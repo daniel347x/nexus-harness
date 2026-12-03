@@ -6,6 +6,9 @@ and read back before their exact source spans are removed. Repeating an interrup
 move adopts the existing fixture and converges without duplicating a row. Readers
 merge by number, with a still-present root row winning during that copy/delete seam.
 The source note strings are never hydrated or reformatted by a reader.
+``register --authority`` and ``close --reason`` also take ``--authority-file`` / ``--reason-file``
+(``-`` is stdin): prefer a file or a quoted heredoc for long prose and for anything holding $, a
+backtick or a quote.
 
 The archive is a sequence of parts (MasterSpec §9.1, A-10). The root's ``sessions_archive`` names the open part.
 A part that a write would take past PART_BYTES is closed: the next part is created naming every earlier part,
@@ -27,6 +30,8 @@ import threading
 
 import yaml
 from yaml.nodes import MappingNode, SequenceNode
+
+from oc_common import prose_flag
 
 ARCHIVE_KEY = "conductor_sessions_archive"
 ARCHIVE_TITLE = "🗃️ Conductor sessions archive"
@@ -997,10 +1002,11 @@ def main():
         elif command == "close":
             child.add_argument("--number", type=int, required=True)
             child.add_argument("--report")
-            child.add_argument("--reason")
+            prose_flag(child, "--reason", help="a short note beside the closed row's state")
         elif command == "register":
             child.add_argument("--session-id")
-            child.add_argument("--authority", required=True)
+            prose_flag(child, "--authority", required=True,
+                       help="the program's authority, in the human's words and with where they were said")
             child.add_argument("--action", default="resume", choices=("new", "seeded", "resume", "seal"))
             child.add_argument("--brief", action="append", default=[])
             child.add_argument("--no-human", action="store_true")

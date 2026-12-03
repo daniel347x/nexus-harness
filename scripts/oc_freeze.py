@@ -10,8 +10,11 @@ raises as FreezeUnavailable. A record writer that freezes or pins as a side effe
 fails the record and returns one line saying what was not done.
 
     oc.sh freeze "[ap:X]" … --basis accepted_final [--basis-ref "[ap:FINAL]"] [--by …]
-    oc.sh unfreeze "[ap:X]" … --reason "…"          oc.sh pin | unpin "[ap:X]" … --reason "…"
-    oc.sh frozen "[ap:PROG]" [--json]               oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke] [--json]
+    oc.sh unfreeze "[ap:X]" … --reason TEXT         oc.sh pin | unpin "[ap:X]" … --reason TEXT
+    oc.sh frozen "[ap:PROG]" [--json]               oc.sh release "[ap:PROG]" --by Dan --reason TEXT [--revoke] [--json]
+
+Every --reason also takes --reason-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
+for any text holding $, a backtick or a quote.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 import oc_history_settings
 from oc_archive_inventory import DOCK_TAGS, WORKING, decode_record, inventory_row, leading_ap, title, unix_time
+from oc_common import prose_flag
 from oc_registry import ARCHIVE_KEY
 
 UNKNOWN_VERB = "unknown_operation"  # NEXUS mcp_api_registry: a verb the running daemon does not know
@@ -876,7 +880,7 @@ def parser():
                        ("unpin", "remove pins")):
         s = sub.add_parser(name, help=text)
         s.add_argument("handles", nargs="+")
-        s.add_argument("--reason", required=True)
+        prose_flag(s, "--reason", required=True, help="why, in your own words")
         s.add_argument("--by", help="who (default: the calling session)")
     fr = sub.add_parser("frozen", help="list a program's frozen roots with the work days each has waited")
     fr.add_argument("program")
@@ -884,7 +888,7 @@ def parser():
     r = sub.add_parser("release", help="Dan's word only: let a program that is not running empty after the grace")
     r.add_argument("program")
     r.add_argument("--by", required=True, help="Dan, or the Manager on his standing word")
-    r.add_argument("--reason", required=True)
+    prose_flag(r, "--reason", required=True, help="Dan's word, and where it was said")
     r.add_argument("--revoke", action="store_true", help="revoke the release for whatever has not moved")
     r.add_argument("--via", choices=["app:phone", "app:desktop"],
                    help="record the Manager App's device alongside --by")

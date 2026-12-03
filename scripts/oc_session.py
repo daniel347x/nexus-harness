@@ -6,7 +6,7 @@ open (Dan, Manager-Sessions 083-084; spec [ap:5GCCXZ], history [ap:LBFJFX]). Thi
 bookkeeping. The judgment (what to carry, what to let go, what to fold into Residue) stays with the agents.
 
     oc.sh session setup                    # once: the 🧩 SUB-SESSIONS container + the shared group
-    oc.sh session sub [--parent 084] [--topic "…"]   # start one: sub-Dock + its 🟢 page
+    oc.sh session sub [--parent 084] [--topic TEXT | --topic-file PATH]   # start one: sub-Dock + its 🟢 page
     oc.sh session sub … --watch             # = --kind watch: topic "watch", page tagged #mgr-watch, its job
     oc.sh session list [--all]              # every page: 🟢 live · 🔚 closed · (--all) folded
     oc.sh session resume 084-b              # a NEW chat continuing 084-b: confirm it exists and is valid (read-only)
@@ -16,10 +16,12 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
     oc.sh session fold 084-b --merged       # the PRIMARY, after merging: complete the page
     oc.sh session ledgers [--program H]... [--full]     # curation peek: held groups (name · count) + items needing a fate
     oc.sh session ledgers items  [--program H]... [--group NAME]... [--ids LIST]... [--closed] [--unfated]
-    oc.sh session ledgers curate --program H (--group NAME | --ids LIST)... [--closed] [--fate TEXT]
+    oc.sh session ledgers curate --program H (--group NAME | --ids LIST)... [--closed] [--fate TEXT | --fate-file PATH]
                                  [--set-group NAME] [--session NNN[-x] | --actor TEXT]
-    oc.sh session ledgers bundle --program H (--group NAME | --ids LIST)... [--closed] [--parent H [--name TEXT]]
+    oc.sh session ledgers bundle --program H (--group NAME | --ids LIST)... [--closed] [--parent H [--name TEXT | --name-file PATH]]
                                  [--session NNN[-x] | --actor TEXT]                (details: ledgers --help)
+    Prose and titles: a short phrase may follow the flag; long text, or any $, backtick or quote, goes through
+    the file form (- for stdin) or a quoted heredoc, so Bash never rewrites Dan's words.
 
 How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
   * Each sub-session gets a local sub-Dock `Manager-Session-NNN-x` INSIDE its parent session Dock, tagged
@@ -68,6 +70,7 @@ from oc_common import (  # noqa: E402
     normalize_session_id,
     note_json,
     parse_session_id,
+    prose_flag,
     today,
     verify_manager_session,
 )
@@ -881,6 +884,8 @@ _LEDGERS_FORMS = """Ledger curation. A Curation line, appended beneath the Ledge
 fate = forgotten · ‹why› | promoted → [ap:X] | hold · until ‹condition› (or the Manager's own text). The optional
 ` · group=‹name›` puts the item in a group the program names as it goes: nothing to declare, `/` makes a subgroup
 (N16/docs). For each item its last Curation line gives its fate and its group; a line without group= ungroups it.
+A short phrase may follow --fate or --name; long text, or any $, backtick or quote, goes through --fate-file or
+--name-file PATH (- for stdin), so Bash never rewrites it.
 
   ledgers [--program H]... [--full]
       per Ledger: one line per group of held items (name · count · subgroups · rows the conductor has closed),
@@ -890,12 +895,12 @@ fate = forgotten · ‹why› | promoted → [ap:X] | hold · until ‹condition
       the selected items under their groups, every fate once and whole (no selector: every held item and every
       item needing a fate; --unfated: every row with no fate, whatever its status: the sweep before seal)
       oc.sh session ledgers items --program '[ap:Z362II]' --group N16
-  ledgers curate --program H (--group NAME | --ids LIST)... [--closed] [--fate TEXT] [--set-group NAME]
+  ledgers curate --program H (--group NAME | --ids LIST)... [--closed] [--fate TEXT | --fate-file PATH] [--set-group NAME]
                  [--session NNN[-x] | --actor TEXT]
       appends Curation lines: --fate alone = that fate and no group; --set-group alone = each item keeps its fate,
       copied exactly, in that group; both = both. `curated` for an item's first line, `re-opened` after
-      oc.sh session ledgers curate --program '[ap:Z362II]' --group N08 --fate 'forgotten · hold condition met: discharged by N08'
-  ledgers bundle --program H (--group NAME | --ids LIST)... [--closed] [--parent H [--name TEXT]]
+      oc.sh session ledgers curate --program '[ap:Z362II]' --group N08 --fate-file fate.md
+  ledgers bundle --program H (--group NAME | --ids LIST)... [--closed] [--parent H [--name TEXT | --name-file PATH]]
                  [--session NNN[-x] | --actor TEXT]
       the chosen items as Markdown (`← [ap:PROG] ids`, then one bullet each). Without --parent it is only printed,
       to fold into an existing to-do (then curate --fate 'promoted → [ap:X]'); with --parent one new AP is created
@@ -930,7 +935,7 @@ scripts/.oc_config.json, checked as oc_seal checks it (while a sub-session is li
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager sub-session mechanics and cache-read Ledger commands: views/items, curate/bundle, and a file-ordered batch sharing one connection/read set. Existing selection/output/stamps and --full/--program forms stay unchanged. Judgment stays with the agents.,
+#   comment=Manager sub-session mechanics and cache-read Ledger commands: views/items, curate/bundle, and a file-ordered batch sharing one connection/read set. Topic, fate and bundle-name prose share the literal file/stdin funnel, including a blank fate's reopen. Existing selection/output/stamps and --full/--program forms stay unchanged. Judgment stays with the agents.,
 # ]
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
@@ -950,7 +955,7 @@ def main() -> int:
     s.add_argument("--parent", help="parent session number (default: the newest Manager-Session Dock)")
     s.add_argument("--parent-dock", help="parent session Dock handle (overrides --parent)")
     s.add_argument("--letter", help="force the letter (default: the next free one)")
-    s.add_argument("--topic", help="a few words for the sub-Dock and page names")
+    prose_flag(s, "--topic", allow_empty=True, help="a few words for the sub-Dock and page names")
     kinds = s.add_mutually_exclusive_group()   # one kind per sub-session: two flags would overwrite one dest silently
     kinds.add_argument("--kind", choices=tuple(SUB_KINDS), help="a special kind of sub-session: its topic, page tags "
                                                                 "and the line pointing at its job's page")
@@ -994,10 +999,11 @@ def main() -> int:
     lg.add_argument("--ids", action="append", metavar="LIST", help="ids, lists and ranges; repeatable")
     lg.add_argument("--closed", action="store_true", help="only the rows the conductor has closed")
     lg.add_argument("--unfated", action="store_true", help="items: every row with no fate (the sweep before seal)")
-    lg.add_argument("--fate", metavar="TEXT", help="curate: the fate to write ('' writes a blank re-open)")
+    prose_flag(lg, "--fate", metavar="TEXT", allow_empty=True,
+               help="curate: the fate to write ('' writes a blank re-open)")
     lg.add_argument("--set-group", metavar="NAME", help="curate: the group to write (alone: each fate is kept)")
     lg.add_argument("--parent", metavar="HANDLE", help="bundle: create the AP under this node (omit: print only)")
-    lg.add_argument("--name", metavar="TEXT", help="bundle: the new AP's name")
+    prose_flag(lg, "--name", metavar="TEXT", allow_empty=True, help="bundle: the new AP's name")
     lg.add_argument("--session", metavar="NNN", help="the stamp: Manager-Session-NNN, or NNN-x for a sub-session")
     lg.add_argument("--actor", metavar="TEXT", help="the stamp, written verbatim (instead of --session)")
     lg.add_argument("--file", metavar="PATH", help="batch: JSON array of curate/bundle argument arrays")

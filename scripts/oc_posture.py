@@ -4,7 +4,7 @@
     oc.sh posture                              # family table, login proposals, per-program spend, drift
     oc.sh posture --json                       # the same, for the allocator agent and the forklift
     oc.sh posture --at 2026-11-18T05:00:19Z    # replay a past moment: nothing after it is read
-    oc.sh posture --queue-file PATH            # the status page from a saved note (tests, replays)
+    oc.sh posture --queue-file PATH            # the status page from a saved note (tests, replays; - for stdin)
 
 Per subscription family (the posture design A4 [ap:XGR7BU] §4): each login's used %, its line to the
 95% aim, its 1 h and 6 h burn (never across a reset); the family's line (Claude's less Dan's buffer of
@@ -211,7 +211,11 @@ def read_queue_note(args) -> tuple[str | None, str, str | None]:
     if args.no_queue:
         return None, "none", None
     if args.queue_file:
-        return Path(args.queue_file).read_text(encoding="utf-8"), args.queue_file, None
+        from oc_common import read_text_source
+        try:
+            return read_text_source(args.queue_file, strip=False, allow_empty=True), args.queue_file, None
+        except (OSError, UnicodeError, SystemExit) as error:
+            return None, args.queue_file, f"status page unreadable: {' '.join(str(error).split())[:200]}"
     try:
         return asyncio.run(_read_page(args.queue)), args.queue, None
     except Exception as exc:  # noqa: BLE001 - a missing page is reported, never fatal

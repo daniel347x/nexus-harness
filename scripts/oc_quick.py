@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap:XUWU84], the whole procedure).
 
-    oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted --row CODE \
-                --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" --purpose "‹for Dan›" [--owed "Dan: …"] \
+    oc.sh quick --parent "‹session Dock›" --title-file T --job FILE --route fork|fresh|scouted --row CODE \
+                --authority-file A --purpose-file P [--owed-file O] \
                 [--map "[ap:MAP]" ... | --no-map] [--fork-from ses_…] [--before msg_…] \
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
                 [--session NNN] [--dry-run]
+
+T holds the title, A the authority, P the purpose and O one Owed item. Each file is written first.
+Each prose flag also has its direct form (--title ‹what›, --authority ‹Dan's words›, --purpose ‹for Dan›,
+--owed ‹Dan: …›, --queue-note ‹words›, --queue-care ‹word›, --queue-hold ‹words›): give it directly,
+from a --X-file PATH, or from standard input with `-`. Use a file or a quoted heredoc for long text,
+$ signs, backticks and quotes.
 
 GPT speed has no default. At each launch and steer, choose Fast (priority tier, about 2.5 times
 the subscription usage for the same work) or ordinary non-Fast Sol at the same thinking level by
@@ -75,7 +81,7 @@ from oc_pins import star_new_program  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
 from program_cards import render_note  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
-                       map_arguments, resolve_sid, today)
+                       map_arguments, prose_flag, resolve_sid, today)
 
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
@@ -459,7 +465,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose runtime model and Kimi checks and worker/Conductor fallbacks. Carry explicit queue flags to the one overlay writer before the worker starts; without them leave the queue alone. Preserve SkyView root/card/job order scouted starts posture and the final wake line.,
+#   comment=Launch a quick program with existing row Purpose runtime model and Kimi checks and worker/Conductor fallbacks. Carry explicit queue flags to the one overlay writer before the worker starts; without them leave the queue alone. Prose flags and the job use the shared literal file/stdin reader. Preserve SkyView root/card/job order scouted starts posture and the final wake line.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row.
@@ -471,13 +477,16 @@ def main() -> int:
     """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
-    ap.add_argument("--title", required=True, help="what the job is, in a few words")
+    prose_flag(ap, "--title", required=True, help="what the job is, in a few words")
     ap.add_argument("--job", required=True, help="the job file (the QUICK PROGRAM template): its text becomes the job "
                                                   "note, verbatim: the contract and the first worker's prompt")
     ap.add_argument("--route", required=True, choices=ROUTES)
-    ap.add_argument("--authority", required=True, help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
-    ap.add_argument("--purpose", required=True, help="for Dan: what this is for, why he wants it, his words where useful")
-    ap.add_argument("--owed", action="append", help="seed the card with Dan: … / Manager: …, repeatable, or none")
+    prose_flag(ap, "--authority", required=True,
+               help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
+    prose_flag(ap, "--purpose", required=True,
+               help="for Dan: what this is for, why he wants it, his words where useful")
+    prose_flag(ap, "--owed", action="append",
+               help="seed the card with Dan: … / Manager: …, repeatable, or none")
     maps = ap.add_mutually_exclusive_group()
     maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
                       help="Project Maps: repeat --map, pass several handles, or use comma lists; duplicates collapse. "
@@ -523,12 +532,11 @@ def main() -> int:
                 worker_thinking=a.worker_thinking, model=a.model, conductor_speed=a.conductor_speed, variant=a.variant)
     except ValueError as e:
         ap.error(str(e))
-    jp = Path(a.job)
-    if not jp.is_file():
-        raise SystemExit(f"❌ --job {a.job}: not found")
-    job_text = jp.read_text(encoding="utf-8-sig").strip()
-    if not job_text:
-        raise SystemExit(f"❌ --job {a.job}: empty")
+    from oc_common import read_text_source
+    try:
+        job_text = read_text_source(a.job)
+    except (OSError, UnicodeError, SystemExit) as error:
+        raise SystemExit(f"❌ --job {a.job}: {error}") from None
     if a.route == "fork" and not a.fork_from:
         raise SystemExit("❌ the fork route needs --fork-from ‹your session id› (the first line of context_status)")
     if a.route != "fork" and (a.fork_from or a.before):

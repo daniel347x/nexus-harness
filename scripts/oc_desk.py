@@ -135,6 +135,7 @@ def target_of(item):
 
 
 def load_batch(args):
+    """Read a typed batch or one hand-authored item, using the literal prose reader for the latter."""
     if args.batch_file:
         batch = read_json(args.batch_file)
     elif args.batch:
@@ -145,8 +146,13 @@ def load_batch(args):
             raise ValueError("--item-file requires --program")
         at = records.iso()
         ident = "H" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        from oc_common import read_text_source
+        try:
+            item_text = read_text_source(args.item_file, strip=False, allow_empty=True)
+        except SystemExit as error:
+            raise ValueError(f"--item-file {args.item_file}: {error}") from None
         batch = {"format": "desk-batch/1", "batch": ident, "source": "hand", "made_at": at,
-                 "items": [{"ref": ident + ".1", "text": Path(args.item_file).read_text(encoding="utf-8"),
+                 "items": [{"ref": ident + ".1", "text": item_text,
                             "program": args.program, "sender": getattr(args, "from_") or "terminal",
                             "at": at}]}
     if not isinstance(batch, dict) or not isinstance(batch.get("items"), list):
@@ -834,7 +840,7 @@ def build_parser():
     source = run.add_mutually_exclusive_group(required=True)
     source.add_argument("--batch-file")
     source.add_argument("--batch")
-    source.add_argument("--item-file")
+    source.add_argument("--item-file", help="one hand-authored item: a UTF-8 file, or - for stdin")
     run.add_argument("--program")
     run.add_argument("--from", dest="from_")
     run.add_argument("--dry-run", action="store_true")

@@ -3,6 +3,7 @@
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh timer 30m
     bash …/oc.sh timer 1h --label "MCI check"
+    bash …/oc.sh timer 1h --label-file note.md    # long text or any $, backtick or quote (- for stdin)
 
 Run it as a BACKGROUND shell command (Claude Code: Bash run_in_background: true with a timeout above the duration;
 OpenCode: the shell tool's background mode): its exit wakes the conversation, a doorbell that rings on time rather than
@@ -66,12 +67,13 @@ def parse_duration(text: str) -> int:
 #   id=oc-timer@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plain one-shot timers: sleep, print one line, exit 0; --check-in (a primary's own check-in timer) prints the watch's current coverage advice on waking. A role's duties are never a timer: the engine's keeper wakes the holder (oc.sh standing done ROLE DUTY ends one); the old watch, inbox, progress, stand-down and coverage-ack modes are gone.,
+#   comment=Plain one-shot timers: sleep, print one line, exit 0; labels accept the shared literal file/stdin form. --check-in prints the watch's current coverage advice on waking. A role's duties remain the engine keeper's, never a timer.,
 # ]
 def main(argv: list[str] | None = None) -> int:
+    from oc_common import prose_flag
     ap = argparse.ArgumentParser(prog="oc.sh timer", description=__doc__.split("\n\n")[0])
     ap.add_argument("duration", help="90s, 30m, 1h, 1h30m or plain seconds; at most 2h")
-    ap.add_argument("--label", default="", help="text echoed in the wake-up line")
+    prose_flag(ap, "--label", default="", allow_empty=True, help="text echoed in the wake-up line")
     ap.add_argument('--check-in', action='store_true', help='primary timer: print current coverage advice on waking')
     args = ap.parse_args(argv)
     try:

@@ -4,7 +4,7 @@
     oc.sh export run [--sweep]               the timer's tick: read the write journal, commit each program that has been
                                              quiet two minutes (fifteen at most); the nightly sweep when due (--sweep: now).
                                              Creates the repository the first time.
-    oc.sh export now "[ap:X]" --reason "…"   bring the repository up to date for everything exported at, above or
+    oc.sh export now "[ap:X]" --reason TEXT  bring the repository up to date for everything exported at, above or
                                              beneath X, now (the checkpoint; also how a Dock tagged #git--nexus joins)
     oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
                                              else created; printed as a WSL path)
@@ -19,6 +19,9 @@ the cap, the quiet and the wait), written when the repository is created; withou
 `now` (the checkpoint before an archive's delete) lets everything through as before.
 
 Exit 0 done (nothing to do included) · 1 failed (nothing half-committed) · 2 not set up or busy (said plainly).
+
+`now --reason` also takes `--reason-file FILE` ('-' is stdin): use it, or a quoted heredoc, for long prose and for
+anything holding $, a backtick or a quote.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ import sys
 import time
 
 import oc_export_layout as L
+from oc_common import prose_flag
 from oc_export_git import Busy, GitError, Repo
 
 HERE = Path(__file__).resolve().parent
@@ -1299,7 +1303,7 @@ def main(argv=None) -> int:
     run.add_argument("--sweep", action="store_true", help="run the full sweep now")
     now = sub.add_parser("now", help="the checkpoint: export everything at, above or beneath a handle, now")
     now.add_argument("handle")
-    now.add_argument("--reason", required=True)
+    prose_flag(now, "--reason", required=True, help="why this checkpoint runs, in your own words")
     folder = sub.add_parser("dir", help="the folder for a page's artifacts and reports")
     folder.add_argument("handle")
     status = sub.add_parser("status", help="set up?, the last commit, the journal, the timer")
