@@ -185,7 +185,7 @@
     // roundsHost and opcDesktopView.changed → roundsHost.
     // Thin delegates to their one owner, each defined exactly once in this file: page, reconcile,
     // loadOlder, loadNewer, resync and historyRounds. Absent, with no second implementation:
-    // placeNew, trim, olderBySeq, fromStart, adopt, rekey and firstCursor.
+    // placeNew, trim, olderBySeq, fromStart, adopt, rekey and first-cursor.
     for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
       Object.defineProperty(state,key,{get:()=>snapshot()[key]});
     Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
