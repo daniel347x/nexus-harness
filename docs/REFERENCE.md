@@ -1387,17 +1387,25 @@ more when passes resume. A keeper that passes but whose heartbeat says it cannot
 of its own (`table`), told once, and once more when a restart reads a table again. So is a keeper whose heartbeat has
 said at every look for fifteen minutes that its passes cannot reach Workflowy (`workflowy`, counted from the first look
 that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
-pass reaches Workflowy again. It sends as the notice sender
+pass reaches Workflowy again. So is a step of its passes that raised at one look and still raises at the next (`step`:
+a keeper step that raises is not a passing heartbeat; its other steps still run), told once with the step's error, and
+once more when that step passes again. It sends as the notice sender
 `Engine check`, which the delivery table sends at once, straight to
 the primary, never into the inbox's batch (which the keeper itself sends). It stays quiet while the tripwire's halt
 holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
 over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
-table|workflowy|recovered` composes that message as of now and routes it the same way as a dry run. The same look then
-watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
+table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
+then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `oc.sh engine status` lists every job not ok.
+and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the parts with no systemd unit,
+watched only by whether each answers, within 3 s: OpenCode (127.0.0.1:4096), the payload proxy (4097) and the Manager
+App (9911) take a connection, the Claude host answers its health call, the NEXUS daemon's port takes a connection, and
+the two Windows tasks' files are fresh (`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every
+5 minutes; `wsl-backup-watchdog`'s `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods
+and a minute). One that has not answered for five minutes is down, told once. Answering is not health: their own
+status commands are the daily pass's to read. `oc.sh engine status` lists every job not ok.
 
 **The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
 persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
