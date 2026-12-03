@@ -114,14 +114,16 @@ def test_sampler_keeps_all_pools_separate_and_old_posture_rows_unchanged(tmp_pat
     conn.close()
 
 
-def test_resampling_keeps_the_source_data_age_and_does_not_hide_a_stale_band(tmp_path):
+def test_resampling_keeps_the_source_data_age_and_reads_a_stale_band_as_unknown(tmp_path):
     conn = store.connect(tmp_path / "usage.sqlite")
     stale = reading("go", "opencode-go", at=NOW - 2 * HOUR, status="stale")
     quota.import_reading(conn, stale, "fixture", sampled_at=NOW)
     go = family(build(conn), "go")
-    assert go["band"] == "cold"
+    assert go["band"] is None
     assert all(w["stale"] for w in go["windows"])
     assert all(login["age_minutes"] == 120 for w in go["windows"] for login in w["logins"])
+    assert all(login["used"] is None and login["line"] is None
+               for w in go["windows"] for login in w["logins"])
     assert "STALE 120.0 min" in posture.render(build(conn))
     conn.close()
 

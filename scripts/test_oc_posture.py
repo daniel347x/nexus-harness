@@ -248,6 +248,99 @@ def test_new_deepseek_pools_keep_separate_families_without_inventing_missing_led
     conn.close()
 
 
+@pytest.mark.parametrize("provider,window", [
+    ("ollama", "monthly"), ("grok", "weekly"), ("kimi", "monthly"), ("zai", "weekly"),
+    ("claude", "weekly"), ("chatgpt", "weekly"),
+])
+@pytest.mark.parametrize("age,status", [
+    (posture.STALE_AFTER + 1, "ok"), (60, "stale"), (60, "auth_needed"),
+])
+def test_stale_meters_are_unknown_for_every_family(tmp_path, provider, window, age, status):
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    seed_meter(conn, provider, "old", window, [(M1 - age - HOUR, 10), (M1 - age, 20)],
+               resets=M1 + 100 * HOUR)
+    conn.execute("UPDATE quota_readings SET status=?", (status,))
+    conn.commit()
+    result = build(conn)
+    [row] = result["families"]
+    [kind] = row["windows"]
+    [login] = kind["logins"]
+    assert row["band"] is None and row["decided_by"] is None
+    assert kind["stale"] and kind["line"] is None and kind["ratio"] is None
+    assert kind["burn_h1"] is None and kind["burn_h6"] is None
+    assert login["stale"] and login["age_minutes"] == pytest.approx(age / 60)
+    assert all(login[key] is None for key in ("used", "line", "lowered_line", "burn_h1", "burn_h6", "span_h6", "state"))
+    assert not login["refilled"]
+    assert f"→ {row['family']} unknown" in posture.render(result)
+    conn.close()
+
+
+def test_a_meter_without_a_source_clock_is_unknown_not_room(tmp_path, monkeypatch):
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    monkeypatch.setattr(posture.quota, "pace_report", lambda *a, **kw: [
+        {"provider": "ollama", "account": "main", "window": "monthly", "status": "ok",
+         "used_percent": 20, "resets_at": M1 + 100 * HOUR,
+         "pace": {"state": "cold", "burn_per_hour": {"h6": {"rate": 0, "measured_over_hours": 6}}}},
+    ])
+    [row] = build(conn)["families"]
+    [login] = row["windows"][0]["logins"]
+    assert row["band"] is None and login["stale"] and login["age_minutes"] is None
+    assert login["used"] is None and login["line"] is None and login["burn_h6"] is None
+    conn.close()
+
+
+@pytest.mark.parametrize("age,expected", [(posture.STALE_AFTER, "cold"), (posture.STALE_AFTER + 1, None)])
+def test_meter_freshness_uses_the_existing_fifteen_minute_boundary(tmp_path, age, expected):
+    conn = usage_db_store.connect(tmp_path / "usage.sqlite")
+    seed_meter(conn, "ollama", "main", "monthly", [(M1 - age, 20)], resets=M1 + 100 * HOUR)
+    conn.commit()
+    assert family(build(conn), "ollama")["band"] == expected
+    conn.close()
+
+
+def test_a_stale_low_login_cannot_dilute_a_fresh_login_or_supply_burn_or_peak():
+    logins = wo1_logins("glm", "weekly", (("default", 10, 50), ("main", 55, 1)))
+    logins[0].update(stale=True, peak_now=True)
+    [row] = posture.family_table(logins, {}, aim=95, buffer_a_day=10)
+    [kind] = row["windows"]
+    assert row["band"] == "on line"
+    assert kind["line"] == kind["burn_h1"] == kind["burn_h6"] == kind["ratio"] == 1
+    assert not kind["stale"] and not kind["peak_now"]
+    assert len(kind["logins"]) == 2  # Keep the stale source and its age visible, not its invented room.
+    logins[1]["used"] = 94
+    assert posture.family_table(logins, {}, aim=95, buffer_a_day=10)[0]["band"] == "wall"
+    logins[1]["stale"] = True
+    [unknown] = posture.family_table(logins, {}, aim=95, buffer_a_day=10)
+    assert unknown["band"] is None and unknown["windows"][0]["ratio"] is None
+
+
+def test_a_stale_wall_window_does_not_override_another_fresh_window():
+    logins = wo1_logins("glm", "5h", (("old", 100, 0),), hours_left=2, period=5)
+    logins[0]["stale"] = True
+    logins += wo1_logins("glm", "weekly", (("main", 20, 0),))
+    [row] = posture.family_table(logins, {}, aim=95, buffer_a_day=10)
+    assert row["band"] == "cold" and row["decided_by"] == "weekly"
+    assert next(kind for kind in row["windows"] if kind["window"] == "5h")["band"] is None
+
+
+@pytest.mark.parametrize("family_name", ["claude", "chatgpt"])
+def test_login_proposals_do_not_turn_stale_usage_into_room_or_switch_advice(family_name):
+    logins = [{"family": family_name, "account": name, "window": "weekly", "used": used,
+               "hours_left": hours, "burn_h6": burn, "stale": stale}
+              for name, used, hours, burn, stale in (("selected", 94, 40, 2, False), ("old", 5, 10, 0, True))]
+    selected = {family_name: {"account": "selected"}}
+    [proposal] = posture.propose_logins(logins, selected, now=M1, aim=95, next_wake_h=1)
+    assert proposal["proposal"] == "stay" and proposal["to"] is None
+    logins[0].update(stale=True, used=None, burn_h6=None)
+    logins[1]["stale"] = False
+    [proposal] = posture.propose_logins(logins, selected, now=M1, aim=95, next_wake_h=1)
+    assert proposal["proposal"] == "stay" and proposal["to"] is None and "quota unknown" in proposal["why"]
+    selected[family_name]["account"] = None
+    logins[1]["stale"] = True
+    [proposal] = posture.propose_logins(logins, selected, now=M1, aim=95, next_wake_h=1)
+    assert proposal["proposal"] == "stay" and proposal["to"] is None
+
+
 def test_claude_hot_when_programs_burn_past_the_line_less_the_buffer():
     """Check 7's F2 half at the table: line 1.7 (1.2 after the buffer), programs burning about 2.7."""
     logins = [{"family": "claude", "window": "weekly", "account": a, "used": u, "line": l, "lowered_line": l,

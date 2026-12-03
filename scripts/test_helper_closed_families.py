@@ -169,6 +169,35 @@ def test_deepseek_pools_use_the_coldest_open_band_then_ladder_order(bands, close
     assert rung.agent == f"quick-{expected}"
 
 
+def test_stale_login_room_cannot_make_ollama_win_the_helper_ladder(tmp_path, monkeypatch):
+    from test_oc_posture import HOUR, M1, build, seed_meter
+    import usage_db_store
+
+    monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "absent-subscriptions.json"))
+    with usage_db_store.connect(tmp_path / "usage.sqlite") as conn:
+        seed_meter(conn, "ollama", "default", "monthly", [(M1 - 7 * 24 * HOUR, 19.8)],
+                   resets=M1 + 350 * HOUR)
+        seed_meter(conn, "ollama", "main", "monthly", [(M1 - 6 * HOUR, 48.8), (M1, 50.0)],
+                   resets=M1 + 350 * HOUR)
+        for provider, account, window in (("opencode-go", "go", "monthly"),
+                                          ("commandcode", "commandcode", "monthly"),
+                                          ("opendesign", "main", "weekly")):
+            seed_meter(conn, provider, account, window, [(M1, 94 if provider == "opencode-go" else 0)],
+                       resets=M1 + 100 * HOUR)
+        conn.commit()
+        report = build(conn)
+    conn.close()
+    bands = {row["family"]: row["band"] for row in report["families"]}
+    assert bands == {"go": "wall", "ollama": "hot", "cmdcode": "cold", "opendesign": "cold"}
+    rung = posture.step_down("quick-ds41go-flash", set(), LADDERS, FAMILIES, bands=bands)
+    assert rung.agent == "quick-ds41cmdcode-flash"
+    assert "ds41ollama-flash (ollama hot)" in rung.passed
+    # If that pool has no fresh reading, its unknown band is not invented cold room either.
+    rung = posture.step_down("quick-ds41go-flash", set(), LADDERS, FAMILIES,
+                             bands={**bands, "ollama": None})
+    assert rung.agent == "quick-ds41cmdcode-flash"
+
+
 def test_company_facing_uses_its_own_ladder_not_cold_deepseek_pools():
     rung = posture.step_down("quick-ds41go-flash", set(), LADDERS, FAMILIES, company_facing=True,
                              bands=dict.fromkeys(("go", "ollama", "cmdcode", "opendesign"), "cold"))

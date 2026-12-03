@@ -43,7 +43,7 @@ BUFFER_POINTS_A_DAY = 10.0       # claude_reserve_points_a_day on the ladders pa
 NEXT_WAKE_MINUTES = 50.0
 SPEND_WINDOW = 6 * 3600          # six-hour spend
 LANDED_AFTER = 15 * 60           # a role group with no call in 15 minutes has landed (W1)
-STALE_AFTER = 15 * 60            # a meter reading older than this is stale: never tighten on it
+STALE_AFTER = 15 * 60            # older meter readings are unknown, never room or a band
 QUIET_DRIFT = 24 * 3600          # a listed program with no calls for a day and no hold is drift
 SPIKE_EARLY = 2 * 3600           # a `for` program spending after `from` minus two hours starts the spike
 COLD_BELOW, HOT_OVER = 0.7, 1.3
@@ -337,12 +337,13 @@ def meter_point_scale(unit, limit_value) -> float:
 #   id=oc-posture@read_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read each family's current windows from quota samples with original source age; configured real Go and Open Design readers exclude their retained ledger estimates so one account never contributes two sources to the allocator band.,
+#   comment=Read quota windows with original source age; every stale or failed meter is unknown, never usage, room or burn. Configured real Go and Open Design readers exclude retained ledger estimates so one account never contributes two sources to the allocator band.,
 # ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
-    """Meter and estimated windows retain source age; configured Go and Open Design use their real meters,
-    never retained or historical ledger rows. Read-only consumers need only the existing meter table."""
+    """Retain source age but clear stale usage, room and burn for every meter and estimate.
+    Configured Go and Open Design use their real meters, never retained or historical ledger rows.
+    Read-only consumers need only the existing meter table."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
     try:
@@ -389,14 +390,15 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         annual = row.get("reading_source") == CLAUDE_ANNUAL_SOURCE
         stale = (age is None or age > STALE_AFTER or str(row.get("status") or "ok") != "ok"
                  or (annual and (not claude_observation_current(observed, now) or hours_left is None)))
-        if annual and stale:
+        if stale:
             used, line, refilled, h1, h6 = None, None, False, None, None
         logins.append({
             "family": family, "provider": row["provider"], "account": row["account"], "window": row["window"],
             "used": used, "resets_at": resets, "hours_left": hours_left, "line": line, "refilled": refilled,
             "burn_h1": None if not h1 else h1["rate"] * scale, "burn_h6": None if not h6 else h6["rate"] * scale,
             "span_h6": None if not h6 else h6["measured_over_hours"],
-            "state": pace.get("state"), "estimated": bool(row.get("estimated") or pace.get("estimated")),
+            "state": None if stale else pace.get("state"),
+            "estimated": bool(row.get("estimated") or pace.get("estimated")),
             "age_minutes": None if age is None else age / 60.0,
             "stale": stale,
             **({"reading_source": row["reading_source"], "credential_binding": row.get("credential_binding")}
@@ -577,10 +579,11 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Each subscription family's rows (A4 §4): per window kind the summed login lines (a login at its limit adds 0), the spike-lowered line, 1 h and 6 h burn and the ratio and band; Claude's ratio is the programs' own burn over its line less Dan's buffer. A window reads wall only when every login in it is within 3 points of the 95% aim or at its limit: one spent login beside another with room reads by its ratio, and a one-login window at its limit is a wall. The family's worst window decides its band.,
+#   comment=Each family's line, burn, ratio, peak and wall come only from fresh logins; stale rows remain visible but add no room, and no fresh login means unknown. Claude uses program burn over the line less Dan's buffer. A wall requires every fresh reading within 3 points of the aim or at its limit; the worst known window decides the family band.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
-    """One row per family, each with its window kinds; ``spend`` carries Claude's program shares."""
+    """Aggregate only fresh logins, retaining stale rows as evidence; no fresh reading means unknown.
+    Each family keeps its window kinds; ``spend`` carries Claude's program shares."""
     families: dict[str, dict] = {}
     for login in logins:
         families.setdefault(login["family"], {}).setdefault(login["window"], []).append(login)
@@ -588,14 +591,15 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
     for family in sorted(families, key=lambda f: list(METER_FAMILIES.values()).index(f)):
         kinds = []
         for window, members in sorted(families[family].items()):
-            lines = [m["line"] for m in members if m["line"] is not None]
+            fresh = [m for m in members if not m["stale"]]
+            lines = [m["line"] for m in fresh if m["line"] is not None]
             line = sum(lines) if lines else None
-            lowered = sum(m["lowered_line"] for m in members if m["lowered_line"] is not None) if lines else None
-            burn_h1 = sum(m["burn_h1"] or 0.0 for m in members)
-            burn_h6 = sum(m["burn_h6"] or 0.0 for m in members)
+            lowered = sum(m["lowered_line"] for m in fresh if m["lowered_line"] is not None) if lines else None
+            burn_h1 = sum(m["burn_h1"] or 0.0 for m in fresh) if fresh else None
+            burn_h6 = sum(m["burn_h6"] or 0.0 for m in fresh) if fresh else None
             row = {"window": window, "line": line, "lowered_line": lowered if lowered != line else None,
-                   "burn_h1": burn_h1, "burn_h6": burn_h6, "stale": any(m["stale"] for m in members),
-                   "peak_now": any(m["peak_now"] for m in members)}
+                   "burn_h1": burn_h1, "burn_h6": burn_h6, "stale": not fresh,
+                   "peak_now": any(m["peak_now"] for m in fresh)}
             basis = lowered if lowered is not None else line
             if family == "claude" and basis is not None:
                 buffer = buffer_a_day / 24.0
@@ -609,7 +613,7 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
                 row["ratio"], row["ratio_h1"] = burn6 / denominator, burn1 / denominator
             else:
                 row["ratio"] = row["ratio_h1"] = None
-            row["band"] = _band(row["ratio"], members, aim, row["peak_now"] and family in PEAK_FAMILIES)
+            row["band"] = _band(row["ratio"], fresh, aim, row["peak_now"] and family in PEAK_FAMILIES)
             if row["band"] is None and denominator is not None and denominator <= 0 and burn6 > 0:
                 row["band"] = "hot"  # no room left after the buffer, and programs still burn
             row["logins"] = members
@@ -693,10 +697,11 @@ def _crossing_hours(login, aim) -> float | None:
 #   id=oc-posture@propose_logins,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=A4 login proposals keep the stored sign-in rule only for the stored route. A witnessed annual route survives a monthly lapse, and stale or replaced annual observations do not become room or a reason to move the selector.,
+#   comment=A4 login proposals never count stale meters as room or switch advice; an unknown selected meter stays unknown. Keep the stored sign-in rule only for the stored route: a witnessed annual route survives a monthly lapse, while stale or replaced annual observations cannot move the selector.,
 # ]
 def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float, next_wake_h: float,
                    claude_logins=()) -> list[dict]:
+    """Propose from fresh quota, keeping unknown quota separate from the existing sign-in alternatives."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
     proposals = []
@@ -751,7 +756,12 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
                 proposal["why"] += "; no alternative with room or an unknown meter"
             proposals.append(proposal)
             continue
-        members = [l for l in members if l["account"] not in unusable]
+        if current is not None and (current.get("stale") or current["used"] is None):
+            proposal["why"] = f"{choice}: current {PRIMARY_WINDOW[family]} quota unknown"
+            proposals.append(proposal)
+            continue
+        members = [l for l in members if l["account"] not in unusable
+                   and not l.get("stale") and l["used"] is not None]
         others = [l for l in members if l is not current and l["account"] not in denied]
         if current is None:
             if choice in annual:
@@ -1024,7 +1034,7 @@ def _f(value, digits=1) -> str:
 
 
 def render(report: dict) -> str:
-    """Print evidence-based running state, without promoting a diagnostic boom group to running."""
+    """Print unknown quota explicitly and evidence-based running state, never a diagnostic boom group as running."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
@@ -1034,7 +1044,7 @@ def render(report: dict) -> str:
                 _f(kind.get("line_after_buffer")) + ")" if "buffer" in kind else ""
             out.append(f"{family['family']:<8} {kind['window']:<11}        {'':<21} {_f(kind['line']):>5}  "
                        f"{_f(kind['lowered_line']):>7}  {_f(kind['burn_h1']):>5} · {_f(kind['burn_h6']):<5}"
-                       f"  {_f(kind['ratio']):>5} · {_f(kind['ratio_h1']):<5}  {kind['band'] or '—'}"
+                       f"  {_f(kind['ratio']):>5} · {_f(kind['ratio_h1']):<5}  {kind['band'] or 'unknown'}"
                        f"{' (stale)' if kind['stale'] else ''}{' (peak)' if kind['peak_now'] else ''}{claude}")
             for login in kind["logins"]:
                 left = "" if login["hours_left"] is None else f"({login['hours_left']:.1f})"
@@ -1048,6 +1058,8 @@ def render(report: dict) -> str:
                            f"{'  estimated' if login['estimated'] else ''}")
         if family["band"]:
             out.append(f"  → {family['family']} {family['band']} (decided by {family['decided_by']})")
+        else:
+            out.append(f"  → {family['family']} unknown")
     for balance in report["balances"]:
         out.append(f"{balance['provider']} {balance['account']} {balance['window']}: ${_f(balance['remaining_usd'], 2)}"
                    f" left · ${_f(balance['usd_a_day_1d'], 2)}/day (1 d) · ${_f(balance['usd_a_day_7d'], 2)}/day (7 d)")

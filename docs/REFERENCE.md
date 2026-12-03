@@ -1776,6 +1776,10 @@ API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one snapshot, including explicitly estimated ledger windows for
 Go, Command Code and Open Design. `oc.sh posture` bands those separate pools by the same
 worst-window rule as provider meters; their source data age and estimate labels stay visible.
+Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
+it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when
+none is fresh. Stale login rows remain visible with their age; helper starts rank unknown after measured room,
+not as an invented cold pool. Annual Claude observations retain their shorter freshness limit.
 `usage_db query --file PATH` runs
 SQL against the independent ledger. It makes no model calls or runtime changes.
 `usage_db speed` reports effective tokens a second (output plus reasoning over
