@@ -1,0 +1,67 @@
+<!doctype html><meta charset="utf-8"><title>One Desk ruling in the actual View sheet</title>
+<style>body{margin:0;background:#151922;color:#eee}iframe{width:1100px;height:800px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="view" title="Actual View"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const checks = [], requests = [], errors = [];
+  const check = (name, passed) => { checks.push({name, passed: !!passed}); if (!passed) throw Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, label) => { for (let i = 0; i < 800; i++) { if (fn()) return; await sleep(5); } throw Error(label); };
+  window.deskOneEvidence = {requests, errors};
+  try {
+    const fixture = await (await fetch('fixtures/desk/history.json')).json();
+    const ids = fixture.rulings.map(r => r.id), base = '/transcription-pane/static/';
+    const raw = await (await fetch(base + 'glimpse.html')).text();
+    const html = raw.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g, (_, attr, file) => attr + '="' + base + file + '"');
+    const frame = document.getElementById('view');
+    const safe = text => text.replace(/<\/script/gi, '<\\/script');
+    const mock = `
+      const fx = top.deskOneEvidence, memory = new Map(), originalFetch = fetch.bind(window);
+      Object.defineProperty(window, 'localStorage', {value: {getItem: key => memory.get(key) || null, setItem: (key, value) => memory.set(key, value)}});
+      addEventListener('error', event => fx.errors.push(event.message));
+      window.fetch = async (url, options) => {
+        const u = new URL(String(url), top.location.href);
+        const json = data => new Response(JSON.stringify(data), {status: 200});
+        if (u.pathname.startsWith('/nexus-md/')) return originalFetch(url, options);
+        if (u.pathname === '/api/desk/history') {
+          fx.requests.push(u.pathname + u.search);
+          const id = u.searchParams.get('id');
+          return json({...${JSON.stringify(fixture)}, schemaVersion: 1, ok: true, since: id ? 'one' : u.searchParams.get('since'), id,
+            rulings: id ? ${JSON.stringify(fixture.rulings)}.filter(r => r.id === id) : ${JSON.stringify(fixture.rulings)}, readAt: Date.now(), servedAt: Date.now()});
+        }
+        return json({schemaVersion: 1, docks: [], groups: [], errors: [], revision: '1', entries: {}, available: true});
+      };
+    `;
+    await new Promise(resolve => {
+      frame.onload = resolve;
+      frame.srcdoc = html.replace('<head>', '<head><base href="' + base + '"><script>' + safe(mock) + '<\/script>');
+    });
+    const w = frame.contentWindow;
+    await until(() => w.opcGlimpseView, 'View did not start');
+    await w.opcGlimpseView.openDesk(ids[2]);
+    const desk = w.opcGlimpseView.desk(), root = desk.element;
+    check('a cold View link requests only its ruling, not any history window', requests.length === 1 && requests[0] === '/api/desk/history?id=' + ids[2]);
+    check('One is selected with just the target card', root.querySelector('[data-since="one"]').getAttribute('aria-checked') === 'true' &&
+      root.querySelectorAll('.desk-card').length === 1 && root.querySelector('.desk-card[data-target="true"]').dataset.id === ids[2]);
+    check('the id field shows the selected ruling', root.querySelector('.desk-ruling-id').value === ids[2]);
+    const field = root.querySelector('.desk-ruling-id');
+    field.value = ids[0].toLowerCase();
+    root.querySelector('.desk-individual').requestSubmit();
+    await until(() => root.querySelector('.desk-card')?.dataset.id === ids[0], 'manual id did not load');
+    check('manual id entry uses the same single-ruling read', requests.at(-1) === '/api/desk/history?id=' + ids[0] && root.querySelectorAll('.desk-card').length === 1);
+    field.value = 'DR-20991231-999';
+    root.querySelector('.desk-individual').requestSubmit();
+    await until(() => root.querySelector('.desk-missing'), 'missing ruling was not reported');
+    check('a missing ruling reads no fallback window and shows no neighbouring cards', requests.at(-1).includes('?id=DR-20991231-999') && !root.querySelector('.desk-card'));
+    for (const width of [390, 375]) {
+      frame.style.width = width + 'px'; await sleep(40);
+      check('One and the id field fit at ' + width + ' px', w.document.documentElement.scrollWidth <= width + 1 &&
+        field.getBoundingClientRect().right <= width);
+    }
+    check('no browser errors', errors.length === 0);
+  } catch (error) { checks.push({name: String(error.stack || error), passed: false}); }
+  const result = {passed: checks.filter(c => c.passed).length, failed: checks.filter(c => !c.passed).length, checks, requests, errors};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>

@@ -1377,7 +1377,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenDesk,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens View's ⚖️ Desk decisions sheet over the whole frame (⋯ → Desk decisions): closes the menu, panels, Recent roots, the pickers, the ancestors and Boom, mounts opcDeskHistory once into #g-desk-host (transport GET /api/desk/history, open = fromDesk, close = closeDesk, its filters kept in this browser's localStorage, dense on the desktop) and shows it, which reads the selected window again; without desk-history.js it says so in the sheet. closeDesk hides it and stops its clock; fromDesk closes it and opens the handle as a fresh root (openHandle, origin outside · where Desk decisions). Read-only: never a ruling, a draft, the Send target or the conversation. openDesk(DR-…) is the deep link: the sheet's reveal clears the filters, reads All and lands on that exact card, scrolled in and highlighted (desktop, phone and a cold start); openDesk() with no id keeps the held filters.,
+  //   comment=Opens View's read-only Desk decisions sheet, closing the other View panels and mounting opcDeskHistory once. openDesk(DR-…) selects One and reads only that exact ruling, cleared of incompatible filters, placed and highlighted on desktop, phone or cold start. A normal open uses the component's window defaults and held non-window filters. closeDesk stops its clock; fromDesk opens a handle as a fresh root. Never changes a ruling, draft, Send target or conversation.,
   // ]
   function openDesk(ruling = null) {
     toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors(); closeBoom();

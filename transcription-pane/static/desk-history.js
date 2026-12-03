@@ -11,7 +11,7 @@
 // each piece of evidence (1 Dan's own words … 6 Dan's Anchor Docks), shown as badges; a ruling without such data shows none.
 const opcDeskHistory = (() => {
   const SCHEMA = 1, TICK_MS = 15000, STORE_KEY = 'pane_desk_history_v1';
-  const WINDOWS = [['1h', 'Hour', 3600e3], ['6h', '6 h', 6 * 3600e3], ['24h', 'Day', 86400e3], ['7d', 'Week', 7 * 86400e3], ['all', 'All', Infinity]];
+  const WINDOWS = [['1h', 'Hour', 3600e3], ['6h', '6 h', 6 * 3600e3], ['24h', 'Day', 86400e3], ['7d', 'Week', 7 * 86400e3], ['all', 'All', Infinity], ['one', 'One', Infinity]];
   const OUTCOMES = [
     ['settled', 'Settled', 'ruled for Dan and sent to the program'],
     ['going-ahead', 'Going ahead', 'provisional: sent, and Dan asked whether it still holds'],
@@ -139,14 +139,14 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Desk view's DOM-free model: the filters (window, outcomes, state, program, evidence, words; kept on this device through storage when given) and one slot per window holding its last usable payload, its own error and its requests in flight. A reply never moves a slot back in time (an older readAt never replaces a newer one; equal ones follow request order) and only a slot's newest request sets or clears its error. shown() answers the selected window from its own payload, else at once from the narrowest wider window held, cut to the window's span over written.at, so switching windows never waits on the server to show something true. reveal(id) is the deep link's read: it clears every filter that could hide that ruling and selects All, then reads All once (refreshed only when the held All reading does not name it), answering {id, good, found} for the mount.,
+  //   comment=The Desk view's DOM-free model: filters kept on this device, one ordered reading slot per window or exact ruling id, and the existing last-good/error handling. shown() uses a window's own or narrowest wider reading, cut by written.at; One never borrows a window and shows only its selected id. reveal(id) clears incompatible filters, selects One and asks only that id, answering id/good/found. Different ids have independent slots, so a late reply never changes the selected ruling.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}, storage = null} = {}) {
-    const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots};
+    const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots, id: ''};
     try {
       const kept = JSON.parse(storage?.getItem?.(STORE_KEY) || 'null');
       if (kept && typeof kept === 'object') {
-        if (WINDOWS.some(w => w[0] === kept.since)) filters.since = kept.since;
+        if (WINDOWS.some(w => w[0] === kept.since && w[0] !== 'one')) filters.since = kept.since;
         if (Array.isArray(kept.outcomes)) filters.outcomes = kept.outcomes.filter(o => OUTCOMES.some(x => x[0] === o));
         for (const k of ['state', 'program', 'text']) if (typeof kept[k] === 'string') filters[k] = kept[k];
         if (EVIDENCE.some(e => e[0] === kept.evidence)) filters.evidence = kept.evidence;
@@ -154,16 +154,18 @@ const opcDeskHistory = (() => {
     } catch (_) { /* a damaged or absent store: the defaults */ }
     const save = () => { try { storage?.setItem?.(STORE_KEY, JSON.stringify(filters)); } catch (_) { /* this page only */ } };
     let seq = 0;
-    function slot(since) {
-      if (!slots.has(since)) slots.set(since, {since, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
-      return slots.get(since);
+    function slot(since, id = state.id) {
+      const key = since === 'one' ? 'id:' + id : since;
+      if (!slots.has(key)) slots.set(key, {since, id, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
+      return slots.get(key);
     }
-    async function load({since = filters.since, refresh = false} = {}) {
-      const s = slot(since), mine = ++seq;
+    async function load({since = filters.since, id = state.id, refresh = false} = {}) {
+      if (since === 'one' && !rulingId(id)) return false;
+      const s = slot(since, id), mine = ++seq;
       s.latest = mine; s.pending++; if (refresh) s.refreshing++;
       onChange('load');
       let reply;
-      try { reply = await transport({since, refresh}); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
+      try { reply = await transport(since === 'one' ? {id, refresh} : {since, refresh}); } catch (e) { reply = {status: 0, data: null, error: e?.message || String(e)}; }
       s.pending--; if (refresh) s.refreshing--;
       const data = reply?.data, good = reply?.status === 200 && usable(data);
       if (good) {
@@ -182,25 +184,24 @@ const opcDeskHistory = (() => {
     // The payload to show for the selected window: its own, else the narrowest wider window's, cut to this span.
     function shown() {
       const at = WINDOWS.findIndex(w => w[0] === filters.since), own = slot(filters.since);
+      if (filters.since === 'one') return {slot: own, source: own.payload ? own : null,
+        rulings: (own.payload?.rulings || []).filter(r => rulingId(r?.id) === state.id)};
       let source = own.payload ? own : null;
-      for (let i = at + 1; !source && i < WINDOWS.length; i++) { const s = slots.get(WINDOWS[i][0]); if (s?.payload) source = s; }
+      for (let i = at + 1; !source && i < WINDOWS.length; i++) { if (WINDOWS[i][0] === 'one') continue; const s = slots.get(WINDOWS[i][0]); if (s?.payload) source = s; }
       if (!source) return {slot: own, source: null, rulings: []};
       const span = spanOf(filters.since), cut = now() - span;
       const rulings = source.payload.rulings.filter(r => r && typeof r === 'object' && (span === Infinity || (written(r) ?? 0) >= cut));
       return {slot: own, source, rulings};
     }
-    // The deep link's read: the filters that could hide the ruling go, the window becomes All, and All is read once —
-    // refreshed only when the All reading held does not already name it. {id, good, found}: good is the server's answer,
-    // found whether the reading now in hand names the ruling.
+    // One exact read, never an All read. A late answer belongs to its own id, not a later link's slot.
     async function reveal(id) {
       const key = rulingId(id);
       if (!key) return {id: '', good: false, found: false};
-      Object.assign(filters, {...FILTERS, since: 'all', outcomes: []});
+      state.id = key;
+      Object.assign(filters, {...FILTERS, since: 'one', outcomes: []});
       save(); onChange('filters');
-      const held = slot('all').payload;
-      const fresh = !(Array.isArray(held?.rulings) && held.rulings.some(r => rulingId(r?.id) === key));
-      const good = await load({since: 'all', refresh: fresh});
-      const payload = slot('all').payload;
+      const good = await load({since: 'one', id: key});
+      const payload = slot('one', key).payload;
       const found = Array.isArray(payload?.rulings) && payload.rulings.some(r => rulingId(r?.id) === key);
       return {id: key, good, found};
     }
@@ -221,8 +222,9 @@ const opcDeskHistory = (() => {
     if (md?.render) md.render(node, text, true, {breaks: true}); else { node.textContent = text; node.dataset.rendering = 'text'; }
   }
   function fetchTransport(win) {
-    return async ({since, refresh}) => {
-      const response = await win.fetch('/api/desk/history?since=' + encodeURIComponent(since) + (refresh ? '&refresh=1' : ''), {headers: {Accept: 'application/json'}});
+    return async ({since, id, refresh}) => {
+      const url = id ? '/api/desk/history?id=' + encodeURIComponent(id) : '/api/desk/history?since=' + encodeURIComponent(since);
+      const response = await win.fetch(url + (refresh ? '&refresh=1' : ''), {headers: {Accept: 'application/json'}});
       return {status: response.status, data: await response.json().catch(() => null)};
     };
   }
@@ -231,7 +233,7 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the Desk's decisions into any host element: options transport (default GET /api/desk/history), open (the host's opener for a handle), close, clock, markdown (default opcMessageMarkdown, else text), storage (the filters kept on this device) and dense. A header (↻, Close), the filters (Hour · 6 h · Day · Week · All; outcome chips with counts; More: state, program, evidence level, words), the snapshot line, then one card per ruling: its nature mark (✋ only an active card for Dan to decide; ℹ️ for anything already decided, settled or done), outcome and state badges, id, when ruled, title, program (📄 opens it), the question, the ruling's text, the recommendation, the L5 stamp and what it rests on by level (L1 Dan's own words … L6), the bar, asked/ruled/sent times, its fate, the overrule command with Copy (none for a returned, overruled or wiped one), and a fold with each grill note's basis and level badge, verified and said_at. Read-only. reveal(id) is the deep link's entry point: it shows the sheet, reads All with the filters that could hide the ruling cleared (createModel.reveal), then scrolls the list to that exact card and keeps it marked data-target=true across repaints, saying so in one plain line when a successful read lacks it; a failed read keeps the records and its error, and the latest tap owns the mark. A normal show() uses the held filters and clears the mark. Returns {show, hide, reveal, refresh, model, element, isShown}.,
+  //   comment=Mounts the host-neutral read-only Desk sheet with its existing cards, filters, evidence, Copy and handle opener. Hour/6 h/Day/Week/All are joined by One with a DR id field and Open button. reveal(id) shows only that ruling through createModel.reveal, preserving the highlight, exact-card placement and latest-tap ownership; absent rulings get one plain line. A normal show clears the target and leaves One for the default window. Returns show/hide/reveal/refresh/model/element/isShown.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -270,9 +272,15 @@ const opcDeskHistory = (() => {
     const controls = (() => {
       const time = el('div', 'desk-seg'); time.setAttribute('role', 'radiogroup'); time.setAttribute('aria-label', 'When the Desk ruled');
       const windows = WINDOWS.map(([since, label]) => {
-        const b = button('desk-seg-btn', label, 'since', 'Ruled in the last ' + ({'1h': 'hour', '6h': 'six hours', '24h': 'day', '7d': 'week'}[since] || 'any time'));
+        const b = button('desk-seg-btn', label, 'since', since === 'one' ? 'Read one ruling by its DR id' : 'Ruled in the last ' + ({'1h': 'hour', '6h': 'six hours', '24h': 'day', '7d': 'week'}[since] || 'any time'));
         b.dataset.since = since; b.setAttribute('role', 'radio'); time.append(b); return b;
       });
+      const individual = el('form', 'desk-individual'), id = el('input', 'desk-ruling-id');
+      id.type = 'text'; id.placeholder = 'DR-YYYYMMDD-NNN'; id.setAttribute('aria-label', 'Ruling id');
+      id.setAttribute('autocapitalize', 'characters'); id.spellcheck = false;
+      const openOne = button('desk-btn', 'Open', 'one'); openOne.type = 'submit';
+      individual.append(id, openOne);
+      individual.addEventListener('submit', event => { event.preventDefault(); void reveal(id.value); });
       const chips = el('div', 'desk-chips'); chips.setAttribute('aria-label', 'Outcomes (none chosen: every outcome)');
       const outcomes = OUTCOMES.map(([outcome, label, what]) => {
         const b = button('desk-chip', null, 'outcome', label + ': ' + what); b.dataset.outcome = outcome;
@@ -290,8 +298,8 @@ const opcDeskHistory = (() => {
       search.setAttribute('autocapitalize', 'none'); search.setAttribute('autocorrect', 'off'); search.spellcheck = false; search.setAttribute('enterkeyhint', 'search');
       const clear = button('desk-link', 'Clear filters', 'clear', 'Every outcome, state, program and evidence level; no words');
       extra.append(search, clear);
-      bar.append(time, chips, extra);
-      return {windows, outcomes, more, extra, state, program, evidence: evidenceSelect, search, clear};
+      bar.append(time, individual, chips, extra);
+      return {windows, individual, id, outcomes, more, extra, state, program, evidence: evidenceSelect, search, clear};
     })();
     function fillSelect(selectNode, choices, value) {
       const same = selectNode.options.length === choices.length && choices.every(([v, text], i) => selectNode.options[i].value === v && selectNode.options[i].textContent === text);
@@ -301,6 +309,8 @@ const opcDeskHistory = (() => {
     function paintFilters(view) {
       const f = model.filters, all = view.rulings, c = controls;
       for (const b of c.windows) b.setAttribute('aria-checked', String(f.since === b.dataset.since));
+      c.individual.hidden = f.since !== 'one';
+      if (doc.activeElement !== c.id) c.id.value = model.state.id;
       for (const b of c.outcomes) {
         const n = all.filter(r => r.outcome === b.dataset.outcome && matches(r, f, 'outcome')).length;
         b.setAttribute('aria-pressed', String(f.outcomes.includes(b.dataset.outcome)));
@@ -451,7 +461,7 @@ const opcDeskHistory = (() => {
       if (s.error) parts.push(el('div', 'desk-error', shownPayload ? '⚠ No new reading: ' + s.error + '. Still showing the one from ' + clockText(shownPayload.readAt, model.now()) + '.' : '⚠ ' + s.error));
       for (const bad of Array.isArray(shownPayload?.unreadable) ? shownPayload.unreadable : [])
         parts.push(el('div', 'desk-warn', '⚠ Unreadable ruling file ' + (bad?.path || '') + (bad?.error ? ': ' + bad.error : '')));
-      // A deep link whose successful All reading does not name its ruling says so in one plain line (no banner, no error
+      // A deep link whose successful individual reading does not name its ruling says so in one plain line (no banner, no error
       // styling, nothing to confirm); a failed read shows its own error and keeps what it had.
       if (ui.target?.missing) parts.push(el('div', 'desk-missing', ui.target.missing + ' is not in the Desk\'s history.'));
       if (shownPayload) {
@@ -475,9 +485,9 @@ const opcDeskHistory = (() => {
         for (const r of view.rulings) ids.add(String(r.id || ''));
         for (const id of [...ui.cards.keys()]) if (!ids.has(id)) ui.cards.delete(id);
         parts.push(count, ...cards);
-        if (!view.rulings.length) parts.push(el('div', 'desk-empty', 'No Desk decisions in this window.' + (f.since !== 'all' ? ' A wider window (Week or All) shows older ones.' : '')));
-        else if (!kept.length) parts.push(el('div', 'desk-empty', 'No decision matches these filters.'));
-      } else if (!s.pending && !s.error) parts.push(el('div', 'desk-empty', 'Nothing read yet.'));
+        if (!view.rulings.length && f.since !== 'one') parts.push(el('div', 'desk-empty', 'No Desk decisions in this window.' + (f.since !== 'all' ? ' A wider window (Week or All) shows older ones.' : '')));
+        else if (view.rulings.length && !kept.length) parts.push(el('div', 'desk-empty', 'No decision matches these filters.'));
+      } else if (!s.pending && !s.error) parts.push(el('div', 'desk-empty', f.since === 'one' ? 'Enter a DR id to read one ruling.' : 'Nothing read yet.'));
       scroll.replaceChildren(...parts);
       scroll.scrollTop = top;
     }
@@ -525,6 +535,7 @@ const opcDeskHistory = (() => {
       ui.revealSeq++; ui.target = null;  // a normal open: the held filters, no link mark
       ui.shown = true; paint();
       if (!ui.timer) ui.timer = win.setInterval(tick, TICK_MS);
+      if (model.filters.since === 'one') return model.set({since: FILTERS.since});
       return model.load();
     }
     function hide() { ui.shown = false; ui.revealSeq++; ui.target = null; if (ui.timer) { win.clearInterval(ui.timer); ui.timer = 0; } }
@@ -543,7 +554,7 @@ const opcDeskHistory = (() => {
     //   id=opc-pane@deskReveal,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The deep link's entry point: shows the sheet, reads All with the filters that could hide the ruling cleared (createModel.reveal), then scrolls the list to that exact card and keeps it marked data-target=true across repaints; a successful read that lacks it leaves one plain line, a failed one keeps the records and its own error. The latest tap owns the mark (an earlier reveal whose read lands later never takes it), and a normal show() or hide() clears it.,
+    //   comment=The deep link and manual id entry point: selects One, reads only the exact DR id with incompatible filters cleared, then places and highlights that one card. A successful missing read leaves one plain line; a failed read keeps that id's last-good record and error. The latest tap owns the mark; normal show or hide clears it.,
     // ]
     async function reveal(id) {
       const key = rulingId(id);

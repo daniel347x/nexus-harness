@@ -3465,10 +3465,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._desk_history_route,
     #   slice_labels=opc-pane,opc-memory,
     #   kind=ast,
-    #   comment=GET /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1] (View's ⚖️ Desk decisions) behind the shared loopback/Serve origin guard, GET only: desk_history.DeskHistory (server.desk_history in tests, else the one _desk) reads `oc.sh desk history --json` through a child off the request thread, answered under the 16 MiB final-wire convention (200 the rulings, 502 a plain error, 400 a bad query, 405 another method). Read-only: it never writes a ruling. A page gone while waiting gets no answer.,
+    #   comment=GET /api/desk/history with since=1h|6h|24h|7d|all or id=DR-YYYYMMDD-NNN and optional refresh=1 for View's Desk decisions. The id branch reads only that ruling; window reads retain their owner. Keeps the shared loopback/Serve origin guard, GET-only handling and 16 MiB final-wire convention; 200 the rulings, 502 a plain error, 400 a bad query, 405 another method. Never writes a ruling; a gone page gets no answer.,
     # ]
     def _desk_history_route(self, query):
-        """⚖️ The Desk's decisions: one fixed reading per window; the command and its child belong to desk_history."""
+        """⚖️ The Desk's decisions: one window or one ruling; the child belongs to desk_history."""
         try:
             self._claude_origin()
             if self.command != "GET":
@@ -3477,10 +3477,14 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(query, strict_parsing=True, max_num_fields=4) if query else {}
             except ValueError:
                 raise ToolError(400, "invalid Desk history query") from None
-            if set(q) - {"since", "refresh"} or any(len(v) != 1 for v in q.values()) or q.get("refresh", ["1"]) != ["1"]:
-                raise ToolError(400, "the Desk's history takes only since=1h|6h|24h|7d|all and refresh=1")
+            if (set(q) - {"since", "id", "refresh"} or any(len(v) != 1 for v in q.values())
+                    or q.get("refresh", ["1"]) != ["1"] or ("id" in q and "since" in q)):
+                raise ToolError(400, "the Desk's history takes since=1h|6h|24h|7d|all or id=DR-YYYYMMDD-NNN, and refresh=1")
             owner = getattr(self.server, "desk_history", None) or _desk
-            reply = owner.history(q.get("since", ["24h"])[0], refresh="refresh" in q, gone=self._client_gone)
+            if "id" in q:
+                reply = owner.history(id=q["id"][0], refresh="refresh" in q, gone=self._client_gone)
+            else:
+                reply = owner.history(q.get("since", ["24h"])[0], refresh="refresh" in q, gone=self._client_gone)
             if reply is None:
                 return None  # nobody is listening any more; the reading is kept for the next ask
             return self._glimpse_json(*reply)
