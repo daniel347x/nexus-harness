@@ -189,3 +189,31 @@ def test_handoff_command_marks_the_ledger_boundary():
     for command in (HANDOFF_WRAPPER + " --dry-run", HANDOFF_DIRECT + " --dry-run",
                     HANDOFF_WRAPPER + " --help", STEP_COMMAND):
         assert usage_db_phases.conductor_phases(conductor_life(command), LEDGER_PROGRAM)[0] == [2, 2, 2, 2, 2]
+
+
+def test_program_alias_yields_one_return_id(tmp_path, monkeypatch):
+    """One unchanged native completion, observed under the canonical program
+    identity and handled on a page that names the program by UUID, is one
+    return_id in returns.jsonl."""
+    import oc_claude
+    from test_oc_step import AliasRuntime
+
+    monkeypatch.setattr(oc_claude, "status", lambda target: {
+        "phase": "done",
+        "record": {"last_input_uuid": "native-input-7",
+                   "last_activity_at": "2026-12-01T05:55:00Z"},
+        "last_result": {"cursor": 70},
+    })
+    runtime = AliasRuntime(tmp_path / "journal")
+    runtime.returned_observation = B.BookkeepingRuntime.returned_observation.__get__(runtime)
+    install(runtime, run_block(program=runtime.root_uuid))
+    plan = asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+    journal = B.OperationJournal(plan, directory=runtime.journal_directory)
+    original = B.seat_return_evidence("cc-worker", program="[ap:PROG]")
+    B.observe_return(original, observation_file=str(journal.observation_file))
+    completed = execute(runtime)
+    records = [json.loads(line) for line
+               in Path(completed["observations"]["path"]).read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert completed["outcome"] == "completed"
+    assert {row["return_id"] for row in records} == {original["return_id"]}
+    assert all(row["program"] == "[ap:PROG]" for row in records)

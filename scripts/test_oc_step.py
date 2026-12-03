@@ -922,3 +922,41 @@ def test_plain_parent_sibling_note_is_printed(monkeypatch, tmp_path, capsys):
     assert derived["history_status"] == "valid", derived["diagnostics"]
 
 
+# --- WorkOrder WO-5: identity by resolved node, not spelling. ---
+
+class AliasRuntime(StepRuntime):
+    root_uuid = "11111111-1111-4111-8111-111111111111"
+    old_uuid = "22222222-2222-4222-8222-222222222222"
+
+    async def read_note(self, handle):
+        aliases = {self.root_uuid: "[ap:PROG]", self.old_uuid: "[ap:OLD]",
+                   self.root_uuid[:8]: "[ap:PROG]", self.old_uuid[:8]: "[ap:OLD]"}
+        return await super().read_note(aliases.get(handle, handle))
+
+    async def inventory(self, program):
+        tree = await super().inventory(program)
+        aliases = {"[ap:PROG]": self.root_uuid, "[ap:OLD]": self.old_uuid}
+        tree["root"] = self.root_uuid
+        for row in tree["nodes"]:
+            row["id"] = aliases.get(row["id"], row["id"])
+            row["parent"] = aliases.get(row["parent"], row["parent"])
+        return tree
+
+
+@pytest.mark.parametrize("spelling", ["full uuid", "8-hex", "quick support"])
+def test_returned_socket_alias_resolves_the_same_row(tmp_path, spelling):
+    runtime = AliasRuntime(tmp_path, quick=spelling == "quick support")
+    if spelling == "quick support":
+        name, text = runtime.notes["[ap:PROG]"]
+        support = [{"role": "PROMPT_AUTHOR", "socket": "[ap:OLD]", "session": "cc-author", "state": "running"}]
+        runtime.notes["[ap:PROG]"] = name, B._apply_edit(
+            text, B._field_edit(text, "quick_state", "support", support))
+    socket = runtime.old_uuid if spelling == "full uuid" else runtime.old_uuid[:8]
+    install(runtime, run_block(returned=[{"socket": socket, "version": "rev 1", "disposition": "resolved"}]))
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    if spelling == "quick support":
+        state = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+        assert state["support"][0]["state"] == "resolved"
+    else:
+        assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"] == []
