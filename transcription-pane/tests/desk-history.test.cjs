@@ -80,25 +80,25 @@ test('the Desk\'s own call and a pass-up: two more outcomes on the same mechanis
 test('the requests: the window only, refresh only from ↻; a window change asks its own window; no path, flag or command',async()=>{
   const d=load(),t=deferred(),m=d.createModel({transport:t.transport,clock:()=>NOW});
   m.load();m.load({refresh:true});m.set({since:'7d'});m.set({outcomes:['settled']});m.set({since:'all'});
-  assert.deepEqual(t.asked.map(a=>copy(a.body)),[{since:'24h',refresh:false},{since:'24h',refresh:true},{since:'7d',refresh:false},{since:'all',refresh:false}],
+  assert.deepEqual(t.asked.map(a=>copy(a.body)),[{since:'6h',refresh:false},{since:'6h',refresh:true},{since:'7d',refresh:false},{since:'all',refresh:false}],
     'a filter that is not the window asks nothing');
 });
 
 test('a reply never moves a window back in time; a failure keeps the last good reading and its error until the next success',async()=>{
   const d=load(),t=deferred(),m=d.createModel({transport:t.transport,clock:()=>NOW});
-  m.load();m.load({refresh:true});
+  m.load({since:'24h'});m.load({since:'24h',refresh:true});
   t.answer(1,200,payload('24h',{readAt:NOW+2000}));await flush();
   t.answer(0,200,payload('24h',{readAt:NOW+1000}));await flush();
   const s=m.slot('24h');
   assert.equal(s.payload.readAt,NOW+2000,'the late older reading is dropped');assert.equal(s.pending,0);assert.equal(s.error,null);
   const held=s.payload;
-  m.load({refresh:true});t.answer(2,502,{schemaVersion:1,ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});await flush();
+  m.load({since:'24h',refresh:true});t.answer(2,502,{schemaVersion:1,ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});await flush();
   assert.equal(s.payload,held);assert.equal(s.error,'oc.sh desk history --json gave no output (exit 1)');
-  m.load();t.answer(3,404,null);await flush();
+  m.load({since:'24h'});t.answer(3,404,null);await flush();
   assert.match(s.error,/pane server restarted once/);
-  m.load();t.answer(4,200,payload('24h',{readAt:NOW+3000}));await flush();
+  m.load({since:'24h'});t.answer(4,200,payload('24h',{readAt:NOW+3000}));await flush();
   assert.equal(s.error,null);assert.equal(s.payload.readAt,NOW+3000);
-  m.load();t.answer(5,200,{schemaVersion:1,ok:true,rulings:'not a list'});await flush();
+  m.load({since:'24h'});t.answer(5,200,{schemaVersion:1,ok:true,rulings:'not a list'});await flush();
   assert.equal(s.payload.readAt,NOW+3000,'an unusable 200 is an error, never a reading');assert.match(s.error,/^HTTP 200/);
 });
 
@@ -123,16 +123,16 @@ test('the filters are kept on this device (a damaged store, unknown values and a
   const m=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
   m.set({outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});m.set({since:'7d'});
   const again=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
-  assert.deepEqual(copy(again.filters),{since:'7d',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
-  again.clear();assert.deepEqual(copy(again.filters),{since:'7d',outcomes:[],state:'',program:'',evidence:'any',text:''},'Clear keeps the window');
+  assert.deepEqual(copy(again.filters),{since:'6h',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
+  again.clear();assert.deepEqual(copy(again.filters),{since:'6h',outcomes:[],state:'',program:'',evidence:'any',text:''},'Clear keeps the current window; a new model starts on six hours');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"');
-  assert.equal(d.createModel({storage}).filters.since,'24h','a damaged store: the defaults');
+  assert.equal(d.createModel({storage}).filters.since,'6h','a damaged store: the defaults');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"}');
-  const odd=d.createModel({storage});assert.equal(odd.filters.since,'24h');assert.deepEqual(copy(odd.filters.outcomes),['settled']);assert.equal(odd.filters.evidence,'any');
-  assert.equal(d.createModel({}).filters.since,'24h');
+  const odd=d.createModel({storage});assert.equal(odd.filters.since,'6h');assert.deepEqual(copy(odd.filters.outcomes),['settled']);assert.equal(odd.filters.evidence,'any');
+  assert.equal(d.createModel({}).filters.since,'6h');
 });
 
-test('a direct ruling link focuses its card: the filters that could hide it cleared, All read once, found reported',async()=>{
+test('a direct ruling link reads only its id, clears incompatible filters and retains only its own last-good reading',async()=>{
   const d=load(),t=deferred(),mem=new Map(),storage={getItem:k=>mem.get(k)??null,setItem:(k,v)=>mem.set(k,v)};
   const m=d.createModel({transport:t.transport,clock:()=>NOW,storage});
   assert.equal(d.rulingId('dr-20270115-004'),'DR-20270115-004','a ruling id in any case');
@@ -143,27 +143,27 @@ test('a direct ruling link focuses its card: the filters that could hide it clea
   m.set({since:'7d',outcomes:['settled'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
   assert.deepEqual(copy(t.asked.map(a=>copy(a.body))),[{since:'7d',refresh:false}],'the held filters, one read');
   const first=m.reveal('DR-20270115-002');
-  assert.deepEqual(copy(t.asked.at(-1).body),{since:'all',refresh:true},'no All reading held: read it before landing');
+  assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-002',refresh:false},'read only the selected ruling');
   t.answer(1,200,payload('all'));
   assert.deepEqual(copy(await first),{id:'DR-20270115-002',good:true,found:true});
-  assert.deepEqual(copy(m.filters),{since:'all',outcomes:[],state:'',program:'',evidence:'any',text:''},'every filter that could hide it is cleared; the window is All');
+  assert.deepEqual(copy(m.filters),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:''},'every filter that could hide it is cleared; One is selected');
   assert.deepEqual(JSON.parse(mem.get('pane_desk_history_v1')),copy(m.filters),'what this device keeps is the cleared set');
   const again=m.reveal('DR-20270115-004');
-  assert.deepEqual(copy(t.asked.at(-1).body),{since:'all',refresh:false},'the All reading held already names it: no second child');
+  assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-004',refresh:false},'a different ruling has its own read');
   t.answer(2,200,payload('all'));
   assert.deepEqual(copy(await again),{id:'DR-20270115-004',good:true,found:true});
   const miss=m.reveal('dr-20991231-999');
-  assert.deepEqual(copy(t.asked.at(-1).body),{since:'all',refresh:true},'not in the held reading: read again before saying so');
+  assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20991231-999',refresh:false},'a missing ruling never reads All');
   t.answer(3,200,payload('all'));
   assert.deepEqual(copy(await miss),{id:'DR-20991231-999',good:true,found:false},'a successful read that lacks it');
-  const held=m.slot('all').payload;
+  const held=m.slot('one','DR-20270115-004').payload;
   const failed=m.reveal('DR-20270115-004');
-  assert.deepEqual(copy(t.asked.at(-1).body),{since:'all',refresh:false});
+  assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-004',refresh:false});
   t.answer(4,502,{schemaVersion:1,since:'all',ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});
   assert.deepEqual(copy(await failed),{id:'DR-20270115-004',good:false,found:true},'a failed read keeps the held records and still finds it');
-  assert.equal(m.slot('all').payload,held);assert.match(m.slot('all').error,/gave no output/);
+  assert.equal(m.slot('one').payload,held);assert.match(m.slot('one').error,/gave no output/);
   const fourDigit=m.reveal('dr-20271231-1000');
-  assert.deepEqual(copy(t.asked.at(-1).body),{since:'all',refresh:true},'a fourth-digit id is a ruling id: read before saying it is absent');
+  assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20271231-1000',refresh:false},'a fourth-digit id is read on its own');
   t.answer(5,200,payload('all'));
   assert.deepEqual(copy(await fourDigit),{id:'DR-20271231-1000',good:true,found:false},'not in the reading, reported as such');
   assert.deepEqual(copy(await m.reveal('not an id')),{id:'',good:false,found:false},'no ruling id: nothing read, nothing asked');

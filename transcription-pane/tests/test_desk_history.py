@@ -181,7 +181,7 @@ def test_route_refuses_bad_methods_queries_and_preflight(pane):
     for path, method, want in (('/api/desk/history', 'POST', 405), ('/api/desk/history', 'DELETE', 405),
                                ('/api/desk/history?since=1y', 'GET', 400), ('/api/desk/history?since', 'GET', 400),
                                ('/api/desk/history?refresh=0', 'GET', 400), ('/api/desk/history?since=1h&since=6h', 'GET', 400),
-                               ('/api/desk/history?id=DR-20270115-004', 'GET', 400), ('/api/desk/history', 'OPTIONS', 403)):
+                               ('/api/desk/history?id=not-a-ruling', 'GET', 400), ('/api/desk/history', 'OPTIONS', 403)):
         code, _, payload = request(pane, path, method)
         assert code == want, (path, method, code, payload)
         assert payload['ok'] is False and payload['error'], payload

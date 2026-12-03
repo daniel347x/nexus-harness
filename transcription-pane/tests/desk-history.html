@@ -42,13 +42,16 @@
     must('the plain host has desk-history.js alone: no View, history, handle links or Markdown renderer',!!pw.opcDeskHistory.mount&&!pw.opcGlimpseView&&!pw.opcViewHistory&&!pw.opcHandleLinks&&!pw.opcMessageMarkdown);
     const pend=[],opened=[],closed=[],mem=new Map(),storage={getItem:k=>mem.get(k)??null,setItem:(k,v)=>mem.set(k,v)};
     const mountIt=()=>pw.opcDeskHistory.mount(pd.getElementById('host'),{transport:body=>new Promise(resolve=>pend.push({body,resolve})),
-      open:(h,info)=>opened.push([h,info]),close:()=>closed.push(true),clock:()=>NOW,storage});
+      open:(h,info)=>opened.push([h,info]),close:()=>closed.push(true),clock:()=>NOW,storage,confirm:()=>true});
     let desk=mountIt();
     const answer=async(i,status,data)=>{pend[i].resolve({status,data});await sleep(20);};
     const cards=()=>PA('.desk-card'),cardOf=id=>cards().find(c=>c.dataset.id===id),ids=()=>cards().map(c=>c.dataset.id);
     check('mounted, nothing asked until shown',pend.length===0&&!!P('.desk .desk-filters')&&!!P('.desk .desk-scroll'));
     desk.show().catch(e=>fx.errors.push('plain show: '+(e&&e.stack||e)));await sleep(0);
-    check('shown: one request, the day window, no refresh ['+JSON.stringify(pend[0]?.body)+']',pend.length===1&&same(pend[0].body,{since:'24h',refresh:false})&&P('.desk-snap').textContent==='Reading…');
+    check('shown: one request, the six-hour window, no refresh ['+JSON.stringify(pend[0]?.body)+']',pend.length===1&&same(pend[0].body,{since:'6h',refresh:false})&&P('.desk-snap').textContent==='Reading…');
+    await answer(0,200,payload('6h'));
+    check('six hours: two recent rulings',cards().length===2);
+    pend.length=0;P('.desk-seg-btn[data-since="24h"]').click();await sleep(10);
     await answer(0,200,payload('24h'));
     check('the day: five rulings, newest first, every outcome and state ('+ids().join(', ')+')',same(ids(),['DR-20270115-004','DR-20270115-003','DR-20270115-002','DR-20270115-001','DR-20270114-005'])&&
       P('.desk-count').textContent==='5 decisions'&&/^Read .+ · just now$/.test(P('.desk-snap').textContent));
@@ -119,7 +122,7 @@
     box.value='';box.dispatchEvent(new pw.Event('input',{bubbles:true}));await sleep(10);
     // ---- windows
     P('.desk-seg-btn[data-since="1h"]').click();await sleep(10);
-    check('Hour: shown at once from the day\'s reading, cut to the hour, and its own window asked',same(ids(),['DR-20270115-004'])&&/from the Day reading/.test(P('.desk-snap').textContent)&&
+    check('Hour: shown at once from the narrowest wider reading, cut to the hour, and its own window asked',same(ids(),['DR-20270115-004'])&&/from the 6 h reading/.test(P('.desk-snap').textContent)&&
       pend.length===2&&same(pend[1].body,{since:'1h',refresh:false}));
     await answer(1,200,payload('1h',{readAt:NOW+1000}));
     check('its own reading then takes over',same(ids(),['DR-20270115-004'])&&!/from the/.test(P('.desk-snap').textContent));
@@ -146,7 +149,7 @@
     check('nothing sideways at 375 px; the window row fits one line',doc.scrollWidth<=doc.clientWidth+1&&PA('.desk-seg-btn').every(b=>Math.abs(rect(b).top-rect(PA('.desk-seg-btn')[0]).top)<1));
     desk.hide();
     desk=mountIt();
-    check('the filters are kept on this device: a new mount starts on All',P('.desk-seg-btn[aria-checked="true"]').dataset.since==='all');
+    check('a new mount starts on six hours, not the saved All choice',P('.desk-seg-btn[aria-checked="true"]').dataset.since==='6h');
     desk.hide();
     // ---- the Desk's own call (decided) and a pass-up (to-manager): the two outcomes it gained as the Manager
     const host2=pd.createElement('div');host2.style.height='640px';pd.body.append(host2);
@@ -162,7 +165,9 @@
     waiting.written.at='2027-01-15T07:50:00Z';
     const pend2=[],desk2=pw.opcDeskHistory.mount(host2,{transport:body=>new Promise(resolve=>pend2.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW});
     desk2.show().catch(e=>fx.errors.push('the two new outcomes: '+(e&&e.stack||e)));await sleep(0);
-    pend2[0].resolve({status:200,data:{...JSON.parse(JSON.stringify(F)),since:'24h',servedAt:NOW,
+    pend2[0].resolve({status:200,data:payload('6h')});await sleep(10);
+    desk2.model.set({since:'24h'});await sleep(0);
+    pend2[1].resolve({status:200,data:{...JSON.parse(JSON.stringify(F)),since:'24h',servedAt:NOW,
       rulings:[waiting,passed,decided,...F.rulings.filter(r=>Date.parse(r.written.at)>=NOW-SPAN['24h']).map(r=>JSON.parse(JSON.stringify(r)))]}});await sleep(20);
     const D2=sel=>host2.querySelector(sel),DA2=sel=>[...host2.querySelectorAll(sel)],chip2=o=>D2('.desk-chip[data-outcome="'+o+'"]');
     check('the Desk\'s own call and a pass-up are chips and cards like the rest, in their order ('+DA2('.desk-chip').map(c=>c.textContent).join(' ')+')',
@@ -189,7 +194,7 @@
     chip2('to-manager').click();await sleep(10);
     check('both off again: every ruling back',DA2('.desk-card').length===8);
     desk2.hide();
-    // ---- a direct ruling link: the filters that would hide it are cleared, All is read, and the exact card is
+    // ---- a direct ruling link: incompatible filters are cleared, one id is read, and the exact card is
     // scrolled into the host's list and stays marked through repaints
     const host3=pd.createElement('div');host3.style.height='360px';pd.body.append(host3);
     const pend3=[],desk3=pw.opcDeskHistory.mount(host3,{transport:body=>new Promise(resolve=>pend3.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW,storage});
@@ -199,41 +204,40 @@
     await sleep(10);await answer3(0,200,payload('24h'));
     check('before the link the filters would hide it',CA3('.desk-card').length===1&&C3('.desk-chip[data-outcome="settled"]').getAttribute('aria-pressed')==='true');
     const revealed=desk3.reveal('DR-20270101-001');await sleep(0);
-    check('the direct link reads All once, freshly (no All reading was held) ['+JSON.stringify(pend3.at(-1)?.body)+']',pend3.length===2&&same(pend3[1].body,{since:'all',refresh:true}));
+    check('the direct link reads its id alone ['+JSON.stringify(pend3.at(-1)?.body)+']',pend3.length===2&&same(pend3[1].body,{id:'DR-20270101-001',refresh:false}));
     await answer3(1,200,payload('all'));
-    check('the reveal lands and every filter that could hide the ruling is cleared',(await revealed)===true&&desk3.model.filters.since==='all'&&same(desk3.model.filters.outcomes,[])&&
+    check('the reveal lands and every filter that could hide the ruling is cleared',(await revealed)===true&&desk3.model.filters.since==='one'&&same(desk3.model.filters.outcomes,[])&&
       desk3.model.filters.state===''&&desk3.model.filters.evidence==='any'&&desk3.model.filters.text===''&&!CA3('.desk-chip[aria-pressed="true"]').length&&
-      CA3('.desk-card').length===7);
-    check('the device keeps the cleared filters',same(JSON.parse(mem.get('pane_desk_history_v1')),{since:'all',outcomes:[],state:'',program:'',evidence:'any',text:''}));
+      CA3('.desk-card').length===1);
+    check('the device keeps the cleared non-window filters',same(JSON.parse(mem.get('pane_desk_history_v1')),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:''}));
     const landed=card3('DR-20270101-001'),otherCard=card3('DR-20270115-004'),listBox=rect(C3('.desk-scroll')),cardRect=rect(landed||C3('.desk-scroll'));
     check('the exact card is marked and drawn apart from its neighbours ['+landed?.dataset.target+' / '+(landed?pw.getComputedStyle(landed).borderColor:'none')+']',
-      landed?.dataset.target==='true'&&otherCard?.dataset.target!=='true'&&CA3('[data-target="true"]').length===1&&
-      pw.getComputedStyle(landed).borderColor!==pw.getComputedStyle(otherCard).borderColor);
+      landed?.dataset.target==='true'&&!otherCard&&CA3('[data-target="true"]').length===1);
     check('the list scrolled to it, its top inside the scroll box, the page around unmoved ['+listBox.top+', '+cardRect.top+']',
-      C3('.desk-scroll').scrollTop>0&&cardRect.top>=listBox.top-1&&cardRect.top<listBox.bottom-1);
+      cardRect.top>=listBox.top-1&&cardRect.top<listBox.bottom-1);
     C3('.desk-more').click();await sleep(10);
     check('the mark persists through a repaint (cards are reused, the filter row still works)',card3('DR-20270101-001')?.dataset.target==='true'&&CA3('[data-target="true"]').length===1&&!C3('.desk-extra').hidden);
     C3('.desk-more').click();await sleep(10);
     const missing=desk3.reveal('DR-20991231-999');await sleep(0);
-    check('an id the held All reading lacks is read again before anything is said',same(pend3[2].body,{since:'all',refresh:true}));
+    check('a missing id is read alone before anything is said',same(pend3[2].body,{id:'DR-20991231-999',refresh:false}));
     await answer3(2,200,payload('all'));
-    check('a successful read without it: one plain missing line, every card still there, no warning banner',(await missing)===false&&
-      C3('.desk-missing')?.textContent==='DR-20991231-999 is not in the Desk\'s history.'&&!C3('.desk-error')&&CA3('.desk-card').length===7&&!CA3('[data-target="true"]').length);
-    const failing=desk3.reveal('DR-20270115-002');await sleep(0);
-    check('a held All reading that names the target asks without a refresh child',same(pend3[3].body,{since:'all',refresh:false}));
+    check('a successful missing read: one plain line, no neighbouring cards or warning banner',(await missing)===false&&
+      C3('.desk-missing')?.textContent==='DR-20991231-999 is not in the Desk\'s history.'&&!C3('.desk-error')&&CA3('.desk-card').length===0&&!CA3('[data-target="true"]').length);
+    const failing=desk3.reveal('DR-20270101-001');await sleep(0);
+    check('a held individual reading is asked without a refresh child',same(pend3[3].body,{id:'DR-20270101-001',refresh:false}));
     await answer3(3,502,{schemaVersion:1,since:'all',ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});
-    check('a failed read keeps the usable records and the existing error, and the held card still lands',(await failing)===true&&CA3('.desk-card').length===7&&
-      /^⚠ No new reading: .+\. Still showing the one from .+\.$/.test(C3('.desk-error')?.textContent||'')&&!C3('.desk-missing')&&card3('DR-20270115-002')?.dataset.target==='true');
+    check('a failed read keeps only that id’s usable record and the existing error',(await failing)===true&&CA3('.desk-card').length===1&&
+      /^⚠ No new reading: .+\. Still showing the one from .+\.$/.test(C3('.desk-error')?.textContent||'')&&!C3('.desk-missing')&&card3('DR-20270101-001')?.dataset.target==='true');
     const tapA=desk3.reveal('DR-20270115-004');await sleep(0);
     const tapB=desk3.reveal('DR-20270114-005');await sleep(0);
-    check('two links while reads are pending: both read, the newest tap current',pend3.length===6&&same(pend3[4].body,{since:'all',refresh:false})&&same(pend3[5].body,{since:'all',refresh:false}));
+    check('two links while reads are pending: each reads its id, the newest tap current',pend3.length===6&&same(pend3[4].body,{id:'DR-20270115-004',refresh:false})&&same(pend3[5].body,{id:'DR-20270114-005',refresh:false}));
     await answer3(5,200,payload('all',{readAt:NOW+3000}));
     await answer3(4,200,payload('all',{readAt:NOW+4000}));
     await tapA;await tapB;
     check('the older tap\'s later reply never takes the mark or the scroll',CA3('[data-target="true"]').length===1&&card3('DR-20270114-005')?.dataset.target==='true'&&card3('DR-20270115-004')?.dataset.target!=='true');
     desk3.hide();
     const normal=desk3.show();await sleep(0);
-    check('a normal open uses the held filters (All, cleared) and asks its window again',same(pend3[6].body,{since:'all',refresh:false}));
+    check('a normal open returns to six hours',same(pend3[6].body,{since:'6h',refresh:false}));
     await answer3(6,200,payload('all'));await normal;
     check('a normal open carries no link mark and no missing line',!CA3('[data-target="true"]').length&&!C3('.desk-missing'));
   });
@@ -246,7 +250,7 @@
       (html.match(/\/desk-history\.css"/g)||[]).length===1&&html.indexOf('/desk-history.css')<html.indexOf('/glimpse.css')&&html.indexOf('/desk-history.js')<html.indexOf('/glimpse.js')&&
       html.indexOf('/boom.js')<html.indexOf('/desk-history.js'));
     const mock=`
-      const fx=parent.deskFixture,realFetch=window.fetch.bind(window);
+      const fx=parent.deskFixture,realFetch=window.fetch.bind(window);window.confirm=()=>true;
       addEventListener('error',e=>fx.errors.push(String(e.message||'error')));
       addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       const mem=new Map();
@@ -279,18 +283,18 @@
       g('menu-desk').querySelector('.g-menu-label').textContent==='Desk decisions'&&/every ruling the Desk made for you/.test(g('menu-desk').querySelector('small').textContent)&&
       g('menu-desk').getAttribute('role')==='menuitem'&&/Desk decisions/.test(g('menu-open').getAttribute('aria-label')));
     g('menu-desk').querySelector('.g-menu-label').click();await sleep(20);
-    check('⋯ → Desk decisions: the menu closes; the full-frame sheet holds the component; one GET for the day',g('menu').hidden&&!g('desk').hidden&&!!VD('#g-desk-host > .desk')&&
-      same(fx.asked,['/api/desk/history?since=24h'])&&g('boom').hidden);
+    check('⋯ → Desk decisions: the menu closes; the full-frame sheet holds the component; one GET for six hours',g('menu').hidden&&!g('desk').hidden&&!!VD('#g-desk-host > .desk')&&
+      same(fx.asked,['/api/desk/history?since=6h'])&&g('boom').hidden);
     await answerView(200,payload('24h'));
     const sheet=rect(g('desk'));
-    check('the sheet covers the frame, five cards, More folded on a phone, nothing sideways',VDA('.desk-card').length===5&&sheet.top<=1&&Math.abs(sheet.height-vw.innerHeight)<=1&&
+    check('the sheet covers the frame, two recent cards, More folded on a phone, nothing sideways',VDA('.desk-card').length===2&&sheet.top<=1&&Math.abs(sheet.height-vw.innerHeight)<=1&&
       VD('.desk-extra').hidden&&vd.documentElement.scrollWidth<=vd.documentElement.clientWidth+1&&VD('.desk').dataset.dense===undefined);
     check('the ruling\'s text through the shared Markdown renderer, its handle a live link',!!VD('.desk-ruling')&&VD('.desk-ruling').dataset.rendering!=='text'&&/\[ap:DEC001\]/.test(VD('.desk-ruling').textContent));
     vw.opcOpenInView('[ap:DEC001]',{node:VD('.desk-ruling')});await until(()=>fx.renders.length===2&&!api.state.busy,'the tapped handle rendered');
     check('a handle in a ruling: the sheet closes and View roots there, "tapped in Desk decisions"; nothing else asked',g('desk').hidden&&same(fx.renders.at(-1).value,{node:'[ap:DEC001]'})&&
       api.history().root().handle==='[ap:DEC001]'&&api.history().root().where==='Desk decisions'&&fx.showTurn.length===0&&fx.reveal.length===0&&fx.asked.length===1);
     api.openDesk();await sleep(10);
-    check('opened again: its cards at once, the day asked again',!g('desk').hidden&&VDA('.desk-card').length===5&&fx.asked.at(-1)==='/api/desk/history?since=24h');
+    check('opened again: its cards at once, six hours asked again',!g('desk').hidden&&VDA('.desk-card').length===2&&fx.asked.at(-1)==='/api/desk/history?since=6h');
     await answerView(200,payload('24h'));
     const firstProgram=VDA('.desk-card')[0].querySelector('.desk-program');
     must('the first card\'s program button ['+(firstProgram?.textContent)+'] renders before '+fx.renders.length,!!firstProgram);
@@ -309,18 +313,18 @@
     vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     const rendersBefore=fx.renders.length,entriesBefore=JSON.stringify(api.history().state.entries),rootBefore=api.history().root()?.handle,askedBefore=fx.asked.length;
     void api.openHandle('DR-20270114-005','node',{from:'outside'});
-    await until(()=>fx.asked.length>askedBefore&&/since=all/.test(fx.asked.at(-1)||''),'the All read for the link');
-    check('the DR id opens the Desk sheet itself: All window, saved filters cleared, the menu and Boom closed, no View root and no render',
+    await until(()=>fx.asked.length>askedBefore&&/id=DR-20270114-005/.test(fx.asked.at(-1)||''),'the individual read for the link');
+    check('the DR id opens the Desk sheet itself: One selected, saved filters cleared, the menu and Boom closed, no View root and no render',
       !g('desk').hidden&&g('menu').hidden&&g('boom').hidden&&fx.renders.length===rendersBefore&&api.history().root()?.handle===rootBefore&&
       JSON.stringify(api.history().state.entries)===entriesBefore&&!VDA('.desk-chip[aria-pressed="true"]').length&&
-      VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='all'&&/refresh=1$/.test(fx.asked.at(-1)));
+      VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='one'&&!/since=all/.test(fx.asked.at(-1)));
     await answerView(200,payload('all'));
     const mark=VDA('[data-target="true"]'),scrollBox=VD('.desk-scroll');
     check('the linked card is exactly that one, scrolled into the list and drawn apart',
       mark.length===1&&mark[0].dataset.id==='DR-20270114-005'&&rect(mark[0]).top>=rect(scrollBox).top-1&&rect(mark[0]).top<rect(scrollBox).bottom-1&&
-      vw.getComputedStyle(mark[0]).borderColor!==vw.getComputedStyle(VDA('.desk-card').find(c=>c.dataset.target!=='true')).borderColor);
+      VDA('.desk-card').length===1);
     g('menu-open').click();g('menu-desk').click();await sleep(10);await answerView(200,payload('all'));
-    check('a normal open after the link keeps the held filters and shows no link mark',!VDA('[data-target="true"]').length&&!VD('.desk-missing')&&VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='all');
+    check('a normal open after the link returns to six hours and shows no link mark',!VDA('[data-target="true"]').length&&!VD('.desk-missing')&&VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='6h');
     vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('and Escape still closes it',g('desk').hidden);
     phoneFrame.style.height='360px';phoneFrame.style.width='375px';await sleep(60);
@@ -334,8 +338,8 @@
     vw=await loadView(phoneFrame);vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);VD=sel=>vd.querySelector('#g-desk '+sel);VDA=sel=>[...vd.querySelectorAll('#g-desk '+sel)];
     check('cold start: View holds no document before the link',!api.state.held);
     void api.openHandle('DR-20270115-004','node',{from:'outside'});
-    await until(()=>fx.asked.length>coldAsked&&/since=all/.test(fx.asked.at(-1)||''),'the cold All read');
-    check('cold start: the link alone opens the sheet on All, with no root render behind it',!g('desk').hidden&&!api.state.held&&fx.renders.length===coldRenders&&/refresh=1$/.test(fx.asked.at(-1)));
+    await until(()=>fx.asked.length>coldAsked&&/id=DR-20270115-004/.test(fx.asked.at(-1)||''),'the cold individual read');
+    check('cold start: the link alone opens One, with no root render behind it',!g('desk').hidden&&!api.state.held&&fx.renders.length===coldRenders&&!/since=all/.test(fx.asked.at(-1)));
     await answerView(200,payload('all'));
     check('cold start: the linked card is there, scrolled in and marked',VDA('[data-target="true"]').length===1&&VDA('[data-target="true"]')[0].dataset.id==='DR-20270115-004'&&
       rect(VDA('[data-target="true"]')[0]).top>=rect(VD('.desk-scroll')).top-1);
@@ -345,14 +349,14 @@
     const D=sel=>dd.querySelector('#g-desk '+sel),DA=sel=>[...dd.querySelectorAll('#g-desk '+sel)];
     await dapi.openHandle('[ap:ROOT02]','node',{from:'outside'});await until(()=>!dapi.state.busy&&dapi.state.held,'desktop root');
     dg('menu-open').click();dg('menu-desk').click();await sleep(10);await answerView(200,payload('24h'));
-    check('desktop: dense, More open, mouse-sized buttons (min '+dw.getComputedStyle(D('.desk-refresh')).minHeight+'), five cards ['+[dd.documentElement.dataset.viewEmbed,D('.desk')?.dataset.dense,D('.desk-extra')?.hidden,DA('.desk-card').length,fx.asked.slice(-2).join(' ')].join(' | ')+']',dd.documentElement.dataset.viewEmbed==='desktop'&&
-      D('.desk').dataset.dense==='true'&&!D('.desk-extra').hidden&&dw.getComputedStyle(D('.desk-refresh')).minHeight==='32px'&&DA('.desk-card').length===5);
+    check('desktop: dense, More open, mouse-sized buttons (min '+dw.getComputedStyle(D('.desk-refresh')).minHeight+'), two recent cards ['+[dd.documentElement.dataset.viewEmbed,D('.desk')?.dataset.dense,D('.desk-extra')?.hidden,DA('.desk-card').length,fx.asked.slice(-2).join(' ')].join(' | ')+']',dd.documentElement.dataset.viewEmbed==='desktop'&&
+      D('.desk').dataset.dense==='true'&&!D('.desk-extra').hidden&&dw.getComputedStyle(D('.desk-refresh')).minHeight==='32px'&&DA('.desk-card').length===2);
     check('desktop: the sheet as wide as its panel allows (980 px), nothing sideways',Math.round(rect(D('.desk')).width)<=980&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('desktop Escape closes it; the same root under it',dg('desk').hidden&&dapi.history().root().handle==='[ap:ROOT02]');
     const linkedRenders=fx.renders.length,deskAsked=fx.asked.length;
     void dapi.openHandle('DR-20270101-001','node',{from:'outside'});
-    await until(()=>fx.asked.length>deskAsked&&/since=all/.test(fx.asked.at(-1)||''),'the desktop All read');
+    await until(()=>fx.asked.length>deskAsked&&/id=DR-20270101-001/.test(fx.asked.at(-1)||''),'the desktop individual read');
     await answerView(200,payload('all'));
     const dmark=DA('[data-target="true"]');
     check('desktop: the DR id lands on its card, marked and in view, the sheet dense, View\'s root untouched',!dg('desk').hidden&&fx.renders.length===linkedRenders&&
