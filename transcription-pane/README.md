@@ -2136,6 +2136,7 @@ current behavior only.
   RA&S as ↳'s reason box below; RA&S's choices end *then Launch*, *then Start* on the phone) go after the default first
   message, a blank line between ("What I'd like to do in this session is …"); unticked, they go alone; an empty box
   sends exactly today's first message. An accepted launch empties the box; a refusal reopens the form with it kept.
+  On `/m`, the reason, paragraphs and Undo alternate survive reloads through C8's existing per-tab draft records until an accepted launch holds the opening; failed or uncertain launches keep them.
   **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or

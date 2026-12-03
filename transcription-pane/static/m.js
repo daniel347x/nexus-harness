@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes choices under the latest press. Final user Desk messages use the shared compact ruling links without changing source Copy or Manager input. Chat status discloses clipping; Send keeps its transport witness and checked release. Running is a lazy view of the shared desktop strip with a separate inventory frame and changes no Manager or draft.,
+  //   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes choices under the latest press. Final user Desk messages use the shared compact ruling links without changing source Copy or Manager input. Chat status discloses clipping; Send keeps its transport witness and checked release. Running is a lazy view of the shared desktop strip with a separate inventory frame and changes no Manager or draft. Session-start words and their alternate persist through C8 until an accepted launch holds their exact opening.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -5042,7 +5042,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (newRuntime() === 'opencode') newStatus('OpenCode launch defaults unavailable: '+e.message+' · type and Start remain yours; nothing is sent.',true);
     } finally { ocLaunch.reading=false; }
   }
-  function setNewForm(open) { $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open)); }
+  function setNewForm(open) {
+    $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open));
+    if (open) restoreAdded('new');
+  }
   function renderNewManager() {
     const launching=state.launch?.phase === 'launching' &&
       (state.launch.runtime === 'opencode' ? newRuntime() === 'opencode' : newRuntime() === 'claude');
@@ -5097,7 +5100,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. A late reply names a choice made meanwhile rather than claiming the new Manager is being selected. given = {name, opening, sub} from ↳.,
+  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. A positively accepted launch clears only the captured session-start words once that exact opening is verified in its local launch record; uncertain or failed launches and later edits keep them. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. A late reply names a choice made meanwhile rather than claiming the new Manager is being selected. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
@@ -5115,14 +5118,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       delete state.launch.opening; forgetNativeLaunch(state.launch);
     }
     state.launch=launch; renderNewManager();
+    const added=captureAdded(given.sub ? 'sub' : 'new');
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
     saveNativeLaunch(launch);
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
+    let accepted=false;
     try {
       const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
       if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
-      launch.phase='waiting';
+      launch.phase='waiting'; accepted=true;
       newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
         (state.selectionRevision === launch.selectionRevision ? ' · selecting it…' : ' · not selected because you chose another Manager.'));
     } catch (e) {
@@ -5140,6 +5145,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (launch.opening) openingNotSent(null,launch.opening,'the launch was refused');
       forgetNativeLaunch(launch); state.launch=null;
     } else if (state.launch === launch) saveNativeLaunch(launch);
+    if (accepted && state.launch === launch) {
+      let saved=null; try { saved=JSON.parse(read(KEYS.launch) || 'null'); } catch (_) { /* words stay in their box */ }
+      clearAddedAtLaunch(added,opening,saved?.uuid === launch.uuid && saved?.opening === opening);
+    }
     renderNewManager();
     if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
     return launch.phase === 'waiting';
@@ -5148,7 +5157,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation and journals one exact create intent; a created receipt remembers its model/thinking in shared recent models without holding adoption. Refusal returns its opening without overwriting a draft; lost replies remain query-only. given = {name, opening, sub} from ↳.,
+  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation and journals one exact create intent; a created receipt remembers its model/thinking in shared recent models without holding adoption. Only a created launch whose stored journal holds the exact opening clears its captured session-start words; later edits and failed or uncertain launches keep them. Refusal returns its opening without overwriting a draft; lost replies remain query-only. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -5166,6 +5175,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       operationId:null,nativeId:null,record:null,polling:false};
     setForm(false);
     state.launch=launch; renderNewManager();
+    const added=captureAdded(given.sub ? 'sub' : 'new');
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
     newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'.'+(opening ? ' Its first message goes out once it is selected.' : ' No opening turn is sent.')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
@@ -5182,7 +5192,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         ocApi.save({...executed,handledLaunch:true,note:'New Manager intent retained; a newer launch owns selection.'}); return;
       }
       state.launch={...state.launch,record:executed}; renderNewManager();
-      if (executed.receipt?.state === 'created') { await adoptOpenCodeLaunch(executed); return true; }
+      if (executed.receipt?.state === 'created') {
+        const held=ocApi.entries('launch').some(record=>record.operationId === executed.operationId && record.opening === opening);
+        clearAddedAtLaunch(added,opening,held);
+        await adoptOpenCodeLaunch(executed); return true;
+      }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
         setForm(true);
         if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch failed');
@@ -5405,13 +5419,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (order?.firstMessage) return order.firstMessage(text,added,sub);
     return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;
   }
-  function setSubForm(open) { if (!$('sub-form')) return; $('sub-form').hidden=!open; $('new-sub').setAttribute('aria-expanded',String(open)); }
+  function setSubForm(open) {
+    if (!$('sub-form')) return;
+    $('sub-form').hidden=!open; $('new-sub').setAttribute('aria-expanded',String(open));
+    if (open) restoreAdded('sub');
+  }
   function subStatus(value, error=false) { notice(value,error,'sub-status'); }
   // @beacon[
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft and the reason's own box (focused, with Refine, After ---, ⋯ and RA&S: phoneRefineAdded) with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
+  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft and restores the reason's own C8 words and Undo alternate (focused, with Refine, After ---, ⋯ and RA&S: phoneRefineAdded) with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
@@ -5443,24 +5461,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The persisted launch owns that text while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty; an accepted launch empties both boxes, a refusal keeps them.,
+  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The persisted launch owns that text while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty. The launch path clears the captured reason only after a verified accepted hand-off; a failed or uncertain launch keeps it.,
   // ]
   async function phoneLaunchNewSub() {
     const form=$('sub-form'), name=form.dataset.name, reason=$('sub-added'), opening=firstOpening($('sub-text').value,reason?.value || '',true);
     if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
     if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
     $('sub-text').blur(); reason?.blur(); subStatus('');
-    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; if (reason) { reason.value=''; addedAlt.delete('sub'); paintAdded('sub'); } } }
+    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; } }
     // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
     else if ($('sub-status').dataset.error !== 'true')
       subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
   }
-  // ＋ New Manager's Start: the ordinary launch; once accepted, Dan's paragraphs went with its first message, so their box
-  // empties (a refusal reopens the form with them kept).
+  // ＋ New Manager's Start: the ordinary launch owns the verified hand-off of its captured paragraphs.
   async function phoneLaunchNewBox() {
-    const launched=await phoneLaunchManager(), box=$('new-added');
-    if (launched && $('new-form').hidden && box) { box.value=''; addedAlt.delete('new'); paintAdded('new'); }
-    return launched;
+    return await phoneLaunchManager();
   }
   // ---- The words Dan adds when he starts a session: ↳'s reason and ＋'s paragraphs, each in its own box under the first
   // message, with the text box's Refine, After ---, ⋯ (Paste, Undo Refine) and RA&S; the form's Send/Start is its Send.
@@ -5474,6 +5489,88 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Each box's one 🎙 chunk-and-structure adapter (dictation-flow.js) and its one structure lane: chunks append to this
   // box and Refine their own passage, and every Finish structures the whole box; nothing here sends or starts a launch.
   const addedFlows=new Map(), addedLanes=new Map();
+  // These are ordinary C8 tuples in the existing draft prefix, not another store or an index. Their non-pill target
+  // keys are outside drafts.js's hex draft ids, so they never create a pill or replace its Restore slot.
+  const addedEdits=new Map();
+  let addedRecords=null, addedOwner=null;
+  function addedRecordOwner() {
+    if (addedRecords) return addedRecords;
+    addedOwner=state.page;
+    try {
+      const key=NS+'drafts~tab';
+      addedOwner=sessionStorage.getItem(key) || state.page;
+      sessionStorage.setItem(key,addedOwner);
+    } catch (_) { /* the same page-id fallback as the main drafts owner */ }
+    const storage={
+      get length(){return localStorage.length;},key:index=>localStorage.key(index),
+      getItem:key=>localStorage.getItem(key),removeItem:key=>localStorage.removeItem(key),
+      setItem:(key,value)=>write(key,value),
+    };
+    addedRecords=globalThis.opcEditRecords?.create({prefix:NS+'drafts:',storage,tabId:addedOwner,legacy:()=>null,
+      // This host never retires another host's records, including exact Send snapshots. Its own superseded tuple
+      // is released below only after the complete successor reads back, just as drafts.js's retirePast does.
+      referenced:()=>true});
+    return addedRecords;
+  }
+  function addedRecord(which) {
+    const owner=addedRecordOwner(); if (!owner) return null;
+    const held=addedEdits.get(which);
+    if (held) return owner.read(held.record.id) || held;
+    const entries=owner.read({targetKind:'main',key:'session-start:'+which,includeResolved:true});
+    const chosen=entries.find(entry=>entry.record.owner === addedOwner) || entries[0];
+    if (!chosen) return null;
+    const entry=chosen.record.owner === addedOwner ? owner.restore(chosen,{claim:true}) || chosen : chosen;
+    addedEdits.set(which,entry);
+    return entry;
+  }
+  function restoreAdded(which) {
+    const box=$(which+'-added'); if (!box) return;
+    const entry=addedRecord(which);
+    if (entry) {
+      box.value=entry.record.text;
+      const record=entry.record;
+      if (typeof record.original === 'string') addedAlt.set(which,{text:record.original,kind:'original'});
+      else if (typeof record.parked === 'string') addedAlt.set(which,{text:record.parked,kind:'refined'});
+      else addedAlt.delete(which);
+    }
+    paintAdded(which);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneSaveAdded,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Persist one phone session-start box and its Undo or parked alternate through C8's existing API and draft prefix. Uses the main drafts per-tab owner, claims exact own versions on reload and only copies a foreign version on an edit. Every edit and dictated write saves synchronously with the existing quota-aware browser writer. Only a verified successor releases its own superseded tuples; memory-only failures keep the visible words and report in the form without holding Start or Send. No pill index Restore slot recorder or receipt changes.,
+  // ]
+  function saveAdded(which) {
+    const box=$(which+'-added'), owner=addedRecordOwner(); if (!box || !owner) return;
+    const previous=addedRecord(which), alt=addedAlt.get(which);
+    if (!previous && !box.value && !alt) return;
+    const patch={text:box.value,base:null,original:alt?.kind === 'original' ? alt.text : null,parked:alt?.kind === 'refined' ? alt.text : null};
+    const mine=previous?.record.owner === addedOwner;
+    const result=mine ? owner.transition(previous.record.id,patch) : owner.begin({targetKind:'main',key:'session-start:'+which,...patch});
+    if (!result) return;
+    addedEdits.set(which,result);
+    if (result.outcome === 'memoryOnly') {
+      addedSay(which,'These words are visible but not saved. Browser storage is full or unavailable; copy them before reloading.',true);
+      return;
+    }
+    if (result.witness) {
+      for (const entry of owner.read({targetKind:'main',key:'session-start:'+which,includeResolved:true}))
+        if (entry.record.owner === addedOwner && entry.record.id === result.record.id && entry.record.rev < result.record.rev && entry.witness)
+          owner.clear(entry.record.id,entry.witness,{released:true});
+    }
+  }
+  function captureAdded(which) {
+    const box=$(which+'-added');
+    return {which,text:box?.value || '',alt:JSON.stringify(addedAlt.get(which) || null)};
+  }
+  function clearAddedAtLaunch(captured,opening,held) {
+    if (!held || !captured || !opening || !opening.includes(captured.text.trim())) return;
+    const box=$(captured.which+'-added');
+    if (!box || box.value !== captured.text || JSON.stringify(addedAlt.get(captured.which) || null) !== captured.alt) return;
+    box.value=''; addedAlt.delete(captured.which);
+    saveAdded(captured.which); paintAdded(captured.which);
+  }
   function addedSay(which, value, error=false) { notice(value,error,ADDED[which].status); }
   function setAddedMenu(which, open=null) {
     for (const name of ['more','ras']) {
@@ -5507,13 +5604,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (run) setAddedMenu(which);
     paintAddedWarning(which);
   }
-  // The box's one write: a chunk lands as text; a structure pass keeps the caret and selection as the phone's box does.
+  // The box's one dictated write: save each chunk or structure result through C8, keeping caret and selection.
   function phoneAddedWrite(which, text, map) {
     const box=$(which+'-added'); if (!box) return;
-    if (!map) { box.value=text; return; }
-    const a=box.selectionStart, b=box.selectionEnd, end=box.scrollHeight-box.clientHeight-box.scrollTop<2, top=box.scrollTop;
-    box.value=text;
-    try { box.setSelectionRange(map(a),map(b)); box.scrollTop=end ? box.scrollHeight : top; } catch (_) { /* not focusable */ }
+    if (!map) box.value=text;
+    else {
+      const a=box.selectionStart, b=box.selectionEnd, end=box.scrollHeight-box.clientHeight-box.scrollTop<2, top=box.scrollTop;
+      box.value=text;
+      try { box.setSelectionRange(map(a),map(b)); box.scrollTop=end ? box.scrollHeight : top; } catch (_) { /* not focusable */ }
+    }
+    saveAdded(which);
   }
   function phoneAddedLane(which) {
     const held=addedLanes.get(which); if (held) return held;
@@ -5559,7 +5659,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAdded,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'new'), one more ordinary host of phoneRefine's pieces: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), the selected Manager's context read and checks (refineContext, sameManagerTarget; the explicit no-context choice and phoneRefine's refusals), refineRequest and opcRefineCore.callWithRetry with this job's activation snapshot (provider, model, key, thinking and output cap), Last Refine's record. A host Claude target that is not the explicit no-context choice re-checks phoneRefine's frozen pin (hostContextPin, revalidatePhonePin) at two checkpoints, and its one pin read carries targetRef, leafRef and fileEpoch, never leafUuid: after the context read and before the provider (a stale pin is refused, words kept; an outage fails, words kept), and again after inference and before apply (a stale pin, its own Manager's new generation while selected, or an edit parks in ⋯ → Use Refine result and never applies; with drafts selecting another Manager meanwhile neither parks nor retargets it; an outage fails, except an edited box, which takes that same park). OpenCode and explicit no-context take no pin read. The first message never goes to Refine; the drafts, their jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine), else it waits as ⋯ → Use Refine result. Its notes go to the form's own status line; the pressed button reads Cancel (a second tap cancels). chained = RA&S's Refine, its stops saying nothing was started. A 🎙 dictated chunk comes as an exact region of the box it just wrote (dictation-flow.js o.refine), with ElevenLabs' doubted words as the one shared DOUBTED WORDS block (doubtedWords; unmarkDoubted after) and applies with keepCaret so typing can continue, never the result selected. mode 'structure' is this box's own phoneAddedLane only: the same settings, validation and context read, then opcStructure.request instead of the Refine request, returning the raw provider result and touching neither the box nor Undo. Resolves applied, cancelled, discarded, failed or refused.,
+  //   comment=Phone Refine of a session-start box (which = 'sub' | 'new'): the shared passage or After --- rule, selected Manager context and frozen-pin checks at both checkpoints, refineRequest and callWithRetry with the activation settings. Explicit no-context and OpenCode take no pin read. A complete result applies only to an unchanged box, keeping its original for Undo; an edit or stale second pin parks the result, and an outage fails except when edited. saveAdded persists the complete current and alternate tuple after apply or park. A dictated chunk uses its exact region and Scribe doubt with keepCaret, never selecting the result. Structure mode returns this box's raw structure result to phoneAddedLane without changing the box or Undo here. RA&S starts only after an applied result; the main drafts and Send are untouched. Resolves applied, cancelled, discarded, failed or refused.,
   // ]
   async function phoneRefineAdded(which, mode='refine', chained=false, region=null, doubted=null, signal=null) {
     const host=ADDED[which], box=$(which+'-added'); if (!host || !box) return 'refused';
@@ -5655,6 +5755,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         addedAlt.set(which,{text:original,kind:'original'});
         addedSay(which,stated(lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.')));
       }
+      saveAdded(which);
       const warn=opcRefineCore.thinkingReminder(thinking); if (warn) $(host.status).append(element('span',warn,'m-think-warn'));
       return outcome;
     } catch (e) {
@@ -5684,12 +5785,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     addedAlt.set(which,{text:box.value,kind:alt.kind === 'original' ? 'refined' : 'original'});
     box.value=alt.text; paintAdded(which);
     addedSay(which,alt.kind === 'original' ? 'Undo Refine: your words from before it are back; ⋯ → Use Refine result brings the refined text back.' : 'The refined text is back; ⋯ → Undo Refine puts back your words.');
+    saveAdded(which);
   }
   // The two boxes' buttons and menus (phoneStart): a press on them keeps the box's focus and the keyboard up, as the text
   // box's action row does; a tap outside, Escape (phoneStart's) or a run closes its pop-up.
   function wireAdded() {
     for (const which of Object.keys(ADDED)) {
       const node=part=>$(which+'-'+part), box=node('added'); if (!box) continue;
+      restoreAdded(which);
+      box.addEventListener('input',()=>saveAdded(which));
       for (const part of ['refine','after','more','ras','ras-refine','ras-break','paste','undo']) node(part)?.addEventListener('pointerdown',event=>event.preventDefault());
       node('refine').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'refine')));
       node('after').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'break')));
@@ -5698,7 +5802,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       node('ras').addEventListener('click',()=>addedRuns.get(which)?.chained ? void phoneRefineAdded(which) : setAddedMenu(which,node('ras-menu').hidden ? 'ras' : null));
       for (const [part,mode] of [['ras-refine','refine'],['ras-break','break']])
         node(part).addEventListener('click',()=>{ setAddedMenu(which); if (!node('ras').disabled && !addedRuns.has(which)) return chain(mode); });
-      node('paste').addEventListener('click',()=>{ const pasting=phonePaste({box,say:(value,error)=>addedSay(which,value,error)}); setAddedMenu(which); return pasting; });
+      node('paste').addEventListener('click',()=>{
+        const pasting=phonePaste({box,say:(value,error)=>addedSay(which,value,error)});
+        setAddedMenu(which); return pasting.then(()=>saveAdded(which));
+      });
       node('undo').addEventListener('click',()=>{ setAddedMenu(which); swapAdded(which); });
       document.addEventListener('pointerdown',event=>{
         if ((!node('more-menu').hidden || !node('ras-menu').hidden) && !event.target.closest?.('#m-'+which+'-more, #m-'+which+'-more-menu, #m-'+which+'-ras, #m-'+which+'-ras-menu')) setAddedMenu(which);

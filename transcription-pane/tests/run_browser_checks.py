@@ -198,6 +198,9 @@ VIRTUAL_MS['phone-pills'] = 150000
 # (pointerdown, pointerup, click; touch): plain dictation lands in the box; paused, ＋, ▶ lands in the new pill.
 SUITES += ('phone-dictation-taps',)
 VIRTUAL_MS['phone-dictation-taps'] = 150000
+# A real document reload must retain the session-start words and their Undo alternate in the same tab.
+SUITES += ('phone-session-start-storage',)
+CDP_SUITES += ('phone-session-start-storage',)
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',

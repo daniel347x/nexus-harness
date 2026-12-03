@@ -108,7 +108,10 @@ function fakePane(){
       if(!prior || prior.kind!=='launch') return reply(404,envelope({error:'missing'}));
       if(prior.state!=='prepared') return reply(200,envelope(enrich(prior)));
       calls.create++;
+      if(control.rejectLaunch){prior.state='failed';return reply(200,envelope(prior));}
+      if(control.unknownLaunch)return reply(502,envelope({error:'Fixture launch reply lost before creation was observed'}));
       addSession(prior.nativeId,prior.intent.name,{agent:prior.intent.agent,model:prior.intent.model});
+      if(control.afterLaunch)await control.afterLaunch(prior);
       if(control.lossLaunch){ control.lossLaunch=false; prior.state='uncertain'; return reply(503,envelope({error:'lost reply'})); }
       return reply(200,envelope(enrich(prior)));
     }
@@ -268,14 +271,14 @@ test('guarded Refine context carries whole or explicit budgeted history and exac
 });
 
 // ---- the phone's own rules, loaded from the real m.js with a null DOM and its start() never run.
-function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,drafts=false}={}){
+function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,drafts=false,launching=false}={}){
   const requests=[],elements=new Map(),heldDialogs=[];
   const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET',opts.body ? JSON.parse(opts.body) : null]); return server.handle(url,opts); };
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
   const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
     append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},toggleAttribute(){},
-    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},
+    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},blur(){},
     scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
   const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
   // Leg 9: the real page always carries refine-core.js beside m.js (paintComposerWarning reaches it through the
@@ -294,9 +297,44 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   // Boot/exposure only: return references to the existing private owners without changing any handler body.
   let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
   if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
+  if(launching)source=source.replace('  return {start:phoneStart,','  return {fixture:{launchNew:phoneLaunchNewBox,launchSub:phoneLaunchNewSub,addedWrite:phoneAddedWrite,ocLaunch},start:phoneStart,');
   vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
+
+for(const which of ['new','sub'])for(const result of ['created','failed','uncertain','edited meanwhile'])
+test('session-start C8 words on OpenCode '+which+' launch: '+result,async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true,drafts:true,launching:true});
+  f.api.drafts().load('An independent main draft stays here.');
+  f.el('draft').value='An independent main draft stays here.';
+  f.api.fixture.ocLaunch.models=[{providerID:'openrouter',id:'deepseek/flash'}];
+  f.el('new-runtime').value='opencode';f.el('new-oc-model').value='0';f.el('new-oc-variant').value='medium';
+  f.el('new-name').value='Manager-Session-356';f.el('new-opening').checked=false;
+  f.el('sub-form').dataset.name='Manager-Session-355-a';f.el('sub-text').value='Reason:';
+  const words='The complete '+which+' words before launch. 😀\n\nA second paragraph.';
+  f.api.fixture.addedWrite(which,words);
+  if(result==='failed')server.control.rejectLaunch=true;
+  if(result==='uncertain')server.control.unknownLaunch=true;
+  // Choosing elsewhere stops adoption on the existing selection rule, exercising openingNotSent without Send.
+  server.control.afterLaunch=()=>{
+    f.api.state.selectionEpoch++;
+    if(result==='edited meanwhile')f.api.fixture.addedWrite(which,'Later words typed while launching.');
+  };
+  await (which==='new'?f.api.fixture.launchNew():f.api.fixture.launchSub());
+  const records=[...f.storage.map].filter(([key])=>key.startsWith('pane_m_v1:drafts:'))
+    .map(([,raw])=>JSON.parse(raw)).filter(record=>record.key==='session-start:'+which);
+  const latest=records.sort((a,b)=>b.rev-a.rev)[0];
+  const expected=result==='created'?'':result==='edited meanwhile'?'Later words typed while launching.':words;
+  assert.equal(f.el(which+'-added').value,expected);
+  assert.equal(latest?.text,expected);
+  assert.equal(server.calls.create,1);
+  assert.equal(server.calls.send,0);
+  assert.ok(f.api.drafts().list().some(draft=>draft.text==='An independent main draft stays here.'));
+  const launch=[...f.storage.map].find(([key])=>key.startsWith('pane_m_v1:manager:opencode:launch:'));
+  assert.ok(JSON.parse(launch[1]).opening.includes(words));
+  if(result==='created')assert.ok(f.api.drafts().list().some(draft=>draft.text.includes(words)),
+    'The existing openingNotSent hand-back still owns the opening after choosing elsewhere');
+});
 
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 async function until(fn) { for(let i=0;i<100;i++){if(fn())return;await turn();}throw Error('Named phone ownership event was not reached'); }
