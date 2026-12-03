@@ -189,7 +189,17 @@ def selected_paths(base, predicate, *, nofollow=False):
         raise SourceError('unreadable', error) from error
 
 
-def measure_cache(runtime):
+# @beacon[
+#   id=oc-archive@measure_cache,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Read the coherence manifest's base snapshot and classify compact record bytes for archive measurement. include_nodes lends the same parsed records to the nightly text-size reader without another cache parse; it is never part of the default published result.,
+# ]
+def measure_cache(runtime, *, include_nodes=False):
+    """Measure the manifest-named snapshot; include_nodes lends its parsed records to local text-size readers.
+
+    The default result and record-byte metric are unchanged. Consumers must not publish node_records as a report.
+    """
     root = runtime / 'cartographer_jobs/.coherence' if runtime else None
     result = section('cache', {'coherence': str(root) if root else None},
         file_bytes=None, nodes=None, epoch_number=None, snapshot_timestamp=None,
@@ -310,6 +320,8 @@ def measure_cache(runtime):
         if details:
             result.update(status='partial', detail=short('; '.join(details)))
         result['source'].update(snapshot_mtime=info.st_mtime, observed_at=iso(datetime.now(UTC)))
+        if include_nodes:
+            result['node_records'] = nodes
     except SourceError as error:
         result.update(status=error.status, detail=error.detail)
     except OSError as error:

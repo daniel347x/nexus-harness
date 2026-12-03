@@ -17,6 +17,13 @@ import oc_inbox_agent
 import oc_managers
 import oc_steer
 from test_oc_archive_sealed import run as seal_fixture_run, wf as seal_fixture  # noqa: F401
+SIZE_CHILD_LAUNCH = schedule.start_size_check
+
+
+@pytest.fixture(autouse=True)
+def isolated_size_child(monkeypatch):
+    """No existing archive fixture may start a live size child or deliver a real alert."""
+    monkeypatch.setattr(schedule, "start_size_check", lambda folder: None)
 
 
 def clock(day=23, hour=19):
@@ -362,3 +369,35 @@ def test_a_long_notice_naming_every_program_reaches_the_manager_or_the_inbox_who
     assert sid == ("ses_inbox" if route == "inbox" else manager)
     assert all(f"[ap:P{n:05}]" in message for n in range(60)) and "more in the local notice" not in message
     assert len(message) > oc_steer.MANAGER_CAP and "[ap:G5MLJR]" in message and not schedule.pending(path)
+
+
+@pytest.mark.parametrize("archive_code", [0, 23])
+def test_failing_size_launch_leaves_archive_result_and_slot_unchanged(tmp_path, monkeypatch, archive_code, capsys):
+    import oc_wfsize
+    receipt = fixture_receipt(tmp_path)
+    calls = []
+
+    def fail(folder):
+        calls.append("size")
+        raise OSError("synthetic child launch failure")
+    monkeypatch.setattr(schedule, "start_size_check", fail)
+    monkeypatch.setattr(oc_wfsize, "state_dir", lambda: tmp_path / "size-state")
+    monkeypatch.setattr(schedule, "run_archive",
+                        lambda *, apply: (calls.append("archive") or archive_code, receipt, "fixture"))
+    monkeypatch.setattr(schedule.subprocess, "run", lambda *a, **kw: calls.append("archive delivery"))
+    folder = tmp_path / "schedule"
+    assert schedule.scheduled_run(folder, clock()) == archive_code
+    assert calls[:2] == ["size", "archive"]
+    assert schedule.read_json(folder / "slot.json") == {"next_due": "2026-11-24"}
+    size_notice = oc_wfsize.notice_path(folder, clock().date().isoformat())
+    assert size_notice.is_file() and "synthetic child launch failure" in capsys.readouterr().err
+
+
+def test_size_child_launch_does_not_wait_for_its_measurement_or_notice(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(schedule.subprocess, "Popen",
+                        lambda command, **kwargs: calls.append((command, kwargs)) or "child")
+    assert SIZE_CHILD_LAUNCH(tmp_path) == "child"
+    command, options = calls[0]
+    assert command == ["/bin/bash", str(schedule.LAUNCHER), "wfsize", "--scheduled", "--notice-folder", str(tmp_path)]
+    assert options == {"stdin": schedule.subprocess.DEVNULL}

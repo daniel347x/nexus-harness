@@ -190,6 +190,7 @@ def test_the_caller_from_its_own_conversation():
 
 
 def test_main_json_and_an_unknown_current_manager(monkeypatch):
+    monkeypatch.setattr(oc_managers, "workflowy_size_health", lambda: {"line": "Workflowy: fixture budget line"})
     async def pages():
         return oc_common.newest_session_row(DOCKS), oc_common.sub_session_pages(PAGES)
     monkeypatch.setattr(oc_managers, "read_pages", pages)
@@ -204,6 +205,7 @@ def test_main_json_and_an_unknown_current_manager(monkeypatch):
     assert j["current"] == "260" and [s["id"] for s in j["sessions"]] == ["260", "258-b", "258-c", "259-a", "260-a"]
     assert j["caller"]["id"] == "259-a" and j["may_steer"]["260"]["allowed"] is True
     assert "conversations" not in j
+    assert j["workflowy_size"]["line"] == "Workflowy: fixture budget line"
 
     async def down():
         raise RuntimeError("daemon unreachable")
@@ -216,6 +218,18 @@ def test_main_json_and_an_unknown_current_manager(monkeypatch):
     assert "Current Manager: UNKNOWN" in text and "Workflowy UNKNOWN (daemon unreachable)" in text
     assert "260 ⛔ UNKNOWN" not in text   # no current Manager: no sessions to list
     assert j["standing"]["keeper"] is None and "inbox" in j["standing"]["roles"]   # Seats' one reading rides the JSON
+
+
+def test_stored_workflowy_budget_line_is_rendered_and_never_measures_cache(tmp_path, monkeypatch):
+    import oc_wfsize
+    oc_wfsize.write_json(tmp_path / "status.json", {"line": "Workflowy: 164.8 MB against 50 MB (3.30×)",
+                                                 "checked_at": "2026-12-03T19:00:00Z"})
+    monkeypatch.setattr(oc_wfsize, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(oc_wfsize, "measure", lambda *a: pytest.fail("Manager listing measured the cache"))
+    s = state()
+    s["workflowy_size"] = oc_managers.workflowy_size_health()
+    assert "Workflowy: 164.8 MB against 50 MB (3.30×)" in oc_managers.render(s)
+    assert oc_managers.public(s)["workflowy_size"] == s["workflowy_size"]
 
 
 def test_manager_state_reads_the_caller_by_its_runtime(monkeypatch):

@@ -242,13 +242,21 @@ def show_pending(folder):
         if pending(path):
             notice = read_json(path)
             print(notice_text(notice, path))
-            print(f"After reading this report: oc.sh archive_schedule --ack {notice['day']}\n")
+            if notice.get("kind") == "workflowy_size":
+                # Display is this notice's delivery to the next Manager. There
+                # is no acknowledgement task, and it is not shown again.
+                path.with_suffix(".seen").touch()
+                print()
+            else:
+                print(f"After reading this report: oc.sh archive_schedule --ack {notice['day']}\n")
     return 0
 
 
 def notice_text(notice, path):
     """Three sections with repair authority limited to faults; legacy notices still render as needs-a-fix.
     Keep every line within the existing NOTICE_BUDGET and preserve the evidence pointer."""
+    if notice.get("kind") == "workflowy_size":
+        return notice["text"]
     groups = notice.get("groups") or {"needs_a_fix": notice["issues"]}
     issues = [line for key, _ in NOTICE_SECTIONS for line in groups.get(key, [])]
     evidence = f"Batch receipt: {notice['receipt']}" if notice["receipt"] else f"Journal: journalctl -u {UNIT}.service"
@@ -294,18 +302,26 @@ def local_duty(state):
 
 
 async def deliver_notice(path):
-    """Reuse the side channel's duty resolver, send and exact admission hook. Do not replay a possibly sent notice."""
+    """Reuse the duty resolver and native receipt. Size notices use the local directory and never write Workflowy."""
     import oc_managers
     import oc_steer
 
     if not pending(path):
         return 0
     notice = read_json(path)
-    who = {"kind": "session", "label": "Daily archive"}
-    state = local_duty(await oc_managers.manager_state(who=who, env={}))
+    size_notice = notice.get("kind") == "workflowy_size"
+    if size_notice and path.with_suffix(".dispatched").exists():
+        return 1  # A lost reply is not permission to send the same notice twice; --pending still shows it.
+    who = {"kind": "session", "label": "Workflowy size" if size_notice else "Daily archive"}
+    options = {"local_only": True} if size_notice else {}
+    state = local_duty(await oc_managers.manager_state(who=who, env={}, **options))
     args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
     args.live_recipient_only = True
     args.archive_notice = True  # the whole notice, up to oc_steer.ARCHIVE_CAP, to the Manager on duty or the inbox
+    if size_notice:
+        args.automated_notice = True  # The retained disk notice is its record; no Workflowy capture.
+        args.deliver_wait = 2
+        args.on_dispatch = lambda receipt: write_json(path.with_suffix(".dispatched"), receipt)
 
     def admitted(receipt):
         # The live send can succeed even when recording the steer in Workflowy fails.
@@ -317,10 +333,22 @@ async def deliver_notice(path):
 
 
 # @beacon[
+#   id=oc-archive-schedule@start_size_check,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Start the local nightly size child before the archive command without waiting for its parse or delivery. The existing system unit retains child processes; launch failures are logged and reported separately without changing archive work or its exit code.,
+# ]
+def start_size_check(folder):
+    """No wait, pipe or shared lock: a failed or slow size check cannot hold the archive's critical path."""
+    return subprocess.Popen(["/bin/bash", str(LAUNCHER), "wfsize", "--scheduled", "--notice-folder", str(folder)],
+                            stdin=subprocess.DEVNULL)
+
+
+# @beacon[
 #   id=oc-archive-schedule@scheduled_run,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Claim one UTC slot and run the unchanged locked archive command with its sweep applying. Retain missed slots faults and standing pile-ups in Needs a fix; keep deliberate holds and paused-program choices in separate notice sections. Attempt one delivery and retain the existing pending-notice protocol; no archive retries or notice on an ordinary clean run.,
+#   comment=Claim one UTC slot, start the independent local size child and run the unchanged locked archive command with its sweep applying. Size-check failures never change the archive exit code. Retain classified archive notices and the existing one-shot delivery and pending protocol; ordinary clean archive runs stay silent.,
 # ]
 def scheduled_run(folder, now):
     """Run the current slot only and persist the classified notice; a killed run retains its attempted date."""
@@ -342,6 +370,17 @@ def scheduled_run(folder, now):
     receipt, summary = None, ""
     groups = {key: [] for key, _ in NOTICE_SECTIONS}
     groups["needs_a_fix"] = issues
+    try:
+        start_size_check(folder)
+    except Exception as error:  # This optional reporting child never fails or delays the archive command.
+        print(f"Workflowy size check could not start: {error}", file=sys.stderr, flush=True)
+        try:
+            import oc_wfsize
+            failed = oc_wfsize.failure(oc_wfsize.state_dir(), folder, now, error)
+            if failed:
+                print(f"Workflowy size notice is waiting for the next Manager: {failed}", file=sys.stderr)
+        except Exception as failed:
+            print(f"Workflowy size failure report could not be stored: {failed}", file=sys.stderr)
     try:
         code, receipt, last = run_archive(apply=True)
         if code:
@@ -381,7 +420,7 @@ def scheduled_run(folder, now):
 #   id=oc-archive-schedule@main,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Install the systemd system units through oc.sh (sudo -n), run the timer's archive slot or preview without writes, say whether archiving works (--status: the timer, the newest due slot, waiting notices, the held pile-up; exit 1 on a problem), and let the next Manager read and acknowledge notices that were not admitted.,
+#   comment=Install the system units, run the archive slot with its independent size child or preview, report archive health and read pending notices. Archive notices keep their acknowledgement command; a retained size notice clears on display without acknowledgement and delivers through a local-only Manager directory.,
 # ]
 def main(argv=None):
     """Dispatch installation, a dry run, the systemd service's apply or local Manager notice operations."""
@@ -397,6 +436,7 @@ def main(argv=None):
     mode.add_argument("--pending", action="store_true", help="show undelivered and unacknowledged notices")
     mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
     mode.add_argument("--deliver", type=date.fromisoformat, help=argparse.SUPPRESS)
+    mode.add_argument("--deliver-size", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     folder, now = schedule_dir(), datetime.now(timezone.utc)
     try:
@@ -418,6 +458,8 @@ def main(argv=None):
             return 0
         if args.deliver:
             return asyncio.run(deliver_notice(notice_path(folder, args.deliver)))
+        if args.deliver_size:
+            return asyncio.run(deliver_notice(args.deliver_size))
         code, _, _ = run_archive(apply=False)
         return code if code >= 0 else 128 - code
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
