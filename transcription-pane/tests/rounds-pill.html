@@ -63,6 +63,7 @@
     // ---------------------------------------------------------------- the phone (/m)
     const contextService = await read('context-service.js');
     const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationReader, app, reading, refineView, previews, records, seenLatest, highlighter, diffView, marks]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'marks.js'].map(read));
+    const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
     const uuid='44444444-4444-4444-8444-444444444444',P=conversation('claude:cc-'+uuid);
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
       scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Rounds Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
@@ -98,10 +99,12 @@
     `;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,marks,seenLatest,conversationReader,phoneModel,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
-    const chat=()=>api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging;
+    const chat=()=>api.state.chat,settled=()=>chat()&&!chat().busy&&!chat().paging&&!chat().paintDue;
+    const loadedNodes=()=>new Map([...chat().rows.values()].map(row=>[row.event.uuid,row.node]));
+    const keptNodes=before=>[...before].every(([uuid,node])=>[...chat().rows.values()].some(row=>row.event.uuid===uuid&&row.node===node&&node.isConnected));
     const rounds=()=>api.state.rounds||{},state=word=>stateIn(rounds(),word);
     const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.startsWith(text));
     // The ● after a reply's ☆ in the conversation (shown only on a Manager's finished reply).
@@ -389,17 +392,19 @@ let writes=RR.posts.length;el('rounds-seen').click();await until(()=>RR.posts.le
       toast()?.textContent==='Marked 2 readUndo'&&toast().querySelector('.rounds-undo-act')?.textContent==='Undo'&&!d.querySelector('.rounds-toast'));
     toast()?.remove();el('rounds-close').click();
 
-    // A round no longer loaded (⤒ First's opening page stops before it): the jump reads the window around it. The
-    // conversation chosen again holds only its newest page, so ⤒ First reads its opening page afresh.
+    // First keeps the newest page it bridges from; the subsequent exact jump keeps that whole loaded run too.
     const sixteenth=P.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Sixteenth answer'));
     el('managers').children[0].click();await until(()=>chat().loaded&&settled()&&chat().top>0&&has('Sixteenth answer'),'chosen again, its newest page');
-    el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
+    const firstChat=chat(),firstNodes=loadedNodes();el('first').click();
+    await until(()=>chat().loaded&&settled()&&chat().top===0&&conv.scrollTop===0&&!api.state.follow,'First landing');
+    record('U29 X14 · First keeps the previous newest rows and their nodes',chat()===firstChat&&keptNodes(firstNodes)&&has('Sixteenth answer'));
     pill.click();await sleep(40);
     check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',
       items().endsWith(',read:Fourteenth,read:Fifteenth,read:Sixteenth')&&replies().length===rounds().rounds.length-1&&rounds().rounds.length===19);
-    li('Sixteenth').querySelector('.round-jump').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to a round not loaded');await sleep(60);
-    check('phone: tapping a round not loaded reads the window from 20 rows before it and shows it flashed '+JSON.stringify({from:chat().from,seq:sixteenth.seq}),
-      sheet.hidden&&chat().start&&chat().from===sixteenth.seq-20&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);
+    const jumpChat=chat(),jumpNodes=loadedNodes(),jumpMarks=RR.posts.length;
+    li('Sixteenth').querySelector('.round-jump').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to the exact round');await sleep(60);
+    record('U29 X14 · a round jump keeps the loaded run and nodes and changes no marks '+JSON.stringify({lo:chat().top,hi:chat().hi,seq:sixteenth.seq}),
+      sheet.hidden&&chat()===jumpChat&&keptNodes(jumpNodes)&&RR.posts.length===jumpMarks&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);
     pill.click();await sleep(40);el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'Latest from the sheet');await sleep(60);
     check('phone: the sheet\'s ↓ Latest returns to the live newest, Following, the pill grey '+say(),sheet.hidden&&api.state.follow&&!pill.hidden&&!pill.dataset.unseen&&rounds().total===0);
     // An older pane server: /api/marks/round-reads answers 404. The store is unavailable for good: nothing unread, no dot.

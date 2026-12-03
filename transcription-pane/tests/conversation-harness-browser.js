@@ -2374,9 +2374,11 @@
       check('quota failure leaves actual visible draft words intact',phone.snapshot().draftText==='Exact visible words despite quota');await phone.dispatch({type:'storageRecover'});
       const small=await mountConversationShell({device:'desktop',id:'small-bound',reader,limits:{maxResidentRows:12,maxWindowBytes:16*1024*1024}});
       await small.dispatch({type:'open',source:'host-stored'});check('injected desktop resident bound reaches actual trim without source rewriting',small.snapshot().rows.length===12);small.dispose();
-      const smallPhone=await mountConversationShell({device:'phone',id:'small-phone-bound',reader,limits:{tailProse:6,pageRows:10}});
+      const smallPhone=await mountConversationShell({device:'phone',id:'small-phone-bound',reader,limits:{maxWindowBytes:24000,pageRows:10}});
       await smallPhone.dispatch({type:'open',source:'host-stored'});
-      check('injected phone bound reaches its actual existing tail rule without a source patch',smallPhone.snapshot().rows.filter(r=>r.sourceText?.trim()).length===6);smallPhone.dispose();
+      const boundedPhone=(smallPhone.api.state.viewing?.chat || smallPhone.api.state.chat)?.model?.snapshot();
+      check('injected phone byte bound keeps one contiguous accounted run without a source patch',!!boundedPhone&&boundedPhone.accounting.residentBytes<=24000&&
+        boundedPhone.order.length===boundedPhone.coverage.hi-boundedPhone.coverage.lo+1);smallPhone.dispose();
       const old=actors.map(a=>a.snapshot());
       window.conversationFixtureEvidence.phase='faults:renewal';
       reader.renew('host-stored',{generation:2});reader.change('host-stored',{remove:[fixtures[0].events[21].uuid],

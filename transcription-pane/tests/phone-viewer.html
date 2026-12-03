@@ -14,6 +14,7 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
+    const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
     const [html,css,marked,purify,markdown,defaults,core,refineSettings,conversationReader,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),
       read('conversation-reader.js'),read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
@@ -131,8 +132,10 @@
         if(u.pathname==='/api/claude/events'){
           const key=q.sessionRef;
           if(fx.stale.has(key)){fx.stale.delete(key);return json(env({status:'stale',error:'host handle expired; reselect'}),409);}
-          const t=exec[key],events=q.fromSeq==='0'?first[key]||first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
-          const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:fx.mismatch&&t===C?'cc-someone-else':t.executionId,generation:1,
+          const t=exec[key],rejected=!!(fx.mismatch&&t===C);if(rejected)fx.mismatch=false;
+          const events=rejected?[ev(0,'assistant','U29_REJECTED_FOREIGN_PAGE',{uuid:'u29_rejected_row',recordRef:'u29_rejected_record'})]:
+            q.fromSeq==='0'?first[key]||first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
+          const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:rejected?'cc-someone-else':t.executionId,generation:1,
             liveState:t===C?{native_session_state:'running',primary_turn_open:true,...(fx.conductorHalt!==undefined?{quota_halt:fx.conductorHalt}:{})}:{native_session_state:'idle',primary_turn_open:false}}:{};
           return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
         }
@@ -148,6 +151,7 @@
         if(u.pathname==='/api/opencode/turns')return json(ocv({status:'complete',id:q.id,firstAt:now,lastAt:now+50}));
         if(u.pathname==='/api/opencode/glance')return json(ocv({status:'complete',id:q.id,busy:true,agent:'build',model:O.model,messages:[{role:'assistant',time:now,chars:4,text:'busy'}]}));
         if(u.pathname==='/api/opencode/events'){
+          if(fx.ocReadFailure)return json(ocv({status:'unavailable',error:'history index unavailable'}),503);
           if(fx.stale.has(q.id)){fx.stale.delete(q.id);return json(ocv({status:'stale-epoch',error:'OpenCode index discarded/rebuilt'}),409);}
           return json(ocv({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc_epoch',busy:fx.ocIdle?false:true,observedAt:Date.now()/1000,runningCalls:fx.runningCalls || [],hasMore:false,status:'complete',deltaCursor:'oc-delta',eventUpdates:[],
              events:q.cursor?[]:[ev(0,'user','OPENCODE_PROMPT'),ev(1,'assistant','',{calls:[{...call('prt_1','shell','occall_1'),star:{key:fx.writerTurn.key}}]}),
@@ -158,7 +162,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),...(piece==='p10'?[marksJs,itemStars]:[]),conversationReader,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
+     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),...(piece==='p10'?[marksJs,itemStars]:[]),conversationReader,phoneModel,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).
@@ -290,29 +294,45 @@
       lines(tool,'.opc-diff-status').join()==='added'&&lines(tool,'.opc-diff-add .opc-diff-new').join()==='1,2'&&lines(tool,'.opc-diff-old').every(t=>t==='')&&
       tool.querySelector('.m-diff .opc-diff').dataset.layout==='inline'&&diffStats.mounts===1);
     el('first').click();await until(()=>text().includes('CONDUCTOR_FIRST_PROMPT'),'viewer First');
+    const firstPrompt=[...el('messages').children].find(node=>node.textContent.includes('CONDUCTOR_FIRST_PROMPT'));
     check('⤒ First reads the viewed conversation’s opening page; ↓ Latest returns to its newest',reqs('/api/claude/events?sessionRef=session-c&scopeRef=main-c&fromSeq=0').length===1&&
       (el('latest').click(),el('rounds-latest').click(),true));
-    await until(()=>text().includes('CONDUCTOR_ANSWER')&&!text().includes('CONDUCTOR_FIRST_PROMPT'),'viewer Latest');
+    await until(()=>text().includes('CONDUCTOR_ANSWER')&&api.state.follow&&!api.state.viewing.chat.paintDue,'viewer Latest');
+    record('U29 X03 · viewer Latest keeps its loaded first prompt and node while landing at the newest',
+      text().includes('CONDUCTOR_FIRST_PROMPT')&&firstPrompt.isConnected&&api.state.follow);
     // A pane restart re-issues handles: the same Conductor is found again by its execution in the unfiltered list.
     fx.reissued=true;fx.stale.add('session-c');
     await until(()=>reqs('/api/claude/events?sessionRef=session-c2').length>0&&text().includes('CONDUCTOR_ANSWER'),'viewer resync');
     check('a void handle is found again by its host execution in one unfiltered list scan, never a Manager or another session',
       reqs('/api/claude/sessions?cursor=page-2').length>=1&&api.state.viewing.sessionRef==='session-c2'&&api.state.viewing.label==='Conductor');
-    fx.mismatch=true;const shownBefore=text();api.state.viewing.chat.delta=null;await api.readChat();
-    check('a page answering for another execution is refused, never shown',el('read-status').textContent.includes('identity mismatch')&&text()===shownBefore);
+    const shownBefore=text(),identityChat=api.state.viewing.chat,identityRows=[...identityChat.rows.values()].map(row=>({uuid:row.event.uuid,node:row.node}));
+    const identityErrors=[],identityNotices=[];let rejectedShown=false;
+    const stopIdentity=identityChat.model?.subscribe(patch=>{if(patch.phase==='error')identityErrors.push(String(patch.error?.message||patch.error||''));});
+    const identityObserver=new w.MutationObserver(records=>{for(const r of records)for(const node of r.addedNodes)
+      if(node.textContent?.includes('U29_REJECTED_FOREIGN_PAGE'))rejectedShown=true;});
+    const noticeObserver=new w.MutationObserver(()=>identityNotices.push(el('read-status').textContent));
+    identityObserver.observe(el('messages'),{childList:true,subtree:true,characterData:true});
+    noticeObserver.observe(el('read-status'),{childList:true,subtree:true,characterData:true});
+    fx.mismatch=true;await api.readChat();await sleep(0);
+    identityObserver.disconnect();noticeObserver.disconnect();stopIdentity?.();
+    const sameIdentityRows=identityRows.every(({uuid,node})=>node.isConnected&&[...api.state.viewing.chat.rows.values()].some(row=>row.event.uuid===uuid&&row.node===node));
+    const identityRejected=identityChat.model?identityErrors.some(message=>/identity.*(?:mismatch|does not match)/i.test(message)):
+      el('read-status').textContent.includes('identity mismatch');
+    fx.u29IdentityRejection={modelPresent:!!identityChat.model,errors:identityErrors,notices:identityNotices,rejectedShown};
+    check('a page answering for another execution is refused, never shown',identityRejected&&sameIdentityRows&&text()===shownBefore&&!rejectedShown&&!text().includes('U29_REJECTED_FOREIGN_PAGE'));
     fx.mismatch=false;
     // ---- usage-limit halt (host quota_halt) on the viewed Conductor: Chat's ⛔ banner with its Conductor advice, and
     // the ⛔ on its Programs row; both gone once the halt clears.
     const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
     const haltAt=Date.now()/1000+1800;fx.conductorHalt={status:'halted',generation:1,halt_id:'h1',rate_limit_type:'seven_day',resets_at:haltAt};
-    api.state.viewing.chat.delta=null;await api.readChat();await fx.programs.list();
+    await api.readChat();await fx.programs.list();
     const conductorLine=new RegExp('^⛔ Halted: Max usage limit reached \\(weekly\\), resets (?:[A-Z][a-z]{2} )?'+hm(haltAt)+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
     check('usage-limit halt: the viewed Conductor\'s Chat shows the ⛔ banner with its Conductor advice, within the phone width',
       conductorLine.test(el('halt').textContent)&&!el('halt').hidden&&el('halt').checkVisibility()&&el('halt').getBoundingClientRect().right<=w.innerWidth+1);
     const haltFlag=()=>item('Conductor:')?.querySelector('.halt-flag');
     check('usage-limit halt: its Programs row carries ⛔ after its name, the whole line on its hover; the worker\'s row stays plain',
       haltFlag()?.textContent==='⛔'&&conductorLine.test(haltFlag().title)&&!item('Quick worker:').querySelector('.halt-flag')&&pd.documentElement.scrollWidth<=pd.documentElement.clientWidth+1);
-    fx.conductorHalt=null;api.state.viewing.chat.delta=null;await api.readChat();await fx.programs.list();
+    fx.conductorHalt=null;await api.readChat();await fx.programs.list();
     check('usage-limit halt: cleared, Chat\'s banner and the row\'s ⛔ go',el('halt').hidden&&el('halt').textContent===''&&!haltFlag());
     delete fx.conductorHalt;
     // A native subagent of the worker: expand it under its row, then its own Read ›.
@@ -370,13 +390,13 @@
       !el('running-tools').hidden&&el('running-tools').querySelectorAll('.running-tool').length===2&&el('running-tools').textContent.includes('so far'));
     const liveStripRow=el('running-tools').querySelector('.running-tool');fx.runningCalls.pop();await api.readChat();
     check('a last-sibling completion leaves the earlier in-flight call mounted',el('running-tools').querySelectorAll('.running-tool').length===1&&el('running-tools').querySelector('.running-tool')===liveStripRow);
-    api.state.viewing.chat.readError='history index unavailable';api.state.viewing.busyAt=Date.now()-20000;api.state.ocActivityNext=0;
+    fx.ocReadFailure=true;await api.readChat();api.state.viewing.busyAt=Date.now()-20000;api.state.ocActivityNext=0;
     const beforeFast=reqs('/api/opencode/events').length;await api.openCodeActivity();
     check('phone fast activity shows the running call while history is unavailable, without another history read',
       !el('running-tools').hidden&&el('running-tools').querySelectorAll('.running-tool').length===1&&reqs('/api/opencode/events').length===beforeFast&&el('state').textContent.endsWith('Working'));
     api.state.viewing.activity=null;
-    fx.ocIdle=true;fx.runningCalls=[];await api.readChat();check('phone current-tool strip clears on idle',el('running-tools').hidden);fx.ocIdle=false;
-    fx.stale.add('ses_viewoc0001');const ocReads=reqs('/api/opencode/events').length;api.state.viewing.chat.delta=null;await api.readChat();
+    fx.ocReadFailure=false;fx.ocIdle=true;fx.runningCalls=[];await api.readChat();check('phone current-tool strip clears on idle',el('running-tools').hidden);fx.ocIdle=false;
+    fx.stale.add('ses_viewoc0001');const ocReads=reqs('/api/opencode/events').length;await api.readChat();
     await until(()=>reqs('/api/opencode/events').length>ocReads+1&&text().includes('OPENCODE_ANSWER'),'OpenCode resync');
     check('a rebuilt OpenCode index rereads the same ses_ tail, with no session list read',api.state.viewing.sessionRef==='ses_viewoc0001'&&
       reqs('/api/claude/sessions?cursor').length===1);
@@ -450,9 +470,10 @@
       uuid:uuid8('c'),source:'host',title:'⚡ Phone viewer',label:'Conductor'}},seq:1,uuid:'u-1',role:'user',kind:'user'};
     const readsBefore=reqs('/api/claude/events?sessionRef=session-c').length;
     const back2=await w.opcShowTurn(cTurn);
+    // T20: exact read-only Show stays paused; the old fresh-window caption is not its identity.
     check('a turn of another session: it opens read-only, the page around the turn is read from its position (one held page), the turn flashed',back2===true&&
       api.state.viewing?.label==='Conductor'&&reqs('/api/claude/events?sessionRef=session-c').slice(readsBefore).some(([u])=>/fromSeq=0/.test(u))&&
-      !!el('messages').querySelector('article.m-row.m-flash')?.textContent.includes('Start unit one.')&&el('read-status').textContent.startsWith('First messages'));
+      !!el('messages').querySelector('article.m-row.m-flash')?.textContent.includes('Start unit one.')&&!api.state.follow);
     el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing,'back to the Manager after the turn');
     // Load the actual shared View frame for this click, not a phone-only menu or a fake opening bridge.
     const writerMock=`
@@ -517,7 +538,8 @@
       fx.writes.every(k=>k.startsWith('pane_m_v1:')||k==='pane_lineage_open'||k==='pane_sidebar_sections'));
    } catch(e) { checks.push({name:e.message,passed:false,stack:e.stack}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
-    status:d?.getElementById('m-read-status')?.textContent,state:d?.getElementById('m-state')?.textContent,errors:window.viewerFixture?.errors},null,2);
+    status:d?.getElementById('m-read-status')?.textContent,state:d?.getElementById('m-state')?.textContent,errors:window.viewerFixture?.errors,
+    identityRejection:window.viewerFixture?.u29IdentityRejection},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
 </script>

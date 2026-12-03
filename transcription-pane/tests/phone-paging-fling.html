@@ -35,7 +35,7 @@
     const files=await Promise.all(['m.html','m.css','diff-view.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
-      'manager-order.js','status-toast.js','conversation-reader.js','conversation-selection.js',Q.get('app')||'m.js'].map(read));
+      'manager-order.js','status-toast.js','conversation-reader.js','conversation.js','conversation-selection.js',Q.get('app')||'m.js'].map(read));
     const [html,css,diffCss,glareCss,toastCss,...scripts]=files,app=scripts.at(-1);
     record('the fixture loaded the actual m.html, m.css and '+(Q.get('app')||'m.js')+' at '+innerWidth+'×'+innerHeight,
       app.length>1000&&html.includes('id="m-conversation"')&&innerWidth===want.width&&innerHeight===want.height);
@@ -76,11 +76,11 @@
         if(u.pathname==='/api/claude/sessions')data=env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'});
         else if(u.pathname==='/api/claude/events'){
           // No position: the newest page. fromSeq: 100 rows from that row, answered late (it lands mid-fling). A cursor: on from it.
-          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
+          const at=q.cursor?Number(q.cursor.split('_')[1]):q.fromSeq!==undefined?Number(q.fromSeq):${TOTAL-PAGE};
           if(q.fromSeq!==undefined){await new Promise(r=>setTimeout(r,fixture.delay));fixture.answered.push({fromSeq:at,t:performance.now()});}
           const end=Math.min(${TOTAL},at+${PAGE}),events=Array.from({length:Math.max(0,end-at)},(_,i)=>fixture.event(at+i)),more=end<${TOTAL};
           data=env({...identity(),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',
-            hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+            hasMore:more,rowsAhead:more,nextCursor:more?'forward_'+end:null,deltaCursor:'delta_'+end});
         }else if(u.pathname==='/api/claude/state'){
           data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
             liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,
@@ -95,7 +95,7 @@
     fixture.event=event;
     const frame=document.getElementById('phone');
     let w,d,api,conv,el;
-    const chat=()=>api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    const chat=()=>api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging&&!chat().paintDue;
     const pages=()=>fixture.requests.filter(u=>u.startsWith('/api/claude/events')&&u.includes('fromSeq')).length;
     // One fresh page per scenario, the conversation loaded and following its newest message.
     async function boot(anchoring){

@@ -96,6 +96,8 @@ SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
 SUITES += ('boom-questions',)
 SUITES += ('u41-handshake', 'u41-send-binds')
+SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal', 'u29-phone-renewal-geometry')
+FIXTURE_ALIASES['u29-phone-renewal-geometry'] = 'u29-phone-renewal.html?case=geometry'
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
@@ -176,6 +178,8 @@ CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
 # Match the existing trusted-input driver's observation room, not an application deadline.
 CDP_OBSERVER_MS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 90000))
+CDP_SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal')
+CDP_OBSERVER_MS.update(dict.fromkeys(('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal'), 240000))
 # Six real grip drags of seven mouse steps each, besides the width checks: collection room, not a product timeout.
 CDP_OBSERVER_MS['view-table-widths'] = 60000
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
@@ -192,6 +196,7 @@ VIRTUAL_MS['phone-first-dictated-send'] = 60000
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
                    'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'conversation-double-tap', 'held-send', 'phone-rounds-timing')
+DEVICE_SUITES += ('u29-phone-renewal-geometry',)
 
 
 def nexus_md_root():
