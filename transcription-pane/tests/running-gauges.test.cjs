@@ -256,7 +256,7 @@ test('finished gauges use the same selected duration and bucket ending at each p
     assert.equal(model.scale, h.gauges.state.finished.scale);
   }
   assert.equal(h.gauges.state.finished.scale, Math.max(...rows.map(row => h.gauges.model(row.dataset.key).bars.max)));
-  const row = rows[0]; row.onpointerenter(); gaugeOf(row).onpointerenter();
+  const row = rows[0]; row.querySelector('.rs-span').onpointerenter(); gaugeOf(row).onpointerenter();
   assert.match(h.card.textContent, /last 24 h ending /);
   assert.ok(h.card.children.some(n => n.className === 'rs-card-roles'), 'the same per-model bars by seat role');
   assert.match(h.card.textContent, /One scale for recently finished gauges, separate from running/);
@@ -299,7 +299,7 @@ test('finished reads stay serial, a range change cannot land old numbers, and un
   const old = fixture({items: [ITEMS[2]], recent: FINISHED, oldFixed: true}); await flush();
   assert.equal(gaugeOf(old.list.children[0]).dataset.state, 'data');
   assert.ok(finishedRows(old).every(row => gaugeOf(row).dataset.state === 'error' && gaugeOf(row).dataset.tokens === ''));
-  const row = finishedRows(old)[0]; row.onpointerenter(); gaugeOf(row).onpointerenter();
+  const row = finishedRows(old)[0]; row.querySelector('.rs-span').onpointerenter(); gaugeOf(row).onpointerenter();
   assert.match(old.card.textContent, /historical gauges are not supported/);
   const count = fixedRequests(old).length; await old.tick(10);
   assert.equal(fixedRequests(old).length, count, 'the existing retry delay applies, never a loop');
@@ -426,7 +426,7 @@ test('one request in flight, a failed read keeps the last good gauges and says s
 test('the pointer on a gauge shows its numbers in the row\'s own hover card; off it, the Programs facts as before; a click still opens the entry', async () => {
   const h = fixture(); await flush();
   const row = h.list.children[0], gauge = gaugeOf(row);
-  row.onpointerenter(); gauge.onpointerenter();
+  row.querySelector('.rs-span').onpointerenter(); gauge.onpointerenter();
   assert.equal(h.card.hidden, false);
   const lines = h.card.children.map(c => [c.className, c.textContent]);
   assert.deepEqual(lines[0], ['rs-card-title', 'Full one']);
@@ -451,10 +451,10 @@ test('the pointer on a gauge shows its numbers in the row\'s own hover card; off
   assert.deepEqual(keyLines.at(-1), ['rs-card-foot', 'Hover a gauge for one entry’s own numbers.']);
   await h.tick(); assert.equal(h.card.children[0].textContent, 'Token gauges: the key', 'a tick of the list leaves the key\'s hover alone');
   h.gauges.roles.onpointerleave(); assert.equal(h.card.hidden, true);
-  row.onpointerenter(); h.fire(); assert.equal(h.card.children[1].textContent, 'full program · busy', 'the row alone: its Programs facts');
+  row.querySelector('.rs-span').onpointerenter(); h.fire(); assert.equal(h.card.children[1].textContent, 'full program · busy', 'the time widget alone: its Programs facts');
   row.onpointerleave();
   const lost = h.list.children.length; h.snapshot = {schemaVersion: 1, source: 'live', items: [...ITEMS, item('s:cc-none', 'quick-worker', 'Stranger', {sessions: ['cc-none']})]}; await h.tick();
-  const stranger = h.list.children[lost]; stranger.onpointerenter(); gaugeOf(stranger).onpointerenter();
+  const stranger = h.list.children[lost]; stranger.querySelector('.rs-span').onpointerenter(); gaugeOf(stranger).onpointerenter();
   assert.equal(gaugeOf(stranger).dataset.state, 'unmatched');
   assert.match(h.card.children[2].textContent, /^Not matched: the ledger holds no round trip of its session in the last 3 days/);
   stranger.onpointerleave();

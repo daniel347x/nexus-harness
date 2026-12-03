@@ -279,7 +279,7 @@ test('MA: a pinned program card reads its shape once per tap (phone) or Details 
   failed.list.children[0].onclick(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
   assert.match(failed.card.textContent, /Shape · Meta could not answer/);
   const desk = fixture({snapshot: SNAP, shape: async () => SHAPE}), deskRow = desk.list.children[0];
-  deskRow.onpointerenter(); desk.fire(); assert.equal(desk.card.hidden, false); assert.deepEqual(desk.state.shapeReads, [], 'a hover never reads');
+  deskRow.querySelector('.rs-span').onpointerenter(); desk.fire(); assert.equal(desk.card.hidden, false); assert.deepEqual(desk.state.shapeReads, [], 'a hover never reads');
   deskRow.children.find(c => c.className === 'rs-menu').onclick({stopPropagation() {}});
   menuAction(desk, 'details').onclick(); assert.deepEqual(desk.state.shapeReads, ['FULL01']);
   const worker = fixture({snapshot: live([{key: 's:cc-1', kind: 'quick-worker', name: 'w', handle: '[ap:SOCK09]', busy: 1, waiting: 0}]), phone: true, shape: async () => SHAPE});
@@ -324,7 +324,7 @@ test('MA: a pinned program card re-reads its shape from the repaint only when it
   f.state.snapshot = facts({busy: 0, waiting: 1}); f.advance(5000);
   assert.equal(f.state.shapeReads.length, 4, 'a closed card reads nothing');
   const desk = fixture({snapshot: SNAP, shape: async () => SHAPE}), deskRow = desk.list.children[0];
-  deskRow.onpointerenter(); desk.fire();
+  deskRow.querySelector('.rs-span').onpointerenter(); desk.fire();
   desk.state.snapshot = live([program('p:FULL01', 'full', 'Full one', {busy: 0, waiting: 1}), ...others]); desk.advance(1000);
   assert.deepEqual(desk.state.shapeReads, [], 'a hover card never reads, whatever changes');
   deskRow.children.find(c => c.className === 'rs-menu').onclick({stopPropagation() {}});
@@ -480,9 +480,10 @@ test('▾/▸ folds it to the header line with counts by kind, remembered in thi
   assert.equal(again.list.hidden, true, 'a reload keeps it folded');
 });
 
-test('hover shows that entry\'s Programs facts and its active sessions; leaving hides it', () => {
+test('the time widget hover shows Programs facts and active sessions; the row body has no hover opener', () => {
   const f = fixture({snapshot: SNAP}), row = f.list.children[1];
-  row.onpointerenter(); assert.equal(f.card.hidden, true, 'a short delay before it shows'); f.fire();
+  assert.equal(row.onpointerenter, undefined, 'crossing the row body opens nothing');
+  row.querySelector('.rs-span').onpointerenter(); assert.equal(f.card.hidden, true, 'the existing short delay before it shows'); f.fire();
   assert.equal(f.card.hidden, false);
   const lines = f.card.children.map(c => [c.className, c.textContent]);
   assert.deepEqual(lines.slice(0, 2), [['rs-card-title', 'Quick one'], ['rs-card-kind', 'quick program · 1 busy · 1 waiting']]);
@@ -494,7 +495,7 @@ test('hover shows that entry\'s Programs facts and its active sessions; leaving 
   f.state.snapshot = live([SNAP.items[0], {...SNAP.items[1], title: 'Quick one, renamed'}]); f.strip.tick();
   assert.equal(f.card.children[0].textContent, 'Quick one, renamed', 'an open hover follows its entry');
   row.onpointerleave(); assert.equal(f.card.hidden, true);
-  row.onpointerenter(); f.fire(); f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
+  row.querySelector('.rs-span').onpointerenter(); f.fire(); f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
   assert.equal(f.card.hidden, false, 'a held row keeps its hover');
   f.advance(31_000); assert.equal(f.card.hidden, true, 'real removal takes its hover with it');
 });
@@ -575,7 +576,7 @@ test('a program\'s progress has its own cell (its second line): a bar and the nu
 test('the hover carries the progress line whole, with its writer and age; a new estimate repaints the same row', () => {
   const at = Math.floor(Date.now() / 1000) - 7205, base = program('p:FULL01', 'full', 'Full one', {progress: {text: '~40% · the App rows', at, by: 'Conductor -001'}});
   const f = fixture({now: Date.now(), snapshot: live([base])}), row = f.list.children[0];
-  row.onpointerenter(); f.fire();
+  row.querySelector('.rs-span').onpointerenter(); f.fire();
   const line = f.card.children.find(c => c.className === 'rs-card-progress');
   assert.equal(f.card.children[1].className, 'rs-card-kind'); assert.equal(f.card.children[2], line, 'right after the kind line');
   assert.equal(line.textContent, 'Progress · ~40% · the App rows · Conductor -001, 2h ago');
@@ -584,7 +585,7 @@ test('the hover carries the progress line whole, with its writer and age; a new 
   assert.equal(cell(row).children.find(c => c.className === 'rs-progress-pct').textContent, '~55%');
   assert.equal(f.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · ~55% · the App rows · Conductor -001, 2h ago', 'an open hover follows it');
   const fresh = fixture({now: Date.now(), snapshot: live([{...base, progress: {text: '35%', at: Math.floor(Date.now() / 1000), by: 'Conductor -001'}}])});
-  fresh.list.children[0].onpointerenter(); fresh.fire();
+  fresh.list.children[0].querySelector('.rs-span').onpointerenter(); fresh.fire();
   assert.equal(fresh.card.children.find(c => c.className === 'rs-card-progress').textContent, 'Progress · 35% · Conductor -001, just now');
 });
 
@@ -644,7 +645,7 @@ test('Recently finished: under the entries, past a dotted line, a folding sectio
   count.value = '1'; count.onchange();
   assert.deepEqual(rowsR().map(r => r[1]), ['Done one']); assert.equal(summaryR.textContent, '· 1 of 2 in 3d'); assert.equal(f.storage.getItem('pane_running_recent_count'), '1');
   count.value = '30'; count.onchange(); assert.deepEqual(rowsR().map(r => r[1]), ['Done one', 'Old one']);
-  listR.children[0].onpointerenter(); f.fire(); assert.equal(f.card.hidden, false);
+  listR.children[0].querySelector('.rs-span').onpointerenter(); f.fire(); assert.equal(f.card.hidden, false);
   assert.match(f.card.textContent, /Done one/); assert.match(f.card.textContent, /not running · last active 10m ago/);
   listR.children[0].onclick(); assert.deepEqual(f.state.opens, ['p:DONE01']);
   toggleR.onclick(); assert.equal(listR.hidden, true); assert.equal(toggleR.textContent, '▸ Recently finished');
@@ -790,7 +791,7 @@ for (const phone of [false, true]) test('Reports delegate for ' + (phone ? 'phon
     assert.equal(f.card.hidden, true); assert.equal(f.state.opens.length + f.state.mobileOpens.length, 0);
   }
   const icon = rows[0].querySelector('.rs-reports'), before = f.state.reportOpens.length;
-  rows[0].onpointerenter(); icon.onpointerenter({pointerType: 'mouse'});
+  rows[0].querySelector('.rs-span').onpointerenter(); icon.onpointerenter({pointerType: 'mouse'});
   f.advance(119); assert.equal(f.state.reportOpens.length, before);
   f.advance(1); assert.equal(f.state.reportOpens.length, before + (phone ? 0 : 1));
   assert.equal(f.card.hidden, true, 'Reports hover does not reveal the separate Details card');
