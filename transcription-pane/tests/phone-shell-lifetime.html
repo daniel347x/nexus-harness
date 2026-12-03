@@ -139,7 +139,9 @@
       // Reaching the end never reads a round (only Dan's marks do): the red mode's unread round, now on screen, keeps it red.
       record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen '+(mode==='red'?'red (●1: the unread round now on screen)':'in grey'),
         !after.sheet&&after.following&&after.convMax-after.convTop<=1&&!after.latestHidden&&after.latestLit===(mode==='red'?'final':''));
-      const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
+      const at=fixture.clipboard.length;p.el('strip-log').click();
+      await until(()=>p.el('strip-log-box').open,'diagnostic snapshot');p.el('strip-log-copy').click();
+      await until(()=>fixture.clipboard.length>at,'diagnostic copy');
       steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
       if(kind!=='replay'&&mode==='hidden'){

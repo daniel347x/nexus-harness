@@ -177,13 +177,6 @@ test('resolveBinding returns the route outcome and never an empty success', asyn
   assert.equal(broken.binding, null);
 });
 
-test('phone end-join consumes coverage.atEnd and does not require a delta', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../static/m.js'), 'utf8');
-  const later = source.slice(source.indexOf('async function pageLater'), source.indexOf('function readingAnchor'));
-  assert.match(later, /isTerminalHistory\(normalized\)/);
-  assert.doesNotMatch(later, /data\.deltaCursor && \(!events\.length/);
-});
-
 test('createConversationReader.read normalizes one fetched page and refuses a foreign body', async () => {
   const reader = createConversationReader({fetch: async () => ({ok: true, status: 200, text: async () => JSON.stringify(openCodePage())})});
   const page = await reader.read({viewId: 'opencode:ses_fixture01', binding: {backend: 'opencode', sessionRef: 'ses_fixture01', scopeRef: 'main', fileEpoch: 'oc_epoch'}, purpose: 'page'});

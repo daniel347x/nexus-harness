@@ -1380,7 +1380,7 @@
     phoneFixture.gptAge=10800;phoneFixture.gptReading={...phoneFixture.gptReading,ok:false,stale:true,error:'account-bound provider read failed'};
     await gptApi.refresh();await until(()=>!gptApi.snapshot().quotaBusy);
     check('only an account-bound GPT read marks its retained quotas, availability and banked grants historical; failed Claude resets stay unknown ['+bankedNotes()+']',
-      el('chatgpt').dataset.stale==='true'&&el('chatgpt').textContent.includes('STALE / historical reading')&&
+      el('chatgpt').dataset.stale==='true'&&el('chatgpt').textContent.includes('Codex quota is stale. Showing the last reading; current quota is unknown.')&&
       el('chatgpt').textContent.includes('historical availability: available')&&gptBanked().textContent.includes('2 available · as of the historical reading')&&
       bankedNotes()==='Claude (active account): banked resets unknown · usage endpoint: HTTP 500 [error]'&&meters('banked').length===0);
     phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
