@@ -3,8 +3,8 @@ cannot reach Workflowy ends, says so and leaves what needs Workflowy to the next
 that need no Workflowy answer still run in it; a reached Workflowy is unchanged; nothing is decided from a missing
 answer. Through the real pass path ([ap:RVDI86]): the keeper's own Meta, Switchboard and Seats, the production records
 adapter and mirror door, and the three real client adapters, against a synthetic daemon that answers its handshake
-but hangs a tool call (keep-alive pings and never a reply, as the daemon does while it retries Workflowy's 502s) or
-answers it HTTP 502."""
+but hangs a tool call (keep-alive pings and never a reply, as the daemon does while it retries Workflowy's 502s),
+answers it HTTP 502, or answers every call slowly inside 25 s while exhausting the pass's total ([ap:XIMNDR])."""
 from __future__ import annotations
 
 import asyncio
@@ -19,7 +19,7 @@ import pytest
 import oc_common
 import oc_view
 import workflowy_invocation as I
-from engine.keeper import WORKFLOWY, Keeper
+from engine.keeper import WORKFLOWY, WORKFLOWY_DEADLINE, WORKFLOWY_TOTAL, Keeper, line
 from engine.meta import index
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, WorkflowyRecords
 from engine.seats import batch, recover
@@ -38,11 +38,14 @@ OTHER, OTHER_ROOT = "[ap:PROGB2]", "0f0f0f0f-0000-4000-8000-000000000002"
 
 class Daemon:
     """Its handshake, notifications and session close always answer; each ``tools/call`` answers as ``mode`` says:
-    ``ok`` (a note, a UUID, a write's success), ``hang`` (keep-alive pings, never a reply) or ``502``."""
+    ``ok`` (a note, a UUID, a write's success), ``slow`` (the same answer after ``delay``), ``hang`` (keep-alive pings,
+    never a reply) or ``502``."""
 
     def __init__(self, mode: str = "ok"):
         self.mode = mode
+        self.delay = 0.0
         self.calls: list[tuple[str, str]] = []
+        self.answered: list[tuple[str, str, float]] = []
         self.release = threading.Event()
 
     def mode_for(self, family: str, verb: str) -> str:
@@ -76,7 +79,10 @@ def serving(daemon: Daemon):
             if session:
                 self.send_header("Mcp-Session-Id", session)
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass   # a pass may have abandoned this reply at its deadline
 
         def do_GET(self):
             self.answer(405)
@@ -109,6 +115,7 @@ def serving(daemon: Daemon):
             params = args.get("params") or {}
             params = json.loads(params) if isinstance(params, str) else params
             daemon.calls.append((name, args["verb"]))
+            began = time.monotonic()
             mode = daemon.mode_for(name, args["verb"])
             if mode == "502":
                 self.answer(502, b"Bad Gateway")
@@ -126,8 +133,11 @@ def serving(daemon: Daemon):
                     except OSError:
                         return
                 return
+            if mode == "slow":
+                daemon.release.wait(daemon.delay)
             reply = daemon.reply(name, args["verb"], params)
             self.answer(200, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": reply}).encode())
+            daemon.answered.append((name, args["verb"], time.monotonic() - began))
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -198,13 +208,14 @@ def test_a_reached_daemon_answers_inside_a_pass_exactly_as_outside_it(daemon, ki
     assert reach.first is None and reach.misses == 0
 
 
-def test_a_write_abandoned_in_flight_says_its_outcome_is_unknown(daemon):
+@pytest.mark.parametrize("total", [None, 1])
+def test_a_write_abandoned_in_flight_says_its_outcome_is_unknown(daemon, total):
     daemon.mode = "hang"
 
     async def edit():
         async with oc_common.WorkflowyHTTP() as wf:
             return await wf.call("node", "edit", {"node_handle": "mirror-node", "note": "x"})
-    with I.pass_deadline(I.PassDeadline(DEADLINE)):
+    with I.pass_deadline(I.PassDeadline(DEADLINE, total=total)):
         with pytest.raises(I.WorkflowyUnreachable) as lost:
             asyncio.run(edit())
     assert lost.value.outcome_unknown and lost.value.what == "node edit"
@@ -212,13 +223,13 @@ def test_a_write_abandoned_in_flight_says_its_outcome_is_unknown(daemon):
 
 # ------------------------------------------------------------------ 2 · the real pass path
 
-def a_keeper(s, journal: MemoryJournal, **world) -> Keeper:
+def a_keeper(s, journal: MemoryJournal, *, deadline=DEADLINE, workflowy_total=WORKFLOWY_TOTAL, **world) -> Keeper:
     """The keeper with its own Meta (the production records adapter, through the synthetic daemon; the Catalog and
     OpenCode in memory), its own Switchboard (the production mirror door) and its own Seats on a fake backend."""
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": journal, "records": WorkflowyRecords()}
     world = {"meta": {"feeds": feeds}, "ready": lambda: None, "gone": lambda session: False,
              "seats": {"recover": {"alive": lambda session: (True, "alive", None), "wall": lambda *a: None}}, **world}
-    return Keeper(s.store, s, boot_at=None, world=world, deadline=DEADLINE)
+    return Keeper(s.store, s, boot_at=None, world=world, deadline=deadline, workflowy_total=workflowy_total)
 
 
 def tracked(s, *programs) -> None:
@@ -291,6 +302,180 @@ def test_the_mirror_write_through_the_stdlib_client_is_abandoned_with_its_pings_
     daemon.mode = "ok"
     again = k.run_pass(T0 + 10)
     assert WORKFLOWY not in again["errors"] and any("mirror written" in line for line in again["steps"]["switchboard"])
+
+
+# ------------------------------------------------------------------ the total, inside the same PassDeadline
+
+def test_total_workflowy_time_accumulates_across_successful_calls_but_not_other_work():
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=60, clock=lambda: clock[0])
+
+    async def answer():
+        clock[0] += 20
+        return "answered"
+
+    async def calls():
+        for _ in range(2):
+            assert await reach.within(answer(), reach.begin("node read"), "node read") == "answered"
+            clock[0] += 100                    # unrelated work between calls never spends Workflowy time
+        assert reach.remaining() == 20
+        mark = reach.mark()
+        with pytest.raises(I.WorkflowyUnreachable, match="total Workflowy time reached 60 s"):
+            await reach.within(answer(), reach.begin("node read"), "node read")
+        assert reach.missed_since(mark)
+        with pytest.raises(I.WorkflowyUnreachable, match="not made"):
+            reach.begin("node edit")
+
+    asyncio.run(calls())
+    assert reach.remaining() == 0 and reach.misses == 2
+
+
+def test_overlapping_workflowy_waits_spend_elapsed_time_once():
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=60, clock=lambda: clock[0])
+    with reach._timed():
+        clock[0] += 3
+        with reach._timed():
+            clock[0] += 4
+            assert reach.remaining() == 53
+        clock[0] += 3
+    assert reach.remaining() == 50
+    clock[0] += 100
+    assert reach.remaining() == 50
+
+
+def test_a_total_already_spent_refuses_a_new_call_through_the_first_miss_path():
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=60, clock=lambda: clock[0])
+    with reach._timed():
+        clock[0] += 60
+    with pytest.raises(I.WorkflowyUnreachable, match="total Workflowy time reached 60 s") as lost:
+        reach.begin("node edit")
+    assert not lost.value.sent and not lost.value.outcome_unknown
+    with pytest.raises(I.WorkflowyUnreachable, match="not made"):
+        reach.begin("node read")
+    assert reach.misses == 2
+
+
+def test_overlapping_waits_on_existing_reader_threads_share_one_total():
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=60, clock=lambda: clock[0])
+    entered, finish = threading.Barrier(3, timeout=5), threading.Barrier(3, timeout=5)
+    errors = []
+
+    def wait():
+        try:
+            with reach._timed():
+                entered.wait()
+                finish.wait()
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=wait) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        entered.wait()
+        clock[0] += 10
+        assert reach.remaining() == 50
+    finally:
+        finish.wait()
+        for thread in threads:
+            thread.join(timeout=5)
+    assert not errors and not any(thread.is_alive() for thread in threads)
+    assert reach.remaining() == 50 and reach._waiting == 0
+
+
+def test_time_between_begin_and_wait_does_not_make_the_total_expire_early_as_a_per_call_miss():
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=10, clock=lambda: clock[0])
+    until = reach.begin("node read")
+    assert until == 25                         # only the call's own absolute deadline; total clamps each wait
+    clock[0] += 5
+    assert reach.remaining() == 10
+
+    async def answer():
+        clock[0] += 10
+    with pytest.raises(I.WorkflowyUnreachable, match="total Workflowy time reached 10 s"):
+        asyncio.run(reach.within(answer(), until, "node read"))
+    assert clock[0] == 15 and reach.remaining() == 0
+
+
+def test_recovery_pauses_spend_the_same_total(monkeypatch):
+    clock = [0.0]
+    reach = I.PassDeadline(25, total=2, clock=lambda: clock[0])
+
+    async def pause(delay):
+        clock[0] += delay
+    monkeypatch.setattr(I, "_recovery_sleep", pause)
+
+    async def calls():
+        until = reach.begin("the daemon's handshake")
+        await reach.sleep(1, until, "the daemon's handshake")
+        with pytest.raises(I.WorkflowyUnreachable, match="total Workflowy time reached 2 s"):
+            await reach.sleep(10, until, "the daemon's handshake")
+    asyncio.run(calls())
+    assert clock[0] == 2 and reach.misses == 1
+
+
+@pytest.mark.parametrize("kind", list(ADAPTERS))
+def test_successful_calls_on_new_clients_share_the_total_and_a_refused_write_was_never_sent(daemon, kind):
+    pytest.importorskip("fastmcp" if kind == "fastmcp" else "mcp") if kind != "http" else None
+    read_with(kind)                                         # warm the adapter's imports outside the budget
+    daemon.mode, daemon.delay = "slow", 0.6
+    reach = I.PassDeadline(WORKFLOWY_DEADLINE, total=2)
+    successful = 0
+    began = time.monotonic()
+    with I.pass_deadline(reach):
+        with pytest.raises(I.WorkflowyUnreachable, match="total Workflowy time reached 2 s"):
+            for _ in range(20):
+                read_with(kind)
+                successful += 1
+        made = len(daemon.calls)
+        async def edit():
+            async with ADAPTERS[kind]() as wf:
+                await wf.call("node", "edit", {"node_handle": PROGRAM, "note": "not sent"})
+        with pytest.raises(I.WorkflowyUnreachable, match="not made") as refused:
+            asyncio.run(edit())
+    assert 1 <= successful < 20 and len(daemon.calls) == made and not refused.value.outcome_unknown
+    assert 2 <= time.monotonic() - began < 2 + SLACK
+
+
+def test_a_slow_but_answering_daemon_ends_the_real_pass_at_the_production_total_and_the_next_pass_retries(daemon):
+    """Without the total these ten roots need at least 20 calls of 20 s each (over six minutes), all under 25 s."""
+    pytest.importorskip("mcp")
+    s, backend = wired()
+    s.hand_over("allocator", to=B, now=T0)
+    programs = [(f"[ap:SLOW{n:02d}]", f"{n:08x}-0000-4000-8000-000000000001") for n in range(10)]
+    tracked(s, *programs)
+    journal = MemoryJournal()
+    k = a_keeper(s, journal, deadline=WORKFLOWY_DEADLINE)
+    first = k.run_pass(T0 + 1)
+    assert WORKFLOWY not in first["errors"] and journal_cursor(s) == "memory:0"
+    for _, root in programs:
+        journal.append({"target": root, "outcome": "accepted", "kind": "edit"})
+
+    daemon.mode, daemon.delay = "slow", 20
+    began = time.monotonic()
+    report = k.run_pass(T0 + 60 * M)
+    took = time.monotonic() - began
+    assert WORKFLOWY_TOTAL <= took < WORKFLOWY_TOTAL + SLACK
+    assert 2 <= len(daemon.answered) < len(programs) * 2
+    assert all(20 <= elapsed < WORKFLOWY_DEADLINE for _, _, elapsed in daemon.answered)
+    assert f"workflowy: unreachable: total Workflowy time reached {WORKFLOWY_TOTAL:g} s" in line(report)
+    assert "later call(s) this pass not made" in report["errors"][WORKFLOWY][0]
+    assert k.heartbeat()["errors"][WORKFLOWY] == report["errors"][WORKFLOWY]
+    assert journal_cursor(s) == "memory:0"
+    assert [message["session"] for message in backend.sent] == [B]   # the allocator still woke in this pass
+    times = [elapsed for _, _, elapsed in daemon.answered]
+    print(f"Slow daemon: pass ended in {took:.3f} s at the {WORKFLOWY_TOTAL:g} s total; "
+          f"{len(times)} answers ranged from {min(times):.3f} to {max(times):.3f} s; "
+          f"{len(daemon.calls)} calls reached the daemon")
+
+    daemon.mode = "ok"
+    again = k.run_pass(T0 + 61 * M)
+    assert WORKFLOWY not in again["errors"] and journal_cursor(s) == "memory:10"
+    assert WORKFLOWY not in k.heartbeat()["errors"]
 
 
 # ------------------------------------------------------------------ 3 · nothing decided from a missing answer

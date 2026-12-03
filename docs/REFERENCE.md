@@ -1364,9 +1364,10 @@ coverage changes, and **recovers** a standing seat proved dead: a holder its bac
 gone or archived with nothing to resume) or whose family is at its wall is handed over (ending `recovered`), at most
 once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
 a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
-decides nothing. Each call a pass makes into the Workflowy daemon gets 25 s (`WORKFLOWY_DEADLINE`, its retries
-included): the first with no answer (the daemon sitting through its own retries of Workflowy's 502s, or hung, or down)
-makes the rest of that pass go on without Workflowy. The duties that need no Workflowy answer still run in it (a wake,
+decides nothing. Each call a pass makes into the Workflowy daemon gets at most 25 s (`WORKFLOWY_DEADLINE`, its retries
+included), and the pass gets 60 s of total Workflowy waiting (`WORKFLOWY_TOTAL`), inside the same `PassDeadline`
+([ap:XIMNDR]). The first call with no answer, or the spent total, makes the rest of that pass go on without Workflowy
+and names the cause on the same `workflowy` line. The duties that need no Workflowy answer still run in it (a wake,
 a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
 decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
 beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each

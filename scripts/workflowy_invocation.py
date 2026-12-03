@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 import errno
 import json
+import threading
 import time
 import uuid
 
@@ -127,7 +128,8 @@ def reply_too_large_message(limit):
 
 class WorkflowyUnreachable(RuntimeError):
     """A daemon call made under a keeper pass's deadline (``PassDeadline``) that got no answer in time, or one not
-    made because an earlier call in the same pass got none. It is never an answer: nothing may be decided from it.
+    made because an earlier call got none or the pass spent its Workflowy time. It is never an answer: nothing may be
+    decided from it.
     ``outcome_unknown``: a call that is not read-safe was sent and may still land (read back before making it again)."""
 
     def __init__(self, message, *, what=None, sent=False, read_safe=True):
@@ -144,22 +146,52 @@ CANCEL_GRACE = 2.0   # seconds an abandoned call's own cleanup may take once can
 #   id=workflowy-invocation@PassDeadline,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The keeper pass's bound on its Workflowy daemon calls, opt-in (only a pass opens one, with pass_deadline; every other caller stays unbounded): a client made while it is open carries it, each call gets `seconds` from its first attempt to its answer (reconnects and retries included) and an in-flight request is abandoned when they run out (WorkflowyUnreachable); the first call without an answer trips the pass and every later call in it is refused at once without touching the daemon, so a pass waits once; mark/missed_since let a step ask whether its own work met it even where a caller below swallowed the error.,
+#   comment=The keeper pass's one Workflowy deadline: at most `seconds` per call and `total` seconds of Workflowy waiting across the pass (handshakes, sends, reconnects and recovery pauses; overlapping waits, including existing reader threads, count once; work between calls costs nothing). Both bounds clamp the existing wait; a miss or spent total trips the same WorkflowyUnreachable path and refuses later calls without touching the daemon. Clients made outside a pass stay unbounded; mark/missed_since detect swallowed misses.,
 # ]
 class PassDeadline:
     """One keeper pass's bound on the Workflowy daemon calls it makes. Opt-in: only a pass opens one
     (``pass_deadline``); every other caller is unbounded, as before. A client made while it is open carries it: each
-    call gets ``seconds`` from its first attempt to its answer, its reconnects and retries included, and a request
-    still in flight then is abandoned (``WorkflowyUnreachable``). The first call that gets no answer trips the pass:
-    every later call in it is refused at once without touching the daemon, so a pass waits at most once. ``first``
-    names that call; ``misses`` counts every call abandoned or refused, so a step can ask whether its own work met
-    it (``missed_since(mark())``) even where a caller below swallowed the error."""
+    call gets at most ``seconds`` from its first attempt to its answer, its reconnects and retries included. ``total``
+    caps Workflowy waiting across all calls: handshakes, sends, reconnects and recovery pauses, overlapping waits on
+    existing clients and reader threads counted once, never other work between calls. Both clamp the existing wait,
+    without another timer. A request
+    still in flight is abandoned (``WorkflowyUnreachable``). The first miss or spent total trips the pass: every later
+    call is refused at once without touching the daemon. ``first`` names the cause; ``misses`` counts calls abandoned
+    or refused, so a step can detect its own miss (``missed_since(mark())``) even where a caller below swallowed it.
+    With no ``total``, only the per-call bound applies, as before."""
 
-    def __init__(self, seconds, *, clock=None):
+    def __init__(self, seconds, *, total=None, clock=None):
         self.seconds = float(seconds)
+        self.total = None if total is None else float(total)
         self.clock = clock or time.monotonic
         self.first = None
         self.misses = 0
+        self._spent = 0.0
+        self._waiting = 0
+        self._since = None
+        self._time_lock = threading.Lock()   # existing run_bounded readers may share the pass across threads
+
+    def remaining(self):
+        """Workflowy time left, including a wait in progress; unrelated work never spends it."""
+        with self._time_lock:
+            spent = self._spent + (self.clock() - self._since if self._waiting else 0.0)
+        return float("inf") if self.total is None else max(0.0, self.total - spent)
+
+    @contextmanager
+    def _timed(self):
+        """Account for the union of Workflowy waits, including overlapping calls on different clients."""
+        with self._time_lock:
+            if not self._waiting:
+                self._since = self.clock()
+            self._waiting += 1
+        try:
+            yield
+        finally:
+            with self._time_lock:
+                self._waiting -= 1
+                if not self._waiting:
+                    self._spent += self.clock() - self._since
+                    self._since = None
 
     def mark(self):
         return self.misses
@@ -168,16 +200,20 @@ class PassDeadline:
         return self.misses > (mark or 0)
 
     def begin(self, what):
-        """The time one call must be answered by; refused at once while the pass is tripped."""
+        """The call's own answer time; a spent total or tripped pass refuses at once. Each wait clamps to the total
+        then, not here: time between waits must not silently shorten the Workflowy budget."""
         if self.first is not None:
             self.misses += 1
             raise WorkflowyUnreachable(f"Workflowy unreachable this pass ({self.first}): {what} not made", what=what)
+        if self.remaining() <= 0:
+            raise self.expire(what)
         return self.clock() + self.seconds
 
     def expire(self, what, *, sent=False, read_safe=True):
-        """The call ``what`` got no answer in time: the pass is tripped (its first such call is named)."""
+        """Trip the pass through its existing first-miss path, naming a spent total on the same report line."""
         self.misses += 1
-        said = f"no answer to {what} within {self.seconds:g} s"
+        said = (f"total Workflowy time reached {self.total:g} s during {what}" if self.remaining() <= 0
+                else f"no answer to {what} within {self.seconds:g} s")
         if self.first is None:
             self.first = said
         return WorkflowyUnreachable(f"Workflowy unreachable: {said}", what=what, sent=sent, read_safe=read_safe)
@@ -186,18 +222,19 @@ class PassDeadline:
         """``awaitable``'s outcome if it ends by ``until``; else the client's in-flight work is abandoned (its
         ``_abandon``: what cancelling cannot stop, such as a socket read on a thread), the work is cancelled, and
         WorkflowyUnreachable is raised. An outcome of its own (its own timeout included) is the caller's to classify."""
-        remaining = until - self.clock()
+        remaining = min(until - self.clock(), self.remaining())
         if remaining <= 0:
             if asyncio.iscoroutine(awaitable):
                 awaitable.close()
             raise self.expire(what, sent=sent, read_safe=read_safe)
         task = asyncio.ensure_future(awaitable)
         try:
-            done, _ = await asyncio.wait({task}, timeout=remaining)
+            with self._timed():
+                done, _ = await asyncio.wait({task}, timeout=remaining)
         except BaseException:   # the caller's own cancellation: the work goes with it
             task.cancel()
             raise
-        if task in done:
+        if task in done and self.remaining() > 0:
             return task.result()
         abandon = getattr(client, "_abandon", None)
         if abandon is not None:
@@ -212,12 +249,13 @@ class PassDeadline:
         raise self.expire(what, sent=sent, read_safe=read_safe)
 
     async def sleep(self, delay, until, what, *, sent=False, read_safe=True):
-        """A recovery pause, clamped to the call's time; none left: the call is abandoned."""
-        remaining = until - self.clock()
+        """A recovery pause, charged to the pass and clamped to both bounds; none left: the call is abandoned."""
+        remaining = min(until - self.clock(), self.remaining())
         if remaining <= 0:
             raise self.expire(what, sent=sent, read_safe=read_safe)
-        await _recovery_sleep(min(delay, remaining))
-        if self.clock() >= until:
+        with self._timed():
+            await _recovery_sleep(min(delay, remaining))
+        if self.clock() >= until or self.remaining() <= 0:
             raise self.expire(what, sent=sent, read_safe=read_safe)
 
 
