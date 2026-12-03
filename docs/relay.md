@@ -40,6 +40,7 @@ bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT]
 bash scripts/oc.sh relay prescreen --series "[ap:SERIES]" [--base COMMIT] [--head COMMIT]
+bash scripts/oc.sh relay evidence --locator 'COMPLETE_LOCATOR_JSON'
 ```
 
 `start` validates the prepared first socket, standing prompt, agents and audit
@@ -81,6 +82,14 @@ an old stopped series and a deferred audit finish in the format they were
 armed with. Omission or `--records legacy` keeps the old shape. Compact is an
 explicit adoption choice for a program's next series; a lumped close may
 combine formats without upgrading either.
+
+The read-only `evidence` command prints the exact value named by a file locator:
+strings as decoded UTF-8, other values as canonical JSON, with no added newline.
+It exits 0 when the selected value's `bytes` and `sha256` match. Missing files or
+paths and size or hash differences are reported on stderr with a non-zero exit;
+an available value is still printed on a mismatch. It writes nothing and starts
+nothing. The format-3 evaluation publisher recognizes persisted format-3 states;
+public arming remains as above until all format-3 writers are delivered together.
 
 Arm `wait` in the background. Exit 2 means re-arm the same command. `seats`
 changes the next start, not a running seat. `cancel` lets a running leg land and
@@ -295,6 +304,25 @@ stay distinct. The Conductor reads the compact report whole on its one wake
 and consults evidence by item.
 
 ## Writes and lifetime
+
+Format-3 evaluation artifacts live at
+`SCRATCH/relay/CORE/evidence/evaluation/leg-M-evaluation-E.json`.
+The canonical JSON object contains `relay_record`, complete `facts` and the
+evaluation's `addendum_snapshot`. C8 and C10 refer to their canonical facts
+sections instead of repeating them. Files use UTF-8 canonical JSON (sorted keys,
+no separator spaces, non-ASCII preserved) and one final newline. The file is
+staged under the existing series lock before its one-capture Workflowy entry
+point and leg summary. Recovery adopts identical bytes; a same-key different
+file, entry point or summary is a publication conflict, never an overwrite.
+
+A file locator is `{handle, key, file, json_path, bytes, sha256}`. The handle
+still names the small citable Workflowy entry point; `file` is absolute and
+`json_path` selects object keys and array indices. Size and digest cover the
+selected value: decoded UTF-8 for a string, canonical JSON otherwise. An entry
+point's `artifact: {file, bytes, sha256}` instead identifies the whole file,
+including its final newline. Entry points contain identity, that artifact entry,
+a small section index and the receiving program's seal as the release event,
+never raw payload. After release the locators honestly report missing files.
 
 The relay creates leg sockets, pre-screens and reports only in the series dock
 (a compact series: the evidence dock and its items, and the two pre-screen

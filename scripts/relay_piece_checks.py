@@ -283,12 +283,14 @@ def _red_or_unknown(leg: dict) -> list[str]:
 #   id=oc-relay@piece_check_packet,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds the checker packet from the arming-resolved selections and the landing leg only; a missing selection escalates instead of being inferred; the rendered packet never ends inside a code fence.,
+#   comment=Builds the scoped checker packet from the landing and arming selections, preserving complete file locators and explicit unavailable evidence for format 3 while stored formats keep their packet shape.,
 # ]
 def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
     """The selected material itself ([ap:24ZVP5]'s checker purpose, warning, scratch
     procedure and menu preserved), never an instruction to reload whole pages.
-    Its purpose text carries no fenced lines, and an exact excerpt that leaves a fence open is followed by its closing fence, so the packet never ends inside one."""
+    Its purpose text carries no fenced lines, and an exact excerpt that leaves a fence open is followed by its closing fence, so the packet never ends inside one.
+    File-backed selections retain the complete verified locator and never print
+    a raw output tail; unavailable file evidence is named, not read as legacy."""
     import oc_relay as R
     arming = state.get("piece_check") or {}
     sources = (arming.get("sources") or {}).get(piece)
@@ -311,7 +313,12 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
     selection = leg.get("check_selection") or {}
     git = leg.get("git") or {}
     addendum = leg.get("addendum") or {}
-    if "checks" in selection:
+    if selection.get("status") == "unknown" and (selection.get("evidence") or {}).get("file"):
+        check_lines = ["Evidence unknown · " + selection["detail"] + " · evidence "
+                       + json.dumps(selection["evidence"], ensure_ascii=False, sort_keys=True)]
+        red_or_unknown = list(check_lines)
+        base, head = git.get("base"), git.get("head")
+    elif "checks" in selection:
         # U4's evaluation_check_selection: the exact summary rows and red or
         # unknown issue rows with their evidence locators, never the raw claims.
         check_lines = []
@@ -320,7 +327,9 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
             if check.get("reason"):
                 line += f" · {check['reason']}"
             locator = check.get("evidence") or {}
-            if locator.get("handle"):
+            if locator.get("file"):
+                line += " · evidence " + json.dumps(locator, ensure_ascii=False, sort_keys=True)
+            elif locator.get("handle"):
                 line += f" · evidence {locator['handle']} {locator.get('section')}[{locator.get('key')}]"
             check_lines.append(line)
         red_or_unknown = []
@@ -328,10 +337,14 @@ def piece_check_packet(state: dict, leg: dict, piece: str, number: int) -> dict:
             line = f"{issue.get('id')} ({issue.get('piece')}) · {issue.get('result')} · {issue.get('run')}"
             if issue.get("exit") is not None:
                 line += f" · exit {issue['exit']}"
-            if issue.get("stdout_chars"):
+            if (issue.get("evidence") or {}).get("file"):
+                line += f" · {issue.get('stdout_chars')} output chars"
+            elif issue.get("stdout_chars"):
                 line += f" · {issue['stdout_chars']} output chars, closing: {issue.get('stdout_tail')}"
             locator = issue.get("evidence") or {}
-            if locator.get("handle"):
+            if locator.get("file"):
+                line += " · evidence " + json.dumps(locator, ensure_ascii=False, sort_keys=True)
+            elif locator.get("handle"):
                 line += f" · evidence {locator['handle']} {locator.get('section')}[{locator.get('key')}]"
             red_or_unknown.append(line)
         base, head = selection.get("base"), selection.get("head")

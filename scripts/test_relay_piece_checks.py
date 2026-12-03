@@ -664,6 +664,31 @@ def test_packet_selects_p10_not_p1_by_exact_heading(process_fixture):
     assert packet["block"]["id"] == "P10"
 
 
+def test_packet_preserves_file_locator_and_unknown_evidence(process_fixture):
+    runtime = CheckRuntime(heads=process_fixture, pieces=held_pieces(), delegation=("P1",),
+                           check_notes=["PIECE CHECK · P1 · accept · fine"])
+    runtime.landings = [addendum(pieces_done=["P1", "P10"], confidence="low")]
+    assert R.start(check_args(), runtime=runtime) == 3
+    state = R.SeriesStore("[ap:SERIES]").read()
+    leg = state["legs"][0]
+    locator = {"handle": "[ap:ENTRY]", "key": "P1.1", "file": "/fixture/evaluation.json",
+               "json_path": ["facts", "claims", 0], "bytes": 123, "sha256": "a" * 64}
+    leg["check_selection"] = {
+        "checks": [{"id": "C8", "status": "back", "evidence": locator}],
+        "issues": [{"id": "P1.1", "piece": "P1", "result": "red", "run": "test command",
+                    "exit": 2, "stdout_chars": 999, "evidence": locator}],
+    }
+    packet = PC.piece_check_packet(state, leg, "P1", 1)
+    encoded = json.dumps(locator, ensure_ascii=False, sort_keys=True)
+    assert encoded in packet["leg"]["check_lines"][0]
+    assert encoded in packet["leg"]["red_or_unknown"][0]
+    assert "closing:" not in packet["note"]
+    leg["check_selection"] = {"status": "unknown", "detail": "Evidence file missing",
+                              "evidence": locator}
+    packet = PC.piece_check_packet(state, leg, "P1", 1)
+    assert "Evidence unknown" in packet["note"] and encoded in packet["note"]
+
+
 def test_second_packet_carries_reproductions(process_fixture):
     runtime = CheckRuntime(heads=process_fixture, landings=repair_landings(), check_notes=[CHEAP, ACCEPT])
     assert R.start(check_args(), runtime=runtime) == 0

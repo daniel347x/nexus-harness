@@ -20,8 +20,10 @@ integrity entries are canonical at facts.claims and facts.git.value.integrity;
 published checks refer to them instead of serializing them again. Evidence is
 published before the summary that points at it, and both the Dock and each
 item are adopted by key and exact staged body after a lost acknowledgement.
-Facts are gathered at F, including (format 2 only) the eligible done-when item
-metadata used by the compact projection.
+Facts are gathered at F, including the eligible done-when metadata for formats
+2 and 3. Format 3 stages canonical JSON files in series scratch, keeps only a
+small Workflowy entry point, and projects counts and exact file locators
+without raw output tails. Stored formats never change on resume.
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+import relay_file_records as file_records
 
 
 class FormError(ValueError):
@@ -2320,7 +2323,49 @@ GREEN_EXCERPT_CHARACTERS = 480
 
 def record_format_of(state) -> int:
     """The persisted format field decides every subsequent writer; a state without it is legacy."""
-    return 2 if isinstance(state, dict) and state.get("record_format") == 2 else 1
+    value = state.get("record_format") if isinstance(state, dict) else None
+    return value if value in (2, 3) else 1
+
+
+def series_records_root(state: dict) -> Path:
+    """The absolute series scratch root shared by staged runs and evidence files."""
+    return (Path(state["options"]["scratch"]).expanduser().resolve()
+            / "relay" / series_core(state["series"]))
+
+
+def stage_record_artifact(store: SeriesStore, state: dict, relative: str, payload: dict) -> dict:
+    """Serialize file publication under the existing series lock, before any reference."""
+    with store.locked():
+        return file_records.write_artifact(series_records_root(state) / relative, payload)
+
+
+def artifact_entry_note(state: dict, record: dict, artifact: dict, payload: dict) -> str:
+    """A small identity, whole-file digest, section index and honest retention statement."""
+    index = {key: {"json_path": [key], **({"count": len(value)} if isinstance(value, (dict, list)) else {})}
+             for key, value in payload.items() if key != "relay_record"}
+    return (fenced_note({"relay_record": record}) + fenced_note({"artifact": artifact})
+            + fenced_note({"index": index})
+            + f"\nRaw files are kept under {series_records_root(state)} until the seal of {state['program']}; "
+              "after that release this record keeps the identity, counts and SHA-256 only, "
+              "and its file locators no longer resolve.\n")
+
+
+# @beacon[
+#   id=oc-relay@evidence,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Prints the exact selected value from a file locator and reports missing or different evidence without refusing available output; writes nothing and starts nothing.,
+# ]
+def evidence(args) -> int:
+    """The read-only locator reader; available output is printed even when verification fails."""
+    locator = json.loads(args.locator)
+    raw, problem = file_records.read_locator(locator)
+    if raw is not None:
+        # No print-added newline: strings and canonical values round-trip exactly.
+        sys.stdout.write(raw.decode("utf-8"))
+    if problem:
+        print(problem, file=sys.stderr)
+    return 1 if problem else 0
 
 
 def relay_identity(note: str, key: str) -> dict | None:
@@ -2399,12 +2444,20 @@ def output_fields(run: dict | None, *, lines: int, characters: int) -> dict:
     return fields
 
 
-def issue_row(item: dict, run: dict | None, state: str, evidence: str) -> dict:
-    """One red or unknown done-when item: exact identities, original counts, closing excerpt."""
+def issue_row(item: dict, run: dict | None, state: str, evidence: str, *,
+              artifact=None, payload=None) -> dict:
+    """One actionable item: exact identity and counts; format 3 uses a file locator, not a tail."""
     row = {"id": item.get("id"), "piece": item.get("piece"), "kind": item.get("kind"),
            "run": item.get("run"), "expect": item.get("expect"), "result": state,
            **output_fields(run, lines=EXCERPT_LINES, characters=EXCERPT_CHARACTERS)}
-    if isinstance(run, dict):
+    if artifact is not None:
+        row = {key: value for key, value in row.items() if not key.endswith("_tail") and key != "excerpted"}
+        section = "claims" if isinstance(run, dict) else "done_when_items"
+        entries = payload["facts"][section]
+        position = next(index for index, entry in enumerate(entries) if entry.get("id") == item.get("id"))
+        row["evidence"] = file_records.file_locator(
+            evidence, item.get("id"), artifact, payload, ["facts", section, position])
+    elif isinstance(run, dict):
         row["evidence"] = {"handle": evidence, "section": "facts.claims", "key": item.get("id")}
     else:
         # An unavailable run's retained explanation is the C8 record in evidence.
@@ -2412,10 +2465,12 @@ def issue_row(item: dict, run: dict | None, state: str, evidence: str) -> dict:
     return row
 
 
-def done_when_summary(facts: dict, result: dict, evidence: str) -> tuple[dict, list]:
+def done_when_summary(facts: dict, result: dict, evidence: str, *,
+                      artifact=None, payload=None) -> tuple[dict, list]:
     """Counts plus every red or unknown item, classified with the existing claim_matches.
 
-    An item after C8's early return is explicitly not reached, never green; a
+    An item after C8's early return is explicitly not reached, never green; format
+    3 lists those actionable items too and locates both complete item and run sets. A
     valid eligible item with an unavailable run is unknown; when C8 itself was
     not reached the counts say so instead of inventing green items.
     """
@@ -2450,22 +2505,29 @@ def done_when_summary(facts: dict, result: dict, evidence: str) -> tuple[dict, l
         counts[state] += 1
         if state != "not_reached":
             counts["attempted"] += 1
-        if state in ("red", "unknown"):
-            issues.append(issue_row(item, claims.get(item.get("id")), state, evidence))
+        if state in ("red", "unknown") or (artifact is not None and state == "not_reached"):
+            issues.append(issue_row(item, claims.get(item.get("id")) if state != "not_reached" else None,
+                                    state, evidence, artifact=artifact, payload=payload))
     if not executed:
         counts["detail"] = ("C8 was not reached" if c8 is None
                             else (c8.get("detail") or "C8 was reached but did not execute commands"))
+    if artifact is not None:
+        counts["items"] = file_records.file_locator(evidence, "C8", artifact, payload,
+                                                    ["facts", "done_when_items"])
+        counts["runs"] = file_records.file_locator(evidence, "C8", artifact, payload, ["facts", "claims"])
     return counts, issues
 
 
-def compact_leg_summary(facts: dict, result: dict, evidence: str) -> dict:
+def compact_leg_summary(facts: dict, result: dict, evidence: str, *,
+                        artifact=None, payload=None) -> dict:
     """The compact facts summary a reading seat gets; never a second evidence authority.
 
     Base, head and tree preserve their availability; the git row carries a
     one-line diff-stat total and the changed-file count, with the complete
     stat and inventory in evidence. Each reached check is one row with its
     locator, no data body. Sessions and totals are the measured projection,
-    not raw call or tool rows.
+    not raw call or tool rows. Format 3 replaces note-section locators with exact
+    file locators, retains actionable not-reached items and emits no output tails.
     """
     git_record = facts.get("git") or {}
     if git_record.get("status") == "available":
@@ -2478,15 +2540,20 @@ def compact_leg_summary(facts: dict, result: dict, evidence: str) -> dict:
     checks = [{"id": check.get("id"), "status": check.get("status"), "reason": check.get("reason", ""),
                "evidence": {"handle": evidence, "section": "facts.checks", "key": check.get("id")}}
               for check in result.get("checks") or []]
-    counts, issues = done_when_summary(facts, result, evidence)
-    return {"record_format": 2, "leg": facts.get("leg"), "evaluation": facts.get("evaluation"),
+    if artifact is not None:
+        for index, check in enumerate(checks):
+            check["evidence"] = file_records.file_locator(evidence, check["id"], artifact, payload,
+                                                         ["facts", "checks", index])
+    counts, issues = done_when_summary(facts, result, evidence, artifact=artifact, payload=payload)
+    return {"record_format": 3 if artifact is not None else 2,
+            "leg": facts.get("leg"), "evaluation": facts.get("evaluation"),
             "evidence": evidence, "git": git, "sessions": facts.get("sessions"),
             "totals": facts.get("totals"), "checks": checks, "done_when": counts, "issues": issues}
 
 
-def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = None,
-                             departures: dict | None = None) -> str:
-    """The canonical evaluation body: relay identity first, then the complete facts payload.
+def evaluation_record_payload(facts: dict, record: dict, addendum: dict | None = None,
+                              departures: dict | None = None) -> dict:
+    """The canonical evaluation value shared by stored-format notes and format-3 files.
 
     C8's run list and C10's integrity entries are the only normalized fields:
     their canonical bodies live at facts.claims and facts.git.value.integrity,
@@ -2504,18 +2571,23 @@ def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = 
             check["data"] = {"ref": "facts.claims"}
         elif check.get("id") == "C10" and check.get("data") is not None:
             check["data"] = {"ref": "facts.git.value.integrity"}
-    note = ("```yaml\n" + record_yaml({"relay_record": record}) + "```\n"
-            + "```yaml\n" + record_yaml({"facts": body}) + "```\n")
+    payload = {"relay_record": record, "facts": body}
     if addendum is not None or departures is not None:
-        note += ("```yaml\n" + record_yaml({"addendum_snapshot": {"addendum": addendum,
-                                                                 "departures": departures}}) + "```\n")
-    return note
+        payload["addendum_snapshot"] = {"addendum": addendum, "departures": departures}
+    return payload
+
+
+def evaluation_evidence_note(facts: dict, record: dict, addendum: dict | None = None,
+                             departures: dict | None = None) -> str:
+    """The unchanged format-2 canonical note, with C8 and C10 normalized once."""
+    payload = evaluation_record_payload(facts, record, addendum, departures)
+    return "".join(fenced_note({key: value}) for key, value in payload.items())
 
 
 def evidence_dock_description(state: dict) -> str:
     """The evidence Dock's identity note; bulk evidence and narrative live under it, not on it."""
     return ("```yaml\n" + yaml.safe_dump(
-        {"relay_evidence": {"record_format": 2, "series": state["series"]}},
+        {"relay_evidence": {"record_format": record_format_of(state), "series": state["series"]}},
         sort_keys=False, allow_unicode=True) + "```\n")
 
 
@@ -2523,7 +2595,7 @@ def evidence_dock_description(state: dict) -> str:
 #   id=oc-relay@ensure_evidence_home,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Finds or creates the one evidence Dock per compact series under the series lock, adopting the relay_evidence marker match after a lost acknowledgement.,
+#   comment=Finds or creates the one evidence Dock per format-2 or format-3 series under the existing lock, adopting its persisted-format identity after a lost acknowledgement.,
 # ]
 def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool = True) -> str:
     """The one LOCAL 🧾 Evidence Anchor Dock of a compact-format series.
@@ -2545,7 +2617,8 @@ def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool 
         for child in runtime.children(state["series"]):
             _, note = runtime.read(child["uuid"])
             identity = relay_identity(note, "relay_evidence")
-            if identity and identity.get("series") == state["series"] and identity.get("record_format") == 2:
+            if (identity and identity.get("series") == state["series"]
+                    and identity.get("record_format") == record_format_of(state)):
                 home = child["uuid"]
                 break
         if home is None:
@@ -2561,7 +2634,7 @@ def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool 
 #   id=oc-relay@publish_evidence_item,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes by evidence key; pre-screen bodies use bounded writes and complete exact prefixes in place; evaluation and report publication keep their existing exact-body path.,
+#   comment=Publishes by evidence key; stored format-2 pre-screens retain multipart prefix recovery, while format-3 entry points use one capture and require the exact complete note.,
 # ]
 def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, body: str) -> str:
     """Publish by key; pre-screen items complete an exact prefix using bounded writes.
@@ -2569,9 +2642,10 @@ def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, 
     A same-key item with a different body is a publication error, never an
     overwrite. Only pre-screen records use parts and prefix recovery;
     evaluation and report evidence retain their existing exact-body behavior.
+    Format-3 entries are small complete captures, never multipart records.
     A lost capture or append acknowledgement is recovered by reading back.
     """
-    prescreen = record.get("kind") == "prescreen"
+    prescreen = record.get("kind") == "prescreen" and record.get("record_format") != 3
     for child in runtime.children(home):
         _, note = runtime.read(child["uuid"])
         identity = relay_identity(note, "relay_record")
@@ -2584,7 +2658,7 @@ def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, 
                     capture_in_parts(runtime, home, name, body[len(note):],
                                      handle=child["uuid"], limit=PRESCREEN_PART_BYTES)
                 return child["uuid"]
-            if note.strip() != body.strip():
+            if (note != body if record.get("record_format") == 3 else note.strip() != body.strip()):
                 raise RuntimeError(
                     f"Evidence publication conflict: {record['key']} is already retained with a different body")
             return child["uuid"]
@@ -2593,6 +2667,12 @@ def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, 
     return runtime.capture(home, name, body)
 
 
+# @beacon[
+#   id=oc-relay@publish_compact_evaluation,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Publishes one canonical evaluation before its leg summary; format 3 stages an immutable file and small entry point, recovers from pending facts and verifies summary identity without raw output tails.,
+# ]
 def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict, leg: dict,
                                pending: dict, facts: dict, result: dict) -> None:
     """Publish the canonical evidence item first, then the compact leg summary.
@@ -2603,24 +2683,46 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
     exact staged body. A BACK lands another evaluation on the same leg; each
     keeps its own evidence item and summary, and neither replaces the other.
     The summary serializes without anchors or aliases, like every record body.
+    Format 3 first stages the canonical pending payload in a file, then captures
+    its entry point, then appends one summary with no raw channel tails.
     """
     home = ensure_evidence_home(store, runtime)
     key = f"evaluation/{series_core(state['series'])}/{leg['leg']}/{pending['number']}"
-    record = {"record_format": 2, "kind": "evaluation", "series": state["series"], "key": key}
+    record = {"record_format": record_format_of(state), "kind": "evaluation", "series": state["series"], "key": key}
     name = f"🧾 Evidence · S{state['n']} · leg {leg['leg']} · evaluation {pending['number']}"
     _, note_text = runtime.read(leg["socket"])
     departures = bounded_departures(note_text)
+    artifact, payload = None, None
+    if record_format_of(state) == 3:
+        # Snapshot once in the existing pending observation. A later authored
+        # edit cannot change the bytes used to recover this evaluation.
+        if "file_payload" not in pending:
+            pending["file_payload"] = evaluation_record_payload(
+                facts, record, pending.get("addendum"),
+                {key: departures.get(key) for key in ("status", "detail", "text")})
+            save_leg(store, leg)
+        payload = pending["file_payload"]
+        artifact = stage_record_artifact(
+            store, state, f"evidence/evaluation/leg-{leg['leg']}-evaluation-{pending['number']}.json", payload)
     handle = (pending.get("evidence") or {}).get("handle")
     if not handle:
-        body = evaluation_evidence_note(facts, record, addendum=pending.get("addendum"),
-                                        departures={"status": departures["status"],
-                                                    "detail": departures["detail"],
-                                                    "text": departures.get("text")})
+        body = (artifact_entry_note(state, record, artifact, payload) if artifact is not None else
+                evaluation_evidence_note(facts, record, addendum=pending.get("addendum"),
+                                         departures={"status": departures["status"],
+                                                     "detail": departures["detail"],
+                                                     "text": departures.get("text")}))
         handle = publish_evidence_item(runtime, home, name, record, body)
-        pending["evidence"] = {"handle": handle, "key": key}
+        pending["evidence"] = (file_records.file_locator(handle, key, artifact, payload, ["facts"])
+                               if artifact is not None else {"handle": handle, "key": key})
         save_leg(store, leg)
-    summary = compact_leg_summary(facts, result, handle)
+    summary = compact_leg_summary(facts, result, handle, artifact=artifact, payload=payload)
     text = "```yaml\n" + record_yaml({"facts": summary}) + "```\n"
+    if artifact is not None:
+        for fence in yaml_fences(note_text):
+            value = relay_identity(fence.text, "facts")
+            if (value and value.get("record_format") == 3 and value.get("leg") == facts.get("leg")
+                    and value.get("evaluation") == facts.get("evaluation") and fence.text != text):
+                raise RuntimeError(f"Summary publication conflict: {key} has a different body")
     if text not in note_text:
         runtime.append(leg["socket"], text)
     pending["written"] = True
@@ -2632,13 +2734,13 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
 #   id=oc-relay@build_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader; format 2 adds the eligible done-when item metadata the compact projection reads.,
+#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader; formats 2 and 3 add eligible done-when metadata for their report projections.,
 # ]
 def build_facts(ctx: Landing, leg: dict) -> dict:
     facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
              "receipts": evidence_record(ctx.receipts), "sessions": None, "totals": None, "tests": None,
              "last_errors": None, "claims": [], "attempts": leg.get("attempts", [])}
-    if ctx.record_format == 2:
+    if ctx.record_format in (2, 3):
         facts["done_when_items"] = done_when_items(ctx)
     if ctx.ledger.status != "available":
         return facts
@@ -2673,7 +2775,7 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
 #   id=oc-relay@append_evaluation_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes one evaluation per landing: legacy appends the full facts fence to the leg, format 2 captures the canonical evidence item once per key and appends only the compact summary.,
+#   comment=Publishes one evaluation per landing: legacy appends full facts, format 2 retains its canonical evidence note, and format 3 stages a file and entry point before the leg summary.,
 # ]
 def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
     pending = leg["evaluation_pending"]
@@ -2684,7 +2786,7 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
     pending.update(facts=facts, result=result)
     save_leg(store, leg)
     state = store.read()
-    if record_format_of(state) == 2:
+    if record_format_of(state) in (2, 3):
         publish_compact_evaluation(store, runtime, state, leg, pending, facts, result)
         return
     text = "```yaml\n" + yaml.safe_dump({"facts": facts}, sort_keys=False, allow_unicode=True) + "```\n"
@@ -2979,7 +3081,7 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
 
 
 def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number: int) -> dict:
-    """The checker-facing selection of one evaluation (U2's packet input, format 2).
+    """The checker-facing selection of one evaluation, preserving stored-format readers.
 
     Carries that evaluation's exact summary check rows and red or unknown issue
     rows, with base, head and their evidence locators — never the raw claims
@@ -2991,9 +3093,23 @@ def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number:
     evaluation = next((item for item in leg.get("evaluations", []) if item.get("number") == number), None)
     if evaluation is None:
         raise FormError(f"Leg {leg['leg']} has no evaluation {number}")
-    receipt = (evaluation.get("evidence") or {}).get("handle")
+    locator = evaluation.get("evidence") or {}
+    receipt = locator.get("handle")
     if not receipt:
         return {"evaluation": number, "leg": leg["leg"], "socket": leg["socket"], "status": "legacy"}
+    if locator.get("file"):
+        raw, problem = file_records.read_locator(locator)
+        if problem:
+            return {"evaluation": number, "leg": leg["leg"], "socket": leg["socket"],
+                    "status": "unknown", "detail": problem, "evidence": locator}
+        facts = json.loads(raw)
+        body = {"facts": facts}
+        summary = compact_leg_summary(facts, evaluation.get("result") or {}, receipt,
+                                      artifact=locator, payload=body)
+        git = (facts.get("git") or {}).get("value") or {}
+        return {"evaluation": number, "leg": leg["leg"], "socket": leg["socket"],
+                "base": git.get("base"), "head": git.get("head"),
+                "checks": summary["checks"], "issues": summary["issues"], "done_when": summary["done_when"]}
     _, note = runtime.read(receipt)
     facts = yaml_form(note, "facts")[0]["facts"]
     checks = [{"id": check.get("id"), "status": check.get("status"), "reason": check.get("reason", ""),
@@ -5292,6 +5408,8 @@ def parser() -> argparse.ArgumentParser:
     screen.add_argument("--series", required=True)
     screen.add_argument("--base")
     screen.add_argument("--head")
+    reader = commands.add_parser("evidence", help="Print and verify an exact file-locator value; read only")
+    reader.add_argument("--locator", required=True, help="The complete locator JSON")
     return cli
 
 
@@ -5302,7 +5420,7 @@ def main(argv=None) -> int:
             return owner(SeriesStore(argv[1]))
         args = parser().parse_args(argv)
         return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
-                "seats": seats, "prescreen": prescreen}[args.command](args)
+                "seats": seats, "prescreen": prescreen, "evidence": evidence}[args.command](args)
     except FormError as exc:
         print(f"Usage error: {exc}", file=sys.stderr)
         return 1
