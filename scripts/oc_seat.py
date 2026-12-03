@@ -145,10 +145,12 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                            → a Claude seat only: disposition an escalation or a recovery
                                                              (its next message waits on it)
 
-Every --note, --title and --line also takes --X-file FILE ('-' is stdin), except the two whose words the
-caller proof matches in the shell call itself: `seat quick --title` (whose --fork-self proof matches it) and
-`seat fork --self --note`. Use the file form, or a quoted heredoc, for long prose and for any text holding
-$, a backtick or a quote; short uncomplicated values may stay in argv.
+Prose flags take --X-file FILE ('-' is stdin), with exactly two named inline-only exceptions:
+the Manager self-fork's `seat quick --fork-self --title` and `seat fork --self --note`.
+The caller proof matches their literal shell words. Keep those short and one line, in single quotes;
+write an apostrophe as '\'' (for example: --title 'Dan'\''s $58'). No file or heredoc form for them.
+Desk-031 decided this under [ap:9CZAZP], ruling [ap:X0ML97], not Dan. All other long or shell-sensitive prose
+uses the file form or a quoted heredoc; short uncomplicated values may stay in argv.
 
 THE HANDLE is a hash of the exact snapshot bytes plus agent|model|thinking level. A
 `create` with byte-identical results gets the same
@@ -2563,7 +2565,7 @@ def refuse_claude_fork(source: str) -> None:
     if oc_backend.is_claude_handle(source):
         raise SystemExit(f"❌ {source} is a Claude Code session: a Claude conversation cannot be forked into OpenCode. "
                          "A Claude Manager forks itself into a quick worker with `oc.sh seat quick --fork-self "
-                         "--title \"‹what›\"` in the background (no id, no job text); a quick program uses the fresh or scouted route, "
+                         "--title 'short words'` in the background (no id, no job text); a quick program uses the fresh or scouted route, "
                          "with the context written into the job.")
 
 
@@ -2738,18 +2740,18 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@cmd_report,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Finish any Manager fork in one call: refuse a report without ROUTE or without its Programs block (the message names the one-line fix), capture the human child with its backlink (none with --no-human, a boom-only result), append the linked report below the existing receipt stub, retitle the page 🚜 Forklift once launched_conductors names the fork, and print the final message only after the writes are acknowledged. The doorbell still reads that final message.,
+#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked human child unless --no-human, append below the receipt stub, retitle a launched forklift, and print the final message only after acknowledged writes. The doorbell still reads that message.,
 # ]
 def cmd_report(a: argparse.Namespace) -> int:
     """Write the fork's records in order. A failed append names the existing child for repair, never recaptures it.
     The retitle comes last and never fails the report: a ⚠️ line on stderr. --human-file and --report-file each
-    also take '-' for stdin (one stdin source per command)."""
+    also take '-' for stdin (one stdin source per command). Only surrounding newlines are trimmed, as before."""
     no_human = getattr(a, "no_human", False)
     if not no_human and not getattr(a, "human_file", None):
         raise SystemExit("Give --human-file ‹plain human account›, or --no-human for a boom-only result.")
     try:
-        human = "" if no_human else read_text_source(a.human_file)
-        report = read_text_source(a.report_file)
+        human = "" if no_human else read_text_source(a.human_file, strip=False, allow_empty=True).strip("\n")
+        report = read_text_source(a.report_file, strip=False, allow_empty=True).strip("\n")
     except (OSError, UnicodeError) as e:
         raise SystemExit(f"Could not read report inputs: {e}") from None
     if not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", a.receipt):
@@ -3799,7 +3801,7 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     if role != "conductor":
         if role == "Manager":
             why = (f"{me} is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title "
-                   "\"‹what›\"`")
+                   "'short words'`")
         elif own.get("kind") == "fork" or record.get("forked_from"):
             why = (f"{me} is a fork, and a fork never forks: write the in_flight rows and the next_step; the base "
                    "runs them")
@@ -4179,7 +4181,7 @@ def conductor_fork_of(sid: str, claude: bool) -> bool:
 #   id=oc-seat@cmd_fork_self,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note "…"] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2, name locked by R1): refuses every other flag, a non-AP --return and a call with neither --return nor --note, then start_conductor_fork and the call's own wait (conductor_fork_wait): the call is the base's doorbell. Exit 0 · 2 · 4 · 5 · 6 · 8 · 1 Nothing started; on the command line its last line is `🍴 fork exit N` (conductor_fork_exit, R18).,
+#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note 'short words'] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2): the note is one of the two named inline-only exceptions; the literal-word caller proof stays unchanged. Refuses every other flag, a non-AP return and a call with neither return nor note, then starts the Conductor fork and its own wait. The call is the base's doorbell, with the existing exits and final fork exit line.,
 # ]
 def cmd_fork_self(a) -> int:
     """A Conductor's one background call: its fork, then the fork's account when it ends (exit codes as §9.2's)."""
@@ -4203,7 +4205,7 @@ def cmd_fork_self(a) -> int:
                          "Nothing started.")
     if not returns and not (note or "").strip():
         raise SystemExit("❌ fork --self needs at least one --return \"[ap:‹output›]\" (an output that returned) or a "
-                         "--note \"‹words›\" (a message the fork must act on; plain words, inline). Nothing started.")
+                         "--note 'short words' (one line, single-quoted; a message the fork must act on). Nothing started.")
     maximum = getattr(a, "max", None)
     fork = start_conductor_fork(returns=returns, note=note, variant=getattr(a, "variant", None),
                                 allow_high_context=getattr(a, "allow_high_context", False))
@@ -4510,7 +4512,7 @@ def cmd_quick(a) -> int:
     if fork_self:
         if socket is not None:
             raise SystemExit("❌ --fork-self has no socket form: the fork is this conversation, and its job is what "
-                             "was just asked. Run oc.sh seat quick --fork-self [--forklift] --title \"‹what›\" in the "
+                              "was just asked. Run oc.sh seat quick --fork-self [--forklift] --title 'short words' in the "
                              "background (Bash run_in_background: true, timeout: 3600000): the call is its doorbell. "
                              "A Manager meeting this refusal has an old system prompt, started before the merge; "
                              "a fresh Manager Session has the new one. "
@@ -4529,7 +4531,7 @@ def cmd_quick(a) -> int:
                              "inherited unless --variant), and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
         if not (title or "").strip():
-            raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
+            raise SystemExit("❌ --fork-self needs --title 'short words' (one line, single-quoted, its own for each fork). "
                              "Nothing started.")
         row = checked_row(row, required=not forklift, where=(
             "`oc.sh seat quick --fork-self`, a Manager's fork (with the --forklift hint its row defaults to "
@@ -6232,7 +6234,7 @@ def parser() -> argparse.ArgumentParser:
     which.add_argument("--self", dest="fork_self", action="store_true", help="a Conductor forks itself where it "
                        "stands, from inside its own turn (no id: found from its own environment): ONE background call "
                        "(Bash run_in_background: true, timeout: 3600000) with --return \"[ap:‹output›]\" once per "
-                       "return and/or --note \"‹words›\" (plain words: the caller proof reads them from this call). The fork handles them as the Conductor and ends with its "
+                       "return and/or --note 'short words' (one line, single-quoted: the caller proof reads them from this call). The fork handles them as the Conductor and ends with its "
                        "account, which this call prints: the call is the doorbell. Exit 0 account printed · 2 still "
                        "running (re-arm: wait --fork ‹id› --max 3000) · 4 needs attention · 5 UNKNOWN · 6 quota · 8 no "
                        "usable host · 1 refused, Nothing started (contract [ap:CCKOJZ] §9.2)")

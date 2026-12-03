@@ -203,7 +203,7 @@ window.opcHelpContent = {
           {code: [
             '# 1 · you say it, in your own words:  "engage the phone paging work: is it done, and what is left?"',
             '# 2 · the Manager makes one call, in the background, and is back with you in seconds',
-            'oc.sh seat quick --fork-self --row CODE --title "Phone paging: done, and what is left"',
+            "oc.sh seat quick --fork-self --row CODE --title 'Phone paging: done, and what is left'",
             '# 3 · the fork checks its room, reads its routing reads, and finds the programs the topic belongs to',
             'oc.sh seat fork-reads --group routing',
             '# 4 · one look at each program: its state, its Conductor, its card, what was asked, and every move open now',
@@ -280,12 +280,13 @@ window.opcHelpContent = {
             ],
             run: [
               '# one call, in the Manager\'s background: the call itself is the doorbell',
-              'oc.sh seat quick --fork-self --row CODE --title "‹what›"',
+              "oc.sh seat quick --fork-self --row CODE --title '‹what›'",
               '# with the hint that you asked for a program:',
-              'oc.sh seat quick --fork-self --forklift --title "‹what›"',
+              "oc.sh seat quick --fork-self --forklift --title '‹what›'",
             ],
             fields: [
               ['Your six names', '"Engage …", "fork it", "forklift …", "fork boom", the Universal Engage tool and the Universal Program tool all mean this one call. `--forklift` is only a hint that you asked for a program: the fork reads its launch reads at once, and its row defaults to `FORKLIFT.seed_launch`. Without it, `--row` is required (a fork boom\'s is `MGR_TOOL.boom`).'],
+              ['Two named inline exceptions', "The Manager self-fork title and the Conductor self-fork note stay short, one line, and single-quoted: `--title 'Dan'\\''s $58'` shows the apostrophe escape. No file or heredoc form for those two: their caller proofs refuse if Bash changes the words. Desk-031 decided this under [ap:9CZAZP], ruling [ap:X0ML97], not Dan."],
               ['The prompt goes in', 'Nothing is written for it: no socket and no job text. Its job is what was asked just before the call, and `--title` names it. The script finds its own call in the Manager\'s conversation and sends the copy one fixed first message (`You are a FORK …`): the job, what it may turn into, its reads, and how to report.'],
               ['First, your room', 'Its first act is `context_status`. Too full to do the job properly, the choice is its own: (a) a quick, narrow version, saying what it left out; (b) a thorough prompt, in an Anchor Point in the session Dock, for a fresh top-level quick worker that takes its role, its report naming that worker\'s id and wait line; or (c), only when it is approaching 70%, back to the Manager at once, saying there is not enough room.'],
               ['Its reads', 'The call gathers two groups of reads as the fork starts and saves each as a file. *Routing*: 🚦 PARALLEL PROGRAMS, PROGRAM ENGAGEMENT and the two program views (`oc.sh view --running --records`, `oc.sh view --recent 30 --records`). *Launch*: posture, Manager and host health, the codebook, ⚡ QUICK PROGRAM\'s Manager part, the Project Maps index, the shape library, the seed-advice rules, the seat ladders and the launch doctrine. The fork reads routing before it routes and launch before it launches: `oc.sh seat fork-reads --group routing|launch|all` waits for them and lists the files.'],
@@ -369,7 +370,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# one call, in the background: the call itself is the doorbell',
-              'oc.sh seat quick --fork-self --forklift --row FORKLIFT.seed_launch --title "‹what›"',
+              "oc.sh seat quick --fork-self --forklift --row FORKLIFT.seed_launch --title '‹what›'",
               '# --forklift is only the hint: without it, any fork may still launch',
               '# to be woken by the quick program instead of by the launch, add:  --doorbell program',
             ],
@@ -406,7 +407,7 @@ window.opcHelpContent = {
             ],
             run: [
               '# the Manager, on "fork boom", in the background:',
-              'oc.sh seat quick --fork-self --row MGR_TOOL.boom --title "Boom · ‹what›"',
+              "oc.sh seat quick --fork-self --row MGR_TOOL.boom --title 'Boom · ‹what›'",
               '# inside the fork, one question for each program, in the background:',
               'oc.sh view "[ap:PROG]" -v --no-modal --hint-file - --wait 3000 --keep-under "[ap:RESULT]"',
             ],
@@ -1351,7 +1352,7 @@ window.opcHelpContent = {
           {code: [
             '# you:  "Engage the phone paging work and the archive timer. Is paging done? And fix the timer\'s missed run."',
             '# the Manager, in its background, and back with you at once:',
-            'oc.sh seat quick --fork-self --row CODE --title "Paging status and the archive timer"',
+            "oc.sh seat quick --fork-self --row CODE --title 'Paging status and the archive timer'",
             '🍴 Result · Paging status and the archive timer  [ap:R7K2QF]',
             '# the fork: its room first, then its routing reads, then one look at each program',
             'oc.sh seat fork-reads --group routing',
@@ -1681,7 +1682,7 @@ window.opcHelpContent = {
           {table: {
             columns: ['Command', 'What it does', 'Who runs it'],
             rows: [
-              ['`oc.sh seat quick --fork-self --row CODE --title "…"`', 'Starts a fork: one call, whatever you call it. The call is its bell.', 'The Manager'],
+              ["`oc.sh seat quick --fork-self --row CODE --title '…'`", 'Starts a fork: one call, whatever you call it. The call is its bell.', 'The Manager'],
               ['`oc.sh seat fork-reads --group routing|launch|all`', 'Waits for the fork\'s saved reads and lists them; exit 2 names what is missing.', 'A fork'],
               ['`oc.sh engage "[ap:PROG]" …`', 'One look at each program, with every move open now.', 'A fork; the Manager'],
               ['`oc.sh seat report --receipt "[ap:R]" …`', 'Saves a fork\'s report and its For the human page; refuses a report without `Programs:` lines.', 'A fork'],
@@ -5696,7 +5697,7 @@ window.opcHelpContent = {
               ['`context_status`', 'How full the caller is, and its own target. A tool, not a command.', 'Every agent'],
             ],
           }},
-          {note: '**Words never go inside a command\'s quotes.** Anything longer than a short phrase, or carrying $, a backtick or a quote, goes in by file: `--purpose-file F`, or `--purpose-file -` with a quoted heredoc (`<<\'EOF\'` … `EOF`). Short uncomplicated one-line argv values remain allowed. Every free-text flag has a `-file` twin: the file is read whole, `-` reads stdin, and the same limits and `none` sentinels apply (`--owed-file` is repeatable, one file per item). One stdin source per command: a second prose input uses its own file.'},
+          {note: "**Words never go inside a command's quotes.** Anything longer than a short phrase, or carrying $, a backtick or a quote, goes in by file: `--purpose-file F`, or `--purpose-file -` with a quoted heredoc (`<<'EOF'` … `EOF`). Short uncomplicated one-line argv values remain allowed. Exactly two named exceptions stay inline: the Manager self-fork title and the Conductor self-fork note, short and one line in single quotes (apostrophe: `'\\''`), never a file or heredoc. Their unchanged caller proofs refuse if Bash changes the words (Desk-031, [ap:X0ML97]). Every other prose flag has a file twin; repeated owed files each hold one item, with the same limits and none sentinels. One stdin source per command."},
           {code: [
             '# A holds Dan\'s words, written first; the Purpose comes on stdin, so it is the one stdin source',
             'oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --authority-file A --purpose-file - <<\'EOF\'',

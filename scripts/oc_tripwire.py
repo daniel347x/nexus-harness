@@ -1725,6 +1725,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f'Mode: {args.mode}. The watcher reloads its config at once; check with oc.sh tripwire status.')
         return 0
     if args.verb in ('resume', 'trip', 'watch') and os.getuid() != 0 and not os.access(cfg.state_dir, os.W_OK):
+        if args.verb == 'trip':
+            # The isolated root copy has no shared reader and stdin was consumed
+            # already. Pass the loaded text as one argv value, never through a shell.
+            root_args = ['--config', cfg.path, 'trip', '--reason=' + args.reason]
+            if args.path is not None:
+                root_args.append('--path=' + args.path)
+            if args.source is not None:
+                root_args.append('--source=' + args.source)
+            return as_root(root_args)
         return as_root(argv)
     if args.verb == 'resume':
         return resume(cfg, kill_culprits=args.kill_culprits, force=args.force)

@@ -1912,12 +1912,15 @@ intact. This releases the count rather than closing a possibly still-running sta
 refuses that close); ordinary seats, base forks and follow-ups retain their existing behavior.
 
 **A Claude Conductor forks itself (`oc_seat fork --self`).** `fork --self --return "[ap:…]" [--return …]
-[--note TEXT] [--max 3000] [--variant V] [--allow-high-context]`, one background call by a program's live bound
+[--note 'short words'] [--max 3000] [--variant V] [--allow-high-context]`, one background call by a program's live bound
 Conductor (contract [ap:CCKOJZ] §9.2-§9.6), forks its whole conversation where it stands into a worker that handles
 the returns (or the note) as the Conductor and ends with its account; the call prints `🍴 CONDUCTOR FORK …`, a
 `⚠️ beside:` line per other live fork of that base (one at a time is doctrine, not a refusal), and at the end
 `── account ──`, the fork's last message, the HIT/MISS line and its final context (exit 0 · 2 still running, re-arm
 `wait --fork ‹id› --max 3000` · 4 no account · 5 unknown · 6 quota · 8 no usable host · 1 refused, Nothing started).
+This note and the Manager self-fork title are the two named inline-only exceptions (Desk-031, [ap:X0ML97]).
+Keep them short and one line, single-quoted; an apostrophe is `'\''`. No file or heredoc form: the unchanged
+proof refuses when Bash expansion changes the words.
 It shares the Manager door's parts (`manager_fork_call` keyed on `fork --self` and the exact `--return`/`--note`
 words, `check_fork_room`: past 65% "hand off: your successor forks with a fresh window", the one-call-one-fork check
 in the start lock, `fork_self_binding`); the host's `fork_base` admits a `conductor` base on the same binding proof,

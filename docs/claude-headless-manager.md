@@ -603,7 +603,7 @@ conversation so far — its reading this turn included — the Manager forks its
 and so do "run", "kick off", "launch" or "start" a program:
 
 ```sh
-bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"
+bash "$C/scripts/oc.sh" seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] [--model anthropic/M] [--login parent|default|LABEL] --row CODE --title '‹what›'
 ```
 
 Nothing else goes in: no job text, no socket, no id. The fork is the conversation, so its job is what

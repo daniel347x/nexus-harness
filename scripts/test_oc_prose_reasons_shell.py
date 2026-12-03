@@ -267,3 +267,34 @@ def test_the_launcher_keeps_dans_words_in_the_trip_record(tmp_path):
         assert record["reason"] == «WORDS», record
         """, tmp_path)
     run_prose_command(tmp_path, f"tripwire --config {shlex.quote(str(config))} trip --reason-file -", setup)
+
+
+def test_tripwire_root_handoff_passes_loaded_stdin_to_the_isolated_parser(tmp_path):
+    state = tmp_path / "state"
+    (state / "trips").mkdir(parents=True)
+    config = tmp_path / "sentinels.toml"
+    config.write_text(f'mode = "observe"\nstate_dir = {json.dumps(str(state))}\n', encoding="utf-8")
+    setup = setup_text("""
+        import builtins, json
+        cli.os.getuid = lambda: 1000
+        cli.os.access = lambda *args: False
+        forwarded = []
+        cli.as_root = lambda argv: forwarded.append(argv) or 0
+        assert cli.main(arguments) == 0
+        assert len(forwarded) == 1
+        assert "--reason=" + «WORDS» in forwarded[0]
+        assert "--reason-file" not in forwarded[0]
+        # Model the root copy's -I import isolation without executing sudo.
+        original_import = builtins.__import__
+        def isolated(name, *args, **kwargs):
+            if name == "oc_common":
+                raise ImportError("isolated root copy")
+            return original_import(name, *args, **kwargs)
+        builtins.__import__ = isolated
+        cli.os.getuid = lambda: 0
+        assert cli.main(forwarded[0]) == 0
+        records = list((Path(«ROOT») / "state" / "trips").glob("*.json"))
+        assert len(records) == 1
+        assert json.loads(records[0].read_text(encoding="utf-8"))["reason"] == «WORDS»
+        """, tmp_path)
+    run_prose_command(tmp_path, f"tripwire --config {shlex.quote(str(config))} trip --reason-file -", setup)

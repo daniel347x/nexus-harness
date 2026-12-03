@@ -75,6 +75,44 @@ def test_self_fork_proofs_match_only_the_inline_note_words():
     assert not door.matches(words('bash x/oc_seat.sh fork --self --note-file /tmp/note.txt'))
 
 
+@pytest.mark.parametrize("kind", ["title", "note"])
+@pytest.mark.parametrize("quotes", ["double", "single"])
+def test_real_bash_quotes_preserve_or_refuse_the_same_caller_proof(tmp_path, kind, quotes):
+    """Desk-031: expansion refuses at the existing proof; literal single quotes admit."""
+    from test_oc_seat_manager_fork import one_call_manager, proof, write
+
+    original = "Dan's $58"
+    value = '"' + original + '"' if quotes == "double" else "'" + original.replace("'", "'\\''") + "'"
+    tail = f"quick --fork-self --title {value}" if kind == "title" else f"fork --self --note {value}"
+    command = "oc.sh seat " + tail
+    # Only capture Bash's argv. No fork, host request or agent session is started.
+    capture = 'function oc.sh() { printf "%s\\0" "$@"; }\n' + command
+    shell = subprocess.run(["bash", "-c", capture], capture_output=True, timeout=10, check=True)
+    argv = shell.stdout.decode().split("\0")[:-1]
+    args = oc_seat.parser().parse_args(argv[1:])
+    received = args.title if kind == "title" else args.note
+    assert received == (original if quotes == "single" else "Dan's 8")
+    path = write(tmp_path / "caller.jsonl", one_call_manager((command, "toolu_quotes")))
+    door = None if kind == "title" else oc_seat.conductor_fork_door([], received)
+    if quotes == "single":
+        assert proof(path, received if kind == "title" else "", door=door) == (
+            "call-entry-1", "toolu_quotes", True)
+    else:
+        with pytest.raises(SystemExit, match="Nothing started"):
+            proof(path, received if kind == "title" else "", door=door)
+
+
+def test_claude_prompt_files_keep_existing_outer_whitespace(tmp_path, monkeypatch):
+    source = tmp_path / "prompt.md"
+    original = "  " + WORDS + "\n\n  "
+    source.write_text(original, encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(oc_claude, "follow_up", lambda sid, text, **kwargs:
+                        seen.append(text) or {"execution_id": sid})
+    assert oc_claude.main(["follow-up", "cc-fixture", "--prompt-file", str(source), "--no-wait"]) == 0
+    assert seen == [original]
+
+
 def test_relay_then_and_ordered_reasons_take_files_in_order(tmp_path):
     source = words_file(tmp_path)
     parser = oc_relay.parser()
@@ -108,11 +146,11 @@ def test_claude_prompt_note_and_system_prompt_pairs(monkeypatch, tmp_path):
         "execution_id": "cc-x", "message_uuid": "m", "acknowledged": True})
     assert oc_claude.main(["start", "--role", "worker", "--cwd", str(tmp_path), "--prompt-file", str(source),
                            "--system-prompt-file", str(source), "--no-wait"]) == 0
-    assert seen["prompt"] == WORDS and seen["system_prompt"] == WORDS
+    assert seen["prompt"] == WORDS + "\n" and seen["system_prompt"] == WORDS + "\n"
     monkeypatch.setattr(oc_claude, "follow_up", lambda eid, prompt, **kw: seen.update(prompt=prompt) or {
         "execution_id": eid, "message_uuid": "m", "acknowledged": True})
     assert oc_claude.main(["follow-up", "cc-x", "--prompt-file", str(source), "--no-wait"]) == 0
-    assert seen["prompt"] == WORDS
+    assert seen["prompt"] == WORDS + "\n"
     monkeypatch.setattr(oc_claude, "cancel", lambda eid, note, **kw: seen.update(note=note) or {})
     assert oc_claude.main(["cancel", "cc-x", "--note-file", str(source)]) == 0
     assert seen["note"] == WORDS
@@ -188,7 +226,7 @@ def test_the_launcher_keeps_dans_words_in_a_seat_cancel_note(tmp_path):
 
 
 def test_the_launcher_keeps_dans_words_in_the_report_title_and_files(tmp_path):
-    (tmp_path / "human.txt").write_text(WORDS + "\n", encoding="utf-8")
+    (tmp_path / "human.txt").write_text("  " + WORDS + "  \n", encoding="utf-8")
     report = (f"ROUTE: PROCEED\n{WORDS}\n\nPrograms:\n- none · the fork did it itself\n\n"
               "For the human →\n\nDone.\n")
     (tmp_path / "report.txt").write_text(report, encoding="utf-8")
@@ -211,7 +249,7 @@ def test_the_launcher_keeps_dans_words_in_the_report_title_and_files(tmp_path):
         assert cli.main() == 0, "report exited non-zero"
         capture = next(params for verb, params in calls if verb == "point.capture")
         assert capture["name"] == "🗣️ For the human · " + «WORDS», capture
-        assert capture["content"].startswith(«WORDS»), capture
+        assert capture["content"].startswith("  " + «WORDS» + "  "), capture
         appended = next(params for verb, params in calls if verb == "append_note")
         assert «WORDS» in appended["text"], appended
         """, tmp_path)
@@ -256,7 +294,7 @@ def test_the_launcher_keeps_dans_words_in_a_claude_follow_up(tmp_path):
         cli.connect = lambda *args, **kwargs: host
         cli.load_settings = lambda *args, **kwargs: T.S()
         assert cli.main() == 0, "follow-up exited non-zero"
-        assert host.sent == [«WORDS»], host.sent
+        assert host.sent == [«WORDS» + chr(10)], host.sent
         """, tmp_path)
     run_prose_command(tmp_path, "claude follow-up cc-00000000-0000-0000-0000-000000000001 "
                                 "--prompt-file - --no-wait", setup)

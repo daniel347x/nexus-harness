@@ -23,6 +23,7 @@ if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done
   echo "  (freeze also answers as: unfreeze, frozen, pin, unpin, release)"
   echo "free text: use --X-file PATH, or --X-file - with a quoted heredoc; short uncomplicated argv values remain valid"
+  echo "exceptions: self-fork title and note stay short, one line and single-quoted; caller proofs are unchanged"
   exit 2
 fi
 

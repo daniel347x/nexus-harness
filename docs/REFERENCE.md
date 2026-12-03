@@ -44,12 +44,17 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - **Words never go inside a command's quotes:** anything longer than a short phrase, or carrying `$`, a backtick or a
-  quote, goes in by file or a quoted heredoc. Short uncomplicated one-line argv values remain allowed. Every free-text
+  quote, goes in by file or a quoted heredoc. Short uncomplicated one-line argv values remain allowed. Every other free-text
   flag has a `-file` twin (`--purpose`/`--purpose-file`, `--reason`/`--reason-file`, `--note`/`--note-file`, …): the file is
   read whole as UTF-8, `-` reads stdin, and the same limits and `none` sentinels apply. `--owed-file` is repeatable, one
   file per item (never lines split from one file). One stdin source per command: a second prose input uses its own file.
   Existing file-only inputs keep their names (`oc.sh ask --file`, `oc.sh steer --file`, `oc.sh inbox_agent reply|rule --file`,
   `oc.sh seal --account`, `oc.sh html --brief-file`, `oc.sh claude --prompt-file`, `oc.sh view --hint-file`).
+  Exactly two named exceptions stay inline: the Manager self-fork's `seat quick --fork-self --title` and the
+  Conductor's `seat fork --self --note`. Keep them short and one line, in single quotes; write an apostrophe as
+  `'\''`, for example `--title 'Dan'\''s $58'`. They have no file or heredoc form: the unchanged caller proofs
+  compare the literal shell words with received argv and refuse if Bash expanded them. This is Desk-031's
+  decision under [ap:9CZAZP], ruling [ap:X0ML97], not Dan's direct ruling.
 
   ```bash
   # A holds Dan's words, written first; the Purpose comes on stdin, so it is the one stdin source
@@ -1001,9 +1006,9 @@ A Manager on **any OpenCode model**, or on Claude Code, forks its own conversati
 this call: he never picks a tool.
 
 ```bash
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title "fix X"
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --fork-self --row IMPL.repair --title 'fix X'
 # A sub-session's stamp goes before quick; --forklift is a hint that Dan asked for a program:
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat --session 227-a quick --fork-self --forklift --title "build X"
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat --session 227-a quick --fork-self --forklift --title 'build X'
 ```
 
 Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
