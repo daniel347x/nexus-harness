@@ -220,7 +220,7 @@ def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path, monke
     assert len(notice) <= oc_steer.INBOX_CAP and notice.endswith("oc.sh desk settled --since 24h")
     kept, line = notice.split(f"…\n✂️ Cut at {oc_steer.INBOX_CAP:,} characters: ")
     cut = line.split(". Each reads whole in oc.sh desk history --json\nWhole cards: oc.sh desk cards --open")[0]
-    whole = [row.split(" · ")[1] for row in kept.split("\n") if row.startswith("· ") and row.endswith("accepts).")]
+    whole = [row[2:].split(" · ")[0] for row in kept.split("\n") if row.startswith("· ") and row.endswith("accepts).")]
     ids = [c["id"] for c in cards]
     assert whole and whole == ids[:len(whole)] and cut.split(", ") == ids[len(whole):]
     monkeypatch.setattr(oc_steer, "INBOX_CAP", 3000)   # the one number, read from oc_steer, never a copy
