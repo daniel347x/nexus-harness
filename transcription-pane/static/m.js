@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes chip choices and read-only Shows under the latest press while existing paging and renewal stay in the shell. The chat status row discloses clipped text without changing notice timing. Send witnesses actual transport invocation for local non-sends and exposes the existing checked release beside Send through the shared explanatory popup. Running is a lazy full-height view of the shared desktop strip with a separate desktop-inventory frame; opening it changes no Manager or draft.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes choices under the latest press. Final user Desk messages use the shared compact ruling links without changing source Copy or Manager input. Chat status discloses clipping; Send keeps its transport witness and checked release. Running is a lazy view of the shared desktop strip with a separate inventory frame and changes no Manager or draft.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -2492,7 +2492,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
         // OpenCode's labelled meta rows (an unknown part, a malformed tool) stay plain text, as on the desktop.
-        if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,!(chat.reader.backend === 'opencode' && event.isMeta === true));
+        if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,!(chat.reader.backend === 'opencode' && event.isMeta === true),{desk:event.kind === 'user' && event.isMeta !== true});
         row.text=event.text; row.partial=!!event.partial;
         placeReadEnd(row);  // the room goes back after a re-render replaced the prose
       }

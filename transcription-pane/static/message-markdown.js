@@ -92,21 +92,130 @@
       if (board) code.parentNode.replaceWith(board);
     }
   }
+  const deskStyled = new WeakSet();
+  let deskHistory = null;
+  // @beacon[
+  //   id=opc-conversation@deskMessageEntries,
+  //   slice_labels=opc-conversation,opc-pane,
+  //   kind=ast,
+  //   comment=Reads one compact identity per Desk stamp from the complete message source, using the record parser's numeric id suffix grammar; recognizes older Desk-only batch notices too, never an Inbox message or incidental DR reference. New messages carry Title Program Outcome and State headers; old messages obtain those labels from the existing Desk history read. No stored text or model input changes.,
+  // ]
+  function deskMessageEntries(source) {
+    if (typeof source !== 'string') return [];
+    const entries = [], seen = new Set();
+    const add = (id, body, fallback = {}) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const field = name => new RegExp('^' + name + ': ([^\\r\\n]*)', 'm').exec(body)?.[1]?.trim() || '';
+      entries.push({id, title:field('Title'), program:field('Program'), outcome:field('Outcome') || fallback.outcome || '',
+        state:field('State') || fallback.state || '', legacy:!field('Title')});
+    };
+    const stamps = /\[desk:(DR-\d{8}-\d+)\]([\s\S]*?)(?:\[\/desk:\1\]|(?=\[desk:DR-\d{8}-\d+\])|$)/g;
+    for (const match of source.matchAll(stamps)) {
+      const outcome = /Passed up to the Manager/.test(match[2]) ? 'to-manager' :
+        /Decided by the Desk/.test(match[2]) ? 'decided' : /Going ahead/.test(match[2]) ? 'going-ahead' : '';
+      add(match[1], match[2], {outcome});
+    }
+    // Before stamped batch notices, these rows had only an id, program and question.
+    // Match their own sender / batch envelope, not DR ids quoted by Dan or an Inbox urgent copy.
+    if (!entries.length && /^\s*Desk-\d+ writes:/.test(source) && /🃏 From Desk-\d+, batch B\d+/.test(source)) {
+      let outcome = '';
+      for (const line of source.split('\n')) {
+        if (/^For Dan to decide/.test(line)) outcome = 'to-dan';
+        if (/^Done by the Desk; Dan should see/.test(line)) outcome = '';
+        const row = /^· (DR-\d{8}-\d+) · (\[ap:[A-Za-z0-9]+\]|none)\s/.exec(line);
+        if (row) add(row[1], '', {outcome, state:outcome === 'to-dan' ? 'active' : ''});
+      }
+    }
+    return entries;
+  }
+  function readDeskLabels(win) {
+    if (!deskHistory && typeof win.fetch === 'function') {
+      deskHistory = win.fetch('/api/desk/history?since=all', {headers:{Accept:'application/json'}})
+        .then(response => response.ok ? response.json() : null)
+        .then(data => data?.ok === true && Array.isArray(data.rulings) ? new Map(data.rulings.map(r => [r.id,r])) : null)
+        .catch(() => null);
+    }
+    return deskHistory || Promise.resolve(null);
+  }
+  // @beacon[
+  //   id=opc-conversation@renderDeskMessage,
+  //   slice_labels=opc-conversation,opc-pane,
+  //   kind=ast,
+  //   comment=The display-only Desk message painter for desktop conversation rows and phone Chat: readable sender then one selectable compact line per ruling with information or a true active to-dan hand, title, program and a one-tap View link. Older messages get labels and to-dan cards get current state from one shared history read, so an answered card is information. Source Copy and Manager input remain exact. Delayed labels wait while selected.,
+  // ]
+  function renderDeskMessage(node, source, entries) {
+    const doc = node.ownerDocument, win = doc.defaultView || globalThis;
+    const el = (tag, cls, text) => {const n = doc.createElement(tag); n.className = cls; if (text) n.textContent = text; return n;};
+    if (!deskStyled.has(doc)) {
+      const style = el('style', '');
+      style.textContent = `
+.opc-desk-sender{font-size:.85em;opacity:.8;margin-bottom:.3em;white-space:normal}
+.opc-desk-entry{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:baseline;gap:.45em;min-width:0;line-height:1.6}
+.opc-desk-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.opc-desk-program{font-size:.8em;white-space:nowrap}
+.opc-desk-view{font:inherit;white-space:nowrap;text-decoration:underline;cursor:pointer}
+.opc-desk-cut{font-size:.85em;white-space:normal;margin-top:.4em}`;
+      (doc.head || doc.documentElement).append(style); deskStyled.add(doc);
+    }
+    const sender = /\bDesk-\d+\b/.exec(source)?.[0] || 'The Desk', batch = /\bbatch (B\d+)\b/.exec(source)?.[1];
+    const parts = [el('div','opc-desk-sender',sender + (batch ? ' · batch ' + batch : '') + ' · not Dan')], rows = [];
+    for (const entry of entries) {
+      const line = el('div','opc-desk-entry'), mark = el('span','opc-desk-nature'), title = el('span','opc-desk-title'),
+        program = el('span','opc-desk-program'), link = el('a','opc-desk-view','View ↗');
+      line.dataset.ruling = entry.id; link.href = '/glimpse.html?handle=' + encodeURIComponent(entry.id);
+      link.setAttribute('aria-label','Open ' + entry.id + ' in View');
+      link.addEventListener('click',event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+        if (doc.getSelection?.()?.isCollapsed === false) {event.preventDefault(); return;}
+        const links = win.opcHandleLinks;
+        if (links?.openInView) {event.preventDefault(); event.stopPropagation(); links.openInView(entry.id,{node:link.firstChild});}
+        else if (typeof win.opcOpenInView === 'function') {event.preventDefault(); event.stopPropagation(); win.opcOpenInView(entry.id,{node:link});}
+      });
+      const label = record => {
+        const outcome = record?.outcome || entry.outcome, state = record?.state || entry.state;
+        const hand = outcome === 'to-dan' && state === 'active';
+        mark.textContent = hand ? '✋' : 'ℹ️';
+        mark.title = hand ? 'For Dan to decide' : 'Information from the Desk';
+        title.textContent = record?.title || entry.title || entry.id; title.title = title.textContent;
+        program.textContent = record?.item?.program || entry.program || 'no program';
+        link.title = 'Open ' + entry.id + ' · ' + title.textContent + ' in View';
+      };
+      label(null); line.append(mark,title,program,link); parts.push(line); rows.push({entry,label});
+    }
+    for (const line of source.split('\n').filter(line => /✂️|^Cut at [\d,]+ characters/.test(line))) parts.push(el('div','opc-desk-cut',line));
+    node.replaceChildren(...parts);
+    if (entries.some(entry => entry.legacy || entry.outcome === 'to-dan')) void readDeskLabels(win).then(records => {
+      if (!records) return;
+      const update = () => {
+        if (node._messageSource !== source || node.dataset.rendering !== 'desk') {doc.removeEventListener('selectionchange',update); return;}
+        const selection = doc.getSelection?.();
+        if (selection && !selection.isCollapsed && (node.contains(selection.anchorNode) || node.contains(selection.focusNode))) {
+          doc.addEventListener('selectionchange',update); return;
+        }
+        doc.removeEventListener('selectionchange',update);
+        for (const {entry,label} of rows) if (entry.legacy || entry.outcome === 'to-dan') label(records.get(entry.id));
+      };
+      update();
+    });
+  }
   // @beacon[
   //   id=opc-pane@renderMessageMarkdown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Renders final prose and notes through local GFM with escaped HTML sanitized links and game boards; note displays hide only their reserved checksum header while retaining the exact source for identity and copying.,
+  //   comment=Renders final prose and notes through local GFM with escaped HTML sanitized links and game boards; the conversation-only desk option paints stamped Desk rulings as compact View links, retaining exact source and Copy. Note displays hide only their reserved checksum header while retaining the exact source for identity and copying.,
   // ]
   function render(node, source, markdown, options = {}) {
     const available = globalThis.marked?.Marked && globalThis.DOMPurify?.isSupported;
-    const mode = markdown && available ? 'markdown' : 'text', breaks = options?.breaks === true;
+    const desk = options?.desk === true ? deskMessageEntries(source) : [];
+    const mode = desk.length ? 'desk' : markdown && available ? 'markdown' : 'text', breaks = options?.breaks === true;
     if (node._messageSource === source && node.dataset.rendering === mode && !!node._messageBreaks === breaks) return;
     node._messageBreaks = breaks;
     // This one reserved note envelope is metadata, not source HTML to render.
     // Keep the original source for cache identity and the caller's exact Copy.
     const visible = breaks ? String(source ?? '').replace(/^<!-- app-note-parts:v1 sha256=[a-f0-9]{64} -->\n/, '') : source;
-    if (mode === 'markdown') {
+    if (mode === 'desk') renderDeskMessage(node,source,desk);
+    else if (mode === 'markdown') {
       try {
         const make = lineBreaks => new marked.Marked({gfm:true, breaks:lineBreaks, async:false, renderer:{
           // Never let source HTML become markup, even before sanitization.
@@ -144,5 +253,5 @@
     node.title = markdown && !available ? 'Markdown unavailable; complete source text shown.' : '';
     node._messageSource = source;
   }
-  globalThis.opcMessageMarkdown = Object.freeze({render});
+  globalThis.opcMessageMarkdown = Object.freeze({render,deskMessageEntries});
 })();

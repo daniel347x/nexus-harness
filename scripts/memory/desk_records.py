@@ -258,32 +258,299 @@ OPENINGS = {
     "settled": "A proxy ruling for Dan, by the Desk. Not Dan. Level 5.",
     "going-ahead": "Going ahead, provisional: a proxy ruling for Dan, by the Desk. Not Dan. Level 5.",
     "decided": "Decided by the Desk, acting as the Manager. Not Dan. Level 5.",
+    "to-dan": "A card for Dan: the question waits on him. Not Dan. Level 5.",
+    "parked": "Parked by the Desk: nothing was sent. Not Dan. Level 5.",
     "returned": "Returned by the Desk (not Dan):",
     "to-manager": "Passed up to the Manager by the Desk, at its discretion. Not Dan. Level 5.",
 }
+LEVELS = {1: "Dan's own words", 2: "the Manager's Anchor Points", 3: "program records",
+          4: "claims", 5: "Desk rulings", 6: "Dan's Anchor Docks"}
+STATE_LABELS = {"answered": "Answered", "confirmed": "Confirmed", "overruled": "Overruled", "wiped": "Wiped"}
+
+
+def desk_mark(ruling) -> str:
+    """✋ only on the card that is Dan's to decide now; every decided, settled or done ruling is information."""
+    return "✋" if ruling.get("outcome") == "to-dan" and ruling.get("state") == "active" else "ℹ️"
+
+
+def _one_line(value, fallback="none") -> str:
+    """One identity header's value with newlines flattened; never Python None."""
+    text = " ".join(str(value).split()) if value is not None else ""
+    return text or fallback
+
+
+def _yes(value) -> str:
+    """A gate answer as the card shows it; anything but a real boolean is not stated."""
+    return "yes" if value is True else "no" if value is False else "not stated"
+
+
+def _when(value):
+    """A stored time as the card's Eastern clock text, or None when the record has none."""
+    if value in (None, ""):
+        return None
+    try:
+        return date_text(value)
+    except (TypeError, ValueError, OSError):
+        return " ".join(str(value).split()) or None
+
+
+def _level_of(entry):
+    """The level of one rests_on entry: its effective level first, then its source, as the View card reads it."""
+    entry = entry if isinstance(entry, dict) else {}
+    for key in ("effective_level", "level"):
+        if type(entry.get(key)) is int:
+            return entry[key]
+    return None
+
+
+def level_summary(ruling) -> dict:
+    """What a ruling rests on, by level, from its record alone: each rests_on entry at its effective level (a source
+    that climbed to Dan's words counts as L1), a level-less one as a fact; with no rests_on, its load-bearing quoted
+    notes. kind is dan (some L1), lower (quoted words, none at L1), facts (level-less entries only) or none."""
+    rests = [r for r in (ruling.get("rests_on") or []) if isinstance(r, dict)]
+    notes = [n for n in (ruling.get("notes") or [])
+             if isinstance(n, dict) and n.get("basis") == "quoted" and n.get("load_bearing")
+             and type(n.get("level")) is int]
+    sources = [_level_of(r) for r in rests] if rests else [n["level"] for n in notes]
+    levels, facts, quoted, top = {}, 0, 0, None
+    for level in sources:
+        if level is None:
+            facts += 1
+            continue
+        levels[level] = levels.get(level, 0) + 1
+        quoted += 1
+        top = level if top is None or level < top else top
+    kind = "dan" if top == 1 else "lower" if quoted else "facts" if facts else "none"
+    return {"levels": levels, "facts": facts, "quoted": quoted, "kind": kind, "top": top}
+
+
+def rests_text(ruling) -> str:
+    """The card's 'rests on' line: each level with its count, facts without a level, and none of Dan's own words."""
+    summary = level_summary(ruling)
+    if summary["kind"] == "none":
+        return "nothing recorded"
+    bits = [f"L{level} {LEVELS.get(level, 'level ' + str(level))} ×{count}"
+            for level, count in sorted(summary["levels"].items())]
+    if summary["facts"]:
+        bits.append(f"fact ×{summary['facts']}")
+    text = " · ".join(bits)
+    if summary["kind"] != "dan" and summary["quoted"]:
+        text += " · none of Dan's own words"
+    return text
+
+
+def bar_text(ruling) -> str:
+    """The card's bar line, and whether the ruling met it; no bar_met on the record makes no claim."""
+    bar = ruling.get("bar")
+    if not isinstance(bar, list) or not bar:
+        return "none set"
+    text = "L" + "+L".join(str(value) for value in bar)
+    if ruling.get("bar_met") is True:
+        return text + " · met ✓"
+    if ruling.get("bar_met") is False:
+        return text + " · not met"
+    return text
+
+
+def _evidence_rows(ruling) -> list[dict]:
+    """Each grill note with the rests_on entry it names (the same ref, or the ref it climbed from; a fact's pointer),
+    then every rests_on entry no note names, so none is lost — the View card's own order."""
+    rests = [r for r in (ruling.get("rests_on") or []) if isinstance(r, dict)]
+    used, rows = set(), []
+    for note in ruling.get("notes") or []:
+        if not isinstance(note, dict):
+            continue
+        match = None
+        if note.get("basis") == "quoted" and note.get("load_bearing"):
+            match = next((k for k, r in enumerate(rests) if k not in used and r.get("ref")
+                          and (r.get("ref") == note.get("ref") or r.get("climbs_to") == note.get("ref"))), None)
+        elif note.get("basis") == "fact" and note.get("load_bearing") and note.get("pointer"):
+            match = next((k for k, r in enumerate(rests) if k not in used
+                          and r.get("ref") == "fact:" + str(note["pointer"])), None)
+        if match is not None:
+            used.add(match)
+        level = note["level"] if note.get("basis") == "quoted" and type(note.get("level")) is int else None
+        rows.append({"note": note, "rests": rests[match] if match is not None else None, "level": level})
+    for k, entry in enumerate(rests):
+        if k not in used:
+            rows.append({"note": None, "rests": entry, "level": _level_of(entry)})
+    return rows
+
+
+def _note_lines(row, number) -> list[str]:
+    """One grill note whole, as the card's fold shows it: basis, level (and where it climbed from), load-bearing,
+    verified, currency, question, answer, the quotation or the pointer, and its date text and ref."""
+    note, rests, level = row["note"], row["rests"] or {}, row["level"]
+    if note is None:
+        label = f"L{level} {LEVELS.get(level, 'level ' + str(level))}" if level is not None else "fact"
+        bits = [label] + (["✓ verified"] if rests.get("verified") is True else []) + (
+            ["not current"] if rests.get("current") is False else [])
+        if rests.get("said_at"):
+            bits.append("said " + str(_when(rests["said_at"])))
+        return [f"{number}. " + " · ".join(bits + ["ref " + str(rests.get("ref") or "unstated")])]
+    labels = [str(note.get("basis") or "note")]
+    if note.get("basis") == "quoted" and level is not None:
+        badge = f"L{level} {LEVELS.get(level, 'level ' + str(level))}"
+        source = rests["level"] if type(rests.get("level")) is int else None
+        if source is not None and source != level:
+            badge = f"L{source} → L{level} {LEVELS.get(level, '')}".rstrip()
+        labels.append(badge)
+    if note.get("load_bearing"):
+        labels.append("load-bearing")
+    if rests.get("verified") is True:
+        labels.append("✓ verified")
+    if rests.get("current") is False:
+        labels.append("not current")
+    if rests.get("said_at") and note.get("basis") != "fact":
+        labels.append("said " + str(_when(rests["said_at"])))
+    lines = [f"{number}. " + " · ".join(labels)]
+    if note.get("q"):
+        lines.append("   Q: " + str(note["q"]))
+    if note.get("a"):
+        lines.append("   A: " + str(note["a"]))
+    if note.get("quote"):
+        lines.append("   “" + str(note["quote"]) + "”")
+    where = []
+    if note.get("basis") == "fact" and note.get("pointer"):
+        where.append("pointer " + str(note["pointer"]))
+        if note.get("checked_at"):
+            where.append("read " + str(note["checked_at"]))
+    elif note.get("date_text"):
+        where.append(str(note["date_text"]))
+    if note.get("ref"):
+        where.append("ref " + str(note["ref"]))
+    if where:
+        lines.append("   " + " · ".join(where))
+    return lines
+
+
+# @beacon[
+#   id=opc-memory@render_ruling_record,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=ONE text renderer of a Desk ruling record for the Manager: every field Dan's View card shows (title program outcome state id ruled asked sent times question ruling recommendation L5 rests on by level bar waiting gate fate grill notes) in stable one-line Title Program Outcome State headers, wrapped whole in its matching [desk:DR-...] stamps; with room, cut only at a named line and never silently.,
+# ]
+def render_ruling_record(ruling, *, room=None):
+    """The shared ruling text for a pass-up and for every ruling in the run's notice: the whole record in its own
+    stamps. ``room`` asks it to fit that many characters; over it the record is cut at a line boundary and one named
+    cut line says so (None when not even its identity headers and that line fit)."""
+    rid = str(ruling.get("id") or "DR-unknown")
+    item = ruling.get("item") if isinstance(ruling.get("item"), dict) else {}
+    outcome, state = ruling.get("outcome"), ruling.get("state")
+    written = ruling.get("written") if isinstance(ruling.get("written"), dict) else {}
+    sent = ruling.get("sent") if isinstance(ruling.get("sent"), dict) else {}
+    lines = [f"[desk:{rid}] {desk_mark(ruling)} {OPENINGS.get(outcome, OPENINGS['settled'])}"]
+    lines.append(f"Title: {_one_line(ruling.get('title') or ruling.get('question') or rid, '(no title)')}")
+    lines.append(f"Program: {_one_line(item.get('program'), 'none')}")
+    lines.append(f"Outcome: {_one_line(outcome, 'none')}")
+    lines.append(f"State: {_one_line(state, 'none')}")
+    lines.append(f"ID: {rid}")
+    lines.append("L5 · a proxy ruling · Not Dan")
+    if item.get("from"):
+        lines.append(f"From: {_one_line(item.get('from'))}")
+    ruled = [f"Ruled: {_when(written.get('at')) or 'not recorded'}"]
+    ruled += [str(written[key]) for key in ("desk", "run") if written.get(key)]
+    lines.append(" · ".join(ruled))
+    asked = [f"Asked: {_when(item.get('asked_at')) or 'not recorded'}"]
+    if item.get("ref"):
+        asked.append("item " + str(item["ref"]))
+    lines.append(" · ".join(asked))
+    if sent.get("state") in (None, "none"):
+        lines.append("Sent: " + ("not sent, a card for Dan" if outcome == "to-dan" else "not sent"))
+    else:
+        at = _when(sent.get("at"))
+        lines.append("Sent: " + (at + " " if at else "") + f"({sent['state']})"
+                     + (" → " + str(sent["to"]) if sent.get("to") else ""))
+    lines.append("Question: " + (str(ruling["question"]).strip() if ruling.get("question") else "not stated"))
+    lines.append("Ruling:\n" + (str(ruling["ruling"]).strip() if ruling.get("ruling") else "(no ruling text)"))
+    lines.append("Recommended: " + (str(ruling["recommend"]).strip() if ruling.get("recommend") else "none given"))
+    lines.append("Rests on: " + rests_text(ruling))
+    lines.append("Bar: " + bar_text(ruling))
+    waiting = ruling.get("waiting") if isinstance(ruling.get("waiting"), dict) else {}
+    lines.append("Waiting: " + (str(waiting["what"]) if waiting.get("what") else "nothing stated")
+                 + (" (critical)" if waiting.get("critical") else ""))
+    gate = ruling.get("gate1") if isinstance(ruling.get("gate1"), dict) else None
+    if gate:
+        lines.append("Gate: hard to reverse " + _yes(gate.get("hard_to_reverse"))
+                     + " · surprising without context " + _yes(gate.get("surprising_without_context"))
+                     + " · a real trade-off " + _yes(gate.get("real_tradeoff"))
+                     + (" — " + str(gate["why"]) if gate.get("why") else ""))
+    fate = ruling.get("fate") if isinstance(ruling.get("fate"), dict) else {}
+    if state in STATE_LABELS:
+        bits = ["Fate: " + STATE_LABELS[state]]
+        mark = fate.get("wiped" if state == "wiped" else state + "_by")
+        if mark:
+            bits.append(_when(mark) or " ".join(str(mark).split()))
+        if fate.get("note"):
+            bits.append(str(fate["note"]))
+        lines.append(" · ".join(bits))
+    else:
+        lines.append("Fate: none yet")
+    rows = _evidence_rows(ruling)
+    if outcome == "going-ahead":
+        lines.append("Dan has been asked whether this still holds; if he says otherwise you will hear.")
+    if outcome == "to-manager":
+        lines.append("Dan sees this either way, even if you act on it.")
+        lines.append(f"When done: oc.sh desk close {rid} --note-file F")
+    if rows:
+        lines.append(f"Grill notes ({len(rows)}):")
+        for number, row in enumerate(rows, 1):
+            lines.extend(_note_lines(row, number))
+    else:
+        lines.append("Grill notes: none")
+    close = f"[/desk:{rid}]"
+    whole = "\n".join([*lines, close])
+    if room is None or len(whole) <= room:
+        return whole
+    if room <= 0:
+        return None
+    cut = (f"✂️ Cut to fit {room:,} characters: {rid} reads whole in oc.sh desk history --json "
+           f"· oc.sh desk cards --open")
+    # The ruling's own text is the one unbounded field: cut it first, at a word, so every field and instruction
+    # after it (the recommendation, the close hint, the evidence) still travels. Never silently: the cut line names it.
+    at = next(index for index, line in enumerate(lines) if line.startswith("Ruling:\n"))
+    over = len(whole) - room + len(cut) + 1
+    if len(lines[at]) - over >= len("Ruling:\n") + 20:
+        target = len(lines[at]) - over
+        trimmed = lines[at][:target - 1].rstrip()
+        lines = [*lines[:at], (trimmed[:trimmed.rfind(" ")] if trimmed.rfind(" ") > target // 2 else trimmed) + "…",
+                 cut, *lines[at + 1:]]
+        return "\n".join([*lines, close])
+    # A record whose other fields alone are too long: keep a prefix that still carries the identity headers, then the
+    # fields it can and one named line for the rest.
+    budget = room - len(cut) - 1 - len(close) - 1
+    kept, used = [], 0
+    for line in lines:
+        cost = len(line) + (1 if kept else 0)
+        if used + cost <= budget:
+            kept.append(line)
+            used += cost
+            continue
+        left = budget - used - (1 if kept else 0)
+        if left > 20:
+            trimmed = line[:left - 1].rstrip()
+            space = trimmed.rfind(" ")
+            kept.append((trimmed[:space] if space > left // 3 else trimmed) + "…")
+        break
+    if len(kept) < 5:   # not even the opening and the four identity headers: the caller names it instead
+        return None
+    return "\n".join([*kept, cut, close])
 
 
 def compose_message(ruling) -> str:
-    """Compose the stamped body only; oc_steer supplies its sender head and tail. A to-manager message goes to the
-    primary and stays within oc_steer.INBOX_CAP, the Desk's bound there: its whole text is the card
-    (`oc.sh desk cards --open`). The closing hint takes its fate note through the shared file/stdin form."""
+    """Compose the stamped body only; oc_steer supplies its sender head. A to-manager message goes to the primary and
+    is the whole ruling record from the shared renderer, inside oc_steer.DESK_CAP (the Desk's only bound there): over
+    it, a named cut line says so and the whole record reads in `oc.sh desk cards --open`/`oc.sh desk history --json`.
+    A program-directed message keeps its short ruling shape. No generated routine overrule invitation is added:
+    show_dan is a visibility flag, not a judgment that Dan should reconsider the decision."""
     rid, outcome = ruling["id"], ruling["outcome"]
     opening = OPENINGS.get(outcome, OPENINGS["settled"])
     if outcome == "to-manager":
-        from oc_steer import INBOX_CAP   # the one number on the Desk's route to the primary, never a copy
-        item = ruling.get("item") or {}
-        tail = [f"Recommended: {ruling.get('recommend')}",
-                "Dan sees this either way, even if you act on it.",
-                f"From {item.get('from') or 'its sender'} on {item.get('program') or 'no program'} ({item.get('ref')}). "
-                 f"Whole card: oc.sh desk cards --open · when done: oc.sh desk close {rid} --note-file F",
-                f"[/desk:{rid}]"]
-        head = f"[desk:{rid}] {opening}\n"
-        room = INBOX_CAP - len(head) - len("\n".join(tail)) - 1
-        matter = str(ruling["ruling"]).strip()
-        if len(matter) > room:
-            matter = matter[:max(0, room - 1)].rstrip() + "…"
-        body = head + matter + "\n" + "\n".join(tail)
-        return body if len(body) <= INBOX_CAP else body[:INBOX_CAP - len(tail[-1]) - 2] + "…\n" + tail[-1]
+        from oc_steer import DESK_CAP   # the one number on the Desk's route to the primary, never a copy
+        message = render_ruling_record(ruling, room=DESK_CAP)
+        return message if message is not None else (
+            f"[desk:{rid}] {opening}\n✂️ Cut to fit {DESK_CAP:,} characters: {rid} reads whole in "
+            f"oc.sh desk history --json\n[/desk:{rid}]")
     lines = [f"[desk:{rid}] {opening}", ruling["ruling"]]
     for note in ruling.get("notes", []):
         if note["basis"] == "quoted" and note.get("load_bearing"):
@@ -291,8 +558,6 @@ def compose_message(ruling) -> str:
             lines.append(f'Rests on {who} of {note.get("date_text", "")}: "{note["quote"]}"')
     if outcome == "going-ahead":
         lines.append("Dan has been asked whether this still holds; if he says otherwise you will hear.")
-    if outcome != "returned":
-        lines.append(f"Dan or the Manager may overrule it: oc.sh desk overrule {rid}.")
     lines.append(f"[/desk:{rid}]")
     return "\n".join(lines)
 
@@ -343,34 +608,60 @@ def card_text(ruling) -> str:
     return "\n".join(lines)
 
 
+def _fit_notice(rows, budget, cap) -> str:
+    """The notice's body within budget: whole rulings first. Over it, a ruling that does not fit is cut by the shared
+    renderer with its own named line, every later one is named as omitted, and one last line names them all and where
+    each reads whole. Rows are {"id": the ruling's id or None, "text", "ruling"}; nothing is cropped silently."""
+    whole = "\n\n".join(row["text"] for row in rows)
+    if len(whole) <= budget:
+        return whole
+    cut_line, kept = "", []
+    for _ in range(len(rows) + 3):
+        room = budget - (len(cut_line) + 2 if cut_line else 0)
+        kept, used, truncated, omitted, stopped = [], 0, None, [], False
+        for row in rows:
+            if stopped:
+                if rid := row["id"]:
+                    omitted.append(rid)
+                continue
+            sep = 2 if kept else 0
+            if used + sep + len(row["text"]) <= room:
+                kept.append(row["text"])
+                used += sep + len(row["text"])
+                continue
+            if row["id"] and row["ruling"] is not None:
+                trimmed = render_ruling_record(row["ruling"], room=room - used - sep)
+                if trimmed is not None:
+                    kept.append(trimmed)
+                    used += sep + len(trimmed)
+                    truncated = row["id"]
+                else:
+                    omitted.append(row["id"])
+            stopped = True
+        named = ([truncated + " cut short"] if truncated else []) + [rid + " omitted" for rid in omitted]
+        line = (f"✂️ Cut at {cap:,} characters: {', '.join(named)}. Each reads whole in "
+                f"oc.sh desk history --json · oc.sh desk cards --open") if named else ""
+        if line == cut_line:
+            break
+        cut_line = line
+    return "\n\n".join(kept + ([cut_line] if cut_line else []))
+
+
 def card_notice(run, cards, settled=0, shown=()) -> str:
-    """One Manager notice per run, at most oc_steer.INBOX_CAP characters (the Desk's bound to the primary, an inbox
-    batch's): the run's cards for Dan, then what the Desk did itself that Dan should see (show_dan), each row whole.
-    Over that bound it is cut, and its last line says so, naming each cut ruling and where it reads whole. A pointer,
-    never a second card: whole cards are not cropped."""
-    from oc_steer import INBOX_CAP   # the one number on the Desk's route to the primary, never a copy
+    """One Manager notice per run, at most oc_steer.DESK_CAP characters (the Desk's bound to the primary):
+    the run's cards for Dan, then what the Desk did itself that Dan should see (show_dan), each ruling whole
+    from the same renderer as a pass-up and wrapped in its own [desk:DR-…] stamps. Over that bound whole rulings are
+    kept first; a ruling cut short or left out is named with where it reads whole, and nothing is cropped silently."""
+    from oc_steer import DESK_CAP   # the one number on the Desk's route to the primary, never a copy
     head = (f"🃏 From {run.get('desk') or 'the Desk'}, batch {run.get('batch')} "
             f"({settled} settled or decided without Dan):\n")
     tail = ("\nWhole cards: oc.sh desk cards --open · everything settled or decided without him: "
             "oc.sh desk settled --since 24h")
-    rows = []   # (its ruling's id, None for a section line; the row)
+    rows = []   # the section lines and each ruling whole, in order
     if cards:
-        rows.append((None, f"For Dan to decide ({len(cards)}):"))
-        rows += [(r["id"], f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} "
-                           f"Recommended: {r.get('recommend') or r['ruling']} (yes accepts).") for r in cards]
+        rows.append({"id": None, "text": f"For Dan to decide ({len(cards)}):", "ruling": None})
+        rows += [{"id": r["id"], "text": render_ruling_record(r), "ruling": r} for r in cards]
     if shown:
-        rows.append((None, f"Done by the Desk; Dan should see ({len(shown)}):"))
-        rows += [(r["id"], f"· {r['id']} · {r['item'].get('program') or 'none'} {r['question']} · {r['outcome']}: "
-                           f"{' '.join(str(r.get('ruling') or '').split())}") for r in shown]
-    budget = INBOX_CAP - len(head) - len(tail)
-    body = "\n".join(row for _, row in rows)
-    if len(body) > budget:   # a limit still, never a silent one
-        line = "…\n✂️ Cut at {:,} characters: {}. Each reads whole in oc.sh desk history --json"
-        keep = budget - len(line.format(INBOX_CAP, ", ".join(rid for rid, _ in rows if rid)))
-        end, cut = -1, []
-        for rid, row in rows:   # a row is cut unless it ends within the kept text
-            end += len(row) + 1
-            if rid and end > keep:
-                cut.append(rid)
-        body = body[:max(0, keep)] + line.format(INBOX_CAP, ", ".join(cut))
-    return head + body + tail
+        rows.append({"id": None, "text": f"Done by the Desk; Dan should see ({len(shown)}):", "ruling": None})
+        rows += [{"id": r["id"], "text": render_ruling_record(r), "ruling": r} for r in shown]
+    return head + _fit_notice(rows, DESK_CAP - len(head) - len(tail), DESK_CAP) + tail

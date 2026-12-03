@@ -1,6 +1,6 @@
 'use strict';
 
-// Clickable Workflowy handles on every pane page: [ap:XXXXXX] or bare XXXXXX Anchor Points, full UUIDs and their 8-hex short form.
+// Clickable handles on every pane page: Desk ruling ids, [ap:XXXXXX] or bare XXXXXX Anchor Points, full UUIDs and their 8-hex short form.
 // Nothing is rewritten. Handles are found in the page's own text, marked with the CSS Custom Highlight API (paint
 // only), and hit-tested from the text under the pointer at press time, so every renderer, streaming repaint,
 // selection rule and copy of a message stays exactly as it was. A tap or left-click on a handle opens it in View; a
@@ -11,19 +11,26 @@ const handleLinks = (() => {
   // [data-opc-no-handles]: a region whose whole card is one target (View's history strip and sheet), never a handle.
   // [data-opc-handles] inside one opts a note back in (a rounds-list row's note, a Recent-roots or saved view's card
   // note): the nearer of the two decides. Links, text boxes and the rest of HARD stay skipped everywhere.
-  const HARD = 'a[href], textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu';
+  const NON_LINK_HARD = 'textarea, input, select, [contenteditable]:not([contenteditable="false"]), script, style, noscript, .opc-handle-menu';
+  const HARD = 'a[href], ' + NON_LINK_HARD;
   const SKIP = HARD + ', [data-opc-no-handles]', ON = '[data-opc-handles]', REGION = '[data-opc-no-handles], [data-opc-handles]';
   function skipped(el) { return !!el.closest(SKIP) && (!!el.closest(HARD) || !el.closest(REGION).matches(ON)); }
+  // A ruling id keeps its meaning even when a Manager wrote it as a Markdown link. Only the id's own text range
+  // takes the Desk route; the rest of that link, and every ordinary AP / UUID link, keeps its existing destination.
+  function rulingLink(el) {
+    const region = el.closest(REGION);
+    return !!el.closest('a[href]') && !el.closest(NON_LINK_HARD) && (!region || region.matches(ON));
+  }
   // [ap:…] always; a lowercase-hex 8-token (digits-only too), a whole UUID or a six-character uppercase base36 AP
   // core only standing alone: not glued to a prefix (ses_, cc-, #, 0x, a path or URL, =, @, :) and not followed by
   // a word character, a hyphen or a .ext. Capture bare cores only, to normalize them without changing their text range.
-  const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-./#=@:\\\\])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|([A-Z0-9]{6}))(?![0-9A-Za-z_\\-]|\\.\\w)';
+  const SOURCE = '\\[ap:[A-Za-z0-9]{3,16}\\]|(?<![0-9A-Za-z_\\-])DR-\\d{8}-\\d+(?![0-9A-Za-z_\\-])|(?<![0-9A-Za-z_\\-./#=@:\\\\])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|([A-Z0-9]{6}))(?![0-9A-Za-z_\\-]|\\.\\w)';
 
   // @beacon[
   //   id=opc-pane@findHandles,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one matching rule for clickable handles: every [ap:XXX] (3-16 letters/digits), whole lowercase UUID, standalone 8-character lowercase-hex token and six-character uppercase base36 AP core (all-letter and all-digit included; bare forms keep the ses_/cc-/#/0x/paths/URLs/=/@/: and suffix exclusions). Returns {handle, start, end} in text order, normalizing bare AP cores to [ap:CORE] while offsets span their six displayed characters.,
+  //   comment=The one matching rule for clickable handles: Desk DR-YYYYMMDD-NNN ids anywhere (including stamps paths and Manager replies; the numeric suffix has no size bound, as in the record parser), every [ap:XXX], whole lowercase UUID, standalone 8-character lowercase-hex token and six-character uppercase base36 AP core. Non-Desk bare forms keep their prefix path URL and suffix exclusions. Returns {handle, start, end} in text order; bare AP cores normalize to [ap:CORE], Desk ids stay whole and open their card through View's existing opener.,
   // ]
   function findHandles(text) {
     const out = [], re = new RegExp(SOURCE, 'g');
@@ -98,9 +105,12 @@ const handleLinks = (() => {
     return false;
   }
   function hitIn(node, offset, x, y) {
-    if (!node || node.nodeType !== 3 || !node.parentElement || skipped(node.parentElement)) return null;
+    if (!node || node.nodeType !== 3 || !node.parentElement) return null;
+    const link = rulingLink(node.parentElement);
+    if (skipped(node.parentElement) && !link) return null;
     const text = node.data, from = Math.max(0, offset - 64), to = Math.min(text.length, offset + 64), slice = text.slice(from, to);
     for (const f of findHandles(slice)) {
+      if (link && !/^DR-\d{8}-\d+$/.test(f.handle)) continue;
       if ((f.start === 0 && from > 0) || (f.end === slice.length && to < text.length)) continue;  // cut by the window
       const start = from + f.start, end = from + f.end;
       if (offset >= start && offset <= end && inside(node, start, end, x, y)) return {handle: f.handle, node, start, end};
@@ -111,16 +121,17 @@ const handleLinks = (() => {
   //   id=opc-pane@handleAt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The handle under a viewport point, or null: the caret position from the point (caretPositionFromPoint / caretRangeFromPoint), the rule matched in a window around it, and the point confirmed inside the token Range's client rects (a click past a line's end is no hit). A small element whose caret is not in text (WebKit controls) is searched text node by text node. Skips links, editable fields, script/style, the menu and whole-target regions ([data-opc-no-handles]) except the notes they opt back in ([data-opc-handles]).,
+  //   comment=The handle under a viewport point, or null: the caret position, the rule matched around it, and the point confirmed inside the token Range's rects. A small element whose caret is not text is searched text node by text node. Skips editable fields script style the menu and whole-target regions except opted-in notes. Ordinary links stay native; a DR ruling id inside a Markdown link still opens its Desk card, but only on that id's own text range.,
   // ]
   function handleAt(x, y) {
     const caret = caretAt(x, y), hit = caret && hitIn(caret.node, caret.offset, x, y);
     if (hit) return hit;
     const el = document.elementFromPoint(x, y);
-    if (!el || skipped(el) || (el.textContent || '').length > 4096) return null;
+    if (!el || (skipped(el) && !rulingLink(el)) || (el.textContent || '').length > 4096) return null;
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      for (const f of findHandles(n.data)) if (inside(n, f.start, f.end, x, y)) return {handle: f.handle, node: n, start: f.start, end: f.end};
+      for (const f of findHandles(n.data)) if ((!rulingLink(n.parentElement) || /^DR-\d{8}-\d+$/.test(f.handle)) &&
+          inside(n, f.start, f.end, x, y)) return {handle: f.handle, node: n, start: f.start, end: f.end};
     }
     return null;
   }

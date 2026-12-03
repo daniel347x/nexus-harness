@@ -53,8 +53,8 @@
     check('the day: five rulings, newest first, every outcome and state ('+ids().join(', ')+')',same(ids(),['DR-20270115-004','DR-20270115-003','DR-20270115-002','DR-20270115-001','DR-20270114-005'])&&
       P('.desk-count').textContent==='5 decisions'&&/^Read .+ · just now$/.test(P('.desk-snap').textContent));
     const settled=cardOf('DR-20270115-004'),rests=settled.querySelector('.desk-rests');
-    check('a settled card at a glance: outcome, id, age, title, program, sender, question, ruling, times ['+settled.querySelector('.desk-times').textContent+']',
-      settled.querySelector('.desk-outcome').textContent==='Settled'&&settled.querySelector('.desk-id').textContent==='DR-20270115-004'&&settled.querySelector('.desk-age').textContent==='30 min ago'&&
+    check('a settled card at a glance: info (not a raised hand), outcome, id, age, title, program, sender, question, ruling, times ['+settled.querySelector('.desk-times').textContent+']',
+      settled.querySelector('.desk-nature').textContent==='ℹ️'&&settled.querySelector('.desk-outcome').textContent==='Settled'&&settled.querySelector('.desk-id').textContent==='DR-20270115-004'&&settled.querySelector('.desk-age').textContent==='30 min ago'&&
       settled.querySelector('.desk-card-title').textContent==='Keep the leg on Sol, no Claude implementer'&&settled.querySelector('.desk-program').textContent==='📄 [ap:ABC123]'&&
       /from Conductor -001 of \[ap:ABC123\]/.test(settled.querySelector('.desk-card-meta').textContent)&&/^Asked: May the rebuild leg/.test(settled.querySelector('.desk-question').textContent)&&
       /keep the rebuild on the program's implementer seat/.test(settled.querySelector('.desk-ruling').textContent)&&
@@ -74,7 +74,7 @@
       over.querySelector('.desk-state').textContent==='overruled'&&/^Overruled · .+ · Dan chose otherwise\.$/.test(over.querySelector('.desk-fate').textContent)&&!over.querySelector('.desk-overrule')&&
       same([...over.querySelectorAll('.desk-rests .desk-level')].map(n=>n.textContent),['L4 · claims ×1'])&&over.querySelector('.desk-rests .desk-warn-chip').textContent==='none of Dan\'s own words');
     const card=cardOf('DR-20270115-002');
-    check('a card for Dan, answered: its recommendation, not sent, rests on L1 and L2',card.querySelector('.desk-outcome').textContent==='Card for Dan'&&card.querySelector('.desk-state').textContent==='answered'&&
+    check('a card for Dan, answered: its recommendation, not sent, rests on L1 and L2; already answered, so info not a hand',card.querySelector('.desk-nature').textContent==='ℹ️'&&card.querySelector('.desk-outcome').textContent==='Card for Dan'&&card.querySelector('.desk-state').textContent==='answered'&&
       /^Recommended: Wait for the fix/.test(card.querySelector('.desk-recommend').textContent)&&/not sent: a card for Dan$/.test(card.querySelector('.desk-times').textContent)&&
       same([...card.querySelectorAll('.desk-rests .desk-level')].map(n=>n.textContent),['L1 · Dan\'s own words ×1','L2 · the Manager\'s Anchor Points ×1']));
     // ---- the evidence fold: a badge per quotation
@@ -157,20 +157,27 @@
     const passed=mk(F.rulings.find(r=>r.id==='DR-20270115-002'),{id:'DR-20270116-002',outcome:'to-manager',title:'Show Dan the pricing call',
       recommend:'Act on Dan\'s behalf: wait for the vendor quote.'});
     passed.written.at='2027-01-15T07:45:00Z';
+    const waiting=mk(F.rulings.find(r=>r.id==='DR-20270115-003'),{id:'DR-20270116-003',outcome:'to-dan',state:'active',title:'Which of the two checks?',
+      question:'Which check should go first?',ruling:'Either order works; Dan picks.',rests_on:[],notes:[]});
+    waiting.written.at='2027-01-15T07:50:00Z';
     const pend2=[],desk2=pw.opcDeskHistory.mount(host2,{transport:body=>new Promise(resolve=>pend2.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW});
     desk2.show().catch(e=>fx.errors.push('the two new outcomes: '+(e&&e.stack||e)));await sleep(0);
     pend2[0].resolve({status:200,data:{...JSON.parse(JSON.stringify(F)),since:'24h',servedAt:NOW,
-      rulings:[passed,decided,...F.rulings.filter(r=>Date.parse(r.written.at)>=NOW-SPAN['24h']).map(r=>JSON.parse(JSON.stringify(r)))]}});await sleep(20);
+      rulings:[waiting,passed,decided,...F.rulings.filter(r=>Date.parse(r.written.at)>=NOW-SPAN['24h']).map(r=>JSON.parse(JSON.stringify(r)))]}});await sleep(20);
     const D2=sel=>host2.querySelector(sel),DA2=sel=>[...host2.querySelectorAll(sel)],chip2=o=>D2('.desk-chip[data-outcome="'+o+'"]');
     check('the Desk\'s own call and a pass-up are chips and cards like the rest, in their order ('+DA2('.desk-chip').map(c=>c.textContent).join(' ')+')',
-      same(DA2('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Decided1','Card for Dan1','To the Manager1','Parked2','Returned0'])&&DA2('.desk-card').length===7);
+      same(DA2('.desk-chip').map(c=>c.textContent),['Settled1','Going ahead1','Decided1','Card for Dan2','To the Manager1','Parked2','Returned0'])&&DA2('.desk-card').length===8);
     const decidedCard=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270116-001'),passedCard=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270116-002'),
-      settledCard2=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270115-004'),colour=o=>pw.getComputedStyle(D2('.desk-outcome[data-outcome="'+o+'"]')).color;
+      waitingCard=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270116-003'),settledCard2=DA2('.desk-card').find(c=>c.dataset.id==='DR-20270115-004'),colour=o=>pw.getComputedStyle(D2('.desk-outcome[data-outcome="'+o+'"]')).color;
     check('Decided and To the Manager: natural labels, each its own colour on its card ['+[colour('decided'),colour('to-manager'),colour('settled')].join(' | ')+']',
       decidedCard?.querySelector('.desk-outcome').textContent==='Decided'&&passedCard?.querySelector('.desk-outcome').textContent==='To the Manager'&&
       /the Desk's own call as the Manager/.test(decidedCard.querySelector('.desk-outcome').title)&&/passed up to the Manager/.test(passedCard.querySelector('.desk-outcome').title)&&
       colour('decided')!==colour('to-manager')&&colour('decided')!==colour('settled')&&colour('to-manager')!==colour('settled')&&
       pw.getComputedStyle(decidedCard).boxShadow!==pw.getComputedStyle(settledCard2).boxShadow);
+    check('nature: ✋ only on the card still waiting on Dan, ℹ️ on what is already decided or passed up',
+      waitingCard?.querySelector('.desk-nature').textContent==='✋'&&waitingCard.querySelector('.desk-nature').dataset.nature==='hand'&&
+      decidedCard.querySelector('.desk-nature').textContent==='ℹ️'&&passedCard.querySelector('.desk-nature').textContent==='ℹ️'&&
+      DA2('.desk-nature[data-nature="hand"]').length===1);
     check('a decided ruling says what it is: the L5 stamp, not sent, and claims no words of Dan\'s',
       /L5 · a proxy ruling · Not Dan/.test(decidedCard.querySelector('.desk-rests')?.textContent||'')&&!decidedCard.querySelector('.desk-level')&&
       decidedCard.querySelector('.desk-times').textContent.endsWith('not sent'));
@@ -180,8 +187,55 @@
     check('the To the Manager chip filters to the pass-up alone, with its recommendation',DA2('.desk-card').length===1&&DA2('.desk-card')[0].dataset.id==='DR-20270116-002'&&
       /^Recommended: Act on Dan's behalf/.test(DA2('.desk-card')[0].querySelector('.desk-recommend').textContent));
     chip2('to-manager').click();await sleep(10);
-    check('both off again: every ruling back',DA2('.desk-card').length===7);
+    check('both off again: every ruling back',DA2('.desk-card').length===8);
     desk2.hide();
+    // ---- a direct ruling link: the filters that would hide it are cleared, All is read, and the exact card is
+    // scrolled into the host's list and stays marked through repaints
+    const host3=pd.createElement('div');host3.style.height='360px';pd.body.append(host3);
+    const pend3=[],desk3=pw.opcDeskHistory.mount(host3,{transport:body=>new Promise(resolve=>pend3.push({body,resolve})),open:()=>{},close:()=>{},clock:()=>NOW,storage});
+    const answer3=async(i,status,data)=>{pend3[i].resolve({status,data});await sleep(20);};
+    const C3=sel=>host3.querySelector(sel),CA3=sel=>[...host3.querySelectorAll(sel)],card3=id=>CA3('.desk-card').find(c=>c.dataset.id===id);
+    desk3.model.set({since:'24h',outcomes:['settled'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
+    await sleep(10);await answer3(0,200,payload('24h'));
+    check('before the link the filters would hide it',CA3('.desk-card').length===1&&C3('.desk-chip[data-outcome="settled"]').getAttribute('aria-pressed')==='true');
+    const revealed=desk3.reveal('DR-20270101-001');await sleep(0);
+    check('the direct link reads All once, freshly (no All reading was held) ['+JSON.stringify(pend3.at(-1)?.body)+']',pend3.length===2&&same(pend3[1].body,{since:'all',refresh:true}));
+    await answer3(1,200,payload('all'));
+    check('the reveal lands and every filter that could hide the ruling is cleared',(await revealed)===true&&desk3.model.filters.since==='all'&&same(desk3.model.filters.outcomes,[])&&
+      desk3.model.filters.state===''&&desk3.model.filters.evidence==='any'&&desk3.model.filters.text===''&&!CA3('.desk-chip[aria-pressed="true"]').length&&
+      CA3('.desk-card').length===7);
+    check('the device keeps the cleared filters',same(JSON.parse(mem.get('pane_desk_history_v1')),{since:'all',outcomes:[],state:'',program:'',evidence:'any',text:''}));
+    const landed=card3('DR-20270101-001'),otherCard=card3('DR-20270115-004'),listBox=rect(C3('.desk-scroll')),cardRect=rect(landed||C3('.desk-scroll'));
+    check('the exact card is marked and drawn apart from its neighbours ['+landed?.dataset.target+' / '+(landed?pw.getComputedStyle(landed).borderColor:'none')+']',
+      landed?.dataset.target==='true'&&otherCard?.dataset.target!=='true'&&CA3('[data-target="true"]').length===1&&
+      pw.getComputedStyle(landed).borderColor!==pw.getComputedStyle(otherCard).borderColor);
+    check('the list scrolled to it, its top inside the scroll box, the page around unmoved ['+listBox.top+', '+cardRect.top+']',
+      C3('.desk-scroll').scrollTop>0&&cardRect.top>=listBox.top-1&&cardRect.top<listBox.bottom-1);
+    C3('.desk-more').click();await sleep(10);
+    check('the mark persists through a repaint (cards are reused, the filter row still works)',card3('DR-20270101-001')?.dataset.target==='true'&&CA3('[data-target="true"]').length===1&&!C3('.desk-extra').hidden);
+    C3('.desk-more').click();await sleep(10);
+    const missing=desk3.reveal('DR-20991231-999');await sleep(0);
+    check('an id the held All reading lacks is read again before anything is said',same(pend3[2].body,{since:'all',refresh:true}));
+    await answer3(2,200,payload('all'));
+    check('a successful read without it: one plain missing line, every card still there, no warning banner',(await missing)===false&&
+      C3('.desk-missing')?.textContent==='DR-20991231-999 is not in the Desk\'s history.'&&!C3('.desk-error')&&CA3('.desk-card').length===7&&!CA3('[data-target="true"]').length);
+    const failing=desk3.reveal('DR-20270115-002');await sleep(0);
+    check('a held All reading that names the target asks without a refresh child',same(pend3[3].body,{since:'all',refresh:false}));
+    await answer3(3,502,{schemaVersion:1,since:'all',ok:false,error:'oc.sh desk history --json gave no output (exit 1)'});
+    check('a failed read keeps the usable records and the existing error, and the held card still lands',(await failing)===true&&CA3('.desk-card').length===7&&
+      /^⚠ No new reading: .+\. Still showing the one from .+\.$/.test(C3('.desk-error')?.textContent||'')&&!C3('.desk-missing')&&card3('DR-20270115-002')?.dataset.target==='true');
+    const tapA=desk3.reveal('DR-20270115-004');await sleep(0);
+    const tapB=desk3.reveal('DR-20270114-005');await sleep(0);
+    check('two links while reads are pending: both read, the newest tap current',pend3.length===6&&same(pend3[4].body,{since:'all',refresh:false})&&same(pend3[5].body,{since:'all',refresh:false}));
+    await answer3(5,200,payload('all',{readAt:NOW+3000}));
+    await answer3(4,200,payload('all',{readAt:NOW+4000}));
+    await tapA;await tapB;
+    check('the older tap\'s later reply never takes the mark or the scroll',CA3('[data-target="true"]').length===1&&card3('DR-20270114-005')?.dataset.target==='true'&&card3('DR-20270115-004')?.dataset.target!=='true');
+    desk3.hide();
+    const normal=desk3.show();await sleep(0);
+    check('a normal open uses the held filters (All, cleared) and asks its window again',same(pend3[6].body,{since:'all',refresh:false}));
+    await answer3(6,200,payload('all'));await normal;
+    check('a normal open carries no link mark and no missing line',!CA3('[data-target="true"]').length&&!C3('.desk-missing'));
   });
 
   // ================================================================ View's actual page in /m's frame and the desktop's
@@ -247,12 +301,44 @@
     g('menu-open').click();g('menu-desk').click();await sleep(10);await answerView(200,payload('24h'));
     vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('Escape closes it; the document under it is the same root',g('desk').hidden&&api.history().root().handle==='[ap:ABC123]');
-    const phoneFrame=document.getElementById('m-glimpse-frame');phoneFrame.style.height='360px';phoneFrame.style.width='375px';await sleep(60);
+    // ---- a direct ruling link from the conversation: the ⚖️ sheet on that card, never a Workflowy node render
+    const phoneFrame=document.getElementById('m-glimpse-frame');
+    g('menu-open').click();g('menu-desk').click();await sleep(10);await answerView(200,payload('24h'));
+    VDA('.desk-chip[data-outcome="settled"]').forEach(b=>b.click());await sleep(10);
+    check('a filter set before the link would hide other cards',VDA('.desk-chip[data-outcome="settled"]')[0].getAttribute('aria-pressed')==='true'&&VDA('.desk-card').length===1);
+    vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    const rendersBefore=fx.renders.length,entriesBefore=JSON.stringify(api.history().state.entries),rootBefore=api.history().root()?.handle,askedBefore=fx.asked.length;
+    void api.openHandle('DR-20270114-005','node',{from:'outside'});
+    await until(()=>fx.asked.length>askedBefore&&/since=all/.test(fx.asked.at(-1)||''),'the All read for the link');
+    check('the DR id opens the Desk sheet itself: All window, saved filters cleared, the menu and Boom closed, no View root and no render',
+      !g('desk').hidden&&g('menu').hidden&&g('boom').hidden&&fx.renders.length===rendersBefore&&api.history().root()?.handle===rootBefore&&
+      JSON.stringify(api.history().state.entries)===entriesBefore&&!VDA('.desk-chip[aria-pressed="true"]').length&&
+      VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='all'&&/refresh=1$/.test(fx.asked.at(-1)));
+    await answerView(200,payload('all'));
+    const mark=VDA('[data-target="true"]'),scrollBox=VD('.desk-scroll');
+    check('the linked card is exactly that one, scrolled into the list and drawn apart',
+      mark.length===1&&mark[0].dataset.id==='DR-20270114-005'&&rect(mark[0]).top>=rect(scrollBox).top-1&&rect(mark[0]).top<rect(scrollBox).bottom-1&&
+      vw.getComputedStyle(mark[0]).borderColor!==vw.getComputedStyle(VDA('.desk-card').find(c=>c.dataset.target!=='true')).borderColor);
+    g('menu-open').click();g('menu-desk').click();await sleep(10);await answerView(200,payload('all'));
+    check('a normal open after the link keeps the held filters and shows no link mark',!VDA('[data-target="true"]').length&&!VD('.desk-missing')&&VDA('.desk-seg-btn[aria-checked="true"]')[0].dataset.since==='all');
+    vd.dispatchEvent(new vw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('and Escape still closes it',g('desk').hidden);
+    phoneFrame.style.height='360px';phoneFrame.style.width='375px';await sleep(60);
     g('menu-open').click();await sleep(20);
     const panel=g('menu').querySelector('.g-sheet-panel'),items=[...panel.children].filter(n=>n.getClientRects().length);
     let overlaps=0;items.forEach((n,i)=>{if(items[i+1]&&rect(items[i+1]).top<rect(n).bottom-0.5)overlaps++;});
     check('⋯ at 375×360 with the new item: none overlapping, the menu scrolls inside the frame',overlaps===0&&panel.scrollHeight>panel.clientHeight+1&&rect(panel).bottom<=vw.innerHeight+1);
     api.toggleMenu(false);phoneFrame.style.height='720px';phoneFrame.style.width='390px';
+    // ---- a cold start: a fresh View with no document, whose first handle is the DR link
+    const coldRenders=fx.renders.length,coldAsked=fx.asked.length;
+    vw=await loadView(phoneFrame);vd=vw.document;api=vw.opcGlimpseView;g=id=>vd.getElementById('g-'+id);VD=sel=>vd.querySelector('#g-desk '+sel);VDA=sel=>[...vd.querySelectorAll('#g-desk '+sel)];
+    check('cold start: View holds no document before the link',!api.state.held);
+    void api.openHandle('DR-20270115-004','node',{from:'outside'});
+    await until(()=>fx.asked.length>coldAsked&&/since=all/.test(fx.asked.at(-1)||''),'the cold All read');
+    check('cold start: the link alone opens the sheet on All, with no root render behind it',!g('desk').hidden&&!api.state.held&&fx.renders.length===coldRenders&&/refresh=1$/.test(fx.asked.at(-1)));
+    await answerView(200,payload('all'));
+    check('cold start: the linked card is there, scrolled in and marked',VDA('[data-target="true"]').length===1&&VDA('[data-target="true"]')[0].dataset.id==='DR-20270115-004'&&
+      rect(VDA('[data-target="true"]')[0]).top>=rect(VD('.desk-scroll')).top-1);
   });
   await part('the Desk in View on the desktop',async()=>{
     const dframe=document.getElementById('desktop-view-frame'),dw=await loadView(dframe),dd=dw.document,dapi=dw.opcGlimpseView,dg=id=>dd.getElementById('g-'+id);
@@ -264,6 +350,14 @@
     check('desktop: the sheet as wide as its panel allows (980 px), nothing sideways',Math.round(rect(D('.desk')).width)<=980&&dd.documentElement.scrollWidth<=dd.documentElement.clientWidth+1);
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
     check('desktop Escape closes it; the same root under it',dg('desk').hidden&&dapi.history().root().handle==='[ap:ROOT02]');
+    const linkedRenders=fx.renders.length,deskAsked=fx.asked.length;
+    void dapi.openHandle('DR-20270101-001','node',{from:'outside'});
+    await until(()=>fx.asked.length>deskAsked&&/since=all/.test(fx.asked.at(-1)||''),'the desktop All read');
+    await answerView(200,payload('all'));
+    const dmark=DA('[data-target="true"]');
+    check('desktop: the DR id lands on its card, marked and in view, the sheet dense, View\'s root untouched',!dg('desk').hidden&&fx.renders.length===linkedRenders&&
+      dapi.history().root().handle==='[ap:ROOT02]'&&dmark.length===1&&dmark[0].dataset.id==='DR-20270101-001'&&
+      rect(dmark[0]).top>=rect(D('.desk-scroll')).top-1&&D('.desk').dataset.dense==='true');
   });
   {
     const bad=fx.errors.filter(e=>!/resource error|^error$/.test(e));

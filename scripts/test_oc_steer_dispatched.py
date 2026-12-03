@@ -664,20 +664,28 @@ def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
     assert env.sent == [] and env.recorded == []
 
 
-def test_a_desk_message_to_the_primary_is_capped_like_an_inbox_batch(env, monkeypatch):
+def test_a_desk_message_to_the_primary_has_its_own_whole_ruling_allowance(env, monkeypatch):
     """The Desk's message to the primary (oc_desk.manager_argv: --manager primary --desk NNN --asks) carries its
-    rulings inline, like an inbox batch: up to INBOX_CAP, never a program question's MANAGER_CAP, at which
-    DR-20261203-025 was cut mid-sentence."""
+    whole rulings inline under DESK_CAP; the inbox still has INBOX_CAP and ordinary programs MANAGER_CAP."""
     mgrs = manager_world(env, monkeypatch, oc_managers.caller_identity(env={}, runtime=None))
-    notice = "🃏 From Desk-029, batch B0295 (1 settled or decided without Dan): " + "A basic ruling, whole. " * 120
-    assert oc_steer.MANAGER_CAP < len(notice) < oc_steer.INBOX_CAP
+    notice = ("🃏 From Desk-045, batch B0311 (2 settled or decided without Dan): " + "A complete ruling, whole. " * 400)[:9952]
+    assert oc_steer.DESK_CAP == 64_000 and oc_steer.INBOX_CAP == 8000
+    assert oc_steer.INBOX_CAP < len(notice) < oc_steer.DESK_CAP
     env.file.write_text(notice, encoding="utf-8")
     code, out = ask_manager(env, manager="primary", desk="029")
     assert code == 0, out
     assert env.sent == [(mgrs["260"]["id"], f"Desk-029 writes: {notice.strip()} (from Desk-029, not Dan)", "steer")]
-    env.file.write_text("x" * (oc_steer.INBOX_CAP + 1), encoding="utf-8")
+    env.file.write_text("x" * (oc_steer.DESK_CAP + 1), encoding="utf-8")
     code, out = ask_manager(env, manager="primary", desk="029")
-    assert code == 1 and f"is at most {oc_steer.INBOX_CAP:,}" in out and len(env.sent) == 1
+    assert code == 1 and f"is at most {oc_steer.DESK_CAP:,}" in out and len(env.sent) == 1
+
+
+def test_the_inbox_keeps_its_existing_allowance_when_the_desk_allowance_rises(env, monkeypatch):
+    manager_world(env, monkeypatch, INBOX_CALLER)
+    assert oc_steer.INBOX_CAP == 8000 and oc_steer.DESK_CAP == 64_000
+    env.file.write_text("x" * (oc_steer.INBOX_CAP + 1), encoding="utf-8")
+    code, out = ask_manager(env, manager="primary")
+    assert code == 1 and "is at most 8,000" in out and env.sent == []
 
 
 def special_world(env, monkeypatch, who, primary=True):

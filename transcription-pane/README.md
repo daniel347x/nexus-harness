@@ -4620,6 +4620,14 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 **⋯ → ⚖️ Desk decisions** (right after Boom) opens a sheet over the whole View frame, on the phone and the desktop
 alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
 Read-only: nothing in it changes a ruling.
+- **From the conversation:** a Desk message is a compact sender line and one line per ruling, with its title, program
+  and **View ↗**. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
+  exact ruling in this sheet, scrolled into view and highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
+  anywhere in the conversation, including a Manager reply, opens it too. A direct link clears incompatible filters
+  and reads a window containing the ruling; it never changes the conversation, draft or Send target. The Manager
+  receives the complete stamped ruling record, not the compact display; source Copy remains the exact message.
+  Older stamped pass-ups and the Desk's older batch notices use the same compact display, reading their titles from
+  the existing history endpoint. Inbox messages are not compacted.
 - **Filters:** the window (**Hour · 6 h · Day · Week · All**, by when the Desk ruled; Day at first), the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
   every outcome; **Decided** is the Desk's own call as the Manager, needing no words of Dan's, and **To the Manager** is its
@@ -4634,7 +4642,8 @@ Read-only: nothing in it changes a ruling.
   L3 program records, L4 claims, L6 Dan's Anchor Docks; facts apart), *none of Dan's own words* when its quotations are
   all below L1, and the program's bar (*bar L1+L2 · met ✓*). Then the question, the ruling's text (handles live), the
   recommendation of a card, *asked · ruled · sent (delivered) → [ap:…]* or *not sent*, its fate (overruled, answered, …
-  with its note), and `oc.sh desk overrule DR-…` with **Copy** (none on a returned, overruled or wiped ruling). The fold
+  with its note), and the existing `oc.sh desk overrule DR-…` control with **Copy** (none on a returned, overruled or
+  wiped ruling). Outgoing Desk messages add no routine overrule invitation. The fold
   **Evidence and gate** holds what was waiting, the gate's three answers, and every grill note with its basis, its own
   level badge (*L3 → L1* when a source's words were found at L1), *load-bearing*, **✓ verified**, when the words were
   said, and *not current* for stale ones. A ruling whose record carries no such data shows nothing level-related.
@@ -4654,7 +4663,8 @@ Read-only: nothing in it changes a ruling.
   sheet says it needs the pane server restarted once. `oc.sh desk history` itself works as soon as it is on `main`.
   Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `tests/test_desk_history.py` (the pane runner),
   `--suite desk-history` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
-  `scripts/test_mem_desk.py` for the CLI.
+  `scripts/test_mem_desk.py` for the CLI. Compact-message checks: `desk-message.test.cjs`, `handle-links.test.cjs` and
+  `--suite desk-conversation` (actual desktop conversation, phone Chat and cold View links, with named screenshots).
 
 ### 📊 Tokens: where every subscription's tokens go
 

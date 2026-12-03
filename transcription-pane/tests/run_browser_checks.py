@@ -91,6 +91,7 @@ SUITES += ('program-reports',)
 SUITES += ('running-strip',)
 # ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
 SUITES += ('desk-history',)
+SUITES += ('desk-conversation',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
@@ -171,6 +172,7 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # mouse drags: a scripted event never moves Chrome's resizer).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
 CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
+CDP_DRIVERS.update({'desk-conversation': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 # U41 observes real click tasks and native same-origin frame messages.
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))

@@ -114,6 +114,24 @@ def test_missing_stamp_close_stops_at_paragraph_end():
     assert text == "Before \n\nAfter." and es[0]["rel"] == "appears_in"
 
 
+def test_each_ruling_in_a_batch_notice_is_its_own_stamped_span():
+    """A notice carries every ruling whole inside its own matching stamps, so the memory cuts each one and no Desk
+    text reaches Dan's or the Manager's words; the notice's own sentence stays."""
+    from memory import desk_records
+    card = {"id": "DR-20261202-001", "outcome": "to-dan", "state": "active", "title": "First card",
+            "question": "Which way?", "ruling": "The Desk's first ruling text.", "recommend": "This way.",
+            "item": {"program": "[ap:31RYU5]"}}
+    done = {"id": "DR-20261202-002", "outcome": "decided", "state": "overruled", "title": "Second ruling",
+            "question": "Settled?", "ruling": "The Desk's second ruling text.", "item": {"program": "[ap:31RYU5]"}}
+    notice = desk_records.card_notice({"desk": "Desk-014", "batch": "B0231"}, [card], 1, [done])
+    clean, es = edges.cut_stamps(notice, "h:claude:cc-fixture#turn", 1)
+    assert "The Desk's first ruling text." not in clean and "First card" not in clean
+    assert "The Desk's second ruling text." not in clean and "Second ruling" not in clean
+    assert [(edge["src"], edge["dst_level"]) for edge in es] == [
+        ("ruling:DR-20261202-001", 1), ("ruling:DR-20261202-002", 1)]
+    assert "🃏 From Desk-014, batch B0231" in clean
+
+
 def test_ingest_fakes_and_removes_newly_dropped_turn(tmp_path, monkeypatch):
     db = store.open_index(tmp_path / "index.sqlite3")
     monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])

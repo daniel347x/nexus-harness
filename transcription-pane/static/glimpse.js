@@ -1037,17 +1037,21 @@ const glimpseView = (() => {
   function renderHandle() {
     const handle = $('handle').value.trim();
     if (!handle) { note('Paste a handle first.'); return Promise.resolve(false); }
+    const ruling = rulingIdOf(handle);
+    if (ruling) return openDesk(ruling);  // a Desk ruling: its card, never a node read
     return chosenHere(history.reroot({handle, how: state.how, origin: {from: 'pasted'}}));
   }
   // @beacon[
   //   id=opc-pane@glimpseOpenHandle,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…, or Boom's or the Desk decisions' sheet): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate), with the Boom and Desk decisions sheets closed so the document shows; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; where 'Boom' from Boom; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead.,
+  //   comment=A handle opened from outside View (handle-links.js through /m or the desktop pane, or ?handle=…&how=…&from=…&active=…&turn=…, or Boom's or the Desk decisions' sheet): a fresh history rooted at it, read as Node unless told otherwise (a node whose note lists parcels then renders as that named estate), with the Boom and Desk decisions sheets closed so the document shows; origin says where it came from ({from:'programs', active: the tapped session's id} for a session row's socket; {from:'outside', where, turn} for a conversation, turn being the conversation turn it was tapped in, which then roots the history; where 'Boom' from Boom; a socket found by the page around shows its program position either way). origin.from 'view' (a handle tapped in this page's own document) adds an entry instead. A Desk ruling id (the parser's DR-YYYYMMDD- and one or more digits, any case) is never a View root: it opens ⚖️ Desk decisions on that card (openDesk with the id, its reveal), whatever the how or origin.,
   // ]
   function openHandle(handle, how = 'node', origin = null) {
     const h = String(handle || '').trim();
     if (!h) return Promise.resolve(false);
+    const ruling = rulingIdOf(h);
+    if (ruling) return openDesk(ruling);  // a Desk ruling: its card in ⚖️ Desk decisions, never a Workflowy node
     const read = ['node', 'subtree', 'dock'].includes(how) ? how : 'node';
     if (origin?.from === 'view') return history.push(h, read);
     closeBoom(); closeDesk();
@@ -1094,6 +1098,8 @@ const glimpseView = (() => {
   // A handle tapped on this page (handle-links.js): in Boom's sheet a fresh root (fromBoom); in the root's pop-up a new
   // root (its card's session the active one; the root's own handle just shows the root again), anywhere else in View a new entry.
   function openFromPage(handle, context = null) {
+    const ruling = rulingIdOf(handle);
+    if (ruling) return openDesk(ruling);  // a Desk ruling tapped anywhere in View: its card, never a node
     const node = context?.node || null;
     if (node?.closest?.('#g-boom')) return fromBoom(handle);
     if (node?.closest?.('#g-desk')) return fromDesk(handle);
@@ -1357,6 +1363,12 @@ const glimpseView = (() => {
   // openFromPage) closes the sheet and roots View there.
   let desk = null;
   const deskOpen = () => !$('desk').hidden;
+  // A Desk ruling's own id (DR-YYYYMMDD-NNN, the suffix one or more digits — the parser's grammar, so four past 999; any
+  // case) is the deep link's handle; nothing else routes to a ruling.
+  function rulingIdOf(value) {
+    const id = String(value || '').trim().toUpperCase();
+    return /^DR-\d{8}-\d+$/.test(id) ? id : '';
+  }
   const deskStorage = {
     getItem: key => { try { return globalThis.localStorage?.getItem(key) ?? null; } catch (_) { return null; } },
     setItem: (key, value) => { try { globalThis.localStorage?.setItem(key, value); } catch (_) { /* this page only */ } },
@@ -1365,9 +1377,9 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseOpenDesk,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens View's ⚖️ Desk decisions sheet over the whole frame (⋯ → Desk decisions): closes the menu, panels, Recent roots, the pickers, the ancestors and Boom, mounts opcDeskHistory once into #g-desk-host (transport GET /api/desk/history, open = fromDesk, close = closeDesk, its filters kept in this browser's localStorage, dense on the desktop) and shows it, which reads the selected window again; without desk-history.js it says so in the sheet. closeDesk hides it and stops its clock; fromDesk closes it and opens the handle as a fresh root (openHandle, origin outside · where Desk decisions). Read-only: never a ruling, a draft, the Send target or the conversation.,
+  //   comment=Opens View's ⚖️ Desk decisions sheet over the whole frame (⋯ → Desk decisions): closes the menu, panels, Recent roots, the pickers, the ancestors and Boom, mounts opcDeskHistory once into #g-desk-host (transport GET /api/desk/history, open = fromDesk, close = closeDesk, its filters kept in this browser's localStorage, dense on the desktop) and shows it, which reads the selected window again; without desk-history.js it says so in the sheet. closeDesk hides it and stops its clock; fromDesk closes it and opens the handle as a fresh root (openHandle, origin outside · where Desk decisions). Read-only: never a ruling, a draft, the Send target or the conversation. openDesk(DR-…) is the deep link: the sheet's reveal clears the filters, reads All and lands on that exact card, scrolled in and highlighted (desktop, phone and a cold start); openDesk() with no id keeps the held filters.,
   // ]
-  function openDesk() {
+  function openDesk(ruling = null) {
     toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors(); closeBoom();
     $('desk').hidden = false;
     if (!desk) {
@@ -1375,6 +1387,8 @@ const glimpseView = (() => {
       if (!api?.mount) { $('desk-host').textContent = 'The Desk\'s decisions did not load (/desk-history.js): reload the page; the pane serves it from transcription-pane/static.'; return false; }
       desk = api.mount($('desk-host'), {open: fromDesk, close: closeDesk, storage: deskStorage, dense: embed === 'desktop'});
     }
+    const id = rulingIdOf(ruling);
+    if (id) return desk.reveal(id);
     void desk.show();
     return true;
   }

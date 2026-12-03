@@ -80,3 +80,16 @@ test('loads without a page: no decoration, no listeners, the API frozen',()=>{
   assert.ok(Object.isFrozen(a));
   assert.equal(a.HOLD_MS<500,true);
 });
+
+test('Desk ids stay whole anywhere in a conversation, including replies, stamps and recorded paths',()=>{
+  for (const text of ['DR-20261203-063','I read DR-20261203-063.','[desk:DR-20261203-063]',
+    '[/desk:DR-20261203-063]','memory/rulings/DR-20261203-063.md','ruling:DR-20261203-063']) {
+    assert.deepEqual(handles(text),['DR-20261203-063'],text);
+    const found=api().findHandles(text)[0];
+    assert.equal(text.slice(found.start,found.end),'DR-20261203-063');
+  }
+  for (const id of ['DR-20261203-06','DR-20261203-1000']) assert.deepEqual(handles(id),[id],'the stored record parser accepts the whole numeric suffix');
+  for (const text of ['DR-20261203-','prefixDR-20261203-063','DR-20261203-063-extra'])
+    assert.deepEqual(handles(text),[],text);
+  assert.deepEqual(handles('DR-20261203-063 [ap:QJ17FX] DR-20261203-060'),['DR-20261203-063','[ap:QJ17FX]','DR-20261203-060']);
+});

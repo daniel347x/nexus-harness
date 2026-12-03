@@ -97,6 +97,20 @@ his words (`settled`, `going-ahead`), the Desk has two more outcomes and one fla
 - `show_dan: true` on a ruling the Desk made itself puts it in the run's one
   finish notice to the primary.
 
+The pass-up and every ruling in the finish notice carry the whole record Dan's
+View card shows — title, program, outcome and state, times, question, ruling,
+recommendation, what it rests on by level, bar, waiting, gate, fate and every
+grill note — from one renderer (`desk_records.render_ruling_record`), each
+ruling wrapped whole in its own `[desk:DR-…]` stamps so the memory reads it as
+the Desk's, never as Dan's or the Manager's words. No routine overrule invitation
+is added; the Desk's own ruling text and the existing View controls and CLI stay
+unchanged. What it has already settled, decided or done reads as information,
+never as something Dan must act on. The Desk-only `oc_steer.DESK_CAP` is 64,000
+characters, granted by the Manager for whole ruling records (the measured B0311
+notice needs 9,952). The inbox agent keeps its 8,000-character `INBOX_CAP` and
+unchanged message construction. Over the Desk allowance a ruling is cut at a named
+line that says so and where it reads whole, never silently.
+
 Every run's first message carries Dan's recent conversation with the Manager as
 text: his words and the Manager's replies, never tool calls; other messages
 show only who sent them. It also carries the Manager's recent turns naming each

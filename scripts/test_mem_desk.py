@@ -67,7 +67,7 @@ def test_settled_computes_bar_and_round_trips(db, draft):
     message = records.compose_message(ruling)
     assert message.startswith("[desk:DR-20261202-001] A proxy ruling for Dan, by the Desk. Not Dan. Level 5.")
     assert message.endswith("[/desk:DR-20261202-001]")
-    assert "overrule DR-20261202-001" in message
+    assert "overrule DR-20261202-001" not in message   # no generated routine overrule offer
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -216,16 +216,20 @@ def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path, monke
     card.update(question="A long question " * 100, recommend="A long recommendation " * 100)
     cards = [{**card, "id": f"DR-20261202-{n:03d}"} for n in range(1, 101)]
     notice = records.card_notice({"batch": "B0231"}, cards, 3)
-    # Over the inbox batch's cap it is still cut, never silently: its last line names each cut ruling and its read.
-    assert len(notice) <= oc_steer.INBOX_CAP and notice.endswith("oc.sh desk settled --since 24h")
-    kept, line = notice.split(f"…\n✂️ Cut at {oc_steer.INBOX_CAP:,} characters: ")
-    cut = line.split(". Each reads whole in oc.sh desk history --json\nWhole cards: oc.sh desk cards --open")[0]
-    whole = [row[2:].split(" · ")[0] for row in kept.split("\n") if row.startswith("· ") and row.endswith("accepts).")]
+    # Over the Desk's cap it is still cut, never silently: each ruling is whole in its own stamps or named.
     ids = [c["id"] for c in cards]
-    assert whole and whole == ids[:len(whole)] and cut.split(", ") == ids[len(whole):]
-    monkeypatch.setattr(oc_steer, "INBOX_CAP", 3000)   # the one number, read from oc_steer, never a copy
-    small = records.card_notice({"batch": "B0231"}, cards[:3], 3)
-    assert len(small) <= 3000 and "✂️ Cut at 3,000 characters: DR-20261202-001, DR-20261202-002, DR-" in small
+    assert len(notice) <= oc_steer.DESK_CAP and notice.endswith("oc.sh desk settled --since 24h")
+    kept = [rid for rid in ids if f"[/desk:{rid}]" in notice]
+    assert notice.count("[desk:") == notice.count("[/desk:") == len(kept)
+    assert f"Title: {card['title']}" in notice and "Outcome: settled" in notice and "State: active" in notice
+    assert kept == ids[:len(kept)] and len(kept) < len(ids)
+    line = notice.split("✂️ Cut at ")[1].split(". Each reads whole")[0]
+    assert [rid for rid in ids[len(kept):] if rid in line] == ids[len(kept):]
+    assert "oc.sh desk history --json" in notice
+    monkeypatch.setattr(oc_steer, "DESK_CAP", 3000)   # the one number, read from oc_steer, never a copy
+    small = records.card_notice({"batch": "B0231"}, cards[:6], 3)
+    assert len(small) <= 3000 and "✂️ Cut at 3,000 characters: " in small
+    assert small.count("[desk:") == small.count("[/desk:")
     assert "answer: tell the Manager" in records.card_text(card)
     path = tmp_path / "memory"
     path.mkdir()
@@ -235,14 +239,32 @@ def test_card_notice_is_pointer_under_transport_bound(db, draft, tmp_path, monke
 
 def test_a_shown_ruling_the_size_of_dr_025_reaches_the_manager_whole():
     """DR-20261203-025 (2,654 characters, decided, show_dan) was cut mid-sentence by the notice's old 1,499 budget.
-    Within the inbox batch's INBOX_CAP, read from oc_steer, the notice carries it whole and cuts nothing."""
+    Within the Desk's DESK_CAP, read from oc_steer, the notice carries it whole and cuts nothing."""
     ruling = ("Routed to you. Run it beside P3–P7; it waits on none of them.\n\n" * 50)[:2654]
     assert len(ruling) == 2654
     shown = {"id": "DR-20261203-025", "item": {"program": "[ap:KAGHVA]"}, "question": "Who packs nexus-data?",
              "outcome": "decided", "ruling": ruling}
     notice = records.card_notice({"desk": "Desk-029", "batch": "B0295"}, [], 1, [shown])
-    assert " ".join(ruling.split()) in notice and "…" not in notice and "✂️" not in notice
-    assert oc_steer.MANAGER_CAP < len(notice) <= oc_steer.INBOX_CAP
+    assert ruling.strip() in notice and "…" not in notice and "✂️" not in notice   # whole, in its own lines
+    assert notice.count("[desk:") == notice.count("[/desk:") == 1
+    assert oc_steer.MANAGER_CAP < len(notice) <= oc_steer.DESK_CAP
+
+
+def test_the_two_rulings_in_a_real_sized_batch_fit_whole_in_the_desk_allowance():
+    """The measured B0311 bodies were 5,978 and 3,755 characters; its full notice was 9,952.
+    Invented text at those sizes proves the shared transport bound carries both, not just the first one."""
+    rulings = []
+    for number, size in ((61, 5978), (62, 3755)):
+        ruling = {"id": f"DR-20261203-{number:03d}", "title": "A complete ruling", "outcome": "decided",
+                  "state": "active", "question": "What next?", "ruling": "x", "item": {"program": "[ap:KAGHVA]"}}
+        ruling["ruling"] = "x" * (size - len(records.render_ruling_record(ruling)) + 1)
+        assert len(records.render_ruling_record(ruling)) == size
+        rulings.append(ruling)
+    notice = records.card_notice({"desk": "Desk-045", "batch": "B0311"}, [], 2, rulings)
+    assert oc_steer.DESK_CAP == 64_000 and oc_steer.INBOX_CAP == 8000
+    assert oc_steer.INBOX_CAP < len(notice) <= oc_steer.DESK_CAP
+    assert "✂️" not in notice and notice.count("[desk:") == notice.count("[/desk:") == 2
+    assert all(ruling["ruling"] in notice for ruling in rulings)
 
 
 @pytest.fixture
@@ -608,7 +630,9 @@ def test_decided_needs_no_words_at_the_bar_but_keeps_the_gate_and_the_quotation_
     ruling = {**draft, "id": "DR-20261202-020", "notes": result.notes}
     message = records.compose_message(ruling)
     assert message.startswith("[desk:DR-20261202-020] Decided by the Desk, acting as the Manager. Not Dan. Level 5.")
-    assert "overrule DR-20261202-020" in message and message.endswith("[/desk:DR-20261202-020]")
+    assert "overrule DR-20261202-020" not in message and message.endswith("[/desk:DR-20261202-020]")
+    flagged = records.compose_message({**ruling, "show_dan": True})
+    assert "possibly important" not in flagged and "overrule DR-20261202-020" not in flagged
     assert not records.evaluate({**draft, "ruling": ""}, db, modes()).allowed
     gate = {"hard_to_reverse": True, "surprising_without_context": True, "real_tradeoff": True, "why": "All three."}
     assert "must be to-dan" in "\n".join(records.evaluate({**draft, "gate1": gate}, db, modes()).reasons)
@@ -619,7 +643,8 @@ def test_decided_needs_no_words_at_the_bar_but_keeps_the_gate_and_the_quotation_
 def test_to_manager_needs_its_matter_and_a_recommendation_and_fits_the_managers_bound(db, draft):
     draft.update(outcome="to-manager", recommend=None)
     assert "recommendation for the Manager" in "\n".join(records.evaluate(draft, db, modes()).reasons)
-    draft.update(recommend="Act now on Dan's behalf: merge; then tell him.", ruling="A long matter. " * 600)
+    draft.update(recommend="Act now on Dan's behalf: merge; then tell him.",
+                 ruling="A long matter. " * (oc_steer.DESK_CAP // len("A long matter. ") + 100))
     result = records.evaluate(draft, db, modes())
     assert result.allowed
     ruling = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:KAGHVA]",
@@ -627,15 +652,134 @@ def test_to_manager_needs_its_matter_and_a_recommendation_and_fits_the_managers_
         run="DK-20261202-111830", session="cc-fake", now=NOW, to="primary", label="Desk-014 asks")
     assert ruling["sent"]["state"] == "sending" and ruling["sent"]["to"] == "primary"
     message = records.compose_message(ruling)
-    assert len(message) <= oc_steer.INBOX_CAP   # the Desk's one bound to the primary, read from oc_steer
-    assert message.startswith("[desk:DR-20261202-021] Passed up to the Manager by the Desk")
-    assert "Recommended: Act now on Dan's behalf" in message and "Dan sees this either way" in message
-    assert "oc.sh desk close DR-20261202-021" in message and message.endswith("[/desk:DR-20261202-021]")
+    assert len(message) <= oc_steer.DESK_CAP   # the Desk's one bound to the primary, read from oc_steer
+    assert message.startswith("[desk:DR-20261202-021] ℹ️ Passed up to the Manager by the Desk")
+    assert message.endswith("[/desk:DR-20261202-021]")
+    for line in ("Title: Bring the Desk live", "Program: [ap:KAGHVA]", "Outcome: to-manager",
+                 "State: active", "ID: DR-20261202-021", "L5 · a proxy ruling · Not Dan",
+                 "Question: Shadow or live?", "Recommended: Act now on Dan's behalf"):
+        assert line in message, line
+    assert "Dan sees this either way" in message and "✂️ Cut to fit" in message   # named, never silent
+    assert "oc.sh desk close DR-20261202-021 --note-file F" in message
     card = records.card_text(ruling)
-    assert "Recommended to the Manager: Act now" in card and ("A long matter. " * 600).strip() in card   # whole
+    assert "Recommended to the Manager: Act now" in card and draft["ruling"].strip() in card   # whole
     basic = "A basic matter, the size of DR-20261203-025. " * 59   # 2,655 characters: whole, never cut at 1,300
     assert basic.strip() in records.compose_message({**ruling, "ruling": basic})
     assert "show_dan must be true or false" in records.validate_draft({**draft, "show_dan": "yes"})
+
+
+def test_the_manager_gets_the_whole_ruling_record_the_card_shows(db, draft):
+    """Every field of View's card (desk-history.js mount) travels in the Manager's copy: stable single-line identity
+    headers, then ruled/asked/sent times, question, ruling, recommendation, L5, rests-on by level, bar, waiting, gate,
+    fate and each grill note whole — wrapped in the ruling's own stamps, and info (ℹ️), not a raised hand."""
+    draft.update(outcome="to-manager", recommend="Act on Dan's behalf: merge.",
+                 ruling="Merge it.\n\nThen restart after the session-id check.")
+    draft["notes"].append({"n": 2, "basis": "fact", "load_bearing": True, "q": "Built?",
+                           "a": "Yes.", "pointer": "[ap:JFZB4N] F3", "checked_at": records.iso(NOW)})
+    result = records.evaluate(draft, db, modes())
+    ruling = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:KAGHVA]",
+        "sender": "Conductor -009 of [ap:KAGHVA]", "at": records.iso(NOW - 3600000)},
+        ruling_id="DR-20261202-030", desk="Desk-014", run="DK-20261202-111830", session="cc-fake",
+        now=NOW, to="primary", label="Desk-014 asks")
+    ruling.update(state="overruled", fate={**ruling["fate"], "overruled_by": records.iso(NOW),
+                                           "note": "Dan chose otherwise."})
+    message = records.compose_message(ruling)
+    assert message.startswith("[desk:DR-20261202-030] ℹ️ Passed up to the Manager by the Desk")
+    assert message.endswith("[/desk:DR-20261202-030]")
+    for line in ("Title: Bring the Desk live", "Program: [ap:KAGHVA]", "Outcome: to-manager",
+                 "State: overruled", "ID: DR-20261202-030", "L5 · a proxy ruling · Not Dan",
+                 "From: Conductor -009 of [ap:KAGHVA]",
+                 "Ruled: 2026-12-02 06:30 EST · Desk-014 · DK-20261202-111830",
+                 "Asked: 2026-12-02 05:30 EST · item B0231.1",
+                 "Sent: 2026-12-02 06:30 EST (sending) → primary",
+                 "Question: Shadow or live?",
+                 "Ruling:\nMerge it.\n\nThen restart after the session-id check.",
+                 "Recommended: Act on Dan's behalf: merge.",
+                 "Rests on: L1 Dan's own words ×1 · fact ×1", "Bar: L1+L2 · met ✓",
+                 "Waiting: the Desk launch (critical)",
+                 "Gate: hard to reverse no · surprising without context no · a real trade-off no — A local reversible launch.",
+                 "Fate: Overruled · 2026-12-02 06:30 EST · Dan chose otherwise.",
+                  "Grill notes (2):", "1. quoted · L1 Dan's own words · load-bearing · ✓ verified",
+                 "   Q: Did Dan choose?", "   A: Yes.", "   “No shadow. Just bring it live.”",
+                 "2. fact · load-bearing", "   pointer [ap:JFZB4N] F3 · read 2026-12-02T11:30:00Z",
+                 "Dan sees this either way, even if you act on it.",
+                 "When done: oc.sh desk close DR-20261202-030 --note-file F"):
+        assert line in message, line
+    assert "oc.sh desk overrule" not in message   # a decided ruling is information, not a routine overrule offer
+
+
+def test_identity_headers_stay_single_line_while_ruling_and_evidence_keep_their_lines(db, draft):
+    draft.update(title="Bring the Desk\nlive", outcome="to-manager", recommend="Act.")
+    result = records.evaluate(draft, db, modes())
+    ruling = records.build_ruling(draft, result, {"ref": "B0231.1", "program": "[ap:31RYU5]"},
+        ruling_id="DR-20261202-040", desk="Desk-014", run="DK-1", session="cc-fake", now=NOW, to="primary")
+    ruling.update(ruling="First line.\n\nSecond line.", question="A question\nwith a break?")
+    message = records.compose_message(ruling)
+    assert "Title: Bring the Desk live\n" in message and "Title: Bring the Desk\nlive" not in message
+    assert "Ruling:\nFirst line.\n\nSecond line." in message
+    assert "Question: A question\nwith a break?" in message
+
+
+def test_info_not_a_raised_hand_except_an_active_card_for_dan():
+    base = {"id": "DR-20261202-050", "title": "A question", "question": "A question", "ruling": "Answer.",
+            "item": {"program": "[ap:31RYU5]"}, "outcome": "to-dan", "state": "active"}
+    assert records.desk_mark(base) == "✋"
+    assert records.desk_mark({**base, "state": "answered"}) == "ℹ️"      # already decided: information
+    assert records.desk_mark({**base, "outcome": "decided"}) == "ℹ️"
+    notice = records.card_notice({"desk": "Desk-014", "batch": "B0231"}, [base], 1,
+                                 [{**base, "id": "DR-20261202-051", "outcome": "decided"}])
+    assert "[desk:DR-20261202-050] ✋ " in notice and "[desk:DR-20261202-051] ℹ️ " in notice
+    assert "For Dan to decide (1):" in notice and "Done by the Desk; Dan should see (1):" in notice
+
+
+def test_no_generated_overrule_offer_reinterprets_the_desks_visibility_or_gate_flags():
+    decided = {"id": "DR-20261202-060", "title": "Restarted", "question": "Restart?", "ruling": "Restarted.",
+               "outcome": "decided", "state": "active", "item": {"program": "[ap:31RYU5]"}, "show_dan": False}
+    assert "overrule" not in records.card_notice({"batch": "B1"}, [], 1, [decided])
+    flagged = {**decided, "id": "DR-20261202-061", "show_dan": True}
+    notice = records.card_notice({"batch": "B1"}, [], 1, [flagged])
+    assert "possibly important" not in notice and "oc.sh desk overrule" not in notice
+    concern = {**flagged, "gate1": {"hard_to_reverse": True, "surprising_without_context": True, "real_tradeoff": True}}
+    assert "oc.sh desk overrule" not in records.render_ruling_record(concern)
+    actual = {**concern, "ruling": "Dan may overrule this important choice with oc.sh desk overrule DR-20261202-061."}
+    assert actual["ruling"] in records.render_ruling_record(actual), "The Desk's own words are never rewritten."
+
+
+def test_ruling_renderer_keeps_climbed_source_levels_said_times_wiped_fate_and_multiline_waiting():
+    ruling = {"id": "DR-20261202-062", "outcome": "decided", "state": "wiped", "title": "A complete record",
+              "item": {}, "ruling": "The original ruling.", "waiting": {"what": "First line.\nSecond line."},
+              "fate": {"wiped": "2026-12-02T11:30:00Z", "note": "Removed from the active decisions."},
+              "rests_on": [
+                  {"ref": "source", "level": 3, "effective_level": 1, "said_at": "2026-12-01T10:00:00Z", "verified": True},
+                  {"ref": "unmatched", "level": 2, "said_at": "2026-12-01T11:00:00Z", "verified": True}],
+              "notes": [{"basis": "quoted", "load_bearing": True, "level": 1, "ref": "source",
+                         "q": "What did Dan say?", "a": "These words.", "quote": "Keep the whole record."}]}
+    text = records.render_ruling_record(ruling)
+    assert "L3 → L1 Dan's own words" in text
+    assert "said 2026-12-01 05:00 EST" in text and "said 2026-12-01 06:00 EST" in text
+    assert "Fate: Wiped · 2026-12-02 06:30 EST · Removed from the active decisions." in text
+    assert "Waiting: First line.\nSecond line." in text
+
+
+def test_a_pass_up_over_the_bound_is_cut_at_a_named_line_never_silently(monkeypatch):
+    ruling = {"id": "DR-20261202-070", "outcome": "to-manager", "state": "active", "title": "Big",
+              "question": "Act?", "ruling": "A long matter. " * 900, "recommend": "Act.",
+              "item": {"program": "[ap:KAGHVA]"}, "sent": {"state": "sending"}, "bar": [1], "bar_met": True}
+    monkeypatch.setattr(oc_steer, "DESK_CAP", 1200)
+    message = records.compose_message(ruling)
+    assert len(message) <= 1200 and message.startswith("[desk:DR-20261202-070]")
+    assert message.endswith("[/desk:DR-20261202-070]")
+    assert "✂️ Cut to fit 1,200 characters: DR-20261202-070 reads whole" in message
+
+
+def test_absent_fields_read_honestly_never_python_none():
+    notice = records.card_notice({"batch": "B1"}, [], 1,
+                                 [{"id": "DR-20261202-080", "outcome": "parked", "ruling": "Held."}])
+    for line in ("Title: DR-20261202-080", "Program: none", "Outcome: parked", "State: none",
+                 "Ruled: not recorded", "Recommended: none given", "Rests on: nothing recorded",
+                 "Bar: none set", "Fate: none yet", "Grill notes: none", "Parked by the Desk"):
+        assert line in notice, line
+    assert "None" not in notice
 
 
 def rule(cfg, db, directory, run, draft, outcome, **extra):
@@ -674,7 +818,8 @@ def test_finish_tells_the_manager_what_dan_should_see_and_cards_list_pass_ups(tm
         return 0, "delivered"
     assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(), steer_fn=send) == 0
     assert len(notices) == 1 and len(notices[0]) < 1500
-    assert "Done by the Desk; Dan should see (1):" in notices[0] and "decided: Restarted the proxy." in notices[0]
+    assert "Done by the Desk; Dan should see (1):" in notices[0]
+    assert "Outcome: decided" in notices[0] and "Restarted the proxy." in notices[0]
     assert "1 settled or decided without Dan" in notices[0] and "For Dan to decide" not in notices[0]
     capsys.readouterr()
     assert oc_desk.cmd_settled(args("settled", "--since", "100000d"), cfg) == 0

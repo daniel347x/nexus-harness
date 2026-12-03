@@ -64,10 +64,11 @@ ${'x'.repeat(30)}</pre>
     const tap=async(p,kind='mouse')=>{fire(p,'pointerdown',{kind});fire(p,'pointerup',{kind});return fire(p,'click',{kind});};
     const menu=()=>d.querySelector('.opc-handle-menu');
 
-    // ---- the pages load it, last
+    // ---- every page loads it once, after its entry point; additive Help / frame modules may follow it
     const pages=await Promise.all(['index.html','sessions.html','m.html','m-programs.html','glimpse.html'].map(async f=>[f,await (await fetch(S+f)).text()]));
-    check('all five pages load handle-links.js once, after their own scripts',pages.every(([f,t])=>{const all=[...t.matchAll(/<script src="([^"]+)"/g)].map(m=>m[1]);
-      return all.filter(s=>/handle-links\.js$/.test(s)).length===1&&/handle-links\.js$/.test(all.at(-1));}));
+    const owners={'index.html':'app.js','sessions.html':'sessions.js','m.html':'m.js','m-programs.html':'sessions.js','glimpse.html':'glimpse.js'};
+    check('all five pages load handle-links.js once, after their own entry point',pages.every(([f,t])=>{const all=[...t.matchAll(/<script src="([^"]+)"/g)].map(m=>m[1].split('/').at(-1));
+      return all.filter(s=>s==='handle-links.js').length===1&&all.indexOf(owners[f])>=0&&all.indexOf('handle-links.js')>all.indexOf(owners[f]);}));
 
     // ---- decoration: exactly the handles, paint only
     await until(()=>api.stats().ranges>0,'first scan');
@@ -181,6 +182,18 @@ ${'x'.repeat(30)}</pre>
     $('stream').textContent='again 12345678';await until(()=>lit().includes('12345678'),'stream again');
     $('stream').remove();await sleep(120);
     check('re-renders: added text decorated, edited text re-read, removed nodes pruned',!lit().includes('12345678')&&!lit().includes('b0b0cafe'));
+
+    // ---- Desk ruling ids use the same opener, including a numeric suffix beyond 999 and a Markdown link
+    const deskBox=d.createElement('div');
+    deskBox.style.cssText='position:fixed;top:10px;right:10px;background:#232a36;padding:8px;z-index:5';
+    deskBox.innerHTML='<span>DR-20261203-1000</span><br><a href="https://example.invalid/old">DR-20261203-063</a>';
+    d.body.append(deskBox);fx.opened.length=0;
+    const deskPlain=at(deskBox,'DR-20261203-1000'),deskLink=at(deskBox,'DR-20261203-063');
+    check('Desk ids hit as complete ids, both plain and inside a Markdown link',
+      api.handleAt(deskPlain.x,deskPlain.y)?.handle==='DR-20261203-1000'&&api.handleAt(deskLink.x,deskLink.y)?.handle==='DR-20261203-063');
+    await tap(deskPlain);await tap(deskLink);
+    check('both Desk id gestures open View, never the other link destination',fx.opened.join()==='DR-20261203-1000,DR-20261203-063'&&fx.windowOpens.length===0);
+    deskBox.remove();fx.opened.length=0;
 
     // ---- routes: this page's own View, else the page around the frame, else one reused View tab
     w.opcOpenInView=undefined;window.opcOpenInView=h=>fx.parentOpened.push(h);

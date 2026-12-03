@@ -64,10 +64,14 @@
 .desk-warn { color: var(--desk-warn); font-size: 13.5px; overflow-wrap: anywhere; }
 .desk-error { padding: 6px 8px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 13.5px; overflow-wrap: anywhere; }
 .desk-empty { padding: 14px 6px; color: var(--desk-dim); }
+.desk-missing { padding: 10px 6px; color: var(--desk-dim); }
 .desk-age { flex: 0 0 auto; font-size: 12px; color: var(--desk-faint); white-space: nowrap; }
 
 .desk-card { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--desk-line); border-radius: 12px; background: var(--desk-card);
   overflow-wrap: anywhere; box-shadow: inset 3px 0 0 var(--desk-edge, transparent); }
+/* The card a direct ruling link landed on: marked for as long as the sheet shows it, through repaints. */
+.desk-card[data-target="true"] { border-color: #91baff; background: #223049;
+  box-shadow: 0 0 0 2px rgba(145,186,255,.55), inset 3px 0 0 var(--desk-edge, transparent); }
 .desk-card > * { flex: 0 0 auto; min-width: 0; }
 .desk-card[data-outcome="settled"] { --desk-edge: #7ee2a0; }
 .desk-card[data-outcome="going-ahead"] { --desk-edge: #7fdbe0; }
@@ -78,6 +82,7 @@
 .desk-card[data-outcome="returned"] { --desk-edge: #c9a7ff; }
 .desk-card[data-state="wiped"] { opacity: .6; }
 .desk-card-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.desk-nature { flex: 0 0 auto; font-size: 15px; line-height: 1; }
 .desk-outcome, .desk-state { padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; }
 .desk-outcome[data-outcome="settled"] { color: #7ee2a0; }
 .desk-outcome[data-outcome="going-ahead"] { color: #7fdbe0; }

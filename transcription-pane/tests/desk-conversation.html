@@ -1,0 +1,190 @@
+<!doctype html><meta charset="utf-8"><title>Desk messages: actual desktop conversation, phone Chat and View</title>
+<style>body{margin:0;background:#151922;color:#e4e8ef;font:15px system-ui}h1{font-size:18px;margin:8px}iframe{border:0;display:block;width:1100px;height:820px}iframe[hidden]{display:none}pre{white-space:pre-wrap}#phone{width:390px;height:844px}#view{width:1100px;height:820px}</style>
+<h1 id="caption">Desk message in the conversation</h1>
+<iframe id="desktop" title="Actual desktop conversation"></iframe>
+<iframe id="phone" title="Actual phone Chat" hidden></iframe>
+<iframe id="view" title="Actual desktop View" hidden></iframe>
+<pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],evidence={requests:[],opens:[],copies:[],errors:[],shots:[],timings:{}};
+  window.deskConversationEvidence=evidence;
+  const check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const until=async(fn,what)=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
+  const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+  const read=async(name,root=base)=>{const response=await fetch(new URL(name,root));if(!response.ok)throw Error(name+' HTTP '+response.status);return response.text();};
+  const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  const S='/transcription-pane/static/';
+  const asset=(attr,file)=>attr+'="'+(file==='tool-record-text.js'||file==='tool-preview-core.js'?
+    '/chrome-extension/codenomad-session-watcher/':S)+file+'"';
+  const rewrite=html=>html.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,attr,file)=>asset(attr,file));
+  const shot=async name=>{const token=name+'-'+Date.now();window.shotRequest={name,token};await until(()=>window.shotApplied===token,'screenshot '+name);evidence.shots.push(name);};
+  const click=async(frame,node)=>{node.scrollIntoView({block:'nearest'});await sleep(30);const a=frame.getBoundingClientRect(),b=node.getBoundingClientRect();
+    for(const action of ['press','release']){const token=action+'-'+Date.now();window.mouseRequest={action,x:a.left+b.left+b.width/2,y:a.top+b.top+b.height/2,token};await until(()=>window.mouseApplied===token,'trusted '+action);}};
+  const desktop=document.getElementById('desktop'),phone=document.getElementById('phone'),view=document.getElementById('view'),caption=document.getElementById('caption');
+  let dw,pw,desktopApi,phoneApi,r,oldMessage,newMessage,history;
+  try {
+    history=await (await fetch('fixtures/desk/history.json')).json();r=history.rulings.find(record=>record.id===history.targetId)||history.rulings[0];
+    const reference=history.rulings.find(record=>record.id!==r.id) || r;
+    oldMessage=history.message || 'Desk-045 writes: [desk:'+r.id+'] Passed up to the Manager by the Desk, at its discretion. Not Dan. Level 5.\n'+
+      r.ruling+'\nRecommended: '+(r.recommend || 'Keep the current plan.')+'\n[/desk:'+r.id+']\n\n(from Desk-045, not Dan)';
+    newMessage=history.fullMessage || 'Desk-045 writes: [desk:'+r.id+']\nTitle: '+r.title+'\nProgram: '+r.item.program+'\nOutcome: '+r.outcome+
+      '\nState: '+r.state+'\nQuestion: '+r.question+'\nRuling:\n'+r.ruling+'\n[/desk:'+r.id+']';
+    evidence.record={id:r.id,title:r.title,program:r.item.program,recorded:!!history.message,sourceCharacters:oldMessage.length};
+    const files={};
+    for(const name of ['sessions.html','sessions.css','conversation-reader.js','conversation-row.js','conversation.js','conversation-rounds.js',
+      'conversation-presenter.js','conversation-presenter.css','conversation-selection.js','sessions.js','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','handle-links.js','m.html','m.css','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','m.js',
+      'tool-reading.js','refine-view.js','seen-latest.js','quota-halt.js','manager-order.js','vendor/highlight.min.js','diff-view.js','diff-view.css'])
+      files[name]=await read(name);
+    const records=await read('tool-record-text.js',shared),previews=await read('tool-preview-core.js',shared);
+    const transport=`
+      const fx=top.deskConversationEvidence;
+      addEventListener('error',event=>fx.errors.push(String(event.message)));
+      addEventListener('unhandledrejection',event=>fx.errors.push(String(event.reason?.message||event.reason)));
+      const memory=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return memory.size;},key:i=>[...memory.keys()][i]||null,
+        getItem:key=>memory.get(key)||null,setItem:(key,value)=>memory.set(key,String(value)),removeItem:key=>memory.delete(key)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>fx.copies.push(text),readText:async()=>''}});
+      const env=value=>({schemaVersion:1,backend:'claude',...value}),json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});
+      const session=window.fixtureSession={source:'host',role:'Manager',displayRole:'manager',uuid:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        executionId:'cc-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',generation:1,sessionRef:'desk-manager',targetRef:'desk-target',title:'Manager-Session-355',
+        scopes:[{scopeRef:'main',label:'main'}],createdAt:1800000000,lifecycle:'sleeping',capabilities:{reconnect:true},liveState:{}};
+      const event=(seq,kind,text)=>({seq,kind,text,uuid:'desk-message-'+seq,recordRef:'desk-message-'+seq,scope:'main',status:'stored',partial:false,calls:[],thinking:[],time:1800000000+seq});
+      window.fixtureEvents=[event(0,'assistant','The Desk message follows.'),event(1,'user',${JSON.stringify(oldMessage)}),
+        event(2,'assistant','I read '+${JSON.stringify(r.id)}+'. Also ['+${JSON.stringify(reference.id)}+'](https://example.invalid/old-target).'),event(3,'user',${JSON.stringify(newMessage)})];
+      window.fetch=async(url,options={})=>{
+        const u=new URL(String(url),top.location.href),q=Object.fromEntries(u.searchParams);fx.requests.push([u.pathname+u.search,options.method||'GET']);
+        if(u.pathname==='/api/desk/history')return json({...${JSON.stringify(history)},schemaVersion:1,ok:true,since:q.since,readAt:Date.now(),servedAt:Date.now()});
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[session],hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/claude/events')return json(env({...session,sessionRef:'desk-manager',scopeRef:'main',fileEpoch:'desk-epoch',leafRef:'desk-leaf',targetRef:'desk-target',
+          status:'complete',change:'snapshot',events:q.cursor?[]:window.fixtureEvents,hasMore:false,deltaCursor:'desk-delta',eventUpdates:[],branches:[]}));
+        if(u.pathname==='/api/claude/state')return json(env({...session,liveState:{native_session_state:'idle',primary_turn_open:false}}));
+        if(u.pathname==='/api/claude/subagents')return json(env({sessions:[],hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/tool-selection')return json({schemaVersion:1,epoch:'desk-mail',revision:1,selection:null});
+        if(u.pathname==='/api/pins')return json({schemaVersion:1,pins:{}});
+        if(u.pathname==='/api/program-cards')return json({schemaVersion:1,groups:[],card_cores:[]});
+        if(u.pathname==='/api/opencode/programs')return json({schemaVersion:1,backend:'opencode',status:'complete',sessions:[]});
+        if(u.pathname.startsWith('/api/opencode/'))return json({schemaVersion:1,backend:'opencode',status:'unavailable',sessions:[],error:'inert fixture'});
+        throw Error('No live IO: '+u.pathname);
+      };
+      window.BroadcastChannel=class{postMessage(){}};
+    `;
+    const inline=(html,styles,scripts)=>html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<base href="'+base.href+'">'+styles.map(x=>'<style>'+x+'</style>').join('')+'</head>')
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    const desktopScripts=[transport,records,previews,files['vendor/marked.umd.js'],files['vendor/purify.min.js'],files['message-markdown.js'],
+      files['conversation-reader.js'],files['conversation-row.js'],files['conversation.js'],files['conversation-rounds.js'],
+      files['conversation-presenter.js'],files['conversation-selection.js'],
+      files['sessions.js'].replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.fixtureApi=history;'),files['handle-links.js']];
+    const loaded=new Promise(resolve=>desktop.onload=resolve);
+    desktop.srcdoc=inline(files['sessions.html'],[files['sessions.css'],files['conversation-presenter.css']],desktopScripts);
+    await loaded;dw=desktop.contentWindow;await until(()=>dw.fixtureApi,'desktop API');desktopApi=dw.fixtureApi;
+    const openedDesktop=await desktopApi.browse(dw.fixtureSession,null,null,{readOnly:true});
+    evidence.desktopOpen={result:openedDesktop?.outcome,session:desktopApi.state.session,status:desktopApi.state.status,error:desktopApi.state.error,
+      rows:desktopApi.state.rows.size,body:dw.document.getElementById('history-status')?.textContent};
+    await until(()=>desktopApi.state.rows.size>=4,'desktop rows');
+    const row=[...desktopApi.state.rows.values()].find(x=>x.event.text===oldMessage),fullRow=[...desktopApi.state.rows.values()].find(x=>x.event.text===newMessage);
+    await until(()=>row.prose.querySelector('.opc-desk-title')?.textContent===r.title,'legacy title');
+    check('desktop stamped message is one compact ruling line, with the recorded title and program',row.prose.querySelectorAll('.opc-desk-entry').length===1&&
+      row.prose.querySelector('.opc-desk-program').textContent===r.item.program&&row.copySource===oldMessage);
+    check('desktop whole ruling reaches the row unchanged while display is compact',fullRow.copySource===newMessage&&fullRow.event.text===newMessage&&fullRow.prose.dataset.rendering==='desk');
+    // The unchanged ordinary rendering path is exactly the old full-text presentation.
+    dw.opcMessageMarkdown.render(row.prose,oldMessage,true);fullRow.node.hidden=true;row.node.scrollIntoView({block:'start'});await sleep(60);
+    evidence.beforeHeight=row.prose.getBoundingClientRect().height;
+    await shot('desktop-before');
+    dw.opcMessageMarkdown.render(row.prose,oldMessage,true,{desk:true});await until(()=>row.prose.querySelector('.opc-desk-title')?.textContent===r.title,'after title');
+    row.node.scrollIntoView({block:'center'});await sleep(60);evidence.afterHeight=row.prose.getBoundingClientRect().height;
+    check('desktop replaces the green wall, not the exact source',evidence.afterHeight<evidence.beforeHeight&&row.copySource===oldMessage);
+    await shot('desktop-after');
+    const range=dw.document.createRange();range.selectNodeContents(row.prose.querySelector('.opc-desk-title'));dw.getSelection().addRange(range);
+    const selected=dw.getSelection().toString(),mounted=row.prose.firstChild;
+    desktopApi.reconcile([row.event],'desk-delta','desk-epoch');await sleep(20);
+    check('selecting and repainting keeps the compact title selected and its nodes mounted',dw.getSelection().toString()===selected&&row.prose.firstChild===mounted);
+    dw.getSelection().removeAllRanges();
+    const viewHtml=rewrite(await read('glimpse.html'));
+    const viewPage=query=>{
+      const mock=`
+        const fx=top.deskConversationEvidence,realFetch=window.fetch.bind(window),mem=new Map();
+        addEventListener('error',event=>fx.errors.push('View: '+event.message));
+        Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:key=>mem.get(key)||null,setItem:(key,value)=>mem.set(key,String(value)),removeItem:key=>mem.delete(key)}});
+        const json=(body,status=200)=>new Response(JSON.stringify(body),{status});
+        window.fetch=async(url,options={})=>{const u=new URL(String(url),top.location.href);fx.requests.push([u.pathname+u.search,options.method||'GET']);
+          if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
+          if(u.pathname==='/api/desk/history')return json({...${JSON.stringify(history)},schemaVersion:1,ok:true,since:u.searchParams.get('since'),readAt:Date.now(),servedAt:Date.now()});
+          if(u.pathname==='/api/glimpse/catalog')return json({schemaVersion:1,docks:[],groups:[],errors:[]});
+          if(u.pathname.startsWith('/api/marks/')||u.pathname==='/api/view/roots')return json({schemaVersion:1,revision:'1',entries:{},available:true});
+          if(u.pathname==='/api/glimpse/render')throw Error('A Desk id must not render as a Workflowy node');
+          return json({schemaVersion:1,error:'inert fixture'},404);
+        };
+      `;
+      return viewHtml.replace('<head>','<head><base href="'+base.href+'"><script>'+safe(mock)+'<\/script>')
+        .replace('src="'+S+'glimpse.js"','data-fixture-glimpse="true"') // start once, with the actual requested cold URL below
+        .replace('</body>','<script>'+safe(files.glimpseQuery.replace("globalThis.location?.search || ''",JSON.stringify(query)))+'<\/script></body>');
+    };
+    files.glimpseQuery=await read('glimpse.js');
+    const desktopView=dw.document.getElementById('desktop-view-frame');let desktopUrl=null;
+    Object.defineProperty(desktopView,'src',{configurable:true,set(value){
+      desktopUrl=String(value);evidence.opens.push({device:'desktop',handle:new URL(value,location.href).searchParams.get('handle')});
+      this.setAttribute('src','about:blank');this.srcdoc=viewPage(new URL(value,location.href).search);
+    }});
+    const started=performance.now();await click(desktop,row.prose.querySelector('.opc-desk-view'));
+    await until(()=>desktopView.contentWindow?.opcGlimpseView?.desk()?.element.querySelector('.desk-card[data-target="true"]'),'desktop focused ruling');
+    evidence.timings.desktopColdLinkMs=Math.round(performance.now()-started);
+    const target=desktopView.contentWindow.opcGlimpseView.desk().element.querySelector('.desk-card[data-target="true"]');
+    check('desktop link lands on the exact highlighted card, with the ruling whole',target.dataset.id===r.id&&target.querySelector('.desk-ruling')._messageSource===r.ruling&&
+      evidence.opens.at(-1).handle===r.id);
+    caption.textContent='The link lands on the highlighted ruling in View';await shot('desktop-view');
+    const reply=[...desktopApi.state.rows.values()].find(x=>x.event.kind==='assistant'&&x.event.text.includes(r.id));
+    reply.node.scrollIntoView({block:'center'});await sleep(30);
+    const walker=dw.document.createTreeWalker(reply.prose,dw.NodeFilter.SHOW_TEXT);let tokenNode=null,offset=-1;
+    for(let n=walker.nextNode();n;n=walker.nextNode())if(n.data.includes(r.id)){tokenNode=n;offset=n.data.indexOf(r.id);break;}
+    const tokenRange=dw.document.createRange();tokenRange.setStart(tokenNode,offset);tokenRange.setEnd(tokenNode,offset+r.id.length);
+    const tokenBox=tokenRange.getBoundingClientRect(),outer=desktop.getBoundingClientRect();
+    const beforeReplyReads=evidence.requests.filter(([url])=>url.startsWith('/api/desk/history')).length;
+    for(const action of ['press','release']){const token='reply-'+action+'-'+Date.now();window.mouseRequest={action,x:outer.left+tokenBox.left+tokenBox.width/2,y:outer.top+tokenBox.top+tokenBox.height/2,token};await until(()=>window.mouseApplied===token,'reply id click');}
+    await sleep(40);
+    check('a plain DR id in a Manager reply opens the same highlighted ruling through handle-links',desktopView.contentWindow.opcGlimpseView.desk().element.querySelector('.desk-card[data-target="true"]')?.dataset.id===r.id&&
+      evidence.requests.filter(([url])=>url.startsWith('/api/desk/history')).length>beforeReplyReads);
+    await click(desktop,reply.prose.querySelector('a[href]'));await sleep(40);
+    check('a DR id written as a Markdown link still opens that ruling, not the other URL',desktopView.contentWindow.opcGlimpseView.desk().element.querySelector('.desk-card[data-target="true"]')?.dataset.id===reference.id);
+    // Actual phone shell and its old Chat row painter, not a common-presenter substitute.
+    desktop.hidden=true;view.hidden=true;phone.hidden=false;caption.textContent='The same Desk message in phone Chat';
+    const phoneScripts=[transport,files['vendor/marked.umd.js'],files['vendor/purify.min.js'],files['message-markdown.js'],records,previews,
+      files['tool-reading.js'],files['vendor/highlight.min.js'],files['diff-view.js'],files['refine-defaults.js'],files['refine-core.js'],
+      files['refine-settings.js'],files['context-service.js'],files['refine-view.js'],files['seen-latest.js'],files['quota-halt.js'],files['manager-order.js'],
+      files['conversation-selection.js'],files['conversation-reader.js'],files['m.js']+'\nwindow.fixtureApi=phoneManager;',files['handle-links.js']];
+    const phoneLoaded=new Promise(resolve=>phone.onload=resolve);phone.srcdoc=inline(files['m.html'],[files['m.css'],files['diff-view.css']],phoneScripts);
+    await phoneLoaded;pw=phone.contentWindow;await until(()=>pw.fixtureApi,'phone API');phoneApi=pw.fixtureApi;
+    await until(()=>phoneApi.state.managers.length,'phone Manager list');await phoneApi.selectManager(pw.fixtureSession.executionId);
+    await until(()=>{evidence.phoneState={selected:phoneApi.state.selected,rows:phoneApi.state.chat?.rows.size,error:phoneApi.state.chat?.readError};
+      return pw.document.querySelectorAll('.opc-desk-entry').length>=2;},'phone compact rows');
+    const phoneRow=[...phoneApi.state.chat.rows.values()].find(x=>x.event.text===oldMessage);
+    check('phone Chat uses the same compact title and retains the whole source',phoneRow.body.dataset.rendering==='desk'&&phoneRow.event.text===oldMessage&&
+      phoneRow.body.querySelectorAll('.opc-desk-entry').length===1);
+    await until(()=>phoneRow.body.querySelector('.opc-desk-title')?.textContent===r.title,'phone legacy title');
+    const phoneFull=[...phoneApi.state.chat.rows.values()].find(x=>x.event.text===newMessage);phoneFull.node.hidden=true;
+    pw.opcMessageMarkdown.render(phoneRow.body,oldMessage,true);phoneRow.node.scrollIntoView({block:'start'});await sleep(60);await shot('phone-before');
+    pw.opcMessageMarkdown.render(phoneRow.body,oldMessage,true,{desk:true});
+    await until(()=>phoneRow.body.querySelector('.opc-desk-title')?.textContent===r.title,'phone after title');
+    phoneRow.node.scrollIntoView({block:'center'});await sleep(60);await shot('phone-after');
+    phoneRow.head.querySelector('[title="Copy this message"]').click();await sleep(20);
+    check('phone Copy still copies the complete original stamped message, not the compact line',evidence.copies.at(-1)===oldMessage);
+    check('phone compact row stays inside 390 px',pw.document.documentElement.scrollWidth<=pw.innerWidth+1);
+    phone.style.width='375px';await sleep(60);check('phone compact row stays inside 375 px',pw.document.documentElement.scrollWidth<=pw.innerWidth+1);
+    const frame=pw.document.getElementById('m-glimpse-frame');let coldUrl=null;
+    Object.defineProperty(frame,'src',{configurable:true,set(value){coldUrl=String(value);this.setAttribute('src','about:blank');this.srcdoc=viewPage(new URL(value,location.href).search);}});
+    const phoneStart=performance.now();await click(phone,phoneRow.body.querySelector('.opc-desk-view'));
+    await until(()=>frame.contentWindow?.opcGlimpseView?.desk()?.element.querySelector('.desk-card[data-target="true"]'),'phone focused ruling');
+    evidence.timings.phoneColdLinkMs=Math.round(performance.now()-phoneStart);
+    const phoneTarget=frame.contentWindow.opcGlimpseView.desk().element.querySelector('.desk-card[data-target="true"]');
+    check('phone cold View URL and highlighted card agree; Chat and its source are untouched',new URL(coldUrl,location.href).searchParams.get('handle')===r.id&&
+      phoneTarget.dataset.id===r.id&&phoneRow.event.text===oldMessage&&phoneApi.state.selected===pw.fixtureSession.executionId);
+    caption.textContent='The phone link lands on the highlighted ruling';await shot('phone-view');
+    check('a DR id in a Manager reply is a clickable ruling handle',dw.opcHandleLinks.findHandles('I read '+r.id+'.')[0]?.handle===r.id);
+    check('no send, control or ruling write was made',!evidence.requests.some(([url,method])=>method!=='GET'||/\/(send|control|rule)\b/.test(url)));
+  } catch(error) {checks.push({name:String(error.stack||error),passed:false});}
+  const result={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,evidence};
+  document.getElementById('results').textContent=JSON.stringify(result,null,2);document.body.dataset.testPassed=String(result.failed===0);
+})();
+</script>
