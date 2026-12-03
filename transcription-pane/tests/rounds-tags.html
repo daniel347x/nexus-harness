@@ -29,7 +29,7 @@
     external: 'a tag change read from the one kind repaints only the rows whose chips changed, and every other node and the reading place stay',
     manage: 'rename, recolour, delete and a stale tag id change chips alone: stars and notes are untouched and no star is written',
     remembered: 'a remembered positive or NOT Starred filter never hides a rounds row, and a tag change under it still paints',
-    hover: 'the desktop hover card leaves when untouched, left or scrolled, pins once used and keeps that panel; the phone opens none',
+    hover: 'desktop hover opens nothing; the tag icon opens the persistent editor without jumping, and the phone hover stays absent',
     escape: "Escape over the tags panel closes it and never reaches the rounds host's Escape handler",
     phone: 'the phone rounds rows at 375 and 390 px keep their chips inside the row and their jump, ☆ and ⋯ controls',
     phoneEdit: 'the phone menu and chips edit a never-starred turn through the same panel without a jump, star, note or saved copy',
@@ -622,21 +622,20 @@
       check(ROW.remembered, ok, {mounts});
     });
 
-    // ================================================================ desktop hover and no phone hover
+    // ================================================================ desktop click-only tagging and no phone hover
     await scenario(ROW.hover, async () => {
       await withMount({height: 300, tags: tagDoc()}, async h => {
         await h.settled(4);
         const li = h.rowOf(row.you1);
         await h.hoverRow(li, 430);
-        const opened = h.panelOpen() && h.panel().dataset.hover === 'true' && h.panel().dataset.sticky === 'false' && h.jumps.length === 0;
+        const quiet = !h.panelOpen();
+        li.querySelector('.opc-tags-entry-open').click(); await sleep(40);
+        const opened = h.panelOpen() && h.panel().dataset.hover === 'false' && h.panel().dataset.sticky === 'true' && h.jumps.length === 0;
         await h.leaveRow(li);
-        const left = !h.panelOpen();
-        await h.hoverRow(li, 430);
-        const reopened = h.panelOpen() && h.panel().dataset.sticky === 'false';
+        const left = h.panelOpen();
         await h.scrollList(140);
-        const scrolled = !h.panelOpen();
+        const scrolled = h.panelOpen();
         h.list.scrollTop = 0; await sleep(60);
-        await h.hoverRow(li, 430);
         const again = h.panelOpen();
         h.pick(TAG.bug).click(); await h.settledWrites(1); await sleep(40);
         const sticky = h.panelOpen() && h.panel().dataset.sticky === 'true';
@@ -645,7 +644,7 @@
         await h.scrollList(140);
         const stayed = h.panelOpen() && h.panel().dataset.sticky === 'true' && h.panel() === same;
         await h.closeTags();
-        check(ROW.hover, opened && left && reopened && scrolled && again && sticky && chipped && stayed, {opened, left, reopened, scrolled, again, sticky, chipped, stayed});
+        check(ROW.hover, quiet && opened && left && scrolled && again && sticky && chipped && stayed, {quiet, opened, left, scrolled, again, sticky, chipped, stayed});
       });
       await withMount({phone: true, width: 390, height: 780, tags: tagDoc()}, async h => {
         await h.settled(4);

@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8">
-<title>★ Starred tags: the tag bar, a row's chips, the item's and the manage panel, the filter, tag-all-shown and Undo, NOT, picking and the hover card, desktop and phone; ?scale=N measures the tagged list at N items</title>
+<title>★ Starred tags: the tag bar, chips, editor, filters, bulk Undo, NOT, picking and click-only tagging, desktop and phone; ?scale=N measures the tagged list at N items</title>
 <style>iframe{display:block;border:0;margin:6px;background:#111}body{background:#111;color:#eee;font:13px/1.4 system-ui,sans-serif}pre{white-space:pre-wrap}</style>
 <pre id="results">running…</pre>
 <script>
@@ -35,7 +35,7 @@
     notGesture: 'desktop right-click on a chip and the phone\'s 500 ms hold offer NOT without changing the positive state; choosing NOT again clears it',
     picking: 'picking entries on desktop and phone: a checkbox per row and a strip with the picked count, picks kept across filters with hidden ones counted, rows keep their nodes and nothing is written; Clear, Done, a closed list and a reload clear them',
     pickedBulk: 'Tag picked and Untag the picked feed the existing bulk add/remove and exact Undo: only the picked keys that need it, no action on all shown with none picked, and only the picked rows change',
-    hover: 'the desktop hover card opens after a short dwell, leaves on scroll until a press inside makes it persist, then survives scrolling, sends exact tag commands and closes',
+    hover: 'desktop hover opens nothing; the tag icon opens the persistent editor, which survives scrolling, sends exact tag commands and closes',
     phoneHover: 'the phone opens no card on hover',
     listen: 'Read Aloud follows the NOT filter: the real items playlist reports the filtered count and its next entry from the positive-plus-NOT list',
   };
@@ -191,7 +191,7 @@
       pickedKeys: () => rows().filter(li => li.dataset.tagPicked === 'true').map(li => li.dataset.key),
       notMenu: () => d.querySelector('.opc-tags-not-menu'),
       notToggle: () => { const menu = d.querySelector('.opc-tags-not-menu'); return menu && menu.querySelector('.opc-tags-not-toggle'); },
-      // The product's desktop dwell is a mouse pointerover on the existing keyed list; the phone host never arms it.
+      // A synthetic mouse hover must open nothing on either host.
       hoverEntry: async (li, ms = 420) => {
         const head = li.querySelector(':scope > .opc-stars-heading > .opc-stars-head') || li;
         head.dispatchEvent(new w.PointerEvent('pointerover', {bubbles: true, cancelable: true, pointerType: 'mouse', isPrimary: true, pointerId: 3, clientX: 12, clientY: 12}));
@@ -936,20 +936,18 @@
         phone.picked && phone.add && phone.remove && phone.back, {desktop, phone});
     });
 
-    // ================================================================ the desktop hover card
+    // ================================================================ the desktop click-only editor
     await scenario(ROW.hover, async () => {
       await withMount({entries: six(), tags: tagged()}, async h => {
         const li = h.rowOf(K.d);
         await h.hoverEntry(li, 420);
-        const opened = h.panelOpen() && h.panel().dataset.hover === 'true' && h.panel().dataset.sticky === 'false';
+        const quiet = !h.panelOpen();
+        li.querySelector('.opc-tags-entry-open').click(); await sleep(40);
+        const opened = h.panelOpen() && h.panel().dataset.hover === 'false' && h.panel().dataset.sticky === 'true';
         await h.leaveEntry(li);
-        const left = !h.panelOpen();
-        await h.hoverEntry(li, 420);
-        const reopened = h.panelOpen() && h.panel().dataset.sticky === 'false';
+        const left = h.panelOpen();
         await h.scrollList(140);
-        const scrolled = !h.panelOpen();
-        await h.hoverEntry(li, 420);
-        const again = h.panelOpen();
+        const scrolled = h.panelOpen();
         h.panel().querySelector('.opc-tag-pick[data-tag="' + SWARM + '"]').click();
         await h.settled(1); await sleep(40);
         const sticky = h.panelOpen() && h.panel().dataset.sticky === 'true';
@@ -966,8 +964,8 @@
         // A previous persistent card must not let a later, already-left entry's pending dwell open a ghost card.
         await h.hoverEntry(li, 80); await h.leaveEntry(li); await sleep(320);
         const pendingCancelled = !h.panelOpen();
-        check(ROW.hover, opened && left && reopened && scrolled && again && sticky && add && chipped && stayed && remove && closed && pendingCancelled,
-          {opened, left, reopened, scrolled, again, sticky, add, chipped, stayed, remove, closed, pendingCancelled});
+        check(ROW.hover, quiet && opened && left && scrolled && sticky && add && chipped && stayed && remove && closed && pendingCancelled,
+          {quiet, opened, left, scrolled, sticky, add, chipped, stayed, remove, closed, pendingCancelled});
       });
     });
 

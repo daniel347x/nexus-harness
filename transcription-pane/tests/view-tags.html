@@ -241,11 +241,11 @@
     await sleep(410);
     if (phone) check(embed + ': phone cards never acquire desktop hover', !panel(h));
     else {
-      check(embed + ': desktop dwell opens the same transient preview', panel(h)?.dataset.hover === 'true' && panel(h).dataset.sticky === 'false');
+      check(embed + ': desktop dwell opens no tagging dialog', !panel(h));
+      card(h, A).querySelector('.opc-tags-entry-open').click(); await frameSettle(h);
+      check(embed + ': the tag icon opens the same persistent editor', panel(h)?.dataset.hover === 'false' && panel(h).dataset.sticky === 'true');
       h.g('roots-list').dispatchEvent(new h.w.Event('scroll')); await frameSettle(h);
-      check(embed + ': an untouched hover preview leaves on scroll', !panel(h));
-      hoverTarget.dispatchEvent(new h.w.PointerEvent('pointerover', {bubbles: true, pointerType: 'mouse'}));
-      await sleep(410);
+      check(embed + ': the clicked editor stays open through scrolling', !!panel(h));
       panel(h).dispatchEvent(new h.w.PointerEvent('pointerdown', {bubbles: true, pointerType: 'mouse'}));
       h.g('roots-list').dispatchEvent(new h.w.Event('scroll')); await frameSettle(h);
       check(embed + ': interaction pins the existing editor through scrolling', panel(h)?.dataset.sticky === 'true');
