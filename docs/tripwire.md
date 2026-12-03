@@ -116,7 +116,9 @@ A missing config prints *not installed* and exits 2. `resume` with no halt stand
   `OPENCODE_SESSION_ID` from its environment), plus the event-to-frozen time. Then `state.json` says *halted*:
   `status`, `resume` and History read it.
 - **The timers paused** (`pause_timers`): each active one of `wsl-backup-15m`, `-1h`, `-6h`, `-daily`, `-weekly`,
-  `oc-history-capture`, `oc-archive-daily`, `oc-export` (system) and `usage-db-backup`, `oc-strands` (user) is stopped. A service of
+  `oc-history-capture`, `oc-archive-daily`, `oc-export`, `oc-mem-claims` (system) and `usage-db-backup`, `oc-strands`,
+  `oc-base-warm` (user) is stopped; `oc-mem-claims` and `oc-base-warm` start agent work (a claim-writer seat, a turn in a
+  Claude fork base), so a halt must not let them run. A service of
   the same name caught mid-run is frozen (`systemctl freeze`); so is the engine's keeper, `oc-engine` (a service with no timer: no
   pass runs, so no standing agent is woken or recovered, until `resume`). The engine check (`oc-engine-check.timer`) is
   not paused: it reads the keeper frozen by the halt and stays quiet, and tells the primary if the keeper is still frozen

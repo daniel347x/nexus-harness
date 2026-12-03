@@ -376,3 +376,11 @@ def test_halt_pauses_the_nexus_data_export_timer(tmp_path):
 def test_a_halt_also_freezes_the_engine_keeper_and_a_default_config_lists_it(tmp_path):
     assert 'oc-engine' in tw.DEFAULT_TIMERS['system']
     assert 'oc-engine' in make_cfg(tmp_path).timers_system
+
+
+def test_a_halt_pauses_the_timers_that_start_agent_work(tmp_path):
+    """The memory's claim writer (system) starts a seat and the fork-base warmer (user) a model turn: a halt pauses both."""
+    assert 'oc-mem-claims' in tw.DEFAULT_TIMERS['system']
+    assert 'oc-base-warm' in tw.DEFAULT_TIMERS['user']
+    cfg = make_cfg(tmp_path)
+    assert 'oc-mem-claims' in cfg.timers_system and 'oc-base-warm' in cfg.timers_user
