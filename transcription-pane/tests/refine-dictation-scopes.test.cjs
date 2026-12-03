@@ -6,6 +6,7 @@
 // fixture; no production behavior is substituted.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 const { page, settle } = require('./dictation-scopes-fixture.cjs');
 
 const CHUNK = 'The dictation words are here.';
@@ -46,6 +47,19 @@ async function dictatePause(f) {
   f.talk();                                      // one second of audio
   await f.tap('.opc-dictation-mic');            // ⏸: the chunk goes now
 }
+function type(f, text) { const box = f.q('textarea'); box.value = text; box.setSelectionRange(text.length, text.length); box.fire('input'); return box; }
+function openInstruction(f, text = '') {
+  const key = 'item:claude:sess1@instruction';
+  assert.equal(f.ctx.opcReply.open({star:{key},who:'assistant',text:'The exact earlier turn.'}),true);
+  type(f,text); return f.ctx.opcReply.reply(key);
+}
+async function finishOnly(f) {
+  await f.hold('.opc-dictation-chunk');
+  f.q('.opc-dictation-menu').fire('pointerdown');
+  f.q('.opc-dictation-finish').click();
+  await settle();
+}
+const WITH_DRAFT = '<<<NOTE-BLOCK>>>\n### The earlier topic\nA summary of the earlier turn.\n<<<REPLY-DRAFT>>>\nMy drafted reply.';
 
 test('note: a dictated chunk appends and refines as exactly its region with the Scribe doubt, removes echoed marks, and Finish runs the final structure pass with no Save', async () => {
   const f = page({ refineText: CLEAN, structureOps: HEADING });
@@ -110,7 +124,7 @@ test('note: Close lets the queued chunk land and refine in the detached editor, 
   assert.match(again.value, /## The dictated part/);
 });
 
-test('reply: a dictated chunk lands in its pill with the doubt block, Finish structures it and sends nothing, and a typed Refine has no doubt', async () => {
+test('reply: a dictated chunk lands in its pill with the doubt block, plain Finish structures without sending, and a typed Refine has no doubt', async () => {
   const f = page({ refineText: CLEAN, structureOps: HEADING });
   const { box, key } = await openReplyPill(f);
   f.replyDictation(CHUNK, DOUBT);
@@ -124,7 +138,7 @@ test('reply: a dictated chunk lands in its pill with the doubt block, Finish str
   assert.match(refine.at(-1).text, /⟦dictation⟧/);
   assert.equal(f.state.sends.length, 0);
 
-  await f.tap('.opc-dictation-chunk'); await settle();      // plain Finish: the reply flow has no Send action
+  await finishOnly(f);                                     // the main recorder's held Finish, not its primary continuation
   pill = f.ctx.opcReply.reply(key).pills[0];
   assert.match(pill.text, /## The dictated part/, 'the final structure pass landed in the pill');
   assert.equal(f.bodies('structure').length, 1);
@@ -136,6 +150,138 @@ test('reply: a dictated chunk lands in its pill with the doubt block, Finish str
   const typed = f.bodies('refine').at(-1);
   assert.equal(transcriptionOf(typed.text), 'Pill words before.');
   assert.doesNotMatch(typed.text, /WORDS THE SPEECH RECOGNISER DOUBTED/, 'a typed Refine is not Scribe-doubted');
+});
+
+test('reply: explicit recorder continuation waits for the last chunk and structure, then enters Short blocks without a whole-text cleanup', async () => {
+  let release;
+  const f = page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT,beforeStructure:()=>new Promise(done=>{release=done;})});
+  openInstruction(f);
+  f.replyDictation('First chunk.'); f.replyDictation('Second chunk.');
+  await f.tap('.opc-dictation-mic'); f.talk(); await f.tap('.opc-dictation-chunk'); await settle();
+  f.talk(); await f.tap('.opc-dictation-mic'); await settle();
+  const r=f.ctx.opcReply.reply('item:claude:sess1@instruction');
+  assert.equal(f.bodies('refine').length,2);
+  assert.equal(r.instruction.text,r.instruction.refined);
+  assert.equal(f.q('.opc-dictation-chunk').textContent,'📤');
+  await f.tap('.opc-dictation-chunk'); await settle();
+  assert.equal(typeof release,'function');
+  assert.equal(f.state.writers.length,0,'the writer waits for final structure');
+  assert.equal(f.state.sends.length,0);
+  release(); await settle(160);
+  assert.equal(f.state.writers.length,1);
+  assert.equal(f.bodies('refine').length,2,'no third cleanup of the complete instruction');
+  assert.match(f.state.writers[0].user,/First chunk\.\n\nSecond chunk\./);
+  assert.ok(f.state.writers[0].system.endsWith(vm.runInContext('NOTE_WRITER_SHORT_ADDITION',f.ctx)));
+  assert.ok(f.state.events.indexOf('structure finished')<f.state.events.indexOf('writer'));
+  assert.equal(r.pills.length,1);
+  assert.equal(f.q('.opc-note-save').textContent,'Send · 1','the existing Reply Send is the next visible action');
+  f.q('.opc-note-save').click(); await settle();
+  assert.equal(f.state.sends.length,1);
+  assert.match(f.state.sends[0],/REPLY TO AN EARLIER MESSAGE/);
+  assert.match(f.state.sends[0],/Summary of what I am replying to/);
+  assert.match(f.state.sends[0],/My drafted reply\./);
+});
+
+for (const mode of ['short','full']) test('reply: '+mode+' writer action flushes recording and structure without cleaning the instruction again', async () => {
+  const f = page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT});
+  openInstruction(f); f.replyDictation(CHUNK);
+  await dictatePause(f); await settle();
+  f.q(mode==='short'?'.opc-note-save':'.opc-reply-full').click(); await settle(160);
+  assert.equal(f.state.writers.length,1);
+  assert.equal(f.bodies('refine').length,1);
+  assert.equal(f.bodies('structure').length,1);
+  assert.equal(f.state.writers[0].system.endsWith(vm.runInContext('NOTE_WRITER_SHORT_ADDITION',f.ctx)),mode==='short');
+  assert.ok(f.state.events.indexOf('structure finished')<f.state.events.indexOf('writer'));
+  assert.equal(f.state.sends.length,0);
+});
+
+for (const mode of ['short','full']) test('reply: RA&B '+mode+' reuses an exact completed instruction and keeps the existing block writer', async () => {
+  const f = page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT});
+  openInstruction(f); f.replyDictation(CHUNK);
+  await dictatePause(f); await settle(); await finishOnly(f);
+  const r=f.ctx.opcReply.reply('item:claude:sess1@instruction');
+  assert.equal(r.instruction.text,r.instruction.refined);
+  f.q('.opc-note-ras').click(); f.q('.opc-reply-rab-whole-'+mode).click(); await settle(160);
+  assert.equal(f.bodies('refine').length,1,'RA&B does not clean completed chunks a second time');
+  assert.equal(f.state.writers.length,1);
+  assert.equal(f.state.writers[0].system.endsWith(vm.runInContext('NOTE_WRITER_SHORT_ADDITION',f.ctx)),mode==='short');
+  assert.match(f.state.writers[0].user,/The dictation words are here\./);
+});
+
+test('reply: RA&B default and explicit null optional arguments retain identical whole-text cleanup and writer requests', async () => {
+  const results=[];
+  for (const explicit of [false,true]) {
+    const f=page({exposeReplyChain:true,refineText:'Clean instruction.',writerText:WITH_DRAFT});
+    const r=openInstruction(f,'Already clean words.'); r.instruction.refined=r.instruction.text;
+    const args=[r,'whole','full',false]; if(explicit)args.push(null);
+    assert.equal(await f.ctx.replyChainForTest(...args),'written');
+    assert.equal(f.bodies('refine').length,1,'omitted/null still executes the original Refine path');
+    results.push({refine:f.bodies('refine')[0].body,writer:f.state.writers[0]});
+  }
+  assert.deepEqual(results[0],results[1]);
+});
+
+for (const dirty of ['typed prefix','later edit']) test('reply: RA&B still cleans an unprocessed '+dirty+' instead of trusting a chunk completion', async () => {
+  const f=page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT});
+  openInstruction(f,dirty==='typed prefix'?'Unprocessed prefix.':''); f.replyDictation(CHUNK);
+  await dictatePause(f); await settle(); await finishOnly(f);
+  const r=f.ctx.opcReply.reply('item:claude:sess1@instruction');
+  if(dirty==='later edit')type(f,r.instruction.text+'\n\nTyped later.');
+  assert.notEqual(r.instruction.text,r.instruction.refined);
+  const expected=r.instruction.text;
+  f.q('.opc-note-ras').click(); f.q('.opc-reply-rab-whole-short').click(); await settle(160);
+  assert.equal(f.bodies('refine').length,2);
+  assert.equal(transcriptionOf(f.bodies('refine').at(-1).text),expected);
+});
+
+test('reply: a stale prepared instruction snapshot cannot bypass ordinary Refine', async () => {
+  const f=page({exposeReplyChain:true,refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT});
+  const r=openInstruction(f,'Current words.'); r.instruction.refined=r.instruction.text;
+  await f.ctx.replyChainForTest(r,'whole','short',false,{target:r.instruction,text:'Earlier words.'});
+  assert.equal(f.bodies('refine').length,1);
+  assert.equal(transcriptionOf(f.bodies('refine')[0].text),'Current words.');
+});
+
+test('reply: a pill continuation uses captured Reply authority only after structure and the existing automatic Send owner', async () => {
+  const original={kind:'captured Manager'},options={origin:original,refineText:raw=>transcriptionOf(raw)};
+  let release; options.beforeStructure=()=>new Promise(done=>{release=done;});
+  const f=page(options),{key}=await openReplyPill(f);
+  f.replyDictation(CHUNK); await dictatePause(f); await settle();
+  await f.tap('.opc-dictation-chunk'); await settle();
+  assert.equal(f.state.sends.length,0); assert.equal(typeof release,'function');
+  options.origin={kind:'another Manager selected later'};
+  release(); await settle(160);
+  assert.equal(f.state.sends.length,1);
+  assert.equal(f.state.sendOptions[0].origin,original,'the ordinary origin captured at the tap is retained');
+  assert.equal(f.state.sendOptions[0].automatic,true,'the existing automatic owner handles earlier Send waits');
+  assert.match(f.state.sends[0],new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+  assert.match(f.state.sends[0],/REPLY TO AN EARLIER MESSAGE/);
+});
+
+test('reply: an unapplied chunk keeps edited words and takes the existing plain Finish without starting a writer or Send', async () => {
+  let release;
+  const f=page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT,beforeRefine:()=>new Promise(done=>{release=done;})});
+  openInstruction(f); f.replyDictation(CHUNK);
+  await dictatePause(f); await settle();
+  assert.equal(typeof release,'function');
+  type(f,'Words edited while the chunk was refining.');
+  await f.tap('.opc-dictation-chunk');
+  release(); await settle(160);
+  assert.equal(f.state.writers.length,0);
+  assert.equal(f.state.sends.length,0);
+  assert.equal(f.q('textarea').value,'Words edited while the chunk was refining.');
+  assert.equal(f.ctx.opcReply.reply('item:claude:sess1@instruction').instruction.alt.parked,true,'the unaccepted result stays available through the existing parked alternate');
+});
+
+test('reply: primary continuation cleans an unprocessed prefix before the existing Short block writer', async () => {
+  const f=page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT});
+  openInstruction(f,'Unprocessed typed prefix.'); f.replyDictation(CHUNK);
+  await dictatePause(f); await settle();
+  await f.tap('.opc-dictation-chunk'); await settle(160);
+  assert.equal(f.bodies('refine').length,2,'one chunk Refine and the necessary cleanup of the still-unprocessed instruction');
+  assert.equal(transcriptionOf(f.bodies('refine').at(-1).text),'Unprocessed typed prefix.\n\n'+CHUNK);
+  assert.equal(f.state.writers.length,1);
+  assert.equal(f.state.sends.length,0);
 });
 
 test('reply: Close keeps the reply as the owner of a chunk still out; it lands and refines in the stored pill, and reopening shows it', async () => {

@@ -1,10 +1,18 @@
 .opc-dictation-controls { display: inline-flex; position: relative; align-items: center; gap: 6px; flex: 0 0 auto; }
 .opc-dictation-controls button { min-width: 44px; min-height: 44px; touch-action: manipulation; }
-.opc-dictation-mic { white-space: nowrap; }
-.opc-dictation-mic[data-state="recording"], .opc-dictation-chunk[data-state="recording"] { border-color: #e76868; color: #ffaaaa; }
-.opc-dictation-mic[data-state="paused"], .opc-dictation-mic[data-state="finishing"] { border-color: #d6a550; color: #ffce80; }
+.opc-dictation-mic, .opc-dictation-chunk { display: grid; place-items: center; line-height: 1; white-space: nowrap; }
+/* The main composer's existing state presentation is shared, not copied into Reply. Each host still owns its geometry. */
+:is(#m-mic, .opc-dictation-mic)[data-state="recording"] { color: #fff; background: #c62828; border-color: #ff8a80; }
+:is(#m-mic, .opc-dictation-mic)[data-state="paused"] { color: #fff; background: #4a1c1c; border-color: #ff8a80; font-size: 30px; align-content: center; row-gap: 2px; }
+:is(#m-mic, .opc-dictation-mic)[data-state="paused"]::before { content: "PAUSED"; order: 1; font-size: 11px; font-weight: 800; letter-spacing: .06em; color: #ffcdd2; }
+:is(#m-mic-pause, .opc-dictation-chunk) { color: #fff; border-color: #b0bec5; background: #37474f; }
+:is(#m-mic-pause, .opc-dictation-chunk)[data-state="recording"] { border-color: #ff8a80; }
+:is(#m-mic-pause, .opc-dictation-chunk)[data-clock] { align-content: center; row-gap: 3px; }
+:is(#m-mic-pause, .opc-dictation-chunk)[data-clock]::after { content: attr(data-clock); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+:is(#m-mic-pause, .opc-dictation-controls[data-finish-action] .opc-dictation-chunk)[data-state="paused"] { align-content: center; row-gap: 3px; }
+:is(#m-mic-pause, .opc-dictation-controls[data-finish-action] .opc-dictation-chunk)[data-state="paused"]::after { content: "hold: finish"; font-size: 11.5px; font-weight: 700; line-height: 1.1; text-align: center; }
+.opc-dictation-mic[data-state="finishing"] { border-color: #d6a550; color: #ffce80; }
 .opc-dictation-mic[data-deaf], .opc-dictation-mic[data-state="failed"] { outline: 2px solid #e76868; }
 .opc-dictation-mic[data-pending]::after { content: attr(data-pending); font: 11px system-ui; margin-left: 3px; }
-.opc-dictation-chunk[data-clock]::after { content: attr(data-clock); font: 11px system-ui; margin-left: 3px; }
 .opc-dictation-menu { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 8; display: grid; gap: 4px; padding: 6px; min-width: 180px; max-height: 50vh; overflow: auto; background: #24262d; border: 1px solid #697083; border-radius: 8px; }
 .opc-dictation-controls [hidden] { display: none !important; }

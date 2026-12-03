@@ -21,7 +21,7 @@
   const run=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+' · '+String(e.stack||e.message),passed:false});}};
   try {
     const base=new URL('../static/',location.href),read=async n=>(n==='sessions.js'||n==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(n,base))).text();
-    const [html,css,toastCss,draftsCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
+    const [html,css,toastCss,draftsCss,flowCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','drafts.css','dictation-flow.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','dictation-flow.js',
@@ -102,7 +102,7 @@
     async function boot({width='100%',seed=[]}={}){
       fixture.api=null;fixture.sends=[];fixture.chunks=[];fixture.refine=[];fixture.holdChunk=0;fixture.releaseChunk=null;fixture.seed=seed;fixture.errors=[];
       frame.style.width=width;
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+draftsCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+draftsCss+'\n'+flowCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
       const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;
