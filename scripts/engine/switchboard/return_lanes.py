@@ -833,7 +833,7 @@ class ReturnLanes:
 #   id=engine-sb@return_deliver,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Lane 2's delivery (contract YTGG90 §6.7): resolve the qualified current Conductor, then the existing wake and Door under the original key. A no-hook child persists Digest.prepare's exact mapping before _wake(prepared=); recovery takes only those ids through Digest.take. Only delivered or pending proves delivery; refusal, failure without a receipt and unknown retain their owner. Only proved refusal uses again. A held line is linked atomically to this action through Digest.add; its later accepted Digest receipt finishes the notice without another wake. Keeper-built boards retain their existing attachment path.,
+#   comment=Lane 2's delivery (contract YTGG90 §6.7): persist the original notice event, rule, key and authored text before registry, held or direct delivery. Recovery uses that same identity and the existing wake, Door and Digest receipt owners. A no-hook child persists Digest.prepare's exact mapping before _wake(prepared=); only Digest.take marks those ids. Refusal alone may use again; unknown is never resent. The exact held row's successor receipt finishes the same authored notice without another wake. Keeper-built boards retain their existing attachment path.,
 # ]
 def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=None, rule=None, now=None,
             again: bool = False, fresh: bool = True, owner_row: dict | None = None) -> dict:
@@ -842,7 +842,10 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
     same qualified rule, never a Workflowy read inside the pass. Only delivered/pending receipts return
     ``delivered``; refused or failed/unproved wakes return their exact evidence, never optimistic success.
     A no-hook child's ``owner_row`` retains the exact prepared Digest mapping with the original wake key.
-    Keeper-built boards omit that prepared path and retain the owner's existing Door hook."""
+    Keeper-built boards omit that prepared path. The original notice identity and text are durable before any
+    registry lookup or hold, so a matched-rule wake never recovers under a generic boundary's rule or text."""
+    notice = _record_notice(sb, owner_row, watch_id, text, event=event, rule=rule)
+    event, rule, text = notice["event"], notice["rule"], notice["text"]
     held = _held_notice(sb, owner_row, program, event=event, rule=rule)
     if held and held.get("taken_key"):
         return {"delivered": f"conductor:{program}",
@@ -901,6 +904,8 @@ def _held_notice(sb, row, program, *, event, rule):
     if row is None:
         return None
     fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
+    original = (fresh.get("evidence") or {}).get("return_notice") or {}
+    event, rule = original.get("event", event), original.get("rule", rule)
     key = actions.key_of("wake", event, rule=rule)
     rid = ((fresh.get("evidence") or {}).get("held_notices") or {}).get(key)
     if rid is None:
@@ -934,33 +939,58 @@ def _update_evidence(store: Store, row: dict, **fields) -> dict:
     return evidence
 
 
+# @beacon[
+#   id=engine-sb@return_record_notice,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Persist one return's authored notice identity before either held or direct delivery (contract YTGG90 §6.7): its original event, wake rule, key and exact text stay on the owning action and episode. Same-key recovery reuses the record. Optional preparation comes only from Digest.prepare outside this short Store transaction; Digest and Door remain the sole format, taken and native receipt owners.,
+# ]
+def _record_notice(sb, owner_row, watch_id, text, *, event, rule, prepared=None):
+    """Retain the original notice, including when there is nobody to receive it yet."""
+    notice = {"key": actions.key_of("wake", event, rule=rule), "event": event, "rule": rule, "text": text}
+    if owner_row is None:
+        return notice
+    with sb.store.write("sb"):
+        fresh = return_actions._row(sb.store, owner_row["id"], by_id=True) or owner_row
+        evidence = fresh.get("evidence") or {}
+        notices = dict(evidence.get("notices") or {})
+        original = evidence.get("return_notice") if fresh.get("kind") == "route_return" else None
+        notice = original or notices.get(notice["key"]) or notice
+        if prepared is not None and "prepared" not in notice:
+            notice = {**notice, "prepared": prepared}
+        notices[notice["key"]] = notice
+        fields = {"notices": notices}
+        if fresh.get("kind") == "route_return":
+            fields["return_notice"] = notice
+        _update_evidence(sb.store, owner_row, **fields)
+        if watch_id is not None:
+            _save_episode(sb.store, watch_id, {"route_action": owner_row["id"], "notice": notice})
+        return notice
+
+
 def _prepare_notice(sb, owner_row, watch_id, session, program, text, *, event, rule):
-    """Persist the Digest owner's exact mapping before the no-hook child's send; a same-key attempt reuses it."""
-    if getattr(sb.seats.door, "attach", None) is not None:
-        return None                              # the Keeper's own attachment remains the engine owner's path
-    w = None
-    if watch_id is not None:
-        w = watches.view(sb.store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))[0])
-        if owner_row is None:
-            rid = (w.get("episode") or {}).get("route_action")
-            owner_row = return_actions._row(sb.store, rid, by_id=True) if rid else None
-        if owner_row is not None:
-            w = _route_watch(sb.store, w, owner_row)
+    """Prepare outside the custody transaction, then persist and reuse exactly the Digest owner's mapping."""
+    if owner_row is None and watch_id is not None:
+        rows = sb.store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))
+        w = watches.view(rows[0]) if rows else {}
+        rid = (w.get("episode") or {}).get("route_action")
+        owner_row = return_actions._row(sb.store, rid, by_id=True) if rid else None
     if owner_row is None:
         return None
-    fresh = return_actions._row(sb.store, owner_row["id"], by_id=True) or owner_row
-    key = actions.key_of("wake", event, rule=rule)
-    notices = dict((fresh.get("evidence") or {}).get("notices") or {})
-    notice = notices.get(key)
-    if notice is None:
-        notice = {"key": key, "event": event, "rule": rule, "text": text,
-                  "prepared": sb.digest.prepare(session, text, program=program)}
-        notices[key] = notice
-        _update_evidence(sb.store, owner_row, notices=notices)
-    if w is not None:
-        _save_episode(sb.store, watch_id,
-                      {"route_action": (w.get("episode") or {}).get("route_action"), "notice": notice})
+    notice = _record_notice(sb, owner_row, watch_id, text, event=event, rule=rule)
+    if getattr(sb.seats.door, "attach", None) is not None:
+        return None                              # the Keeper's own attachment remains the engine owner's path
+    if "prepared" not in notice:
+        prepared = sb.digest.prepare(session, notice["text"], program=program)
+        notice = _record_notice(sb, owner_row, watch_id, notice["text"],
+                                event=notice["event"], rule=notice["rule"], prepared=prepared)
     return notice["prepared"]
+
+
+def _route_notice(store: Store, row: dict, episode: dict) -> dict:
+    """Read this route's original notice, never reconstruct a matched wake from the no-rule boundary."""
+    fresh = return_actions._row(store, row["id"], by_id=True) or row
+    return (fresh.get("evidence") or {}).get("return_notice") or episode.get("notice") or {}
 
 
 def _pending(store: Store, row: dict, evidence: dict, *, owner: str = "child") -> str:
@@ -1603,9 +1633,11 @@ def _settle_route_delivery(sb, store: Store, row: dict, act, w: dict, episode: d
     the native identity. Only proved refusal may reopen through ``again``; an intended row with no Door intent
     resumes its original send, while a failed action with no accepted receipt is never optimistic delivery."""
     now = time.time() if now is None else now
-    rule_tag = (episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}"
+    notice = _route_notice(store, row, episode)
+    rule_tag = notice.get("rule") or f"return:{row.get('rule')}"
+    event = notice.get("event", row.get("event"))
     rows = store.read("SELECT * FROM sb_actions WHERE kind='wake' AND event IS ? AND rule=?",
-                      (row.get("event"), rule_tag))
+                      (event, rule_tag))
     wake = return_actions._view(rows[0]) if rows else None
     if wake is None:
         return _settle_route_send(sb, store, row, act, w, episode, None, now=now)
@@ -1647,7 +1679,10 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
     """
     now = time.time() if now is None else now
     route = episode.get("boundary") or {}
-    text = (episode.get("notice") or {}).get("text") or f"{w.get('target')} returned: {route.get('reason')}."
+    notice = _route_notice(store, row, episode)
+    text = notice.get("text") or f"{w.get('target')} returned: {route.get('reason')}."
+    event = notice.get("event", row.get("event"))
+    rule = notice.get("rule") or f"return:{row.get('rule')}"
     program = w.get("program")
     state, delivered, got_delivery = None, False, None
     if wake is not None and wake["state"] == "intended":
@@ -1661,8 +1696,7 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
         if not current:
             return _retain_delivery(store, row, w, episode, {"held": "unknown", "why": why}, now=now)
         prepared = _prepare_notice(sb, row, w["id"], current["session"], program, text,
-                                   event=row.get("event"),
-                                   rule=(episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}")
+                                   event=event, rule=rule)
         if prepared is None:
             message, taken = sb.digest.attach(current["session"], text, program=program)
         else:
@@ -1678,8 +1712,7 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
                                     {"held": "unknown", "wake": wake,
                                      "why": f"its wake is {wake['state']} with no accepted receipt; nothing resent"},
                                     now=now)
-        got_delivery = deliver(sb, program, text, watch_id=w["id"], event=row.get("event"),
-                               rule=(episode.get("notice") or {}).get("rule") or f"return:{row.get('rule')}",
+        got_delivery = deliver(sb, program, text, watch_id=w["id"], event=event, rule=rule,
                                now=now, again=bool(wake and wake["state"] == "refused"), owner_row=row)
         if "delivered" in got_delivery:
             state, delivered = ((got_delivery.get("wake") or {}).get("receipt") or {}).get("state"), True

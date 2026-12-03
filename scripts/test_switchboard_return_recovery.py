@@ -834,7 +834,7 @@ def race_watch_writers(lab, monkeypatch, writer_a, writer_b, install_pause):
         # stale-read schedule: B commits before A resumes. Inspecting this test connection prevents a deliberate
         # deadlock; both writers still run on real connections and all outcome assertions are unchanged.
         observed["inside_transaction"] = lab.store._tx is not None
-        trace.append("A read")
+        trace.append("A paused")
         ready.set()
         assert attempted.wait(3), "B never attempted its real transaction."
         if not observed["inside_transaction"]:
@@ -1077,26 +1077,70 @@ def test_p4af_03b_arm_metadata_merge_keeps_a_concurrent_arm(lab, monkeypatch):
     assert arms["operation-A:job:main"]["receipts"] == {"receipt": "receipt-A"}
 
 
-def busy_route_completion(lab, monkeypatch, state):
-    watch, route_a, original = paused_return(lab, monkeypatch, state)
-    owner = lab.owner(watch, "return-idle-A")
-    lab.arm("operation-B", "input-B", T0 + 80)
-    lab.turn = completed("input-B", "idle-B")
-    lab.event(T0 + 90)
-    lab.run(route_a, now=T0 + 92)
+def interleave_busy_route(lab, monkeypatch, state, *, arm_b=True):
+    watch = lab.arm()
+    route_a = lab.event()
+    observed, owner = {}, {}
+    lab.adapter.state = "uncertain" if state == "routing" else "delivered"
+    def install(m, pause):
+        original = return_lanes._boundary if state == "claimed" else return_lanes.deliver
+        def controlled(*args, **kw):
+            if threading.current_thread().name == "custody-A":
+                observed["episode"] = copy.deepcopy(lab.watch(watch)["episode"])
+                pause()
+            return original(*args, **kw)
+        m.setattr(return_lanes, "_boundary" if state == "claimed" else "deliver", controlled)
+        m.setattr(return_actions, "_witness", lambda pid: {"pid": pid, "start": return_actions._proc_start(pid)})
+        m.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
+            route=lambda context: {"route": "owned", "action": owner["A"]}))
+    def work_b(store, sb):
+        if arm_b:
+            request = arm_request(operation="operation-B")
+            request["targets"][0]["input_id"] = "input-B"
+            sb.returns.arm(request, by=COND, now=T0 + 80)
+            lab.turn = completed("input-B", "idle-B")
+            base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
+            sb.step(T0 + 91)
+        else:
+            base.ended(store, "ses_worker", subject="WORK01", at=T0 + 80)
+            sb.step(T0 + 81)
+            lab.turn = completed("unarmed-input", "unarmed-idle")
+            base.ended(store, "ses_worker", subject="WORK01", at=T0 + 90)
+            sb.step(T0 + 91)
+        if state == "claimed":
+            owner["A"] = claim_action(store, rule="busy-A-owner",
+                                      returns=[{"watch": watch, "return_id": "return-idle-A"}])
+            lab.policy = {}
+    race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: return_actions.run(route_a, store=store, now=T0 + 62),
+        work_b, install)
     lab.reopen()
+    return watch, route_a, observed["episode"], owner.get("A")
+
+
+def busy_route_completion(lab, monkeypatch, state):
+    watch, route_a, original, owner = interleave_busy_route(lab, monkeypatch, state)
     rows = [dict(row) for row in lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")
             if row["id"] != route_a]
     assert len(rows) == 1, "The busy route consumed B's event without retaining its own action."
     route_b = rows[0]["id"]
+    lab.policy = {"conductor_fork": "off"}
+    lab.adapter.state = "delivered"
     lab.run(route_b, now=T0 + 100)
     w = lab.watch(watch)
     assert w["episode"]["return_id"] == "return-idle-B"
     assert w["episode"]["arm_keys"] == ["operation-B:job:main"]
     old = w["return_episodes"][str(route_a)]
     assert old["return_id"] == original["return_id"] and old["returned_at"] == original["returned_at"]
-    assert old["owner"] == {"action": owner}
-    assert len(lab.adapter.sent) == 1
+    if state == "claimed":
+        assert old["owner"] == {"action": owner}
+    else:
+        assert old["state"] == "waking" and old["notice"]["event"] == original["event"]
+        wake_key = actions.key_of("wake", original["event"], rule=f"return:watch:{watch}")
+        with lab.store.once(wake_key) as once:
+            assert once.intent["session"] == COND and once.intent["message_id"]
+    assert len(lab.adapter.sent) == (1 if state == "claimed" else 2)
 
 
 def test_p4af_01a_armed_completion_during_claimed_route(lab, monkeypatch):
@@ -1108,10 +1152,7 @@ def test_p4af_01a_armed_completion_during_routing(lab, monkeypatch):
 
 
 def test_p4af_01b_unarmed_and_duplicate_busy_observations_are_preserved(lab, monkeypatch):
-    watch, route, original = paused_return(lab, monkeypatch)
-    lab.event(T0 + 80)
-    lab.turn = completed("unarmed-input", "unarmed-idle")
-    lab.event(T0 + 90)
+    watch, route, original, owner = interleave_busy_route(lab, monkeypatch, "claimed", arm_b=False)
     assert len(lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")) == 1
     episode = lab.watch(watch)["episode"]
     for key in ("event", "return_id", "returned_at", "snapshot"):
@@ -1126,20 +1167,31 @@ def test_p4af_01c_third_armed_completion_survives_a_pending_candidate(lab, monke
     lab.arm("operation-B", "input-B", T0 + 80)
     lab.turn = completed("input-B", "idle-B")
     route_b = lab.event(T0 + 90)
-    save = return_lanes._save_episode
-    def interrupted(store, wid, episode, **kw):
-        result = save(store, wid, episode, **kw)
-        if not kw.get("promote") and episode.get("route_action") == route_b and episode.get("snapshot"):
-            raise KeyboardInterrupt("B's candidate witness is durable, before promotion.")
-        return result
-    with monkeypatch.context() as m:
-        m.setattr(return_lanes, "_save_episode", interrupted)
-        with pytest.raises(KeyboardInterrupt):
-            lab.run(route_b, now=T0 + 92)
-    lab.arm("operation-C", "input-C", T0 + 100)
-    lab.turn = completed("input-C", "idle-C")
-    lab.event(T0 + 110)
+    seen = {}
+    def install(m, pause):
+        save = return_lanes._save_episode
+        def controlled(store, wid, episode, **kw):
+            result = save(store, wid, episode, **kw)
+            if not kw.get("promote") and episode.get("route_action") == route_b and episode.get("snapshot"):
+                pause()
+            return result
+        m.setattr(return_lanes, "_save_episode", controlled)
+        m.setattr(return_actions, "_witness", lambda pid: {"pid": pid, "start": return_actions._proc_start(pid)})
+    def work_c(store, sb):
+        w = watches.view(store.read("SELECT * FROM sb_watches WHERE id=?", (watch,))[0])
+        seen["B was pending"] = (w.get("pending_episode") or {}).get("route_action") == route_b
+        request = arm_request(operation="operation-C")
+        request["targets"][0]["input_id"] = "input-C"
+        sb.returns.arm(request, by=COND, now=T0 + 100)
+        lab.turn = completed("input-C", "idle-C")
+        base.ended(store, "ses_worker", subject="WORK01", at=T0 + 110)
+        sb.step(T0 + 111)
+    race_watch_writers(
+        lab, monkeypatch,
+        lambda store, sb: return_actions.run(route_b, store=store, now=T0 + 92),
+        work_c, install)
     lab.reopen()
+    assert seen["B was pending"]
     rows = [dict(row) for row in lab.store.read("SELECT * FROM sb_actions WHERE kind='route_return'")
             if row["id"] not in (route_a, route_b)]
     assert len(rows) == 1, "C's completion was dropped because B occupied the candidate slot."
@@ -1151,6 +1203,75 @@ def test_p4af_01c_third_armed_completion_survives_a_pending_candidate(lab, monke
     assert w["return_episodes"][str(route_a)]["return_id"] == original["return_id"]
     assert (w.get("pending_episode") or {}).get("route_action") == route_b \
         or str(route_b) in w.get("return_episodes", {})
-    assert lab.row(route_b)["state"] == "intended" and len(lab.adapter.sent) == 1
+    assert lab.row(route_b)["state"] == "done" and len(lab.adapter.sent) == 2
 
 
+def authored_wake(lab):
+    request = arm_request(then={"schema_version": 1, "waits": [], "rules": [{
+        "id": "authored wake", "after": "job:main",
+        "when": {"source": "native_last_line", "equals": "An unmatched return."},
+        "action": {"kind": "wake"}}]})
+    request["targets"][0]["input_id"] = "input-A"
+    watch = lab.sb.returns.arm(request, by=COND, now=T0)["watches"][0]
+    return watch, lab.event()
+
+
+def test_p4af_02a_held_authored_wake_uses_the_successor_receipt(lab, monkeypatch):
+    watch, route = authored_wake(lab)
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *a, **kw: SimpleNamespace(
+            conductor=None, tenures=(), coverage={}, lifecycle={}))
+        lab.run(route)
+    held, = digest.queued(lab.store, P)
+    text = held["text"]
+    key = actions.key_of("wake", lab.row(route)["event"], rule="return:authored wake")
+    lab.sb.digest.take([held["id"]], "delivered", "successor-original-message")
+    lab.reopen()
+    lab.run(route, now=T0 + 100)
+    assert lab.adapter.sent == [], "A held authored wake missed the successor's receipt and sent a second notice."
+    assert lab.watch(watch)["state"] == "closed"
+    assert lab.row(route)["receipt"]["digest_receipt"]["key"] == "successor-original-message"
+    assert lab.row(route)["evidence"]["held_notices"] == {key: held["id"]}
+    assert lab.watch(watch)["episode"]["notice"]["text"] == text
+
+
+def test_p4af_02a_held_authored_wake_sends_its_original_text_later(lab, monkeypatch):
+    watch, route = authored_wake(lab)
+    with monkeypatch.context() as m:
+        m.setattr(lab.sb.meta, "program", lambda *a, **kw: SimpleNamespace(
+            conductor=None, tenures=(), coverage={}, lifecycle={}))
+        lab.run(route)
+    held, = digest.queued(lab.store, P)
+    expected = actions.key_of("wake", lab.row(route)["event"], rule="return:authored wake")
+    lab.reopen()
+    lab.run(route, now=T0 + 100)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    assert wake["key"] == expected, "Recovery replaced the authored wake key with its route's fallback key."
+    assert held["text"] in lab.adapter.sent[0][1] and "returned: None." not in lab.adapter.sent[0][1]
+    assert lab.watch(watch)["state"] == "closed"
+
+
+def direct_authored_wake(lab, state):
+    lab.adapter.state = state
+    watch, route = authored_wake(lab)
+    lab.run(route)
+    wake, = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    expected = wake["key"]
+    message = lab.adapter.sent[0][1]
+    lab.reopen()
+    if state == "refused":
+        lab.adapter.state = "delivered"
+    lab.run(route, now=T0 + 100)
+    rows = lab.store.read("SELECT * FROM sb_actions WHERE kind='wake'")
+    assert len(rows) == 1 and rows[0]["key"] == expected
+    assert "return:authored wake" in expected and "returned: None." not in message
+    assert all(text == message for _, text in lab.adapter.sent)
+    assert len(lab.adapter.sent) == (2 if state == "refused" else 1)
+
+
+def test_p4af_02b_refused_authored_wake_preserves_identity(lab):
+    direct_authored_wake(lab, "refused")
+
+
+def test_p4af_02b_uncertain_authored_wake_preserves_identity(lab):
+    direct_authored_wake(lab, "uncertain")
