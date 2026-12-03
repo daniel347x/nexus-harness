@@ -40,7 +40,6 @@ import sys
 import time
 
 import oc_export_layout as L
-from oc_common import prose_flag
 from oc_export_git import Busy, GitError, Repo
 
 HERE = Path(__file__).resolve().parent
@@ -1296,6 +1295,7 @@ def cmd_status(args) -> int:
 
 
 def main(argv=None) -> int:
+    from oc_common import prose_flag
     parser = argparse.ArgumentParser(prog="oc.sh export", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="verb", required=True)

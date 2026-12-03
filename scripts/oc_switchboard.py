@@ -3,10 +3,13 @@
 
     oc.sh switchboard watch --session S [--program P] [--owner ADDR] [--with S2 … --all]
     oc.sh switchboard commit --program P --after S --start "[ap:SOCKET]" --agent A [--command quick|dispatch]
-    oc.sh switchboard confirm N · cancel N --why "…" · resume N --ruling "[ap:DECISION]"
+    oc.sh switchboard confirm N · cancel N --why TEXT · resume N --ruling "[ap:DECISION]"
     oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
-    oc.sh switchboard off --why "…" [--program P] · on --why "…" [--program P]
+    oc.sh switchboard off --why TEXT [--program P] · on --why TEXT [--program P]
     oc.sh switchboard return-action --id ACTION_ID   # U2's detached action child (internal)
+
+Every --why also takes --why-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
+for any text holding $, a backtick or a quote.
 
 ``on --program P`` opts one program into stage 2 (spec [ap:VXED27] §18): its watches are delivered (the owner is woken
 when the watched session ends) and its commitments fire (``--then-start`` on ``oc_seat.sh quick · dispatch · fork``,
@@ -63,6 +66,7 @@ def _print_status(out: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from oc_common import prose_flag
     ap = argparse.ArgumentParser(prog="oc.sh switchboard", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="verb", required=True)
     w = sub.add_parser("watch")
@@ -81,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("id")
         if name == "cancel":
-            p.add_argument("--why", required=True)
+            prose_flag(p, "--why", required=True, help="why it is cancelled")
         if name == "resume":
             p.add_argument("--ruling", required=True)
     s = sub.add_parser("status")
@@ -91,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--json", action="store_true")
     for name in ("off", "on"):
         p = sub.add_parser(name)
-        p.add_argument("--why", required=True)
+        prose_flag(p, "--why", required=True, help="Dan's word for the switch, and where it was said")
         p.add_argument("--program")
     r = sub.add_parser("return-action")
     r.add_argument("--id", required=True, help="the already-intended action row's id")

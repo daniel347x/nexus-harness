@@ -53,6 +53,8 @@ from pathlib import Path
 import yaml
 import relay_file_records as file_records
 
+from oc_common import prose_flag
+
 
 class FormError(ValueError):
     """A malformed locked relay form, with a checkable explanation."""
@@ -4493,7 +4495,11 @@ def cancel(args) -> int:
 
 
 class ResumeOrder(argparse.Action):
-    """Keep each order's modifiers next to it, without validating ahead of admission."""
+    """Keep each order's modifiers next to it, without validating ahead of admission.
+
+    prose_flag converts --step-up-reason-file through the shared reader before this action runs, so both
+    spellings append the same (flags, TEXT) pair in command-line order.
+    """
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, [*(getattr(namespace, self.dest) or []), (option_string, values)])
@@ -4509,9 +4515,11 @@ def checked_orders(flags, done, reopened, planned):
         elif flag == "--check":
             require(current and current["flag"] == "--reopen", "--check must follow its --reopen")
             current["check"] = value
-        else:
+        elif flag in ("--step-up-reason", "--step-up-reason-file"):
             require(current, "--step-up-reason must follow a --reopen or --step-up")
             current["reason"] = value
+        else:
+            require(False, f"unknown ordered flag {flag}")
     reopening = set()
     for order in orders:
         flag, pid = order["flag"], order["piece"]
@@ -5922,7 +5930,7 @@ def parser() -> argparse.ArgumentParser:
     arm.add_argument("--overlap", action="store_true")
     arm.add_argument("--worktree")
     arm.add_argument("--scratch")
-    arm.add_argument("--then")
+    prose_flag(arm, "--then", help="what comes after this series; recorded in its report")
     arm.add_argument("--stall-minutes", type=float, default=20)
     arm.add_argument("--unknown-minutes", type=float, default=30)
     arm.add_argument("--piece-check-ruling",
@@ -5945,7 +5953,10 @@ def parser() -> argparse.ArgumentParser:
                        help="The check or ruling the preceding --reopen answers")
     again.add_argument("--step-up", dest="orders", action=ResumeOrder, metavar="PIECE",
                        help="Hand up an undone piece; follow with --step-up-reason")
-    again.add_argument("--step-up-reason", dest="orders", action=ResumeOrder, metavar="TEXT")
+    # A reason repeats once per order, so the two spellings must mix freely; group= is the subparser itself
+    # (no mutually exclusive group) and the shared helper's type conversion hands ResumeOrder the text.
+    prose_flag(again, "--step-up-reason", group=again, dest="orders", action=ResumeOrder, metavar="TEXT",
+               help="why this piece is handed up; follows its --reopen or --step-up")
     again.add_argument("--acceptance-changed", action="append", default=[], metavar="PATH",
                        help="Re-record this path's committed bytes under --ruling; repeat for each named path")
     again.add_argument("--audit-deferred", action="store_true")

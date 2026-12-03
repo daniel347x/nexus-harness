@@ -5,6 +5,9 @@ oc.sh claude_notices list [--json]
 oc.sh claude_notices defer EXACT_EPISODE [--authority TEXT] [--json]
 oc.sh claude_notices cancel EXACT_EPISODE [--authority TEXT] [--json]
 
+Every --authority also takes --authority-file FILE ('-' is stdin): use it, or a quoted heredoc, for long
+prose and for any text holding $, a backtick or a quote.
+
 No session/task stop, account change, Send or alarm re-arm. A retained admitted input remains
 admitted even when its alarm is deferred.
 """
@@ -13,6 +16,7 @@ import json
 import os
 
 from claude_headless.client import Client, required_call
+from oc_common import prose_flag
 
 
 def describe_episode(row):
@@ -36,7 +40,7 @@ def main(argv=None, *, client=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('action', choices=('list', 'defer', 'cancel'))
     parser.add_argument('episode', nargs='?')
-    parser.add_argument('--authority', default=None)
+    prose_flag(parser, '--authority', default=None, help='who defers or cancels it, and where it was said')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     if (args.action == 'list') != (args.episode is None):

@@ -566,7 +566,7 @@ def test_no_account_is_attention_and_a_running_or_unknown_fork_gets_its_re_arm(m
     assert int(got) == exit_code and "⚙️  a progress line" in out and "── account ──" not in out
     if exit_code == oc_backend.EXIT_ATTENTION:
         assert (f"⚠️ needs attention: Conductor fork {FORK} ended without its account. Look (`oc.sh seat info {FORK}`), "
-                f"then fork again with the same --return and `--note \"fork {FORK} died on this return\"`") in out
+                f"then fork again with the same --return and `--note 'fork {FORK} died on this return'`") in out
     if exit_code == oc_backend.EXIT_RUNNING:
         assert f"⏳ still running: {FORK}; re-arm with `{oc_doorbell.SEAT} wait --fork {FORK} --max 3000`." in out
     if exit_code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):

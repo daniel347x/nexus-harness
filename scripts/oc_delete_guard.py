@@ -7,6 +7,9 @@
   bash …/oc.sh delete_guard wait R0123456789     # wait (up to --max seconds) for one review's verdict
   bash …/oc.sh delete_guard check --cwd DIR -- 'rm -rf …'   # judge a command's text (never runs it; ignores the mode)
 
+`mode … --by TEXT` also takes `--by-file FILE` ('-' is stdin): use it for long text or any text holding $,
+a backtick or a quote.
+
 Internal: `review RID` (the reviewer process a refusal starts) and `bridge` (the OpenCode plugin's call: one JSON
 request on stdin, one JSON answer on stdout).
 """
@@ -19,6 +22,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from claude_headless import delete_guard as guard  # noqa: E402
+from oc_common import prose_flag  # noqa: E402  — the one prose flag funnel (local imports only; no service is read)
 
 
 def when(ms):
@@ -179,7 +183,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='verb', required=True)
     p = sub.add_parser('mode', help='show or set the mode')
     p.add_argument('mode', nargs='?', choices=guard.MODES)
-    p.add_argument('--by', default=None, help='who set it (recorded in the log)')
+    prose_flag(p, '--by', default=None, help='who set it (recorded in the log)')
     p.set_defaults(func=cmd_mode)
     p = sub.add_parser('status', help='mode, recent refusals and verdicts')
     p.add_argument('--hours', type=int, default=24)

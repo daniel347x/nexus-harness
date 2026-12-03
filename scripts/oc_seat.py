@@ -139,11 +139,16 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              sends one message naming [ap:BQP053] and the socket, waits,
                                                              reports only the follow-up's own turns (Manager-Session-078)
   list    [--program "[ap:PROG]"]                          → every known handle: alive or gone, and when parked
-  cancel  cc-… --note "…"                                  → a Claude seat only: cancel its scheduled recovery (the switch to
+  cancel  cc-… --note TEXT                                 → a Claude seat only: cancel its scheduled recovery (the switch to
                                                              a fallback) and close its input
-  resolve cc-… --note "…" (--incident ID | --recovery ID | --all-escalations)
+  resolve cc-… --note TEXT (--incident ID | --recovery ID | --all-escalations)
                                                            → a Claude seat only: disposition an escalation or a recovery
                                                              (its next message waits on it)
+
+Every --note, --title and --line also takes --X-file FILE ('-' is stdin), except the two whose words the
+caller proof matches in the shell call itself: `seat quick --title` (whose --fork-self proof matches it) and
+`seat fork --self --note`. Use the file form, or a quoted heredoc, for long prose and for any text holding
+$, a backtick or a quote; short uncomplicated values may stay in argv.
 
 THE HANDLE is a hash of the exact snapshot bytes plus agent|model|thinking level. A
 `create` with byte-identical results gets the same
@@ -289,7 +294,7 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
-                       parse_session_id, quick_policy, run_bounded, WorkflowyHTTP)
+                       parse_session_id, quick_policy, run_bounded, WorkflowyHTTP, read_text_source, prose_flag)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import (OpenCodeError, confirm_prompt, new_message_id, oc_get, oc_inbox, oc_models,  # noqa: E402
@@ -2737,13 +2742,14 @@ def drop_fork_receipt(receipt: str) -> None:
 # ]
 def cmd_report(a: argparse.Namespace) -> int:
     """Write the fork's records in order. A failed append names the existing child for repair, never recaptures it.
-    The retitle comes last and never fails the report: a ⚠️ line on stderr."""
+    The retitle comes last and never fails the report: a ⚠️ line on stderr. --human-file and --report-file each
+    also take '-' for stdin (one stdin source per command)."""
     no_human = getattr(a, "no_human", False)
     if not no_human and not getattr(a, "human_file", None):
         raise SystemExit("Give --human-file ‹plain human account›, or --no-human for a boom-only result.")
     try:
-        human = "" if no_human else Path(a.human_file).read_text(encoding="utf-8-sig").strip("\n")
-        report = Path(a.report_file).read_text(encoding="utf-8-sig").strip("\n")
+        human = "" if no_human else read_text_source(a.human_file)
+        report = read_text_source(a.report_file)
     except (OSError, UnicodeError) as e:
         raise SystemExit(f"Could not read report inputs: {e}") from None
     if not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", a.receipt):
@@ -3047,7 +3053,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "decisions* list, wherever you see one, is the Manager's reading or choice, never Dan's unless his own "
             "words above confirm it: carry any your job rests on as the Manager's, and expect a correction by steer. "
             "The call that created you is the "
-            f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
+            f"`oc.sh seat quick {call} … --title {shlex.quote(title)}` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
             "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. "
             "The same goes for every other background task the Manager started (its timers, doorbells, other fork "
@@ -3167,8 +3173,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "did instead›`; with none of these, the one line `- none · ‹why no program was needed›`. `seat report` "
         "refuses a report without it. The separate human file is short and stands alone: what you did or found, "
         "each program you created by its phrase, and anything Dan must decide. "
-        "In one Bash call, write both UTF-8 files in project scratch and run "
-        f'`oc.sh seat report --receipt "{target}" --title "‹title›" '
+        "In one Bash call, write the three UTF-8 files in project scratch and run "
+        f'`oc.sh seat report --receipt "{target}" --title-file ‹title file› '
         '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
         "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
         "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
@@ -4146,9 +4152,10 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     for line in lines:
         print(line, flush=True)
     if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
+        note = shlex.quote(f"fork {fork} died on this return")
         print(f"⚠️ needs attention: Conductor fork {fork} ended without its account. Look (`oc.sh seat info {fork}`), "
-              "then fork again with the same --return and `--note \"fork "
-              f"{fork} died on this return\"`; a second failure: handle the return yourself.", flush=True)
+              f"then fork again with the same --return and `--note {note}`; a second failure: handle the return "
+              "yourself.", flush=True)
         return oc_backend.EXIT_ATTENTION
     if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
         return rang(fork, code, wait=rearm)
@@ -4196,7 +4203,7 @@ def cmd_fork_self(a) -> int:
                          "Nothing started.")
     if not returns and not (note or "").strip():
         raise SystemExit("❌ fork --self needs at least one --return \"[ap:‹output›]\" (an output that returned) or a "
-                         "--note \"‹words›\" (a message the fork must act on). Nothing started.")
+                         "--note \"‹words›\" (a message the fork must act on; plain words, inline). Nothing started.")
     maximum = getattr(a, "max", None)
     fork = start_conductor_fork(returns=returns, note=note, variant=getattr(a, "variant", None),
                                 allow_high_context=getattr(a, "allow_high_context", False))
@@ -6135,7 +6142,7 @@ def claude_only(sid: str, verb: str) -> None:
 #   id=oc-seat@cmd_cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat cancel cc-… --note`: the switch to a fallback for a Claude seat: cancel its still-scheduled recovery (which would wake it hours later and race the fallback on the same socket), then close its input; a busy seat is refused.,
+#   comment=`oc_seat cancel cc-… --note TEXT|--note-file PATH`: the switch to a fallback for a Claude seat: cancel its still-scheduled recovery (which would wake it hours later and race the fallback on the same socket), then close its input; a busy seat is refused.,
 # ]
 def cmd_cancel(a) -> int:
     claude_only(a.sid, "cancel")
@@ -6148,7 +6155,7 @@ def cmd_cancel(a) -> int:
 #   id=oc-seat@cmd_resolve,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resolve cc-… --note (--incident ID | --recovery ID | --all-escalations | --release-input | --clear-infrastructure)`: the way out of a stuck Claude seat after inspecting it: an escalation, a recovery with the inputs it covered, the inputs no process can answer (host release_input), or a cleared durability failure.,
+#   comment=`oc_seat resolve cc-… --note TEXT|--note-file PATH (--incident ID | --recovery ID | --all-escalations | --release-input | --clear-infrastructure)`: the way out of a stuck Claude seat after inspecting it: an escalation, a recovery with the inputs it covered, the inputs no process can answer (host release_input), or a cleared durability failure.,
 # ]
 def cmd_resolve(a) -> int:
     claude_only(a.sid, "resolve")
@@ -6188,7 +6195,7 @@ def cmd_list(a) -> int:
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the existing seat CLI without executing an owner; bookkeeping preflight reuses these exact options and defaults.,
+#   comment=Build the seat CLI without executing an owner (prose flags through oc_common.prose_flag); bookkeeping preflight reuses these exact options and defaults.,
 # ]
 THEN_START_HELP = ("stage 2, an opted-in program only (oc.sh switchboard on --program): the author started "
                    "here has its socket's prompt_for armed as commitments, so the Switchboard starts each worker it "
@@ -6225,7 +6232,7 @@ def parser() -> argparse.ArgumentParser:
     which.add_argument("--self", dest="fork_self", action="store_true", help="a Conductor forks itself where it "
                        "stands, from inside its own turn (no id: found from its own environment): ONE background call "
                        "(Bash run_in_background: true, timeout: 3600000) with --return \"[ap:‹output›]\" once per "
-                       "return and/or --note \"‹words›\". The fork handles them as the Conductor and ends with its "
+                       "return and/or --note \"‹words›\" (plain words: the caller proof reads them from this call). The fork handles them as the Conductor and ends with its "
                        "account, which this call prints: the call is the doorbell. Exit 0 account printed · 2 still "
                        "running (re-arm: wait --fork ‹id› --max 3000) · 4 needs attention · 5 UNKNOWN · 6 quota · 8 no "
                        "usable host · 1 refused, Nothing started (contract [ap:CCKOJZ] §9.2)")
@@ -6233,13 +6240,15 @@ def parser() -> argparse.ArgumentParser:
                    "--base)")
     f.add_argument("--return", dest="returns", action="append", metavar="[ap:OUTPUT]", help="with --self: the handle of "
                    "an output that returned (repeat once per return: one fork for everything waiting)")
-    f.add_argument("--note", help="with --self: words the fork must act on (a chat message, a dead fork's id)")
+    f.add_argument("--note", help="with --self: words the fork must act on (a chat message, a dead fork's id); "
+                   "inline only, because the caller proof matches these words in the shell call")
     f.add_argument("--max", type=int, help=f"with --self: seconds the call waits for the fork's account (default "
                    f"{FORK_WAIT_MAX}); then exit 2 and the exact re-arm, and the fork runs on")
     f.add_argument("--allow-high-context", action="store_true", help="with --self, for emergencies: fork even past "
                    f"the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the Conductor's context")
     f.add_argument("--parent-seat", help="a lead forking a helper: its own session id (places the helper under it)")
-    f.add_argument("--title"); f.add_argument("--no-wait", action="store_true")
+    prose_flag(f, "--title", help="the fork's title")
+    f.add_argument("--no-wait", action="store_true")
     f.add_argument("--timeout", type=int, help="with --base: how long to wait for the fork (default 540)")
     f.add_argument("--force", action="store_true", help="fork even though another seat on this socket is still busy "
                    "(normally refused: two seats on one socket race each other in the same worktree)")
@@ -6251,7 +6260,7 @@ def parser() -> argparse.ArgumentParser:
     f.add_argument("--model", help="a Claude base (cc-…) only: run the fork on anthropic/M[#level] instead of the "
                    "base's model (warns: the cache is per model, so its first call writes the base again)")
     f.add_argument("--row", help=ROW_HELP)
-    f.add_argument("--line", help="with --base: " + LINE_HELP)
+    prose_flag(f, "--line", help="with --base: " + LINE_HELP)
     f.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     f.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     f.set_defaults(fn=cmd_fork)
@@ -6321,23 +6330,26 @@ def parser() -> argparse.ArgumentParser:
                    "(level the Manager's unless given; a cold cache)")
     q.add_argument("--variant", choices=VARIANTS, help="thinking level; default the agent file's")
     q.add_argument("--target", type=float, help="this session's context target as a fraction of its window")
-    q.add_argument("--title"); q.add_argument("--no-wait", action="store_true")
+    q.add_argument("--title", help="this session's title; inline only on --fork-self, because its caller proof "
+                   "matches the title in the shell call")
+    q.add_argument("--no-wait", action="store_true")
     q.add_argument("--timeout", type=int, help="how long to wait for the session (default 540)")
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                     "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
-    q.add_argument("--line", help=LINE_HELP + "; refused with --fork-self (a Manager's fork has no socket)")
+    prose_flag(q, "--line", help=LINE_HELP + "; refused with --fork-self (a Manager's fork has no socket)")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     q.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     q.set_defaults(fn=cmd_quick)
     r = sub.add_parser("report", help="save a Manager fork's human child and append its report, then print its final message")
     r.add_argument("--receipt", required=True, help="the AP-ID of the fork's existing receipt or Result")
-    r.add_argument("--title", required=True, help="the fork's title (used for its human child's name)")
-    r.add_argument("--human-file", help="plain human account; the command adds the backlink")
+    prose_flag(r, "--title", required=True, help="the fork's title (used for its human child's name)")
+    r.add_argument("--human-file", help="plain human account; the command adds the backlink ('-' reads stdin)")
     r.add_argument("--no-human", action="store_true", help="a boom-only result: no human child and no For the human → "
                    "line; the report is appended as written")
     r.add_argument("--report-file", required=True, help="report starting with ROUTE:, with its Programs: block (one "
-                   "'- ' line per program, or '- none · why') and a standalone For the human → placeholder")
+                   "'- ' line per program, or '- none · why') and a standalone For the human → placeholder ('-' reads "
+                   "stdin)")
     r.set_defaults(fn=cmd_report)
     fr = sub.add_parser("fork-reads", help="inside a Manager fork: wait for its held-back reads (the routing and launch "
                         "groups) to be saved and print one line per file: group · path · bytes · items")
@@ -6365,11 +6377,12 @@ def parser() -> argparse.ArgumentParser:
                    "the default names the level-suffixed agent)")
     d.add_argument("--target", type=float, help="this session's context target as a fraction of its window (e.g. "
                    "0.40), stamped at start; its context_status (no arguments) uses it. Omit = the model's profile")
-    d.add_argument("--title"); d.add_argument("--no-wait", action="store_true")
+    prose_flag(d, "--title", help="this session's title")
+    d.add_argument("--no-wait", action="store_true")
     d.add_argument("--timeout", type=int, default=540)
     d.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     d.add_argument("--row", help=ROW_HELP)
-    d.add_argument("--line", help=LINE_HELP)
+    prose_flag(d, "--line", help=LINE_HELP)
     d.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     d.add_argument("--then-start", action="store_true", help=THEN_START_HELP)
     d.set_defaults(fn=cmd_dispatch)
@@ -6418,17 +6431,19 @@ def parser() -> argparse.ArgumentParser:
                    "--pre-pass); author jobs fork it instead")
     r.add_argument("--row", help="the codebook row of this follow-up's own job (its send stamp; the session's launch "
                    "row is unchanged): " + ROW_HELP)
-    r.add_argument("--line", help="the line this follow-up's socket serves, on its send stamp (the session's launch "
-                   "line is unchanged); default: the line the socket's title names at this moment")
+    prose_flag(r, "--line", help="the line this follow-up's socket serves, on its send stamp (the session's launch "
+               "line is unchanged); default: the line the socket's title names at this moment")
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     ca = sub.add_parser("cancel", help="a Claude seat (cc-…) only: cancel its scheduled recovery and close its input "
                         "(the switch to a fallback)")
-    ca.add_argument("sid"); ca.add_argument("--note", required=True, help="why (e.g. switched to the cast row's fallback)")
+    ca.add_argument("sid")
+    prose_flag(ca, "--note", required=True, help="why (e.g. switched to the cast row's fallback)")
     ca.set_defaults(fn=cmd_cancel)
     rs = sub.add_parser("resolve", help="a Claude seat (cc-…) only: disposition an escalation or a recovery after "
                         "inspecting it (oc_seat info)")
-    rs.add_argument("sid"); rs.add_argument("--note", required=True, help="what you inspected and decided")
+    rs.add_argument("sid")
+    prose_flag(rs, "--note", required=True, help="what you inspected and decided")
     rs.add_argument("--incident"); rs.add_argument("--recovery"); rs.add_argument("--all-escalations", action="store_true")
     rs.add_argument("--release-input", action="store_true",
                     help="release the pending input(s) no process can answer any more (never replayed; host release_input)")
@@ -6442,7 +6457,7 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc-seat@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Parse the unchanged seat CLI through parser and retain the existing conditional socket errors session override backend routing and doorbell behavior.,
+#   comment=Parse the seat CLI through parser (prose flags register their file/stdin twin through oc_common.prose_flag; the self-fork title and note stay inline for the caller proof) and retain the existing conditional socket errors session override backend routing and doorbell behavior.,
 # ]
 def main(argv=None) -> int:
     """Run the existing seat command, using the reusable parser and the original owner paths."""

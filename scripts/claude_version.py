@@ -28,7 +28,7 @@ file is backed up, only that key changes). Unfreeze removes it. The known-good r
 link of the binary beside it, so a known-good version survives the installer's pruning.
 
 Every path derives from ``$HOME``, so the tests run the real commands against a scratch HOME.
-Stdlib only.
+Standard-library Python only, apart from the repository's own shared prose-flag funnel (oc_common).
 """
 from __future__ import annotations
 
@@ -43,6 +43,8 @@ import re
 import shutil
 import subprocess
 import sys
+
+from oc_common import prose_flag
 
 SCRIPT = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh"
 RESTART = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh"
@@ -548,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="current version, versions on disk, known-good, update state")
     mark = sub.add_parser("mark-good", help="record a version (default: current) as known-good")
     mark.add_argument("version", nargs="?")
-    mark.add_argument("--note", help="why it is good (stored in the record)")
+    prose_flag(mark, "--note", help="why it is good (stored in the record)")
     mark.add_argument("--dry-run", action="store_true")
     unmark = sub.add_parser("unmark", help="remove a version from the known-good record")
     unmark.add_argument("version")

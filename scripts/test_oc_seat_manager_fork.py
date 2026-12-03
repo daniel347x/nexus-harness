@@ -137,7 +137,7 @@ PINNED_HEAD = (
     "find it in his own messages above and quote it; otherwise attribute it to the Manager, or to the report it came "
     "from. An item in a ✋ *Interpretations and decisions* list, wherever you see one, is the Manager's reading or "
     "choice, never Dan's unless his own words above confirm it: carry any your job rests on as the Manager's, and "
-    "expect a correction by steer. The call that created you is the `oc.sh seat quick {call} … --title \"{title}\"` call above (tool call "
+    "expect a correction by steer. The call that created you is the `oc.sh seat quick {call} … --title {title}` call above (tool call "
     "{tool_use_id}): it took effect, and you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy "
     "may show that call as stopped, interrupted or answered with \"No response requested.\": that is your copy, not the "
     "Manager's. The same goes for every other background task the Manager started (its timers, doorbells, other fork "
@@ -200,8 +200,8 @@ PACKET_TEXT = "===== FIXED READS · fake =====\nFake live reads\n===== END OF FI
 PACKET_LABEL = "fake · 81 B · ok 1 · cut — · missing —"
 FIRST_PACKET = SimpleNamespace(text=PACKET_TEXT, parts={"always": PACKET_TEXT}, label=PACKET_LABEL)
 PINNED_REPORT_CALL = (
-    "In one Bash call, write both UTF-8 files in project scratch and run "
-    '`oc.sh seat report --receipt "[ap:RECEIPT]" --title "‹title›" '
+    "In one Bash call, write the three UTF-8 files in project scratch and run "
+    '`oc.sh seat report --receipt "[ap:RECEIPT]" --title-file ‹title file› '
     '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
     "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
     "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
@@ -280,7 +280,7 @@ def test_the_report_leads_with_route_then_the_worker_id_line_then_purpose_and_pr
     (`forklift of` with the hint), a Purpose per launch, the Programs block, the human link, the rest, RING last."""
     text = note(forklift=forklift)
     assert "the receipt's AP-ID first, then the report starting with ROUTE" in text
-    report = text[text.index("**Your report.**"):text.index("In one Bash call, write both UTF-8 files")]
+    report = text[text.index("**Your report.**"):text.index("In one Bash call, write the three UTF-8 files")]
     marks = ("ROUTE line and one-sentence comparison",
              f"`Worker: {NEW} · {'forklift' if forklift else 'fork'} of Manager-Session-219 ({MGR})`",
              "the Purpose paragraph you gave it", "your `Programs:` block", "only `For the human →`", "the outcome",
@@ -365,6 +365,15 @@ def test_a_background_one_call_is_proved_by_its_title(tmp_path, equals, title):
     assert proof(path, title) == ("call-entry-1", "toolu_1", True)
     path = write(tmp_path / "f.jsonl", one_call_manager(background=None))
     assert proof(path) == ("call-entry-1", "toolu_1", False)
+
+
+def test_a_title_file_call_never_proves_the_inline_self_fork_title(tmp_path):
+    """The door matches the literal title in the shell call. A file form would need the proof redesigned; it is
+    deliberately not offered on --fork-self, and this pins that it cannot sneak through as a match."""
+    path = write(tmp_path / "m.jsonl", one_call_manager(
+        ("bash x/oc.sh seat quick --fork-self --title-file - <<'EOF'\n" + TITLE + "\nEOF", "toolu_1")))
+    with pytest.raises(SystemExit, match=r"no Bash call holding `--fork-self` and exactly this title.*Nothing started"):
+        proof(path)
 
 
 def test_a_subagent_sidechain_agent_prompt_or_request_blob_never_proves_the_call(tmp_path):
@@ -972,7 +981,7 @@ def test_a_pre_created_receipt_changes_only_where_the_fork_writes(forklift):
         text = text.replace(old, new, 1)
     assert oc_seat.manager_fork_prompt(**kw, receipt=RCPT) == text
     native = oc_seat.manager_fork_prompt(**kw, receipt=RCPT, runtime="opencode")
-    assert f'In one `shell` call, write both UTF-8 files in project scratch and run `oc.sh seat report --receipt "{RCPT}"' in native
+    assert f'In one `shell` call, write the three UTF-8 files in project scratch and run `oc.sh seat report --receipt "{RCPT}"' in native
     assert "`node.append_note`" not in native
 
 

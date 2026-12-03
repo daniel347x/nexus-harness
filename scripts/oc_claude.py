@@ -33,6 +33,8 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
 
 From WSL: bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh claude ‹verb› …
 Point at another host (tests, an isolated smoke host): OC_CLAUDE_HOST_SOCKET=/short/path/host.sock.
+Every --prompt, --system-prompt and --note also takes --X-file FILE ('-' is stdin): use it, or a quoted
+heredoc, for long prose and for any text holding $, a backtick or a quote.
 The task itself is judged from the socket's ## Result, never from exit 0.
 """
 from __future__ import annotations
@@ -50,6 +52,7 @@ from claude_headless.client import list_all
 from claude_headless.catalog.rules import has_fault
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oc_common import prose_flag  # noqa: E402  — the one prose flag funnel
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatBusy, SeatError, backend_for,
                         claude_launch_choice, account_text, selected_account, asks_questions, busy_sessions,
@@ -157,7 +160,7 @@ def undelivered(host: HostConnection, eid: str, record: dict, *, wait: bool | No
 def undelivered_line(record: dict, receipt: dict) -> str:
     """One plain line for one such input, naming the way out: the host's `release_input` (never replayed)."""
     mid, eid = receipt.get("message_uuid"), record.get("execution_id")
-    release = f"`{HINT} resolve {eid} --release-input --note \"…\"`"
+    release = f"`{HINT} resolve {eid} --release-input --note-file ‹file›`"
     if receipt.get("status") == "withheld":
         return (f"its input {mid} was never delivered: nothing reached the agent (withheld; never resent). Release it "
                 f"({release}), then send it again: a new Send gets a new message UUID")
@@ -184,7 +187,7 @@ def _seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | N
     if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
                            "inspect the host's private state. Once storage works again: "
-                           f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note \"…\"`"]
+                           f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note-file ‹file›`"]
     if owner == "unknown" or state == "ownership_unknown":
         return "unknown", ["ownership unknown: the host lost sight of this Claude process (a host restart or crash); "
                            "its work may still land in Workflowy"]
@@ -243,7 +246,7 @@ def quota_halt_text(record: dict, halt: dict) -> str:
             "process closed"}.get(halt.get("status"), "its turn ended")
     return (f"⛔ HALTED: Max usage limit reached ({halt.get('rate_limit_type') or '?'}, resets "
             f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically. Once a login with "
-            f"quota is active, a follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt \"…\" "
+            f"quota is active, a follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt-file ‹file› "
             "--no-wait`) continues the same conversation as a new generation on that login")
 
 
@@ -587,7 +590,7 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
                             f"cannot confirm delivery); inspect `{HINT} info {eid}`", EXIT_ATTENTION)
         if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
             raise SeatError(f"❌ {eid}: message {mid} was never delivered: nothing reached Claude (withheld; it was "
-                            f"NOT resent). Release it (`{HINT} resolve {eid} --release-input --note \"…\"`), then send "
+                            f"NOT resent). Release it (`{HINT} resolve {eid} --release-input --note-file ‹file›`), then send "
                             "it again: a new Send gets a new message UUID", EXIT_ATTENTION)
         if clock() - t0 >= budget:
             out(f"⚠️  {eid}: message {mid} is accepted and durable but not yet acknowledged by Claude after "
@@ -920,7 +923,7 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
         if receipt.get("status") == "withheld":   # item 108: never written, so nothing reached Claude; never resent
             raise SeatError(f"❌ {eid}: steer {mid} was never delivered: nothing reached Claude (withheld; it was NOT "
                             f"resent). Steer it again (a new message UUID); release this one with `{HINT} resolve "
-                            f"{eid} --release-input --note \"…\"`", EXIT_ATTENTION)
+                            f"{eid} --release-input --note-file ‹file›`", EXIT_ATTENTION)
         if receipt.get("status") == "cancelled":
             raise SeatError(f"❌ {eid}: steer {mid} was dropped from Claude's queue before the model saw it (an "
                             f"interrupt cancelled it); it was NOT resent", EXIT_ATTENTION)
@@ -1359,7 +1362,7 @@ def _escalation_lines(host: HostConnection, eid: str, record: dict) -> list[str]
         target = (body.get("escalation") or {}).get("target") or "?"
         lines.append(f"   ⚠️  escalation {iid[:12]}: {body.get('category', '?')} · {body.get('handler', '?')} · "
                      f"for {target} · {str(what)[:240]}")
-        lines.append(f"       after inspecting: `{HINT} resolve {eid} --incident {iid[:12]} --note \"…\"`")
+        lines.append(f"       after inspecting: `{HINT} resolve {eid} --incident {iid[:12]} --note-file ‹file›`")
     return lines
 
 
@@ -1497,7 +1500,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             for reason in reasons:
                 out(f"   - {reason}")
             if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
-                out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note \"…\"`")
+                out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note-file ‹file›`")
             for line in _escalation_lines(host, eid, record) + _result_lines(_last_result(receipt), tail, record):
                 out(line)
             return EXIT_ATTENTION
@@ -1898,7 +1901,7 @@ def resolve(execution_id: str, *, note: str, incident: str | None = None, recove
         line = (f"✔️  {eid}: durability failure " + ("cleared, the gap journaled" if answer.get("cleared")
                                                        else "was not set") + f" (state {answer.get('state')})")
         if answer.get("pending_message_uuids"):
-            line += f"; inputs the gap may have answered: `{HINT} resolve {eid} --release-input --note \"…\"`"
+            line += f"; inputs the gap may have answered: `{HINT} resolve {eid} --release-input --note-file ‹file›`"
         out(line)
         return [answer]
     if release_inputs:
@@ -1940,12 +1943,6 @@ def resolve(execution_id: str, *, note: str, incident: str | None = None, recove
 
 
 # ------------------------------------------------------------------------------------ CLI
-
-def _text(value: str | None, path: str | None, what: str) -> str | None:
-    if value is not None and path is not None:
-        raise SeatError(f"❌ give --{what} or --{what}-file, not both")
-    return Path(path).read_text(encoding="utf-8") if path else value
-
 
 def _labels(items: list[str] | None) -> dict | None:
     if not items:
@@ -1993,8 +1990,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--variant", help="thinking level (low|medium|high|xhigh|max)")
     s.add_argument("--role", required=True, choices=LAUNCH_ROLES)
     s.add_argument("--cwd", required=True, help="absolute working directory")
-    s.add_argument("--prompt"); s.add_argument("--prompt-file")
-    s.add_argument("--system-prompt"); s.add_argument("--system-prompt-file")
+    prose_flag(s, "--prompt", help="the first message")
+    prose_flag(s, "--system-prompt", help="the system prompt; a fork may omit it to inherit its base's")
     s.add_argument("--socket"); s.add_argument("--program"); s.add_argument("--parent")
     s.add_argument("--owning-conductor"); s.add_argument("--target", type=float)
     s.add_argument("--label", action="append", help="key=value provenance label (repeatable)")
@@ -2002,12 +1999,15 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status"); st.add_argument("id")
     w = sub.add_parser("wait"); w.add_argument("id"); w.add_argument("--max", type=float, default=540)
     i = sub.add_parser("info"); i.add_argument("id"); i.add_argument("--tail", type=int, default=1500)
-    f = sub.add_parser("follow-up"); f.add_argument("id"); f.add_argument("--prompt"); f.add_argument("--prompt-file")
+    f = sub.add_parser("follow-up"); f.add_argument("id")
+    prose_flag(f, "--prompt", help="the message to send")
     f.add_argument("--force", action="store_true", help="send even at/past the context target")
     f.add_argument("--no-wait", action="store_true"); f.add_argument("--max", type=float, default=540)
     so = sub.add_parser("socket"); so.add_argument("socket")
-    c = sub.add_parser("cancel"); c.add_argument("id"); c.add_argument("--note", required=True)
-    r = sub.add_parser("resolve"); r.add_argument("id"); r.add_argument("--note", required=True)
+    c = sub.add_parser("cancel"); c.add_argument("id")
+    prose_flag(c, "--note", required=True, help="why (e.g. switched to the cast row's fallback)")
+    r = sub.add_parser("resolve"); r.add_argument("id")
+    prose_flag(r, "--note", required=True, help="what you inspected and decided")
     r.add_argument("--incident"); r.add_argument("--recovery"); r.add_argument("--all-escalations", action="store_true")
     r.add_argument("--release-input", action="store_true",
                    help="release the pending input(s) no process can answer any more (never replayed)")
@@ -2025,8 +2025,8 @@ def main(argv: list[str] | None = None) -> int:
             if spec and "/" not in spec:
                 spec = "anthropic/" + spec
             choice = claude_launch_choice(agent=a.agent, model=spec, variant=a.variant)
-            prompt = _text(a.prompt, a.prompt_file, "prompt")
-            system = _text(a.system_prompt, a.system_prompt_file, "system-prompt") or ""
+            prompt = a.prompt
+            system = a.system_prompt or ""
             res = start(model=choice["model"], effort=choice["effort"], system_prompt=system, prompt=prompt or "",
                         role=a.role, cwd=a.cwd, socket=a.socket, program=a.program, parent=a.parent, agent=a.agent,
                         owning_conductor=a.owning_conductor, context_target=a.target, labels=_labels(a.label))
@@ -2045,7 +2045,7 @@ def main(argv: list[str] | None = None) -> int:
             info(a.id, tail=a.tail)
             return EXIT_DONE
         if a.cmd == "follow-up":
-            res = follow_up(a.id, _text(a.prompt, a.prompt_file, "prompt") or "", force=a.force)
+            res = follow_up(a.id, a.prompt or "", force=a.force)
             if a.no_wait:
                 print(oc_doorbell.seat_wake_line(res["execution_id"], oc_doorbell.NO_NOTICE))
                 return EXIT_DONE

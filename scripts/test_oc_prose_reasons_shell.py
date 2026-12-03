@@ -35,6 +35,17 @@ def words_file(tmp_path):
     return path
 
 
+def test_export_artifact_reader_keeps_its_standalone_import_boundary():
+    import subprocess
+    from pathlib import Path
+
+    script_dir = str(Path(oc_export.__file__).parent)
+    probe = (f"import sys; sys.path.insert(0, {script_dir!r}); import oc_export; "
+             "assert 'oc_common' not in sys.modules; assert 'oc_view' not in sys.modules")
+    result = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
 # ---------------------------------------------------------------- the parser pairs, and one form at a time
 
 def test_freeze_reasons_take_a_file_or_text_but_never_both(tmp_path):
