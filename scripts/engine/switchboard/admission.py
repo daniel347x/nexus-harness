@@ -3,20 +3,27 @@
 What a caller learns: ``read(commitment) → (ok, found)``, read without starting anything. It fails when the allocator
 holds the program, when the program's implementer lines are all in use, when the seat's family is closed for the
 program or at its wall, or when the launcher's own model ruling refuses the agent; and it fails on doubt (anything it
-cannot read), never passes. A helper commitment (its command carries ``--helper`` or ``--parent-seat``) whose family
-is closed is not refused: it steps down the helpers ladder to the next open family (``oc_seat_posture.step_down``, the
-rung its start takes in ``oc_seat.helper_seat``), and the rest is read for that rung; only no open rung fails.
+cannot read, the program's recorded allocator line included), never passes. A helper commitment (its command carries
+``--helper`` or ``--parent-seat``) whose family is closed is not refused: it steps down the helpers ladder to the next
+open family (``oc_seat_posture.step_down``, the rung its start takes in ``oc_seat.helper_seat``), and the rest is read
+for that rung; only no open rung fails.
 
 What it hides: where each fact lives, through the allocator's and the launcher's own readers (none re-implemented):
 the status page's hold (``oc_posture.parse_queue``, the one parser); the program's lines (the allocator's last look,
 ``state.json``, else the program's ``policy.hold_lines`` / ``max_lines``, else the compile's default); the implementers
 running now (the allocator's own counter, ``oc_allocator_loop.observe``, over the running view); the agent's family
-(``oc_seat_posture.seat_model`` / ``family_of``), its closure for the program (the look's ``hard`` and
-``closed_routes``) and its band (``read_bands``: ``wall`` fails); ``gpt62_launch_guard.check_launch``.
+(``oc_seat_posture.seat_model`` / ``family_of``), its closure for the program and its band (``read_bands``: ``wall``
+fails); ``gpt62_launch_guard.check_launch``. The closure is the live set ``oc_seat_posture.closed_families`` reads:
+the look's ``hard`` and ``closed_routes`` (none while its loop is retired: no ``state.json`` is no look, never doubt),
+unioned with the line in force the program's Conductor records (its ConductorState ``allocator:``, a quick program's
+``quick_state.allocator``). Where closed_families warns and closes nothing (a helper start goes on as asked), admission
+fails, naming the line it could not read. Inside a keeper pass that line is read under the pass's own deadline, never
+cut shorter, so a Workflowy that does not answer is the pass's miss and ``checks.run`` decides nothing.
 
 Why not §13's wording (the status page's ``closed:`` and ``lines N`` entries): the page carries neither; a program's
-lines and closed routes are the allocator's look and its policy (helper [ap:VHV6E7]). The quota guard, the seat cap
-and the Kimi gate stay the launcher's: the start itself meets them, and a refused start wakes the Conductor naming it.
+lines are the allocator's look and its policy (helper [ap:VHV6E7]), its closed families the look and the line its
+Conductor records. The quota guard, the seat cap and the Kimi gate stay the launcher's: the start itself meets them,
+and a refused start wakes the Conductor naming it.
 """
 from __future__ import annotations
 
@@ -32,6 +39,19 @@ def _note(handle: str) -> str:
         async with Workflowy(lightweight=True) as wf:
             return (await wf.read_note(handle))[1]
     return run_bounded(read, READ_SECONDS)
+
+
+def _recorded(program: str) -> list:
+    """The program's recorded allocator blocks for ``closed_families``: its own reader (``recorded_blocks``) outside a
+    keeper pass; inside one, the same read (``_recorded_blocks``) under the pass's own deadline, as the checks' own
+    note reads are, because recorded_blocks' bound is shorter than the pass's and would turn a Workflowy that does not
+    answer into a doubt that fails the commitment, where the pass decides nothing."""
+    from oc_seat_posture import _recorded_blocks, recorded_blocks
+    from workflowy_invocation import current_pass_deadline
+    if current_pass_deadline() is None:
+        return recorded_blocks(program)
+    import asyncio
+    return asyncio.run(_recorded_blocks(program))
 
 
 def _lines(program: str, rule: dict) -> tuple[int, list]:
@@ -68,15 +88,16 @@ def _running(program: str, roles: list) -> int:
 #   id=engine-sb@admission,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The admission check's production reader (spec VXED27 §13): may a commitment's seat start now, read without starting anything: the allocator's hold on the status page, the program's implementer lines (the look's decision, else its policy, else the default) against the implementers running now (the allocator's own observe), the seat's family closed for the program or at its wall, and the launcher's model ruling; doubt fails. A closed family refuses a worker; a helper commitment steps down the helpers ladder instead (the next open rung, whose wall is then read), failing only when no rung is open. §13's source was wrong: the status page carries neither lines nor closed.,
+#   comment=The admission check's production reader (spec VXED27 §13): may a commitment's seat start now, read without starting anything: the allocator's hold on the status page, the program's implementer lines (the look's decision, else its policy, else the default) against the implementers running now (the allocator's own observe), the seat's family closed for the program or at its wall, and the launcher's model ruling; doubt fails. The closed set is the live one oc_seat_posture.closed_families reads (the allocator's look, none while its loop is retired, unioned with the line in force its Conductor records), but a recorded line it cannot read fails the commitment, named, never closes nothing; inside a keeper pass that line is read under the pass's own deadline, so a Workflowy miss decides nothing (checks.run). A closed family refuses a worker; a helper commitment steps down the helpers ladder instead (the next open rung, whose wall is then read), failing only when no rung is open. §13's source was wrong: the status page carries neither lines nor closed.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
-    """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named. A helper
-    commitment on a closed family reads as the rung it steps down to, named in what it read."""
+    """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the
+    program's recorded allocator line included. A helper commitment on a closed family reads as the rung it steps down
+    to, named in what it read."""
     program, agent = commitment.get("program"), commitment.get("agent")
     from oc_allocator_compile import state_dir
-    from oc_posture import METER_FAMILIES, QUEUE_PAGE, parse_queue
-    from oc_seat_posture import call_families, family_of, read_bands, seat_model
+    from oc_posture import QUEUE_PAGE, parse_queue
+    from oc_seat_posture import call_families, closed_families, family_of, read_bands, seat_model
     try:
         entry = next((e for e in parse_queue(_note(QUEUE_PAGE))["entries"] if e["program"] == program), None)
     except Exception as error:  # noqa: BLE001 — doubt fails
@@ -97,15 +118,16 @@ def read(commitment: dict) -> tuple[bool, str]:
         gpt62_launch_guard.check_launch(model, agent=agent)
     except (Exception, SystemExit) as refused:  # noqa: BLE001 — the launcher would refuse it
         return False, f"the launcher's model ruling refuses {agent} ({' '.join(str(refused).split())[:120]})"
-    closed = set(rule.get("hard") or ()) | set(rule.get("closed_routes") or {})
-    shut = {METER_FAMILIES.get(str(a).split(":", 1)[0]) for a in closed} - {None}
+    closure = closed_families(program, recorded=_recorded)
+    if closure.warning:   # doubt fails: closing nothing on an unreadable line is a helper start's rule, never this one
+        return False, closure.warning
     stepped = ""
-    if family in shut:
-        named = f"the allocator has {family} closed for {program} ({', '.join(sorted(map(str, closed)))})"
+    if family in closure.families:
+        named = f"the allocator has {family} closed for {program} ({', '.join(closure.where[family])})"
         if not _helper(commitment):
             return False, named
         try:
-            rung = _step_down(agent, model, shut, program)
+            rung = _step_down(agent, model, closure.families, program)
         except Exception as error:  # noqa: BLE001 — doubt fails
             return False, f"{named}, and the helpers ladder could not be read ({' '.join(str(error).split())[:120]})"
         if rung is None:
