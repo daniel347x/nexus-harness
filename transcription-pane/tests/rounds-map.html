@@ -474,7 +474,7 @@
     const ask02=LB.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# R02\n'));
     const ask02Chat=chat(),ask02Nodes=loadedNodes(),ask02Marks=RR.posts.length;
     mine('R02').querySelector('.round-jump').click();
-    await until(()=>chat().start&&settled()&&youRow('R02'),'jump to a message row');await sleep(60);
+    await until(()=>settled()&&youRow('R02'),'jump to a message row');await sleep(60);
     record('U29 X08 · tapping an unloaded message keeps the loaded run and nodes and shows that exact message flashed '+JSON.stringify({lo:chat().top,hi:chat().hi,seq:ask02.seq}),
       sheet.hidden&&chat()===ask02Chat&&keptNodes(ask02Nodes)&&RR.posts.length===ask02Marks&&youRow('R02').classList.contains('m-flash')&&!api.state.follow);
     pill.click();await sleep(40);el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'back to the newest again');await sleep(40);

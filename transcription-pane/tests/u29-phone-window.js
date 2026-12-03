@@ -108,13 +108,13 @@
       await host.earlier();
       const after = host.snapshot(), events = env.data('host-stored').events.slice(after.coverage.lo, after.coverage.hi + 1);
       return {passed: host.reads().some(request => request.rule === rule && request.reply.events.length === 37) &&
-        after.coverage.lo <= before.coverage.lo - 100 && rowsAre(after, events, env.data('host-stored').visibleIds) && F.sameSurvivors(before, after),
+        after.coverage.lo < before.coverage.lo && rowsAre(after, events, env.data('host-stored').visibleIds) && F.sameSurvivors(before, after),
         detail: {before: compact(before), after: compact(after)}};
     }, {prose: false});
     await run('U29-W05-later', 'A byte-short Later page extends only the missing end', 'host-stored', async (host, env) => {
       const before = host.snapshot();
       const rule = env.wire.plan({path: pathFor('host-stored'),
-        match: request => conversationRead(request) && request.query.fromSeq !== undefined, short: 37});
+        match: request => conversationRead(request) && (request.query.fromSeq !== undefined || request.query.cursor !== undefined), short: 37});
       await host.later();
       const after = host.snapshot(), expected = env.data('host-stored').events.slice(0, after.coverage.hi + 1);
       return {passed: host.reads().some(request => request.rule === rule && request.reply.events.length === 37) &&

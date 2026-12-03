@@ -70,6 +70,7 @@
       const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api,box=el('draft'),conv=el('conversation');
       await until(()=>el('managers').children.length,'Managers');el('managers').children[0].click();
       await until(()=>el('messages').querySelectorAll('article').length===70,'conversation');await sleep(150);el('strip-log').click();
+      await until(()=>el('strip-log-box').open,'diagnostic dialog');el('strip-log-close').click();
       const bounds=node=>{const r=node.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(x=>Math.round(x*100)/100);};
       const snapshot=()=>({shell:d.body.dataset.thumb==='on',focused:d.activeElement===box,focus:d.activeElement?.id,view:api.state.view,
         viewTop:el('scroll').scrollTop,windowY:w.scrollY,vvHeight:w.visualViewport.height,vvTop:w.visualViewport.offsetTop,
@@ -142,6 +143,7 @@
       const at=fixture.clipboard.length;p.el('strip-log').click();
       await until(()=>p.el('strip-log-box').open,'diagnostic snapshot');p.el('strip-log-copy').click();
       await until(()=>fixture.clipboard.length>at,'diagnostic copy');
+      p.el('strip-log-close').click();
       steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
       if(kind!=='replay'&&mode==='hidden'){

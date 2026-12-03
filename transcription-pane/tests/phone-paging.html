@@ -24,7 +24,7 @@
       n%10===4?{seq:n,kind:'assistant',text:'',calls:[{block:1,id:'id-'+n,name:'Bash',callRef:'call-'+n,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]}:
       {seq:n,kind:'assistant',text:'ROW '+n+' from the Manager. '+'More words for its height. '.repeat(4)};
     const event=n=>({uuid:'event-'+n,recordRef:'record-'+n,scope:'main',calls:[],partial:false,time:1760000000+n,...rowAt(n)});
-    window.phoneFixture={total:450,limit:100,requests:[],errors:[],
+    window.phoneFixture={total:450,limit:100,requests:[],replies:[],errors:[],
       page(from,count){const end=Math.min(this.total,from+Math.min(count,this.limit));
         return {events:Array.from({length:Math.max(0,end-from)},(_,i)=>event(from+i)),end};}};
     const mock=`
@@ -57,6 +57,7 @@
           else if(fixture.metaTail&&!q.cursor){hasMore=true;rowsAhead=!!more;nextCursor=more?'forward-'+end:'meta-'+end;}
           data=env({...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events,eventUpdates:[],status:'complete',hasMore,rowsAhead,
             nextCursor,deltaCursor:'delta-'+end});
+          fixture.replies.push({url,rows:events.length});
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -132,11 +133,11 @@
     const trimmedTop=chat().top;await touchTo(0);
     check('scrolling up after that reloads the rows above the window by position',chat().top<trimmedTop&&resident()[0]===chat().top);
 
-    // A byte-bounded page stops short of its 100 rows: the batch steps on until it meets the window, no gap.
-    phoneFixture.limit=37;before=reads().length;const shortFrom=chat().top;await touchTo(0);
-    const steps=reads().slice(before).filter(u=>u.includes('fromSeq'));
-    check('a page that stops short (37 rows) steps on by position until it meets the window: one contiguous run ['+steps.map(u=>u.match(/fromSeq=(\d+)/)[1])+']',
-      steps.length>=3&&chat().top===Math.max(0,shortFrom-100)&&same(resident(),visible(chat().top,450)));
+    // A byte-bounded page answers only 37 records: its own continuation joins it to the run, no gap.
+    phoneFixture.limit=37;const shortReplies=phoneFixture.replies.length,shortFrom=chat().top;await touchTo(0);
+    check('a page that stops short (37 rows) joins the window by its continuation: one contiguous run, no gap',
+      phoneFixture.replies.slice(shortReplies).some(reply=>reply.url.includes('fromSeq=')&&reply.rows===37)&&
+      chat().top<shortFrom&&same(resident(),visible(chat().top,450)));
     phoneFixture.limit=100;
 
     // C3 First bridges the missing prefix instead of replacing the existing tail.

@@ -1731,7 +1731,7 @@
     check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
       new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
     el('view-chat').click();await until(()=>!api.state.pollBusy);
-    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'
+    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'&&x[1]!=='pane_read_aloud_route_v1'
       // U32's one resolver reads the shared Refine settings keys on every surface (same origin, same settings);
       // everything else under pane_ stays the PC's own draft/target/journal namespace, untouched here.
       &&x[1]!=='pane_refine_output_tokens'&&x[1]!=='pane_context_kb'));
@@ -1745,7 +1745,7 @@
     // Send is locked from the press until that Send's outcome: Dan once pressed it twice while its ACK took its time.
     phoneFixture.receiptMode='null';phoneFixture.mode='accepted';edit('Lock until the ACK.');let lockedInPost=null;
     phoneFixture.onSend=()=>{lockedInPost=el('send').disabled;};const lockPosts=phoneFixture.posts.length;el('send').click();
-    await until(()=>!api.state.sending);phoneFixture.onSend=null;el('send').click();await sleep(20);
+    await until(()=>lockedInPost!==null&&!api.state.sending);phoneFixture.onSend=null;el('send').click();await sleep(20);
     check('Send is disabled from the press, through the POST, and while the host has accepted it but its exact ACK has not come: a second tap sends nothing ['+[lockedInPost,el('send').disabled]+']',
       lockedInPost===true&&el('send').disabled&&api.state.journals.get(phoneFixture.posts.at(-1).body.messageUuid)?.state==='accepted'&&phoneFixture.posts.length===lockPosts+1&&
       box.value==='Lock until the ACK.');
