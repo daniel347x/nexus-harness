@@ -6458,6 +6458,11 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
 
 ## Checks
 
+The shared composer's pure reducer is `static/composer-core.js`. Its targeted Node checks are
+`composer-core.test.cjs` (ordering, ownership, real passage/structure application, snapshots and the bin)
+and `composer-walkthroughs.test.cjs` (the twelve accepted tap sequences). These checks use inert IO;
+they do not establish either transport adapter's at-most-once delivery or physical iPhone behavior.
+
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
