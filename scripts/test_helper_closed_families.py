@@ -1,6 +1,6 @@
-"""A program's closed families bind at helper start (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): a helper whose family
-the program's allocator line closes steps down the helpers ladder [ap:UM3CSW] to the next open family and starts there,
-never refused; a program with that family open, and every worker, start exactly as asked. The engine's admission reads
+"""A program's closed families bind at helper start (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`); ordinary DeepSeek
+subscription names choose by room before a start, while --model preserves a deliberate pool unless closed.
+Company-facing and non-DeepSeek choices remain unchanged. The engine's admission reads
 the same live closed set: a worker on a closed family is refused, a helper steps down, and a recorded line it cannot
 read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer that line, the status page or
 the program's policy decides nothing)."""
@@ -191,7 +191,8 @@ def no_workflowy(*a, **k):
 @pytest.fixture
 def start(monkeypatch):
     """start_quick offline: every daemon, host and session call faked; the binding's two reads faked per test."""
-    seen = {"created": [], "claude": [], "parents": [], "reads": [], "closure": posture.Closure()}
+    seen = {"created": [], "claude": [], "parents": [], "reads": [], "closure": posture.Closure(),
+            "bands": dict.fromkeys(posture.DEEPSEEK_POOLS, "cold")}
     monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)      # this file's own binding, with its reads faked below
 
     def closed(program):
@@ -203,6 +204,7 @@ def start(monkeypatch):
         return handle, PROG
 
     monkeypatch.setattr(posture, "closed_families", closed)
+    monkeypatch.setattr(posture, "read_bands", lambda: (seen["bands"], "21:00 UTC", None))
     monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "[ap:UM3CSW]"))
     monkeypatch.setattr(oc_seat, "quick_parent", parent)
     monkeypatch.setattr(oc_seat, "socket_name", lambda s: "[ap:SOCKET] 🔧 Helper · legwork", raising=False)
@@ -242,18 +244,19 @@ def test_a_helper_on_a_closed_family_steps_down_and_starts_there(start, capsys, 
     assert created["model"]["providerID"] == "ollama-cloud" and created["model"].get("variant") == "max"
     assert start["reads"] == [PROG] and len(start["parents"]) == ("parent_seat" in how)   # the lead read once
     out = capsys.readouterr().out
-    assert (f"🎛️ {PROG}'s allocator line closes go (ConductorState [ap:ST]): this helper starts on "
-            "quick-ds41ollama-flash, the next open rung of the helpers ladder [ap:UM3CSW] (ollama), not "
-            "quick-ds41go-flash.") in out
+    assert f"🎛️ {PROG}'s allocator line closes go (ConductorState [ap:ST]): this helper starts on " in out
+    assert "quick-ds41ollama-flash (ollama cold): coldest open DeepSeek pool, ladder order breaks ties" in out
+    assert out.count("🎛️") == 1
     assert "⚡ QUICK HELPER ses_started · quick-ds41ollama-flash" in out
 
 
 @pytest.mark.parametrize("closure", [posture.Closure(), posture.Closure({"claude": ["the allocator's look"]})])
-def test_the_default_helper_is_unchanged_where_its_family_is_open(start, capsys, closure):
+def test_the_default_helper_wins_equal_cold_bands_with_one_explanation(start, capsys, closure):
     start["closure"] = closure
     oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
     assert start["created"][0]["agent"] == "quick-ds41go-flash" and start["reads"] == [PROG]
-    assert "🎛️" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.count("🎛️") == 1 and "ladder order breaks ties" in out
 
 
 def test_a_worker_is_never_retargeted(start, capsys):
@@ -270,6 +273,95 @@ def test_an_unreadable_line_starts_the_helper_as_asked_with_one_warning(start, c
     warnings = [line for line in capsys.readouterr().out.splitlines() if "⚠️🎛️" in line]
     assert warnings == [f"⚠️🎛️ {PROG}'s allocator line in force could not be read (no reply within 10s): "
                         "quick-ds41go-flash starts as asked."]
+
+
+@pytest.mark.parametrize("how", [{"parent_seat": "ses_lead"}, {"helper": True}])
+def test_a_wall_pool_is_skipped_even_without_a_closed_line_or_a_program(start, capsys, how):
+    start["bands"].update(go="wall", ollama="on line", cmdcode="hot", opendesign="cold")
+    oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", **how)
+    assert start["created"][0]["agent"] == "quick-ds41opendesign-flash"
+    assert start["created"][0]["model"]["providerID"] == "opendesign"
+    out = capsys.readouterr().out
+    assert out.count("🎛️") == 1 and "opendesign cold" in out and "go wall" in out
+
+
+@pytest.mark.parametrize("agent", ["quick-ds41go-flash", "quick-ds41ollama-flash",
+                                  "quick-ds41cmdcode-flash", "quick-ds41opendesign-flash"])
+def test_an_agent_name_alone_does_not_pin_a_subscription_pool(start, agent):
+    start["bands"].update(go="hot", ollama="on line", cmdcode="cold", opendesign="hot")
+    oc_seat.start_quick(agent=agent, socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41cmdcode-flash"
+
+
+def test_fixed_pool_proofs_use_the_existing_explicit_model_argument(start, capsys):
+    start["bands"]["go"] = "wall"
+    oc_seat.start_quick(agent="quick-ds41go-flash", model="opencode-go/deepseek-v4.1-flash",
+                       variant="high", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    created, = start["created"]
+    assert created["agent"] == "quick-ds41go-flash"
+    assert created["model"]["providerID"] == "opencode-go" and created["model"]["variant"] == "high"
+    assert "🎛️" not in capsys.readouterr().out
+
+
+def test_program_closed_families_can_pin_the_only_open_subscription_pool(start):
+    start["closure"] = posture.Closure({f: ["ConductorState [ap:ST]"] for f in ("go", "ollama", "opendesign")})
+    oc_seat.start_quick(agent="quick-ds41ollama-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41cmdcode-flash"
+
+
+def test_a_deliberate_model_still_moves_when_its_program_closes_that_pool(start):
+    start["closure"] = posture.Closure({"go": ["ConductorState [ap:ST]"]})
+    start["bands"].update(ollama="hot", cmdcode="cold", opendesign="on line")
+    oc_seat.start_quick(agent="quick-ds41go-flash", model="opencode-go/deepseek-v4.1-flash",
+                       socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41cmdcode-flash"
+
+
+def test_an_unreadable_posture_starts_as_asked_with_one_warning(start, monkeypatch, capsys):
+    monkeypatch.setattr(posture, "read_bands", lambda: (None, None, "database is locked"))
+    oc_seat.start_quick(agent="quick-ds41opendesign-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41opendesign-flash"
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "🎛️" in line]
+    assert warnings == ["⚠️🎛️ posture unreadable (database is locked): quick-ds41opendesign-flash starts as asked."]
+
+
+def test_a_known_closure_still_binds_when_the_posture_is_unreadable(start, monkeypatch, capsys):
+    start["closure"] = posture.Closure({"go": ["ConductorState [ap:ST]"]})
+    monkeypatch.setattr(posture, "read_bands", lambda: (None, None, "database is locked"))
+    oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-ds41ollama-flash"
+    assert capsys.readouterr().out.count("⚠️🎛️") == 1
+
+
+def test_non_deepseek_requests_keep_their_deliberate_agent_and_model(start):
+    oc_seat.start_quick(agent="quick-sol61-low", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"][0]["agent"] == "quick-sol61-low"
+
+
+def test_a_company_facing_helper_stays_on_haiku(start):
+    sid = oc_seat.start_quick(agent="quick-haiku55-high", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
+    assert sid.startswith("cc-") and start["created"] == []
+    assert start["claude"][0]["agent"] == "quick-haiku55-high"
+
+
+def test_a_company_facing_request_cannot_be_moved_into_a_chinese_pool(start):
+    sid = oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
+    assert sid.startswith("cc-") and start["created"] == []
+    assert start["claude"][0]["agent"] == "quick-haiku55-max"
+
+
+@pytest.mark.parametrize("role,expected", [("helper", "ds41cmdcode-flash"), ("lead", "ds41go-flash")])
+def test_helper_bases_choose_at_creation_but_lead_bases_stay_fixed(start, monkeypatch, role, expected):
+    start["bands"].update(go="wall", ollama="on line", cmdcode="cold", opendesign="hot")
+    seen = []
+    monkeypatch.setattr(oc_seat, "read_manifest", lambda h: {})
+    monkeypatch.setattr(oc_seat, "canon_manifest", lambda *a: ([], None, "", []))
+    monkeypatch.setattr(oc_seat, "create_base", lambda **kw: seen.append(kw) or ("sb_test", "ses_base", True))
+    args = SimpleNamespace(agent="ds41go-flash", model=None, variant=None, program=PROG,
+                           role=role, manifest_ap="[ap:MANIFEST]", label=None)
+    assert oc_seat.cmd_create(args) == 0
+    assert seen[0]["agent"] == expected
+    assert seen[0]["model"] == oc_seat.agent_model(expected)
 
 
 def test_every_rung_closed_stops_loudly_and_starts_nothing(start):
@@ -372,6 +464,26 @@ def test_admission_steps_a_helper_commitment_down_instead(admit, flags):
     admit.notes["[ap:ST]"] = conductor_state(["go"])
     assert admission.read(commitment(*flags)) == (
         True, f"{OPEN} · the helper steps down from quick-ds41go-flash to quick-ds41ollama-flash ({ON_GO})")
+
+
+def test_admission_moves_a_wall_helper_even_before_an_allocator_line_closes_it(admit):
+    assert admission.read(commitment("--helper")) == (
+        True, f"{OPEN} · the helper chooses by room from quick-ds41go-flash to quick-ds41ollama-flash")
+
+
+def test_admission_and_the_start_share_the_coldest_pool_choice(admit, monkeypatch):
+    bands = {"go": "hot", "ollama": "on line", "cmdcode": "cold", "opendesign": "wall"}
+    monkeypatch.setattr(posture, "read_bands", lambda: (bands, "21:00 UTC", None))
+    assert admission.read(commitment("--helper")) == (
+        True, "0 of 2 implementer line(s) in use · cmdcode cold · the helper chooses by room from "
+              "quick-ds41go-flash to quick-ds41cmdcode-flash")
+
+
+@pytest.mark.parametrize("flags", [("--model", "opencode-go/deepseek-v4.1-flash"),
+                                  ("--model=opencode-go/deepseek-v4.1-flash",)])
+def test_a_fixed_pool_commitment_is_not_silently_retargeted(admit, flags):
+    # Admission's pre-existing wall check still applies; --model is not an admission bypass.
+    assert admission.read(commitment("--helper", *flags)) == (False, "go is at its wall (21:00 UTC)")
 
 
 def test_admission_still_counts_the_allocators_look_where_one_has_run(admit, tmp_path):

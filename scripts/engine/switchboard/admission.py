@@ -4,9 +4,10 @@ What a caller learns: ``read(commitment) → (ok, found)``, read without startin
 holds the program, when the program's implementer lines are all in use, when the seat's family is closed for the
 program or at its wall, or when the launcher's own model ruling refuses the agent; and it fails on doubt (anything it
 cannot read, the program's recorded allocator line included), never passes. A helper commitment (its command carries
-``--helper`` or ``--parent-seat``) whose family is closed is not refused: it steps down the helpers ladder to the next
-open family (``oc_seat_posture.step_down``, the rung its start takes in ``oc_seat.helper_seat``), and the rest is read
-for that rung; only no open rung fails.
+``--helper`` or ``--parent-seat``) uses the start's existing rung choice: ordinary DeepSeek subscription names choose
+by room, with a wall or program closure skipped, while an explicit --model keeps a deliberate pool unless closed.
+``oc_seat_posture.step_down`` owns that choice for both admission and ``oc_seat.helper_seat``; the rest is read for
+that rung, and only no open rung fails.
 
 What it hides: where each fact lives, through the allocator's and the launcher's own readers (none re-implemented):
 the status page's hold (``oc_posture.parse_queue``, the one parser); the program's lines (the allocator's last look,
@@ -98,16 +99,17 @@ def _running(program: str, roles: list) -> int:
 #   id=engine-sb@admission,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The admission check's production reader (spec VXED27 §13): may a commitment's seat start now, read without starting anything: the allocator's hold on the status page, the program's implementer lines (the look's decision, else its policy, else the default) against the implementers running now (the allocator's own observe), the seat's family closed for the program or at its wall, and the launcher's model ruling; doubt fails. The closed set is the live one oc_seat_posture.closed_families reads (the allocator's look, none while its loop is retired, unioned with the line in force its Conductor records), but a recorded line it cannot read fails the commitment, named, never closes nothing; inside a keeper pass the status page, the program's policy and that line are read under the pass's own deadline, so a Workflowy miss decides nothing (checks.run). A closed family refuses a worker; a helper commitment steps down the helpers ladder instead (the next open rung, whose wall is then read), failing only when no rung is open. §13's source was wrong: the status page carries neither lines nor closed.,
+#   comment=Read a commitment's existing hold lines closures bands and model ruling without starting it; doubt fails and Workflowy reads retain the keeper pass deadline. Workers on closed families are refused. Helpers use the launcher's shared step_down choice: ordinary DeepSeek subscription names choose the coldest open pool by room and ladder order before the wall check; explicit --model stays deliberate unless closed, and company-facing keeps its own ladder. No second selector or stored pool choice.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
     """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the
-    program's recorded allocator line included. A helper commitment on a closed family reads as the rung it steps down
-    to, named in what it read."""
+    program's recorded allocator line included. A helper commitment reads the same by-room or closed-family rung its
+    start will choose, naming a move; an explicit --model is not an ordinary by-room request."""
     program, agent = commitment.get("program"), commitment.get("agent")
     from oc_allocator_compile import state_dir
     from oc_posture import QUEUE_PAGE, parse_queue
-    from oc_seat_posture import call_families, closed_families, family_of, read_bands, seat_model
+    from oc_seat_posture import DEEPSEEK_POOLS, call_families, closed_families, family_of, read_bands, seat_model
+    from oc_view_research import company_facing
     try:
         entry = next((e for e in parse_queue(_note(QUEUE_PAGE))["entries"] if e["program"] == program), None)
     except Exception as error:  # noqa: BLE001 — doubt fails
@@ -132,20 +134,27 @@ def read(commitment: dict) -> tuple[bool, str]:
     if closure.warning:   # doubt fails: closing nothing on an unreadable line is a helper start's rule, never this one
         return False, closure.warning
     stepped = ""
+    named = ""
     if family in closure.families:
         named = f"the allocator has {family} closed for {program} ({', '.join(closure.where[family])})"
         if not _helper(commitment):
             return False, named
-        try:
-            rung = _step_down(agent, model, closure.families, program)
-        except Exception as error:  # noqa: BLE001 — doubt fails
-            return False, f"{named}, and the helpers ladder could not be read ({' '.join(str(error).split())[:120]})"
-        if rung is None:
-            return False, f"{named}, and no rung of the helpers ladder is on an open family: no helper seat to start"
-        stepped, family = f" · the helper steps down from {agent} to {rung.agent} ({named})", rung.family
     bands, at, why = read_bands()
     if bands is None:
         return False, f"the families' bands could not be read ({why})"
+    command = commitment.get("command") or []
+    fixed = any(str(arg) == "--model" or str(arg).startswith("--model=") for arg in command)
+    if _helper(commitment) and (named or family in DEEPSEEK_POOLS and (not fixed or company_facing(program))):
+        try:
+            rung = _step_down(agent, model, closure.families, program, bands=bands)
+        except Exception as error:  # noqa: BLE001 — doubt fails
+            return False, f"{named or agent}, and the helpers ladder could not be read ({' '.join(str(error).split())[:120]})"
+        if rung is None:
+            return False, f"{named or agent}, and no rung of the helpers ladder is on an open family: no helper seat to start"
+        if rung.agent != agent:
+            stepped = (f" · the helper steps down from {agent} to {rung.agent} ({named})" if named else
+                       f" · the helper chooses by room from {agent} to {rung.agent}")
+        family = rung.family
     if bands.get(family) == "wall":
         return False, f"{family} is at its wall ({at or 'now'})" + stepped
     if entry and entry.get("unlined"):
@@ -170,14 +179,13 @@ def _helper(commitment: dict) -> bool:
         str(a) in ("--helper", "--parent-seat") or str(a).startswith("--parent-seat=") for a in argv)
 
 
-def _step_down(agent: str | None, model: str | None, closed: set, program: str | None):
-    """The rung a helper commitment steps down to (``oc_seat_posture.step_down`` over the helpers ladder; a company-facing
-    program's own order, ``oc_view_research.company_facing``), or None when no rung is open. Raises when the ladder
-    cannot be read."""
+def _step_down(agent: str | None, model: str | None, closed: set, program: str | None, *, bands=None):
+    """The launcher's shared helper rung with the admission's one band reading and the company-facing ladder.
+    None when no rung is open; raises when the ladder cannot be read."""
     from oc_seat_posture import call_families, read_ladders, step_down
     from oc_view_research import company_facing
     ladders, source = read_ladders()
     if not ladders:
         raise RuntimeError(f"{source} is unreadable")
     return step_down(agent or "", closed, ladders, call_families(), model=model,
-                     company_facing=company_facing(program))
+                     company_facing=company_facing(program), bands=bands)

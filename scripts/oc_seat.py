@@ -46,7 +46,8 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              Helpers use the four DeepSeek pools by room left at start:
                                                               quick-ds41go-flash (OpenCode Go), quick-ds41ollama-flash,
                                                               quick-ds41cmdcode-flash, quick-ds41opendesign-flash,
-                                                              coldest open pool first, ladder order breaking ties;
+                                                              coldest open pool first, ladder order breaking ties.
+                                                              Fixed-pool starts, including proofs and tests, pass --model;
                                                               quick-ds41-flash on OpenRouter and CAST's remaining
                                                               steps stay outage and refusal fallbacks, in
                                                              every program, quick job, fork, forklift and
@@ -1428,9 +1429,13 @@ def read_manifest(handle: str) -> dict:
 #   role=cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat create`: manifest snapshot (map · skyview · material) + --role → sb handle; forward the explicit GPT-6.2 replay override to the shared base starter and retain flat-map/hash transport with no provider retention/TTL promise.,
+#   comment=`oc_seat create`: choose a helper base's DeepSeek pool by room through helper_seat before the manifest snapshot and base hash; explicit model choices and lead bases stay fixed. Forks retain the chosen base model. Forward the GPT-6.2 replay override and retain the existing flat-map transport.,
 # ]
 def cmd_create(a) -> int:
+    """Create a manifest base; helper pools are chosen once here, never changed beneath its forks."""
+    if a.role == "helper":
+        a.agent, a.model, a.variant = helper_seat(a.agent, model=a.model, variant=getattr(a, "variant", None),
+                                                  program=a.program)
     refuse_claude_base(a.agent, a.model, f"a {a.role} seat base")
     mf = read_manifest(a.manifest_ap)
     maps, sky, sky_note, lines = canon_manifest(mf, f"manifest {a.manifest_ap}")
@@ -1860,6 +1865,8 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list
             "`quick-ds41ollama-flash` (Ollama Cloud Max), `quick-ds41cmdcode-flash` (Command Code GOAT), "
             "`quick-ds41opendesign-flash` (Open Design Go Max). The coldest open posture band wins, with ladder order "
             "breaking ties; closed or wall pools are skipped while another has room. "
+            "An agent name alone does not pin a pool: a fixed-pool start, including a live proof or test, passes "
+            "`--model`; a program can close the other DeepSeek families through its allocator line. "
             "`quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, "
             "including a later provider error, on the same socket. This applies to quick helpers and seat helpers "
             "in every program, quick job, "
@@ -1980,43 +1987,64 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=A quick helper's seat under its program's allocator line (🎛️ closed: binds at helper start): the asked agent unless the program's closed families (oc_seat_posture.closed_families: the allocator's look and the line its Conductor records) include its family; then the next open rung of the helpers ladder [ap:UM3CSW] (step_down; company-facing programs: its company_facing order), printed in one line, never a refusal. An unreadable line or ladder starts as asked with one warning; every rung closed stops loudly. Only helper starts come here; OC_SEAT_POSTURE=off skips it.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
                 program: str | None = None) -> tuple[str, str | None, str | None]:
-    """(agent, model, variant) a quick helper of `program` starts on. Unchanged unless the program's allocator line
-    closes the asked seat's family; then the next open rung's quick agent, with its own model and level (an explicit
-    model or variant belonged to the closed seat). Raises SystemExit only when no rung of the ladder is open."""
+    """(agent, model, variant) for a helper, with or without a program. Ordinary DeepSeek subscription names choose
+    by room at start; --model is a deliberate pool choice, subject to the existing program closures. New helper bases
+    use the same choice with cast names, then keep their fixed model for forks. Unreadable posture warns and keeps
+    the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
-    if not program or posture.disabled():
+    if posture.disabled():
         return agent, model, variant
     families = posture.call_families()
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if not family:
         return agent, model, variant
-    closure = posture.closed_families(program)
-    if family not in closure.families:
+    closure = posture.closed_families(program) if program else posture.Closure()
+    from oc_view_research import company_facing
+    company = company_facing(program)
+    deepseek = family in posture.DEEPSEEK_POOLS
+    closed = family in closure.families
+    by_room = deepseek and not model and not company
+    if not (by_room or closed or deepseek and company):
         if closure.warning:
             print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
         return agent, model, variant
-    where = ", ".join(closure.where[family])
+    warning = closure.warning
+    if warning and not closed:
+        print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    bands, at = None, None
+    if deepseek and not company:
+        bands, at, error = posture.read_bands()
+        if not bands:
+            warning = f"posture unreadable ({error or 'no family bands'})"
+            if not closed:
+                print(f"⚠️🎛️ {warning}: {agent} starts as asked.", flush=True)
+                return agent, model, variant
     ladders, source = posture.read_ladders()
     if not ladders:
-        print(f"⚠️🎛️ {program}'s allocator line closes {family} ({where}), but the helpers ladder {source} could not be "
-              f"read: {agent} starts as asked.", flush=True)
+        print(f"⚠️🎛️ the helpers ladder {source} could not be read: {agent} starts as asked.", flush=True)
         return agent, model, variant
-    from oc_view_research import company_facing
     rung = posture.step_down(agent, closure.families, ladders, families, model=model,
-                             company_facing=company_facing(program))
-    closed = ", ".join(sorted(closure.families))
+                             company_facing=company, bands=bands)
+    origin = (f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): " if closed else "")
     if rung is None:
-        raise SystemExit(f"❌ {program}'s allocator line closes {family} ({where}), and no rung of the helpers ladder "
-                         f"{source} is on an open family (closed: {closed}): no helper seat is open, nothing started. "
+        raise SystemExit(f"❌ {origin}no rung of the helpers ladder {source} is on an open family "
+                         f"(closed: {', '.join(sorted(closure.families)) or 'none'}): no helper seat is open, nothing started. "
                          "Do the legwork yourself, or tell your lead.")
-    print(f"🎛️ {program}'s allocator line closes {family} ({where}): this helper starts on {rung.agent}, the next "
-          f"open rung of the helpers ladder {source} ({rung.family}), not {agent}"
-          + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "") + ".", flush=True)
-    return rung.agent, None, None
+    chosen = rung.agent if agent.startswith("quick-") else rung.agent.removeprefix("quick-")
+    reason = ("coldest open DeepSeek pool, ladder order breaks ties" if bands is not None and deepseek and not company
+              else "company-facing helpers order" if company else "next open rung")
+    band = f" {bands.get(rung.family) or 'unknown'}" if bands is not None else ""
+    print(f"{'⚠️' if warning else ''}🎛️ {origin}this helper starts on {chosen} ({rung.family}{band}): {reason} "
+          f"on the helpers ladder {source}" + (f" at {at}" if at else "")
+          + (f", not {agent}" if chosen != agent else "")
+          + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "")
+          + (f"; {warning}" if warning else "") + ".", flush=True)
+    return (agent, model, variant) if chosen == agent else (chosen, None, None)
 
 
 # @beacon[
@@ -2024,7 +2052,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one quick worker or helper through the existing backend owner with its maps attachment title and launch/send stamps; apply Dan's GPT-6.2 ruling to the resolved model before OpenCode admission and gate Kimi Code across create and first send after MCP readiness. A helper (--helper or --parent-seat) has its lead read once and its program's closed families bound before the backend is chosen (helper_seat: the next open rung of the helpers ladder, never a refusal); a worker's start is unchanged. Its metadata comes from engine.meta.vocab, its line (--line, else its socket's title) on it and on the first message's send stamp. Before anything is created it chooses the session id and the first message's id and records both with the message (record_first_input), then creates and sends under exactly those ids, so finish_first_input can complete an interrupted start.,
+#   comment=Start one quick worker or helper through its existing backend owner with maps title and launch/send stamps. A helper's lead is read once and helper_seat chooses its DeepSeek pool by room before backend selection with program closures and explicit model choices retained; workers stay unchanged. Preserve GPT-6.2 and Kimi admission plus the preallocated session and first-message ids recorded before create/send for interrupted-start recovery.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2051,8 +2079,9 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     line its work is on, else the line its socket's title names (from the title read the start already makes); its
     relationship keys are written through engine.meta.vocab.
     A helper's lead is read once (quick_parent), before the backend is chosen, and its program (--program, else the
-    lead's) binds its seat: a family the program's allocator line closes moves it to the next open rung of the helpers
-    ladder (helper_seat), which may be on the other backend. A worker never comes there.
+    lead's) binds its closures. helper_seat chooses ordinary DeepSeek subscription requests by room, even without a
+    program; an explicit --model keeps a deliberate pool choice unless closed. A move can cross backends.
+    A worker never comes there.
     Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
@@ -3163,6 +3192,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         "coldest open posture band first, with ladder order breaking ties. A closed or wall pool is skipped while "
         "another has room. `quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and "
         "refusal fallbacks, including a later provider error, on the same socket. "
+        "An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests, pass "
+        "`--model`; a program can close the other DeepSeek families through its allocator line. "
         "This applies to quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job; "
         "`quick-haiku55-high` is the exception for restricted/company-facing programs (e.g. rule:no_chinese, "
         "where no Chinese model may run there), and Dan may change the default or name a "
@@ -6296,7 +6327,8 @@ def parser() -> argparse.ArgumentParser:
                    "pools by room left at start: quick-ds41go-flash (OpenCode Go), quick-ds41ollama-flash (Ollama), "
                    "quick-ds41cmdcode-flash (Command Code), quick-ds41opendesign-flash (Open Design); coldest open "
                    "band first, ladder order breaking ties; quick-ds41-flash on OpenRouter and CAST's remaining "
-                   "steps [ap:DDXU5A] stay outage and refusal fallbacks, in every program, "
+                   "steps [ap:DDXU5A] stay outage and refusal fallbacks. A fixed-pool start, including a live proof "
+                   "or test, passes --model; an agent name alone does not pin it. This applies in every program, "
                    "quick job, fork, forklift and Manager-direct job, and to "
                    "quick-haiku55-high only in a restricted/company-facing program (e.g. rule:no_chinese, "
                    "where no Chinese model may run there)); "

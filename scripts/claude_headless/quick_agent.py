@@ -22,7 +22,9 @@ Conductor or an OpenCode session. The following differences override the doctrin
    `quick-ds41opendesign-flash` (Open Design Go Max). The coldest open posture band wins, with ladder
    order breaking ties; a closed or wall pool is skipped while another has room. `quick-ds41-flash`
    on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, including
-   a later provider error, on the same socket. This applies to quick helpers and seat helpers
+   a later provider error, on the same socket. An agent name alone does not pin a pool:
+   fixed-pool starts, including live proofs and tests, pass `--model`; a program can close the other
+   DeepSeek families through its allocator line. This applies to quick helpers and seat helpers
    in every program, quick job, fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude
    Code on Dan's Max) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
    where no Chinese model may run; a job inspecting a restricted program

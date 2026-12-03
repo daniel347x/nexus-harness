@@ -27,6 +27,7 @@ def test_shared_doctrine_and_generated_manager_choose_subscription_pools_by_room
     assert "by room left, chosen at start" in section
     assert "ladder order breaks ties" in section
     assert "The fallbacks are for outages only" not in section
+    assert "live proof or test" in section and "`--model`" in section
     assert "later ends in a provider error" in section and "same socket" in section
     assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
     assert generator.TARGET.read_text(encoding="utf-8") == generator.HEADER + generator.PREAMBLE + source
@@ -43,6 +44,7 @@ def test_manager_fork_openings_try_subscription_pools_before_cash(runtime, forkl
     assert "by room left, chosen at start" in text
     assert "stay outage and refusal fallbacks" in text
     assert "Each step is for an outage or provider refusal only" not in text
+    assert "live proofs and tests" in text and "`--model`" in text
     assert "including a later provider error, on the same socket" in text
     assert "exception for company-facing programs" in text and "Sample Swarm" in text
 
@@ -56,6 +58,7 @@ def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
     assert "by room left, chosen at start" in text
     assert "stay outage and refusal fallbacks" in text
     assert "Each step is for an outage or provider refusal only" not in text
+    assert "live proof or test" in text and "`--model`" in text
     assert "Sample Swarm" in text
 
 
@@ -64,6 +67,7 @@ def test_native_manager_prompts_keep_pool_order_and_company_exception(text):
     assert_order(" ".join(text.split()).split("helpers use the four DeepSeek pools", 1)[1])
     assert "by room left, chosen at start" in " ".join(text.split())
     assert "same socket" in text
+    assert "live proofs and tests" in text and "`--model`" in text
     assert "--no-chinese" in text and "no" in text and "Chinese model" in text
 
 

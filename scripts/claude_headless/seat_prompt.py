@@ -105,7 +105,9 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
 - **Helpers, when your instructions let you start them:** choose the agent exactly as §6 above
   says: DeepSeek pools by room left at start, then outage fallbacks and its company-facing exception (CAST [ap:DDXU5A] owns
-  them). The start command prints the new session's id, `ses_…` or `cc-…`: copy it.
+  them). An agent name alone does not pin a pool: fixed-pool starts, including live proofs and
+  tests, pass `--model`; a program can close the other DeepSeek families through its allocator line.
+  The start command prints the new session's id, `ses_…` or `cc-…`: copy it.
   You have no Agent tool: never try to start a native subagent.
 """ + _SEAT_TOOLS_BASH_WAIT
 
@@ -329,7 +331,9 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     API pricing; subscription points unmeasured) or ordinary `quick-sol61-‹level›` at the same thinking level by the week's
     program load and risk of running out before the next reset. A quick **helper**'s agent follows CAST [ap:DDXU5A]: its current
     DeepSeek pools by room left at start, then outage fallbacks and its company-facing exception. Name a helper agent in a prompt
-    only when this program's choice differs; otherwise say nothing, because the worker's doctrine
+    only when this program's choice differs. An agent name alone does not pin a DeepSeek pool:
+    fixed-pool starts, including live proofs and tests, pass `--model`, or the program's allocator
+    line closes the other DeepSeek families. Otherwise say nothing, because the worker's doctrine
     carries it.
   - **A follow-up** to an idle script-started worker, in its own session: pass this run's instruction
     socket (a further job, a new flat leg, or the same interrupted piece); track and wait by session id:

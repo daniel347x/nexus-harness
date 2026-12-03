@@ -8,7 +8,7 @@ family reads hot or wall gets one loud line naming the next seat on its role's l
 seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when the read fails).
 
 It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
-Go, Command Code and Open Design use the posture's stored ledger estimates; a pool without a stored reading
+Pool bands come from the posture's stored meter readings, including ledger estimates; a pool without a stored reading
 (including OpenRouter cash) has no band and counts as open.
 
 Standing agents use the same readings to pick, rather than merely suggest, a seat when no override was given.
@@ -453,7 +453,7 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
                 order = {"cold": 0, "on line": 1, "hot": 2}
                 seat, fam = min(pools, key=lambda row: order.get(bands.get(row[1]), 3))
                 passed = tuple(f"{other} ({other_fam} "
-                               f"{'closed' if other_fam in closed else bands.get(other_fam) or 'unknown'})"
+                               f"{'wall' if bands.get(other_fam) == 'wall' else 'closed' if other_fam in closed else bands.get(other_fam) or 'unknown'})"
                                for other, _, other_fam in checked
                                if other != seat and other_fam in DEEPSEEK_POOLS)
                 return Rung(quick(seat), seat, fam, passed)

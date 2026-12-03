@@ -106,6 +106,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   breaking ties; a closed or wall pool is skipped while another has room. `quick-ds41-flash` on
   OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, including a
   later provider error, on the same socket.
+  An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests,
+  pass `--model`; a program can close the other DeepSeek families through its allocator line.
   This applies to quick helpers and seat helpers in every program, quick job,
   fork and Manager-direct job. `quick-haiku55-high` (Claude Code on Max) is the exception
   for restricted/company-facing programs carrying `rule:no_chinese`, where no

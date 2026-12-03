@@ -1735,7 +1735,9 @@ uses the four DeepSeek pools by room left, chosen at start: `quick-ds41go-flash`
 `quick-ds41opendesign-flash` (Open Design Go Max), coldest open posture band first with ladder order
 breaking ties. Closed or wall pools are skipped while another has room. `quick-ds41-flash` on
 OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and refusal fallbacks, including a
-later provider error, on the same socket. `quick-haiku55-high` is only for
+later provider error, on the same socket. An agent name alone no longer pins a pool: fixed-pool starts,
+including live proofs and tests, pass `--model`, or a program's allocator line closes the other DeepSeek
+families. `quick-haiku55-high` is only for
 a company-facing program Dan identifies — restricted programs carrying `rule:no_chinese`, because no
 Chinese model may run there — unless Dan names a different helper. On both backends,
 program worker/lead starts (quick, dispatch and forks) keep the existing ownership prefix, then

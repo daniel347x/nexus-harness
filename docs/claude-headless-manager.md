@@ -583,6 +583,8 @@ chosen at start: `quick-ds41go-flash` (DeepSeek on OpenCode Go), `quick-ds41olla
 coldest open posture band first, with ladder order breaking ties. A closed or wall pool is skipped while
 another has room. `quick-ds41-flash` on OpenRouter and CAST's remaining steps [ap:DDXU5A] stay outage and
 refusal fallbacks, including a later provider error, on the same socket.
+An agent name alone no longer pins a pool: fixed-pool starts, including live proofs and tests, pass `--model`,
+or a program's allocator line closes the other DeepSeek families.
 This applies to quick helpers and seat helpers in every program, quick job, fork, forklift and
 Manager-direct job. `quick-haiku55-high` (Claude Code on Max, a `cc-…` id collected with
 `oc.sh seat wait`) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
