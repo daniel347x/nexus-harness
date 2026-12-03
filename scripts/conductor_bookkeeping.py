@@ -1285,7 +1285,21 @@ def tidy_inventory(state):
                 for identifier, item in items.items()]}
 
 
-def _assignment_source(state, socket, fallback):
+def _same_node(t, a, b):
+    """One resolved node, however its handle is spelled: equal spellings, or
+    two handles that resolve through the plan's own tree to the same node id.
+    A resolution failure is not the same node."""
+    if a == b:
+        return True
+    if t is None or not isinstance(a, str) or not isinstance(b, str):
+        return False
+    try:
+        return t.resolve(a)["id"] == t.resolve(b)["id"]
+    except BookkeepingError:
+        return False
+
+
+def _assignment_source(state, socket, fallback, same=None):
     body, offset, _, mapping = _document(state["note"], state["key"])
     for key, value in mapping.value:
         if key.value != "in_flight" or not isinstance(value, yaml.SequenceNode):
@@ -1293,7 +1307,8 @@ def _assignment_source(state, socket, fallback):
         for row in value.value:
             if not isinstance(row, yaml.MappingNode):
                 continue
-            if any(k.value == "socket" and v.value == socket for k, v in row.value):
+            if any(k.value == "socket" and (v.value == socket if same is None else same(v.value, socket))
+                   for k, v in row.value):
                 start = body.rfind("\n", 0, row.start_mark.index) + 1
                 end = row.end_mark.index - row.end_mark.column
                 if end <= start:
@@ -1306,10 +1321,15 @@ def _assignment_source(state, socket, fallback):
 #   id=conductor-bookkeeping@project_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan explicit Now memory and tidy dispositions while preserving unknown fields and unreviewed arrivals; retain exact prior facts for the frozen log before any replacement or removal.,
+#   comment=Plan explicit Now memory and tidy dispositions while preserving unknown fields and unreviewed arrivals; match returned sockets by resolved node identity through the plan tree and retain exact prior facts for the frozen log before any replacement or removal.,
 # ]
-def project_state(state, change=None, *, returned=(), tidy=None, now=None):
-    """Plan explicit changes, retaining prior replaced/retired content for copy-before-remove."""
+def project_state(state, change=None, *, returned=(), tidy=None, now=None, tree=None):
+    """Plan explicit changes, retaining prior replaced/retired content for copy-before-remove.
+    A returned socket matches its state row by resolved node identity, so a UUID, 8-hex or
+    AP-ID spelling of the same node updates or removes the same row; unmatched sockets and
+    non-node spellings keep today's behaviour, and stored spellings are never rewritten."""
+    t = _Tree(tree) if tree else None
+    same = lambda a, b: _same_node(t, a, b)
     change = change or {}
     before, after = state["value"], copy.deepcopy(state["value"])
     allowed = QUICK_FIELDS if state["kind"] == "quick" else FULL_FIELDS
@@ -1369,14 +1389,14 @@ def project_state(state, change=None, *, returned=(), tidy=None, now=None):
     if state["kind"] == "full" and returned:
         rows = copy.deepcopy(before.get("in_flight", []))
         for item in returned:
-            matches = [r for r in rows if r.get("socket") == item["socket"]]
+            matches = [r for r in rows if same(r.get("socket"), item["socket"])]
             _require(len(matches) <= 1, f"The in_flight socket {item['socket']} is ambiguous.")
             if not matches or item["disposition"] == "unchanged":
                 continue
             row = matches[0]
             if item["disposition"] == "resolved":
                 retired.append({"class": "assignment", "id": item["socket"], "source": state["handle"],
-                                "content": _assignment_source(state, item["socket"], row),
+                                "content": _assignment_source(state, item["socket"], row, same),
                                 "reason": "The Conductor resolved the assignment.", "retirement_source": item["socket"]})
                 rows.remove(row)
             else:
@@ -1397,7 +1417,7 @@ def project_state(state, change=None, *, returned=(), tidy=None, now=None):
         for item in returned:
             if item["disposition"] in ("partial", "draft"):
                 for row in before_start["in_flight"]:
-                    if row.get("socket") == item["socket"]:
+                    if same(row.get("socket"), item["socket"]):
                         row["status"] = item["disposition"]
     return {"before": copy.deepcopy(before), "before_start": before_start, "after": after, "edits": edits,
             "note_after": note_after, "retired": retired, "inventory": inventory, "unreviewed_arrivals": unreviewed,
@@ -1669,7 +1689,7 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 await _resolve_reference(runtime, entry[field], tree)
     for item in [*change.get("closes", []), *change.get("retires", [])]:
         await _resolve_reference(runtime, item["source"], tree)
-    state_plan = project_state(state, run.get("state"), returned=run["returned"], tidy=run.get("tidy"), now=_clock(runtime))
+    state_plan = project_state(state, run.get("state"), returned=run["returned"], tidy=run.get("tidy"), now=_clock(runtime), tree=tree)
     jobs, waits = [], []
     descriptors = run["next"] if isinstance(run["next"], list) else [run["next"]]
     starts = run["start"] if isinstance(run["start"], list) else [run["start"]] if run["start"] else []
@@ -1885,7 +1905,8 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     for handle in request.get("next_reads", []):
         await _resolve_reference(runtime, handle, context["tree"])
     state, now = context["state"], _clock(runtime)
-    state_plan = project_state(state, {"set": {"next_step": request["next_step"]}}, tidy=request.get("tidy"), now=now)
+    state_plan = project_state(state, {"set": {"next_step": request["next_step"]}}, tidy=request.get("tidy"), now=now,
+                               tree=context["tree"])
     handoff = {
         "reason": request["reason"], "stopped_at": request["stopped_at"],
         "in_flight_note": copy.deepcopy(request.get("waits", [])),
@@ -2955,15 +2976,17 @@ def _assignment_projection(plan, sockets, *, final):
     """Project only named returned and next assignments; never alter unrelated primary work."""
     state = copy.deepcopy(plan["state_plan"]["after" if final else "before_start"])
     if plan["state"]["kind"] == "quick":
+        t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
+        same = lambda a, b: _same_node(t, a, b)
         support = state.get("support", [])
         for returned in plan["input"]["run"]["returned"]:
-            matches = [r for r in support if r.get("socket") == returned["socket"]]
+            matches = [r for r in support if same(r.get("socket"), returned["socket"])]
             for row in matches:
                 if returned["disposition"] != "unchanged":
                     row["state"] = returned["disposition"]
             if returned["disposition"] == "resolved" and not matches and final:
                 results = state.setdefault("results", [])
-                if returned["socket"] not in results:
+                if not any(same(value, returned["socket"]) for value in results):
                     results.append(returned["socket"])
                 state["result"] = returned["socket"]
     for job in plan["jobs"]:
@@ -4552,18 +4575,20 @@ class BookkeepingRuntime:
         return {"raw_exit": code, "output": output, "observation": observation}
 
     async def returned_observation(self, returned, *, plan):
+        t = _Tree(plan["context"]["tree"])
+        program = plan["context"]["root"].get("ap_id") or plan["program"]
         rows = plan["state"]["value"].get("in_flight", []) if plan["state"]["kind"] == "full" else [
             *plan["state"]["value"].get("support", []),
             *([{"socket": plan["state"]["value"].get("active_socket"),
                 "session_id": plan["state"]["value"].get("worker_sessions", [None])[-1]}]
               if plan["state"]["value"].get("worker_sessions") else [])]
-        row = next((r for r in rows if r.get("socket") == returned["socket"]), {})
+        row = next((r for r in rows if _same_node(t, r.get("socket"), returned["socket"])), {})
         target = row.get("session_id") or row.get("session")
         if row.get("series"):
-            value = await asyncio.to_thread(relay_return_evidence, row["series"], program=plan["program"])
+            value = await asyncio.to_thread(relay_return_evidence, row["series"], program=program)
             if value:
                 return value
-            core = re.search(r"\[ap:([A-Za-z0-9]+)\]", plan["program"])
+            core = re.search(r"\[ap:([A-Za-z0-9]+)\]", program)
             if core:
                 directory = Path(self.journal_directory or Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
                 path = directory / core[1] / "returns.jsonl"
@@ -4571,7 +4596,7 @@ class BookkeepingRuntime:
                     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
                     return next((r for r in reversed(records) if r.get("kind") == "relay" and r.get("series") == row["series"]), None)
             return None
-        return await asyncio.to_thread(seat_return_evidence, target, program=plan["program"]) if target else None
+            return await asyncio.to_thread(seat_return_evidence, target, program=program) if target else None
 
     async def handler_join(self, producer):
         # The page's author is provenance. Join only an actual matching native caller,
