@@ -1412,7 +1412,7 @@ persistent) is the model's look on top of the minute check, for what a script ge
 one fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher, `memory.seats.start_seat`, with the doctrine
 `agents/memory/engine-daily.md` as its system prompt, and a first message saying where to look and what to check: the
 system up and documented, the documentation against the scripts, the scripts against their files on disk, the files
-against the databases, every listed sentinel present, the runs, Git, the archives and the sizes, with the minute
+against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status commands, the runs, Git, the archives and the sizes, with the minute
 check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
 committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
 the inbox once (`oc.sh steer --manager`), else nobody; it writes `report.md` in its run folder,
