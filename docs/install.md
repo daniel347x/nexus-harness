@@ -194,9 +194,14 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     `oc-engine.service` (the keeper: it wakes the standing agents for their duties,
     sends the inbox's batch, watches every program and replaces a dead standing agent;
     [Reference](REFERENCE.md#standing-agent-seats-and-recovery)), enabled at boot
-    but not started, hence the `systemctl start`; and it starts
-    `oc-engine-check.timer`, which tells the primary Manager when the keeper
-    stops passing. Check both with `oc engine status`. `oc export run` creates the nexus-data
+    but not started, hence the `systemctl start`; and it starts two timers:
+    `oc-engine-check.timer`, which every minute tells the primary Manager when the
+    keeper stops passing or a background job keeps failing, and
+    `oc-engine-daily.timer`, the daily pass: at 11:30 UTC one fresh Claude seat
+    looks over the background jobs, may fix their documentation (never a script)
+    and tells the inbox when something is really wrong. Check them with
+    `oc engine status`; `oc engine daily --dry-run` prints what the pass looks at
+    and starts nothing. `oc export run` creates the nexus-data
     repository (every program in Git, [nexus-data](nexus-data.md)); its timer is
     installed **off** and runs only after `oc export timer --on`, on the owner's
     word. **Check:** `oc backup units`,

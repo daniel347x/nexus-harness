@@ -221,7 +221,8 @@ def test_the_installer_writes_a_system_unit_that_runs_the_keeper_and_restarts_it
     assert "WantedBy=multi-user.target" in text
     commands = oc_engine.install_commands()
     assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in commands
-    keeper = [c for c in commands if not any("oc-engine-check" in word for word in c)]   # the engine check's aside
+    keeper = [c for c in commands if not any(timer in word for word in c for timer in ("oc-engine-check",
+                                                                                     "oc-engine-daily"))]   # timers aside
     assert not any("start" in c or "--now" in c for c in keeper)
     import oc_tripwire
     assert "oc-engine" in oc_tripwire.DEFAULT_TIMERS["system"]               # a tripwire halt freezes it

@@ -359,7 +359,7 @@ def test_the_check_as_a_command_and_its_lines_in_engine_status(world, monkeypatc
 
 # ---------------------------------------------------------------------------------------------- units and readings
 
-def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_timer():
+def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_timers():
     service = oc_engine.unit_text("oc-engine-check.service", user="dan", home="/home/dan")
     assert "Type=oneshot" in service and "User=dan" in service and "Environment=HOME=/home/dan" in service
     assert f'ExecStart=/bin/bash "{oc_engine.HERE / "oc.sh"}" engine check' in service and "@" not in service
@@ -367,8 +367,9 @@ def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_t
     assert "OnCalendar=*-*-* *:*:00" in timer and "WantedBy=timers.target" in timer
     commands = oc_engine.install_commands()
     assert [c[3] for c in commands if c[2] == "tee"] == [f"/etc/systemd/system/{n}" for n in oc_engine.UNITS]
-    assert commands[-2:] == [["sudo", "-n", "systemctl", "enable", "oc-engine.service"],
-                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-check.timer"]]
+    assert commands[-3:] == [["sudo", "-n", "systemctl", "enable", "oc-engine.service"],
+                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-check.timer"],
+                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"]]
     import oc_tripwire
     assert "oc-engine-check" not in oc_tripwire.DEFAULT_TIMERS["system"]   # a halt leaves it reading the freeze
 
@@ -476,7 +477,7 @@ def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_w
     monkeypatch.setattr(oc_engine.time, "time", lambda: T + 72 * M)
     oc_engine.main(["status"])
     shown = capsys.readouterr().out
-    assert "Jobs: 19 off · 1 failing (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]" in shown
+    assert "Jobs: 20 off · 1 failing (the background jobs of ✅ A HEALTHY SYSTEM [ap:813C0E]" in shown
     assert f"  oc-export: failing · every run since {hhmm(T + 57 * M)} has failed (15 runs in 15 minutes;" in shown
     assert ", told Manager-Session-345 at 2027-01-15 09:12:00 UTC" in shown
 

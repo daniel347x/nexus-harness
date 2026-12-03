@@ -21,10 +21,18 @@
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
                                      unreadable, table, workflowy, recovered) composes that message as of now and routes
                                      it the same way as a dry run, sending nothing.
-    oc.sh engine install [--print]   write oc-engine.service and the check's oc-engine-check.service and .timer into
-                                     /etc/systemd/system (sudo -n), reload, enable the keeper at boot without starting
-                                     it (`sudo systemctl start oc-engine` starts it), and enable and start the check's
-                                     timer. --print shows the units and the commands, changing nothing.
+    oc.sh engine daily [--dry-run]   the daily pass (oc-engine-daily.timer runs it once a day): one fresh frontier-model
+                                     seat, started through the Desk's launcher, looks at the background jobs for what a
+                                     script gets wrong: the system up and documented, the documentation against the
+                                     scripts, the scripts against their files, the files against the databases, the
+                                     listed sentinels present, the runs, Git, the archives and the sizes. It may fix
+                                     documentation, never a script, and tells the inbox when something is really wrong.
+                                     --dry-run prints what it would look at; it starts nothing and writes nothing.
+    oc.sh engine install [--print]   write oc-engine.service, the check's oc-engine-check.service and .timer and the
+                                     daily pass's oc-engine-daily.service and .timer into /etc/systemd/system (sudo -n),
+                                     reload, enable the keeper at boot without starting it (`sudo systemctl start
+                                     oc-engine` starts it), and enable and start both timers. --print shows the units and
+                                     the commands, changing nothing.
 """
 from __future__ import annotations
 
@@ -47,8 +55,10 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 UNIT = "oc-engine"
 CHECK = "oc-engine-check"
+DAILY = "oc-engine-daily"
 UNIT_FILE = HERE / "systemd" / f"{UNIT}.service"
-UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer")   # what install writes, in this order
+UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
+         f"{DAILY}.service", f"{DAILY}.timer")                      # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
          "ActiveEnterTimestamp", "ExecMainStartTimestamp")      # unit_state's one systemctl reading
@@ -103,18 +113,19 @@ def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: s
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service and the check's oc-engine-check.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (the check only reads and tells).,
+#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer and the daily pass's oc-engine-daily.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day).,
 # ]
 def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
     """What `install` runs, in order (each through sudo -n): write each unit, reload, enable the keeper at boot (never
-    start it), enable and start the check's timer."""
+    start it), enable and start the check's timer, then the daily pass's."""
     commands = []
     for name in UNITS:
         target = unit_dir / name
         commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
     return commands + [["sudo", "-n", "systemctl", "daemon-reload"],
                        ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
-                       ["sudo", "-n", "systemctl", "enable", "--now", f"{CHECK}.timer"]]
+                       ["sudo", "-n", "systemctl", "enable", "--now", f"{CHECK}.timer"],
+                       ["sudo", "-n", "systemctl", "enable", "--now", f"{DAILY}.timer"]]
 
 
 # @beacon[
@@ -189,9 +200,10 @@ def recall() -> dict:
     return found if isinstance(found, dict) else {}
 
 
-def remember(memory: dict) -> None:
-    """Write the check's memory whole: beside the file, then renamed into place."""
-    path = memory_path()
+def remember(memory: dict, path: Path | None = None) -> None:
+    """Write the check's memory (or another record at ``path``: a daily pass's run.json) whole: beside the file, then
+    renamed into place."""
+    path = path or memory_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     partial = path.with_name(f"{path.name}.partial-{os.getpid()}")
     with open(partial, "w", encoding="utf-8") as f:
@@ -203,9 +215,10 @@ def remember(memory: dict) -> None:
 
 
 @contextmanager
-def _alone():
-    """One check at a time (the timer's and one by hand): a second finds the lock held and does nothing."""
-    path = memory_path().with_name(MEMORY + ".lock")
+def _alone(path: Path | None = None):
+    """One check at a time (the timer's and one by hand), or one daily pass's start (``path``, its lock): a second
+    finds the lock held and does nothing."""
+    path = path or memory_path().with_name(MEMORY + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with open(path, "a", encoding="utf-8") as lock:
         try:
@@ -241,10 +254,11 @@ class Job(NamedTuple):
 
 MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
 # What the check watches beside the keeper: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E] (what should be
-# running), less the keeper and this check, and the vendor's cloudflared-update; and the two memory jobs that page does
-# not list yet. A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export timer --off`
-# leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled. What has no systemd unit here
-# (OpenCode, the proxy, the Manager App, the Claude host, the Windows tasks, NEXUS) the check cannot see from systemd.
+# running), less the keeper and this check, and the vendor's cloudflared-update; the daily pass among them (a start it
+# could not make fails its unit). A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export
+# timer --off` leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled. What has no
+# systemd unit here (OpenCode, the proxy, the Manager App, the Claude host, the Windows tasks, NEXUS) the check cannot
+# see from systemd: the daily pass looks at those.
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
@@ -256,6 +270,7 @@ JOBS = (
     Job("wsl-backup-daily", "the daily base, local Git and Library set, daily", DAY),
     Job("wsl-backup-weekly", "the backup read-back test, weekly", 7 * DAY),
     Job("oc-archive-daily", "the Workflowy archive, daily", DAY),
+    Job(DAILY, "the engine's daily pass, a frontier model's look at the background jobs, daily", DAY),
     Job("oc-tripwire", "the WSL sentinel watcher, continuous"),
     Job("oc-memory-cap-watch", "the agent command memory cap and OOM watcher, continuous"),
     Job("cloudflared", "the Cloudflare phone door, continuous"),
@@ -872,10 +887,202 @@ def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) ->
     return {"drill": kind, "text": text, "sent": send(text, dry_run=True, patience=patience)}
 
 
+# ---------------------------------------------------------------------------------------------- the daily pass
+
+DAILY_KIND = "engine-daily"   # the seat's kind: memory.seats.start_seat reads its doctrine, agents/memory/‹kind›.md
+DAILY_SEAT = {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6}   # frontier, as the Desk's
+REPO = HERE.parent
+
+
+def daily_dir() -> Path:
+    """Where the daily passes keep their runs (DP-‹UTC stamp›/: run.json, brief.md, the seat's report.md): beside the
+    engine's store, never in it."""
+    from engine.store import default_path
+    return default_path().parent / "daily"
+
+
+def last_daily() -> dict | None:
+    """The newest daily pass on record: its run.json, with its folder and its report (report.md, once written)."""
+    for path in sorted(daily_dir().glob("DP-*/run.json"), reverse=True):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        report = path.parent / "report.md"
+        written = report.stat().st_mtime if report.exists() else None
+        return {**record, "folder": str(path.parent), "report": str(report) if written else None,
+                "reported_at": written}
+    return None
+
+
+def _booted() -> float | None:
+    try:
+        return time.time() - float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _check_word(memory: dict) -> str:
+    """The minute check's word at its last look: the keeper's state, the jobs counted, each job not ok on its own line."""
+    if not memory.get("last_look_at"):
+        return "it has not looked yet."
+    jobs = memory.get("jobs") or {}
+    counts = Counter((jobs.get(job.unit) or {}).get("state") or "unseen" for job in JOBS)
+    faults = [f"   - {job.unit}: {(jobs.get(job.unit) or {}).get('state')} · {(jobs.get(job.unit) or {}).get('reason')}"
+              for job in JOBS if (jobs.get(job.unit) or {}).get("state") not in (OK, None)]
+    return "\n".join([f"at its last look ({_at(memory['last_look_at'])}): the keeper {memory.get('state')} "
+                      f"({memory.get('reason')}); jobs " + " · ".join(f"{n} {state}" for state, n in
+                                                                       counts.most_common()) + ".", *faults])
+
+
+def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict | None,
+                booted: float | None) -> str:
+    """The daily pass's first message: its run, where to look, what to check, and the minute check's word at its last
+    look (what the pass never tells again). What it may change (documentation only, never a script), how it tells the
+    inbox and its report are its doctrine, agents/memory/engine-daily.md, the system prompt start_seat gives it."""
+    oc = LAUNCHER
+    before = ("This is the first daily pass." if previous is None else
+              f"The previous pass: {previous.get('run')}, started {_at(previous.get('started_at'))}; "
+              + (f"its report: {previous['report']}." if previous.get("report") else
+                 f"it wrote no report (it was {previous.get('state')})."))
+    return "\n".join([
+        f"Daily pass {run} · run folder {folder}",
+        f"Now {_at(now)}" + (f"; this machine booted {_at(booted)}" if booted else "") + f". {before}",
+        f"Run every oc_* command as {oc} ‹name›; never python on a script.",
+        "",
+        "Dan ([ap:ZHTJD0], 2026-12-03): \"just be smart, be smart, be smart. Just look to make sure: the system is up, "
+        "that it's documented; the documentation is consistent with the scripts; the scripts are consistent with the "
+        "files on disk; the files on disk are consistent with the databases\" … \"if there are sentinel files listed, "
+        "they actually exist on disk.\"",
+        "",
+        "## Where to look",
+        "1. What should be running, each row with its read-only check and its guide: ✅ A HEALTHY SYSTEM [ap:813C0E]. "
+        "Read it whole; its one-minute check commands only read.",
+        f"2. What the minute check already watches and tells: {oc} engine status (its Jobs line; the list is JOBS in "
+        f"{HERE / 'oc_engine.py'}). Its word " + _check_word(memory),
+        "   It tells the primary itself when a job keeps failing, hangs, runs late or stays down, or the exporter's "
+        "bookmark stands still: never tell those again. Look for what it cannot see.",
+        "3. Where each part is documented: the Engine Room lookup table [ap:K8FSEV]; 🐍 THE SCRIPTS [ap:4DNWVF]; the "
+        "engine [ap:UTKAIP]; the safety net [ap:SDSOWU] (the backups, the delete guard, the sentinel tripwire); the "
+        "Manager Library, History and archiving [ap:83WM6D] [ap:BZ38US] [ap:8AWIWO]; nexus-data [ap:50UXBU]; the "
+        f"usage database [ap:22O6Z6]; the setup checklist [ap:MESGYS]; the repository's own {REPO / 'docs'}.",
+        f"4. The scripts and their units: {HERE} (the unit templates in {HERE / 'systemd'}); installed in "
+        "/etc/systemd/system and ~/.config/systemd/user; systemctl list-timers --all, systemctl --user list-timers "
+        "--all, journalctl -u ‹unit› (--user for a user unit).",
+        f"5. What they write: {daily_dir().parent.parent} (the engine's store, the usage database, the memory's files), "
+        f"the Manager Library ([ap:83WM6D] names its folders) and nexus-data ({oc} export status).",
+        f"6. The sentinels: {oc} tripwire status, and the list it reads.",
+        f"7. Git: {REPO} and nexus-data: status, unpushed commits, old worktrees, packing (git count-objects -vH), the "
+        "newest commits.",
+        f"8. The archives: {oc} archive_schedule --status; the archive files in the Library's workflowy folder; read a "
+        "sample of what the last run archived by its handle (it answers read-only from the archive), and see it gone "
+        "from live Workflowy.",
+        "9. Sizes: what grows, and how fast (the Library, the state folder, nexus-data, journalctl --disk-usage), "
+        "against the previous pass's report.",
+        "",
+        "## What to check",
+        "- The system is up, and documented.",
+        "- The documentation says what the scripts do; the scripts agree with the files on disk; the files agree with "
+        "the databases (a field one part writes and another never reads; a format changed under its reader).",
+        "- Every sentinel listed exists on disk.",
+        "- The runs: each script actually ran; nothing hung, stuck or growing out of hand; nothing odd in Git or the "
+        "archives.",
+        "Easy facts stay in the minute check: this pass is for what a script gets wrong. Do not build a theory of every "
+        "failure.",
+        "",
+        "You may fix documentation, never a script: a script that is wrong goes to the inbox. Your system prompt says "
+        f"how, and how you finish: {folder / 'report.md'}, then end your turn.",
+    ])
+
+
+def _seat_busy(session: str) -> bool:
+    import oc_claude
+    return bool(oc_claude.status(session)["busy"])
+
+
+# @beacon[
+#   id=oc-engine@daily,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
+# ]
+def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
+    """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,
+    session, brief (a dry run's)}. ``start_seat`` and ``busy`` (tests) stand in for memory.seats.start_seat and the
+    previous seat's busy reading (oc_claude.status)."""
+    now = time.time() if now is None else now
+    root, previous = daily_dir(), last_daily()
+    if dry_run:
+        folder = root / datetime.fromtimestamp(now, timezone.utc).strftime("DP-%Y%m%d-%H%M%S")
+        halt = _halt()
+        return {"state": "dry run", "code": 0, "run": None, "folder": str(folder), "session": None,
+                "brief": daily_brief("DP-… (dry run)", folder, now, recall(), previous, _booted()),
+                "reason": "nothing started, nothing written" + (f"; a real run starts nothing now: {halt}"
+                                                               if halt else "")}
+    if halt := _halt():
+        return {"state": "halted", "code": 0, "reason": f"{halt}: no daily pass while it stands"}
+    with _alone(root / ".lock") as alone:
+        if not alone:
+            return {"state": "busy", "code": 0, "reason": "another daily pass is being started now: nothing started"}
+        if previous and previous.get("state") == "running" and previous.get("session"):
+            try:
+                working = (busy or _seat_busy)(previous["session"])
+            except Exception:  # noqa: BLE001 — unreadable (the host down, the seat gone): the start below says which
+                working = False
+            if working:
+                return {"state": "skipped", "code": 0, "run": previous["run"], "session": previous["session"],
+                        "reason": f"the previous pass {previous['run']} ({previous['session']}) is still working: "
+                                  "nothing started"}
+        stamp = now
+        while (root / datetime.fromtimestamp(stamp, timezone.utc).strftime("DP-%Y%m%d-%H%M%S")).exists():
+            stamp += 1
+        run = datetime.fromtimestamp(stamp, timezone.utc).strftime("DP-%Y%m%d-%H%M%S")
+        folder = root / run
+        folder.mkdir(parents=True, mode=0o700)
+        record = {"format": "engine-daily/1", "run": run, "state": "starting", "session": None, "started_at": now,
+                  "model": DAILY_SEAT["model"], "effort": DAILY_SEAT["effort"]}
+        remember(record, folder / "run.json")
+        memory, booted = recall(), _booted()
+
+        def message(eid: str) -> str:
+            record["session"] = eid
+            remember(record, folder / "run.json")
+            text = daily_brief(run, folder, now, memory, previous, booted)
+            (folder / "brief.md").write_text(text + "\n", encoding="utf-8")   # what the pass was told, on record
+            return text
+
+        start = start_seat
+        if start is None:
+            from memory import seats
+            start = seats.start_seat
+        try:
+            receipt = start(DAILY_KIND, folder, message, **DAILY_SEAT, extra_labels={"run": run})
+        except Exception as error:  # noqa: BLE001 — said in its record and its exit code, never retried
+            from oc_backend import SeatError
+            record.update(state="failed", why=f"{type(error).__name__}: {' '.join(str(error).split())[:300]}")
+            remember(record, folder / "run.json")
+            return {"state": "failed", "code": 3 if isinstance(error, SeatError) else 1, "run": run,
+                    "folder": str(folder), "session": record["session"], "reason": record["why"]}
+        record.update(state="running", session=receipt["execution_id"])
+        remember(record, folder / "run.json")
+    return {"state": "started", "code": 0, "run": run, "folder": str(folder), "session": record["session"],
+            "reason": f"a fresh {DAILY_SEAT['model']} · {DAILY_SEAT['effort']} seat"}
+
+
+def _daily_word(last: dict) -> str:
+    said = f"last pass {last.get('run')} at {_at(last.get('started_at'))} ({last.get('session') or 'no seat'}): "
+    if last.get("report"):
+        return said + f"report written {_at(last['reported_at'])} · {last['report']}"
+    if last.get("state") == "failed":
+        return said + f"⚠️ it could not start ({last.get('why')})"
+    return said + f"{last.get('state')}, no report yet"
+
+
 # ---------------------------------------------------------------------------------------------- status
 
 def status(as_json: bool) -> int:
-    """`engine status`: the keeper's heartbeat and unit, and the check's timer and memory."""
+    """`engine status`: the keeper's heartbeat and unit, the check's timer and memory, and the daily pass's timer and
+    newest run."""
     from engine.keeper import Keeper
     from engine.seats.health import STALE_AFTER
     from engine.store import Store, patience
@@ -885,10 +1092,12 @@ def status(as_json: bool) -> int:
     except Exception as e:  # noqa: BLE001 — a store that cannot be opened is said, and the rest still shown
         beat, error = None, f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
     unit, timer, memory = unit_state(), unit_state(f"{CHECK}.timer"), recall()
+    daily_timer, last = unit_state(f"{DAILY}.timer"), last_daily()
     fresh = beat is not None and time.time() - max(beat["started_at"] or 0, beat["ended_at"] or 0) <= STALE_AFTER
     if as_json:
         print(json.dumps({"heartbeat": beat, "fresh": fresh, "store_error": error, "unit": unit,
-                          "check": {"timer": timer, "memory": memory}}, ensure_ascii=False, indent=1))
+                          "check": {"timer": timer, "memory": memory}, "daily": {"timer": daily_timer, "last": last}},
+                         ensure_ascii=False, indent=1))
         return 0 if fresh else 2
     if error:
         print(f"Keeper: ⚠️ the engine's store could not be opened within {PATIENCE:g} s ({error})")
@@ -936,6 +1145,9 @@ def status(as_json: bool) -> int:
                                      f"{(o.get('told') or {}).get('to') or 'the primary'} at {_at(o['told']['at'])}"
                                      if o.get("told") else f" · ⚠️ outage since {_at(o['since'])}, NOT yet told")
             print(f"  {job.unit}: {mine.get('state')} · {mine.get('reason')}{told}")
+    print(f"Daily: {DAILY}.timer · installed {'yes' if daily_timer['installed'] else 'no'} · enabled "
+          f"{daily_timer['enabled']} · active {daily_timer['active']} · "
+          + (_daily_word(last) if last else "no pass yet"))
     return 0 if fresh else 2
 
 
@@ -943,7 +1155,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status · pass · run · check · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, and the engine check's timer and memory (last look, last alarm and recovery, each background job not ok); pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table or has not reached Workflowy for fifteen minutes, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); install writes the keeper's unit and the check's service and timer (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts the check's timer (--print changes nothing).,
+#   comment=oc.sh engine status · pass · run · check · daily · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, the engine check's timer and memory (last look, last alarm and recovery, each background job not ok) and the daily pass's timer and newest run; pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table or has not reached Workflowy for fifteen minutes, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); daily starts the once-a-day frontier-model pass (daily; --dry-run prints its brief and starts nothing); install writes the keeper's unit, the check's service and timer and the daily pass's (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts both timers (--print changes nothing).,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -967,8 +1179,12 @@ def main(argv=None) -> int:
     how.add_argument("--drill", choices=DRILLS, help="compose that outage's message as of now and route it as a dry "
                                                      "run; nothing is sent")
     check_.add_argument("--json", action="store_true")
-    install = verbs.add_parser("install", help="install oc-engine.service (enabled, not started) and the check's timer "
-                                               "(enabled and started)")
+    daily_ = verbs.add_parser("daily", help="the daily pass: one fresh frontier-model seat looks at the background jobs "
+                                            "for what a script gets wrong; it may fix documentation, never a script, "
+                                            "and tells the inbox when something is really wrong")
+    daily_.add_argument("--dry-run", action="store_true", help="print what it would look at; start and write nothing")
+    install = verbs.add_parser("install", help="install oc-engine.service (enabled, not started), the check's timer "
+                                               "and the daily pass's timer (both enabled and started)")
     install.add_argument("--print", action="store_true", help="show the units and the commands; change nothing")
     args = parser.parse_args(argv)
 
@@ -993,8 +1209,24 @@ def main(argv=None) -> int:
                 return 2
         print(f"{UNIT}.service installed and enabled at boot (not started): sudo systemctl start {UNIT}\n"
               f"{CHECK}.timer installed, enabled and started: the engine check looks every minute "
-              f"(oc.sh engine status shows it)")
+              f"(oc.sh engine status shows it)\n"
+              f"{DAILY}.timer installed, enabled and started: the daily pass looks once a day at 11:30 UTC "
+              f"(oc.sh engine daily --dry-run shows what it looks at)")
         return 0
+
+    if args.verb == "daily":
+        result = daily(dry_run=args.dry_run)
+        if args.dry_run:
+            print(result["brief"])
+            print(f"\nDry run: {result['reason']}. A real run starts one fresh seat ({DAILY_SEAT['model']} · "
+                  f"{DAILY_SEAT['effort']}) in {daily_dir()}/DP-‹UTC stamp›, its system prompt "
+                  f"{REPO / 'agents' / 'memory' / (DAILY_KIND + '.md')}.")
+        elif result["state"] == "started":
+            print(f"Daily pass {result['run']} started: {result['session']} ({result['reason']}) · {result['folder']}\n"
+                  f"Wait: bash {HERE / 'oc_seat.sh'} wait {result['session']} --max 540")
+        else:
+            print(f"Daily pass: {result['state']} · {result['reason']}")
+        return result["code"]
 
     if args.verb == "check":
         result = drill(args.drill) if args.drill else check(dry_run=args.dry_run)

@@ -1370,11 +1370,11 @@ makes the rest of that pass go on without Workflowy. The duties that need no Wor
 a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
 decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
 beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each
-such pass begins as soon as the last ends). A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors, and the
-engine check's last look, alarm and recovery; `oc.sh engine pass` runs one pass by hand; `oc.sh engine install` writes
-the system units (sudo -n: the keeper's, and the engine check's service and timer), reloads systemd, enables the keeper
-at boot without starting it and starts the check's timer (`--print` shows the units and the commands); `sudo systemctl
-start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
+such pass begins as soon as the last ends). A stood-down role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
+the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
+hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and
+the daily pass's), reloads systemd, enables the keeper at boot without starting it and starts both timers (`--print`
+shows the units and the commands); `sudo systemctl start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
 answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass by hand;
 `scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.
 
@@ -1393,7 +1393,25 @@ the primary, never into the inbox's batch (which the keeper itself sends). It st
 holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
 over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
-table|workflowy|recovered` composes that message as of now and routes it the same way as a dry run.
+table|workflowy|recovered` composes that message as of now and routes it the same way as a dry run. The same look then
+watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
+from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
+for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
+and once more when it runs well again; a timer switched off is quiet. `oc.sh engine status` lists every job not ok.
+
+**The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
+persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
+one fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher, `memory.seats.start_seat`, with the doctrine
+`agents/memory/engine-daily.md` as its system prompt, and a first message saying where to look and what to check: the
+system up and documented, the documentation against the scripts, the scripts against their files on disk, the files
+against the databases, every listed sentinel present, the runs, Git, the archives and the sizes, with the minute
+check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
+committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
+the inbox once (`oc.sh steer --manager`), else nobody; it writes `report.md` in its run folder,
+`engine/daily/DP-‹UTC stamp›/` beside the store (with `run.json` and `brief.md`, what it was told). It starts nothing
+while the previous pass's seat still works or the tripwire's halt stands; a seat that cannot start fails the unit (exit
+3), and the minute check, which watches `oc-engine-daily` among its jobs, tells the primary. `--dry-run` prints what it
+would look at, starting and writing nothing.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.

@@ -1,0 +1,21 @@
+[Unit]
+Description=The engine's daily pass (opencode-companion oc.sh engine daily): one frontier-model look over the background jobs
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+# Starts ONE fresh Claude seat through the Desk's launcher (memory.seats.start_seat; its doctrine
+# agents/memory/engine-daily.md) and returns at once: the seat works on in the Claude host. It looks at what should be
+# running, its documentation, the scripts, their files and databases, and the sentinels; it may fix documentation, never
+# a script, and tells the inbox when something is really wrong. It starts nothing while the previous pass still works
+# or the tripwire's halt stands. A seat that cannot start fails the unit: the engine check tells the primary.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine daily
+TimeoutStartSec=10min
+Nice=10
+ProtectSystem=full
