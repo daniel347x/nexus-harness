@@ -331,7 +331,14 @@ globalThis.opcContextBootstrap = (async () => {
     const H='item:opencode:'+SID+'@heads',turnH={star:{key:H,ref:'r8'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two topics.'};
     const E=opcNoteEditor.engine,asked=E.writerRequest({context:{item:H}},{item:'x'},'',{addition:REPLY_WRITER_SYSTEM_ADDITION,item:REPLY_WRITER_ITEM_PREAMBLE,task:REPLY_WRITER_TASK,rules:REPLY_WRITER_RULES}),note=E.writerRequest({context:{item:H}},{item:'x'},'');
     check('the reply prompt asks for a heading on every block and shows the shape',asked.system.includes('EVERY block opens with its own heading')&&asked.user.includes(M+'\n### A few words naming the first topic\nThe first block\'s text.'));
-    check('the note writer\'s own prompt is untouched',!note.system.includes('EVERY block opens')&&!note.user.includes('### A few words')&&note.user.includes(M+'\nThe first block\'s text.'));
+    // Notes may deliberately change their own examples and labels; Reply must never replace or add to that prompt.
+    const noteFill=text=>text.replaceAll('{{block_mark}}',M).replaceAll('{{subject}}','x').replaceAll('{{existing_rule}}',NOTE_WRITER_EXISTING_RULES.empty),
+      noteText=note.system+'\n'+note.user;
+    check('the note writer\'s own prompt is untouched',
+      ![noteFill(REPLY_WRITER_SYSTEM_ADDITION),noteFill(REPLY_WRITER_TASK),noteFill(REPLY_WRITER_ITEM_PREAMBLE),
+        'THIS TIME THE BLOCKS ARE FOR A REPLY','EVERY block opens','### A few words naming the first topic',REPLY_DRAFT_MARK].some(text=>noteText.includes(text))&&
+      note.system===noteFill(NOTE_WRITER_SYSTEM_PROMPT)&&
+      note.user===[NOTE_WRITER_ITEM_PREAMBLE,NOTE_WRITER_TASK].map(noteFill).join('\n\n'));
     R.open(turnH);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n### Retry fix ships Friday\nYou said **Friday**.\n'+M+'\nNo heading on this one, and it runs on past what a chip can show.\n'+M+'\n## `Pricing` **open** ##\n\nTen percent.');await sleep(10);
     const heads=$$('.opc-note-block-text');
     check('on the sheet a block\'s heading is a real heading, above its text and larger',heads[0].firstElementChild?.tagName==='H3'&&heads[0].firstElementChild.textContent==='Retry fix ships Friday'&&parseFloat(getComputedStyle(heads[0].firstElementChild).fontSize)>parseFloat(getComputedStyle(heads[0].querySelector('p')).fontSize));
