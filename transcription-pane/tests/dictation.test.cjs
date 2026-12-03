@@ -83,7 +83,7 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
   const queue = [...replies];
   const listeners = {}, doc = { hidden: false, addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
     removeEventListener(type, fn) { listeners[type]=(listeners[type]||[]).filter(value=>value!==fn); } };
-  const fire = (type, event) => { for (const fn of listeners[type] || []) { fn(event); if(event.immediateStopped)break; } };
+  const fire = (type, event) => { for (const fn of listeners[type] || []) { fn(event); if(event?.immediateStopped)break; } };
   const ctx = vm.createContext({ performance: { now: () => clock }, document: doc, confirm: () => true, queueMicrotask, Uint8Array, Int16Array, ArrayBuffer, DataView,
     addEventListener() {} });
   vm.runInContext(src, ctx);
