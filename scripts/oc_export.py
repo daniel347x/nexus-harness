@@ -991,9 +991,11 @@ class Exporter:
 
 
 def gone_error(error: Exception) -> bool:
-    """The daemon's answer for a node that is no longer in Workflowy (deleted, or archived and deleted)."""
+    """Final answers for a node no longer live in Workflowy, including an archived read-only root.
+    Its archive checkpoint already committed it; forget the watched unit without touching its files or marks."""
     text = str(error).lower()
-    return any(word in text for word in ("not found", "notfound", "did not resolve", "no such node", "does not exist"))
+    return any(word in text for word in ("not found", "notfound", "did not resolve", "no such node", "does not exist",
+                                         "archived_node_read_only"))
 
 
 def root_id_of(records: list[dict], handle: str) -> str:
