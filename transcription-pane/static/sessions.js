@@ -1964,7 +1964,7 @@
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover changes entries only when identities or names change; the checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
+    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover keeps its entry nodes keyed by identity, so a family read or name update during a press never replaces the pressed entry, and a window resize closes an open menu. The checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
@@ -1983,7 +1983,15 @@
       const rows=groups.flat(),divider=groups.length>1?groups[0].length:-1;
       const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
       if(menu.dataset.signature!==signature) {
-        menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
+        const byIdentity=new Map([...menu.children].map(button=>[button.dataset.identity,button]));
+        const wanted=new Set(rows.map(identityOf));
+        for(const button of [...menu.children])if(!button.dataset.identity || !wanted.has(button.dataset.identity))button.remove();
+        rows.forEach((r,i)=>{
+          let button=byIdentity.get(identityOf(r));
+          if(!button){button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');button.dataset.identity=identityOf(r);}
+          else if(button.textContent!==sessionName(r))button.textContent=sessionName(r);
+          if(menu.children[i]!==button)menu.insertBefore(button,menu.children[i] || null);
+        });
         menu.dataset.signature=signature;
       }
       for(const [i,button] of [...menu.children].entries()) {
@@ -7371,7 +7379,7 @@
         setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming && !state.actionMenu)inventory(true);},0);},true);
       doc.addEventListener?.('pointerdown',event=>{const menu=state.actionMenu;if(menu && !menu.panel.contains?.(event.target) && !menu.home.contains?.(event.target))closeActionMenu();},true);
       doc.addEventListener?.('keydown',event=>{if(!state.actionMenu)return;if(event.key==='Escape'){event.preventDefault?.();event.stopPropagation?.();closeActionMenu(true);}else if(event.key==='Tab')closeActionMenu();},true);
-      view?.addEventListener?.('resize',()=>closeActionMenu());
+      view?.addEventListener?.('resize',()=>{closeActionMenu();const family=$('history-manager-family');if(family?.matches?.(':popover-open'))family.hidePopover();});
       if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
       if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
