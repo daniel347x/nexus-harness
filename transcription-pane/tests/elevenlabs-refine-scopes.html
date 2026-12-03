@@ -12,12 +12,12 @@
   const [noteCss, replyCss, micCss, ...scripts] = await Promise.all(['note-editor.css','reply.css','dictation-flow.css',...names].map(read));
   window.scopeFixtures = {};
   try {
-    for (const device of ['desktop','phone']) {
+    for (const [device,width] of [['desktop',1200],['phone',390],['narrow phone',375]]) {
       const f = scopeFixtures[device] = { errors:[], calls:[], writes:[], audio:[], hold:false, releases:[], notes:[] };
-      const frame = document.createElement('iframe'); frame.style.width = device === 'phone' ? '390px' : '1200px'; frame.style.height = '844px';
+      const frame = document.createElement('iframe'); frame.style.width = width+'px'; frame.style.height = '844px';
       document.getElementById('hosts').append(frame);
       const bootstrap = `
-        const f = parent.scopeFixtures.${device};
+        const f = parent.scopeFixtures[${JSON.stringify(device)}];
         addEventListener('error', e => f.errors.push(e.message));
         addEventListener('unhandledrejection', e => f.errors.push(String(e.reason?.stack || e.reason)));
         const store = new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key']]);
@@ -54,7 +54,7 @@
         '</style><textarea id="ordinary">A quick normal chat message.</textarea>' +
         [bootstrap,...scripts].map(source=>'<script>'+safe(source)+'<\/script>').join('');
       await new Promise(done => frame.onload = done);
-      const w = frame.contentWindow, d = w.document, sheet = device === 'phone';
+      const w = frame.contentWindow, d = w.document, sheet = device !== 'desktop';
       w.opcNoteEditor.configure({sheet,notify:(text)=>f.notes.push(text)});
       w.opcReply.configure({sheet,host:{target:()=>null,focus:()=>{}},notify:(text)=>f.notes.push(text)});
       const q = selector => d.querySelector('.opc-note-editor ' + selector);
@@ -68,9 +68,16 @@
         check(label + ' opens its existing editor',open());
         const layer = d.querySelector('.opc-note-editor');
         check(label + ' has one shared microphone control pair',layer.querySelectorAll('.opc-dictation-mic').length===1&&layer.querySelectorAll('.opc-dictation-chunk').length===1);
+        const fits = node => { const r=node.getBoundingClientRect(); return r.width>=40 && r.height>=34 &&
+          r.left>=0 && r.right<=w.innerWidth+1 && r.top>=0 && r.bottom<=w.innerHeight+1 && node.scrollWidth<=node.clientWidth+1; };
+        check(label + ' visibly names Record, identifies ElevenLabs and keeps the label inside its button',
+          q('.opc-dictation-mic').textContent==='🎙 Record' && q('.opc-dictation-mic').title.includes('ElevenLabs') &&
+          fits(q('.opc-dictation-mic')) && q('.opc-dictation-chunk').hidden);
         f.audio.push('so this is the first dictated chunk');
         q('.opc-dictation-mic').click();
         await until(()=>q('.opc-dictation-mic')?.dataset.state==='recording',label+' records');
+        check(label + ' keeps both recording controls inside the editor',
+          fits(q('.opc-dictation-mic')) && fits(q('.opc-dictation-chunk')) && !q('.opc-dictation-chunk').hidden);
         samples();q('.opc-dictation-chunk').click();
         await until(()=>q('textarea')?.value==='This is the first dictated chunk.',label+' first Refine');
         check(label + ' remains writable while recording',!q('textarea').readOnly);

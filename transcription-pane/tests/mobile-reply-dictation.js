@@ -5,7 +5,7 @@ async function mobileReplyDictationFixture() {
   'use strict';
   const H = ConversationHarness, assetFetch = window.fetch.bind(window), base = new URL('../static/', location.href);
   const shared = new URL('../../chrome-extension/codenomad-session-watcher/', base);
-  const checks = [], errors = [], observations = [], requests = [], source = H.makeScaleFixture({source:'host-stored',rows:18});
+  const checks = [], errors = [], observations = [], requests = [], screenshots = [], source = H.makeScaleFixture({source:'host-stored',rows:18});
   const transport = H.makeReader({fixtures:[source]}).actor('phone','reply-visibility');
   const storage = H.makeStorage({refine_provider:'openrouter',refine_openrouter_api_key:'inert-fixture-only'});
   const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -35,6 +35,11 @@ async function mobileReplyDictationFixture() {
     node.scrollIntoView({block:'nearest'}); await sleep(80);
     const r = node.getBoundingClientRect(); window.tapped = false;
     await ask('tapAt', {x:r.x+r.width/2,y:r.y+r.height/2,kind:'touch'}, () => window.tapped);
+  };
+  const screenshot = async state => {
+    const current = ++token, name = 'reply-428-' + state;
+    await ask('screenshotRequest', {name,token:current}, () => window.screenshotApplied === current);
+    screenshots.push(name + '.png');
   };
   const measure = node => {
     if (!node) return {exists:false,visible:false,reachable:false};
@@ -112,18 +117,35 @@ async function mobileReplyDictationFixture() {
     await tap(document.querySelector('#m-managers button'));
     await until(()=>document.querySelector('.m-head .m-reply:not([hidden])'),'A chat-turn Reply button');
     const rows = document.querySelectorAll('.m-head .m-reply:not([hidden])'), opener = rows[rows.length-1];
-    for (const [width,height] of [[390,844],[375,812],[390,440]]) {
+    for (const [width,height] of [[428,748],[390,844],[375,812],[390,440]]) {
       await size(width,height);
       for (const attempt of ['first open','close and reopen']) {
         const prefix = width + ' × ' + height + ' · ' + attempt; await tap(opener);
         await until(()=>document.querySelector('.opc-reply'),'The actual Reply view'); await sleep(100);
         const mic = document.querySelector('.opc-reply .opc-dictation-mic');
         check(prefix+' has one mounted shared microphone',document.querySelectorAll('.opc-reply .opc-dictation-mic').length===1);
+        check(prefix+' visibly names Record instead of an icon alone',mic.textContent==='🎙 Record');
         check(prefix+' has a visible and touch-reachable idle microphone',observe(prefix+' · idle','.opc-reply .opc-dictation-mic'));
+        const side = document.querySelector('.opc-reply .opc-dictation-chunk');
+        check(prefix+' hides the chunk button until recording starts',side.hidden && !measure(side).visible);
+        if (width===428 && attempt==='first open') {
+          check('428 × 748 starts in the photographed ordinary empty instruction state',
+            document.querySelector('.opc-reply textarea').value==='' &&
+            document.querySelector('.opc-reply textarea').dataset.holding==='false' &&
+            !document.querySelector('.opc-reply .opc-note-actions').hidden);
+          await tap(document.querySelector('.opc-reply-help'));
+          const help = document.querySelector('.opc-reply-help-sheet');
+          check('Reply Help identifies Record as ElevenLabs, separate from Wispr',
+            help.textContent.includes('🎙 Record') && help.textContent.includes('ElevenLabs') && help.textContent.includes('Wispr'));
+          await tap(help);
+          await screenshot('idle');
+        }
         await tap(mic); await until(()=>mic.dataset.state==='recording','Synthetic microphone capture');
         check(prefix+' starts the shared recorder through its visible button',captured>0);
         check(prefix+' keeps both recording controls visible and reachable',
           observe(prefix+' · recording microphone','.opc-reply .opc-dictation-mic') && observe(prefix+' · chunk','.opc-reply .opc-dictation-chunk'));
+        check(prefix+' shows the chunk action while recording',!side.hidden && side.textContent==='⏎');
+        if (width===428 && attempt==='first open') await screenshot('recording');
         const box = document.querySelector('.opc-reply textarea'), before = box.value.length, pcm = new Int16Array(16000);
         pcm.fill(7); worklet.port.onmessage({data:pcm});
         await tap(document.querySelector('.opc-reply .opc-dictation-chunk'));
@@ -132,19 +154,21 @@ async function mobileReplyDictationFixture() {
         await tap(mic); await until(()=>mic.dataset.state==='paused','Pause');
         check(prefix+' keeps Resume and Finish visible and reachable',
           observe(prefix+' · resume','.opc-reply .opc-dictation-mic') && observe(prefix+' · finish','.opc-reply .opc-dictation-chunk'));
+        check(prefix+' shows plain Finish while paused',mic.textContent==='▶' && !side.hidden && side.textContent==='■' && side.title.startsWith('Finish:'));
+        if (width===428 && attempt==='first open') await screenshot('paused');
         await tap(document.querySelector('.opc-reply .opc-dictation-chunk')); await until(()=>mic.dataset.state==='idle','Plain Finish');
         await tap(document.querySelector('.opc-reply-close'));
         check(prefix+' closes through the ordinary control',!document.querySelector('.opc-reply'));
       }
     }
-    check('Synthetic audio reaches the actual per-chunk Refine path',chunks===6 && calls>=6);
+    check('Synthetic audio reaches the actual per-chunk Refine path',chunks===8 && calls>=8);
     check('No Send, launch, mark or note write was attempted',requests.every(r=>r.method==='GET' ||
       r.path==='/api/dictation' || r.path==='/api/v1/chat/completions' || r.path==='/api/pane-activity'));
     check('The actual phone initialization and Reply actions have no JavaScript errors',errors.length===0);
   } catch (error) { checks.push({name:error.stack||String(error),passed:false}); }
   const failed = checks.filter(c=>!c.passed).length, results = document.createElement('pre');
   results.id='results';results.hidden=true;
-  results.textContent=JSON.stringify({checks,passed:checks.length-failed,failed,observations,errors,requests,
+  results.textContent=JSON.stringify({checks,passed:checks.length-failed,failed,observations,errors,requests,screenshots,
     evidence:'Actual top-level phone composition and trusted Chrome touch. Synthetic source, audio and provider; not physical iPhone or keyboard proof.'},null,2);
   document.body.append(results);document.body.dataset.testPassed=String(!failed);
 }

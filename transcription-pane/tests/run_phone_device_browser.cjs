@@ -8,8 +8,9 @@
 // which flings on (Chrome's own compositor momentum). window.touchDownAt {x, y} puts a trusted finger down and keeps it
 // there until the page sets window.touchUpAt (true), which lifts it in place: what the page models meanwhile (a keyboard
 // hiding) happens during the press. window.keyRequest {key,code,virtual,token} asks for a native key down/up.
-// No screenshots (the headless surface lagged a state); numbered JSON
-// checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
+// Optional window.screenshotRequest {name,token} captures a fixture-held state and acknowledges screenshotApplied.
+// The fixture waits for this handshake before changing state; JSON geometry and hit tests remain the assertions,
+// not an assumption about the headless surface's timing. Called by run_browser_checks.py; all page IO is inert.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=10000+Math.floor(Math.random()*400); // never production 9911/9899
 const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
@@ -59,6 +60,14 @@ const metrics=(width,height,mobile=true)=>({width,height,deviceScaleFactor:2,mob
             type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount});
         }
         await evaluate('window.tapped=true');
+      }
+      const screenshot=await evaluate('window.screenshotRequest?JSON.stringify(window.screenshotRequest):""');
+      if(screenshot){
+        const {name,token}=JSON.parse(screenshot);
+        if(!/^[a-z0-9-]+$/.test(name))throw Error('Invalid fixture screenshot name');
+        const image=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});
+        fs.writeFileSync(path.join(receipt,name+'.png'),Buffer.from(image.data,'base64'));
+        await evaluate('window.screenshotRequest=null;window.screenshotApplied='+JSON.stringify(token));
       }
       const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');
       if(key){

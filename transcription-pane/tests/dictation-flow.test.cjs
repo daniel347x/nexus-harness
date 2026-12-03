@@ -141,6 +141,26 @@ const tap = async (el, advance) => {
 const hold = async (el, p) => { el.fire('pointerdown'); await p.advance(600); el.fire('pointerup'); await settle(10); };
 const talk = (p, n = 16000) => p.log.nodes.at(-1).say(Int16Array.from({ length: n }, (_, i) => (i * 7919) % 97 + 1));
 
+test('shared controls visibly name Record and ElevenLabs while keeping the existing chunk and Finish states', async () => {
+  const p = page(), scope = p.mount(), mic = scope.mic(), side = scope.side();
+  assert.equal(mic.textContent, '🎙 Record');
+  assert.match(mic.title, /ElevenLabs/);
+  assert.equal(side.hidden, true, 'the second button appears only after recording starts');
+  await tap(mic);
+  assert.equal(mic.textContent, '⏸');
+  assert.equal(side.hidden, false);
+  assert.equal(side.textContent, '⏎');
+  talk(p); await tap(mic);
+  assert.equal(scope.flow.state(), 'paused');
+  assert.equal(mic.textContent, '▶');
+  assert.equal(side.hidden, false);
+  assert.equal(side.textContent, '■');
+  await tap(side);
+  assert.equal(scope.flow.state(), 'idle');
+  assert.equal(mic.textContent, '🎙 Record');
+  assert.equal(side.hidden, true);
+});
+
 test('deliver appends one blank line below the draft and Refines exactly the appended region with the Scribe doubt', async () => {
   const p = page(), chunks = p.mount({ text: 'Earlier words.' });
   chunks.box.selectionStart = chunks.box.selectionEnd = chunks.box.value.length; p.doc.activeElement = chunks.box;
