@@ -1,17 +1,19 @@
 """The engine check (`oc.sh engine check`, scripts/oc_engine.py; the heartbeat leg [ap:Q9ZPAN] on unit 1's spec
 [ap:D0GOY0] §5, §13.2): from outside the keeper, the primary Manager is told at once, once, when oc-engine stops
 passing (hung, stopped, restarting, its store held or unreadable), and once when passes resume; quiet while the
-tripwire's halt freezes it and just after a start or the boot. The same look watches the background jobs ([ap:ZHTJD0]:
-they cannot fail in silence): a job whose runs keep failing, hang, run late or stay down, or the exporter's bookmark
-standing still, is told once, and once more when it runs well again.
+tripwire's halt freezes it and just after a start or the boot. A keeper that passes but whose step raised at one look
+and still raises at the next (Desk-041, [ap:X4EJPL]) is told the same way. The same look watches the background jobs
+([ap:ZHTJD0]: they cannot fail in silence): a job whose runs keep failing, hang, run late or stay down, or the
+exporter's bookmark standing still, is told once, and once more when it runs well again.
 
 Real here: the store on a file (Store.open and its patience, a second connection's open BEGIN IMMEDIATE), Seats'
 heartbeat reader, the tripwire's halt reader, the check's memory, the delivery table, oc_managers.manager_state (the
 inbox's status, the primary's tenure and every role's health, read from the store) and oc_steer.run_manager's at-once
 route through run_opencode. Faked only at the edge: the unit's systemctl reading, the jobs' systemd facts (w.jobs, as
 job_readings returns them; the readers themselves on a faked subprocess), the Workflowy pages and the conversations, a
-holder's liveness, and OpenCode's send (oc_prompt, confirm_prompt). No keeper runs: the keeper is dead in every test,
-and the engine's Door (the keeper's sender) refuses to be used."""
+holder's liveness, and OpenCode's send (oc_prompt, confirm_prompt). No keeper runs but in one real-path test of a
+raising step (its own Door, on a fake backend): everywhere else the keeper is dead, and the engine's Door (the keeper's
+sender) refuses to be used."""
 from __future__ import annotations
 
 import json
@@ -21,8 +23,10 @@ from types import SimpleNamespace
 import pytest
 
 import oc_engine
+from engine.door import Door
 from engine.store import Store
 
+REAL_DOOR_SEND = Door.send   # the keeper's own sends (the world below forbids them; a real keeper's test restores it)
 T = 1_800_000_000.0          # 2027-01-15 08:00 UTC
 M = 60.0
 PRIMARY = "ses_mgr00000000000000000345"
@@ -60,7 +64,6 @@ def world(tmp_path, monkeypatch):
     import oc_common
     import oc_managers
     import oc_steer
-    from engine.door import Door
     from engine.seats import Seats, health
     w = SimpleNamespace(sent=[], unit=unit(), halt=tmp_path / "tripwire-state.json", jobs={})
     mgr = {"id": PRIMARY, "agent": "manager", "title": "Manager-Session-345", "time": {"created": 1, "updated": 2}}
@@ -309,6 +312,154 @@ def test_a_keeper_with_an_unreadable_table_that_then_stops_passing_is_told_as_a_
     assert (result["state"], result["told"]) == ("table", "alarm") and len(world.sent) == 3
     assert oc_engine.drill("table", T, patience=QUICK)["text"].startswith(
         "DRILL, nothing was sent. ENGINE TABLE UNREADABLE: oc-engine passes (pass 1000 at")
+
+
+# ---------------------------------------------------------------------------------------------- Desk-041: a raised step
+
+IMPORT = ("inbox:batch: ImportError: cannot import name 'prose_flag' from 'oc_common' "
+          "(/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_common.py)")   # 03:53 EST, [ap:ARL0H4]
+
+
+def test_a_step_raising_at_two_looks_is_told_once_and_once_more_at_a_clean_look(world, monkeypatch, capsys):
+    """Desk-041 ([ap:X4EJPL]), the morning's case [ap:ARL0H4]: the keeper held the morning's oc_common, and its inbox
+    batch raised ImportError at every pass for three minutes; its heartbeat carried it under seats, and the check said
+    passing. One look that sees a step's error never tells; the same step still raising at the next look is told, once,
+    at once, on the check's path, and once more when a look finds it clean."""
+    beat(T - 30, number=100, errors={"seats": [IMPORT]})
+    first = look(world, T)
+    assert (first["state"], first["told"], world.sent) == ("passing", None, [])       # one look: never told
+    beat(T + M - 30, number=112, errors={"seats": [IMPORT]})
+    result = look(world, T + M)
+    assert len(world.sent) == 1, "a step raising at two looks and the check silent: the morning's case"
+    assert f"its seats step raised at {oc_engine._hhmm(T)}: told if still raising at the next look" in first["reason"]
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("step", "alarm", "delivered")
+    [(target, message, delivery)] = world.sent
+    assert target == PRIMARY and delivery == "steer" and message.startswith(
+        f"Engine check writes: ENGINE STEP FAILING: oc-engine passes (pass 112 at {oc_engine._hhmm(T + M - 30)}), but "
+        f"its seats step has raised at every look since {oc_engine._hhmm(T)} (1 minute): {IMPORT}.\nIts other steps "
+        "still run at every pass; this one does none of its work")
+    for words in ("engine status (every pass's errors)", "changed on disk after it started (a merge to main)",
+                  "sudo systemctl restart oc-engine", "tells you once more, when a look finds its steps running clean"):
+        assert words in message
+    assert message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    beat(T + 2 * M - 30, number=124, errors={"seats": [IMPORT]})
+    assert look(world, T + 2 * M)["told"] is None and len(world.sent) == 1          # still raising: told once
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {**world.unit, "installed": True})
+    monkeypatch.setattr(oc_engine.time, "time", lambda: T + 2 * M)
+    oc_engine.main(["status"])
+    shown = capsys.readouterr().out
+    assert f"  ⚠️ seats: {IMPORT}" in shown and "(step): told Manager-Session-345" in shown
+    beat(T + 3 * M - 30, number=136)                                                # restarted: its passes run clean
+    result = look(world, T + 3 * M)
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("passing", "recovery", "delivered")
+    assert world.sent[-1][1].startswith(
+        f"Engine check writes: ENGINE BACK: oc-engine's steps run clean again (pass 136 at "
+        f"{oc_engine._hhmm(T + 3 * M - 30)}); its seats step raised at every look for 2 minutes "
+        f"({oc_engine._hhmm(T)} to {oc_engine._hhmm(T + 3 * M - 30)}).")
+    beat(T + 4 * M - 30, number=148)
+    assert look(world, T + 4 * M)["told"] is None and len(world.sent) == 2 and inbox_items() == {}
+
+
+def test_one_raising_pass_and_a_pass_that_missed_workflowy_are_never_told_as_a_step(world):
+    """One failing pass is never told: the keeper says a pass's errors until the next pass ends, so a look two passes
+    on no longer sees them (a glitch, a Workflowy 502 the next pass retries). The same pass seen at two looks (the
+    keeper's last before it stopped, and its errors said again on the next pass's first beat) is still one pass. A pass
+    that missed Workflowy: its steps' errors are the workflowy outage's, told at fifteen minutes, never at two looks."""
+    beat(T - 30, number=100, errors={"meta": ["RuntimeError: a glitch of one pass"]})
+    assert look(world, T)["state"] == "passing"
+    beat(T + M - 30, number=112)                                                    # gone by the next look
+    assert look(world, T + M)["state"] == "passing" and world.sent == []
+    beat(T + 2 * M - 30, number=113, errors={"seats": [IMPORT]})                   # its last pass, then it stalls
+    for minute in (2, 3, 4):
+        assert (look(world, T + minute * M)["state"], world.sent) == ("passing", [])
+    beat(T + 5 * M - 30, number=114, errors={"seats": [IMPORT]})   # the next pass's first beat says it again
+    assert (look(world, T + 5 * M)["state"], world.sent) == ("passing", [])         # still the one pass, 113
+    missed = {"workflowy": ["unreachable at pass 130, the last to end: no answer to node read within 25 s; this "
+                            "pass tries again"],
+              "meta": ["WorkflowyUnreachable: Workflowy unreachable: no answer to node read within 25 s"],
+              "seats": ["inbox:batch: WorkflowyUnreachable: the relay to the primary could not reach Workflowy: the "
+                        "batch settles again next pass"]}
+    for minute in range(6, 12):                                     # six looks of a Workflowy outage: its count runs
+        beat(T + minute * M - 30, number=131 + 12 * minute, errors=missed)
+        result = look(world, T + minute * M)
+        assert (result["state"], result["told"]) == ("passing", None)
+    assert world.sent == [] and f"its passes have not reached Workflowy since {oc_engine._hhmm(T + 6 * M)}" in \
+        result["reason"]
+
+
+def test_a_raising_step_and_a_silence_are_two_outages_each_told(world):
+    """The step outage is an outage of its own, as the table's is ([ap:S6NTTA], RT [ap:5IBD5M]): told a raising step,
+    the Manager is still told when the keeper then stops passing; told the silence, a keeper restarted on the same
+    raising step is back (it passes), and its step is told again at its second look."""
+    beat(T - 30, number=100, errors={"seats": [IMPORT]})
+    look(world, T)
+    beat(T + M - 30, number=112, errors={"seats": [IMPORT]})
+    assert look(world, T + M)["told"] == "alarm"
+    result = look(world, T + 6 * M)                                 # no pass since T + M - 30 s: hung
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "delivered")
+    assert world.sent[-1][1].startswith("Engine check writes: ENGINE DOWN: the keeper is hung")
+    world.unit = unit(since=T + 7 * M)                              # restarted; its batch still raises
+    beat(T + 7 * M + 10, number=113, errors={"seats": [IMPORT]})
+    result = look(world, T + 8 * M)
+    assert (result["state"], result["told"]) == ("passing", "recovery")   # it passes; its step seen at one look
+    beat(T + 9 * M - 30, number=125, errors={"seats": [IMPORT]})
+    result = look(world, T + 9 * M)
+    assert (result["state"], result["told"], result["sent"]["outcome"]) == ("step", "alarm", "delivered")
+    assert len(world.sent) == 4 and world.sent[-1][1].startswith("Engine check writes: ENGINE STEP FAILING")
+    import oc_steer
+    steps = {name: "RuntimeError: " + "x" * 286 for name in ("intents", "meta", "switchboard", "seats", "housekeeping")}
+    drilled = oc_engine.drill("step", T, patience=QUICK)
+    assert drilled["text"].startswith("DRILL, nothing was sent. ENGINE STEP FAILING: oc-engine passes (pass 1000 at")
+    longest = oc_engine.alarm_text({"kind": "step", "since": T - M, "facts": {"pass": 1000, "last_pass_at": T,
+                                                                               "steps": steps}}, T)
+    assert len(longest) <= oc_steer.MANAGER_CAP                     # five steps raising: still one message it accepts
+
+
+def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_look_even_mid_pass(world, monkeypatch):
+    """Through the real path ([ap:RVDI86]): a real keeper on the check's store, its inbox batch raising ImportError at
+    every pass as the keeper holding the morning's oc_common did, and the check looking each minute while a pass runs,
+    its first beat on the row (the keeper starts its passes on fixed marks and the timer looks on fixed marks, so a
+    look can land there every time). That first beat says the last pass's errors, so the second look tells. Restarted
+    on code that runs, its first pass's first beat still says the old error; the look after a pass ran clean recovers."""
+    from engine.meta import Meta
+    from engine.seats import Seats, batch, load
+    from test_engine_keeper import keeper as a_keeper
+    from test_engine_seats import FakeBackend
+
+    def stale(*a, **k):
+        raise ImportError("cannot import name 'prose_flag' from 'oc_common' (/repo/scripts/oc_common.py)")
+    monkeypatch.setattr(Door, "send", REAL_DOOR_SEND)              # the keeper's own sends reach its fake backend
+    monkeypatch.setattr(batch, "advance", stale)                    # a lazy import of the stale module, every pass
+    store, backend = Store.open(), FakeBackend()
+    seats = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    looks, real_step = {}, Meta.step
+
+    def mid_pass(self, now=None):                                   # the minute check's look, while the pass runs
+        if now is not None and (now - T) % M == 0:
+            looks[now] = look(world, now + 1)
+        return real_step(self, now)
+    monkeypatch.setattr(Meta, "step", mid_pass)
+    keeper = a_keeper(seats)
+    for now in range(int(T), int(T + 3 * M) + 1, 20):               # a pass every 20 s, the check each minute
+        keeper.run_pass(float(now))
+    assert [looks[T + m * M]["state"] for m in range(4)] == ["passing", "passing", "step", "step"]
+    assert [looks[T + m * M]["told"] for m in range(4)] == [None, None, "alarm", None]
+    [(target, message, _)] = world.sent
+    assert target == PRIMARY and message.startswith(
+        f"Engine check writes: ENGINE STEP FAILING: oc-engine passes (pass 7 at {oc_engine._hhmm(T + 2 * M)}), but its "
+        f"seats step has raised at every look since {oc_engine._hhmm(T + M)} (1 minute): inbox:batch: ImportError: "
+        "cannot import name 'prose_flag' from 'oc_common' (/repo/scripts/oc_common.py).")
+    monkeypatch.setattr(batch, "advance", lambda *a, **k: None)    # restarted: it loads the code on disk, which runs
+    world.unit = unit(since=T + 3 * M + 30)
+    keeper = a_keeper(seats)
+    for now in range(int(T + 4 * M), int(T + 5 * M) + 1, 20):
+        keeper.run_pass(float(now))
+    assert (looks[T + 4 * M]["state"], looks[T + 4 * M]["told"]) == ("step", None)   # its first beat: the old error
+    assert (looks[T + 5 * M]["state"], looks[T + 5 * M]["told"]) == ("passing", "recovery")
+    assert len(world.sent) == 2 and world.sent[1][1].startswith(
+        f"Engine check writes: ENGINE BACK: oc-engine's steps run clean again (pass 14 at {oc_engine._hhmm(T + 5 * M)}); "
+        f"its seats step raised at every look for {oc_engine._minutes(4 * M - 1)}")
+    assert inbox_items() == {}
 
 
 # ---------------------------------------------------------------------------------------------- dry run, drill, owed

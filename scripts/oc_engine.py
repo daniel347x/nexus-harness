@@ -11,16 +11,17 @@
                                      the keeper has not been seen passing for five minutes (hung, stopped, restarting,
                                      frozen with no tripwire halt standing, or its store unreadable), or it passes but
                                      its heartbeat says it cannot read its delivery table, or that its passes have not
-                                     reached Workflowy for fifteen minutes, it tells the primary Manager at once, once
-                                     per outage, and once more when that ends; quiet while the tripwire's halt holds it
+                                     reached Workflowy for fifteen minutes, or that a step of its passes failed at one
+                                     look and still fails at the next, it tells the primary Manager at once, once per
+                                     outage, and once more when that ends; quiet while the tripwire's halt holds it
                                      frozen, and just after a start or the boot. The same look watches the background
                                      jobs (JOBS: the systemd rows of what should be running) from systemd's own record,
                                      and tells the primary, once a job's runs keep failing, a run hangs, no run has
                                      ended well for too long, a service stays down, or the exporter's bookmark stands
                                      still, and once when it runs well again. --dry-run looks and prints what it would
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
-                                     unreadable, table, workflowy, recovered) composes that message as of now and routes
-                                     it the same way as a dry run, sending nothing.
+                                     unreadable, table, workflowy, step, recovered) composes that message as of now and
+                                     routes it the same way as a dry run, sending nothing.
     oc.sh engine daily [--dry-run]   the daily pass (oc-engine-daily.timer runs it once a day): one fresh frontier-model
                                      seat, started through the Desk's launcher, looks at the background jobs for what a
                                      script gets wrong: the system up and documented, the documentation against the
@@ -69,7 +70,11 @@ TABLE = "table"   # the outage of a keeper that passes but cannot read its deliv
 # Workflowy (Dan, [ap:U34E1N]: fifteen minutes), counted from the first look that saw it.
 WORKFLOWY = "workflowy"
 WORKFLOWY_AFTER = 15 * 60.0
-DRILLS = ("hung", "stopped", "restarting", "frozen", "unreadable", TABLE, WORKFLOWY, "recovered")
+# The outage of a keeper that passes, but one of whose steps (any error its heartbeat carries but the table's and
+# Workflowy's) raised at a look and still raises at a later look, two passes on (Desk-041, [ap:X4EJPL]).
+STEP = "step"
+STEP_SAID = 600   # characters of the failing steps' errors an alarm quotes: the whole alarm stays under the send's cap
+DRILLS = ("hung", "stopped", "restarting", "frozen", "unreadable", TABLE, WORKFLOWY, STEP, "recovered")
 LAUNCHER = f"bash {HERE / 'oc.sh'}"
 MEANS = ("Until it passes again nothing wakes the standing roles: no inbox batches, no program rings, no check-in or "
          "allocator wakes, no recovery of a dead standing seat. What scripts send straight to you (this, the "
@@ -83,6 +88,8 @@ WORKFLOWY_MEANS = ("What needs Workflowy waits for a pass that reaches it, and n
                    "Switchboard's checks and its mirror wait, and a dead standing agent is not replaced. What needs none "
                    "still runs: the allocator's wakes, the inbox's nudges and its batch to you, the coverage notices. "
                    "Agents that work in Workflowy meet the same outage.")
+STEP_MEANS = ("Its other steps still run at every pass; this one does none of its work, and raises again at every "
+              "pass, until what it names is put right.")
 
 
 def _at(ts) -> str:
@@ -386,22 +393,23 @@ def diagnose(unit: dict, readable: bool, restarting: bool) -> str:
 #   id=oc-engine@judge,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine check's decision, pure: silent when the keeper has not been seen passing for five minutes (health.STALE_AFTER, the heartbeat's one rule), counted from the later of its newest pass seen (the store's heartbeat, or the check's memory while the store cannot be opened) and a deliberate start of oc-engine (a start or the boot, never systemd's own restart: NRestarts grew); systemd restarting it at every look for five minutes is silence too. Diagnosed stopped · unreadable · restarting · frozen · hung; frozen while the tripwire's halt stands is halted (quiet); a keeper that passes but whose heartbeat carries its delivery table's error (health.TABLE) is the table outage; one whose heartbeat has said its passes cannot reach Workflowy (health.WORKFLOWY) at every look for fifteen minutes (WORKFLOWY_AFTER, from the first look that saw it; a readable heartbeat without it starts the count again, an unreadable store leaves it) is the workflowy outage; else passing (with the count so far) or starting.,
+#   comment=The engine check's decision, pure: silent when the keeper has not been seen passing for five minutes (health.STALE_AFTER, the heartbeat's one rule), counted from the later of its newest pass seen (the store's heartbeat, or the check's memory while the store cannot be opened) and a deliberate start of oc-engine (a start or the boot, never systemd's own restart: NRestarts grew); systemd restarting it at every look for five minutes is silence too. Diagnosed stopped · unreadable · restarting · frozen · hung; frozen while the tripwire's halt stands is halted (quiet); a keeper that passes but whose heartbeat carries its delivery table's error (health.TABLE) is the table outage; one whose heartbeat has said its passes cannot reach Workflowy (health.WORKFLOWY) at every look for fifteen minutes (WORKFLOWY_AFTER, from the first look that saw it; a readable heartbeat without it starts the count again, an unreadable store leaves it) is the workflowy outage; one with any other error on its heartbeat (a step that raised, whatever the keeper names it) at a look and still there at a later look two passes on (the keeper says a pass's errors until the next pass ends, so one failing pass is gone by then) is the step outage, never a single look's; a look that cannot tell (an unreadable store, or a pass that missed Workflowy, whose steps' errors are the workflowy outage's) leaves that count, a readable heartbeat without the error ends it, a silent keeper starts it again; else passing (with the counts so far) or starting.,
 # ]
 def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict) -> dict:
     """One look's verdict, pure → {state, kind (the outage's, or None), silent_since (when the outage began),
     last_pass_at, pass, reason, facts, carry (what the memory keeps from this look)}. States: an outage's kind (stopped ·
     unreadable · restarting · frozen · hung; table: it passes, but cannot read its delivery table; workflowy: it passes,
-    but none of its passes has reached Workflowy for fifteen minutes) · halted (frozen by the tripwire's halt: quiet) ·
-    unsure (the store cannot be opened, five minutes not yet up) · starting (started, no pass yet, within its five
-    minutes) · passing."""
+    but none of its passes has reached Workflowy for fifteen minutes; step: it passes, but a step of its passes raised
+    at a look and still raises at a later one) · halted (frozen by the tripwire's halt: quiet) · unsure (the store cannot
+    be opened, five minutes not yet up) · starting (started, no pass yet, within its five minutes) · passing."""
     from engine.seats.health import STALE_AFTER, TABLE as TABLE_ERROR, WORKFLOWY as WORKFLOWY_ERROR
     restarts, before = unit.get("restarts"), memory.get("restarts")
     auto = restarts is not None and before is not None and restarts > before   # systemd restarted it since the last look
     restarting_since = (memory.get("restarting_since") or now) if auto else None
     readable = "error" not in reading
-    table = ((reading.get("errors") or {}).get(TABLE_ERROR) or [None])[0] if readable else None
-    unreached = ((reading.get("errors") or {}).get(WORKFLOWY_ERROR) or [None])[0] if readable else None
+    errors = (reading.get("errors") or {}) if readable else {}
+    table = (errors.get(TABLE_ERROR) or [None])[0]
+    unreached = (errors.get(WORKFLOWY_ERROR) or [None])[0]
     unreached_since = (((memory.get("unreached_since") or now) if unreached else None) if readable
                        else memory.get("unreached_since"))   # an unreadable store neither starts nor ends the count
     long_unreached = unreached is not None and now - unreached_since >= WORKFLOWY_AFTER
@@ -412,10 +420,22 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
     silent = now - since > STALE_AFTER
     looping = restarting_since is not None and now - restarting_since > STALE_AFTER
     number = reading.get("pass") if readable else memory.get("last_pass")
+    # Every other error on the heartbeat is a step that raised: each kept with the look that first saw it and the first
+    # and last pass it was seen on. Two passes on, the row no longer holds the first pass's errors (the keeper says them
+    # until the next pass ends), so the step failed again. Kept as it was at a look that cannot tell; started again by a
+    # silence, or by pass numbers that went back (a store restored).
+    steps, at = ({} if silent or looping else memory.get("steps") or {}), int(number or 0)
+    if readable and not unreached and not (silent or looping):
+        steps = {name: {**(steps[name] if name in steps and steps[name]["first"] <= at else
+                           {"since": now, "first": at}), "last": at, "error": "; ".join(map(str, said))[:300]}
+                 for name, said in sorted(errors.items()) if said and name not in (TABLE_ERROR, WORKFLOWY_ERROR)}
+    failing = {name: step for name, step in steps.items() if step["last"] - step["first"] >= 2}
+    step_since = min([step["since"] for step in failing.values()], default=None)
     facts = {"installed": unit.get("installed"), "active": unit.get("active"), "sub": unit.get("sub"),
              "result": unit.get("result"), "restarts": restarts, "frozen": unit.get("frozen"),
              "unit_error": unit.get("error"), "error": reading.get("error"), "last_pass_at": last_pass, "pass": number,
-             "table": table, "workflowy": unreached, "unreached_since": unreached_since}
+             "table": table, "workflowy": unreached, "unreached_since": unreached_since,
+             "steps": {name: step["error"] for name, step in failing.items()}}
     if unit.get("frozen") and halt:
         state, kind = "halted", None
         reason = f"{UNIT} is frozen by the tripwire's halt ({halt}); the check stays quiet until it is thawed"
@@ -435,18 +455,24 @@ def judge(now: float, unit: dict, reading: dict, halt: str | None, memory: dict)
     elif long_unreached:   # its passes run, but none has reached Workflowy at any look for fifteen minutes
         state = kind = WORKFLOWY
         reason = outage_words(kind, facts, unreached_since, now)
+    elif failing:   # its passes run, but a step of them raised at a look and still raises at a later one
+        state = kind = STEP
+        reason = outage_words(kind, facts, step_since, now)
     else:
         state, kind = "passing", None
         reason = (f"pass {number} at {_hhmm(last_pass)}" if last_pass else "no pass yet") + (
             f"; systemd has restarted it ({restarts} automatic restarts since its last start)" if auto else "") + (
             f"; its passes have not reached Workflowy since {_hhmm(unreached_since)} ({_minutes(now - unreached_since)} "
-            f"of the {WORKFLOWY_AFTER / 60:.0f} that make an outage)" if unreached else "")
+            f"of the {WORKFLOWY_AFTER / 60:.0f} that make an outage)" if unreached else "") + (
+            f"; its {' and '.join(steps)} step{'s' if len(steps) > 1 else ''} raised at "
+            f"{_hhmm(min(step['since'] for step in steps.values()))}: told if still raising at the next look"
+            if steps else "")
     carry = {"restarts": restarts if restarts is not None else before, "restarting_since": restarting_since,
              "last_pass_at": last_pass, "last_pass": number, "first_look_at": memory.get("first_look_at") or now,
              "unreadable_since": None if readable else (memory.get("unreadable_since") or now),
-             "unreached_since": unreached_since}
-    return {"state": state, "kind": kind, "silent_since": unreached_since if kind == WORKFLOWY else since,
-            "last_pass_at": last_pass, "pass": number, "reason": reason, "facts": facts, "carry": carry}
+             "unreached_since": unreached_since, "steps": steps}
+    return {"state": state, "kind": kind, "last_pass_at": last_pass, "pass": number, "reason": reason, "facts": facts,
+            "silent_since": {WORKFLOWY: unreached_since, STEP: step_since}.get(kind, since), "carry": carry}
 
 
 def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> dict:
@@ -534,6 +560,13 @@ def outage_words(kind: str, facts: dict, since: float, now: float) -> str:
         return (f"{UNIT} passes (pass {facts.get('pass') or '?'} at {_hhmm(facts.get('last_pass_at'))}), but none of "
                 f"its passes has reached Workflowy since {_hhmm(since)} ({_minutes(now - since)}); its heartbeat says: "
                 f"{facts.get('workflowy')}")
+    if kind == STEP:
+        steps = facts.get("steps") or {}
+        said = "; ".join(steps.values()) if len(steps) == 1 else "; ".join(f"{n}: {e}" for n, e in steps.items())
+        return (f"{UNIT} passes (pass {facts.get('pass') or '?'} at {_hhmm(facts.get('last_pass_at'))}), but its "
+                f"{' and '.join(steps) or 'a'} step{'s have' if len(steps) > 1 else ' has'} raised at every look since "
+                f"{_hhmm(since)} ({_minutes(now - since)}): "
+                + (said if len(said) <= STEP_SAID else said[:STEP_SAID - 1] + "…"))
     quiet = f"no pass since {_hhmm(since)} ({_minutes(now - since)})"
     if kind == "stopped":
         if facts.get("installed") is False:
@@ -571,6 +604,14 @@ def alarm_text(outage: dict, now: float, *, drill: bool = False) -> str:
                           "Workflowy itself loads; if it does, the Workflowy daemon may be what is stuck",
                           f"Nothing to restart in {UNIT}: every pass tries Workflowy again by itself.",
                           "The engine check tells you once more, when a pass reaches Workflowy again."])
+    if kind == STEP:
+        return "\n".join([("DRILL, nothing was sent. " if drill else "")
+                          + f"ENGINE STEP FAILING: {outage_words(kind, facts, since, now)}.", STEP_MEANS,
+                          f"Look: {LAUNCHER} engine status (every pass's errors) · journalctl -u {UNIT} -n 50",
+                          f"If code it runs changed on disk after it started (a merge to main), restart it to load that "
+                          f"code: sudo systemctl restart {UNIT}. Otherwise put right what the error names, then "
+                          "restart it.",
+                          "The engine check tells you once more, when a look finds its steps running clean."])
     if kind == "frozen":
         fix = f"Thaw it: sudo systemctl thaw {UNIT}"
     elif kind == "stopped" and facts.get("installed") is False:
@@ -596,6 +637,13 @@ def recovery_text(outage: dict, now: float, *, failure: dict | None = None, dril
                 + f"WORKFLOWY BACK: {UNIT}'s passes reach Workflowy again (pass {outage.get('pass') or '?'} at "
                 f"{_hhmm(back)}), after {_minutes(back - since)} without it ({_hhmm(since)} to {_hhmm(back)}). What "
                 f"waited for it is done in its next passes. {LAUNCHER} engine status shows it.")
+    elif outage["kind"] == STEP:
+        steps = list((outage.get("facts") or {}).get("steps") or {})
+        text = (("DRILL, nothing was sent. " if drill else "")
+                + f"ENGINE BACK: {UNIT}'s steps run clean again (pass {outage.get('pass') or '?'} at {_hhmm(back)}); "
+                f"its {' and '.join(steps) or 'failing'} step{'s' if len(steps) > 1 else ''} raised at every look for "
+                f"{_minutes(back - since)} ({_hhmm(since)} to {_hhmm(back)}). What was held back is done in its next "
+                f"passes. {LAUNCHER} engine status shows it.")
     else:
         text = (("DRILL, nothing was sent. " if drill else "")
                 + f"ENGINE BACK: {UNIT} passes again (pass {outage.get('pass') or '?'} at {_hhmm(back)}), quiet for "
@@ -677,17 +725,18 @@ def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | Non
 
 def _family(kind: str) -> str:
     """The outage a kind belongs to: every silence of the keeper is one (hung, then stopped, is still one), its table
-    another, Workflowy a third."""
-    return kind if kind in (TABLE, WORKFLOWY) else "silent"
+    another, Workflowy a third, a step that keeps raising a fourth (whichever steps raise)."""
+    return kind if kind in (TABLE, WORKFLOWY, STEP) else "silent"
 
 
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
     """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
     outage}. An alarm once per outage (owed until it is handed over), one recovery when it ends. A keeper that does not
-    pass, one that cannot read its table and one whose passes cannot reach Workflowy are three outages, each told: one
-    that becomes another (a silence that becomes the table as it passes again on a table it cannot read, Workflowy
-    unreachable that becomes a silence) opens a new one. A background job's memory is advanced the same way, one job
-    at a time: its faults are one outage (failing that becomes hung is still one), ended when it is ok."""
+    pass, one that cannot read its table, one whose passes cannot reach Workflowy and one with a step that keeps raising
+    are four outages, each told: one that becomes another (a silence that becomes the table as it passes again on a
+    table it cannot read, Workflowy unreachable that becomes a silence, a raising step that becomes a silence) opens a
+    new one. A background job's memory is advanced the same way, one job at a time: its faults are one outage (failing
+    that becomes hung is still one), ended when it is ok."""
     new = {**memory, **verdict["carry"], "last_look_at": now, "state": verdict["state"], "reason": verdict["reason"]}
     outage = memory.get("outage")
     if outage and verdict["kind"] and _family(outage["kind"]) != _family(verdict["kind"]):
@@ -772,7 +821,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), and so is one whose heartbeat has said at every look for fifteen minutes that its passes cannot reach Workflowy (workflowy; the keeper keeps that error on both beats through an outage), each told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. Then, once the keeper's word is out, the background jobs of JOBS (the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E]): job_readings reads each from systemd (its unit, a timer's runs from the journal by catalogued message id, the exporter's bookmark), judge_jobs decides (failing, hung, late, stuck, stopped, down, unreadable; quiet when switched off or halted), and each job's outage is told once and once more when it runs well again, every job owed at one look in ONE message. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename; the jobs' under jobs); it never restarts, stops or thaws oc-engine or a job, and never writes the store. --dry-run changes nothing.,
+#   comment=oc.sh engine check, run every minute by oc-engine-check.timer from outside the keeper: reads oc-engine's unit (unit_state), the keeper's heartbeat through a store opened within 5 s (keeper_reading) and the tripwire's halt; judge decides; it tells the primary Manager at once (send: oc_steer.run_manager as the Engine check notice sender, at once by the delivery table, never the inbox's queue) ONE alarm per outage, what is wrong since when, what it means, the commands to look and restart, and ONE recovery when passes resume; a keeper that passes but whose heartbeat says it cannot read its delivery table is an outage of its own (table), and so is one whose heartbeat has said at every look for fifteen minutes that its passes cannot reach Workflowy (workflowy; the keeper keeps that error on both beats through an outage), and one whose heartbeat carries a step's error at a look and still at the next, two passes on (step: the keeper says each pass's errors until the next pass ends, so one failing pass never is), each told once and recovered once like the rest; quiet while the tripwire's halt freezes the keeper and for five minutes after a deliberate start or the boot. Then, once the keeper's word is out, the background jobs of JOBS (the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E]): job_readings reads each from systemd (its unit, a timer's runs from the journal by catalogued message id, the exporter's bookmark), judge_jobs decides (failing, hung, late, stuck, stopped, down, unreadable; quiet when switched off or halted), and each job's outage is told once and once more when it runs well again, every job owed at one look in ONE message. A send refused before it was handed over stays owed for the next look. Its memory is engine-check.json beside the store (write-then-rename; the jobs' under jobs); it never restarts, stops or thaws oc-engine or a job, and never writes the store. --dry-run changes nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -870,16 +919,18 @@ def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) ->
     as a dry run (the primary it resolves and the at-once route are printed); nothing is sent, the memory untouched."""
     from engine.seats.health import STALE_AFTER
     now = time.time() if now is None else now
-    since = now - (WORKFLOWY_AFTER if kind == WORKFLOWY else STALE_AFTER) - 60
+    since = now - {WORKFLOWY: WORKFLOWY_AFTER, STEP: MINUTE}.get(kind, STALE_AFTER) - 60
     facts = {"installed": True, "active": "failed" if kind == "stopped" else "active",
              "sub": {"stopped": "failed", "restarting": "auto-restart"}.get(kind, "running"),
              "result": "exit-code" if kind == "stopped" else "success", "restarts": 12 if kind == "restarting" else 0,
              "frozen": kind == "frozen", "error": "OperationalError: database is locked (a drill)" if kind == "unreadable"
-             else None, "last_pass_at": now if kind in (TABLE, WORKFLOWY) else since, "pass": 1000,
+             else None, "last_pass_at": now if kind in (TABLE, WORKFLOWY, STEP) else since, "pass": 1000,
              "table": "TableError: config/delivery.toml row 5 senders: unknown 'Engine check' (a drill)"
              if kind == TABLE else None,
              "workflowy": "unreachable at pass 999, the last to end: no answer to node read within 25 s; this pass "
-             "tries again (a drill)" if kind == WORKFLOWY else None}
+             "tries again (a drill)" if kind == WORKFLOWY else None,
+             "steps": {"seats": "inbox:batch: ImportError: cannot import name 'prose_flag' from 'oc_common' (a drill)"}
+             if kind == STEP else {}}
     outage = {"kind": "hung" if kind == "recovered" else kind, "since": since, "facts": facts,
               "told": {"at": since + STALE_AFTER} if kind == "recovered" else None}
     text = (recovery_text({**outage, "resumed_at": now, "pass": 1001}, now, drill=True) if kind == "recovered"
@@ -1155,7 +1206,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status · pass · run · check · daily · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, the engine check's timer and memory (last look, last alarm and recovery, each background job not ok) and the daily pass's timer and newest run; pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table or has not reached Workflowy for fifteen minutes, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); daily starts the once-a-day frontier-model pass (daily; --dry-run prints its brief and starts nothing); install writes the keeper's unit, the check's service and timer and the daily pass's (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts both timers (--print changes nothing).,
+#   comment=oc.sh engine status · pass · run · check · daily · install (spec D0GOY0 §5): status reads the keeper's heartbeat (stale past five minutes; each step's errors, an unreadable delivery table's among them), its unit, the engine check's timer and memory (last look, last alarm and recovery, each background job not ok) and the daily pass's timer and newest run; pass runs one keeper pass by hand; run is the loop oc-engine.service keeps alive; check is one look from outside the keeper that tells the primary when it stops passing, cannot read its delivery table, has not reached Workflowy for fifteen minutes or has a step that raised at one look and still raises at the next, and when a background job of JOBS keeps failing, hangs, runs late, stays down or (the exporter) leaves its bookmark standing (--dry-run, --drill KIND send nothing); daily starts the once-a-day frontier-model pass (daily; --dry-run prints its brief and starts nothing); install writes the keeper's unit, the check's service and timer and the daily pass's (sudo -n, this user's User/HOME and launcher), reloads, enables the keeper at boot without starting it and starts both timers (--print changes nothing).,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1171,9 +1222,9 @@ def main(argv=None) -> int:
     run = verbs.add_parser("run", help="the keeper's loop (the service)")
     run.add_argument("--passes", type=int, help="stop after this many passes")
     check_ = verbs.add_parser("check", help="one look from outside the keeper: tell the primary, once, when it stops "
-                                            "passing, cannot read its table or has not reached Workflowy for 15 "
-                                            "minutes, or a background job keeps failing, hangs or stays down, and "
-                                            "once when that ends")
+                                            "passing, cannot read its table, has not reached Workflowy for 15 "
+                                            "minutes or a step of it keeps raising, or a background job keeps "
+                                            "failing, hangs or stays down, and once when that ends")
     how = check_.add_mutually_exclusive_group()
     how.add_argument("--dry-run", action="store_true", help="look, and print what it would send; change nothing")
     how.add_argument("--drill", choices=DRILLS, help="compose that outage's message as of now and route it as a dry "

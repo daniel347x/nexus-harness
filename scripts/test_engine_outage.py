@@ -161,7 +161,7 @@ def test_workflowy_unreachable_for_fifteen_minutes_is_told_once_at_once_and_once
 
     world.unit = unit(since=S + 16 * M - 5)                     # oc-engine restarted mid-outage: the miss is kept
     again = a_keeper(o.seats, o.journal)
-    assert again.unreached == first_beat()["errors"][WORKFLOWY]
+    assert again.carried[WORKFLOWY] == first_beat()["errors"][WORKFLOWY]
     with in_flight(again, S + 16 * M, o.daemon) as p:           # pass 6, the new process's first
         same = look(world, S + 16 * M + 20)
         assert p["thread"].is_alive()
