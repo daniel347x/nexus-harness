@@ -1751,7 +1751,8 @@
       box.value==='Lock until the ACK.');
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('the exact ACK unlocks it at once (and clears the unchanged draft)',!el('send').disabled&&box.value==='');
-    phoneFixture.receiptMode='null';phoneFixture.mode='ack';phoneFixture.hold=true;edit('A refusal unlocks.');el('send').click();await until(()=>!api.state.sending);phoneFixture.hold=false;
+    phoneFixture.receiptMode='null';phoneFixture.mode='ack';phoneFixture.hold=true;edit('A refusal unlocks.');const refusalPosts=phoneFixture.posts.length;
+    el('send').click();await until(()=>phoneFixture.posts.length>refusalPosts&&!api.state.sending);phoneFixture.hold=false;
     check('a refusal is an outcome too: Send opens again, the draft kept',!el('send').disabled&&box.value==='A refusal unlocks.'&&el('status').textContent.includes('Host refused'));
     phoneFixture.receiptMode='null';
 
