@@ -1591,11 +1591,65 @@ def _card_preflight(card, *, kind, occasion=None, parts=None):
         raise BookkeepingError(f"Card preflight: {error}") from error
 
 
+async def _check_write_destinations(runtime, dispatch, tree):
+    """Every concrete handle in writes[].where resolves before effects
+    (DISPATCH SCHEMA check 10); literal placements such as `this socket`,
+    prose placements and filesystem paths are left as they are."""
+    for entry in dispatch.get("writes") or []:
+        where = entry.get("where") if isinstance(entry, dict) else None
+        if isinstance(where, str) and HANDLE.fullmatch(where):
+            try:
+                await _resolve_reference(runtime, where, tree)
+            except BookkeepingError as error:
+                if error.code == "unresolved_destination":
+                    raise BookkeepingError(
+                        f"DISPATCH SCHEMA check 10: the write destination {where} did not resolve.",
+                        code="dispatch_invalid") from error
+                raise
+
+
+async def _check_owed_core(runtime, prompt_for, tree, policy, scope):
+    """A prompt_for's owed dispatch passes the same derived-core comparison and
+    history classifier as a dispatch placed in its target socket, at its own
+    scope when it names one, else the page's scope; a failure names
+    DISPATCH SCHEMA check 4."""
+    derived = derive_inputs(tree, {**prompt_for, "scope": prompt_for.get("scope") or scope,
+                                   "step_inputs": prompt_for.get("step_inputs", [])}, policy)
+    _require(derived["history_status"] != "history_invalid" and derived["permitted"],
+             f"DISPATCH SCHEMA check 4: {derived['history_status']}: {derived['diagnostics']}",
+             code=derived["history_status"])
+    supplied = [_input(v) for v in prompt_for["inputs"]]
+    _require(supplied[:len(derived["inputs"])] == derived["inputs"],
+             "DISPATCH SCHEMA check 4: the prompt_for's inputs do not preserve the derived ordered core.",
+             code="dispatch_invalid")
+    await _check_write_destinations(runtime, prompt_for, tree)
+
+
+def _check_start_agent(compiled, dispatch, policy):
+    """A seat start of a full-form job starts the dispatch's own agent, and a
+    member of the program's cast when the policy declares one (DISPATCH SCHEMA
+    check 1, exactly as _dispatch_check applies it to the dispatch agent). A
+    start with no --agent — a resume, or a fork from a base — is untouched."""
+    if not compiled or compiled["owner"] != "seat":
+        return
+    agent = compiled["parsed"].get("agent")
+    if not agent:
+        return
+    _require(agent == dispatch.get("agent"),
+             "DISPATCH SCHEMA check 1: the start's --agent does not match the job's dispatch agent.",
+             code="dispatch_invalid")
+    cast = policy.get("cast")
+    if cast:
+        _require(any(row.get("agent") == agent for row in _cast_rows(cast)),
+                 "DISPATCH SCHEMA check 1: the starting agent is not in this program's cast.",
+                 code="dispatch_invalid")
+
+
 # @beacon[
 #   id=conductor-bookkeeping@plan_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands destinations the required history and the adopted then grammar before effects.,
+#   comment=Plan one authored return against live full or quick state with per-job briefings explicit carry HOME blind-copy projections and adoption of a pre-made existing socket; validate native commands write destinations start agents the prompt_for owed core the required history and the adopted then grammar before effects.,
 # ]
 async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Read-only preflight, including exact per-job instruction projections; no effects."""
@@ -1675,6 +1729,9 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 expected = derived["inputs"]
                 _require(supplied[:len(expected)] == expected,
                          "DISPATCH SCHEMA check 4: the existing socket's inputs do not preserve the derived ordered core.")
+                if existing_dispatch.get("prompt_for"):
+                    await _check_owed_core(runtime, existing_dispatch["prompt_for"], tree, policy, run["scope"])
+                await _check_write_destinations(runtime, existing_dispatch, tree)
                 blinded = _blinded(existing_dispatch)
                 if blinded:
                     # A blinded existing reader never receives the mixed return page
@@ -1710,6 +1767,8 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     if compiled["parsed"].get("program"):
                         _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
                                  "The start names another program.")
+                    if job["form"] == "full":
+                        _check_start_agent(compiled, existing_dispatch, policy)
                 waits.append({"job": key, "kind": compiled["owner"], "max_s": _wait_bound(compiled, max_s)})
             job.update(dispatch=existing_dispatch, derived=derived, compiled_start=compiled, blinded=blinded)
             jobs.append(job)
@@ -1733,6 +1792,9 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             supplied = [_input(v) for v in dispatch["inputs"]]
             expected = derived["inputs"]
             _require(supplied[:len(expected)] == expected, "DISPATCH SCHEMA check 4: the supplied inputs do not preserve the derived ordered core.")
+            if dispatch.get("prompt_for"):
+                await _check_owed_core(runtime, dispatch["prompt_for"], tree, policy, run["scope"])
+            await _check_write_destinations(runtime, dispatch, tree)
             if blinded:
                 forbidden = [page, *(dispatch.get("reads_forbidden") or [])]
                 for value in forbidden:
@@ -1761,6 +1823,8 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 if compiled["parsed"].get("program"):
                     _require(t.resolve(compiled["parsed"]["program"])["id"] == t.root["id"],
                              "The start names another program.")
+                if job["form"] == "full":
+                    _check_start_agent(compiled, dispatch, policy)
             bound = _wait_bound(compiled, max_s)
             waits.append({"job": key, "kind": compiled["owner"], "max_s": bound})
         job.update(carry_lines=carry, dispatch=dispatch, derived=derived, compiled_start=compiled, blinded=blinded)

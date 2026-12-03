@@ -408,6 +408,133 @@ def test_blinded_socket_leaves_out_only_the_home_page_entry(tmp_path, spelling):
     assert delivered["reads_forbidden"] == ["Keep the public interface reading set."]
 
 
+# --- WorkOrder WO-4: preflight performs the mechanical checks it claims. ---
+
+@pytest.mark.parametrize("case", ["create", "existing", "own scope", "history"])
+def test_prompt_for_core_is_checked(tmp_path, case):
+    runtime = StepRuntime(tmp_path)
+    runtime.preflight = B.BookkeepingRuntime.preflight.__get__(runtime)
+    if case == "create":
+        job = full_job()
+        job["dispatch"]["role"] = "PROMPT_AUTHOR"
+        inner = copy.deepcopy(full_job()["dispatch"])
+        inner["inputs"] = []
+        job["dispatch"]["prompt_for"] = inner
+        install(runtime, run_block(next=job, start=start_for()))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 4"):
+            execute(runtime)
+    elif case == "existing":
+        ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+        ticket["role"] = "PROMPT_AUTHOR"
+        inner = copy.deepcopy(ticket)
+        inner["inputs"] = []
+        ticket["prompt_for"] = inner
+        runtime.notes["[ap:SOCKET]"] = "[ap:SOCKET] Pre-made socket", fenced({"dispatch": ticket})
+        install(runtime, run_block(next={"mode": "existing", "form": "full", "handle": "[ap:SOCKET]"},
+                                   start=start_for()))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 4"):
+            execute(runtime)
+    elif case == "own scope":
+        # Control: the prompt author's own scope is honoured, so the core it
+        # supplied for that scope passes, while the page's scope alone would
+        # not require [ap:SPEC2].
+        job = full_job()
+        job["dispatch"]["role"] = "PROMPT_AUTHOR"
+        inner = copy.deepcopy(full_job()["dispatch"])
+        inner["inputs"] = [{"ap": "[ap:SPEC2]", "how": "note", "version": "rev 2"},
+                           {"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"},
+                           {"ap": "[ap:OLD]", "how": "note"}]
+        inner["scope"] = "[ap:SUB]"
+        job["dispatch"]["prompt_for"] = inner
+        runtime.notes["[ap:SUB]"] = "[ap:SUB] 📁 Unit 9", "The prompted leg's own scope."
+        runtime.notes["[ap:SPEC2]"] = "[ap:SPEC2] UnitSpec U9 · rev 2", "The leg's own specification."
+        runtime.parents["[ap:SUB]"] = "[ap:PROG]"
+        runtime.parents["[ap:SPEC2]"] = "[ap:SUB]"
+        install(runtime, run_block(next=job, start=start_for()))
+        assert execute(runtime)["outcome"] == "completed"
+        return
+    else:  # history: the leg's own scope carries a pending PREFIX barrier.
+        job = full_job()
+        job["dispatch"]["role"] = "PROMPT_AUTHOR"
+        inner = copy.deepcopy(full_job()["dispatch"])
+        inner["scope"] = "[ap:SUB]"
+        job["dispatch"]["prompt_for"] = inner
+        runtime.notes["[ap:SUB]"] = "[ap:SUB] 📁 Unit 9", "The prompted leg's own scope."
+        runtime.notes["[ap:SUBR]"] = "[ap:SUBR] ⚖️ RESULT · leg work · done", "The leg's result."
+        runtime.notes["[ap:PENDING]"] = "[ap:PENDING] ⚖️ CONSOLIDATION · DRAFT · PREFIX · rev 1", fenced(
+            {"gate_record": {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 1,
+                             "status": "DRAFT", "running_prefix": False,
+                             "covers": {"scope": "[ap:SUB]", "absorbs": [], "rows": ["[ap:SUBR]"]},
+                             "sources": ["[ap:SUBR]"], "evidence": ["[ap:SUBR]"]}})
+        runtime.parents["[ap:SUB]"] = "[ap:PROG]"
+        runtime.parents["[ap:SUBR]"] = "[ap:SUB]"
+        runtime.parents["[ap:PENDING]"] = "[ap:SUB]"
+        install(runtime, run_block(next=job, start=start_for()))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 4") as error:
+            execute(runtime)
+        assert "pending PREFIX" in str(error.value)
+    assert not runtime.calls and not runtime.started
+
+
+@pytest.mark.parametrize("case", ["job writes", "prompt_for writes", "literal placement passes"])
+def test_unresolved_write_handle_fails_check_10(tmp_path, case):
+    runtime = StepRuntime(tmp_path)
+    runtime.preflight = B.BookkeepingRuntime.preflight.__get__(runtime)
+    job = full_job()
+    if case == "job writes":
+        job["dispatch"]["writes"] = [{"where": "[ap:MISSING]", "how": "edit"}]
+        install(runtime, run_block(next=job, start=start_for()))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 10"):
+            execute(runtime)
+    elif case == "prompt_for writes":
+        job["dispatch"]["role"] = "PROMPT_AUTHOR"
+        inner = copy.deepcopy(full_job()["dispatch"])
+        inner["writes"] = [{"where": "[ap:MISSING]", "how": "edit"}]
+        job["dispatch"]["prompt_for"] = inner
+        install(runtime, run_block(next=job, start=start_for()))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 10"):
+            execute(runtime)
+    else:
+        # Control: literal placements and filesystem paths are left as they are.
+        job["dispatch"]["writes"] = [{"where": "this socket", "how": "fill"},
+                                     {"where": "/mnt/e/assigned/scratch/", "how": "edit"},
+                                     {"where": "beneath this dock", "how": "fill"}]
+        install(runtime, run_block(next=job, start=start_for()))
+        assert execute(runtime)["outcome"] == "completed"
+        return
+    assert not runtime.calls and not runtime.started
+
+
+@pytest.mark.parametrize("case", ["create", "existing", "no agent start"])
+def test_start_agent_must_match_dispatch_agent(tmp_path, case):
+    runtime = StepRuntime(tmp_path)
+    runtime.preflight = B.BookkeepingRuntime.preflight.__get__(runtime)
+    job = full_job()
+    if case == "create":
+        start = start_for()
+        start["argv"][1] = "opus55-xhigh"
+        install(runtime, run_block(next=job, start=start))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 1"):
+            execute(runtime)
+    elif case == "existing":
+        ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+        runtime.notes["[ap:SOCKET]"] = "[ap:SOCKET] Pre-made socket", fenced({"dispatch": ticket})
+        start = start_for()
+        start["argv"][1] = "opus55-xhigh"
+        install(runtime, run_block(next={"mode": "existing", "form": "full", "handle": "[ap:SOCKET]"},
+                                   start=start))
+        with pytest.raises(B.BookkeepingError, match="DISPATCH SCHEMA check 1"):
+            execute(runtime)
+    else:
+        # Control: a seat start without --agent (a resume) is untouched.
+        start = {"job": "main", "command": "seat.resume",
+                 "argv": ["cc-worker", "--socket", "$socket", "--no-wait"]}
+        install(runtime, run_block(next=job, start=start))
+        assert execute(runtime)["outcome"] == "completed"
+        return
+    assert not runtime.calls and not runtime.started
+
+
 def test_blinded_extra_input_and_carried_history_fail_before_effects(tmp_path):
     for label in ("extra input", "carried history"):
         runtime = StepRuntime(tmp_path / label)
