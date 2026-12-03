@@ -42,7 +42,7 @@ BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&wi
 BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
 # The original class-restoration controls and the native-anchor ablation are opt-in evidence, never default acceptance.
 EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline', 'starred-hide-witness-no-anchor')
-SUITES = ('elevenlabs-refine-scopes', 'model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
+SUITES = ('elevenlabs-refine-scopes', 'mobile-reply-dictation', 'model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'refine-edited', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
           'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'tokens-view', 'running-gauges', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
@@ -189,7 +189,7 @@ VIRTUAL_MS = {'read-aloud-next': 200000, 'starred-listening': 200000, 'older-man
               'phone-viewer': 60000, 'phone-plus-during-wait': 150000}
 VIRTUAL_MS['phone-first-dictated-send'] = 60000
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
-DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
+DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
                    'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'conversation-double-tap', 'held-send', 'phone-rounds-timing')
 

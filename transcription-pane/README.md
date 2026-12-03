@@ -6401,6 +6401,11 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
+The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
+production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
+recording, chunk, pause and Finish controls at phone and short viewport sizes, before and after Close/reopen.
+It checks viewport containment, clipping ancestors and hit-test reachability, with invented chat, audio and
+provider replies. This is Chrome integration coverage, not physical iPhone/WebKit acceptance.
 The browser runner's `--suite elevenlabs-refine-scopes` exercises real note and Reply modules at desktop and phone
 widths with inert audio/provider replies: all note contexts, Close/reopen during delayed transcription, chunk Refine,
 final structure, writable boxes and contained controls. Existing `phone-long-dictated-flow` and `boom-questions`
