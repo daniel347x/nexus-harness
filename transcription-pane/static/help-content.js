@@ -126,7 +126,8 @@ window.opcHelpContent = {
     + ' 2026-11-30 · the Archiving and backups tab\'s Workflowy layer brought to the sweep, the cut and the schedule as merged: the sweep\'s five rules and where its list falls short, '
     + 'a live worker\'s page protecting what lies under and above it, the timer\'s run applying the sweep, and what is checked before the timer is installed, in words that hold whether that timer is off or on; against '
     + '`scripts/oc_freeze_sweep.py`, `oc_freeze.py` (`socket_overlap`), `oc_archive_cut.py` (`ripeness`), `oc_archive_schedule.py` (`run_archive`) and '
-    + '`scripts/systemd/oc-archive-daily.service` on `main` at `5454ed74`, and MasterSpec [ap:NMAS6N] rev 5 (§6.2, §7.3 and §11).',
+    + '`scripts/systemd/oc-archive-daily.service` on `main` at `5454ed74`, and MasterSpec [ap:NMAS6N] rev 5 (§6.2, §7.3 and §11).'
+    + ' 2026-12-03 · the prose flags: every free-text flag also takes a `-file` twin, `-` reads stdin, and words go in by file rather than inside a command\'s quotes. Taught once in the Conductors tab\'s reference aside, with a working `--purpose-file -` heredoc, and in the commands that carry words: quick, launch, steer, card, allocator_queue, inbox, freeze, release, view and claude follow-up; against `read_text_source` and `prose_flag` in `scripts/oc_common.py` and the parsers on `quick/free-text-funnel`.',
   glance: {
     title: 'At a glance',
     sub: 'what you say, what happens, what comes back: six questions',
@@ -506,7 +507,8 @@ window.opcHelpContent = {
             ],
             run: [
               '# usually run for you by a fork, after its launch reads; the Manager can run it too, in the background',
-              'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route fresh|scouted|fork --row CODE --authority "…" --purpose "…"',
+              '# the words go in files, never in the command\'s quotes: A holds Dan\'s words, P the Purpose',
+              'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route fresh|scouted|fork --row CODE --authority-file A --purpose-file P',
               '# the doorbell is a wait on the Conductor, not on the worker',
               'oc.sh seat wait ‹Conductor id› --max 3000',
             ],
@@ -522,7 +524,7 @@ window.opcHelpContent = {
             fine: [
               '- One primary worker at a time. When a worker stops with more to do, the Conductor starts the next leg on a new socket, as many legs as the work needs.',
               '- When the rest of the work would be better split, or needs the full procedure, the Conductor promotes the program in place, without asking: same root, same contract, same results.',
-              '- `--authority` carries your launch words: who asked for it, in which session, and when.',
+              '- `--authority-file A` carries your launch words (a file; `--authority` stays for a short line): who asked for it, in which session, and when.',
               '- `--row CODE` is required: the job\'s kind of work, for the usage records, which the Conductor passes on to the workers it starts.',
               '- A worker asks its Conductor with `oc.sh ask "[ap:PROG]" --when-idle 300` (a Conductor in the middle of a turn is waited for, up to five minutes). The Conductor asks the Manager with `oc.sh steer --manager --asks`.',
               '- A quick program takes no second job: a new job is a new program. Your next request to the same program is a follow-up, which continues it as a new leg, even when it is done.',
@@ -571,7 +573,7 @@ window.opcHelpContent = {
                 'When the next step is large, needs a different role, or needs independence (an auditor must never be the agent that did the work). And when the agent\'s context is too full: the call then refuses.',
               ]},
               {title: 'A program, rather than one agent', lines: [
-                'More work for a running program goes to its Conductor. While a Conductor is live, the Manager steers it (see Messages). When none can continue, `oc.sh launch "[ap:PROG]" --resume --authority "…" --model …` seats the next Conductor, which takes the next number in the program\'s [[registry]] and carries on from its records.',
+                'More work for a running program goes to its Conductor. While a Conductor is live, the Manager steers it (see Messages). When none can continue, `oc.sh launch "[ap:PROG]" --resume --authority-file A --model …` seats the next Conductor, which takes the next number in the program\'s [[registry]] and carries on from its records.',
               ]},
             ],
             run: [
@@ -785,9 +787,15 @@ window.opcHelpContent = {
                 'For work of any age whose name you have lost: a program (full or quick; live, trimmed or archived) or a fork\'s result page (`🍴 Result` or `🚜 Forklift`, live or archived). The finder reads the index, digs only when it must, and names at most five.',
               ]},
             ],
-            run: ['oc.sh view --find "the program that reworked the phone\'s paging"'],
+            run: [
+              'oc.sh view --find "the program that reworked phone paging"',
+              '# a sentence, or a quote in it, goes in by file:',
+              'oc.sh view --find-file - <<\'EOF\'',
+              'the program that reworked the phone\'s paging, and what it left open',
+              'EOF',
+            ],
             fields: [
-              ['The prompt goes in', 'Your words (`--find -` reads stdin). The script writes the index to a local file and puts a fixed prompt, naming that file, into a new `🔎 Boom find · ‹question›` socket in the session Dock. Then it starts the finder on it.'],
+              ['The prompt goes in', 'Your words: `--find-file F`, or `--find-file -` (or `--find -`) on stdin. The script writes the index to a local file and puts a fixed prompt, naming that file, into a new `🔎 Boom find · ‹question›` socket in the session Dock. Then it starts the finder on it.'],
               ['The long answer lives', 'In the command\'s output. The socket holds the finder\'s prompt, not the answer.'],
               ['What comes back', 'Each match, rendered from the index, with the finder\'s reason: a program as a row with the commands to look closer; a fork\'s page as a 🍴 or 🚜 row with the first lines of its account for you, its `Programs:` lines, and `oc.sh view`, `oc.sh human` and `oc.sh ask ‹fork id›`. It opens by counting what it indexed: `N programs and M fork results indexed`.'],
               ['The doorbell', 'The call waits itself (`--wait`, 540 s by default). Past it: still searching and a `--wait-on find-…` line to run again, exit 0 for a proven Manager and 2 for other callers. Exit 1: the search failed.'],
@@ -939,7 +947,7 @@ window.opcHelpContent = {
                 'A written account of a program, from outside it: its [[standing account]]. One Claude call reads the program\'s records and writes what it is for, the story so far and its status, kept current and shown at once. Its opening sentences say what needs you, so *what needs my decision?* needs no question.',
               ]},
               {title: 'With a question', lines: [
-                '`--hint "…"` asks one program, and every question goes to tool mode (next): agents with tools dig for the answer, about 15 minutes. Why: agents that can look further and ask the program\'s own agents answer better than a writer that only reads the records, and a question asked on purpose is worth the minutes. Looking stays instant.',
+                '`--hint-file F` asks one program (`--hint "…"` for a short question), and every question goes to tool mode (next): agents with tools dig for the answer, about 15 minutes. Why: agents that can look further and ask the program\'s own agents answer better than a writer that only reads the records, and a question asked on purpose is worth the minutes. Looking stays instant.',
               ]},
               {title: 'Why its one reply is the whole answer', lines: [
                 'The writer is sealed: it has no tools, so there is nothing to split an answer around. Its single reply is the account. A question\'s answer is different: see Tool mode, next.',
@@ -1040,7 +1048,7 @@ window.opcHelpContent = {
               '# still building prints --wait-on RUN: re-arm in the background; Manager text exits 0, other callers and JSON retain 2',
             ],
             fields: [
-              ['The prompt goes in', 'Your question, on stdin (`--hint-file -`), in a file (`--hint-file PATH`) or by flag (`--hint "…"`), for exactly one named program. With `--tools SIZE`, the program\'s handle goes before it.'],
+              ['The prompt goes in', 'Your question, in a file (`--hint-file PATH`) or on stdin (`--hint-file -` with a quoted heredoc), or by flag for a short question (`--hint "…"`), for exactly one named program. With `--tools SIZE`, the program\'s handle goes before it.'],
               ['The size', 'With no `--tools`, or `--tools` alone, it is `large`. The size is how much the answering agent may be handed whole: `small` 60K tokens · `medium` 150K · **`large` 250K, the default** · or a count of your own from 30K to 300K (`--tools 180K`). A program over it is selected by the gatherer first. Bigger reads more at once, but makes every lookup dearer: the agent re-reads its whole first message at each step.'],
               ['The long answer lives', 'The output, and a record kept for good (`oc.sh view --answer RUN` prints it; `oc.sh view "[ap:PROG]" --asked` lists every question asked), with its `🧾 Answer` node: under each `--keep-under` socket, else the run\'s own `🧰 Boom answer` socket. What it was built from ages out after seven idle days.'],
               ['What comes back', 'The answer, whole: every message the answering agent wrote, oldest first, each under a short label when there are several (`assistant message 0`, `assistant message 1`, …, `assistant message final`).'],
@@ -1356,7 +1364,8 @@ window.opcHelpContent = {
             '# its Conductor answers:  DECLINE: this program only cuts records; the timer is not its work',
             '# so the request stays the fork\'s: it reads its launch group, then starts a quick program for the timer',
             'oc.sh seat fork-reads --group launch',
-            'oc.sh quick --parent "‹session Dock›" --title "Archive timer missed run fix" --job FILE --route fresh --row CODE --authority "‹your words›" --purpose "…"',
+            '# A holds Dan\'s words, P the Purpose: words go in files, never in the command\'s quotes',
+            'oc.sh quick --parent "‹session Dock›" --title "Archive timer missed run fix" --job FILE --route fresh --row CODE --authority-file A --purpose-file P',
             '# last, its report and its For the human page, together',
             'oc.sh seat report --receipt "[ap:R7K2QF]" --title "Paging status and the archive timer" --human-file ‹human file› --report-file ‹report file›',
             '# the bell rings; the Manager reads the page, adds the three programs to its list, and tells you',
@@ -1636,7 +1645,7 @@ window.opcHelpContent = {
           {list: [
             ['Asking an agent that is in the middle of its work', '`ask` refuses it before anything is sent, and prints the three ways forward: the same command with `--when-idle 300`, ready to run; its Conductor, to pass the question on; and its history, to read. Very rarely a turn begins in the instant between the check and the send (on Claude, a background task finishing, until the host is restarted with its idle-only send). Then the fixed words ask the agent to answer right away and carry on; everything it writes after the question in that turn is taken, and with `--check-answer` the answer is taken as soon as it is finished, without waiting for the turn to end. To tell a working agent something, steer it.'],
             ['A fork still at work', 'While a fork prepares, usually for a few minutes, a change of mind goes to the fork itself, as a steer. Once it has launched, steer the program\'s Conductor instead; `oc.sh doorbells` lists a fork that is still at work. A steer brings nothing back by itself: the fork\'s report still comes at the end, with its bell.'],
-            ['A fork that stopped to ask you', 'Its report ends with the question, and the call rings cleanly with ASK DAN. Your answer goes back as a plain message into the fork\'s own conversation (`oc.sh claude follow-up cc-… --prompt "…" --no-wait`: not the Follow-up of the Jobs section, which sends a fixed text); then its doorbell is re-armed with `oc.sh seat wait --fork ‹id› --max 3000`.'],
+            ['A fork that stopped to ask you', 'Its report ends with the question, and the call rings cleanly with ASK DAN. Your answer goes back as a plain message into the fork\'s own conversation (`oc.sh claude follow-up cc-… --prompt-file F --no-wait`: not the Follow-up of the Jobs section, which sends a fixed text); then its doorbell is re-armed with `oc.sh seat wait --fork ‹id› --max 3000`.'],
             ['A program the fork chose said no', 'Its Conductor declined the offer, with a reason, or did not answer within the wait. Your request stays the fork\'s: it starts a new quick program, tries another program that fits, or brings it back to the Manager with what it tried. The report says so on a `declined` line.'],
             ['A fork that stopped before reporting', 'Its result page holds only its first line, `Created by …`, after the fork has ended, and its bell says it needs attention (exit 4). Read its history (`oc.sh peek --sid ‹id›`), and start a new fork for what is left.'],
             ['A doorbell that rings before the program is done', 'A fork\'s `--doorbell program` (or its `RING: AT END`) rings when the quick program\'s Conductor first stops. A Conductor that hands over to a successor, because its context is full or after promoting the job to a full program, stops while the program goes on.'],
@@ -1768,7 +1777,7 @@ window.opcHelpContent = {
         items: [
           {group: 'Step 1 · You say it', sub: 'your words land on two pages', cat: 'al-once'},
           {text: [
-            '**You tell the Manager; your words go on the status page.** 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) holds one entry per program, in your order, the most important first, as YAML a script reads: `program` (its root), `words` (a short name), `class` (`critical`, `important` or `background`), `care` (`strict`, `careful`, `flexible` or `open`), `hold` (with why, and its `release:`, what ends it), `unlined` (runs on your terms, sent no line) and `note` (your nuance, in your words); and at the top, `spikes:` for a heavy day you plan. One writer, `oc.sh allocator_queue`, keeps it current: a full program\'s launch adds its entry, a resume lifts a hold that a resume releases, a seal removes the entry. The Manager writes your words the moment you speak (`--queue-note` at a launch, `oc.sh allocator_queue set --note` after). A running program with no entry is still governed, at `important, flexible`, below every listed one.',
+            '**You tell the Manager; your words go on the status page.** 🎛️ ALLOCATOR QUEUE ([ap:153CP4]) holds one entry per program, in your order, the most important first, as YAML a script reads: `program` (its root), `words` (a short name), `class` (`critical`, `important` or `background`), `care` (`strict`, `careful`, `flexible` or `open`), `hold` (with why, and its `release:`, what ends it), `unlined` (runs on your terms, sent no line) and `note` (your nuance, in your words); and at the top, `spikes:` for a heavy day you plan. One writer, `oc.sh allocator_queue`, keeps it current: a full program\'s launch adds its entry, a resume lifts a hold that a resume releases, a seal removes the entry. The Manager writes your words the moment you speak (`--queue-note-file` at a launch, or `--queue-note` for a short note; `oc.sh allocator_queue set --note-file` after). A running program with no entry is still governed, at `important, flexible`, below every listed one.',
             '**You edit your seat ladders,** yourself or through the Manager. 🪜 SEAT LADDERS ([ap:UM3CSW]) lists, for each kind of role, the seats you allow in three rungs (preferred, acceptable, last resort), which role uses which ladder, and the rules that are never traded.',
             '**A ruling for the allocator itself** (*go live*, *freeze*, a hold, a pin) goes to it as a message from the Manager: `oc.sh steer --sid ‹allocator id› --rules`. It records the ruling at the top of its page and obeys it until you lift it.',
             'What each field changes, and how to say it: {{al-you|What you say}}.',
@@ -2081,7 +2090,7 @@ window.opcHelpContent = {
           },
           {group: 'What the Manager does', sub: 'between you and the allocator', cat: 'al-once'},
           {list: [
-            ['Writes your words', 'onto the status page, the moment you say them, in your words: `--queue-note` at a launch or a follow-up, `oc.sh allocator_queue set --note` otherwise. Launches, resumes and seals keep the rest of the page current by themselves. It rewrites; it never appends history.'],
+            ['Writes your words', 'onto the status page, the moment you say them, in your words: `--queue-note-file` (or `--queue-note` for a short note) at a launch or a follow-up, `oc.sh allocator_queue set --note-file` otherwise. Launches, resumes and seals keep the rest of the page current by themselves. It rewrites; it never appends history.'],
             ['Relays your rulings', 'to the allocator as a message: go live, freeze, a hold, a pin.'],
             ['Keeps it running', 'checks `oc.sh allocator_agent status` at session start and every check-in, and restarts it when it is overdue or stopped.'],
             ['Answers its notices', 'fixes the status page when it has drifted, weighs a suggested start, and brings you what needs you.'],
@@ -3042,7 +3051,7 @@ window.opcHelpContent = {
           {
             id: 'al-o-seed', cat: 'al-once', name: 'A forklift\'s seed step', toc: 'Seed advice',
             in: 'A new program starts from the same reading. It binds any fork that launches a program (a forklift).',
-            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts, among its launch reads) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; your words for the status page go in the launch\'s `--queue-note`.',
+            lives: 'The forklift reads `oc.sh posture` and the priced menu (its call gathers both as it starts, among its launch reads) and writes an *Allocator seed advice* block, the cast and the lines into the Brief; your words for the status page go in the launch\'s `--queue-note-file` (`--queue-note` for a short note).',
             back: '**The forklift**; it may ask the allocator.',
             brief: [
               {title: 'Its rules', lines: [
@@ -3062,7 +3071,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The menu', '[ap:XSCRU6]: 14 recipes in three families (Q one worker · S research and spec · B build) and 5 modifiers, each priced at one decimal in points from real programs. It prices a choice; it never forecasts a program.'],
-              ['The status page', 'A full program\'s launch adds its entry itself; a quick one gets one only when its launch carries `--queue-note`, `--queue-class`, `--queue-care` or `--queue-hold`. None is required: a full launch with no note only warns.'],
+              ['The status page', 'A full program\'s launch adds its entry itself; a quick one gets one only when its launch carries a `--queue-*` flag: `--queue-note-file` (or `--queue-note`), `--queue-class`, `--queue-care-file` (or `--queue-care`), `--queue-hold-file` (or `--queue-hold`). None is required: a full launch with no note only warns.'],
               ['Asking the allocator', 'Optional: `oc.sh ask ‹allocator id› --when-idle 300 --max 540`.'],
             ],
             fine: [
@@ -3228,7 +3237,7 @@ window.opcHelpContent = {
             rows: [
               ['`oc.sh posture`', 'The reading. Read-only. `--json` (schema `oc-posture/1`), `--at TIME` (a replay), `--aim`, `--buffer`, `--no-view`, `--no-queue`.', 'The allocator, first at every wake; a forklift; a quick launch; you'],
               ['`oc.sh allocator_queue show` · `check`', 'The status page\'s entries; a prompt to reread a note older than your newest recorded ruling on that program. Read-only.', 'The allocator; the Manager; you'],
-              ['`oc.sh allocator_queue add` · `set` · `hold` · `lift` · `remove` · `move` · `spike add` · `spike remove`', 'Edits one entry of the live status page by search and replace, printing it before and after; re-reads and retries once; warns, never refuses. Only `--note` and `--why` carry words.', 'Launches, resumes and seals, by themselves; the Manager, for your words; the allocator, for its three mechanical edits'],
+              ['`oc.sh allocator_queue add` · `set` · `hold` · `lift` · `remove` · `move` · `spike add` · `spike remove`', 'Edits one entry of the live status page by search and replace, printing it before and after; re-reads and retries once; warns, never refuses. Only `--note`/`--note-file` and `--why`/`--why-file` carry words; the file form takes anything, and `-` reads stdin.', 'Launches, resumes and seals, by themselves; the Manager, for your words; the allocator, for its three mechanical edits'],
               ['`oc.sh allocator_agent status`', 'Who is on duty: covering · starting · overdue · stopped.', 'The Manager; you'],
               ['`oc.sh allocator_agent start --page "[ap:P]"`', 'Starts the next Allocator-NNN on Opus 5.5 max; refused while another covers, unless `--successor-of` names it.', 'The Manager; the allocator at its handoff'],
               ['`oc.sh allocator_agent beat` · `stop`', 'Registers a wake · records a stand-down (it stops nothing).', 'The allocator'],
@@ -3520,7 +3529,7 @@ window.opcHelpContent = {
         items: [
           {group: 'Bookkeeping: it settles it', cat: 'ib-sort'},
           {
-            id: 'ib-s-done', cat: 'ib-sort', name: 'Settle it', cmd: 'oc.sh inbox_agent done N --note "…"',
+            id: 'ib-s-done', cat: 'ib-sort', name: 'Settle it', cmd: 'oc.sh inbox_agent done N --note-file F',
             in: 'An acknowledgement, a report that needs no reply, a progress note, a record-only report, a queue confirmation.',
             lives: 'Settled with a few words in its history. Nothing is sent; the primary never sees it.',
             back: '**The inbox**, by its job page.',
@@ -3530,14 +3539,14 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ib-s-reply', cat: 'ib-sort', name: 'Answer it from the record', small: true, cmd: 'oc.sh inbox_agent reply N --text "…"',
+            id: 'ib-s-reply', cat: 'ib-sort', name: 'Answer it from the record', small: true, cmd: 'oc.sh inbox_agent reply N --file F',
             in: 'A question it can answer without deciding anything: where a record is, or that the question is batched for the Manager.',
             lives: 'One message to the sender\'s own route, labelled as its own: `Inbox-NNN writes: …`. Kept rare: each one wakes a Conductor.',
             back: '**The inbox**; never a ruling.',
           },
           {group: 'A halt its bar clearly answers', cat: 'ib-sort'},
           {
-            id: 'ib-s-halt', cat: 'ib-sort', name: 'Rule on a clear halt', toc: 'A clear halt', cmd: 'oc.sh inbox_agent rule N --text "…"', tag: 'by its halt bar, under your standing permission',
+            id: 'ib-s-halt', cat: 'ib-sort', name: 'Rule on a clear halt', toc: 'A clear halt', cmd: 'oc.sh inbox_agent rule N --file F', tag: 'by its halt bar, under your standing permission',
             in: 'A program\'s HALT or question that its [[halt bar]] clearly answers.',
             lives: 'Its own ruling, best effort, sent as `Inbox-NNN rules, under [ap:9YT8P2]: …`: under your standing permission, never as the primary\'s words or yours. Anything in doubt is held for the batch.',
             back: '**The inbox**, by that bar; doubt means batch.',
@@ -4604,7 +4613,8 @@ window.opcHelpContent = {
           {group: 'One program, start to finish', sub: 'a quick program, the simplest case', cat: 'cd-quick'},
           {code: [
             '# 1 · you ask the Manager for a job; a fork (a copy of that conversation) writes it down and launches it',
-            'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route scouted --row CODE --authority "‹your words›" --purpose "…" [--queue-note "‹your words for the allocator›"]',
+            '# A holds Dan\'s words, P the Purpose, Q the note for the allocator: words go in files, never in the command\'s quotes',
+            'oc.sh quick --parent "‹session Dock›" --title "…" --job FILE --route scouted --row CODE --authority-file A --purpose-file P [--queue-note-file Q]',
             '# 2 · the script makes the program\'s root and its job note, then starts Conductor -001 with one fixed message',
             'You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at [ap:ROOT]; its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number 001. human_present: false.',
             '# 3 · the Conductor reads those three, then each Project Map\'s rules; it prepares the first prompt and starts one worker',
@@ -4740,7 +4750,7 @@ window.opcHelpContent = {
               '# 3 · the switch: one edit of the root note',
               'policy:        profile: quick   becomes   profile: minimal, unless the work needs more     (job, maps and authority carried over)',
               'quick_state:   becomes   quick_history:   with   state: promoted',
-              'oc.sh allocator_queue add "[ap:ROOT]"     # right after the switch: a full program\'s status-page entry (--note only for your words)',
+              'oc.sh allocator_queue add "[ap:ROOT]"     # right after the switch: a full program\'s status-page entry (--note-file for your words; --note for a short note)',
               '# 4 · the root is retitled:   ⚡ QUICK PROGRAM · ‹title›   becomes   PROGRAM · ‹title›',
               '# 5 · continue here if there is room for the full start-up reads; otherwise hand over to a successor, which starts under INIT',
             ],
@@ -4910,7 +4920,7 @@ window.opcHelpContent = {
             columns: ['', 'The Conductor seats its successor', 'The Manager starts a successor'],
             rows: [
               ['**When**', 'At its context target, or when you say "hand off".', 'A reason to continue and no live Conductor: a follow-up, a death, a failed handoff.'],
-              ['**The command**', '`oc_self_resume.sh "[ap:ROOT]"`', '`oc.sh launch "[ap:ROOT]" --resume --authority "…" --model … --variant …`'],
+              ['**The command**', '`oc_self_resume.sh "[ap:ROOT]"`', '`oc.sh launch "[ap:ROOT]" --resume --authority-file A --model … --variant …`'],
               ['**The start message**', 'The script\'s, for this root.', 'The same.'],
               ['**The model**', 'The outgoing Conductor\'s own, read from its row.', 'Chosen by the Manager: the launch has no default model.'],
               ['**Briefs and authority**', 'Carried forward from the outgoing row, and nothing more.', 'Whatever the Manager lists for the new row: the old Brief, a fresh one, both, or none.'],
@@ -4993,13 +5003,13 @@ window.opcHelpContent = {
             ],
             run: [
               '# a full program',
-              'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh --brief "[ap:BRIEF]"',
+              'oc.sh launch "[ap:ROOT]" --resume --authority-file A --model anthropic/claude-opus-5-5 --variant xhigh --brief "[ap:BRIEF]"',
               '# a quick program: the same command; the script sees that the root is quick and sends the quick start message',
-              'oc.sh launch "[ap:ROOT]" --resume --authority "‹your words›" --model anthropic/claude-opus-5-5 --variant xhigh',
-              '# either one may add [--queue-note "‹your words for the allocator›"] [--keep-hold]',
+              'oc.sh launch "[ap:ROOT]" --resume --authority-file A --model anthropic/claude-opus-5-5 --variant xhigh',
+              '# either one may add [--queue-note-file Q] (or --queue-note for a short note) [--keep-hold]',
             ],
             fields: [
-              ['The status page', 'The resume lifts a hold whose release is `resume`; `--keep-hold` keeps it through this resume. `--queue-note`, `--queue-class`, `--queue-care` and `--queue-hold` carry your words onto the program\'s entry; none is required.'],
+              ['The status page', 'The resume lifts a hold whose release is `resume`; `--keep-hold` keeps it through this resume. `--queue-note-file` (or `--queue-note`), `--queue-class`, `--queue-care-file` (or `--queue-care`) and `--queue-hold-file` (or `--queue-hold`) carry your words onto the program\'s entry; none is required.'],
               ['What the new one picks up', 'Whatever the last Conductor saved: its baton, or a quick program\'s `quick_state`. If the old one died before writing it, the new one rebuilds from the records (every worker start is a socket, every ruling a DECISION) and says so in its report.'],
               ['One at a time', 'The launch refuses while another Conductor of the program may still be running, on either backend.'],
               ['Where it is written', 'MANAGING PROGRAMS FROM HERE [ap:8Z49BK], its status table and its section on Briefs; the Program Interface [ap:O2QNOF] §6 and §6b; ⚡ QUICK PROGRAM [ap:XUWU84], *Later, from any session*. Code: `run` in `scripts/oc_launch.py`.'],
@@ -5158,7 +5168,7 @@ window.opcHelpContent = {
             fields: [
               ['Not a second job, not a promotion', 'A request you make of a program is a follow-up. A request you did not make of it is a new job, however close its subject.'],
               ['A sealed program', 'A [[seal|sealed]] program takes none until you reopen it: 🔓 Unseal in the App, or `oc.sh seal "[ap:ROOT]" --reopen`.'],
-              ['The status page', 'The steer may carry your words for the allocator in `--queue-note` (or `--queue-class`, `--queue-care`, `--queue-hold`), which adds or updates the program\'s entry. Delivered, the `follow-up [ap:F]:` line lifts a hold whose release is `resume`; `--keep-hold` keeps it.'],
+              ['The status page', 'The steer may carry your words for the allocator in `--queue-note-file` (or `--queue-note` for a short note; `--queue-class`, `--queue-care-file`, `--queue-hold-file`), which adds or updates the program\'s entry. Delivered, the `follow-up [ap:F]:` line lifts a hold whose release is `resume`; `--keep-hold` keeps it.'],
               ['Not the Follow-up of the Jobs tab', 'There, a follow-up is one more message to an idle agent (`oc.sh seat resume`). That is a tool a Conductor may use to run your request. {{jobs/follow-up|Follow-up}} · {{cd-next|The next worker}}'],
               ['Where it is written', '⚡ QUICK PROGRAM [ap:XUWU84], *Follow-ups: Dan\'s next request*.'],
             ],
@@ -5681,11 +5691,18 @@ window.opcHelpContent = {
               ['`oc.sh steer "[ap:ROOT]" --rules | --asks --file F`', 'A message into the Conductor\'s conversation.', 'The Manager'],
               ['`oc.sh steer --manager --asks --file F`', 'A question to the Manager on duty.', 'The Conductor; a worker'],
               ['`oc.sh ask "[ap:ROOT]" --max 540 --when-idle 300`', 'A worker\'s question to its Conductor, which waits for the answer.', 'A worker'],
-              ['`oc.sh card "[ap:ROOT]" --result "…"`', 'Writes the Result and Owed on the program\'s 📇 Card, at a done or halted stop.', 'The Conductor'],
-              ['`oc.sh card "[ap:ROOT]" --progress "…"`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). A finished line reads `100% · done — ‹the Conductor\'s one-sentence account of the outcome›`; with no explicit Progress, a done Result supplies its opening sentence, shortened, as a best-effort fallback. Older finished cards get that fallback on read, including a bare `100% · done`; halted leaves the estimate alone. Running and Recently finished show it under the program\'s name: a small bar and the number when it starts with a percentage, then the words, ellipsized; hover for the whole line.', 'The Conductor'],
+              ['`oc.sh card "[ap:ROOT]" --result-file F`', 'Writes the Result and Owed on the program\'s 📇 Card, at a done or halted stop.', 'The Conductor'],
+              ['`oc.sh card "[ap:ROOT]" --progress-file F`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). A finished line reads `100% · done — ‹the Conductor\'s one-sentence account of the outcome›`; with no explicit Progress, a done Result supplies its opening sentence, shortened, as a best-effort fallback. Older finished cards get that fallback on read, including a bare `100% · done`; halted leaves the estimate alone. Running and Recently finished show it under the program\'s name: a small bar and the number when it starts with a percentage, then the words, ellipsized; hover for the whole line.', 'The Conductor'],
               ['`context_status`', 'How full the caller is, and its own target. A tool, not a command.', 'Every agent'],
             ],
           }},
+          {note: '**Words never go inside a command\'s quotes.** Anything longer than a short phrase, or carrying $, a backtick or a quote, goes in by file: `--purpose-file F`, or `--purpose-file -` with a quoted heredoc (`<<\'EOF\'` … `EOF`). Short uncomplicated one-line argv values remain allowed. Every free-text flag has a `-file` twin: the file is read whole, `-` reads stdin, and the same limits and `none` sentinels apply (`--owed-file` is repeatable, one file per item). One stdin source per command: a second prose input uses its own file.'},
+          {code: [
+            '# A holds Dan\'s words, written first; the Purpose comes on stdin, so it is the one stdin source',
+            'oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --authority-file A --purpose-file - <<\'EOF\'',
+            'Dan, Manager-Session-342, 2026-12-03 — "Why did the big seat cost $0.19 a call? Run oc.sh usage, and don\'t lose his words."',
+            'EOF',
+          ]},
           {group: 'Where each number lives', sub: 'this Help names the owner; it is never the owner', cat: 'cd-record'},
           {table: {
             columns: ['The number or default', 'Its owner'],
@@ -6837,12 +6854,12 @@ window.opcHelpContent = {
           {note: '**The commands, and the daemon\'s own verbs.** Naming a command here is not a go-ahead to run it: all but the listings change a mark or the daemon\'s record.'},
           {list: [
             ['`oc.sh freeze "[ap:X]" … --basis CODE`', 'Freezes finished pages. The basis code says why: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once` or `backfill`. `--basis-ref` names the record the freeze rests on.'],
-            ['`oc.sh unfreeze "[ap:X]" … --reason "…"`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
-            ['`oc.sh pin "[ap:X]" … --reason "…"` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
-            ['`oc.sh card "[ap:PROG]" --result "…" --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
+            ['`oc.sh unfreeze "[ap:X]" … --reason-file F`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
+            ['`oc.sh pin "[ap:X]" … --reason-file F` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
+            ['`oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
             ['`oc.sh frozen "[ap:PROG]" [--json]`', 'A listing: the program\'s frozen pages, the complete work days each has waited, its pins, its release, and the journal lines counted and left out.'],
             ['`oc.sh freeze_sweep "[ap:PROG]" [--apply]`', 'A listing: what the records show finished, and what holds each page. `--apply` freezes the pages nothing holds.'],
-            ['`oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
+            ['`oc.sh release "[ap:PROG]" --by Dan --reason-file F [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
             ['The daemon\'s verbs, for agents', '`node.freeze`, `node.unfreeze`, `node.pin`, `node.unpin`, `node.freeze.reaffirm`, `node.freeze.release` and `node.freeze.release_revoked` change a mark or the record. `node.freeze.status` and `node.activity` only read. `node.freeze.verify` reads, and records a page it finds changed as contested.'],
           ]},
           {group: 'The wait', sub: 'work days, a release, a seal', cat: 'ab-archive'},
@@ -6876,7 +6893,7 @@ window.opcHelpContent = {
             ],
           },
           {
-            id: 'ab-y-release', cat: 'ab-yours', name: 'A release, a seal, or waiting', toc: 'Release, seal or wait', cmd: 'oc.sh release "[ap:PROG]" --by Dan --reason "…"',
+            id: 'ab-y-release', cat: 'ab-yours', name: 'A release, a seal, or waiting', toc: 'Release, seal or wait', cmd: 'oc.sh release "[ap:PROG]" --by Dan --reason-file F',
             in: 'For a full program that is not running, you choose one of three. **Wait:** everything stays. **Release:** its frozen pages may leave. **Seal:** the whole program leaves. At the daily archive, a quick program is not cut: Release moves no pages there; Keep is what stops its automatic seal. A manual archive cut can still use a quick program\'s release.',
             lives: 'A [[release]] records your word for one program. Two calendar days later, each page frozen before it may be cut, if it is still frozen, unchanged, uncontested, unpinned and free of live work. A release moves nothing by itself: a cut still has to run.',
             back: '**You**, or the Manager on your standing word. Never a sweep, a timer or a Conductor.',
@@ -7180,8 +7197,8 @@ window.opcHelpContent = {
               ['`oc.sh archive_schedule --install`', 'Enables and starts the daily archive\'s timer.', 'Yes: it switches the daily archive on. Only on Dan\'s word, or in the commissioning he has authorized'],
               ['`oc.sh archive_daily` · `oc.sh archive_cut "[ap:PROG]"`', 'A preview of what the daily run, or one cut, would do.', 'It writes no page, but it is not write-free: a frozen page found changed is marked contested. `--apply` moves, exports and deletes; `archive_daily --sweep-apply` also freezes'],
               ['`oc.sh frozen "[ap:PROG]"` · `oc.sh freeze_sweep "[ap:PROG]"`', 'What is frozen and how long it has waited; what the records show finished, and what holds it.', 'No. `freeze_sweep --apply` freezes'],
-              ['`oc.sh freeze` · `unfreeze` · `pin` · `unpin`', 'Set or clear the two marks, each with its reason.', 'Yes: the mark on the page, and the daemon\'s record of it'],
-              ['`oc.sh release "[ap:PROG]" --by … --reason …`', 'Records your word that a stopped program\'s frozen pages may leave after the grace.', 'Yes: one line in the daemon\'s record. It moves nothing'],
+              ['`oc.sh freeze` · `unfreeze` · `pin` · `unpin`', 'Set or clear the two marks, each with its reason (`--reason-file F`, or `--reason` for a short one).', 'Yes: the mark on the page, and the daemon\'s record of it'],
+              ['`oc.sh release "[ap:PROG]" --by … --reason-file F`', 'Records your word that a stopped program\'s frozen pages may leave after the grace.', 'Yes: one line in the daemon\'s record. It moves nothing'],
               ['`oc.sh records_check "[ap:PROG]"`', 'Every record of a program that does not parse, with its exact repair.', 'No'],
               ['`oc.sh carry_forward --from … --to …`', 'The plan for archiving a block of old Manager Sessions.', 'No: a dry run without `--apply`, and it contests nothing'],
             ],

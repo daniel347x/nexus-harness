@@ -43,6 +43,20 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   timer (`--status`). Why and how: `docs/server-lifecycle.md` § Background shells across reloads and restarts.
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
+- **Words never go inside a command's quotes:** anything longer than a short phrase, or carrying `$`, a backtick or a
+  quote, goes in by file or a quoted heredoc. Short uncomplicated one-line argv values remain allowed. Every free-text
+  flag has a `-file` twin (`--purpose`/`--purpose-file`, `--reason`/`--reason-file`, `--note`/`--note-file`, …): the file is
+  read whole as UTF-8, `-` reads stdin, and the same limits and `none` sentinels apply. `--owed-file` is repeatable, one
+  file per item (never lines split from one file). One stdin source per command: a second prose input uses its own file.
+  Existing file-only inputs keep their names (`oc.sh ask --file`, `oc.sh steer --file`, `oc.sh inbox_agent reply|rule --file`,
+  `oc.sh seal --account`, `oc.sh html --brief-file`, `oc.sh claude --prompt-file`, `oc.sh view --hint-file`).
+
+  ```bash
+  # A holds Dan's words, written first; the Purpose comes on stdin, so it is the one stdin source
+  oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --authority-file A --purpose-file - <<'EOF'
+  Dan, Manager-Session-342, 2026-12-03 — "Why did the big seat cost $0.19 a call? Run `oc.sh usage`, and don't lose his words."
+  EOF
+  ```
 - **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
   `~/.config/opencode-companion/chatgpt-accounts.json`, waits for observed running/default/probe Location catalogs
   and requires one exact Sol Fast `OK`. Failure restores and verifies the previous login, exiting nonzero.
@@ -260,9 +274,9 @@ to the workers it starts), `quick --fork-self` with or without `--forklift`, and
 
 ## The line a seat serves (`--line`)
 
-Every start with a socket stamps the line its work is on (the legs of one piece of work, in sequence): `--line "‹words›"`
-on `oc_seat quick | dispatch | fork --base` and `resume`, else the line its socket's title names at that moment (the
-words before `· Leg N`), else none. It is written with the session's other relationships through one vocabulary,
+Every start with a socket stamps the line its work is on (the legs of one piece of work, in sequence): `--line-file F`
+(or `--line` for a short line) on `oc_seat quick | dispatch | fork --base` and `resume`, else the line its socket's title
+names at that moment (the words before `· Leg N`), else none. It is written with the session's other relationships through one vocabulary,
 `scripts/engine/meta/vocab.py` (OpenCode metadata and Claude labels alike), and on the first message's send stamp; a
 follow-up's send stamp names its own socket's line. Meta answers a session's line from the stamp first, then its socket's
 title (`oc.sh meta session ‹id›`). A Manager's fork, a Conductor and its forks have no socket and stamp no line.
@@ -361,7 +375,7 @@ predecessor after binding its successor. `oc.sh seal` closes every remaining row
 seal lands. Other Conductor stops use `oc.sh registry close "[ap:ROOT]" --number N`
 (`--report "[ap:REPORT]"` also links the report). A same-session reattach uses
 `registry activate "[ap:ROOT]" --number N`; it allocates no new number.
-Manual startup uses `registry register "[ap:ROOT]" --authority "…" [--session-id SID]`
+Manual startup uses `registry register "[ap:ROOT]" --authority-file A [--session-id SID]`
 with known `--model` and `--variant`; an unknown identity stays unknown, not a reservation.
 `registry read "[ap:ROOT]" --number N` returns one session; `--live` reads only root rows.
 `registry compact "[ap:ROOT]"` migrates already-closed rows; run it only when its Conductor
@@ -437,8 +451,8 @@ Conductor's handoff final to 700 + 900 (`FINAL_CROP`), and up to eight busy sess
 boomed three ways: `-v` adds the standing account (written by a model, cached), a question goes to tool mode, and
 `-v --no-summary` is neither, the raw recent record, free and instant.
 
-**Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find -` reads the question
-from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
+**Finding a program: `oc.sh view --find "QUESTION"`** (`scripts/oc_view_find.py`; `--find-file F` reads the question
+from a file, and `--find-file -` or `--find -` from stdin) returns zero, one or a few programs, full or quick, each a NOW-like row with why it matches and the
 commands to look closer (`view -v`, `card --show`, and `ask` while its conversations are live), or a fork's result
 page (*Manager forks and forklifts*, *Finding it later*). Quick seats and helpers outside a program never appear. A
 deterministic index, one line per program, newest first, is
@@ -457,8 +471,8 @@ after seven days.
 
 **One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
 question): the latest stored account plus live context. A look checks its records for eligible changes; nothing
-rebuilds on a schedule. `--hint "What changed, and what should I try?"` asks one
-named program a question, and every question is a tool question (*Tool mode*, below: agents with tools dig,
+rebuilds on a schedule. `--hint-file F` asks one
+named program a question (`--hint "…"` for a short one), and every question is a tool question (*Tool mode*, below: agents with tools dig,
 about 15 minutes), with its own cached answer (one per program × question) built from the program's records,
 never on the standing account or another answer; a question with no program named, or several, refuses (*a
 question goes to one program: name it; with no question, -v shows every program's standing account*). The answer
@@ -949,10 +963,10 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›" --trigger stop|wave|discretion|request
+bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request
                              [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
-bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"] [--human "[ap:…]" …] [--also "[ap:…]" …]
+bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
 ```
 
 An HTML report is one Anchor Point with one folder and one address; `oc.sh html` is its one door. `open` finds the
@@ -974,8 +988,8 @@ that can still be written, and checks the address, `https://workstation1.tailnet
 `scripts/phone_links_server.py`. Run again, it repeats nothing already done. Exit 0 done (warnings included), 1
 refused or a failed check, 2 bad use.
 
-A done stop names its report: `oc.sh card "[ap:ROOT]" --result "…" --report "[ap:‹ID›]"`, or says why there is
-none, `--no-report "‹why›"`; while `program_cards.DONE_NEEDS_REPORT` is on, a done Result with neither is refused and
+A done stop names its report: `oc.sh card "[ap:ROOT]" --result-file F --report "[ap:‹ID›]"`, or says why there is
+none, `--no-report-file W`; while `program_cards.DONE_NEEDS_REPORT` is on, a done Result with neither is refused and
 nothing is written ([program cards](program-cards.md)). When a report is started and how its writer works: the
 Toolkit's guidance [ap:GHP6FU] §0 and the writer's clause [ap:JMH50D]; the folder and the commit:
 [nexus-data](nexus-data.md). Script-only activation: no restart.
@@ -1053,7 +1067,7 @@ block (`- engaged|resumed|created|declined [ap:ROOT] · ‹phrase› · …`, or
 standalone `For the human →` placeholder, the rest, and last a `RING:` line when the launch doctrine asks for one. The
 command writes the human child, appends the linked report below the stub, renames a `🍴 Result` page `🚜 Forklift`
 once the fork launched, and prints the final message to end with.
-**Finding it later.** `oc.sh view --find "…"` indexes every result page, live or archived (title, Manager session,
+**Finding it later.** `oc.sh view --find-file F` indexes every result page, live or archived (title, Manager session,
 dates, ROUTE, `Programs:` lines, its human account's first lines) and may answer with one; `oc.sh view "[ap:R]"` shows
 the fork's record (its id, human child, programs and last words; a question there points to `oc.sh ask ‹fork id›`);
 `oc.sh human "[ap:R]"` prints its human child.
@@ -1219,9 +1233,9 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   minutes for its disposition, when a due batch is not out 10 minutes after its time, or when its session is gone;
   then every message goes straight to the current primary. While it covers, a primary's own messages
   to programs say `reply with oc.sh steer --manager`, so replies are batched too.
-- **Dispositions** (the inbox's own verbs): `done N` settles bookkeeping, `reply N` answers it on the sender's own
-  route as `Inbox-NNN writes:`, `hold N --text … [--recommends …] [--urgent]` puts it in the next batch or sends it at
-  once, as the delivery table says, and `rule N --text …` is its own ruling on a halt the halt bar clearly answers,
+- **Dispositions** (the inbox's own verbs): `done N --note-file F` settles bookkeeping, `reply N --file F` answers it on the sender's own
+  route as `Inbox-NNN writes:`, `hold N --text-file F [--recommends-file R] [--urgent]` puts it in the next batch or sends it at
+  once, as the delivery table says, and `rule N --file F` is its own ruling on a halt the halt bar clearly answers,
   `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission; logged `ruled`). Any other `--rules` from it is
   refused. **`hold`'s class:** a class recorded where the item entered (a ring, a notice) decides, whatever `--urgent`
   says; otherwise a held message of a program Dan waits on or a critical one goes at once, and so does `--urgent` (free
@@ -1285,7 +1299,7 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   `queue` lists the open items.
 - **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
   bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
-  covers, and each finding into the batch with `finding KEY --text … [--program "[ap:P]"] [--urgent] [--again |
+  covers, and each finding into the batch with `finding KEY --text-file F [--program "[ap:P]"] [--urgent] [--again |
   --known]`: a new item (sender `Inbox-NNN check-in`) held once per KEY, its successor included. A quiet check sends
   nothing. Its job: [ap:Z08PJ3] *The hourly check-in*.
 
@@ -1408,9 +1422,9 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   never read to decide anything; backed up as group L ([backup](backup.md)).
 - `oc.sh switchboard` (`scripts/oc_switchboard.py`): `watch --session S [--program P] [--owner ADDR] [--with S2 …
   --all]` (wake the owner when the session ends; a row that outlives its waiter) · `commit --program P --after S
-  --start "[ap:SOCKET]" --agent A [--command quick|dispatch]` · `confirm N` · `cancel N --why "…"` · `resume N
-  --ruling "[ap:DECISION]"` · `status [--program P] [--since 2h] [--mirror] [--json]` · `off --why "…" [--program P]` ·
-  `on --why "…" [--program P]`. Exit 0 done · 1 refused (nothing changed).
+  --start "[ap:SOCKET]" --agent A [--command quick|dispatch]` · `confirm N` · `cancel N --why-file W` · `resume N
+  --ruling "[ap:DECISION]"` · `status [--program P] [--since 2h] [--mirror] [--json]` · `off --why-file W [--program P]` ·
+  `on --why-file W [--program P]`. Exit 0 done · 1 refused (nothing changed).
 - **Stage 1, every program:** a background wait (`oc_seat.sh wait`) is mirrored as a watch row, and the Switchboard
   records what it would have done, starting and waking nothing (`status --mirror`). Every Conductor start's watch for
   the Manager on duty, and the alert when a program's Conductor is gone, run in every stage.
@@ -1429,11 +1443,11 @@ records: watches, commitments, the death and hang signals, and the rules in `con
 MasterSpec [ap:NMAS6N] §4–§5, §7.1, §8. A page marked `#frozen` (its whole subtree) is finished: the Workflowy daemon refuses every write to it (`frozen_target`, nothing written) while it stays in place, readable, with its handle. A pinned page (`#pinned`) will still be written and cannot be frozen. The daemon keeps a register of freezes and a journal of writes under the archive folder's `state\`; the archive cut moves only frozen pages that waited out the window. A page with neither mark is live: writable, and never moved by the cut. On a frozen page the daemon still allows other trailing tags, completing and uncompleting, and a move of the frozen root as a whole; `#frozen` and `#pinned` themselves change only through the freeze and pin verbs, never through a tag verb or a rename. A `#frozen` typed or deleted by hand is adopted at the daemon's next cache refresh. A refused write, or a change made outside the daemon, makes the root **contested**: the cut never moves it until it is unfrozen or reaffirmed (`node.freeze.reaffirm`, which has no companion command). These commands share `scripts/oc_freeze.py`; each prints what the daemon answered. A daemon without these verbs makes each command say so and change nothing. The daemon's own verbs are `node.freeze`, `unfreeze`, `pin`, `unpin`, `freeze.status`, `freeze.verify`, `freeze.reaffirm`, `freeze.release`, `freeze.release_revoked` and `activity`: `freeze.status` and `activity` only read, and `freeze.verify` records a root it finds changed as contested.
 
 - `oc.sh freeze "[ap:X]" … --basis CODE [--basis-ref "[ap:R]"] [--by WHO]` freezes pages. Basis codes: `accepted_final`, `behind_prefix`, `accepted`, `locked_lineage`, `write_once`, `backfill`. It refuses, before calling the daemon, a program's `📁 Working notes` or `📚 Doctrine pointers` container (a direct child of the root): freeze the finished pages inside it. The daemon refuses a `#prog-root` node, a Cartographer-mapped node and a subtree holding a pinned page.
-- `oc.sh unfreeze "[ap:X]" … --reason "…"` reopens pages whose work continues (only pages you own and still work). A node that is only inside a frozen page is refused, naming the root to unfreeze.
-- `oc.sh pin | unpin "[ap:X]" … --reason "…"` marks or clears pages that live long.
+- `oc.sh unfreeze "[ap:X]" … --reason-file F` reopens pages whose work continues (only pages you own and still work). A node that is only inside a frozen page is refused, naming the root to unfreeze.
+- `oc.sh pin | unpin "[ap:X]" … --reason-file F` marks or clears pages that live long.
 - `oc.sh frozen "[ap:PROG]" [--json]` lists the program's frozen roots (registered or only marked, contested or not) with the complete work days each has waited of W, its pins and release, and the work-day evidence.
-- `oc.sh release "[ap:PROG]" --by Dan --reason "…" [--revoke] [--via app:desktop|app:phone] [--json]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and clear of every live or unclear session's socket (none at, inside or above it), and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes. The App offers Release beside Seal in Programs and Running ⋯ menus and selection Actions; it uses the same seal queue, records `Dan via app:desktop|app:phone` with reason `pressed Release in the Manager App`, and uses its retained successful queue receipt for Revoke release (Undo, not a fresh release-status check). `--json` uses the seal script's final `{ok, message, refusal:{class}}` contract, including a refusal when the daemon lacks the verbs; the transcript goes to stderr. Releases made elsewhere, or whose queue receipts have aged out, can still be revoked through the CLI.
-- `oc.sh card "[ap:PROG]" --result "…" --halted --pin "[ap:HALT]" --pin "[ap:…]"` is the one act at a halt (§8.2): it pins the halt record, its page for the human and every page the program writes when it resumes.
+- `oc.sh release "[ap:PROG]" --by Dan --reason-file F [--revoke] [--via app:desktop|app:phone] [--json]`: Dan's word only (or the Manager's on his standing word), never a sweep, timer or Conductor. It records the word and moves nothing: roots frozen before it become ripe once the grace has passed, each only if still frozen, uncontested, verified equal, unpinned and clear of every live or unclear session's socket (none at, inside or above it), and only when a cut runs. A work write in the program ends it. A seal is a different act: it archives the whole program at the next archive run, and discharges nothing its card still owes. The App offers Release beside Seal in Programs and Running ⋯ menus and selection Actions; it uses the same seal queue, records `Dan via app:desktop|app:phone` with reason `pressed Release in the Manager App`, and uses its retained successful queue receipt for Revoke release (Undo, not a fresh release-status check). `--json` uses the seal script's final `{ok, message, refusal:{class}}` contract, including a refusal when the daemon lacks the verbs; the transcript goes to stderr. Releases made elsewhere, or whose queue receipts have aged out, can still be revoked through the CLI.
+- `oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:HALT]" --pin "[ap:…]"` is the one act at a halt (§8.2): it pins the halt record, its page for the human and every page the program writes when it resumes.
 - `oc.sh registry state "[ap:PROG]" [--target "[ap:S]"] [--apply]` writes the root's `program_interface.state` pointer to its one ConductorState (§9.2; dry run by default). It refuses unless the target is the direct root child titled `⚙️ ConductorState ·`, and when two children carry that title; it changes nothing else in the root note. `oc.sh launch` writes it too. Every ConductorState reader takes the pointer, else the one root child titled `⚙️ ConductorState ·`; a pointer that does not resolve, two titled children or a state that does not parse is an error, never a read of another page. `oc.sh records_check` prints the pointer and whether it resolves.
 - `oc.sh freeze_sweep "[ap:PROG]" [--apply] [--json]` (§7.3) freezes what the program's own records already show as finished, by five rules: S1 an accepted FINAL's scope; S2 `prog-steer`/`prog-closed` records, finished Navigator accounts and Conductor Reports, one work day old; S3 a page ending in a real Result, not titled as unfinished, and S4 a completed decision, settled verdict or handoff anywhere beneath the root, each untouched for W work days; S5 any other page directly inside a Working-notes placement, untouched for five complete work days. *What the sweep reads*, below, has each rule's shapes and limits. Dry run by default: every match with the gate that holds it (already frozen, control record, pin, live socket, no work day, the rule's window) and the live-session list (each session of the program, its recorded socket and why it is live: turn running, input unanswered, background work pending, or unclear). `--apply` freezes only ungated matches, the outermost one where matches nest, basis `sweep_S1` … `sweep_S5`.
 - Records the scripts write are frozen once complete (basis `write_once`): a steer `oc.sh steer --record` writes, and a 💬 Q&A once its answer is in (never while it waits).
@@ -1882,16 +1896,18 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 ## The allocator overlay
 
 `oc.sh allocator_queue` is the one writer of Dan's YAML status page [ap:153CP4]:
-`show [PROGRAM] [--json]`, `add PROGRAM`, `set PROGRAM`, `hold PROGRAM --why "…" [--release "…"]`,
-`lift PROGRAM [--why "…"]`, `remove PROGRAM`, `move PROGRAM --before PROGRAM2` (or `--after`),
-`spike add --for PROGRAM… --from "UTC time" --pace 0.3 --release-by "UTC time" --why "…"`,
+`show [PROGRAM] [--json]`, `add PROGRAM`, `set PROGRAM`, `hold PROGRAM --why-file W [--release "…"]`,
+`lift PROGRAM [--why-file W]`, `remove PROGRAM`, `move PROGRAM --before PROGRAM2` (or `--after`),
+`spike add --for PROGRAM… --from "UTC time" --pace 0.3 --release-by "UTC time" --why-file W`,
 `spike remove N` (the one-based number from `show`), and read-only `check`.
-`add` and `set` accept `--words`, `--class`, `--care`, `--note`, `--release` and `--unlined true|false`.
+`add` and `set` accept `--words`/`--words-file`, `--class`, `--care`/`--care-file`, `--note`/`--note-file`,
+`--release` and `--unlined true|false`.
 Use `--page HANDLE` before the verb to work on a scratch copy; `normalize` converts old boolean hold comments once.
 The writer preserves other entries and unknown fields, prints before and after, and retries a changed entry once.
 
-Full launches ensure an entry. Quick launches write one only with an optional `--queue-class`, `--queue-care`,
-`--queue-note` or `--queue-hold`; these same flags on `launch` and `steer` carry later words.
+Full launches ensure an entry. Quick launches write one only with an optional `--queue-class`, `--queue-care-file`,
+`--queue-note-file` or `--queue-hold-file` (`--queue-care`, `--queue-note` and `--queue-hold` remain for short words);
+these same flags on `launch` and `steer` carry later words.
 A quick card's transition to done queues removal without delaying the card; a full done entry is dormant until seal.
 Every seal route removes its entry, including the App and daily quick seal. Archiving's disabled timer stays disabled.
 Resumes lift `release: resume` unless `--keep-hold` is passed to `launch`, `steer` or `seal --reopen`.

@@ -83,7 +83,7 @@ loaded this module before Reports existed) reads the block as the last lines of 
 text, which is harmless: that is why the part sits between Result and Owed.
 
 Seal is the program's typed request that the Manager seal it (R8 of [ap:R8L9XH]), written by
-`oc.sh card --seal-request "‹why›"` (one line under the shared limits; `none` withdraws it) and
+`oc.sh card --seal-request-file W` (one line under the shared limits; `none` withdraws it) and
 never as an Owed line: Owed keeps the program's enduring obligations, and no code reads a seal
 request out of Owed prose. A seal fulfils the request by derivation (Program Core's
 `engine.meta.rules.lifecycle`: sealed now, or a seal recorded at or after the request), so nothing
@@ -345,14 +345,18 @@ seals. The popup reads on the existing sidebar's ten-second cycle.
 ## Locked CLI (implemented by piece B)
 
 ```text
-oc.sh card "[ap:ROOT]" [--progress T] [--seal-request WHY|none] [--purpose T | --result T [--report "[ap:ID]" | --no-report WHY] [--owed T…|none] [--done|--halted|--running]] [--show] [--json]
+oc.sh card "[ap:ROOT]" [--progress T|--progress-file F] [--seal-request WHY|none|--seal-request-file W] [--purpose T|--purpose-file F | --result T|--result-file F [--report "[ap:ID]" | --no-report WHY|--no-report-file W] [--owed T…|none|--owed-file O…] [--done|--halted|--running]] [--show] [--json]
 oc.sh starred [--clear [CORE…]] [--keep CORE… | --unkeep CORE…] [--sync] [--json]
 ```
 
-Births require inline `--purpose` before any write; optional `--owed` seeds the
+Births require `--purpose` or `--purpose-file` before any write; optional `--owed` seeds the
 same card. The Manager may update Owed on Dan's word through this same door.
-`--owed` is repeatable. `--by T` sets the writer stamp (otherwise the caller's
-session environment, or `oc.sh card`); `--why T` names a Purpose revision's reason
+`--owed` is repeatable, and `--owed-file` is its file twin (repeatable, one file per item). Every
+prose flag also takes a `--X-file PATH` twin (`-` reads stdin): `--purpose-file`, `--result-file`,
+`--progress-file`, `--owed-file`, `--seal-request-file`, `--no-report-file` and `--why-file`; the file
+is read whole and goes through the same collapse, limits and `none` sentinels as inline text.
+`--by T` sets the writer stamp (otherwise the caller's
+session environment, or `oc.sh card`); `--why T`/`--why-file F` names a Purpose revision's reason
 (default `revised`). Without a supplied part, the command opens/heals the card;
 `--show` prints it after a write and `--json` prints the shared projection.
 Quick Result state is inferred (`done|halted` only). Full Result uses
@@ -361,9 +365,9 @@ yet a stop. `--progress` writes the Conductor's one-line rough estimate, alone
 or beside another part, and reports an unchanged line without rewriting it.
 A done Result supplies the opening-sentence fallback itself unless that call
 includes `--progress`; an authored `100% · done — ‹one sentence›` wins.
-`--seal-request "‹why›"` writes the Seal part, the program's typed request that the Manager
+`--seal-request-file W` writes the Seal part, the program's typed request that the Manager
 seal it, alone or beside another part (`none` withdraws it); it is never an Owed line.
-`--report "[ap:ID]"` or `--no-report "‹why›"` (one of them, only with `--result`) ends the
+`--report "[ap:ID]"` or `--no-report-file W` (one of them, only with `--result`) ends the
 Result with its HTML report's line; with the done rule on, a done Result with neither is
 refused (exit 1, nothing written) with the teaching message.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.

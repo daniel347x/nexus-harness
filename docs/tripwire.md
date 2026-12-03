@@ -57,7 +57,7 @@ oc.sh tripwire resume                   after a halt: continue what it froze (re
 oc.sh tripwire resume --kill-culprits   SIGKILL each named deleter's tool tree first, then continue the rest
 oc.sh tripwire resume --force           continue everything, culprit included (you judged it harmless)
 oc.sh tripwire place                    put back every missing sentinel whose folder exists, on both sides
-oc.sh tripwire trip --reason "…"        a hand trip: the panic button (also the Windows watcher's door: --path, --source)
+oc.sh tripwire trip --reason-file F       a hand trip: the panic button (also the Windows watcher's door: --path, --source)
 oc.sh tripwire drill [--popup]          the drill on test sentinels and a dummy process tree; nothing real is touched
 oc.sh tripwire install [--mode M]       install or refresh both sides (default mode halt); --dest DIR writes the WSL files under DIR only
 ```

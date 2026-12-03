@@ -290,14 +290,17 @@ docstring carries the same text.
 
 ```
 oc.sh seal ‹program› [--via manager|app:phone|app:desktop] [--outcome completed|stopped|auto]
-                     [--authority TEXT] [--evidence H …] [--account FILE] [--session NNN] [--board H]
+                     [--authority TEXT|--authority-file A] [--evidence H …] [--account FILE] [--session NNN] [--board H]
                      [--clear-star] [--no-archive] [--json] [--dry-run]
-oc.sh seal ‹program› --reopen [--via …] [--authority TEXT] [--session NNN] [--json]
-oc.sh seal ‹program› --root-missing --authority TEXT [--outcome …] [--json]      (Manager only)
+oc.sh seal ‹program› --reopen [--via …] [--authority TEXT|--authority-file A] [--session NNN] [--json]
+oc.sh seal ‹program› --root-missing --authority-file A [--outcome …] [--json]      (Manager only)
 oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]              (read-only)
 ```
 
-- **`--via`**: `manager` (default) needs `--authority` and keeps the
+`--authority-file A` reads the words whole from a file (`-` is stdin), as `--account FILE` already
+does for the account.
+
+- **`--via`**: `manager` (default) needs `--authority` (or `--authority-file`) and keeps the
   Manager-session stamp check. `app:phone` / `app:desktop` is Dan's own press:
   actor *Dan via the Manager App*, no session stamp (`.oc_config.json` is never
   read or written), the account composed automatically, the outcome rule

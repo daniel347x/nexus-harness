@@ -28,7 +28,8 @@ space; it is never called automatically for the hosted space or padded into it.
 Its microbatches bound padded token work, not just the sum of unpadded lengths.
 
 When looking for what Dan said or decided before (a quotation, an old session,
-or “I already told you”), also run `oc.sh mem search "…" --history`. That removes
+or “I already told you”), also run `oc.sh mem search "…" --history` (a long question, or one carrying `$`, a backtick or a
+quote, goes in by file: `--question-file F`, or `--question-file -` with a quoted heredoc). That removes
 recency weighting so old words are not discounted. For what he wants now, keep
 recency. This is guidance for choosing a search, not a change to search defaults.
 

@@ -375,8 +375,8 @@
     check('inbox: one disposition per message within 20 minutes: settle (nothing sent), answer from the record (its own label), rule on a clear halt by its halt bar, hold with the sender\'s recommendation (the default), or at once for exactly what the delivery table sends at once (a program you wait on or a critical one: its finish, HALT, question, death or error stop; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check), each by its route, nothing else; unsure means hold; what it never does',
       has(isec('ib-sorts').lead.join(' '),/one \[\[disposition\]\] within 20 minutes/,/decides only what its \[\[halt bar\]\] clearly answers/,/holds everything in doubt for the primary/,/Holding is the default/)&&
       entriesOf(isec('ib-sorts')).map(e=>e.id).join(' ')==='ib-s-done ib-s-reply ib-s-halt ib-s-hold ib-s-urgent'&&
-      icmd('ib-s-done')==='oc.sh inbox_agent done N --note "…"'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
-      icmd('ib-s-halt')==='oc.sh inbox_agent rule N --text "…"'&&
+      icmd('ib-s-done')==='oc.sh inbox_agent done N --note-file F'&&/Nothing is sent/.test(ient('ib-s-done'))&&/Inbox-NNN writes:/.test(ient('ib-s-reply'))&&
+      icmd('ib-s-halt')==='oc.sh inbox_agent rule N --file F'&&
       icmd('ib-s-hold')==='oc.sh inbox_agent hold N --text-file F --recommends-file R'&&icmd('ib-s-urgent')==='oc.sh inbox_agent hold N --urgent --text-file F'&&
       has(ient('ib-s-urgent'),/A finish, HALT, question, death or error stop \(a turn that ended on an error\) of a program you are waiting on \(the Manager's mark, `oc\.sh standing wait-on`\)/,/class: critical/,
         /addressed to you \(it opens `MESSAGE FOR DAN` or `For Dan`\)/,/`RTM question · halt`/,/money warnings \(paid overage possible, a banked click needed, spend near a limit you set\)/,
@@ -571,7 +571,7 @@
     check('conductors: it continues in two built-in ways, side by side (the Conductor seats its successor; the Manager starts one: the same start message, the model and Briefs chosen, nothing copied by default); the baton; a quick program\'s state and successor; a Conductor that died left nothing; and the one open point marked Not settled, stating the page\'s rule without choosing',
       has(cdSec('cd-continue').lead.join(' '),/both are built in/,/What differs is what the new Conductor has to pick up/)&&
       (()=>{const t=cdTables('cd-continue')[0];return !!t&&t.columns.join('|')==='|The Conductor seats its successor|The Manager starts a successor'&&t.rows.length===7&&
-        /^`oc_self_resume\.sh "\[ap:ROOT\]"`$/.test(t.rows[1][1])&&/--resume --authority/.test(t.rows[1][2])&&t.rows[2][2]==='The same.';})()&&
+        /^`oc_self_resume\.sh "\[ap:ROOT\]"`$/.test(t.rows[1][1])&&/--resume --authority-file/.test(t.rows[1][2])&&t.rows[2][2]==='The same.';})()&&
       entriesOf(cdSec('cd-continue')).map(e=>e.id).join(' ')==='cd-c-self cd-c-baton cd-c-manager cd-c-quick cd-c-fork'&&
       has(cdEnt('cd-c-self'),/oc_self_resume\.sh/,/authority and Briefs, and nothing more/,/lifts no halt/,/does not prove that nothing was launched/)&&
       has(cdEnt('cd-c-baton'),/handoff:/,/chat_only_notes/,/resume_sentence/,/reads this block first/)&&

@@ -23,7 +23,7 @@ bash scripts/oc.sh relay start --series "[ap:SERIES]" --program "[ap:PROG]" \
     [--lump first | --lump-with "[ap:PREVIOUS]"] [--overlap] | --round) \
   [--piece-check-ruling "[ap:DECISION]" --piece-check-agent checker-one,checker-two] \
   [--records legacy|compact] \
-  [--worktree PATH] [--scratch PATH] [--then "The next action"] \
+  [--worktree PATH] [--scratch PATH] [--then "The next action"|--then-file F] \
   [--stall-minutes 20] [--unknown-minutes 30]
 
 bash scripts/oc.sh relay wait --series "[ap:SERIES]" [--max 6900]
@@ -32,8 +32,8 @@ bash scripts/oc.sh relay resume --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] [--piece-check-agent LIST|none] \
   [--finder-agent AGENT] [--adjudicator-agent AGENT] \
   [--ruling "[ap:DECISION]"] [--audit-deferred] \
-  [--reopen P1 --check "[ap:CHECK]" [--step-up-reason "why"]] \
-  [--step-up P2 --step-up-reason "why"] [--acceptance-changed PATH]
+  [--reopen P1 --check "[ap:CHECK]" [--step-up-reason "why"|--step-up-reason-file W]] \
+  [--step-up P2 --step-up-reason "why"|--step-up-reason-file W] [--acceptance-changed PATH]
 bash scripts/oc.sh relay cancel --series "[ap:SERIES]"
 bash scripts/oc.sh relay seats --series "[ap:SERIES]" \
   [--agent LIST] [--step-up-agent LIST|none] [--implementer-agent AGENT] \
@@ -123,8 +123,9 @@ row reached and any command the pending evaluation is running.
    every done piece's `test` items must pass at the clean head unless that
    piece is re-opened on the call.
 6. `--reopen` names a done piece; repeat the group with its own `--check`
-   (a piece check or the ruling itself) and optional `--step-up-reason`.
-   `--step-up` with `--step-up-reason` names an undone piece not re-opened.
+   (a piece check or the ruling itself) and optional `--step-up-reason` (or
+   `--step-up-reason-file W` for anything long or carrying a quote).
+   `--step-up` with `--step-up-reason` (or `--step-up-reason-file`) names an undone piece not re-opened.
 
 An admitted working resume installs the refreshed plan and prompt hash. It
 advances a fully evaluated landing, or advances without credit after a BACK

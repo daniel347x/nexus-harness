@@ -67,7 +67,7 @@ All through the launcher, `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-
 
 ```
 oc.sh export run [--sweep]               the timer's tick; creates the repository the first time (and only sets the cursor)
-oc.sh export now "[ap:X]" --reason "…"   export everything at, above or beneath X now, one commit per program
+oc.sh export now "[ap:X]" --reason-file F  export everything at, above or beneath X now, one commit per program
 oc.sh export dir "[ap:X]"                the artifacts folder for X (found by its name, else created), else reports/‹yyyy›/‹mm›/‹AP›/
 oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer
 oc.sh export timer --install | --on | --off | --status
@@ -109,14 +109,14 @@ oc.sh export timer --install | --on | --off | --status
 - **Why a cut needs nothing else:** a move is not an edit. When the cut moves pages out of the program, their files
   stay where they are; the checkpoint just before the delete is the only moment that matters.
 - **The hand path:** `oc.sh archive_cut … --apply` prints the calls for the archive step; before the `node.delete` it
-  prints `oc.sh export now "‹Dock›" --reason "…"` (exit 1: stop, nothing is deleted; exit 2: not set up, go on). The
+  prints `oc.sh export now "‹Dock›" --reason-file F` (exit 1: stop, nothing is deleted; exit 2: not set up, go on). The
   batch command `oc.sh archive_daily --export-only --apply` runs the checkpoint itself.
 - **Not covered:** a delete typed by hand that skips that line, and a page deleted by hand in Workflowy (the journal
   does not see it; its file stays).
 
 ## Anchor Docks, by a tag
 
-Tag a Dock `#git--nexus` and run `oc.sh export now "[ap:DOCK]" --reason "…"` once: it is kept from then on at
+Tag a Dock `#git--nexus` and run `oc.sh export now "[ap:DOCK]" --reason-file F` once: it is kept from then on at
 `docks/‹AP›--‹name›/` (the UUID's first 8 hex when it has no AP-ID), by the same file rule (`PROGRAM.md` while small,
 else `README.md` and a file per record), with no card. The journal watches it like a program, and the nightly sweep
 renders it again. A program inside a tagged Dock, or a tagged Dock inside a program, stays its own folder and is never

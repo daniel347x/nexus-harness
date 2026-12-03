@@ -28,7 +28,7 @@ Your first message holds the batch: each item's ref, sender, program and whole t
 
 ## How to work an item (guidelines, not a pipeline)
 0. **Your permission page first**, once per run (`node.read` on the handle your first message names).
-1. **Open cards first.** `oc.sh desk cards --open --json`: close any whose answer has since come (`oc.sh desk close DR-… --by-turn REF`, or `--note "…"` for a pass-up the Manager has dealt with).
+1. **Open cards first.** `oc.sh desk cards --open --json`: close any whose answer has since come (`oc.sh desk close DR-… --by-turn REF`, or `--note-file F` for a pass-up the Manager has dealt with).
 2. **Not a decision at all?** A fact the asker could look up, or the asker's own uncertainty handed upward → `returned`: give the fact, or tell it to decide and say why. Nobody waiting on it → `parked`.
 3. **Facts first.** Look them up, or send a helper. When the fact is the program's own claim about its own work, rule conditionally ("if it is as you describe, do it; if it turns out larger, come back") instead of checking it.
 4. **Gate 1 (Pocock's three).** Is it hard to reverse? Surprising without context? A real trade-off? All three true → `to-dan`.

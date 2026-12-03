@@ -1912,7 +1912,7 @@ intact. This releases the count rather than closing a possibly still-running sta
 refuses that close); ordinary seats, base forks and follow-ups retain their existing behavior.
 
 **A Claude Conductor forks itself (`oc_seat fork --self`).** `fork --self --return "[ap:…]" [--return …]
-[--note "…"] [--max 3000] [--variant V] [--allow-high-context]`, one background call by a program's live bound
+[--note TEXT] [--max 3000] [--variant V] [--allow-high-context]`, one background call by a program's live bound
 Conductor (contract [ap:CCKOJZ] §9.2-§9.6), forks its whole conversation where it stands into a worker that handles
 the returns (or the note) as the Conductor and ends with its account; the call prints `🍴 CONDUCTOR FORK …`, a
 `⚠️ beside:` line per other live fork of that base (one at a time is doctrine, not a refusal), and at the end
@@ -1967,7 +1967,7 @@ on what it starts; the socket guard counts it on both backends; `wait` makes no 
 A fresh lead seat's helpers fork from an OpenCode helper base or start quick, `--parent-seat` its id.
 
 **The Claude Conductor (`oc_launch`, callers unchanged).** `oc.sh launch "[ap:PROG]" --seeded|--resume
---model anthropic/claude-opus-5-5 --variant ‹level› --authority …` (and `oc.sh quick --model
+--model anthropic/claude-opus-5-5 --variant ‹level› --authority-file A` (and `oc.sh quick --model
 anthropic/… --variant …`) seats the Conductor on Claude Code: the same reservation, title, fixed
 ignition and one-active rule as OpenCode; before any write the level (required), the composed
 prompt, the host and the quota guard are checked; then role `conductor` (prompt **replaces** Claude
