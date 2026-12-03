@@ -4318,6 +4318,10 @@ for the Managers' replies, once.
 `~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
 recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
 stdout/stderr through the bounded sink without changing the server PID, stop or quiet-restart behavior.
+View request timings go to `~/.local/state/opencode-companion/view-latency.jsonl` (or the same path under
+`XDG_STATE_HOME`), through that existing bounded sink on a separate log thread. `X-View-Trace` joins the real
+App route to MCP construction, initialize, notification, response headers and complete body observations.
+The log contains scalar timings and explicit node handles, never credentials, headers or document bodies.
 
 `server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
 reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports

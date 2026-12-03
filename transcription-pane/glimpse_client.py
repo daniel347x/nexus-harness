@@ -3,16 +3,90 @@
 Lookup stays in oc_view; this module never constructs its SDK Workflowy client.
 The pane server establishes the scripts import path before importing this module.
 """
+from contextlib import contextmanager
+import contextvars
 import http.client
 import json
+import os
+from pathlib import Path
+import queue
+import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 
 from oc_view import _mcp_url, _token
 
 WIRE_LIMIT = 16 * 1024 * 1024
 PROTOCOL_VERSION = "2025-11-25"
+_VIEW_TRACE = contextvars.ContextVar("pane View timing", default=None)
+_VIEW_TIMINGS = queue.SimpleQueue()
+_VIEW_TIMING_LOCK = threading.Lock()
+_VIEW_TIMING_THREAD = None
+
+
+def _write_view_timings(source):
+    """The existing bounded diagnostic sink runs only on this log thread."""
+    from diagnostic_log import DiagnosticLog
+
+    path = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    path = path / "opencode-companion/view-latency.jsonl"
+    sink = None
+    while (row := source.get()) is not None:
+        try:
+            if sink is None:
+                sink = DiagnosticLog(path)
+            sink.write(json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n")
+        except Exception:
+            # Diagnostic storage can fail, but must never affect a View read.
+            sink = None
+
+
+def _view_timing_event(phase, **fields):
+    """Enqueue scalar observations only; never headers, bodies or credentials."""
+    context = _VIEW_TRACE.get()
+    if context is not None:
+        try:
+            _VIEW_TIMINGS.put({
+                **context, "phase": phase, "mono_ns": time.perf_counter_ns(),
+                "utc_ns": time.time_ns(), "pid": os.getpid(),
+                "thread": threading.get_ident(), **fields,
+            })
+        except Exception:
+            pass
+
+
+# @beacon[
+#   id=opc-pane@view_timing,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Correlate one real View route with its request-local MCP handshake headers and body observations. Producers only enqueue scalar timings; the shared bounded diagnostic file writer runs on a separate thread and never changes a read or its reply.,
+# ]
+@contextmanager
+def view_timing(path):
+    """One route identity; the request thread never opens or writes the log."""
+    global _VIEW_TIMING_THREAD
+    with _VIEW_TIMING_LOCK:
+        if _VIEW_TIMING_THREAD is None:
+            try:
+                thread = threading.Thread(
+                    target=_write_view_timings, args=(_VIEW_TIMINGS,),
+                    name="pane View timings", daemon=True,
+                )
+                thread.start()
+                _VIEW_TIMING_THREAD = thread
+            except Exception:
+                pass
+    token = _VIEW_TRACE.set({"trace": uuid.uuid4().hex, "path": path})
+    _view_timing_event("route start")
+    try:
+        yield _VIEW_TRACE.get()["trace"]
+    finally:
+        _view_timing_event("route end")
+        _VIEW_TRACE.reset(token)
 
 
 class GlimpseError(Exception):
@@ -45,12 +119,13 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Request-local stdlib MCP JSON/SSE reads for explicit View requests using oc_view lookup; retries session loss once except cache refresh. Returns literal Markdown or requested include_rows envelopes; daemon faults retain their structured code and own safe message, never a dict repr. No inventory lookups, pooling or background traffic.,
+#   comment=Request-local stdlib MCP JSON/SSE reads retain exact replies session-loss replay and existing timeouts. Real View route timing includes construction initialize notification headers first SSE line and complete body; scalar observations go to the off-thread diagnostic sink with no credentials bodies pooling or background MCP traffic.,
 # ]
 class GlimpseClient:
     """Initialize once per explicit View request/batch; no pool, polling or background traffic."""
 
     def __init__(self, *, url=None, token=None, timeout=30):
+        _view_timing_event("client construction start")
         try:
             self.url = _mcp_url() if url is None else url
             self._secret = _token() if token is None else token
@@ -63,6 +138,7 @@ class GlimpseClient:
         self.protocol = PROTOCOL_VERSION
         self._ready = False
         self._id = 0
+        _view_timing_event("client construction end")
 
     def safe_error(self, message):
         # Daemon errors can quote transport data. Never surface our bearer value.
@@ -95,6 +171,15 @@ class GlimpseClient:
         body = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             body["id"] = request_id
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        tool_params = arguments.get("params")
+        render_spec = tool_params.get("render_spec") if isinstance(tool_params, dict) else None
+        target = render_spec.get("node") if isinstance(render_spec, dict) else None
+        target = target if isinstance(target, str) and re.fullmatch(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F-]{8,36})", target) else None
+        _view_timing_event("RPC start", rpc=request_id, method=method,
+                           family=params.get("name") if method == "tools/call" else None,
+                           verb=arguments.get("verb") if method == "tools/call" else None,
+                           target=target)
         headers = {"Authorization": "Bearer " + self._secret,
                    "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
@@ -105,6 +190,7 @@ class GlimpseClient:
         req = urllib.request.Request(self.url, json.dumps(body).encode(), headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                _view_timing_event("response headers", rpc=request_id, status=getattr(response, "status", None))
                 if response.headers.get("Mcp-Session-Id"):
                     self.session = response.headers["Mcp-Session-Id"]
                 if notification:
@@ -113,6 +199,7 @@ class GlimpseClient:
                     result = self._sse(response, request_id)
                 else:
                     raw = response.read(WIRE_LIMIT + 1)
+                    _view_timing_event("response body received", rpc=request_id, wire_bytes=len(raw))
                     if len(raw) > WIRE_LIMIT:
                         raise GlimpseError("Workflowy reply exceeds 16 MiB wire limit")
                     length = response.headers.get("Content-Length")
@@ -134,6 +221,8 @@ class GlimpseClient:
             raise GlimpseError("Cannot reach Workflowy MCP; check oc_view connection settings") from None
         except (ValueError, UnicodeError):
             raise GlimpseError("Malformed or incomplete Workflowy MCP reply") from None
+        finally:
+            _view_timing_event("RPC end", rpc=request_id, method=method)
 
     def _matching(self, message, request_id):
         if not isinstance(message, dict) or message.get("id") != request_id:
@@ -150,6 +239,8 @@ class GlimpseClient:
         data, total = [], 0
         while True:
             line = response.readline(WIRE_LIMIT + 1)
+            if total == 0:
+                _view_timing_event("first SSE line received", rpc=request_id, wire_bytes=len(line))
             total += len(line)
             if total > WIRE_LIMIT:
                 raise GlimpseError("Workflowy reply exceeds 16 MiB wire limit")
@@ -162,6 +253,7 @@ class GlimpseClient:
                     data = []
                     result = self._matching(message, request_id)
                     if result is not None:
+                        _view_timing_event("response body received", rpc=request_id, wire_bytes=total)
                         return result  # Do not wait for EOF on an open event stream.
             elif line.startswith("data:"):
                 data.append(line[5:].removeprefix(" "))

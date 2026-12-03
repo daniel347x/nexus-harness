@@ -2281,7 +2281,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._send,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The one response writer. A pane /api/ JSON answer of GZIP_MIN_BYTES or more goes gzipped (Content-Encoding gzip, Vary Accept-Encoding) when the request accepts gzip; the decoded bytes are exactly the body. Conversation event pages (any /events route), other types, the /oc/ relay and a request without gzip keep today's identity bytes and headers.,
+    #   comment=The one response writer keeps existing gzip negotiation and exact decoded bodies. Only a timed View route adds its generated scalar X-View-Trace header; conversation event pages other types and the oc relay retain their existing response behavior.,
     # ]
     def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False):
         gzipped = self._gzip_accepted(ctype, body)
@@ -2293,6 +2293,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if getattr(self, "_view_timing_trace", None):
+            self.send_header("X-View-Trace", self._view_timing_trace)
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors if isinstance(cors, str) else "*")
         vary = ", ".join(name for name, on in (("Origin", bool(cors) and isinstance(cors, str)), ("Accept-Encoding", gzipped)) if on)
@@ -4733,10 +4735,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS reads preserve daemon Markdown rows spec notices and archives with the old include_rows fallback. Catalog and docks read inventories; ancestors returns F3 Markdown; writer resolves one node read-only through seat records and returns an existing showTurn input without a store or conversation change. Only explicit cache-refresh attempts are throttled for thirty seconds.,
+    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the old include_rows fallback. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured reads write guards and replies stay unchanged.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
+        from glimpse_client import view_timing
+
+        timing = view_timing(path)
+        self._view_timing_trace = timing.__enter__()
         try:
             self._claude_origin()
             methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST",
@@ -4900,10 +4906,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error)})
         except (ValueError, TypeError, UnicodeError, RecursionError):
             return self._glimpse_json(400, {"schemaVersion": 1, "status": "request", "error": "invalid glimpse request or UTF-8 text"})
+        finally:
+            timing.__exit__(*sys.exc_info())
+            self._view_timing_trace = None
 
     def _glimpse_json(self, code, response):
         """Apply the existing 16 MiB final-wire convention without altering _json's splice."""
+        from glimpse_client import _view_timing_event
+
+        _view_timing_event("App response encoding start", status=code)
         raw = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _view_timing_event("App response encoding end", status=code, wire_bytes=len(raw))
         if len(raw) > TOOL_UPSTREAM_LIMIT:
             return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
         return self._send(code, raw)

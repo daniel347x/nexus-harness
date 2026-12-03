@@ -2,6 +2,7 @@
 import scratch_settings
 import json
 import pathlib
+import queue
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from unittest.mock import patch
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "transcription-pane"), str(ROOT / "scripts")]
 from glimpse_client import GlimpseClient, GlimpseError
+import glimpse_client
 
 # The daemon's real include_rows replies (S1's code, in-process MCP) and the pre-S1 daemon's refusal payloads.
 ROWS_FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "glimpse-rows"
@@ -103,6 +105,52 @@ class Stub(BaseHTTPRequestHandler):
             pass
 
 
+class TimingWriterTests(unittest.TestCase):
+    def test_slow_diagnostic_storage_cannot_hold_a_read(self):
+        rows = queue.SimpleQueue()
+        entered, release = threading.Event(), threading.Event()
+        written = []
+
+        class HeldSink:
+            def __init__(self, path):
+                self.path = path
+
+            def write(self, line):
+                entered.set()
+                assert release.wait(5), "The test did not release its diagnostic sink"
+                written.append(json.loads(line))
+
+        worker = threading.Thread(target=glimpse_client._write_view_timings, args=(rows,), daemon=True)
+        try:
+            with patch("diagnostic_log.DiagnosticLog", HeldSink), \
+                    patch.object(glimpse_client, "_VIEW_TIMINGS", rows), \
+                    patch.object(glimpse_client, "_VIEW_TIMING_THREAD", worker):
+                worker.start()
+                with glimpse_client.view_timing("/api/glimpse/render"):
+                    self.assertTrue(entered.wait(2))
+                    glimpse_client._view_timing_event("the read continues")
+                    self.assertGreater(rows.qsize(), 0)
+                    self.assertFalse(release.is_set())
+                release.set()
+                rows.put(None)
+                worker.join(5)
+        finally:
+            release.set()
+            rows.put(None)
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([row["phase"] for row in written],
+                         ["route start", "the read continues", "route end"])
+
+    def test_diagnostic_enqueue_failure_does_not_change_the_read(self):
+        with patch.object(glimpse_client, "_VIEW_TIMING_THREAD", object()), \
+                patch.object(glimpse_client, "_VIEW_TIMINGS") as rows:
+            rows.put.side_effect = OSError("A diagnostic sink is unavailable")
+            with glimpse_client.view_timing("/api/glimpse/render"):
+                glimpse_client._view_timing_event("the read continues")
+        self.assertIsNone(glimpse_client._VIEW_TRACE.get())
+
+
 class ClientTests(unittest.TestCase):
     def setUp(self):
         self.stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
@@ -133,6 +181,34 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(headers["authorization"], "Bearer secret-stub")
         self.assertEqual(self.client.timeout, .05)
         self.assertEqual(GlimpseClient(url="http://unused", token="x").timeout, 30)
+
+    def test_real_transport_timing_covers_handshake_notification_and_body_without_content(self):
+        events = []
+
+        def record(phase, **fields):
+            events.append({**glimpse_client._VIEW_TRACE.get(), "phase": phase, **fields})
+
+        self.stub.mode = "sse-open"
+        with patch.object(glimpse_client, "_view_timing_event", side_effect=record):
+            with glimpse_client.view_timing("/api/glimpse/render") as trace:
+                client = GlimpseClient(url=self.client.url, token="secret-stub", timeout=.05)
+                self.assertEqual(client.call("glimpse", "run", {
+                    "render_spec": {"node": "[ap:AB1234]"}, "as_markdown": True,
+                }), self.stub.markdown)
+        self.assertIsNone(glimpse_client._VIEW_TRACE.get())
+        self.assertEqual({row["trace"] for row in events}, {trace})
+        self.assertEqual([row["method"] for row in events if row["phase"] == "RPC start"],
+                         ["initialize", "notifications/initialized", "tools/call"])
+        self.assertEqual(sum(row["phase"] == "response headers" for row in events), 3)
+        self.assertEqual(sum(row["phase"] == "first SSE line received" for row in events), 1)
+        self.assertEqual(sum(row["phase"] == "response body received" for row in events), 2)
+        self.assertEqual([row["target"] for row in events if row["phase"] == "RPC start"],
+                         [None, None, "[ap:AB1234]"])
+        serialized = json.dumps(events)
+        self.assertNotIn("secret-stub", serialized)
+        self.assertNotIn(self.stub.markdown, serialized)
+        self.assertEqual(events[0]["phase"], "route start")
+        self.assertEqual(events[-1]["phase"], "route end")
 
     def test_sse_multiline_unrelated_and_open_stream(self):
         for mode in ("sse", "sse-open"):

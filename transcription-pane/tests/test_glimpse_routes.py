@@ -104,6 +104,25 @@ class RouteTests(unittest.TestCase):
             data["options"] = options
         return self.request(data=data)
 
+    def test_real_route_returns_a_generated_trace_without_changing_the_document(self):
+        import glimpse_client
+
+        events = []
+        record = lambda phase, **fields: events.append({
+            **glimpse_client._VIEW_TRACE.get(), "phase": phase, **fields,
+        })
+        with patch.object(glimpse_client, "_view_timing_event", side_effect=record):
+            code, headers, result = self.render({"node": "abcd1234"})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["markdown"], self.client.markdown)
+        trace = headers["X-View-Trace"]
+        self.assertRegex(trace, r"^[0-9a-f]{32}$")
+        self.assertEqual({row["trace"] for row in events}, {trace})
+        self.assertEqual(events[0]["phase"], "route start")
+        self.assertEqual(events[-1]["phase"], "route end")
+        self.assertIn("App response encoding end", [row["phase"] for row in events])
+        self.assertIsNone(glimpse_client._VIEW_TRACE.get())
+
     def test_parcels_all_go_to_existing_run_unchanged(self):
         lens = {"kind": "merge", "operation": "union", "inputs": [{"kind": "group", "group_handle": "G"}, {"kind": "subtree", "root_handle": "abcd1234"}]}
         # 'operation' is part of the read-only LensSpec set algebra, not a tool write.
