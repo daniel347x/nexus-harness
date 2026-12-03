@@ -3071,7 +3071,7 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
+    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then the live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. The live candidates are searched while Programs shows 📦 History too, so an exact star opens its live conversation instead of refusing for the list's mode. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
     // ]
     async function showStar(key,entry) {
       let where,missing=false,failure=null;
@@ -3103,9 +3103,9 @@
           if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
             if(found=await turn(state.session,state.scope))return found;
           const live=where.live;
-          if(current() && !state.archive && live?.backend==='opencode')
+          if(current() && live?.backend==='opencode')
             if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
-          if(current() && !state.archive && live?.backend==='claude') {
+          if(current() && live?.backend==='claude') {
             const target={projection:live.executionId?'host':'native',
               sessionKey:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),scope:'main',facts:{program:savedProgram}};
             try {
@@ -3142,7 +3142,6 @@
       if(out.outcome==='superseded')return false;
       if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        state.archive && where?.live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
@@ -5071,8 +5070,8 @@
         'Browsing never launches or resumes a process. Inspector, subagent and context-readout notices do not revoke a live Manager’s Send authority.';
       const liveManager=ended(row)?successor(row):null,link=$('history-successor');
       if(link){link.hidden=!liveManager;link.textContent=liveManager?'Select live Manager: '+(liveManager.title || liveManager.executionId):'';
-        link.onclick=()=>{const full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
-          if(full.scopes)void browse(full);else void list().then(()=>{const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row);});};}
+        link.onclick=()=>{const intent=selection.begin('manager'),full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
+          if(full.scopes)void browse(full,null,null,{intent});else void list().then(()=>{if(!selection.current(intent))return;const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row,null,null,{intent});});};}
       const text=host?`Host evidence (not inferred busy/idle): ${evidence(state.liveState ?? row.state)}\nIncidents (last 100 observed; earlier evidence remains paged${state.incidentOverflow?'; older observed entries evicted':''}): ${evidence(state.incidents)}`:'Stored history · no host live-state evidence.';
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};
@@ -5492,17 +5491,18 @@
     //   id=opc-pane@openArchived,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=An archived tool call's ↳ child link: one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse); a key the archive does not hold says so in the notice line, nothing live is read.,
+    //   comment=An archived tool call's ↳ child link: the press takes a selection intent and one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse) under that same intent. An answer the press no longer owns returns silently before any notice, and the notice line speaks only while the press is current; a key the archive does not hold says so in the notice line, and nothing live is read.,
     // ]
-    async function openArchived(key) {
+    async function openArchived(key,{intent=null}={}) {
       if(sidebarOnly || !HISTORY_KEY.test(key || ''))return;
       try {
         const data=await json('/api/history/sessions?'+new URLSearchParams({keys:key}),{},Infinity);
+        if(intent && !selection.current(intent))return;
         if(!data || data.schemaVersion!==1 || data.backend!=='history' || !Array.isArray(data.claude) || !Array.isArray(data.opencode))throw new Error('invalid History answer');
         const row=[...data.claude,...data.opencode].find(r=>archived(r) && r.archived?.key===key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
         if(!row){notice('That child conversation is not in 📦 History ('+key.slice(key.indexOf(':')+1)+').',true);return;}
-        showPane('conversation');await browse(historySession(row));
-      } catch(e) {notice('Cannot open that archived conversation: '+e.message,true);}
+        showPane('conversation');await browse(historySession(row),null,null,{intent});
+      } catch(e) {if(!intent || selection.current(intent))notice('Cannot open that archived conversation: '+e.message,true);}
     }
     // A root-Manager GET is adoption-ready only when it names this exact full sid and witness with Send authority.
     function openCodeManagerData(data,sid) {
@@ -6494,7 +6494,7 @@
         if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
         text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
         call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
-        call.child.onclick=event=>{event?.stopPropagation?.();void (childKey?openArchived(childKey):openOpenCode(child));};
+        call.child.onclick=event=>{event?.stopPropagation?.();const intent=selection.begin('view');void (childKey?openArchived(childKey,{intent}):openOpenCode(child,{intent}));};
       } else if(call.child){call.child.remove();call.child=null;}
     }
     const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
