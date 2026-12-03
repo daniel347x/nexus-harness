@@ -757,6 +757,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-manager-family > button.manager-family-start { margin-top:4px; padding-top:9px; border-top:1px solid var(--line); border-top-left-radius:0; border-top-right-radius:0; }
 #history-manager-family > button[aria-checked=true] { font-weight:650; background:var(--surface-hi); }
 #history-manager-family > button:hover,#history-manager-family > button:focus-visible { background:var(--surface-3); outline:1px solid var(--link); outline-offset:-1px; }
+#history-manager-family .manager-family-hint { opacity:.7; font-size:.85em; }
 .context-gauge { order:0; flex:none; position:relative; z-index:auto; left:auto; top:auto; width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
   box-shadow:0 0 0 1px var(--gauge-ring);
   --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),

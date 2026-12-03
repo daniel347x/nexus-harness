@@ -1964,7 +1964,7 @@
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover keeps its entry nodes keyed by identity, so a family read or name update during a press never replaces the pressed entry, and a window resize closes an open menu. The checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
+    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover keeps its entry nodes keyed by identity, so a family read or name update during a press never replaces the pressed entry, and a window resize closes an open menu; same-name members show their backend hint. The checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
@@ -1987,9 +1987,14 @@
         const wanted=new Set(rows.map(identityOf));
         for(const button of [...menu.children])if(!button.dataset.identity || !wanted.has(button.dataset.identity))button.remove();
         rows.forEach((r,i)=>{
+          const backend=isOpenCode(r)?'OpenCode':'Claude',shared=rows.filter(x=>sessionName(x)===sessionName(r)).length>1,label=sessionName(r)+'|'+(shared?backend:'');
           let button=byIdentity.get(identityOf(r));
           if(!button){button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');button.dataset.identity=identityOf(r);}
-          else if(button.textContent!==sessionName(r))button.textContent=sessionName(r);
+          if(button.dataset.label!==label){
+            button.textContent=sessionName(r);
+            if(shared)button.append(element('span',' · '+backend,'manager-family-hint'));
+            button.title=sessionName(r)+' · '+backend;button.dataset.label=label;
+          }
           if(menu.children[i]!==button)menu.insertBefore(button,menu.children[i] || null);
         });
         menu.dataset.signature=signature;
