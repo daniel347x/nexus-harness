@@ -1534,6 +1534,13 @@ it, its ancestors asked of the daemon afresh) and re-runs no rule; a root that f
 afterwards — after the cut, or with nothing cut — e.g. under the current Manager Session Dock so that Dock can be exported
 whole. `--list` prints every Working-notes title to move. An interrupted cut resumes into the same named sibling Dock; a
 repeat cut at the same `-NNN` whose archive file already exists gets the UTC date (then time) in its Dock name and file name.
+The receipt each cut appends also carries `placements` — one entry per moved frozen root with its original parent and the
+siblings that stood immediately before and after it in document order — which the bookkeeping reader consumes to read moved
+rows at their own scope. An older cut, made before that field existed, can be attested from a retained pre-cut
+`--inventory-out` snapshot: `bash scripts/oc.sh archive_cut "[ap:PROG]" --attest-dock <dock> --attest-snapshot <file>`
+builds and prints the append-only `placement` event offline (a dry run; `--attest-apply` appends it), refusing a snapshot not
+taken strictly before the cut, a snapshot of another program, or a Dock no receipt names. The attested placement is as of the
+snapshot; the window from the snapshot up to the cut is unobserved.
 
 The live reader needs no Workflowy tab: it uses `node.scry` and markers-off ancestry, never recursive peeks or
 extension-config discovery. File transport is the default; `--read-route inband` is the explicit uncapped

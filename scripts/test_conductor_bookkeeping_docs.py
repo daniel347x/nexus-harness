@@ -88,6 +88,19 @@ def test_runtime_contract_inventory():
         assert word in doc
 
 
+def test_the_inventory_paragraph_carries_the_placement_rule():
+    """WO2-2 as amended: the inventory paragraph states the placement rule, the named failure and
+    the attestation route; no 'documented limit' sentence exists."""
+    doc = DOC.read_text()
+    for word in ("recorded placement", "virtual placement", "history_unreadable",
+                 "--attest-dock", "--attest-snapshot", "--attest-apply", "unobserved"):
+        assert word in doc, word
+    assert "creation-time guess" in doc
+    reference = (ROOT / "docs/REFERENCE.md").read_text()
+    for word in ("placements", "--attest-dock", "--attest-apply", "unobserved"):
+        assert word in reference, word
+
+
 def _example(label, fence):
     text = DOC.read_text(encoding="utf-8")
     start, end = f"<!-- {label}:start -->", f"<!-- {label}:end -->"
