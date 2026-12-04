@@ -87,7 +87,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "Workflowy", _NoWorkflowy)
     monkeypatch.setattr(oc_steer, "WorkflowyHTTP", _NoWorkflowy)
     monkeypatch.setattr(Door, "send", lambda *a, **k: pytest.fail("the alarm never goes through the keeper's Door"))
-    monkeypatch.setattr(oc_engine, "job_readings", lambda: w.jobs, raising=False)   # systemd's facts, faked: w.jobs
+    monkeypatch.setattr(oc_engine, "job_readings", lambda memory=None: w.jobs, raising=False)  # faked edge facts
     monkeypatch.setenv("OC_TRIPWIRE_STATE", str(w.halt))
     Seats.open().hand_over("inbox", to=INBOX, page="[ap:INBX01]", tell=False)   # the inbox covers
     return w
@@ -793,16 +793,21 @@ def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_whi
     assert readings["oc-export"]["positions"] == {"cursor": "a:1", "end": "a:2"}
     assert "positions" not in readings["oc-strands"] and "timer" not in readings["oc-tripwire"]
     parts = [job.unit for job in oc_engine.JOBS if job.answers]             # no systemd unit: asked, never systemd
-    assert all(readings[unit] == {"answer": {"ok": True, "said": f"{unit} answers"}} for unit in parts)
+    assert all(readings[unit] == {"answer": {"ok": True, "said": f"{unit} answers"}}
+               for unit in parts if unit != "opencode")
+    assert readings["opencode"] == {"answer": {"ok": True, "said": "opencode answers",
+                                                "cpu_sample": {"error": "no OpenCode process PID has been read yet"}}}
     assert not any(name.rsplit(".", 1)[0] in parts for name in shown) and not any(n.split(".")[0] in parts
                                                                                   for n, _ in read)
     monkeypatch.setattr(oc_engine, "POSITIONS_WAIT", 0.05)                  # its Git on E: stalls: never held
     monkeypatch.setattr(oc_engine, "export_positions", lambda: oc_engine.time.sleep(1) or {"cursor": "late"})
-    monkeypatch.setattr(oc_engine, "ANSWER_WAIT", 0.05)                     # a host that never answers: never held
+    monkeypatch.setattr(oc_engine, "ANSWER_WAIT", 0.05)
+    monkeypatch.setattr(oc_engine, "REAL_ANSWER_WAIT", 0.05)                # a host that never answers: never held
     monkeypatch.setattr(oc_engine, "answer", lambda job: oc_engine.time.sleep(1) or {"ok": True})
     slow = oc_engine.job_readings()
     assert slow["oc-export"]["positions"] == {"error": "no answer within 0.05 s"}
-    assert slow["claude-host"] == {"answer": {"error": "no answer within 0.1 s"}}
+    assert slow["claude-host"] == {"answer": {"ok": False, "elapsed_s": 0.05,
+                                              "said": "no real answer within 0.05 s"}}
 
 
 # ---------------------------------------------------------------------------------------------- the parts with no unit
@@ -816,35 +821,33 @@ def part(ok=True, said=None):
 
 
 def test_a_part_with_no_systemd_unit_that_stops_answering_is_told_once_and_once_more_when_it_answers(world):
-    """[ap:ZHTJD0]'s follow-up: OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon and the
-    Windows tasks have no systemd unit, so a check that reads systemd alone stays silent while one is down. Each is
-    watched by the fact its row of ✅ A HEALTHY SYSTEM checks: told once it has not answered for five minutes (a
-    restart's minutes never are), never again while it does not, and once more when it answers."""
-    world.jobs = {"opencode": part(False)}
-    seen = [watch(world, T + minute * M)["jobs"].get("opencode") for minute in range(5)]
+    """The unchanged connection-only Manager App row still uses its existing five-minute rule.
+    The new real-answer rows have their own sustained FAILING_AFTER / CALM_AFTER coverage below."""
+    world.jobs = {"manager-app": part(False)}
+    seen = [watch(world, T + minute * M)["jobs"].get("manager-app") for minute in range(5)]
     assert world.sent == []
     result = watch(world, T + 5 * M)
-    assert len(world.sent) == 1, "OpenCode not answering for five minutes, and the check silent"
-    assert seen == ["watching"] * 5 and result["jobs"]["opencode"] == "down"
-    assert result["jobs_told"] == [("opencode", "alarm")]
+    assert len(world.sent) == 1, "Manager App not answering for five minutes, and the check silent"
+    assert seen == ["watching"] * 5 and result["jobs"]["manager-app"] == "down"
+    assert result["jobs_told"] == [("manager-app", "alarm")]
     [(target, message, delivery)] = world.sent
     assert target == PRIMARY and delivery == "steer" and message.startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: opencode (the OpenCode background service, 127.0.0.1:4096, "
+        "Engine check writes: BACKGROUND JOB DOWN: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
         f"continuous): not seen running since {hhmm(T)}: {REFUSED}.\nLook: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: "
         "its read-only check, and the guide that brings it back\nThe engine check tells you once more when it runs "
         "well again.")
     assert "journalctl" not in message and message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
     for minute in range(6, 9):                                              # still down: told once
         assert watch(world, T + minute * M)["jobs_told"] == []
-    world.jobs = {"opencode": part()}
+    world.jobs = {"manager-app": part()}
     result = watch(world, T + 9 * M)
-    assert result["jobs_told"] == [("opencode", "recovery")] and len(world.sent) == 2
+    assert result["jobs_told"] == [("manager-app", "recovery")] and len(world.sent) == 2
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: opencode (the OpenCode background service, 127.0.0.1:4096, "
+        "Engine check writes: BACKGROUND JOB BACK: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
         f"continuous) runs well again (seen running again {hhmm(T + 9 * M)}), after 9 minutes ({hhmm(T)} to "
         f"{hhmm(T + 9 * M)}; it was down).")
-    assert watch(world, T + 10 * M)["jobs"]["opencode"] == "ok" and len(world.sent) == 2
-    assert oc_engine.recall()["jobs"]["opencode"]["reason"] == "it takes a connection at 127.0.0.1:4096"
+    assert watch(world, T + 10 * M)["jobs"]["manager-app"] == "ok" and len(world.sent) == 2
+    assert oc_engine.recall()["jobs"]["manager-app"]["reason"] == "it takes a connection at 127.0.0.1:4096"
 
 
 def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_one_message(world):
@@ -869,32 +872,28 @@ def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_
     never = "/mnt/e/WSL-Backup/receipts/watchdog-last.json"
     world.jobs.update({"wsl-backup-watchdog": {"answer": {"written": None, "said": never}},
                        "payload-proxy": part(False, "nothing answers at 127.0.0.1:4097 (TimeoutError: timed out)"),
-                       "claude-host": {"answer": {"error": "no answer within 6 s"}}})
+                        "manager-app": {"answer": {"error": "no answer within 6 s"}}})
     for minute in range(20, 25):
         watch(world, T + minute * M)
-    assert len(world.sent) == 2 and oc_engine.recall()["jobs"]["claude-host"]["state"] == "watching"
+    assert len(world.sent) == 2 and oc_engine.recall()["jobs"]["manager-app"]["state"] == "watching"
     result = watch(world, T + 25 * M)
-    assert sorted(result["jobs_told"]) == [("claude-host", "alarm"), ("payload-proxy", "alarm"),
+    assert sorted(result["jobs_told"]) == [("manager-app", "alarm"), ("payload-proxy", "alarm"),
                                            ("wsl-backup-watchdog", "alarm")]
     assert len(world.sent) == 3                                               # three parts down: one message
     message = world.sent[2][1]
     assert f"not seen running since {hhmm(T + 20 * M)}: it has never written {never}" in message or \
         f"- wsl-backup-watchdog: DOWN since {hhmm(T + 20 * M)}" in message
-    for unit in ("claude-host", "payload-proxy", "wsl-backup-watchdog"):
+    for unit in ("manager-app", "payload-proxy", "wsl-backup-watchdog"):
         assert unit in message
 
 
 def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_path, monkeypatch):
-    """answer, the one reader of the parts with no systemd unit: a port takes a connection, and nothing is sent on it
-    (the payload proxy would forward any request upstream); the NEXUS daemon's port where the Workflowy tools dial it;
-    the Claude host's health call, an observer's one try; a Windows task's file, its mtime or None, and off when its
-    folder is not on this machine."""
+    """Other port probes still send no bytes: especially the proxy, which could forward a request upstream.
+    Windows task files retain their mtime check. Real-answer watchdogs are exercised by the fakes below."""
     import os
     import socket
-    import oc_backend
-    import oc_view
     rows = {job.unit: job.answers for job in oc_engine.JOBS if job.answers}
-    assert rows == {"opencode": "127.0.0.1:4096", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
+    assert rows == {"opencode": "opencode", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
                     "claude-host": "claude-host", "nexus-daemon": "workflowy",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
@@ -909,25 +908,10 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
     taken.settimeout(5)
     assert taken.recv(64) == b""                                              # not one byte sent on it
     taken.close()
-    monkeypatch.setattr(oc_view, "_mcp_url", lambda: f"http://127.0.0.1:{port}/mcp")
-    assert oc_engine.answer(oc_engine.Job("nexus-daemon", "x", answers="workflowy")) == {
-        "ok": True, "said": f"it takes a connection at 127.0.0.1:{port}"}
     listener.close()
     refused = oc_engine.answer(door)
     assert refused["ok"] is False and refused["said"].startswith(
         f"nothing answers at 127.0.0.1:{port} (ConnectionRefusedError:")
-    asked = []
-    monkeypatch.setattr(oc_backend, "connect", lambda **kw: asked.append(kw))
-    host = oc_engine.Job("claude-host", "x", answers="claude-host")
-    assert oc_engine.answer(host) == {"ok": True, "said": "it answers its health call"}
-    assert asked == [{"require_seats": False, "wait": False}]                 # oc_standing.readiness's own question
-
-    def gone(**kw):
-        raise oc_backend.SeatError("❌ no Claude host at /tmp/opencode/cc-1000/host.sock (FileNotFoundError)")
-    monkeypatch.setattr(oc_backend, "connect", gone)
-    said = oc_engine.answer(host)
-    assert said["ok"] is False and said["said"] == ("it does not answer its health call (SeatError: ❌ no Claude host "
-                                                    "at /tmp/opencode/cc-1000/host.sock (FileNotFoundError))")
     folder = tmp_path / "oc-tripwire"
     task = oc_engine.Job("oc-tripwire-e", "x", 5 * M, answers=f"file:{folder / 'state.json'}")
     assert oc_engine.answer(task) == {"off": f"{folder} is not here: not set up on this machine"}
@@ -936,3 +920,311 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
     (folder / "state.json").write_text("{}", encoding="utf-8")
     os.utime(folder / "state.json", (T, T))
     assert oc_engine.answer(task) == {"written": T, "said": str(folder / "state.json")}
+
+
+# ---------------------------------------------------------------------------------------------- real-answer watchdogs
+
+@pytest.fixture
+def health_server(monkeypatch):
+    """A real local socket and HTTP response, never the running daemon or OpenCode."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import oc_client
+    import oc_view
+
+    fake = SimpleNamespace(mode="good", requests=[], release=threading.Event(), pid=4242)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            fake.requests.append((self.path, self.headers.get("Authorization")))
+            if fake.mode == "silent":
+                fake.release.wait()
+                return
+            body = json.dumps({"data": {"pid": fake.pid}} if self.path == "/api/info" else
+                              {"instance_id": "fake daemon", "pid": fake.pid}).encode()
+            if fake.mode == "malformed":
+                body = b"not JSON"
+            if fake.mode == "wrong shape":
+                body = b"{}"
+            self.send_response(503 if fake.mode == "http error" else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if fake.mode == "headers only":
+                fake.release.wait()
+                return
+            try:
+                if fake.mode == "trickle":
+                    for byte in body:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        if fake.release.wait(0.02):
+                            break
+                else:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(oc_client, "OPENCODE_BASE", base)
+    monkeypatch.setattr(oc_client, "auth_header", lambda: "Basic fake test auth")
+    monkeypatch.setattr(oc_view, "_mcp_url", lambda: base + "/mcp")
+    monkeypatch.setattr(oc_view, "_token", lambda: "fake test bearer")
+    monkeypatch.setattr(oc_engine, "REAL_ANSWER_WAIT", 0.12)
+    try:
+        yield fake
+    finally:
+        fake.release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def watchdog(name):
+    return next(job for job in oc_engine.JOBS if job.unit == name)
+
+
+@pytest.mark.parametrize("name, path, auth", [
+    ("opencode", "/api/info", "Basic fake test auth"),
+    ("nexus-daemon", "/mcp/_nexus/drain", "Bearer fake test bearer"),
+])
+def test_real_requests_answer_in_time_with_auth_and_record_latency(health_server, monkeypatch, name, path, auth):
+    job = watchdog(name)
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    monkeypatch.setattr(oc_engine, "process_cpu", lambda *args: {"error": "fake proc is not present"})
+    heard = oc_engine.job_readings()[name]["answer"]
+    assert heard["ok"] is True and 0 <= heard["elapsed_s"] < oc_engine.REAL_ANSWER_WAIT
+    assert health_server.requests == [(path, auth)]
+    assert "answered in" in heard["said"]
+    verdict = oc_engine.judge_jobs(T, {name: {"answer": heard}}, None, {})[name]
+    assert verdict["state"] == "ok" and verdict["kind"] is None
+
+
+@pytest.mark.parametrize("name", ["opencode", "nexus-daemon"])
+@pytest.mark.parametrize("mode", ["silent", "headers only", "trickle", "malformed", "wrong shape", "http error"])
+def test_accepting_connections_or_headers_is_not_a_real_answer(health_server, monkeypatch, name, mode):
+    """The complete response must arrive within the same deadline, including a body trickled below the idle timeout."""
+    import time
+    health_server.mode = mode
+    job = watchdog(name)
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    monkeypatch.setattr(oc_engine, "process_cpu", lambda *args: {"error": "fake proc is not present"})
+    began = time.monotonic()
+    heard = oc_engine.job_readings()[name]["answer"]
+    assert time.monotonic() - began < 1
+    assert heard["ok"] is False and heard["elapsed_s"] >= 0
+    assert health_server.requests, "the real request must reach the accepting fake, not stop at a TCP connection"
+    assert "fake test bearer" not in str(heard) and "Basic fake test auth" not in str(heard)
+    first = oc_engine.judge_jobs(T, {name: {"answer": heard}}, None, {})[name]
+    assert first["state"] == "watching" and first["kind"] is None
+    later = oc_engine.judge_jobs(T + oc_engine.FAILING_AFTER, {name: {"answer": heard}},
+                                None, {name: first["carry"]})[name]
+    assert later["state"] == "down" and later["kind"] == "down"
+
+
+def put_proc(root, pid, *, comm="claude", argv=b"/bin/claude\0-p\0", ticks=120, start=10):
+    path = root / str(pid)
+    path.mkdir(exist_ok=True)
+    (path / "comm").write_text(comm + "\n", encoding="utf-8")
+    (path / "cmdline").write_bytes(argv)
+    # stat fields 3 onward: names can contain spaces and right parentheses.
+    fields = ["S"] + ["0"] * 19
+    fields[11], fields[12], fields[19] = str(ticks), "0", str(start)
+    (path / "stat").write_text(f"{pid} (a process ) name) " + " ".join(fields), encoding="utf-8")
+    return path
+
+
+def test_claude_census_counts_native_processes_not_context_children_or_shell_mentions(tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_engine, "PROC", tmp_path)
+    put_proc(tmp_path, 1)
+    put_proc(tmp_path, 2, comm="other title", argv=b"/bin/claude\0-p\0")
+    put_proc(tmp_path, 3, comm="python3", argv=b"python3\0claude_context_mcp.py\0")
+    put_proc(tmp_path, 4, comm="bash", argv=b"bash\0-c\0claude -p\0")
+    (tmp_path / "5").mkdir()   # a process exits after the directory listing
+    (tmp_path / "sys").mkdir()
+    assert oc_engine.claude_processes() == 2
+
+
+def test_claude_answer_reads_health_then_every_live_page_and_existing_busy_population(tmp_path, monkeypatch):
+    import oc_backend
+    import claude_headless.client as client
+    calls, connection, selections = [], [], []
+
+    def call(method, **params):
+        calls.append((method, params))
+        assert method == "live"
+        return {"rows": [{"id": f"cc-{i}"} for i in range(12)], "has_more": True,
+                "cursor": "page two"} if not params.get("cursor") else {
+            "rows": [{"id": f"cc-{i}"} for i in range(12, 25)], "has_more": False, "cursor": None}
+
+    def listing(call, **params):
+        selections.append(params)
+        return [{"execution_id": "cc-running", "owner": "host", "native_session_state": "running"},
+                {"execution_id": "cc-idle", "owner": "host", "native_session_state": "idle"},
+                {"execution_id": "cc-unknown", "owner": "unknown"}]
+
+    # ask_live uses the host's question capability; the transport is the only fake edge here.
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: connection.append(kw) or SimpleNamespace(call=call))
+    monkeypatch.setattr(client, "_ask", lambda call, question, **params: call(question, **params))
+    monkeypatch.setattr(client, "list_all", listing)  # real busy_sessions and host is_busy predicate, fake transport
+    monkeypatch.setattr(oc_engine, "PROC", tmp_path)
+    for pid in range(23):
+        put_proc(tmp_path, pid)
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is True and (heard["processes"], heard["live"], heard["busy"]) == (23, 25, 2)
+    assert (heard["gap_against_live"], heard["gap_against_busy"]) == (-2, 21)
+    assert connection == [{"require_seats": False, "wait": False}]
+    assert [params.get("cursor") for _, params in calls] == [None, "page two"]
+    assert all(params["fields"] == "card" and not params.get("role") for _, params in calls)
+    assert selections == [{"live": True, "summary": True}]
+    judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
+    assert judged["state"] == "watching" and "busy excess 21; live excess -2" in judged["reason"]
+    assert "against busy/active" in judged["reason"]  # idle owners cannot hide the returning process pile-up
+
+
+def test_an_unreadable_busy_population_is_not_a_zero_denominator(monkeypatch):
+    import oc_backend
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(call=lambda *a, **kw: None))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [{"id": "cc-idle"}])
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("the fake busy count cannot be read")
+    monkeypatch.setattr(oc_backend, "busy_sessions", unavailable)
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is False and "busy" not in heard and "gap_against_busy" not in heard
+    judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
+    assert judged["state"] == "watching" and judged["kind"] is None
+
+
+def test_a_failed_host_or_unreadable_count_is_not_zero_live_or_a_healthy_gap(monkeypatch):
+    import oc_backend
+
+    def gone(**kw):
+        raise oc_backend.SeatError("the fake host is unavailable")
+    monkeypatch.setattr(oc_backend, "connect", gone)
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is False and "live" not in heard and "processes" not in heard
+    monkeypatch.setattr(oc_engine, "JOBS", (watchdog("claude-host"),))
+    missing = oc_engine.judge_jobs(T, {"claude-host": part()}, None, {})["claude-host"]
+    assert missing["state"] == "watching" and "count is unreadable" in missing["reason"]
+
+
+@pytest.mark.parametrize("gap, state", [(19, "ok"), (20, "watching"), (21, "watching")])
+def test_claude_excess_boundary_is_inclusive_and_not_an_immediate_ring(gap, state, monkeypatch):
+    job = watchdog("claude-host")
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    heard = {"ok": True, "said": "the fake host answers", "processes": 8 + gap, "live": 1000, "busy": 8}
+    verdict = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
+    assert verdict["state"] == state and verdict["kind"] is None
+
+
+def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monkeypatch):
+    job, memory = watchdog("claude-host"), {}
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+
+    def count(minute, native, *, live=8, ok=True):
+        heard = {"ok": ok, "said": "fake count", "processes": native, "live": 1000, "busy": live}
+        verdict = oc_engine.judge_jobs(T + minute * M, {job.unit: {"answer": heard}}, None, memory)[job.unit]
+        memory[job.unit] = verdict["carry"]
+        return verdict
+
+    assert "count rising" not in count(0, 28)["reason"]
+    assert "count rising" not in count(1, 29)["reason"]
+    assert "count rising" not in count(1, 30)["reason"]  # by-hand look in the same minute is not another minute
+    assert "rising across 3 consecutive minute looks" in count(2, 31)["reason"]
+    assert "count rising" not in count(3, 31)["reason"]  # plateau resets the rising sequence, not the excess fault
+    assert "count rising" not in count(5, 32)["reason"]  # a missed minute breaks consecutive looks
+    assert "count rising" not in count(6, 27)["reason"]  # below 20 above busy/active resets it
+    assert "count rising" not in count(7, 28)["reason"]
+    assert "count rising" not in count(8, 29)["reason"]
+    assert "rising across 3 consecutive minute looks" in count(9, 30)["reason"]
+    # A host request that fails must not contribute count facts to a rising sequence.
+    failed = oc_engine.judge_jobs(T + 10 * M, {job.unit: part(False)}, None, memory)[job.unit]
+    memory[job.unit] = failed["carry"]
+    assert memory[job.unit]["claude_count"] is None
+    assert "count rising" not in count(11, 32)["reason"]
+
+
+def test_proc_cpu_has_no_sleep_or_powershell_and_pid_reuse_is_not_a_cpu_interval(tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_engine, "PROC", tmp_path)
+    monkeypatch.setattr(oc_engine.os, "sysconf", lambda key: 100)
+    (tmp_path / "sys/kernel/random").mkdir(parents=True)
+    (tmp_path / "sys/kernel/random/boot_id").write_text("fake boot", encoding="utf-8")
+    (tmp_path / "uptime").write_text("1000.0 0.0", encoding="utf-8")
+    put_proc(tmp_path, 4242, comm="opencode", ticks=120)
+    sample = oc_engine.process_cpu(4242)
+    assert sample == {"pid": 4242, "start_ticks": 10, "ticks": 120, "boot": "fake boot", "at": 1000.0, "hz": 100}
+    job = watchdog("opencode")
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    monkeypatch.setattr(oc_engine.subprocess, "run", lambda *a, **kw: pytest.fail("no CPU subprocess"))
+    monkeypatch.setattr(oc_engine.time, "sleep", lambda *a: pytest.fail("no CPU sampling sleep"))
+    monkeypatch.setattr(oc_engine, "answer", lambda job: {"ok": True, "pid": 4242, "said": "fake API answers"})
+    first = oc_engine.job_readings()
+    verdict = oc_engine.judge_jobs(T, first, None, {})[job.unit]
+    old = verdict["carry"]
+    assert "interval pending" in verdict["reason"]
+    put_proc(tmp_path, 4242, comm="opencode", ticks=12120)
+    (tmp_path / "uptime").write_text("1060.0 0.0", encoding="utf-8")
+    second = oc_engine.job_readings({job.unit: old})
+    verdict = oc_engine.judge_jobs(T + M, second, None, {job.unit: old})[job.unit]
+    assert verdict["state"] == "ok" and verdict["carry"]["cpu_percent"] == 200
+    assert "CPU: 200.0% of one core" in verdict["reason"]  # CPU is not an alarm even at two busy cores
+    # No API answer: still read the last process's counters from proc.
+    old = verdict["carry"]
+    monkeypatch.setattr(oc_engine, "answer", lambda job: {"ok": False, "said": "the fake API timed out"})
+    heard = oc_engine.job_readings({job.unit: old})[job.unit]["answer"]
+    assert heard["cpu_sample"]["ticks"] == 12120
+    put_proc(tmp_path, 4242, comm="other process", ticks=50, start=20)
+    assert "replaced" in oc_engine.job_readings({job.unit: old})[job.unit]["answer"]["cpu_sample"]["error"]
+    (tmp_path / "sys/kernel/random/boot_id").write_text("another boot", encoding="utf-8")
+    assert "replaced" in oc_engine.process_cpu(4242, sample)["error"]
+
+
+def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_and_one_recovery(world, monkeypatch,
+                                                                                            capsys):
+    import oc_engine as engine
+    names = ("opencode", "claude-host", "nexus-daemon")
+
+    def readings(good):
+        return {"opencode": part(good, "fake API answer" if good else "no real answer within 5 s"),
+                "nexus-daemon": part(good, "fake control answer" if good else "no real answer within 5 s"),
+                "claude-host": {"answer": {"ok": True, "said": "fake host answers",
+                                             "processes": 8 if good else 28, "live": 1000, "busy": 8}}}
+
+    world.jobs = readings(False)
+    for minute in range(15):
+        result = watch(world, T + minute * M)
+        assert all(result["jobs"][name] == "watching" for name in names)
+    assert world.sent == []
+    result = watch(world, T + engine.FAILING_AFTER)
+    assert result["jobs_told"] == [(name, "alarm") for name in names]
+    assert len(world.sent) == 1 and world.sent[0][0] == PRIMARY and world.sent[0][2] == "steer"
+    assert inbox_items() == {}
+    assert watch(world, T + 16 * M)["jobs_told"] == [] and len(world.sent) == 1
+    world.jobs = readings(True)
+    for minute in range(17, 31):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    result = watch(world, T + 31 * M)
+    assert result["jobs_told"] == [(name, "recovery") for name in names] and len(world.sent) == 2
+    assert all(result["memory"]["jobs"][name]["last_recovery"]["resumed_at"] == T + 17 * M for name in names)
+    assert watch(world, T + 32 * M)["jobs_told"] == [] and len(world.sent) == 2
+    monkeypatch.setattr(engine, "unit_state", lambda name=None, **kw: {**world.unit, "installed": True})
+    monkeypatch.setattr(engine.time, "time", lambda: T + 32 * M)
+    engine.main(["status"])
+    shown = capsys.readouterr().out
+    assert "opencode: ok · fake API answer; CPU:" in shown
+    assert "claude-host: ok · fake host answers; busy excess 0; live excess -992" in shown
+    assert "nexus-daemon: ok · fake control answer" in shown
+
+
+def test_watchdog_thresholds_are_the_managers_recorded_package():
+    assert oc_engine.REAL_ANSWER_WAIT == 5
+    assert oc_engine.CLAUDE_PROCESS_EXCESS == 20
+    assert oc_engine.CLAUDE_CLIMB_LOOKS == 3
+    assert oc_engine.FAILING_AFTER == oc_engine.CALM_AFTER == 15 * M
