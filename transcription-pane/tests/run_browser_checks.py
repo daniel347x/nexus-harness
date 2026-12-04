@@ -147,7 +147,7 @@ CDP_OBSERVER_MS.update(dict.fromkeys(MEASUREMENT_SUITES, 240000))
 CDP_OBSERVER_MS.update(dict.fromkeys(U23_SUITES, 60000))
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
-CDP_OBSERVER_MS['conversation-faults'] = 90000
+CDP_OBSERVER_MS['conversation-faults'] = 180000
 CDP_OBSERVER_MS['rounds-pane'] = 90000
 # The rounds fixtures traverse both hosts and native popovers. Real frames retain the desktop
 # half after the phone sequence; the old virtual-time horizon could end between their asset reads.
