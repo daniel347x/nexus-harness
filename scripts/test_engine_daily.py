@@ -140,7 +140,7 @@ def test_the_pass_may_fix_documentation_but_never_a_script(no_model):
     assert "**Documentation only**" in system and "the repository's `docs/*.md`" in system
     assert "**Never a script**, a unit, a config file, a test, an agent file, a database" in system
     assert "A script that is wrong is not yours to fix: tell the inbox." in system
-    assert "oc.sh steer --manager --file" in system and "Nothing is wrong: tell nobody." in system
+    assert "oc.sh steer --manager --asks --file" in system and "Nothing is wrong: tell nobody." in system
     assert "You may fix documentation, never a script: a script that is wrong goes to the inbox." in first
     folder = oc_engine.daily_dir() / RUN
     assert launched["cwd"] == str(folder) and not folder.resolve().is_relative_to(oc_engine.REPO.resolve())

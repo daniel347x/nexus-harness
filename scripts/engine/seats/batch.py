@@ -21,6 +21,9 @@ own notices):
 | sent       | finishes an urgent batch's offer first (and its note, ``batch:B0141:desk``); then | replied     |
 |            | reads the primary's reply to it once, without waiting (oc_ask's answer window);   |             |
 |            | a reply with no answer line is asked about once (key ``batch:B0141:ask``)          |             |
+|            | no answer one window (``policy.window``) after the message it reads went out,     | unanswered  |
+|            | whatever the read said (``not yet``, ``attention``, ``unknown``): it expires, its | (none open: |
+|            | open items riding the next batch; with none open it is answered, nothing sent     | answered)   |
 | replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
 |            | address through ``seats.deliver``, a program's through oc_steer (recorded)        |             |
 
@@ -34,6 +37,15 @@ without one, carried over, or
 unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
 once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
 reply: it goes out beside it, and each batch out is read in turn.
+
+A sent batch is read until the primary answers it, but never past its reply window: the delivery table's window,
+counted from when the message its reply is read from went out (its follow-up once asked, else the Desk's note, else
+the batch itself: ``sent_at``; a legacy row without it, from ``created_at``). The first read past it that is not
+``answered`` (``not yet``; ``attention``, such as a delivery into a busy turn that ended with no text; ``unknown``)
+expires the batch, so no reply window holds the queue: its items still open ride the next batch, asked about once
+more, under a new id and Door key (``unanswered``), and with none open (each settled, or the Desk's) it is
+``answered``, with nothing sent. Until then every read waits as it always has; a read that raises is an interrupted
+read, never an answer and never an expiry.
 
 The Desk's offer is made once per batch: its open items that carry an address and are no standing role's, and the
 allocator's own notices (Dan's ruling [ap:F8AWGW]; the item's ``sender_kind`` says so, whatever its reply address),
@@ -215,7 +227,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded; then the day's log page published — a refused publish raises, so the heartbeat says it, never swallowed), else send a composed batch: offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now, and an urgent batch's at-once copy goes before the Desk runs; a refusal, the primary's turn in progress, is tried again 30 s later), else finish an urgent batch's offer that follows its copy, else read each sent batch's reply once without waiting (ask once when it has no answer line and an item is still the primary's), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
+#   comment=One step of the inbox role's batch duty (§13.3), the keeper's step for duty kind batch and `inbox_agent tick --now` by hand: settle a replied batch (each line relayed once: a role through seats.deliver, a program through oc_steer, recorded; then the day's log page published — a refused publish raises, so the heartbeat says it, never swallowed), else send a composed batch: offered once to the Desk (offer_to_desk, spec UPUFQU §8.10: what it accepts stays with it), the rest to holder("primary") through the Door (idle; urgent now, and an urgent batch's at-once copy goes before the Desk runs; a refusal, the primary's turn in progress, is tried again 30 s later), else finish an urgent batch's offer that follows its copy, else read each sent batch's reply once without waiting (ask once when it has no answer line and an item is still the primary's; no answer one delivery-table window after the message it reads went out, whatever the read said, expires it: its open items ride the next batch as unanswered, or with none open it is answered), else compose one at the window's stored due time (the delivery table's window) from the role's held items and items never seen by the inbox. One batch is out at a time, except that an item the delivery table sends at once (urgent) never waits for an earlier batch's reply. → what it did, or None.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
@@ -686,11 +698,34 @@ def _tail(text, k: int = 300) -> str:
 
 
 def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
+    """One read of a sent batch's reply, without waiting → what it did, or None while it waits. The reply is read from
+    the last message the batch sent the primary: its follow-up once asked, else the Desk's note (``reply_to``), else
+    the batch. A verdict other than ``answered`` waits, as it always has, until the batch's reply window (the delivery
+    table's, ``policy.window``) has run from that message's send (``sent_at``; a legacy row without it, from
+    ``created_at``); the first such read past it expires the batch (``_carry_over``): its open items ride the next
+    batch, or, none open, it is answered. A reader that raises is an interrupted read: never an answer, never an
+    expiry."""
     asked = batch.get("asked_again") or {}
     mid = asked.get("message_id") or batch.get("reply_to") or batch.get("message_id")   # reply_to: the Desk's note
     verdict, text = (reader or _reader)(batch.get("conversation"), mid)
     if verdict != "answered":
-        return None if verdict == "not yet" else f"{batch['id']}: {verdict}: {text[:120]}"
+        every = policy.window()
+        note = (batch.get("desk") or {}).get("note") or {}
+        went = asked.get("at") if asked.get("message_id") else note.get("at") if batch.get("reply_to") else None
+        since = float(went or batch.get("sent_at") or batch.get("created_at") or 0)   # a legacy row: when composed
+        if now < since + every:
+            return None if verdict == "not yet" else f"{batch['id']}: {verdict}: {text[:120]}"
+        why = _tail(text, 300)
+        carried = _carry_over(seats, role, batch, now=now,
+                              expired={"verdict": verdict, "why": why, "since": since, "every": every})
+        said = (f"{batch['id']}: expired after {every / 60:g} min with no answer "
+                f"({verdict}{': ' + why[:100] if why else ''})")
+        if not carried:
+            log("expired", batch=batch["id"], verdict=verdict, why=why)
+            return f"{said}; nothing in it waits on the primary's answer: settled"
+        log("unanswered", batch=batch["id"], expired=verdict, why=why, carried=carried)
+        one = len(carried) == 1
+        return f"{said}; {len(carried)} open item{'' if one else 's'} ride{'s' if one else ''} the next batch"
     lines, odd = parse_reply(text, batch["id"], len(batch["items"]))
     log("answered", batch=batch["id"], lines=len(lines), ignored=odd, text=text, again=bool(asked))
     if lines:
@@ -714,17 +749,34 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
             doc["batches"][batch["id"]]["asked_again"] = {"at": now, "message_id": receipt.message_id}
         log("asked-again", batch=batch["id"], message_id=receipt.message_id)
         return f"{batch['id']}: no answer line; asked once"
-    with queue.edit(seats.store, role) as doc:
-        doc["batches"][batch["id"]].update(state="unanswered", answered_at=now)
-        for n in batch["items"]:
-            item = doc["items"].get(str(n))
-            if item and item.get("state") in queue.OPEN:
-                item["asked"] = int(item.get("asked") or 0) + 1
-        if not doc.get("window"):
-            every = policy.window()
-            doc["window"] = {"opened_at": now, "every": every, "why": f"{batch['id']} unanswered", "due_at": now + every}
+    _carry_over(seats, role, batch, now=now)
     log("unanswered", batch=batch["id"])
     return f"{batch['id']}: asked once, still no answer line: its items ride the next batch"
+
+
+def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
+    """The batch stops waiting for the primary's answer: its follow-up still had no answer line, or its reply window
+    closed (``expired``: the verdict and words of the read that expired it, and its window, kept on the row). Each of
+    its items still open is asked about once more and rides the next batch, which composes it under a new id and Door
+    key in the window already open, else in one the delivery table's window from now: the batch ends ``unanswered``.
+    An expiry that finds none open (each settled, or the Desk's) ends it ``answered`` instead: nothing is owed, nothing
+    sent. One transaction → the items carried."""
+    with queue.edit(seats.store, role) as doc:
+        row = doc["batches"][batch["id"]]
+        carried = [n for n in batch["items"] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
+        if expired is not None:
+            row["expired"] = {**expired, "at": now}
+        if expired is not None and not carried:
+            row.update(state="answered", answered_at=now, left=[])
+        else:
+            row.update(state="unanswered", answered_at=now)
+            for n in carried:
+                doc["items"][str(n)]["asked"] = int(doc["items"][str(n)].get("asked") or 0) + 1
+            if not doc.get("window"):
+                every = policy.window()
+                doc["window"] = {"opened_at": now, "every": every, "why": f"{batch['id']} unanswered",
+                                 "due_at": now + every}
+    return carried
 
 
 def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | None:

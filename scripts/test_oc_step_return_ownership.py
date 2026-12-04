@@ -37,10 +37,16 @@ def existing_job(key="main"):
     return {"key": key, "mode": "existing", "handle": "[ap:DOCK]", "form": "full"}
 
 
+def adjudicator_start(job="main"):
+    start = start_for(job)
+    start["argv"][1] = "opus55-xhigh"
+    return start
+
+
 def test_existing_adjudicator_dock_is_adopted_not_created(tmp_path):
     runtime = StepRuntime(tmp_path)
     dock_note = audit_dock(runtime)
-    run = run_block(id="audit-return", next=existing_job(), start=start_for())
+    run = run_block(id="audit-return", next=existing_job(), start=adjudicator_start())
     install(runtime, run, header=home_header(run))
     before = set(runtime.parents)
     result = execute(runtime)
@@ -96,7 +102,7 @@ def test_existing_mode_in_fanout_and_old_modes_unchanged(tmp_path):
     dock_note = audit_dock(runtime)
     jobs = [existing_job("audit"), full_job(key="next", carry={"threads": ["lesson"]}),
             {"key": "bookkeeping", "mode": "none"}]
-    run = run_block(next=jobs, start=[start_for("audit"), start_for("next")])
+    run = run_block(next=jobs, start=[adjudicator_start("audit"), start_for("next")])
     run["state"]["memory"]["threads"] = {"lesson": memory_entry("A lesson to carry.")}
     install(runtime, run, header=home_header(run),
             briefing="### Job · next\nThe follow-up brief, in the page's own words.")
@@ -120,7 +126,7 @@ def test_existing_mode_in_fanout_and_old_modes_unchanged(tmp_path):
     blinded = StepRuntime(tmp_path / "blinded")
     audit_dock(blinded)
     blind_run = run_block(id="blind-return", next=[existing_job("audit"), full_job(key="fresh", blinded=True)],
-                          start=[start_for("audit"), start_for("fresh")])
+                          start=[adjudicator_start("audit"), start_for("fresh")])
     install(blinded, blind_run, briefing="### Job · fresh\nThe clean-room brief.")
     blind = execute(blinded)
     fresh = blind["produce"]["sockets"]["fresh"]
