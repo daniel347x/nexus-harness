@@ -10,6 +10,7 @@ const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversat
 const {pane} = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static/' + name), 'utf8');
 const ORDER = read('manager-order.js'), RECORDS = read('edit-records.js'), DRAFTS = read('drafts.js'), DEFAULTS = read('refine-defaults.js'), CORE = read('refine-core.js'), SETTINGS = read('refine-settings.js');
+const STRUCTURE_PASS = read('structure-pass.js'), DICTATION = read('dictation.js'), COMPOSER_CORE = read('composer-core.js'), COMPOSER = read('composer.js'), COMPOSER_VIEW = read('composer-view.js'), PHONE_COMPOSER = read('phone-composer.js'), COMPOSER_DELIVERY = read('composer-delivery.js');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
 const CONTEXT_SERVICE = (() => { const file = path.join(__dirname, '../static/context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
 const ref = c => c.repeat(32), OLD = '11111111-1111-4111-8111-111111111111';
@@ -185,7 +186,7 @@ function phone() {
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + STRUCTURE_PASS + '\n' + DICTATION + '\n' + COMPOSER_CORE + '\n' + COMPOSER + '\n' + COMPOSER_VIEW + '\n' + PHONE_COMPOSER + '\n' + COMPOSER_DELIVERY + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   return {ctx, api, el, calls, launches};
@@ -300,7 +301,7 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
     return new Promise(resolve => { release = () => resolve({text:'Check the overnight test run.',cache:null}); }); }};
   const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
     .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
-  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
+  vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + STRUCTURE_PASS + '\n' + DICTATION + '\n' + COMPOSER_CORE + '\n' + COMPOSER + '\n' + COMPOSER_VIEW + '\n' + PHONE_COMPOSER + '\n' + COMPOSER_DELIVERY + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
   const api = ctx.api; api.drafts().load();
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   if (opencode) {

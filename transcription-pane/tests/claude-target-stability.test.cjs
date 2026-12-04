@@ -203,7 +203,7 @@ async function parityPhone(events){
     }};
   vm.createContext(ctx);
   const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
-  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('context-service.js')+'\n'+__u23Selection+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('context-service.js')+'\n'+__u23Selection+'\n'+read('structure-pass.js')+'\n'+read('dictation.js')+'\n'+read('composer-core.js')+'\n'+read('composer.js')+'\n'+read('composer-view.js')+'\n'+read('phone-composer.js')+'\n'+read('composer-delivery.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
   ctx.phone.state.target=t;ctx.phone.state.selected=t.executionId;
   el('m-draft').value='raw words';
   const outcome=await ctx.phone.refine();

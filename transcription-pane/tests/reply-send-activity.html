@@ -80,7 +80,8 @@
           fx.unknown.push(url);throw Error('No live IO: '+url);
         };
       }`;
-      const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
+      const loaderPhoneDeps=isPhone?await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
+      const boot=isPhone?loaderPhoneDeps.join('\n')+'\n'+m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(manager('1'))+';'}wire();window.page={state,drafts:()=>drafts,send,switchDraft,pollReceipts:pollClaudeManager,select:ref=>acceptClaudeTarget(ref,state.targetRevision,()=>true)};`;
       const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
       const markup=draftCss&&isPhone?phone.replaceAll('href="/','href="'):isPhone?phone:desktop;
       frame.srcdoc=markup.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)

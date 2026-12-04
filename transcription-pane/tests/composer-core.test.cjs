@@ -343,3 +343,96 @@ test('Reply Cancel send leaves each unjoined pill and its running work intact', 
   r.done('p4', 'Block two.'); assert.equal(r.s.pills.p4.text, 'Block two.');
   assert.equal(r.s.pills.p3.text, 'block one'); assert.equal(r.s.sendingNow, null);
 });
+
+test('manual structure uses the same ordered list and its captured Send waits for the result', () => {
+  const r = rig('Manager A'); r.type('p1', 'one two three four');
+  r.act({ type: 'refine', pill: 'p1' });
+  const refineId = r.s.pills.p1.work[0].id;
+  r.act({ type: 'structure', pill: 'p1', send: true, to: 'Manager A' });
+  r.act({ type: 'select', manager: 'Manager B' });
+  assert.deepEqual(r.s.pills.p1.work.map(j => j.kind), ['refine', 'structure', 'send']);
+  assert.equal(r.s.pills.p1.work[0].id, refineId);
+  r.done('p1', 'One two three four.');
+  assert.equal(r.s.pills.p1.work[0].kind, 'structure');
+  assert.equal(r.s.sendingNow, null);
+  r.done('p1', [{ op: 'format', find: 'One two three four.', replace: '**One two three four.**' }]);
+  assert.equal(r.s.pills.p1.text, '**One two three four.**');
+  assert.equal(r.s.pills.p1.to, 'Manager A');
+  assert.equal(r.s.pills.p1.phase, 'sending');
+  assert.equal(r.s.pills.p1.undo, 'One two three four.');
+});
+
+test('manual structure without Send is explicit, undoable and never opens a delivery', () => {
+  const r = rig(); r.type('p1', 'one two three four');
+  r.act({ type: 'structure', pill: 'p1' });
+  assert.equal(r.effects.filter(e => e.job === 'structure').length, 1);
+  r.done('p1', [{ op: 'format', find: 'one two three four', replace: '**one two three four**' }]);
+  assert.equal(r.s.pills.p1.text, '**one two three four**');
+  assert.equal(r.s.sendingNow, null);
+  assert.deepEqual(r.s.pills.p1.work, []);
+  r.act({ type: 'undo', pill: 'p1' }); assert.equal(r.s.pills.p1.text, 'one two three four');
+});
+
+test('Refine Cancel aborts its exact slot, keeps words and removes the queued Send', () => {
+  const r = rig(); r.type('p1', 'rough words');
+  r.act({ type: 'send', pill: 'p1', refineFirst: true });
+  const jobId = r.s.pills.p1.work[0].id;
+  r.act({ type: 'cancelRefine', pill: 'p1' });
+  assert.deepEqual(r.effects.filter(e => e.do === 'abort'), [{ do: 'abort', jobId }]);
+  assert.equal(r.s.pills.p1.text, 'rough words');
+  assert.equal(r.s.pills.p1.phase, 'writing');
+  assert.equal(r.s.pills.p1.sendId, null);
+  assert.equal(r.s.sendingNow, null);
+  assert.deepEqual(r.s.pills.p1.work, []);
+  assert.match(r.event({ type: 'jobDone', pill: 'p1', jobId, result: 'late replacement' }).refused, /no longer/);
+  assert.equal(r.s.pills.p1.text, 'rough words');
+});
+
+test('a failed manual Refine stops RA&S without sending or losing its words', () => {
+  const r = rig(); r.type('p1', 'rough words');
+  r.act({ type: 'send', pill: 'p1', refineFirst: true });
+  r.act({ type: 'jobFailed', pill: 'p1', reason: 'provider unavailable' });
+  assert.equal(r.s.pills.p1.text, 'rough words');
+  assert.equal(r.s.pills.p1.phase, 'writing');
+  assert.deepEqual(r.s.pills.p1.work, []);
+  assert.equal(r.s.sendingNow, null);
+  assert.match(C.status(r.s, 'p1'), /provider unavailable/);
+});
+
+test('Start keeps the existing empty-paragraph launch usable, unlike an empty chat Send', () => {
+  const r = rig(); write(r, 'new', 'new');
+  const pill = r.s.shown.new;
+  r.act({ type: 'send', pill, to: { name: 'Manager-Session-500' } });
+  assert.equal(r.s.pills[pill].phase, 'sending');
+  assert.equal(r.s.pills[pill].text, '');
+  assert.ok(r.s.pills[pill].sendId);
+  r.done(pill, { acknowledged: true });
+  assert.equal(r.s.pills[pill], undefined);
+  assert.match(r.event({ type: 'send', pill: r.s.shown.main }).refused, /nothing to send/i);
+});
+
+test('a real Reply or launch handoff preserves the front pill and uses the same Send slot', () => {
+  const r = rig(); r.type('p1', 'Dan is still dictating here.');
+  r.act({ type: 'receive', text: 'Submitted opening.', to: 'New Manager', sendId: 'retained-opening-id', send: true });
+  assert.equal(r.s.shown.main, 'p1');
+  assert.equal(r.s.pills.p1.text, 'Dan is still dictating here.');
+  assert.equal(r.s.pills.p2.sendId, 'retained-opening-id');
+  assert.equal(r.s.pills.p2.to, 'New Manager');
+  assert.equal(r.s.sendingNow, 'p2');
+  r.act({ type: 'receive', text: 'Reply sections.', to: 'Reply Manager', send: true });
+  assert.equal(r.s.pills.p3.phase, 'waiting');
+  r.done('p2', { acknowledged: true });
+  assert.equal(r.s.sendingNow, 'p3');
+});
+
+test('R11: a hidden empty pill disappears when its silent cut finishes', () => {
+  const r = rig(); r.type('p1', 'keep this pill');
+  r.act({ type: 'record' }); r.act({ type: 'plus', box: 'main' });
+  const blank = r.s.shown.main;
+  r.act({ type: 'say', audio: true }); r.act({ type: 'tapPill', pill: 'p1' });
+  assert.equal(r.s.chunks[1].pill, blank);
+  assert.ok(r.s.pills[blank], 'the packet still has its stamped pill');
+  r.act({ type: 'heard', chunk: 1, text: '' });
+  assert.equal(r.s.pills[blank], undefined);
+  assert.deepEqual(r.s.order.main, ['p1']);
+});

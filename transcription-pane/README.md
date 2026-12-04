@@ -2312,14 +2312,27 @@ and size checks run as for typing. Ctrl+V still pastes plain text. A copy that p
 
 ### Several drafts, each refining in the background (desktop and phone)
 
-The `/m` main composer is being moved to `composer-core.js`, `composer.js` and
-`composer-view.js`: one current text per pill, one ordered work list, one snapshot under
-`pane_composer_v1`, and no import of old drafts. The versioned-store description below remains
-the deferred desktop path. The phone migration is not yet integration-ready; its exact stop,
-remaining legacy glue and failed page proof are recorded in [ap:M3HAJR].
+The `/m` main composer, ↳ reason and ＋ New Manager paragraphs use `composer-core.js`,
+`composer.js` and `composer-view.js`: one current text per pill, one ordered work list and
+one snapshot under `pane_composer_v1`, without importing or deleting old drafts. A Send freezes
+its pill and captures its destination; the box moves on, while chunks and Refine finish before
+that Send. A second Send waits for the first. Failed or uncertain delivery keeps the words and
+retained id; only the adapter acknowledgement removes them. Refine's Cancel stops its core job
+and continuation without losing words. Session-start words leave only once the launch holds
+their captured opening. Reply's delivery bridge uses this same core Send slot; Reply's own
+instruction and blocks, notes and Boom are still awaiting their surface migration.
+
+The strip keeps the pill's colour and stable position. Its ✕ asks once when words are present;
+the labelled **Delete draft** remains direct. **Restore deleted draft** restores the one bin slot.
+There is one Undo, no parked-result menu, no idle structure pass and no old-original history.
+One tab owns the snapshot; another offers one tap to take it back, never a merge.
+The build's complete page proof and remaining surface work are recorded in [ap:M3HAJR].
+
+**Deferred desktop main box:** the versioned-store details below apply to that unchanged path,
+not to the phone core.
 
 A row of colour chips above the text box, one per draft, each showing its first words (`static/drafts.js` /
-`drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
+`drafts.css`, mounted by `app.js` `wire()`). A tap puts that draft in the box; Refine, After
 ---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
 colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
 the box. Click or tap a chip's **✕** to delete it without opening it; since 2026-12-03 (Dan's request: the ✕ sits
@@ -2990,14 +3003,17 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 
 **🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
 window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
-words, and Boom's question box share `static/dictation-flow.js` over the existing `opcDictation.create` recorder.
+words, and Boom's question box use the shared microphone engine. The phone main and session-start
+boxes now use the composer directly; the still-unmigrated Reply, note and Boom views and the deferred
+desktop main/start paths retain `static/dictation-flow.js` over `opcDictation.create`.
 The shared control says **🎙 Record** while idle (the phone main box keeps its large 🎙). In Reply it is the leftmost
 button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap **🎙 Record** to
 start; the second button then appears: **⏎** submits a chunk while recording continues. **⏸** submits and pauses;
 **▶** resumes. While paused, the second button finishes. Each chunk is appended and kept by that box's existing text owner, then
 its ordinary Refine cleans only that chunk with the earlier words as context. Scribe's doubted words use one shared
 block in `refine-core.js`, from `refine-defaults.js`; manual typed and Wispr requests carry no such block.
-The existing `opcStructure` lane structures the whole settled draft at Finish, as well as during idle gaps.
+The phone core structures only at Finish or an explicit Structure action. The legacy
+`opcStructure` lane still supplies Finish and idle work for the unmigrated surfaces.
 
 | Box | Refine context | Paused finish action |
 |---|---|---|
@@ -3287,7 +3303,7 @@ OpenCode `operationId` through its existing intent/execute/native-id routes. The
 retained id. Typing and Send remain usable when snapshot writes fail: if all writes fail through
 delivery, reload can restore old words without their id, and a later explicit Send can mint a new
 id and duplicate them. This is an accepted named limitation, not a persistence gate or another store.
-The live phone binding and its page proof remain unfinished in [ap:M3HAJR].
+The multi-surface migration and its complete page proof remain unfinished in [ap:M3HAJR].
 
 The textarea has no `maxlength`. Send intentionally trims **boundary whitespace only**; internal newlines,
 Unicode and the entire body/tail pass via `JSON.stringify` to `/api/send`, server `Content-Length` read, and the
@@ -6508,7 +6524,11 @@ desktop callers keep their current controls and delivery behavior.
 not a browser layout check. Both recorder views use `opcDictation.wireButton` for the existing
 touch/pen follow-up-click correction, mouse/keyboard activation and paused Finish hold.
 `phone-composer-adapter.test.cjs` checks the phone's Refine/structure ports over the real shared
-request engines. This adapter has no Send or loader; it is not a claim of live phone migration.
+request engines. `composer-delivery.test.cjs` checks the actual Claude and OpenCode JavaScript
+adapters over closed protocol stand-ins. `composer-storage-limitation.test.cjs` names the accepted
+lost-id-through-delivery-and-reload duplicate case. These are not native-process or live-provider proof.
+`phone-pills` now observes the real core and proves retained-id acknowledgement/removal on the
+actual page while keeping its recording, deletion, scrolling and cancellation checks.
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.

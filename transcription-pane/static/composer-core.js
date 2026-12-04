@@ -13,11 +13,11 @@
     reply: { multi: true,  label: 'Reply',          verb: 'send',   going: 'sending to', done: 'Delivered', closes: true },
     note:  { multi: false, label: 'Note',           verb: 'save',   going: 'saving to',  done: 'Saved', closes: true },
     boom:  { multi: false, label: 'Boom answer',    verb: 'answer', going: 'answering',  done: 'Answered', closes: true },
-    sub:   { multi: false, label: '↳ reason',       verb: 'start',  going: 'starting',   done: 'Started', closes: true },
-    new:   { multi: false, label: '＋ New Manager', verb: 'start',  going: 'starting',   done: 'Started', closes: true },
+    sub:   { multi: false, label: '↳ reason',       verb: 'start',  going: 'starting',   done: 'Started', closes: true, allowEmpty: true },
+    new:   { multi: false, label: '＋ New Manager', verb: 'start',  going: 'starting',   done: 'Started', closes: true, allowEmpty: true },
   });
   const FROZEN = new Set(['waiting', 'sending']);
-  const WORLD = new Set(['heard', 'heardFailed', 'jobDone', 'jobFailed', 'reload', 'otherTab', 'takeBack']);
+  const WORLD = new Set(['heard', 'heardFailed', 'jobDone', 'jobFailed', 'micReady', 'reload', 'otherTab', 'takeBack']);
   const clone = x => JSON.parse(JSON.stringify(x));
   const words = t => String(t || '').trim() ? String(t).trim().split(/\s+/).length : 0;
   const front = s => s.stack[s.stack.length - 1];
@@ -44,7 +44,7 @@
   // R1 and R7: this is the only current text; a changed text no longer names the old Send.
   function setText(p, text) {
     if (p.text === text) return;
-    p.text = text; p.sendId = null;
+    p.text = text; p.sendId = null; p.note = '';
     if (p.phase === 'failed') { p.phase = 'writing'; p.note = ''; p.to = null; }
   }
   function newPill(ctx, box) {
@@ -142,7 +142,7 @@
         }
         // R5: only one Send on its way per page. The next one's head remains queued.
         if (s.sendingNow && s.sendingNow !== id) return;
-        if (!p.text.trim()) {
+        if (!p.text.trim() && !kindOf(s, p.box).allowEmpty) {
           p.work.shift(); p.phase = 'writing'; p.to = null;
           ctx.notes.push('The ' + name(s, id) + ' had nothing to ' + kindOf(s, p.box).verb + '; it is back to writing.');
           continue;
@@ -196,7 +196,7 @@
   function beginSend(ctx, id, opts = {}) {
     const s = ctx.s, p = s.pills[id], kind = kindOf(s, p.box);
     if (FROZEN.has(p.phase)) return 'The ' + name(s, id) + ' is already ' + p.phase + '.';
-    if (!p.text.trim() && !p.work.some(j => j.kind === 'chunk')) return 'There is nothing to ' + kind.verb + '.';
+    if (!kind.allowEmpty && !p.text.trim() && !p.work.some(j => j.kind === 'chunk')) return 'There is nothing to ' + kind.verb + '.';
     // An uncertain retry is the same Send, including its destination, not a new message
     // with the same id to whichever Manager happens to be selected after a reload.
     if (!p.sendId) p.to = clone(opts.to === undefined ? target(s, p.box) : opts.to);
@@ -231,7 +231,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Captures the Send destination orders work including explicit manual structure on the same list serializes Sends and applies the shared passage and edit engines. Ownership loss stops the recorder in state and shell; named reload and storage-failure gaps remain explicit.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Failed manual Refine stops its continuation. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -239,6 +239,17 @@
     const pillOf = id => s.pills[id] || null;
     if (!s.owner && !WORLD.has(e.type)) return no('The pills are open in another tab. Take them back to write here.');
     switch (e.type) {
+      case 'receive': {
+        const box = e.box || 'main';
+        if (!s.boxes[box]) return no('That box is not registered.');
+        const id = newPill(ctx, box), p = s.pills[id];
+        p.text = String(e.text || ''); p.sendId = e.sendId || null; p.to = clone(e.to ?? null);
+        if (e.send) {
+          const why = beginSend(ctx, id, { to: e.to });
+          if (why) return no(why);
+        }
+        break;
+      }
       case 'type': {
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '; use ✕ Cancel send while it waits.');
@@ -248,14 +259,27 @@
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '.');
         if (!p.text.trim()) return no('Nothing to refine.');
+        p.note = '';
         enqueue(ctx, p, { kind: 'refine', stage: 'queued', selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, afterBreak: !!e.afterBreak });
         pump(ctx, p.id); break;
+      }
+      case 'cancelRefine': {
+        const p = pillOf(e.pill), job = p?.work[0];
+        if (!job || !['refine', 'chunk'].includes(job.kind) || !['running', 'cleaning'].includes(job.stage)) return no('Nothing is refining on this pill.');
+        ctx.effects.push({ do: 'abort', jobId: job.id });
+        p.work.shift();
+        if (job.kind === 'chunk') delete s.chunks[job.n];
+        p.work = p.work.filter(j => !['send', 'write'].includes(j.kind));
+        p.phase = 'writing'; if (!p.sendId) p.to = null;
+        p.note = 'Refine cancelled; words kept. Nothing sent.';
+        ctx.notes.push(p.note); pump(ctx, p.id); startNextSend(ctx); break;
       }
       case 'structure': {
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '.');
         if (e.send && front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, 'Structure and Send');
         if (!p.text.trim() && !p.work.length) return no('Nothing to structure.');
+        p.note = '';
         enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
         if (e.send) { const why = sendPill(ctx, p.id, { to: e.to }); if (why) return no(why); }
         else pump(ctx, p.id);
@@ -287,7 +311,8 @@
         const buffered = front(s) === p.box && s.shown[p.box] === p.id && r.mode === 'recording' && (r.audio || r.heard.trim());
         // R10: the only confirmation. A cut not yet transcribed also holds words.
         if ((p.text.trim() || p.work.length || buffered) && !e.confirmed) {
-          return no('A pill with words asks first.', 'Delete the ' + name(s, p.id) + ' (' + words(p.text) + ' words' + (p.work.length || buffered ? ', more on the way' : '') + ')?');
+          return no('A pill with words asks first.', 'Delete the ' + name(s, p.id) + ' (' + words(p.text) + ' words' + (p.work.length || buffered ? ', more on the way' : '') + ')?' +
+            (p.text.trim() ? '\n\n' + p.text.trim().slice(0, 240) : ''));
         }
         if (front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, '✕');
         if (s.bin && s.pills[s.bin]) {
@@ -330,8 +355,10 @@
       }
       case 'record':
         if (r.mode !== 'off') return no('The microphone is already ' + r.mode + '.');
-        r.mode = 'recording'; r.heard = ''; r.audio = false;
+        r.mode = 'recording'; r.heard = ''; r.audio = false; r.starting = true;
         ctx.effects.push({ do: 'mic', what: 'start' }); break;
+      case 'micReady':
+        r.starting = false; break;
       case 'say':
         if (r.mode !== 'recording') return no('The microphone is ' + r.mode + '.');
         if (e.words) r.heard = (r.heard + ' ' + e.words).trim();
@@ -350,7 +377,7 @@
       case 'finish': {
         if (r.mode === 'off') return no('Nothing is recording.');
         const n = cut(ctx, e.send ? '📤 Finish and send' : 'Finish');
-        r.mode = 'off'; ctx.effects.push({ do: 'mic', what: 'stop' });
+        r.mode = 'off'; r.starting = false; ctx.effects.push({ do: 'mic', what: 'stop' });
         const id = n ? s.chunks[n].pill : s.shown[front(s)], p = s.pills[id];
         if (!p || FROZEN.has(p.phase)) break;
         if (p.text.trim() || p.work.length) enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
@@ -420,7 +447,14 @@
             if (job.kind === 'refine') p.undo = p.text;
             const { start, end } = job.region;
             setText(p, p.text.slice(0, start) + e.result + p.text.slice(end));
-          } else ctx.notes.push('The ' + job.kind + ' result did not apply; the words stay.');
+          } else {
+            p.note = ok ? 'The Refine result did not apply; words kept.' : 'Refine failed: ' + (e.reason || 'no result') + ' · words kept.';
+            ctx.notes.push(p.note);
+            if (job.kind === 'refine') {
+              p.work = p.work.filter(j => !['send', 'write'].includes(j.kind));
+              p.phase = 'writing'; if (!p.sendId) p.to = null;
+            }
+          }
           if (job.kind === 'chunk') delete s.chunks[job.n];
         } else if (job.kind === 'structure') {
           if (ok && p.text === job.base) {
@@ -461,12 +495,15 @@
       case 'reload':
         return { state: fromSnapshot(snapshot(s)), effects: [{ do: 'save' }], notes: ['Words restored; nothing runs by itself. In-flight chunks do not land after reload.'], refused: null, ask: null };
       case 'otherTab':
-        s.owner = false; r.mode = 'off'; r.heard = ''; r.audio = false; break;
+        s.owner = false; r.mode = 'off'; r.heard = ''; r.audio = false; r.starting = false; break;
       case 'takeBack':
         if (s.owner) return no('This tab already owns the pills.');
         s.owner = true; break;
       default: return no('Unknown action ' + e.type + '.');
     }
+    // R11 also runs after asynchronous work: a silent cut can leave an empty pill
+    // whose view was changed while its packet was still on the way.
+    for (const box of Object.keys(s.boxes)) sweep(ctx, box);
     ctx.effects.push({ do: 'save' });
     return { state: s, effects: ctx.effects, notes: ctx.notes, refused: null, ask: null };
   }
@@ -522,7 +559,7 @@
     const then = rest.length ? ' · then ' + rest.map(j => jobWords(s, p, j)).join(' → ') : '';
     if (p.phase === 'waiting') return '📤 Waiting to ' + (p.to === 'the block writer' ? 'write blocks' : KINDS[s.boxes[p.box].kind].verb + ' to ' + destination(p.to)) +
       (head ? ': now ' + jobWords(s, p, head) : '') + then;
-    return !head ? (p.text.trim() ? 'Writing · nothing in the background' : 'Empty') : jobWords(s, p, head) + then;
+    return !head ? p.note || (p.text.trim() ? 'Writing · nothing in the background' : 'Empty') : jobWords(s, p, head) + then;
   }
   function recorderLine(s) {
     const r = s.recorder, id = s.shown[front(s)], p = s.pills[id];

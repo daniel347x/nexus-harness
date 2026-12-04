@@ -20,8 +20,8 @@
  * (→ Send closes the view itself the moment its Refine starts).
  * A region Refine in the instruction or a pill is followed by the 🧱 background structure pass (replyStructure: headings and
  * paragraphs, never his words), and Send waits for one running on a pill it sends.
- * Send sends the ticked pills (words in a pill tick it) as ONE ordinary draft through the page's ordinary Send (host.send: journal,
- * receipt, steer, reconnect). Once staged the draft owns the words; a stop names that chip and the next step in Reply. A draft he has
+ * Send hands the ticked pills to the page's ordinary Send (host.send): the phone core, or the deferred desktop draft owner.
+ * Once handed over that owner keeps the words and retained delivery evidence; a stop names its pill and the next step. A draft he has
  * not yet had in the box (unread, ✎ on its chip) does not count as words until it has been shown there, so nothing he hasn't seen goes out.
  * A reply is per turn and per device: kept in browser storage, read back, one entry per turn, garbage-collected on every load and
  * save (GC_AGE untouched, GC_COUNT newest); deleted for good, every stored copy, from its ↩ pill's ✕ or hold menu or the view's 🗑 Delete,
@@ -1114,7 +1114,7 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble chosen pills through ordinary Send with captured Reply authority. Words-only source text may literally discuss reasoning tags; the writer reasoning guard still applies to generated related blocks. Once staged only that draft owns submitted words. Report stops or uncertainty with its chip and next step; no restage or retry. Unchosen pills stay here.,
+  //   comment=Assemble chosen sections through ordinary Send with captured Reply authority. The phone hands them to its core and the deferred desktop keeps its draft owner. Words-only source text may literally discuss reasoning tags; the writer reasoning guard still applies to generated related blocks. Only an actual stop is reported with the owning pill and next step. An acknowledged outcome is not a failure and no branch restages or retries. Unchosen pills stay here.,
   // ]
   async function send(r, only = null, bound = null) {
     if (submitting.has(r)) return 'pending';
@@ -1150,7 +1150,7 @@
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     finally { submitting.delete(r); }
     if (staged.outcome) {
-      const report = result => { if (result) reportSendStop(r, staged, result); };
+      const report = result => { if (result?.reason) reportSendStop(r, staged, result); };
       void staged.outcome.then(report, e => report({ reason: e?.message || 'the Send did not report an outcome', uncertain: true }));
     }
     const here = view?.reply === r;
@@ -1164,11 +1164,13 @@
   }
 
   // The staged draft, not this message, owns the words and receipt. Persist the status even if no other pills remain.
-  function reportSendStop(r, { store, id }, { reason, uncertain }) {
-    const draft = store.get(id), chip = draft && draft.mark !== 'sent' ? store.nameOf(id) : null;
-    if (chip && !uncertain && draft.mark !== 'failed') store.mark(id, 'failed', reason);
+  function reportSendStop(r, { store, composer, id }, { reason, uncertain }) {
+    const draft = composer ? composer.state().pills[id] : store.get(id);
+    const chip = composer ? draft && draft.color + ' pill' : draft && draft.mark !== 'sent' ? store.nameOf(id) : null;
+    if (!composer && chip && !uncertain && draft.mark !== 'failed') store.mark(id, 'failed', reason);
     const text = (uncertain ? 'Send did not confirm delivery: ' : 'Not sent: ') + reason + (chip ? ' · Your words are on the ' + chip + ' draft chip above Refine.' : '') +
-      (uncertain ? ' Check the Send receipt or conversation before trying again.'
+      (composer ? ' Close Reply and open that pill. Send again keeps its retained id and destination.'
+        : uncertain ? ' Check the Send receipt or conversation before trying again.'
         : chip ? ' Close Reply, select that chip, check the Manager and Send when ready.' : ' Check the draft row and Status messages.');
     const current = (view?.reply.key === r.key ? view.reply : replies.get(r.key)) || r;
     settle(current);

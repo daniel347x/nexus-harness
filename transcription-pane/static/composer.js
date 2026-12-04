@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
   const KEY = 'pane_composer_v1';
-  const CUTS = new Set(['plus', 'tapPill', 'delete', 'restore', 'openBox', 'closeBox', 'chunk', 'pause', 'finish', 'send', 'write']);
+  const CUTS = new Set(['plus', 'tapPill', 'delete', 'restore', 'openBox', 'closeBox', 'chunk', 'pause', 'finish', 'send', 'structure', 'write']);
   const copy = x => JSON.parse(JSON.stringify(x));
   function freeze(value) {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One page's composer shell: persists one snapshot before running effects owns the one tab token runs the recorder and surface adapters and publishes immutable state. Lost ownership or reload invalidates old callbacks without merging words or restarting work. Each Send needs its adapter's explicit acknowledgement before the core removes its words.,
+  //   comment=One page's composer shell: makes nonblocking snapshot writes before effects owns the one tab token and runs the recorder and surface adapters. Job signals implement Refine Cancel in the core's existing slot; recorder readiness repaints only after hardware opens. Lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -26,9 +26,9 @@
     const now = options.now || (() => new Date().toISOString());
     const notice = options.notice || (() => {});
     const owner = uuid(), subscribers = new Set(), adapters = new Map(Object.entries(options.adapters || {}));
-    const audio = new Map(), pending = new Set(), log = [];
+    const audio = new Map(), pending = new Set(), controllers = new Map(), log = [];
     let state, epoch = 0, destroyed = false, eventNumber = 0, recorder = options.recorder || null;
-    let saving = false, lastStorageError = null;
+    let saving = false, lastStorageError = null, claimed = false;
 
     function stored() {
       const raw = storage?.getItem(KEY);
@@ -50,7 +50,7 @@
       try {
         storage?.setItem(KEY, JSON.stringify({ v: 1, owner, snapshot: core.snapshot(state) }));
         if (!storage) throw new Error('browser storage is unavailable');
-        lastStorageError = null;
+        lastStorageError = null; claimed = true;
       } catch (error) {
         if (lastStorageError !== error.message) {
           lastStorageError = error.message;
@@ -72,28 +72,33 @@
       return work;
     }
     function live(mine) { return !destroyed && epoch === mine && state.owner; }
-    function jobContext(effect) {
+    function jobContext(effect, signal) {
       const p = state.pills[effect.pill], job = p?.work[0], box = p && state.boxes[p.box];
       if (!job || job.id !== effect.jobId) return null;
-      return freeze({ pill: p.id, box: copy(box), text: p.text, job: copy(job), to: copy(p.to), sendId: p.sendId,
-        doubted: job.kind === 'chunk' ? copy(state.chunks[job.n]?.doubted || null) : null });
+      return Object.freeze({ ...freeze({ pill: p.id, box: copy(box), text: p.text, job: copy(job), to: copy(p.to), sendId: p.sendId,
+        doubted: job.kind === 'chunk' ? copy(state.chunks[job.n]?.doubted || null) : null }), signal });
     }
     function runJob(effect) {
-      const context = jobContext(effect); if (!context) return;
+      const controller = new AbortController(), context = jobContext(effect, controller.signal); if (!context) return;
+      controllers.set(effect.jobId, controller);
       const mine = epoch, adapter = adapterFor(context.box);
       const kind = context.job.kind === 'chunk' ? 'refine' : context.job.kind;
+      const current = () => live(mine) && state.pills[context.pill]?.work[0]?.id === context.job.id;
       observe(Promise.resolve().then(() => {
-        if (!live(mine)) return;
+        if (!current()) return;
         return adapter[kind](context);
       }).then(result => {
-        if (!live(mine)) return;
+        if (!current()) return;
         // This is the acknowledgement boundary, not mere completion of a fetch.
         // Each adapter proves and names its own receipt semantics.
         if (kind === 'send' && result?.acknowledged !== true) throw new Error(result?.reason || 'Delivery was not acknowledged; it may have arrived.');
         dispatch({ type: 'jobDone', pill: context.pill, jobId: context.job.id, result });
       }).catch(error => {
-        if (live(mine)) dispatch({ type: 'jobFailed', pill: context.pill, jobId: context.job.id, reason: error?.message || String(error) });
-      }));
+        if (current()) {
+          notice((kind === 'send' ? 'Send failed or uncertain: ' : 'The ' + kind + ' stopped: ') + (error?.message || error) + ' · words kept.', true);
+          dispatch({ type: 'jobFailed', pill: context.pill, jobId: context.job.id, reason: error?.message || String(error) });
+        }
+      }).finally(() => controllers.delete(effect.jobId)));
     }
     function transcribe(effect) {
       const mine = epoch;
@@ -119,7 +124,10 @@
       try {
         const task = effect.what === 'start' ? recorder.start() : effect.what === 'resume' ? recorder.resume()
           : effect.what === 'pause' ? recorder.pause() : recorder.stop();
-        observe(Promise.resolve(task).catch(error => {
+        if (effect.what === 'start' && !task?.then && live(mine)) dispatch({ type: 'micReady' });
+        observe(Promise.resolve(task).then(() => {
+          if (effect.what === 'start' && task?.then && live(mine)) dispatch({ type: 'micReady' });
+        }).catch(error => {
           if (!live(mine)) return;
           notice('The microphone could not continue: ' + (error?.message || error), true);
           if (state.recorder.mode !== 'off') dispatch({ type: 'finish', send: false });
@@ -132,6 +140,7 @@
     function effects(rows) {
       for (const effect of rows) {
         if (effect.do === 'run') runJob(effect);
+        else if (effect.do === 'abort') controllers.get(effect.jobId)?.abort();
         else if (effect.do === 'transcribe') transcribe(effect);
         else if (effect.do === 'mic') microphone(effect);
       }
@@ -140,6 +149,7 @@
     function loseOwnership() {
       if (!state.owner) return;
       epoch++;
+      for (const controller of controllers.values()) controller.abort();
       state = freeze(core.reduce(state, { type: 'otherTab' }).state);
       audio.clear();
       if (recorder) observe(Promise.resolve(recorder.stop()).then(() => recorder.release?.()));
@@ -147,10 +157,16 @@
     }
     function dispatch(event) {
       if (destroyed) return { state, effects: [], notes: [], refused: 'This composer has closed.', ask: null };
-      if (state.owner) {
+      const entering = epoch;
+      if (state.owner && claimed) {
         try { const saved = stored(); if (saved?.owner && saved.owner !== owner) loseOwnership(); }
         catch (_) { /* An unavailable store does not stop editing or Send. */ }
       }
+      // Until this page has saved its own claim, the loaded token can be a dead
+      // pre-reload owner. Failed storage must not turn that token into a gate.
+      // A real new claim still arrives through the storage-event owner below.
+      if (epoch !== entering && ['heard', 'heardFailed', 'jobDone', 'jobFailed', 'micReady'].includes(event.type))
+        return { state, effects: [], notes: [], refused: 'That callback belongs to the previous tab owner.', ask: null };
       // The engine owns only PCM. Mark buffered audio in the core before a cut, so the
       // reducer alone stamps the destination. No per-box recorder follows a draft.
       if (state.owner && state.recorder.mode === 'recording' && CUTS.has(event.type) && recorder?.hasAudio()) {
@@ -194,6 +210,10 @@
       subscribe(fn) { subscribers.add(fn); fn(state); return () => subscribers.delete(fn); },
       register(boxOrKind, adapter) { adapters.set(boxOrKind, adapter); return () => { if (adapters.get(boxOrKind) === adapter) adapters.delete(boxOrKind); }; },
       dispatch,
+      receive(text, opts = {}) {
+        const pill = 'p' + state.nextPill;
+        return { ...dispatch({ type: 'receive', text, ...opts }), pill };
+      },
       openBox: (box, kind, to, title) => dispatch({ type: 'openBox', box, kind, to, title }),
       closeBox: box => dispatch({ type: 'closeBox', box }),
       plus: box => dispatch({ type: 'plus', box }),
@@ -208,6 +228,7 @@
       restore: () => dispatch({ type: 'restore' }),
       undo: pill => dispatch({ type: 'undo', pill }),
       refine: (pill, scope = {}) => dispatch({ type: 'refine', pill, ...scope }),
+      cancelRefine: pill => dispatch({ type: 'cancelRefine', pill }),
       send: (pill, opts = {}) => dispatch({ type: 'send', pill, ...opts, to: capture(pill, opts.to) }),
       cancelSend: pill => dispatch({ type: 'cancelSend', pill }),
       write: (pill, opts = {}) => dispatch({ type: 'write', pill, ...opts }),
@@ -224,7 +245,7 @@
       discardChunk: chunk => dispatch({ type: 'discardChunk', chunk }),
       takeBack() {
         if (state.owner) return dispatch({ type: 'takeBack' });
-        epoch++; audio.clear(); state = freeze({ ...load(), owner: false });
+        epoch++; audio.clear(); claimed = false; state = freeze({ ...load(), owner: false });
         return dispatch({ type: 'takeBack' });
       },
       status: pill => core.status(state, pill),

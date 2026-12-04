@@ -14,8 +14,8 @@
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
-    const [sessionsHtml, sessionsCss, conversationReader, conversation, viewer, reading, quotaHalt, handleLinks, mHtml, mCss, mJs, progHtml, progCss, marked, purify, markdown, defaults, core, refineSettings, refineView, seenLatest, highlighter, diffView, diffCss, marksJs, shim]=
-      await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'tool-reading.js', 'quota-halt.js', 'handle-links.js', 'm.html', 'm.css', 'm.js', 'm-programs.html', 'm-programs.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'marks.js', '../tests/marks-legacy-shim.js'].map(n=>read(n)));
+    const [sessionsHtml, sessionsCss, conversationReader, conversation, viewer, reading, quotaHalt, handleLinks, mHtml, mCss, mJs, progHtml, progCss, marked, purify, markdown, defaults, core, refineSettings, refineView, seenLatest, highlighter, diffView, diffCss, marksJs, shim, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=
+      await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'tool-reading.js', 'quota-halt.js', 'handle-links.js', 'm.html', 'm.css', 'm.js', 'm-programs.html', 'm-programs.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'seen-latest.js', 'vendor/highlight.min.js', 'diff-view.js', 'diff-view.css', 'marks.js', '../tests/marks-legacy-shim.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(n=>read(n)));
     // U23 T12 conditional bootstrap: the exact conversation-selection.js bytes when the asset exists; absent at the base,
     // the unchanged real base shell loads (no stub, no skip). The literal asset name is what P3.1 checks for.
     const readIfPresent=async name=>{const r=await fetch(new URL(name,base));if(r.status===404)return '';if(!r.ok)throw Error(name+' loader response: '+r.status);return (await r.text())+'\n';};
@@ -255,7 +255,7 @@
           await round();const second=keysOf(dw),desktopAfter=measure(dw);
           // The phone page: two chip choices, a cross-frame Show and ✕, over its own real chip strip.
           const frame=document.getElementById('phone');
-          frame.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
+          frame.srcdoc=inline(mHtml,[mCss,opcLoaderDraftsCss,diffCss,opcLoaderFlowCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
           await new Promise(r=>frame.onload=r);
           const pw=frame.contentWindow,pdoc=pw.document,m=id=>pdoc.getElementById('m-'+id),papi=fx.phone;
           Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
@@ -412,7 +412,7 @@
     await api.setView('week');
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
-    phone.srcdoc=inline(mHtml,[mCss,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
+    phone.srcdoc=inline(mHtml,[mCss,opcLoaderDraftsCss,diffCss,opcLoaderFlowCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,...(selectionJs?[selectionJs]:[]),conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,mJs+'\nwindow.top.historyFixture.phone=phoneManager;',handleLinks]);
     await new Promise(r=>phone.onload=r);
     const pw=phone.contentWindow,pdoc=pw.document,m=id=>pdoc.getElementById('m-'+id),papi=fx.phone;
     Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});

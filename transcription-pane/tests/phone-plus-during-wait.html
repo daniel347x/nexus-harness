@@ -15,11 +15,11 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async n=>(n==='sessions.js'||n==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(n,base))).text();
-    const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
+    const [html,css,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','dictation-flow.js',
-      'conversation-reader.js','m.js'].map(read));
+      'conversation-reader.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css','m.js'].map(read));
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     if (contextService) scripts[5] += '\n' + contextService;
@@ -96,7 +96,7 @@
     const frame=document.getElementById('phone');
     async function boot(){
       fixture.api=null;fixture.sends=[];fixture.chunks=[];fixture.refine=[];fixture.deferSend=false;fixture.releaseSend=null;fixture.holdChunk=0;fixture.releaseChunk=null;
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+opcLoaderDraftsCss+'\n'+opcLoaderFlowCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
       const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;

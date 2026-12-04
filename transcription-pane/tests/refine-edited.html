@@ -17,6 +17,8 @@
     for(const kind of ['desktop','phone']){
       const mobile=kind==='phone',fx=refineEditedFixture[kind]={errors:[],calls:[],requests:[]};
       const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','drafts.js','conversation-reader.js','conversation-selection.js'];
+      const loaderPhoneDeps=mobile?await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read)):[];
+      const loaderPhoneCss=mobile?await Promise.all(['drafts.css','dictation-flow.css'].map(read)):[];
       const [html,css,...scripts]=await Promise.all([mobile?'m.html':'index.html',mobile?'m.css':'style.css',...names,mobile?'m.js':'app.js'].map(read));
       const mock=`{
         const fx=parent.refineEditedFixture[${JSON.stringify(kind)}],store=new Map([
@@ -53,8 +55,8 @@
       `;
       const frame=document.createElement('iframe');frame.className=kind;frame.title=kind+' editor';document.getElementById('editors').append(frame);
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g,'')
-        .replace('</head>',()=>'<style>'+css+'\ntextarea{overflow-anchor:none!important}</style></head>')
-        .replace('</body>',()=>[mock,...scripts.slice(0,2),stub,...scripts.slice(2,-1),tail].map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
+        .replace('</head>',()=>'<style>'+css+(mobile?loaderPhoneCss.join('\n'):'')+'\ntextarea{overflow-anchor:none!important}</style></head>')
+        .replace('</body>',()=>[mock,...scripts.slice(0,2),stub,...scripts.slice(2,-1),...(mobile?loaderPhoneDeps:[]),tail].map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
       await new Promise(resolve=>frame.onload=resolve);
       await until(()=>fx.api?.drafts()?.active(),'the '+kind+' draft store');
       const w=frame.contentWindow,d=w.document,box=d.getElementById(mobile?'m-draft':'transcript'),store=fx.api.drafts();

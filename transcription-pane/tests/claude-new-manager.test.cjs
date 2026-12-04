@@ -10,6 +10,14 @@ const ORDER = fs.readFileSync(path.join(__dirname, '../static/manager-order.js')
 const REFINE_DEFAULTS = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const REFINE_SETTINGS = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
 const CONTEXT_SERVICE = fs.readFileSync(path.join(__dirname, '../static/context-service.js'), 'utf8');
+const REFINE_CORE = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const STRUCTURE_PASS = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
+const DICTATION = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf8');
+const COMPOSER_CORE = fs.readFileSync(path.join(__dirname, '../static/composer-core.js'), 'utf8');
+const COMPOSER = fs.readFileSync(path.join(__dirname, '../static/composer.js'), 'utf8');
+const COMPOSER_VIEW = fs.readFileSync(path.join(__dirname, '../static/composer-view.js'), 'utf8');
+const PHONE_COMPOSER = fs.readFileSync(path.join(__dirname, '../static/phone-composer.js'), 'utf8');
+const COMPOSER_DELIVERY = fs.readFileSync(path.join(__dirname, '../static/composer-delivery.js'), 'utf8');
 const ref = c => c.repeat(32);
 const OLD = '11111111-1111-4111-8111-111111111111';
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -458,7 +466,7 @@ function phone({storage=new Map(),oc=null}={}) {
   vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;',ctx); vm.runInContext(RECORDS,ctx); vm.runInContext(DRAFTS,ctx);
   const source=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8').replace(/\nphoneManager\.start\(\);\s*$/,'\n')
     .replace('rules:{backendOf','test:{adoptLaunched,adoptOpenCodeLaunch,restoreOpenCodeLaunch,openingNotSent,launch:phoneLaunchManager,restore:()=>{if(typeof restoreNativeLaunch === "function")restoreNativeLaunch();}},rules:{backendOf');
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+REFINE_CORE+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);
   const api=ctx.api;api.drafts().load();api.state.selected='cc-'+OLD;
   el('m-new-runtime').value='claude'; el('m-new-model').value='claude-opus-5-5';el('m-new-effort').value='high';
   return {ctx,api,el,storage,server,row};

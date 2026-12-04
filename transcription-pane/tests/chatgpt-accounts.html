@@ -9,7 +9,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
-    const [desktop, phone, controller, claudeController, conversationReader, phoneApp, defaults, core, settings, contextService]=await Promise.all(['index.html', 'm.html', 'chatgpt-accounts.js', 'account-switch.js', 'conversation-reader.js', 'm.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js'].map(read));
+    const [desktop, phone, controller, claudeController, conversationReader, phoneApp, defaults, core, settings, contextService, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery]=await Promise.all(['index.html', 'm.html', 'chatgpt-accounts.js', 'account-switch.js', 'conversation-reader.js', 'm.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js'].map(read));
     const A='fixture-openai:family+one',B='fixture-openai:studio/two?x';
     const labels={[A]:'Family GPT · 雪',[B]:'Studio <literal label> & research · a longer saved native account'};
     const emails={[A]:'family@example.test',[B]:'studio-with-a-long-address<literal-email>@example.test'};
@@ -25,7 +25,7 @@
     `;
     async function mount(kind,width) {
       frame.style.width=width+'px';const html=kind==='desktop'?desktop:phone;
-      const scripts=[mock,claudeController,controller,...(kind==='phone'?[defaults,core,settings + '\n' + contextService,conversationReader,phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
+      const scripts=[mock,claudeController,controller,...(kind==='phone'?[defaults,core,settings + '\n' + contextService,conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
       const ready=new Promise(resolve=>frame.onload=resolve);
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/href="\/(?!\/)/g,'href="'+base.href)
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')

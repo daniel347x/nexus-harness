@@ -31,6 +31,13 @@ const ORDER = fs.readFileSync(path.join(__dirname, '../static/manager-order.js')
 const OPENCODE_MANAGER = fs.readFileSync(path.join(__dirname, '../static/opencode-manager.js'), 'utf8');
 const MESSAGE_MARKDOWN = fs.readFileSync(path.join(__dirname, '../static/message-markdown.js'), 'utf8');
 const ITEM_STARS = fs.readFileSync(path.join(__dirname, '../static/item-stars.js'), 'utf8');
+const STRUCTURE_PASS = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
+const DICTATION = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf8');
+const COMPOSER_CORE = fs.readFileSync(path.join(__dirname, '../static/composer-core.js'), 'utf8');
+const COMPOSER = fs.readFileSync(path.join(__dirname, '../static/composer.js'), 'utf8');
+const COMPOSER_VIEW = fs.readFileSync(path.join(__dirname, '../static/composer-view.js'), 'utf8');
+const PHONE_COMPOSER = fs.readFileSync(path.join(__dirname, '../static/phone-composer.js'), 'utf8');
+const COMPOSER_DELIVERY = fs.readFileSync(path.join(__dirname, '../static/composer-delivery.js'), 'utf8');
 
 const UUID = n => String(n).padStart(8, '0') + '-0000-4000-8000-000000000000';
 const OC_ID = tag => 'ses_' + String(tag).padEnd(12, '0') + 'A'.repeat(14);
@@ -425,6 +432,8 @@ function phoneRules(server, { storage = new Storage(), itemStars = false, refine
   vm.runInContext('globalThis.window=globalThis; globalThis.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});', ctx);
   for (const source of [READER, REFINE_DEFAULTS, REFINE_SETTINGS, OPENCODE_MANAGER, ORDER, MESSAGE_MARKDOWN]) vm.runInContext(source, ctx);
   if (refine) vm.runInContext(REFINE_CORE, ctx);
+  if (!refine) vm.runInContext(REFINE_CORE, ctx);
+  vm.runInContext(STRUCTURE_PASS + '\n' + DICTATION + '\n' + COMPOSER_CORE + '\n' + COMPOSER + '\n' + COMPOSER_VIEW + '\n' + PHONE_COMPOSER + '\n' + COMPOSER_DELIVERY, ctx);
   if (drafts) {
     for (const name of ['edit-records.js', 'drafts.js'])
       vm.runInContext(fs.readFileSync(path.join(__dirname, '../static', name), 'utf8'), ctx);

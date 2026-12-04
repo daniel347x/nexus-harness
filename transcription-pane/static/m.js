@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-  //   comment=Actual phone page owner with the existing C13 conversation selection and keyboard owners preserved. Main words and recorder jobs now mount on the shared composer with retained-id delivery; the interrupted migration still has inactive legacy helper bodies and unmigrated Reply/start boxes to remove. Desk links Running inventory and launch-opening ownership retain their current owners.,
+//   comment=Actual phone page with the existing conversation selection and keyboard owners preserved. Main words recorder jobs Reply delivery and session-start inputs use the shared composer. Retained-id adapters preserve exact acknowledgements; launch acceptance clears its core words only when the launch holds the opening. Conversation and control owners remain separate.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -19,7 +19,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const TAIL_PROSE=limits.tailProse ?? 80;
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
+  const NS = 'pane_m_v1:', KEYS = {target:NS+'target', control:NS+'control:', launch:NS+'composer-launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -102,14 +102,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const DAMAGED_ROWS = 'stored rows for this conversation are damaged; showing what the raw log allows';
   const REFUSED = new Set([400,403,404,405,409,413]);
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
-  const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
-    journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+  const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(),
+    chat:null, listBusy:false, pollBusy:false, checking:false,
+    follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
-    // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
+    // open; state.selected/target/chat, the draft, Refine and Re-check stay with the Manager.
     viewing:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
     tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
@@ -119,25 +119,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const selection=globalThis.opcConversationSelection.createConversationSelection({
     resolveBinding:(identity,scope)=>conversationReader().resolveBinding(identity,scope),
     present:phonePresent,targetOwner:{choose:phoneChoose}});
-  // Several drafts (drafts.js): the box shows the active one, each Refine and Send keeps the draft it started on. null on
-  // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
   const composerProblems=new Map();
   const composer=opcComposer.get({notice:(message,error)=>notice(message,error),awake:holdScreenAwake});
-  // The old main draft store is no longer instantiated. References in the remaining
-  // legacy helpers/start-box code are removed in the continuing deletion pass.
-  const drafts=null;
   const mainPill=()=>composer.state().shown.main;
-  let shownDraft=null, legacyOriginal='';
-  // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
-  const replySends=new Set(), replySendWaiters=new Set();
-  // A plain Send that finds another Send's POST still in flight waits here (phoneSend), woken when it settles.
-  const sendWaiters=new Set();
-  // A Send's wait wakes when any in-flight Send settles: the waiters go one by one, oldest first.
-  function wakeSendWaiters() { const waiting=[...sendWaiters]; sendWaiters.clear(); for (const wake of waiting) wake(); }
-  // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
-  const jobs=new Map();
-  let structure=null, chunking=0;  // the 🧱 structure lane (phoneStructure) and the chunks on their way in (deliverDictated)
-  let dictation=null, sendGate=null;  // 🎙 (dictation.js), and the wait before a Send with its ✕ Cancel send (opcStructure.gate)
+  Object.defineProperty(state,'sending',{get:()=>!!composer.state().sendingNow});
+  function refiningPill(box='main') {
+    const s=composer.state(), current=s.pills[s.shown[box]];
+    const runs=p=>p && ['refine','chunk'].includes(p.work[0]?.kind) && ['running','cleaning'].includes(p.work[0]?.stage);
+    return runs(current) ? current : (s.order[box] || []).map(id=>s.pills[id]).find(p=>p.phase === 'waiting' && runs(p));
+  }
 
   function capturedManager() { return state.target ? {...state.target} : null; }
   function coreSendHolds(context) {
@@ -159,7 +149,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       return t;
     },
     claudeRequest:(url,body,context)=>{coreSendHolds(context);return request(url,body,{budget:body ? null : 12000});},
-    claudeReceipt:(op,data)=>phoneApplyReceipt({...op,composer:true},data),
+    claudeReceipt:phoneApplyReceipt,
     busy,
     openCodeReady:async (target,context)=>{
       coreSendHolds(context);
@@ -167,7 +157,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       coreSendHolds(context);return data;
     },
     openCodeRequest:(path,body)=>opcOpenCodeManager.request(path,body),
-    openCodeReceipt:record=>phoneApplyOcReceipt({...record,composer:true}),
+    openCodeReceipt:phoneApplyOcReceipt,
     delay:ms=>delay(ms),
   });
 
@@ -175,21 +165,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountMainComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount the actual phone main textarea and strip on the one composer and shared recorder. Existing phone settings context pin request and transport owners are job ports; the core owns words work status captured Send target and retained id. No old draft store or mirror is loaded.,
+   //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list even after the box advances; the labelled Delete remains direct while a pill's cross asks once. No old word store mirror lane or journal is loaded.,
   // ]
   function mountMainComposer() {
-    const ports=opcPhoneComposer.create({
-      resolve:phoneResolved,target:capturedManager,noContext,
-      key:p=>{const key=setting('refine_'+p+'_api_key','').trim();if (!key) throw new Error('Enter or import your Refine key. Reading and Send need no key.');return key;},
-      context:(target,settings,context)=>refineContext(target,state.selectionRevision,context.signal,settings.budget*1024),
-      validatePin:(target,history,context)=>revalidatePhonePin(target,hostContextPin(history),context.signal),
-      parts:shapedParts,boundaries:history=>history ? historyBoundaries(history) : [],
-      refineRequest,structureRequest,
-      completed:(result,settings)=>{recordLastRefine(cacheLine(result.cache),result);remindThinking(settings.thinking);},
-    });
-    composer.register('main',{...ports,capture:capturedManager,
-      refine:paneActivity('refine',ports.refine),structure:paneActivity('refine',ports.structure),
-      send:paneActivity('send',delivery.send)});
     const actions=element('div',undefined,'dr-actions'), del=element('button','Delete draft','dr-active-delete'),
       restore=element('button','Restore deleted draft','dr-restore');
     del.type=restore.type='button';actions.append(del,restore);($('chips-row') || $('drafts')).after(actions);
@@ -197,24 +175,65 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('structure').hidden=false;$('structure-now').hidden=true;
     const view=opcComposerView.mount({composer,box:'main',textarea:$('draft'),strip:$('drafts'),
       microphone:$('mic'),chunkButton:$('mic-pause'),keyboardButton:$('kbd'),cancelSend:$('send-cancel'),
-      deleteButton:del,restoreButton:restore,undoButton:$('structure-undo'),ownerStatus:owner,takeBack:take,
+      restoreButton:restore,undoButton:$('structure-undo'),ownerStatus:owner,takeBack:take,
       status:$('structure').querySelector('.m-structure-text'),resized:fitDraft,
+      statusText:(s,p,waiting)=>waiting?.work.some(j=>j.kind==='chunk') ? '📤 Sends once the last chunk is in and refined …' : composer.status((waiting || p)?.id),
       finishMenu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       notice:(message,error)=>notice(message,error)});
+    del.addEventListener('click',()=>composer.dispatch({type:'delete',pill:mainPill(),confirmed:true}));
+    let acknowledged=null;
     composer.subscribe(s=>{
       const p=s.pills[s.shown.main];$('original').value=p?.undo || '';
       $('structure-undo').hidden=p?.undo == null;
-      renderOlder();paintComposerWarning();
+      del.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);
+      const latest=s.recent.find(row=>row.box==='main');
+      if (latest && latest.sendId !== acknowledged) { acknowledged=latest.sendId;sendCue?.delivered(); }
+      renderComposerSend();syncRefine();composerProblem(null,mainPill(),'paint');
     });
     return view;
+  }
+  function phoneComposerPorts() {
+    return opcPhoneComposer.create({
+      resolve:phoneResolved,target:capturedManager,noContext,
+      refineTarget:context=>context.to?.launch ? context.to.manager : context.to || capturedManager(),
+      key:p=>{const key=setting('refine_'+p+'_api_key','').trim();if (!key) throw new Error('Enter or import your Refine key. Reading and Send need no key.');return key;},
+      context:(target,settings,context)=>refineContext(target,state.selectionRevision,context.signal,settings.budget*1024),
+      validatePin:(target,history,context)=>revalidatePhonePin(target,hostContextPin(history),context.signal),
+      parts:shapedParts,boundaries:history=>history ? historyBoundaries(history) : [],
+      refineRequest,structureRequest,
+      completed:(result,settings)=>{recordLastRefine(cacheLine(result.cache),result);remindThinking(settings.thinking);},
+    });
+  }
+  // @beacon[
+  //   id=opc-pane@registerPhoneComposers,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main and opening Sends share retained-id transport; reason and New Manager use captured launch choices and acknowledge only a held opening. Views never own an adapter queue or another word store.,
+  // ]
+  function registerPhoneComposers() {
+    const ports=phoneComposerPorts();
+    composer.register('main',{...ports,capture:capturedManager,
+      refine:paneActivity('refine',ports.refine),structure:paneActivity('refine',ports.structure),
+      send:paneActivity('send',delivery.send)});
+    for (const which of Object.keys(ADDED)) composer.register(which,{...ports,capture:()=>captureLaunch(which),
+      refine:paneActivity('refine',ports.refine),structure:paneActivity('refine',ports.structure),
+      send:paneActivity('launch',async context=>{
+        const opening=which==='sub' ? firstOpening(context.to.opening,context.text,true) :
+          await newOpening(context.to.name,context.text,context.to.defaultOpening);
+        return phoneLaunchManager({...context.to,sendId:context.sendId,opening});
+      })});
   }
   function waitCorePill(id) {
     return new Promise(resolve=>{
       let done=false,stop=null;
       const inspect=s=>{
-        const p=s.pills[id];if (p && !['failed','writing'].includes(p.phase)) return;
+        const p=s.pills[id];
+        if (!s.owner) {
+          done=true;stop?.();resolve({reason:'The pills are open in another tab; that tab keeps the words.',retainedId:p?.sendId,uncertain:!!p?.sendId});return;
+        }
+        if (p && !['failed','writing'].includes(p.phase)) return;
         if (p?.work.some(j=>j.kind==='send')) return;
-        done=true;stop?.();resolve(!p ? {acknowledged:true} : {reason:p.note || 'Send cancelled',retainedId:p.sendId});
+        done=true;stop?.();resolve(!p ? {acknowledged:true} : {reason:p.note || 'Send cancelled',retainedId:p.sendId,uncertain:p.phase==='failed' && !!p.sendId});
       };
       stop=composer.subscribe(inspect);if (done) stop();
     });
@@ -231,12 +250,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (node.textContent !== text) node.textContent = text;
     node.dataset.error = String(error);
     if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;
-  }
-  // The per-attempt reason, not a read of the shared status line.
-  function sendStopped(reason, error=true) {
-    if (error) composerProblem(reason);
-    notice(reason,error);
-    return { reason };
   }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
@@ -287,46 +300,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerProblem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One persistent inline composer problem per draft with a storage or operation cause and its own compact diagnostic Copy. It only paints existing failures: no hold target timer poll storage confirmation or transport. Routine progress cannot hide a failure; a verified save or successful retry clears its own cause.,
+   //   comment=Inline operation or storage failure keyed by the actual core pill. Reads no old draft record and creates no hold or confirmation. Its diagnostic Copy uses the core event trace without words or credentials.,
   // ]
-  function composerProblem(message,id=drafts ? drafts.activeId() : null,kind='operation') {
+  function composerProblem(message,id=mainPill(),kind='operation') {
     if (message) composerProblems.set(id,{message:String(message),kind,failure:state.lastStorageFailure || null});
     else if (!kind || composerProblems.get(id)?.kind === kind) composerProblems.delete(id);
     const node=$('composer-problem'); if (!node) return;
-    const active=drafts ? drafts.activeId() : null, problem=composerProblems.get(active) || composerProblems.get(null);
+    const problem=composerProblems.get(mainPill()) || composerProblems.get(null);
     const words=node.querySelector('.m-problem-text') || node;
     words.textContent=problem?.message || ''; node.hidden=!problem;
   }
-  // Nothing already sent goes anywhere twice unless Dan plainly asks for it. One plain question by the composer line
-  // when an ordinary Send would re-send exactly delivered words this phone could not clear: Yes sends them again as a
-  // new message, No — or dismissing the question — sends nothing. Nothing is remembered: every tap of Send on those
-  // words asks again. It never widens to another draft, changed words, or a later new message (m.js clearSent/drafts.sent
-  // keep the exact-match rule; the settled acknowledged journal record is the only evidence, no second store).
-  let composerAsk=null;
-  function askResend(info) {
-    if (composerAsk) { if (composerAsk.draftId === info.draftId) return composerAsk.promise; dismissResendQuestion(); }
-    let answer; const promise=new Promise(resolve=>{answer=resolve;});
-    const row=$('composer-question');
-    const ask={draftId:info.draftId,words:info.words ?? null,promise,
-      settle(choice){ if (composerAsk!==ask) return; composerAsk=null;
-        document.removeEventListener('pointerdown',outside,true);
-        controls?.abort();
-        if (row) row.hidden=true; answer(choice); }};
-    const outside=event=>{ if (composerAsk===ask && !row?.contains?.(event.target)) ask.settle('no'); };
-    let controls=null;
-    if (row) {
-      const text=row.querySelector('.m-question-text');
-      if (text) text.textContent=info.message;
-      row.hidden=false;
-      controls=new AbortController();
-      $('question-yes')?.addEventListener('click',()=>ask.settle('yes'),{signal:controls.signal});
-      $('question-no')?.addEventListener('click',()=>ask.settle('no'),{signal:controls.signal});
-      document.addEventListener('pointerdown',outside,true);
-    }
-    composerAsk=ask;
-    return promise;
-  }
-  function dismissResendQuestion(){ composerAsk?.settle('no'); }
   function rememberStorageFailure(failure) {
     state.lastStorageFailure={...failure,at:new Date().toISOString()};
     state.storageFailures=[...(state.storageFailures || []).slice(-7),state.lastStorageFailure];
@@ -335,13 +318,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneFailureDiagnostics,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Copies the retained bounded Finish trace with size-only origin storage numbers and the last eight failed writer identities so a failed mark cannot hide the preceding journal failure. No draft words error payloads credentials or stored values enter this report. Uses the existing report and inline Copy owner with no archive or Send.,
+   //   comment=Copies the shared composer's bounded event trace with size-only browser storage measurements and recent writer failures. No words credentials or stored values enter the report; no journal or second recorder is consulted.,
   // ]
   function phoneFailureDiagnostics() {
-    const id=drafts ? drafts.activeId() : null, problem=composerProblems.get(id) || composerProblems.get(null);
-    const report=phoneDiagnosticReport(dictation?.diagnostics?.() || [],'');
+    const problem=composerProblems.get(mainPill()) || composerProblems.get(null);
+    const trace=JSON.stringify(composer.diagnostics(),null,2);
     const storage=globalThis.opcBrowserStorage?.measure(localStorage) || {complete:false};
-    return report.text+'\n\nStorage diagnostics (UTF-16 key and value byte estimate; no stored values):\n'+
+    return trace+'\n\nStorage diagnostics (UTF-16 key and value byte estimate; no stored values):\n'+
       JSON.stringify({problemKind:problem?.kind || null,lastFailedWrite:problem?.failure || state.lastStorageFailure || null,
         recentFailedWrites:state.storageFailures || [],storage},null,2);
   }
@@ -356,87 +339,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     composer.type(mainPill(),$('draft').value);
     fitDraft(); renderOlder();
   }
-  // @beacon[
-  //   id=opc-pane@deliverDictated,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=The phone main box's adapter to the one shared dictated delivery function: its existing draft id routing persistence and chunking exclusion then ordinary phoneRefine of the explicit region. Finish bindings detached drafts Scribe doubt and existing apply-or-park stay on phoneRefine; no duplicated append flow or second Refine job.,
-  // ]
-  async function deliverDictated(text, id, doubted=null, binding=null) {
-    const words=String(text || '').trim(); if (!words) return 'empty';
-    const key=drafts ? (id && drafts.get(id) ? id : drafts.activeId()) : null;
-    if (drafts && id && key !== id) notice('🎙 The draft this recording began on is gone: its words went to the end of the draft in the box.',true);
-    return opcDictationFlow.deliver({
-      selectChunk:true,
-      text:draftText, box:id=>!drafts || id === drafts.activeId() ? $('draft') : null,
-      write:(id,text)=>{ if (drafts && id !== drafts.activeId()) drafts.setText(id,text);
-        else { $('draft').value=text; changedDraft(); markBreakButton(); } },
-      busy:id=>jobs.has(id), chunking:(id,on)=>{ chunking+=on ? 1 : -1; }, landed:id=>structure?.landed(id),
-      refine:(id,region,spans,origin)=>paneActivity('refine',()=>phoneRefine('refine',false,null,null,{id,...region},spans,origin?.target))(),
-    },words,key,doubted,binding);
-  }
-  // 🎙's Finish and send (paused, a tap on 📤 beside the box or the hold menu's item), once every chunk is in and refined:
-  // the final structure pass (Send waits for it; Send now ends the wait; ✕ Cancel send ends it with nothing sent), then the
-  // ordinary Send of that draft.
-  const dictatedTargets=new Map();
-  // @beacon[
-  //   id=opc-pane@captureDictatedTarget,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Capture the composer Manager synchronously at Finish-and-send or Structure-pass-then-Send. The opaque binding lives only through this finish and its pass; it never chooses a conversation or becomes persisted authority. An absent target stays absent rather than following a later selection.,
-  // ]
-  function captureDictatedTarget(id) {
-    const binding={target:state.target ? {...state.target} : {},selectionRevision:state.selectionRevision};
-    dictatedTargets.set(id,binding); return binding;
-  }
-  function releaseDictatedTarget(id,binding,pass) {
-    const done=()=>{if (dictatedTargets.get(id) === binding) dictatedTargets.delete(id);};
-    if (pass) void Promise.resolve(pass).then(done,done); else done();
-  }
-  function finishDictated(id,binding) {
-    if (binding) dictatedTargets.set(id,binding);
-    const pass=structure?.finalPass(id,binding);
-    releaseDictatedTarget(id,binding,pass); return pass;
-  }
-  // @beacon[
-  //   id=opc-pane@sendDictated,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Finish-and-send keeps the Manager captured at the tap through its final structure request then the ordinary origin-bound Send. The gate waits on that same pass with its existing Send now and Cancel semantics. Temporary context retires when the pass settles even if its Send wait was cancelled; nothing retargets the composer.,
-  // ]
-  function sendDictated(id,binding=captureDictatedTarget(id)) {
-    dictatedTargets.set(id,binding);
-    const send=paneActivity('send',()=>phoneSend(false,id,false,binding.target)),pass=structure?.finalPass(id,binding);
-    releaseDictatedTarget(id,binding,pass);
-    return sendGate ? sendGate.dictated(id,send,pass) : pass ? Promise.resolve(pass).then(send) : send();
-  }
-  // ✕ Cancel send (#m-send-cancel, in the box's column where 📤 or ⌨ sat; sendGate) while a Send waits: first 🎙's last
-  // chunks (dictation.js options.pending: its cancelSend makes that recording's finish a plain Finish), then the final
-  // structure pass. The gate's waits are the one record of what waits: its chunks-phase wait on the shown draft (or the
-  // oldest) puts SENDING_TEXT in the bar (gateShown), so the line goes the moment that wait ends, however it ends.
-  const SENDING_TEXT='📤 Sends once the last chunk is in and refined …';
-  function dictationPending(id, on) { sendGate?.chunks(id,on,()=>dictation?.cancelSend(id)); }
-  // The gate's shown wait (structure-pass.js gate show): ✕ Cancel send while any, and the chunks phase's line.
-  function gateShown(pending) {
-    const x=$('send-cancel'); if (x) x.hidden=!pending;
-    if (pending?.phase === 'chunks') structureBar(SENDING_TEXT);
-    else if ($('structure')?.querySelector('.m-structure-text')?.textContent === SENDING_TEXT) structureBar('');
-  }
-
-  // @beacon[
-  //   id=opc-pane@phoneStructure,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=The phone structure lane retains its busy chunk Refine and Send exclusions idle scheduling anchored edits and final pass. A Finish-and-send pass uses its explicit captured Manager context rather than whichever conversation is selected later. Idle work during that finish uses the same temporary binding. Existing Send now Cancel send flash and Undo remain the same.,
-  // ]
-  function phoneStructure() {
-    return opcStructure.lane({ active:()=>drafts ? drafts.activeId() : null, text:draftText, busy:structureBusy, write:structureWrite,
-      request:structureRequest, applied:structureApplied, say:(text,error)=>notice(text,error,'status',!error) });
-  }
-  function structureBusy(id) { return chunking > 0 || jobs.has(id) || !!state.sending || drafts?.live(id)?.mark === 'sending'; }
   async function structureRequest(id, text, signal, binding=null) {
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(),
-      t=(binding || dictatedTargets.get(id))?.target || state.target;
+      t=binding ? binding.target : state.target;
     if (!apiKey) throw new Error('no Refine key on this phone');
     const omit=noContext() || !t || (!registered(t) && !ocReady(t));
     const ctx=omit ? null : await refineContext(t,state.selectionRevision,signal,resolved.budget*1024).catch(()=>null);
@@ -445,202 +350,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       system:request.system,user:request.user,anthropicUser:request.anthropicUser,routerCache:true,
       cacheKey:'structure:'+(!ctx ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid)),signal});
   }
-  // Applied edits keep the caret and selection; a box scrolled to its end stays at its end.
-  function structureWrite(id, text, map) {
-    if (drafts && id !== drafts.activeId()) { drafts.setText(id,text); return; }
-    const box=$('draft'), a=box.selectionStart, b=box.selectionEnd, end=box.scrollHeight-box.clientHeight-box.scrollTop<2, top=box.scrollTop;
-    box.value=text; changedDraft(); markBreakButton();
-    if (map) box.setSelectionRange(map(a),map(b)); else box.setSelectionRange(text.length,text.length);
-    box.scrollTop=end ? box.scrollHeight : top;
-  }
-  function structureBar(text, {now=null,undo=false}={}) {
-    const bar=$('structure'); if (!bar) return;
-    clearTimeout(structureBar.timer);
-    bar.hidden=!text; bar.querySelector('.m-structure-text').textContent=text || '';
-    $('structure-now').hidden=!now; $('structure-now').onclick=now;
-    $('structure-undo').hidden=!undo;
-    if (undo) structureBar.timer=setTimeout(()=>structureBar(''),60000);
-  }
-  function structureApplied(id, info) {
-    notice('🧱 Structure pass: '+info.summary+(info.skipped.length ? ' ('+info.skipped.length+' skipped)' : '')+'.',false,'status',true);
-    if (drafts && id !== drafts.activeId()) return;
-    const box=$('draft'); box.classList.remove('m-structured'); void box.offsetWidth; box.classList.add('m-structured');
-    setTimeout(()=>box.classList.remove('m-structured'),1600);
-    structureBar('🧱 '+info.summary,{undo:true});
-  }
-  // The row's Send waits for the pass on its draft (one running when Send is pressed: sendGate shows the time left with Send
-  // now and ✕ Cancel send; a second Send tap meanwhile is Send now), then sends.
-  function sendWithStructure() { return sendGate ? sendGate.send(drafts ? drafts.activeId() : null,()=>phoneSend()) : phoneSend(); }
-  // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
+  // Text reads are always by core pill id, never by a mirror or the currently painted textarea.
   function draftText(id) { return composer.state().pills[id || mainPill()]?.text ?? null; }
-  function draftRev(id) { return drafts ? drafts.get(id)?.rev ?? -1 : state.draftRevision; }
-  function draftSame(id, rev, text) {
-    if (!drafts) return rev === state.draftRevision && $('draft').value === text;
-    const d=drafts.get(id);
-    return !!d && d.rev === rev && d.text === text && (id !== drafts.activeId() || $('draft').value === text);
-  }
-  // Wait only for the keyboard's composition to commit (or this Refine's Cancel), never on a timer.
-  function waitForDraftComposition(box, signal) {
-    return new Promise(resolve => {
-      const done=()=>{ box.removeEventListener('compositionend',done); signal.removeEventListener('abort',done); resolve(); };
-      box.addEventListener('compositionend',done,{once:true});
-      signal.addEventListener('abort',done,{once:true});
-      if (signal.aborted) done();
-    });
-  }
-  // A note about a draft the box no longer shows names it by its colour.
-  function draftWho(id) {
-    if (!drafts || id === drafts.activeId() || drafts.list().length < 2) return '';
-    const name=drafts.nameOf(id); return name[0].toUpperCase()+name.slice(1)+' draft · ';
-  }
-  // A Send's exact receipt clears the draft it sent, by id, even after another draft took the box; only that draft
-  // unchanged since the Send (its own revision and text). If the box showed it, the box moves to the empty draft.
-  // The optional probe (Leg 9) tells a caller why a clear did not happen: drafts.sent fills failure with 'changed',
-  // 'witness', 'hand-off', 'read', 'removal' or 'retained'. The last four are cleanup failures on unchanged
-  // delivered words; the boolean contract is unchanged for every caller that passes no probe (app.js).
-  function clearSent(id, rev, text, witness, probe) {
-    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text)) { if (probe) probe.failure='changed'; return false; }
-    const release = words => handOriginals(words);
-    const ack = witness && witness.key ? { ...witness, release } : { release };
-    if (!drafts.sent(id,rev,text,ack,probe)) return false;
-    showActiveDraft(); return true;
-  }
-  // A delivered Send's local cleanup can fail for storage while its words are still the delivered words. Those are
-  // delivered-but-uncleared: never "text retained", never sendable without the one plain question, retried when
-  // storage allows. 'changed'/'witness' keep today's text-retained reading.
-  const CLEAR_FAILURES=new Set(['hand-off','read','removal','retained']);
-  const CLEAR_REASONS={'hand-off':'the Last-originals hand-off did not complete','read':'a draft version could not be read',
-    'removal':'a draft version could not be removed','retained':'a version still holds the acknowledged words'};
-  function clearFailureReason(probe,before=0) {
-    let reason=(probe.failure && CLEAR_REASONS[probe.failure]) || 'the draft could not be cleared';
-    const recent=(state.storageFailures || []).slice(before).at(-1);
-    if (recent?.key) reason+=' ('+recent.key+')';
-    return reason;
-  }
-  // Delivered-but-uncleared evidence, by the settled acknowledged journal record's own draft id and exact words: the
-  // record carries the marker; there is no second store. An ordinary Send of exactly those words on that same draft
-  // finds it here and asks; another draft, changed words or a later new message never do.
-  function deliveredUnclearedSend(id,words) {
-    if (!drafts || !id || typeof words !== 'string' || !words.trim()) return null;
-    const op=[...state.journals.values()].find(op=>op.uncleared && op.state === 'settled' && op.receipt?.acknowledged === true &&
-      op.witness?.draftId === id && op.original === words);
-    if (op) return {manager:op.target.title,at:op.createdAt,reason:op.uncleared.reason};
-    const rec=ocApi && ocEntries('send').find(rec=>rec.uncleared && !rec.notSent && !rec.releasedAt &&
-      ocApi.acknowledged(rec) && rec.draftId === id && rec.intent?.original === words);
-    return rec ? {manager:rec.intent?.target?.title || 'its Manager',at:rec.createdAt,reason:rec.uncleared.reason} : null;
-  }
-  // The one plain question before re-sending delivered-but-uncleared words. True: the Send may go on (an explicit
-  // Yes); false: it must stop (No, or dismissed). Nothing is remembered between taps.
-  async function resendAsked(id,original) {
-    const delivered=deliveredUnclearedSend(id,original);
-    if (!delivered) return true;
-    const choice=await askResend({draftId:id,words:original,
-      message:'These exact words were already delivered to '+delivered.manager+' ('+new Date(delivered.at).toLocaleTimeString()+
-        '); this phone could not clear them: '+delivered.reason+'. Send them again as a new message?'});
-    if (choice === 'yes') return true;
-    notice(draftWho(id)+'Not sent again: this message was already delivered to '+delivered.manager+'.',false,'status',true);
-    return false;
-  }
-  // The cleanup retry (Leg 9): the next successful draft save (changedDraft) or the next reload (phoneStart), by the
-  // Send's own exact-match rule. Words that changed, or belong to another draft or tab, are never touched — the
-  // marker's protection ends with them. A success clears the draft as after any delivered Send and drops the marker,
-  // so the record becomes ordinary finished history again.
-  function retryUnclearedSends() {
-    if (!drafts) return;
-    for (const op of [...state.journals.values()]) {
-      if (!op.uncleared || op.state !== 'settled' || op.receipt?.acknowledged !== true || !op.witness?.draftId) continue;
-      const id=op.witness.draftId;
-      if (drafts.get(id) && draftText(id) === op.original && !clearSent(id,op.witness.draftRev,op.original,op.witness.draftWitness)) continue;
-      delete op.uncleared; try { saveJournal(op); } catch (_) { /* retried at the next save or reload */ }
-      composerProblem(null,id,'delivery');
-    }
-    if (!ocApi) return;
-    for (const rec of ocEntries('send')) {
-      if (!rec.uncleared || rec.notSent || rec.releasedAt || !ocApi.acknowledged(rec) || !rec.draftId) continue;
-      const id=rec.draftId;
-      if (drafts.get(id) && draftText(id) === rec.intent?.original && !clearSent(id,rec.draftRev,rec.intent.original,rec.draftWitness)) continue;
-      try { ocApi.save({...rec,uncleared:undefined}); } catch (_) { /* retried at the next save or reload */ }
-      composerProblem(null,id,'delivery');
-    }
-  }
-  // @beacon[
-  //   id=opc-pane@phoneShowActiveDraft,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=The one owner of the box showing the active draft (after a switch, ＋, a delete, Restore, a sent draft, an Undo Refine or another tab's change). A live 🎙 recording follows the box from here (dictation.js follow), first, before any painting, so no painter's failure can keep the next words out of the box's draft (the recorder also re-reads the box at every chunk boundary, toBox): what was said before lands in the draft it was said into, the rest in the box's draft; a pill whose finish will still send stays frozen and the recording stays where it is, saying so.,
-  // ]
-  function showActiveDraft() {
-    if (!drafts) return;
-    const d=drafts.active(), box=$('draft'), moved=shownDraft !== d.id || box.value !== d.text;
-    if (moved) {
-      box.value=d.text; box.classList.remove('m-refined'); box.setSelectionRange(d.text.length,d.text.length); box.scrollTop=box.scrollHeight;
-      shownDraft=d.id; state.draftRevision++;
-      try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
-    }
-    if (dictation?.target?.() != null) dictation.note?.('box shows',{to:d.id,moved});  // the recorder's trace (server-kept)
-    const following=dictation?.follow?.();
-    if (following) void following.then(result=>{
-      if (result !== 'busy' || !drafts) return;
-      const at=dictation.target();
-      notice('🎙 Still recording into the '+drafts.nameOf(at)+' draft: the one in the box is finishing its Send. Tap the '+drafts.nameOf(at)+' pill to see the words.',false);
-    });
-    if (moved) fitDraft();
-    syncRefine();
-  }
-  // The box wears the active draft's colour, flashing while that draft refines; Last original is that draft's.
-  function paintDraftBox() {
-    if (!drafts) return;
-    const box=$('draft'), d=drafts.active(); if (!d) return;
-    box.style.setProperty('--dr-box',drafts.colorOf(d.id)); box.dataset.draftColor=drafts.nameOf(d.id);
-    box.dataset.draftRefining=String(jobs.has(d.id));
-    $('original').value=d.alt?.kind === 'original' ? d.alt.text : d.alt ? '' : legacyOriginal;
-    composerProblem(null,d.id,'paint');
-  }
   // The Refine controls show the active draft's own Refine: Refine… (the row's one Refine button, Leg 11) reads Cancel
   // while any Refine runs on that draft; inside its menu, Refine or After --- reads Cancel where that one runs.
   const REFINE_LABELS={refine:'Refine','refine-break':'After ---'};
   function paintComposerWarning(level=opcRefineResolver.thinkingFor(resolverStorage).thinking) {
     for (const id of Object.keys(REFINE_LABELS)) opcRefineCore.thinkingWarning($(id)?.dataset.busy === 'true' ? '' : level,$(id));
-    opcRefineCore.thinkingWarning(state.refineAbort ? '' : level,$('refine-menu'));
+    opcRefineCore.thinkingWarning(refiningPill() ? '' : level,$('refine-menu'));
     opcRefineCore.thinkingWarning(level,$('ras-refine'),$('ras-break'),$('structure-pass'),$('structure-send'));
   }
   function syncRefine() {
-    const job=jobs.get(drafts ? drafts.activeId() : null);
-    state.refineAbort=job?.controller || null;
-    for (const [id,text] of Object.entries(REFINE_LABELS)) { const b=$(id); b.textContent=job?.button === id ? 'Cancel' : text; b.dataset.busy=String(job?.button === id); }
-    const menu=$('refine-menu'); if (menu) { menu.textContent=job ? 'Cancel' : 'Refine…'; menu.dataset.busy=String(!!job); }
-    paintComposerWarning(); markBreakButton(); paintDraftBox(); renderOlder();
-  }
-  // @beacon[
-  //   id=opc-pane@phoneSwitchDraft,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=A draft chip's tap or ＋ puts that draft (or the empty one) in the box; every Refine and Send keeps running on the draft it started on, so switching never cancels or redirects one. Works in every view and while Chat shows a viewed session (the box always belongs to the selected Manager).,
-  // ]
-  function switchDraft(id) {
-    if (!drafts) return;
-    if (id === null) { try { drafts.openEmpty(); } catch (e) { return notice(e.message,true); } }
-    else if (!drafts.switchTo(id)) return;
-    showActiveDraft();
-  }
-  // A chip's menu handles swap, copy and restore; the menu and ✕ share the same delete action.
-  async function draftAction(kind, id) {
-    try {
-      if (kind === 'swap') {
-        if (jobs.has(id)) return notice('This draft is refining; wait for it or cancel it first. Text kept.',true);
-        const d=drafts.swapAlt(id); showActiveDraft();
-        notice(d?.alt?.kind === 'refined' ? 'Undo Refine: the text before it is back; the refined text is one tap away in the same menu.' : 'The refined text is in the draft; the text before it stays in the same menu.');
-      } else if (kind === 'copy') {
-        await navigator.clipboard.writeText(drafts.get(id)?.text || ''); notice('Draft copied.');
-      } else if (kind === 'delete') {
-        jobs.get(id)?.controller.abort();
-        drafts.remove(id, { release: words => handOriginals(words) }); showActiveDraft();
-        notice(drafts.deleted() ? 'Draft deleted. Restore deleted draft above the box recovers the last deleted draft with words.' : 'Draft deleted.');
-      } else if (kind === 'restore') {
-        const back=drafts.restoreDeleted(); showActiveDraft();  // a deleted ↩ reply goes back to Reply (reply.js restore), not into the box
-        notice(back?.kind === 'reply' ? 'Deleted reply restored: its ↩ chip is back after ＋.' : 'Deleted draft restored.');
-      }
-    } catch (e) { notice('Draft not changed: '+e.message,true); }
+    const p=refiningPill(), job=p?.work[0];
+    for (const [id,label] of Object.entries(REFINE_LABELS)) {
+      const active=!!job && (id==='refine-break') === !!job.afterBreak;
+      const button=$(id);button.textContent=active ? 'Cancel' : label;button.dataset.busy=String(active);
+    }
+    const menu=$('refine-menu');menu.textContent=job ? 'Cancel' : 'Refine…';menu.dataset.busy=String(!!job);
+    paintComposerWarning();markBreakButton();renderOlder();
   }
   // Layout viewport, never the keyboard's visualViewport: an iPad stays an iPad with its keyboard up.
   const compactDraft=window.matchMedia('(max-width: 499px), (max-height: 499px)');
@@ -657,49 +384,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     else { box.style.height='auto'; box.style.height=(box.scrollHeight+2)+'px'; }
     if (follow) scroll.scrollTop=scroll.scrollHeight;
     thumbStrip?.fit();  // keep the keyboard shell at home, including an iPad's growing box
-  }
-  function readOriginalList() {
-    const raw = read(KEYS.original);
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.every(e => e && typeof e.text === 'string' && typeof e.at === 'string')) return parsed;
-    } catch (_) { /* a legacy single string */ }
-    return [{ text: raw, action: 'legacy', at: new Date(0).toISOString() }];
-  }
-  function newestOriginal(raw) {
-    if (!raw) return '';
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed[0] && typeof parsed[0].text === 'string') return parsed[0].text;
-    } catch (_) { /* legacy single string */ }
-    return raw;
-  }
-  // The existing pane_m_v1:original family, as a bounded list (10 / 2 MiB, newest first, de-duplicated), after a
-  // legacy single string is read in. A failed write leaves the previous value. Returns false when the hand-off did not stick.
-  function handOriginals(words) {
-    try {
-      let next = readOriginalList();
-      for (const text of words) {
-        if (typeof text !== 'string' || !text) continue;
-        next = [{ text, action: 'Send', at: new Date().toISOString() }, ...next.filter(e => e.text !== text)].slice(0, 10);
-        while (next.length > 1 && JSON.stringify(next).length * 2 > 2 * 1024 * 1024) next.pop();
-      }
-      const encoded = JSON.stringify(next);
-      if (encoded.length * 2 > 2 * 1024 * 1024) return false;
-      write(KEYS.original, encoded);
-      const kept=read(KEYS.original) === encoded;
-      if (kept) legacyOriginal=newestOriginal(encoded);
-      return kept;
-    } catch (_) { return false; }
-  }
-  function retainOriginal(text) {
-    // With drafts the draft's own stored text is the backup until Refine applies; the version before an applied Refine
-    // then stays with the draft (its menu's Undo Refine). Send-ACK hands those words to pane_m_v1:original (handOriginals).
-    if (drafts) return '';
-    $('original').value = text;
-    try { write(KEYS.original,text); return ''; }
-    catch (e) { return 'Original remains in Last original on this page; browser backup failed: '+e.message; }
   }
   function registered(t) {
     return !!t && t.source === 'host' && t.role === 'Manager' && UUID.test(t.uuid) &&
@@ -796,29 +480,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const node=damagedLine(); if (!node) return;
     text(node,shown()?.damaged ? DAMAGED_ROWS : '');
   }
-  // origin (with drafts): a Send bound to the Manager its job began on (RA&S, Reply's automatic Send), not to the selection.
-  // @beacon[
-  //   id=opc-pane@frozenIntent,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Freeze one Send draft and its actual destination identity. Bound sends pass their captured Manager rather than the current selection; ordinary and opening sends keep the selected default. Selection revisions remain separate and origin alone keeps the existing selection-independent draft guard. The strict journal validator is unchanged.,
-  // ]
-  function frozenIntent(id=drafts ? drafts.activeId() : null, origin=false, executionId=state.selected) {
-    return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId,
-      ...(drafts ? {draftId:id,draftRev:draftRev(id),draftWitness:drafts.witnessOf?.(id) || null} : {}),...(origin && drafts ? {origin:true} : {})};
-  }
-  // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now. An origin-bound
-  // witness asks nothing about the selection: its page and its own draft only.
-  function unchanged(witness, text) {
-    if (witness.origin) return witness.page === state.page && draftSame(witness.draftId,witness.draftRev,text);
-    if (witness.page !== state.page || witness.selectionRevision !== state.selectionRevision || witness.executionId !== state.selected) return false;
-    if (drafts && witness.draftId) return draftSame(witness.draftId,witness.draftRev,text);
-    return witness.draftRevision === state.draftRevision && $('draft').value === text;
-  }
-  function guard(witness,text,replyCurrent=null) {
-    if (witness.composer) return coreSendHolds(witness.composer);
-    if (!unchanged(witness,text) || replyCurrent && !replyCurrent()) throw new Error('Manager or text changed; message not sent, draft kept');
-  }
+  function guard(witness) { return coreSendHolds(witness.composer); }
   const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
   // @beacon[
   //   id=opc-pane@phoneStateThroughGap,
@@ -925,8 +587,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!lib || !row || !takesSend(t)) return null;
     const verdict=lib.judge(globalThis.opcManagerOrder,managerNames(t),managerNames(row));
     if (!verdict) return null;
-    const active=drafts ? drafts.activeId() : null, draft=$('draft').value;
-    const busy=!!(state.sending || state.refineAbort || jobs.size || drafts?.live(active)?.mark === 'sending' || pending(t) || ocPending(backendOf(t) === 'opencode' ? t : null));
+    const s=composer.state(), draft=s.pills[s.shown.main]?.text || '';
+    const busy=!!s.sendingNow || (s.order.main || []).some(id=>s.pills[id].work.length > 0);
     return {verdict,row,choice:lib.offer({draft,busy})};
   }
   function renderOlder() {
@@ -948,11 +610,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const view=state.managerMove ? null : olderView();
     if (!view?.choice || !takesSend(view.row)) return;
     const {choice,verdict,row}=view;
-    const id=drafts ? drafts.activeId() : null;
+    const id=mainPill();
     state.managerMove=verdict; renderOlder();
     try {
       const selecting=selectManager(mid(row));  // bound before its first await, so this Send has the current Manager
-      if (choice.kind !== 'go') await phoneSend(false,id);
+      if (choice.kind !== 'go') await phoneSend(id);
       await selecting;
     } catch (e) { notice('Not moved to '+verdict.current+': '+e.message+' · your words are kept',true); }
     finally { state.managerMove=null; renderOlder(); }
@@ -1094,7 +756,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function renderState(data) {
     renderInterrupt(); renderTarget();
     // A viewed session owns Chat's title and state line; the composer still talks to the selected Manager (the target chip).
-    if (state.viewing) { renderViewerState(); $('recheck').disabled=state.checking || !writable(state.target); renderJournals(); return; }
+    if (state.viewing) { renderViewerState(); $('recheck').disabled=state.checking || !writable(state.target); renderComposerSend(); return; }
     const t=state.target, opencode=backendOf(t) === 'opencode';
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
     const live=data?.liveState || t?.liveState;
@@ -1111,7 +773,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const chip=t && $('managers').querySelector('[data-execution-id="'+mid(t)+'"]');
     const listed=chip && state.managers.find(row=>mid(row) === mid(t)); if (listed) markManager(chip,listed);
     $('recheck').disabled=state.checking || !writable(t);
-    renderJournals();
+    renderComposerSend();
   }
   // @beacon[
   //   id=opc-pane@phoneBindManager,
@@ -3193,86 +2855,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function resyncChat(chat, reason) { return chat.viewer ? phoneResyncViewer(reason) : resync(reason); }
 
-  function journalValid(op, key) {
-    return op?.schemaVersion === 1 && registered(op.target) && UUID.test(op.messageUuid) &&
-      key === KEYS.send+op.messageUuid && typeof op.original === 'string' && typeof op.submitted === 'string' &&
-      op.submitted === op.original.trim() && !!op.submitted && Number.isFinite(op.createdAt) &&
-      typeof op.witness?.page === 'string' && Number.isSafeInteger(op.witness.selectionRevision) && Number.isSafeInteger(op.witness.draftRevision) &&
-      op.witness.executionId === op.target.executionId && ['pending','uncertain','accepted','settled','refused','released'].includes(op.state);
-  }
-  // @beacon[
-  //   id=opc-pane@prunePhoneJournals,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Budgets finished phone Sends to 512 KiB and at most 50 whole records on load and save; quota recovery frees finished records oldest first and retries the write once. Unresolved or unreadable records and any ACK still needing draft handling are never pruned; drafts and Last original are untouched.,
-  // ]
-  function prunePhoneJournals({all=false,keep=null}={}) {
-    const finished=[];
-    for (let i=0;i<localStorage.length;i++) {
-      const key=localStorage.key(i); if (!key?.startsWith(KEYS.send)) continue;
-      const raw=read(key); let op;
-      try { op=JSON.parse(raw); } catch (_) { continue; }
-      if (journalValid(op,key) && ['settled','refused','released'].includes(op.state) &&
-          !(op.receipt?.acknowledged && !op.handledAck) && !op.uncleared) finished.push({key,raw,op,at:op.createdAt});
-    }
-    finished.sort((a,b)=>b.op.createdAt-a.op.createdAt || a.key.localeCompare(b.key));
-    const held=finished.find(entry=>entry.key===keep);
-    let used=held?2*(held.key.length+held.raw.length):0,count=held?1:0;
-    const expired=finished.filter(entry=>{
-      if(entry.key===keep) return false;
-      used+=2*(entry.key.length+entry.raw.length);count++;
-      return all || count>50 || used>512*1024;
-    }).reverse();
-    for (const {key,raw,op} of expired) {
-      if (read(key) !== raw) continue; // Another tab's newer, possibly unresolved record wins.
-      localStorage.removeItem(key); state.journals.delete(op.messageUuid);
-    }
-  }
-  function saveJournal(op) {
-    const key=KEYS.send+op.messageUuid, raw=read(key), prior=raw ? JSON.parse(raw) : null;
-    prunePhoneJournals({keep:key}); // Never remove the same UUID's checked disposition while updating it.
-    // Phone storage is per UUID, not a desktop generation slot. A stale receipt or catch
-    // retains the checked disposition recorded by another same-origin tab for this UUID.
-    if (prior?.state === 'released') Object.assign(op,{state:'released',releasedAt:prior.releasedAt});
-    if (prior?.handledAck) op.handledAck=true;
-    // The in-memory record leads the durable one: a local save failure after a real ACK (Leg 9) leaves the settled
-    // evidence, its receipt, in memory so the delivery is never reclassified as an uncertain reply.
-    state.journals.set(op.messageUuid,op);
-    write(key,JSON.stringify(op));
-    prunePhoneJournals({keep:key});
-  }
-  function restoreJournals() {
-    try {
-      for (let i=0;i<localStorage.length;i++) {
-        const key=localStorage.key(i); if (!key?.startsWith(KEYS.send)) continue;
-        const raw=read(key);
-        try {
-          const op=JSON.parse(raw); if (!journalValid(op,key)) throw new Error('invalid record');
-          state.journals.set(op.messageUuid,op);
-        } catch (_) { state.badJournals.set(key,raw); }
-      }
-      prunePhoneJournals();
-    } catch (e) { notice('Phone journal could not be read: '+e.message+' · a new Send must still save its journal.',true); }
-    renderJournals();
-  }
-  function pending(t) {
-    return [...state.journals.values()].find(op=>op.target.executionId === t?.executionId && !['settled','refused','released'].includes(op.state));
-  }
-  async function releaseSend(messageUuid) {
-    let op=state.journals.get(messageUuid); if (!op || ['settled','refused','released'].includes(op.state)) return;
-    if (!await opcStatusToast.confirmHeldSend({identity:'Claude · '+op.target.title+' · '+op.target.executionId+
-        ' / g'+op.target.generation+' · message '+op.messageUuid,reason:op.note || 'Delivery receipt unresolved.'})) return;
-    restoreJournals(); // Include another tab's evidence/disposition observed while the explanation was open.
-    op=state.journals.get(messageUuid) || op;
-    const updated={...op,state:'released',releasedAt:Date.now(),note:'Local hold released after checking; never resent. Original and receipts retained; host work is not cancelled.'};
-    try { saveJournal(updated); notice(updated.note); renderJournals(); }
-    catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
-  }
-
   // ---- First-class OpenCode Managers: the shared device journal (static/opencode-manager.js) owns the durable
   // records; this page owns the target, draft and draft-clearing rules. Keys are backend/target/operation qualified.
-  const OC_PREFIX=NS+'manager:opencode:';
-  // The phone's read of the shared journal: one unreadable record is set aside (shown raw by ocBadRecords) and never
+  const OC_PREFIX=NS+'composer-operations:opencode:';
+  // The phone's read of the shared journal: one unreadable record is set aside and never
   // hides or holds a valid operation; the shared client's own strict entries() stays the protocol authority.
   function ocEntries(kind, target=null) {
     if (!ocApi) return [];
@@ -3287,524 +2873,36 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     return out.sort((a,b)=>(a.createdAt || 0)-(b.createdAt || 0));
   }
-  function ocPending(t) {
-    const sid=mid(t) || (OC_SID.test(state.selected || '') ? state.selected : null); if (!ocApi || !sid) return null;
-    // Match the backend-qualified target id, not a witness that may not be read yet on reload: an unresolved Send
-    // must hold its own target from the first paint.
-    return ocEntries('send').find(r=>r.intent?.target?.sessionId === sid && !r.notSent && !r.releasedAt &&
-      !ocApi.acknowledged(r) && r.receipt?.state !== 'failed') || null;
-  }
-  // Every unreadable shared record in raw copyable form: shown and set aside, never a Send hold.
-  function ocBadRecords() {
-    const out=[];
-    if (!ocApi) return out;
-    for (let i=0;i<localStorage.length;i++) {
-      const key=localStorage.key(i); if (!key?.startsWith(OC_PREFIX)) continue;
-      const raw=read(key);
-      try {
-        const rec=JSON.parse(raw);
-        if (!rec?.operationId || !rec.intent || !['send','control','launch'].includes(rec.kind) ||
-            (rec.kind !== 'launch' && !ocApi.valid(rec.intent.target))) throw new Error('invalid record');
-      } catch (_) { out.push([key,raw]); }
-    }
-    return out;
-  }
-  function ocSendNote(record) {
-    const r=record.receipt, status=r?.state, ack=ocApi.acknowledged(record);
-    if (record.notSent) return 'Not sent before transport: '+record.notSent.reason+' · draft and original retained.';
-    if (record.releasedAt) return 'Released after checking; never resent. Original retained.';
-    if (record.error && record.phase === 'uncertain' && !r) return 'This Send could not be prepared or posted: '+record.error+' Original retained.';
-    if (r?.state === 'conflict') return 'OpenCode admitted this operation with different target/body evidence; not acknowledged. Check the conversation; original retained.';
-    if (r?.state === 'failed') return 'OpenCode refused this operation'+(r.detail ? ': '+r.detail : '')+'; original retained.';
-    if (r?.state === 'prepared') return 'The pane holds this intent; no native Send evidence yet. Checking this operation only; never resending.';
-    if (ack) return record.uncleared ? 'Delivered (exact native receipt); this phone could not clear the draft: '+record.uncleared.reason+' · Send asks before sending these words again.' :
-      status === 'pending' ? 'Durably pending in the Manager’s inbox; it is taken at its next step boundary.' : 'Delivered (exact native receipt).';
-    if (r?.state === 'uncertain') return (r.detail || 'Receipt uncertain')+' · checking this operation only, never resending.';
-    return 'Accepted by the pane; waiting for exact native evidence (this operation only).';
-  }
-  // The one rule for clearing an OpenCode Send's draft: exact native evidence, the unchanged same backend target and
-  // witness, the same page's draft revision (or an exact restored draft after a reload), and the persisted draft still
-  // holding that exact original. A delayed ACK for another target can satisfy none of it.
-  // @beacon[
-  //   id=opc-pane@ocDraftClearable,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=The one rule for clearing an OpenCode Send's phone draft: exact native evidence (the shared journal's acknowledged receipt), the unchanged same backend target witness, the same page's draft revision or an exact restored draft after reload, and a persisted draft still holding that exact original. A delayed ACK for another target satisfies none of it.,
-  // ]
-  function ocDraftClearable(record, snap={}) {
-    const target=record?.intent?.target;
-    if (!ocApi || !record || !target || record.releasedAt || !ocApi.acknowledged(record)) return false;
-    if (snap.selected !== target.sessionId || mid(snap.currentTarget) !== target.sessionId ||
-        snap.currentTarget?.witness !== target.witness) return false;
-    if (snap.draftValue !== record.intent.original) return false;
-    const saved=snap.saved;
-    if (!saved || (saved.target ?? saved.executionId) !== snap.selected || saved.text !== record.intent.original) return false;
-    if (record.savedDraftToken && (saved.revisionToken !== record.savedDraftToken || saved.writer !== record.page)) return false;
-    if (record.selectionMarker && (snap.selectionMarker !== record.selectionMarker || snap.storedSelectionMarker !== record.selectionMarker)) return false;
-    const restored=record.page !== snap.page;
-    if (restored) {
-      // A reload may clear only the exact boot-restored draft, not edited text, not an away-and-back selection, and not
-      // a different tab's draft. Boot captures the restored text, owner and the revision/epoch it was restored with.
-      const boot=snap.boot;
-      if (!boot || boot.text !== snap.draftValue || boot.owner !== snap.selected ||
-          (boot.ownerToken && boot.ownerToken !== selectionToken(snap.selected)) ||
-          (saved.owner && saved.owner !== snap.selected) ||
-          (saved.selectionEpoch != null && Number.isSafeInteger(saved.selectionEpoch) && saved.selectionEpoch !== snap.selectionEpoch) ||
-          boot.draftRevision !== snap.draftRevision || boot.selectionRevision !== snap.selectionRevision ||
-          (Number.isSafeInteger(boot.selectionEpoch) && boot.selectionEpoch !== snap.selectionEpoch) ||
-          (Number.isSafeInteger(record.selectionEpoch) && record.selectionEpoch !== snap.selectionEpoch) ||
-          (Number.isSafeInteger(saved.draftRevision) && saved.draftRevision !== boot.draftRevision)) return false;
-      return true;
-    }
-    // Same page: the exact Send witness (revision + epoch + unchanged text) is required.
-    if (record.page !== snap.page || record.selectionRevision !== snap.selectionRevision ||
-        record.draftRevision !== snap.draftRevision) return false;
-    if (Number.isSafeInteger(record.selectionEpoch) && record.selectionEpoch !== snap.selectionEpoch) return false;
-    return true;
-  }
   // @beacon[
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Core Send calls return the unchanged shared exact OpenCode acknowledgement rule without writing a browser Send record or clearing another pill. The remaining legacy opening-send branch is retained only for the unfinished start-box migration; its body and journal helpers still need the deletion pass.,
+  //   comment=Core Send calls return the unchanged shared exact OpenCode acknowledgement rule without writing a browser Send record or clearing another pill.,
   // ]
-  function phoneApplyOcReceipt(record,{quiet=false}={}) {
-    if (record.composer) return opcOpenCodeManager.acknowledged(record);
-    if (record.releasedAt) { renderJournals(); return record; } // Shared poll/execute already retained its exact evidence.
-    const ack=ocApi.acknowledged(record), target=record.intent?.target, r=record.receipt;
-    let note=ocSendNote(record);
-    let updated=record;
-    // Routine (no toast): waiting for evidence, pending in the inbox, delivered. Stops and doubts are Dan's to see.
-    let routine=!record.notSent && !record.releasedAt && !(record.error && record.phase === 'uncertain' && !r) && !['conflict','failed','uncertain'].includes(r?.state);
-    if (ack && !record.notSent && !record.releasedAt && !record.handledAck && target) {
-      if (target.sessionId === state.selected) sendCue?.delivered();
-      let saved=null; try { saved=JSON.parse(read(KEYS.draft) || 'null'); } catch (_) {}
-      let text=note;
-      if (drafts && record.draftId) {
-        // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
-        // An origin-bound Send's draft clears by its own identity, whatever is selected now.
-        const same=record.origin || (state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness);
-        const storageFailuresBefore=(state.storageFailures || []).length, probe={failure:null};
-        let uncleared=null;
-        if (same && clearSent(record.draftId,record.draftRev,record.intent.original,record.draftWitness,probe)) text+=' Unchanged draft cleared; original retained in the journal.';
-        else if (probe.failure && CLEAR_FAILURES.has(probe.failure)) {
-          // Delivered, and this phone could not clear the draft (Leg 9, the OpenCode sibling): never "text retained";
-          // a later Send of exactly those words asks first, and the next successful save or reload retries the clear.
-          const reason=clearFailureReason(probe,storageFailuresBefore);
-          uncleared={reason,at:Date.now()};
-          text+=' Delivered to '+(target.title || 'its Manager')+'; this phone could not clear the draft: '+reason+
-            '. Send asks before sending these words again; the next successful save or reload clears them.';
-          drafts.mark(record.draftId,'sent');
-          composerProblem('Delivered to '+(target.title || 'its Manager')+' · this phone could not clear the draft: '+reason+
-            ' · Send asks before sending these words again.',record.draftId,'delivery');
-          routine=false;
-        }
-        else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); routine=false; }
-        if (uncleared) record={...record,uncleared};
-      } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
-          selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
-          selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
-        try {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
-          text+=' Unchanged draft cleared; original retained in the journal.';
-        } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; routine=false; }
-      } else { text+=' Draft/Manager changed; text retained.'; routine=false; }
-      updated=ocApi.save({...record,handledAck:true,note:text});
-      note=text;
-    } else if (record.note !== note) {
-      updated=ocApi.save({...record,note});
-    }
-    if (drafts && record.draftId && (record.notSent || ['conflict','failed'].includes(record.receipt?.state))) drafts.mark(record.draftId,'failed',note);
-    if (!quiet || ack) {
-      const failure=!!record.notSent || ['conflict','failed'].includes(record.receipt?.state);
-      if (target?.sessionId === state.selected) notice(note,failure,'status',routine);
-      else if (ack) notice((record.intent?.target?.sessionId || 'An OpenCode Manager')+': '+note,failure,'status',routine);
-    }
-    renderJournals();
-    return updated;
-  }
-  async function releaseOcSend(operationId) {
-    const rec=ocEntries('send').find(r=>r.operationId === operationId); if (!rec) return;
-    if (!await opcStatusToast.confirmHeldSend({identity:'OpenCode · '+rec.intent.target.sessionId+' · operation '+rec.operationId+
-        (rec.nativeId ? ' · message '+rec.nativeId : ''),reason:rec.error || rec.receipt?.detail || rec.receipt?.state || 'Delivery receipt unresolved.'})) return;
-    try {
-      ocApi.release(rec);
-      if (state.sending?.operationId === rec.operationId) { state.sending=false; wakeSendWaiters(); }
-      notice('Local hold released after checking; never resent. Original and receipts retained; host work is not cancelled.'); renderJournals();
-    }
-    catch (e) { notice('Release not saved: '+e.message+' · draft retained',true); }
-  }
-  async function pollOpenCodeReceipts() {
-    if (!ocApi) return;
-    for (const rec of ocEntries('send')) {
-      if (rec.notSent || rec.releasedAt || rec.handledAck || state.receiptBusy.has('oc:'+rec.operationId)) continue;
-      if (ocApi.acknowledged(rec)) { try { phoneApplyOcReceipt(rec,{quiet:true}); } catch (e) { rec.note='Receipt observation unavailable: '+e.message+' · same operation only, never resend'; } continue; }
-      if (['failed','conflict'].includes(rec.receipt?.state)) continue;
-      state.receiptBusy.add('oc:'+rec.operationId);
-      try { phoneApplyOcReceipt(await ocApi.poll(rec),{quiet:true}); }
-      catch (e) { rec.note='Receipt observation unavailable: '+e.message+' · same operation only, never resend'; }
-      finally { state.receiptBusy.delete('oc:'+rec.operationId); }
-    }
-  }
-  // A short diagnostic fingerprint, not a receipt witness or a security hash. UTF-8 bytes, including replacement of lone surrogates.
-  function phoneCopyFingerprint(text) {
-    const bytes=new TextEncoder().encode(text); let hash=0x811c9dc5;
-    for (const byte of bytes) hash=Math.imul(hash^byte,0x01000193)>>>0;
-    return {chars:text.length,utf8Bytes:bytes.length,hash:'fnv1a32:'+hash.toString(16).padStart(8,'0')};
-  }
-  // JSON.parse on WebKit does not always name a position. This syntax-only walk locates it without exposing its error message.
-  function phoneJsonErrorPosition(raw) {
-    let at=0;
-    const fail=()=>{throw at;}, space=()=>{while (/[ \t\r\n]/.test(raw[at] || '\0')) at++;};
-    function string() {
-      if (raw[at++] !== '"') { at--; fail(); }
-      while (at<raw.length) {
-        const code=raw.charCodeAt(at), char=raw[at++];
-        if (char === '"') return;
-        if (code<32) { at--; fail(); }
-        if (char === '\\') {
-          const escape=raw[at++];
-          if (escape === 'u') { for (let i=0;i<4;i++,at++) if (!/[a-fA-F0-9]/.test(raw[at] || ' ')) fail(); }
-          else if (!escape || !'"\\/bfnrt'.includes(escape)) { at=Math.min(at-1,raw.length); fail(); }
-        }
-      }
-      at=raw.length; fail();
-    }
-    function value() {
-      space(); const char=raw[at];
-      if (char === '"') return string();
-      if (char === '{' || char === '[') {
-        const object=char === '{', end=object ? '}' : ']'; at++; space();
-        if (raw[at] === end) { at++; return; }
-        for (;;) {
-          if (object) { string(); space(); if (raw[at] !== ':') fail(); at++; }
-          value(); space();
-          if (raw[at] === end) { at++; return; }
-          if (raw[at] !== ',') fail(); at++; space();
-        }
-      }
-      for (const word of ['true','false','null']) if (char === word[0]) {
-        for (const letter of word) { if (raw[at] !== letter) fail(); at++; } return;
-      }
-      const number=raw.slice(at).match(/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/);
-      if (!number) fail(); at+=number[0].length;
-    }
-    try { value(); space(); if (at !== raw.length) fail(); } catch (position) { return typeof position === 'number' ? position : null; }
-    return null;
+  function phoneApplyOcReceipt(record) {
+    return opcOpenCodeManager.acknowledged(record);
   }
   // @beacon[
-  //   id=opc-pane@phoneJournalReport,
+  //   id=opc-pane@renderComposerSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Read-only investigation copy of an unreadable phone or OpenCode record: exact existing detector verdict and field checks plus typed identity state and receipt facts. Message and unknown values become UTF-8 size shape and short fingerprints; malformed JSON gets a structure-only error excerpt. Never changes validation storage holds or drafts and never copies credentials or raw message text.,
+  //   comment=Paint phone Send availability and the existing in-flight cue from the core's shown pill owner phase and page Send slot.,
   // ]
-  function phoneJournalReport(kind, key, raw) {
-    raw=String(raw ?? '');
-    const phone=kind === 'phone Send', type=value=>value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-    const measuredStrings=new Map();
-    const shape=value=>{
-      if (value === undefined) return {type:'missing'};
-      if (typeof value === 'string' && measuredStrings.has(value)) return measuredStrings.get(value);
-      const text=typeof value === 'string' ? value : JSON.stringify(value);
-      const answer={type:type(value),...phoneCopyFingerprint(text),...(Array.isArray(value) ? {items:value.length} :
-        value && typeof value === 'object' ? {fields:Object.keys(value).length} : {})};
-      if (typeof value === 'string') measuredStrings.set(value,answer);
-      return answer;
-    };
-    const enums=new Set(['host','claude','opencode','Manager','send','control','launch','pending','uncertain','accepted','settled','refused','released',
-      'preparing','prepared','executing','observed','not-sent','receipt-missing','delivered','acknowledged','withheld','cancelled','complete','applied','failed','conflict']);
-    const meta=value=>{
-      if (value === null || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) return value;
-      if (typeof value === 'string' && (enums.has(value) || UUID.test(value) && value.length===36 ||
-          /^cc-[a-f0-9-]{36}$/i.test(value) || /^ses_[A-Za-z0-9]{8,64}$/.test(value))) return value;
-      return shape(value);
-    };
-    const project=(value,fields)=>Object.fromEntries(fields.filter(field=>value && Object.hasOwn(value,field)).map(field=>
-      [field,['targetRef','title'].includes(field) ? shape(value[field]) : meta(value[field])]));
-    const result={report:'Send record investigation v1',family:phone ? 'phone Send' : 'OpenCode Manager',record:phoneCopyFingerprint(raw)};
-    // A malformed storage key is evidence too, not a reason to copy an arbitrary string.
-    result.key=/^pane_m_v1:(?:send:[a-f0-9-]{36}|manager:opencode:(?:send|control|launch):(?:ses_[A-Za-z0-9]{8,64}|new):[a-f0-9-]{36})$/i.test(key) ? key : shape(key);
-    let op;
-    try { op=JSON.parse(raw); }
-    catch (_) {
-      const position=phoneJsonErrorPosition(raw), start=Math.max(0,(position ?? 0)-96), end=Math.min(raw.length,start+192);
-      // All words/digits and non-structural punctuation are masked, including keys, credentials and message text.
-      const excerpt=raw.slice(start,end).replace(/[^{}\[\]":, \t\r\n]/g,'·');
-      result.parse={valid:false,position,positionUnit:'UTF-16 offset',excerptStart:start,excerpt,
-        excerptPolicy:'Structure only; all other characters are masked.'};
-      result.omitted='Raw text and parser error wording omitted; they can contain message text or credentials.';
-      return {text:JSON.stringify(result,null,2),data:result};
-    }
-    result.parse={valid:true};
-    const body=phone ? op : op?.intent, target=body?.target, witness=phone ? op?.witness : op;
-    result.schemaVersion=meta(body?.schemaVersion);
-    result.target=project(target,['schemaVersion','backend','source','role','uuid','executionId','generation','targetRef','sessionId','witness','title']);
-    for (const field of phone ? ['messageUuid','createdAt','state'] : ['operationId','kind','nativeId','createdAt','phase','state'])
-      result[field]=meta(op?.[field]);
-    result.witness=project(witness,['page','executionId','selectionRevision','draftRevision','origin','draftId','draftRev','selected','sessionId','selectionEpoch']);
-    const original=body?.original, submitted=body?.submitted, strings=typeof original === 'string' && typeof submitted === 'string';
-    result.messages={original:shape(original),submitted:shape(submitted),originalEqualsSubmitted:strings ? original === submitted : null,
-      submittedEqualsOriginalTrim:strings ? submitted === original.trim() : null};
-    result.receipt=project(op?.receipt,['durable','acknowledged','started','completed','queued','delivered','cancelled','uncertain','withheld','status','state']);
-    result.disposition=project(op,['steer','handledAck','notSent','releasedAt','opening','handledLaunch','adopted','receiptMissingAt']);
-    const version=phone ? witness?.draftWitness : op?.draftWitness;
-    if (version) {
-      result.draftVersion={container:shape(version),value:shape(version.value)};
-      if (typeof version.value === 'string') try {
-        const draft=JSON.parse(version.value);
-        result.draftVersion.valueJsonValid=true;
-        if (draft && typeof draft === 'object') {
-          result.draftVersion.contents=Object.fromEntries(['base','text','original','parked'].filter(field=>Object.hasOwn(draft,field)).map(field=>[field,shape(draft[field])]));
-          result.draftVersion.currentEqualsOriginal=typeof draft.text === 'string' && typeof original === 'string' ? draft.text === original : null;
-        } else result.draftVersion.valueShape=shape(draft);
-      } catch (_) { result.draftVersion.valueJsonValid=false; }
-    }
-    const checks=phone ? {
-      schemaVersion:op?.schemaVersion === 1,'target.source':target?.source === 'host','target.role':target?.role === 'Manager',
-      'target.uuid':UUID.test(target?.uuid),'target.executionId':!!target && target.executionId === 'cc-'+target.uuid,
-      'target.generation':Number.isSafeInteger(target?.generation) && target.generation>0,
-      'target.targetRef':typeof target?.targetRef === 'string' && !!target.targetRef,
-      messageUuid:UUID.test(op?.messageUuid),key:key === KEYS.send+op?.messageUuid,
-      original:typeof original === 'string',submitted:typeof submitted === 'string',
-      'submitted === original.trim()':strings && submitted === original.trim(),'submitted nonempty':!!submitted,
-      createdAt:Number.isFinite(op?.createdAt),'witness.page':typeof witness?.page === 'string',
-      'witness.selectionRevision':Number.isSafeInteger(witness?.selectionRevision),'witness.draftRevision':Number.isSafeInteger(witness?.draftRevision),
-      'witness.executionId':!!witness && !!target && witness.executionId === target.executionId,
-      state:['pending','uncertain','accepted','settled','refused','released'].includes(op?.state)
-    } : {
-      operationId:!!op?.operationId,intent:!!body,kind:['send','control','launch'].includes(op?.kind),
-      'intent.target':op?.kind === 'launch' || !!ocApi?.valid(target)
-    };
-    result.validation={validator:phone ? 'journalValid' : 'ocBadRecords set-aside checks',
-      valid:phone ? !!journalValid(op,key) : Object.values(checks).every(Boolean),checks};
-    const bulk=[];
-    const fieldName=name=>/^[\w.]{1,80}$/.test(name) ? name : 'field '+phoneCopyFingerprint(name).hash;
-    function fields(value,path='',depth=0) {
-      if (!value || typeof value !== 'object') return;
-      for (const [field,child] of Object.entries(value)) {
-        const name=path ? path+'.'+field : field;
-        if (depth<2 && ['target','witness','intent','receipt'].includes(field) && child && typeof child === 'object') fields(child,name,depth+1);
-        else bulk.push({field:fieldName(name),...shape(child)});
-      }
-    }
-    fields(op); bulk.sort((a,b)=>b.utf8Bytes-a.utf8Bytes);
-    result.bulk=bulk.slice(0,8); result.otherFields= Math.max(0,bulk.length-result.bulk.length);
-    result.omitted='Message text, titles, opaque references, unknown values and credentials omitted; sizes, shapes and hashes describe the largest fields. Full raw text remains a separate local view, not a Copy choice.';
-    return {text:JSON.stringify(result,null,2),data:result};
-  }
-  // @beacon[
-  //   id=opc-pane@renderJournals,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Paint phone Send availability and the existing in-flight cue from the core's shown pill owner phase and page Send slot. The old journal-rendering body is inactive and awaits deletion in the interrupted migration; no legacy journal is rendered or imported by this main path.,
-  // ]
-  function renderJournals() {
-    {
-      const s=composer.state(),p=s.pills[s.shown.main], frozen=p && ['waiting','sending'].includes(p.phase);
-      $('send').disabled=$('ras-refine').disabled=$('ras-break').disabled=$('structure-send').disabled=!s.owner || !!frozen;
-      sendCue?.sending(!!s.sendingNow);
-      $('release').replaceChildren();$('unreadable').replaceChildren();
-      return;
-    }
-    for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
-    // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
-    // POST) or Dan releases it through the immediately accessible explanation beside Send; a reload
-    // restores the same lock from the journal. Each backend/target holds only its own Send. R&S is a Send too: it shares
-    // this hold (so it never pays for a Refine whose Send would only be refused); its Refine alone never holds anything.
-    const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
-    const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null, claudeHeld=pending(state.target);
-    $('send').disabled=$('ras-refine').disabled=$('ras-break').disabled=$('structure-send').disabled=!!state.sending || !!claudeHeld || !!ocHeld;
-    renderOlder();
-    // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
-    // where it waits (its delivered cue lit), a Send the host withheld or cannot vouch for is on its way no more (its status
-    // says so), and an OpenCode conflict is an error the toast shows instead.
-    const queued=op=>op.steer && op.receipt?.queued && !op.receipt.uncertain && op.receipt.status !== 'uncertain' && !op.receipt.cancelled;
-    sendCue?.sending(state.sending || (!!claudeHeld && !queued(claudeHeld) && !undeliveredReceipt(claudeHeld.receipt)) || (!!ocHeld && ocHeld.receipt?.state !== 'conflict'));
-    const releases=$('release'); releases.replaceChildren();
-    for (const op of state.journals.values()) {
-      if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state)) {
-        const button=document.createElement('button'); button.type='button'; button.textContent='Release held Send…';
-        button.setAttribute('aria-haspopup','dialog'); button.title='Message '+op.messageUuid+' · '+(op.note || 'Delivery receipt unresolved.');
-        button.addEventListener('click',()=>void releaseSend(op.messageUuid)); releases.append(button);
-      }
-    }
-    if (ocApi && (backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || ''))) for (const rec of ocEntries('send').filter(r=>r.intent?.target?.sessionId === (mid(state.target) || state.selected))) {
-      if (rec.notSent || rec.releasedAt || ocApi.acknowledged(rec) || rec.receipt?.state === 'failed') continue;
-      const button=document.createElement('button'); button.type='button'; button.textContent='Release held Send…';
-      button.setAttribute('aria-haspopup','dialog'); button.title='OpenCode operation '+rec.operationId+' · '+(rec.error || rec.receipt?.state || 'Receipt unresolved.');
-      button.addEventListener('click',()=>void releaseOcSend(rec.operationId)); releases.append(button);
-    }
-    const unreadable=$('unreadable'), existing=new Map([...unreadable.children].map(node=>[node.dataset.recordKey,node])), kept=new Set();
-    const records=[...[...state.badJournals].map(([key,raw])=>['phone Send',key,raw]),...ocBadRecords().map(([key,raw])=>['OpenCode Manager',key,raw])];
-    for (const [kind,key,raw] of records) {
-      const id=JSON.stringify([kind,key]); kept.add(id);
-      let details=existing.get(id);
-      if (!details) {
-        details=document.createElement('details'); details.dataset.recordKey=id; details.setAttribute('data-opc-no-handles','');
-        const summary=document.createElement('summary'), label=document.createElement('span'), text=document.createElement('textarea'),
-          full=document.createElement('details'), fullLabel=document.createElement('summary'), rawText=document.createElement('textarea');
-        label.className='m-record-label';
-        text.readOnly=true; text.rows=12; text.className='m-record-summary'; text.setAttribute('aria-label','Small investigation summary: '+key);
-        fullLabel.textContent='Full raw record (local only; larger; not copied)';
-        rawText.readOnly=true; rawText.rows=12; rawText.className='m-record-raw'; rawText.setAttribute('aria-label','Full unreadable '+kind+' record: '+key);
-        full.append(fullLabel,rawText);
-        const copy=globalThis.opcStatusToast?.copyControl(()=>text.value,document);
-        if (copy) { const button=copy.element.querySelector('button'); button.textContent='Copy summary'; button.title='Copy the small investigation summary; message text and credentials are omitted'; }
-        summary.append(label); if (copy) summary.append(copy.element);
-        details.append(summary,text,full); unreadable.append(details);
-      }
-      const text=details.querySelector('.m-record-summary'), rawText=details.querySelector('.m-record-raw'), value=raw ?? '';
-      if (rawText.value !== value || !text.value) { rawText.value=value; text.value=phoneJournalReport(kind,key,value).text; }
-      // A finished, delivered record an earlier page version wrote in a shape this one does not read (the 11-20 bound
-      // Send's witness, J8MXLL Leg 6) is history, not a failure: it says so, quietly, beside its Dismiss.
-      const finished=kind === 'phone Send' && dismissibleBadJournal(key,value), label=details.querySelector('.m-record-label');
-      const wording=finished ? oldRecordLine(key,value) : 'Unreadable '+kind+' record set aside (does not hold Send): '+key;
-      if (label && label.textContent !== wording) label.textContent=wording;
-      details.dataset.finished=String(finished);
-      let dismiss=details.querySelector('.m-record-dismiss');
-      if (finished) {
-        if (!dismiss) {
-          dismiss=document.createElement('button'); dismiss.type='button'; dismiss.className='m-record-dismiss'; dismiss.textContent='Dismiss';
-          dismiss.title='Delete this finished acknowledged record from this browser; nothing is resent';
-          dismiss.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); dismissBadJournal(key,rawText.value); });
-          details.querySelector('summary').append(dismiss);
-        }
-      } else dismiss?.remove();
-    }
-    for (const [id,node] of existing) if (!kept.has(id)) node.remove();
-  }
-  function oldRecordLine(key,raw) {
-    let at=null; try { at=JSON.parse(raw)?.createdAt; } catch (_) { /* dismissible records parse */ }
-    const day=Number.isFinite(at) ? ' ('+new Date(at).toLocaleDateString([], {month:'short',day:'numeric'})+')' : '';
-    return 'Old record of a message already delivered'+day+', kept aside: an earlier version of this page wrote it in a form this one '+
-      'does not read. Nothing is pending and it holds no Send; Dismiss removes it. '+key;
-  }
-  function dismissibleBadJournal(key,raw) {
-    try {
-      if (read(key) !== raw) return false;
-      const op=JSON.parse(raw), known=state.journals.get(op.messageUuid);
-      const finished=value=>value?.state === 'settled' && value.receipt?.durable === true &&
-        value.receipt.acknowledged === true && value.handledAck === true;
-      return UUID.test(op.messageUuid) && key === KEYS.send+op.messageUuid && finished(op) && (!known || finished(known));
-    } catch (_) { return false; }
-  }
-  // @beacon[
-  //   id=opc-pane@dismissBadJournal,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Dan may deliberately confirm deletion of one exact set-aside phone record that is settled acknowledged durable and already handled. Rechecks the same bytes and finished state after confirmation; pending uncertain changed unreadable and unhandled records stay. Deletes no draft and invokes no Send or receipt operation.,
-  // ]
-  function dismissBadJournal(key,raw) {
-    if (!dismissibleBadJournal(key,raw) || read(key) !== raw) return;
-    if (!confirm('Dismiss this finished, acknowledged Send record from this browser? Nothing will be resent.')) return;
-    try {
-      if (read(key) !== raw || !dismissibleBadJournal(key,raw)) { renderJournals(); return; }
-      localStorage.removeItem(key);
-      if (read(key) !== null) throw new Error('The finished record could not be removed');
-      const op=JSON.parse(raw);
-      state.badJournals.delete(key); state.journals.delete(op.messageUuid); renderJournals();
-    } catch (error) { composerProblem('Could not dismiss the finished record: '+error.message); notice(error.message,true); }
+  function renderComposerSend() {
+    const s=composer.state(),p=s.pills[s.shown.main], frozen=p && ['waiting','sending'].includes(p.phase);
+    $('send').disabled=$('ras-refine').disabled=$('ras-break').disabled=$('structure-send').disabled=!s.owner || !!frozen;
+    sendCue?.sending((s.order.main || []).some(id=>['waiting','sending'].includes(s.pills[id].phase)));
+    $('release').replaceChildren();$('unreadable').replaceChildren();
   }
   // @beacon[
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Core Send calls validate the existing envelope and exact execution generation UUID original submitted and durable receipt fields through the shared matcher then return acknowledgement to the core. The legacy opening-send branch remains only until the interrupted start-box deletion pass; core sends do not write its journal or uncleared record.,
+  //   comment=Core Send calls validate the existing envelope and exact execution generation UUID original submitted and durable receipt fields through the shared matcher then return acknowledgement to the core.,
   // ]
   function phoneApplyReceipt(op, data) {
-    if (op.composer) {
-      envelope(data,op.target);
-      return opcComposerDelivery.claudeAcknowledgement(op,data);
-    }
-    // A deliberate release may have landed while this read was in flight. An uncleared marker set in memory (a
-    // local save that failed after the delivery, Leg 9) survives the storage readback, like any checked disposition.
-    const prior=state.journals.get(op.messageUuid) || op;
-    const key=KEYS.send+prior.messageUuid, raw=read(key);
-    if (raw) { const saved=JSON.parse(raw); if (journalValid(saved,key)) op={...saved,...(prior.uncleared && !saved.uncleared ? {uncleared:prior.uncleared} : {})}; }
-    else op=prior;
     envelope(data,op.target);
-    const r=data.receipt;
-    if (!r) { op.note='Receipt not found yet; querying this UUID only, never resending.'; saveJournal(op); return; }
-    if (r.execution_id !== op.target.executionId || r.generation !== op.target.generation || r.message_uuid !== op.messageUuid ||
-        r.original !== op.original || r.submitted !== op.submitted || r.durable !== true)
-      throw new Error('Exact receipt mismatch; never clear or resend');
-    const receipt={durable:true,...Object.fromEntries(['acknowledged','started','completed','queued','delivered','cancelled','uncertain','withheld'].map(k=>[k,r[k] === true])),status:r.status};
-    const queued=op.steer && receipt.queued && !receipt.uncertain && r.status !== 'uncertain' && !receipt.cancelled;
-    const released=op.state === 'released', undelivered=!released && undeliveredReceipt(receipt);
-    op.receipt=receipt;
-    if (!released) op.state=receipt.acknowledged || receipt.completed || receipt.cancelled ? 'settled' : 'accepted';
-    // Settled without delivery evidence (cancelled, completed with no ACK) or released: the draft's → mark goes.
-    if (drafts && op.witness?.draftId && op.state !== 'accepted' && !(receipt.acknowledged || (op.steer && receipt.queued))) drafts.clearLive(op.witness.draftId);
-    op.note=released ? 'Released; receipt observed, never resent.' : receipt.acknowledged ? 'Delivered (exact replay ACK).' :
-      receipt.cancelled ? 'Cancelled before delivery; text retained, never resent.' :
-      undelivered === 'withheld' ? 'Not delivered: the host withheld it, so nothing reached the Manager; never resent. Release held Send…, then send it again.' :
-      undelivered ? 'May not have reached the Manager: the host cannot tell; never resent. Check the conversation; if it is not there, Release held Send…, then send it again.' :
-      queued ? 'Queued for the busy Manager at its next tool step.' :
-      receipt.completed ? 'Completed; no exact ACK, text retained.' : 'Durably accepted; awaiting exact replay ACK.';
-    // Routine (no toast): accepted and waiting, queued, delivered. A stop, an uncertain receipt or a kept draft is Dan's to see;
-    // the host's withheld or uncertain answer is an error (⋯ red).
-    let routine=!undelivered && !released && !receipt.cancelled && !receipt.uncertain && r.status !== 'uncertain' && (receipt.acknowledged || queued || !receipt.completed);
-    saveJournal(op);
-    if (!released && (receipt.acknowledged || queued) && !op.handledAck) {
-      if (op.target.executionId === state.selected) sendCue?.delivered();
-      const restored=op.witness.page !== state.page;
-      const same=state.selected === op.target.executionId && $('draft').value === op.original &&
-        (restored || unchanged(op.witness,op.original));
-      if (drafts && op.witness.draftId) {
-        // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
-        // An origin-bound Send's draft clears by its own identity, whatever is selected now.
-        const storageFailuresBefore=(state.storageFailures || []).length, probe={failure:null};
-        if ((op.witness.origin || state.selected === op.target.executionId) && clearSent(op.witness.draftId,op.witness.draftRev,op.original,op.witness.draftWitness,probe))
-          op.note+=' Unchanged draft cleared; original retained in the journal.';
-        else if (probe.failure && CLEAR_FAILURES.has(probe.failure)) {
-          // Delivered, and this phone could not clear the draft (Leg 9). Never "text retained": the message went, the
-          // words still stand, and a later Send of exactly them asks first. The next successful save or reload retries.
-          const reason=clearFailureReason(probe,storageFailuresBefore);
-          op.uncleared={reason,at:Date.now()};
-          op.note+=' Delivered to '+op.target.title+'; this phone could not clear the draft: '+reason+
-            '. Send asks before sending these words again; the next successful save or reload clears them.';
-          drafts.mark(op.witness.draftId,'sent');
-          composerProblem('Delivered to '+op.target.title+' · this phone could not clear the draft: '+reason+
-            ' · Send asks before sending these words again.',op.witness.draftId,'delivery');
-          routine=false;
-        }
-        else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); routine=false; }
-      } else if (same) {
-        // Do not clobber changed persisted text from another phone tab either.
-        const saved=JSON.parse(read(KEYS.draft) || 'null');
-        if (saved?.executionId === state.selected && saved.text === op.original) {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
-          op.note+=' Unchanged draft cleared; original retained in the journal.';
-        } else { op.note+=' Stored draft differs; text retained.'; routine=false; }
-      } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
-      op.handledAck=true; saveJournal(op);
-      // The inline problem stays while the delivered draft remains uncleared (Leg 9); only a successful clear, retry
-      // or changed words end it.
-      if (!op.uncleared) composerProblem(null,op.witness?.draftId ?? null,null);
-    }
-    if (op.target.executionId === state.selected) notice(op.note,!!undelivered,'status',routine);
-    renderJournals();
-  }
-  // The host's own answer that a Send did not, or may not, reach the Manager (item 108): 'withheld' when it wrote nothing to
-  // it (a host crash or a storage failure stopped it; it is never sent later), 'uncertain' when it may have arrived and the
-  // host cannot tell. Read from the host's receipt; neither is ever resent, and the hold stays until Release held Send….
-  function undeliveredReceipt(receipt) {
-    return !receipt || receipt.acknowledged || receipt.completed || receipt.cancelled ? '' :
-      receipt.withheld ? 'withheld' : receipt.status === 'uncertain' ? 'uncertain' : '';
-  }
-  async function pollReceipts() {
-    for (const op of state.journals.values()) {
-      if ((op.state === 'settled' && !(op.receipt?.acknowledged && !op.handledAck)) || ['refused','released'].includes(op.state) || state.receiptBusy.has(op.messageUuid)) continue;
-      state.receiptBusy.add(op.messageUuid);
-      try { phoneApplyReceipt(op,await request('/api/claude/receipt?'+query(op.target,{messageUuid:op.messageUuid}))); }
-      catch (e) {
-        op.note='Receipt observation unavailable: '+e.message+' · same UUID only, never resend';
-        try { saveJournal(op); } catch (_) { /* Preserve the existing durable record and visible words. */ }
-      }
-      finally { state.receiptBusy.delete(op.messageUuid); }
-    }
-    await pollOpenCodeReceipts();
-    renderJournals();
+    return opcComposerDelivery.claudeAcknowledgement(op,data);
   }
   function busy(live) {
     if (!live) return false;
@@ -3854,105 +2952,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   kind=ast,
   //   comment=The phone Send tap captures the existing resolved Manager once and freezes that core pill. The core owns its ordered wait one page Send slot and retained id; the real Claude/OpenCode adapters own transport and exact acknowledgement. No browser Send journal mirror or re-send question remains on this path.,
   // ]
-  async function phoneSend(chained=false, id=mainPill(), automatic=false, origin=null, replyCurrent=null) {
-    const out=composer.send(id,origin ? {to:origin} : {});
+  async function phoneSend(id=mainPill(), to=undefined) {
+    const out=composer.send(id,to === undefined ? {} : {to});
     if (out.refused) { notice(out.refused,true);return {reason:out.refused}; }
     return waitCorePill(id);
   }
 
   // @beacon[
-  //   id=opc-pane@phoneOpenCodeSend,
-  //   slice_labels=opc-pane,
+  //   id=opc-pane@receiveMainPill,
+  //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Phone OpenCode Send validates the exact target and draft before its one journal and execute. Bound authority and the explicit Reply choice guard stay in place. A Send of exactly delivered-but-uncleared words asks once before any second POST. An execute acknowledged before a failed local receipt save stays delivered with its save failure and keeps checking the same operation never uncertain. Existing catch reasons also paint the inline problem; checked release receipts draft clearing and dispatch remain unchanged.,
+  //   comment=Hand a Reply section or launch opening to a real main core pill without moving the pill in front or replacing Dan's words. The core's receive event owns this transfer and its optional retained opening id. Captured delivery uses the same adapter and page Send slot; no legacy draft facade or second words owner.,
   // ]
-  async function openCodeSend(id=drafts ? drafts.activeId() : null, origin=null, replyCurrent=null) {
-    const original=draftText(id) ?? '', submitted=original.trim();
-    if (!submitted) return sendStopped('Nothing to send.',false);
-    if (!ocApi) return sendStopped('OpenCode Manager support is not loaded on this page; reload it. Draft kept.');
-    // origin: phoneSend's bound Send (RA&S, Reply's automatic Send) to the OpenCode Manager its job began on; no selection
-    // is checked or changed for it.
-    let t=origin || state.target;
-    if (backendOf(t) !== 'opencode' || !t.sessionId) return sendStopped('Choose a listed Manager; draft kept.');
-    restoreJournals();
-    const prior=ocPending(t);
-    if (prior) { const reason='The earlier OpenCode Send was unresolved; check its receipt before sending again.';
-      notice(draftWho(id)+reason,true); await pollOpenCodeReceipts(); return { reason }; }
-    // Dan's rule (Leg 9), the OpenCode sibling: an ordinary Send of exactly the delivered words of this same draft —
-    // a delivery this phone could not clear — asks once, on screen; Yes sends a new operation, No or dismissing
-    // sends nothing. Nothing is remembered: every tap asks again.
-    if (!await resendAsked(id,original)) return { reason:'already delivered; ask again to re-send', alreadyDelivered:true };
-    const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision, rev=draftRev(id),
-      selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=t?.witness;
-    let savedDraftToken=null;
-    // The saved draft (KEYS.draft) is the box's; a draft sent from the background has its own stored record instead.
-    if (!drafts || id === drafts.activeId()) try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
-    const flight={operationId:null}; state.sending=flight; renderState();
-    let record=null, posted=false;
-    try {
-      // Revalidate immediately before the durable intent: a changed Manager, selection epoch, draft revision or text
-      // cancels before anything is stored; a changed creation/directory witness is a changed target, never adopted.
-      const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
-      const moved=()=>replyCurrent && !replyCurrent() ||
-        !origin && (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch);
-      if (moved()) throw new Error('Manager changed; message not sent, draft kept');
-      if (!draftSame(id,rev,original) || (!drafts && state.draftRevision !== draftRevision)) throw new Error('Text changed; message not sent, draft kept');
-      if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId || data.capabilities?.send !== true)
-        throw new Error('OpenCode Manager authority missing; message not sent, draft kept');
-      if (witnessBefore && data.target.witness !== witnessBefore)
-        throw new Error('OpenCode Manager creation/directory witness changed; this is a different target, not sent');
-      t={...t,...data,backend:'opencode',sessionId:t.sessionId,target:undefined,witness:data.target.witness,
-        busy:typeof data.busy === 'boolean' ? data.busy : null,busyAt:Number.isFinite(data.observedAt) ? data.observedAt*1000 : Date.now(),
-        capabilities:data.capabilities,context:data.context || null};
-      delete t.target;
-      if (!origin || state.selected === t.sessionId) { state.target=t; renderState(data); rememberOpenCodeTarget(data.target); }
-      const recoveryNote=retainOriginal(original);
-      const local={page:state.page,selectionRevision:revision,draftRevision,selected,
-        selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness,
-        ...(drafts ? {draftId:id,draftRev:rev,draftWitness:drafts.witnessOf?.(id) || null} : {}),...(origin && drafts ? {origin:true} : {})};
-      record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
-      flight.operationId=record.operationId;
-      // No await between the persisted intent's readback and the single execute request.
-      if (moved() || (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
-          (!origin && witnessBefore && state.target?.witness !== witnessBefore)) {
-        ocApi.notSent(record,'Manager or text changed before POST');
-        return sendStopped('Manager or text changed before sending; draft kept.');
-      }
-      drafts?.mark(id,'sending'); renderJournals(); posted=true; // execute owns the actual transport witness
-      const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
-      record=result; // the catch reads execute's own receipt as its delivery evidence (Leg 9)
-      if (result.releasedAt) return; // The journal retained late evidence; no old page/draft progress owns the UI now.
-      const applied=phoneApplyOcReceipt(result);
-      if (ocApi.acknowledged(result) && !applied?.uncleared) composerProblem(null,id,null);
-      if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
-      if (result.notSent) return { reason: result.notSent.reason };
-      if (['failed','conflict','uncertain'].includes(result.receipt?.state) || !result.receipt && result.phase === 'uncertain')
-        return { reason: result.error || result.receipt?.detail || 'OpenCode did not confirm delivery', uncertain: true };
-    } catch (e) {
-      // The OpenCode sibling of phoneSend's catch (Leg 9): an execute whose native receipt already acknowledged the
-      // delivery is never reclassified as an uncertain reply when the local journal write fails after it. The same
-      // operation keeps being checked; nothing is re-POSTed.
-      const delivered=!!posted && !!record && !record.releasedAt && ocApi.acknowledged(record);
-      const held=delivered && drafts && record.draftId && draftText(record.draftId) === record.intent?.original;
-      const note=delivered ? 'Delivered (exact native receipt) to '+(t.title || 'its Manager')+'; this phone could not save the receipt: '+e.message+' · checking this operation only, never resending'
-        : (posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
-      if (record) { try {
-        record=!posted ? ocApi.notSent(record,e.message)
-          : delivered ? ocApi.save({...record,note,...(held ? {uncleared:{reason:'the receipt could not be saved locally: '+e.message,at:Date.now()}} : {})})
-          : ocApi.save({...record,note,error:e.message,phase:'uncertain'});
-      } catch (_) { if (delivered && held) record.uncleared={reason:'the receipt could not be saved locally: '+e.message,at:Date.now()}; } }
-      if (record?.releasedAt || state.sending !== flight) return;
-      if (delivered) {
-        if (held) { drafts.mark(record.draftId,'sent'); composerProblem(note,record.draftId,'delivery'); }
-        notice(draftWho(id)+note,true);
-        return { reason: e.message, delivered: true };
-      }
-      if (!posted) drafts?.mark(id,'failed',note);
-      notice(draftWho(id)+note+' · draft kept',true);
-      composerProblem(note+' · draft kept',id);
-      return { reason: e.message, uncertain: posted };
-      if (!posted && e.outcome === 'changedBinding') await resync(e.message);
-    } finally { if (state.sending === flight) state.sending=false; wakeSendWaiters(); renderState(); renderJournals(); }
+  function receiveMainPill(text,to,{send=false,sendId=null}={}) {
+    const out=composer.receive(text,{box:'main',to,send,sendId});
+    if (out.refused) throw new Error(out.refused);
+    const id=out.pill;
+    return {id,composer,...(send ? {outcome:waitCorePill(id)} : {})};
   }
 
   // Thin delegates to the one resolver (refine-settings.js): the names and return shapes
@@ -4121,143 +3137,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone Refine action queues the real selection or After-break passage on its core pill. The prepared adapter uses the existing context pin request and provider owners; core state owns apply and Undo. The old implementation below the early return is inactive and awaits the continuing deletion pass.,
+   //   comment=The phone Refine action queues its actual selection or After-break passage on the core pill. A repeated action cancels the exact core job through its signal without changing words or sending. Existing context pin request and provider owners stay ports; the core owns apply Undo and failure.,
   // ]
-  async function phoneRefine(mode, chained=false, resolved=null, chain=null, forDraft=null, doubted=null, origin=null) {
-    {
-      const pill=forDraft?.id || mainPill(), box=$('draft');
-      const out=composer.refine(pill,{selectionStart:forDraft?.start ?? box.selectionStart,
-        selectionEnd:forDraft?.end ?? box.selectionEnd,afterBreak:mode === 'break'});
-      if (out.refused) notice(out.refused,true);
-      return out;
-    }
-    // forDraft (Leg 18): a Refine of a draft the box does not show — a detached turn's chunk (deliverDictated). Its id,
-    // its whole text and the passage's span come in already; every read, guard and apply below is by that id, and the
-    // box is touched only if it happens to show that draft again when the result lands.
-    // doubted: a 🎙 chunk's words ElevenLabs doubted, offsets into that chunk (the passage); see doubtedWords.
-    if (!forDraft) $('draft').classList.remove('m-refined');
-    // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
-    const id=forDraft ? forDraft.id : (drafts ? drafts.activeId() : null);
-    if (jobs.has(id)) { jobs.get(id).controller.abort(); return 'cancelled'; }
-    const sinceBreak=mode === 'break', button=chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine';
-    // RA&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
-    // A note about a draft the box no longer shows starts with its colour.
-    // Its progress and success notes are quiet (Status messages, no toast: the box's ring already pulses while it refines);
-    // a backup warning riding on one makes it toast, as do a cancel and every stop.
-    const say=(text,error=false,quiet=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error,'status',quiet);
-    const stop=(text,error=false)=>{ composerProblem(text,id); notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained); };
-    const box=$('draft'), passage=forDraft ? opcRefineCore.passage(forDraft.value,forDraft.start,forDraft.end)
-      : (sinceBreak ? breakPassage(box) : refinePassage(box)), {original,usingSelection,start,end,transcription}=passage, t=origin || state.target, selection=state.selectionRevision,
-      rev=draftRev(id), omit=noContext(), doubt=doubtedWords(transcription,doubted);
-    // With drafts this job is bound to t: the explicit Finish Manager for a late chunk, otherwise the selection at start.
-    // Selecting another never stops or retargets it; RA&S sends to t (chain.origin). The one-box selection guard is unchanged.
-    const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
-    if (chain) chain.origin=t && {...t};
-    if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
-    if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
-    if (!omit && !registered(t) && !ocReady(t)) { stop('Choose a validated Manager for Refine; text kept.',true); return 'refused'; }
-    if (backendOf(t) === 'opencode' && !noContext() && !ocReady(t)) { stop('This OpenCode Manager is not validated yet; text kept.',true); return 'refused'; }
-    resolved=resolved || phoneResolved();
-    const p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
-    const stated=text=>resolved && opcRefineResolver.substitutionNote(resolved) ? text+' · '+opcRefineResolver.substitutionNote(resolved) : text;
-    if (!apiKey) { if (!forDraft) { setExtra('setup'); $('key').focus(); } stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
-    const backupNote=retainOriginal(original), controller=new AbortController();
-    jobs.set(id,{controller,button}); drafts?.mark(id,'refining'); syncRefine();
-    say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''),false,!backupNote);
-    try {
-      const ctx=omit ? null : await refineContext(t,selection,controller.signal,resolved.budget*1024);
-      const pin=!omit && backendOf(t) === 'claude' ? hostContextPin(ctx) : null;
-      if (controller.signal.aborted) throw new Error('Refine cancelled');
-      // Checkpoint 1: the host pin, before any provider call. A known-stale pin discards; an outage fails.
-      // OpenCode and explicit no-context do not take this read.
-      if (!omit && backendOf(t) === 'claude') {
-        try { await revalidatePhonePin(t,pin,controller.signal); }
-        catch (e) {
-          if (controller.signal.aborted) throw new Error('Refine cancelled');
-          if (e?.stale) throw Object.assign(e,{discarded:true});
-          throw e;
-        }
-      }
-      if (!holds() || (chained && !draftSame(id,rev,original)))
-        throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
-      const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved),doubt);
-      say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context')+'…'+(backupNote ? ' '+backupNote : ''),false,!backupNote);
-      const result=await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,
-        system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
-        cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
-      if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      const cleaned=unmarkDoubted(result.text.replace(/\s+$/,''),doubt,transcription), orig=original.slice(start,end);
-      let next=original.slice(0,start)+cleaned+original.slice(end);
-      const here=()=>!drafts || id === drafts.activeId();
-      const matchIn=text=>{
-        if (chained || typeof text !== 'string' || orig.trim().length < 80 || (orig.match(/\S+/g) || []).length < 12) return -1;
-        const at=text.indexOf(orig);
-        return at < 0 || text.indexOf(orig,at+1) !== -1 ? -1 : at;
-      };
-      // Checkpoint 2: the same pin, after inference and before apply. A known-stale result follows the
-      // existing park (never presented as current). An outage fails with the words left as they are,
-      // except an edited draft, which takes that same edit park (the desktop's order: edited first).
-      let stalePin=false, pinValid=true;
-      do {
-        while (!chained && here() && state.draftComposing && !controller.signal.aborted) await waitForDraftComposition(box,controller.signal);
-        if (!omit && backendOf(t) === 'claude') {
-          try { await revalidatePhonePin(t,pin,controller.signal); }
-          catch (e) {
-            if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-            if (e?.stale) stalePin=true;
-            else if (!(drafts && !draftSame(id,rev,original))) throw e;
-            pinValid=false;  // an edited draft's outage still parks; it cannot take the new apply path
-          }
-        }
-      } while (pinValid && !chained && here() && state.draftComposing && !controller.signal.aborted);
-      if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      // One synchronous current-text read, exact match, replacement and store transition, wherever this draft is.
-      const before=draftText(id), changed=!draftSame(id,rev,original), at=changed && pinValid && holds() ? matchIn(before) : -1;
-      if (stalePin || !pinValid || !holds() || (changed && at < 0)) {
-        // An edit keeps the edits and parks the finished result in that draft's menu. A known-stale pin
-        // uses the same park and is never applied or sent; without drafts the box is simply left. The
-        // stopped mark names what actually happened, so a stale pin never claims an edit that did not occur.
-        let kept='';
-        try { if (drafts?.get(id)) { const parkedCause=draftSame(id,rev,original) ? 'the Manager or its frozen context changed' : 'an edit';
-          drafts.transition(id,{alt:{text:next,kind:'refined'}});
-          drafts.mark(id,'failed','Refine finished after '+parkedCause+': its result is in the menu');
-          kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
-        stop(stated('Refine completed, but the Manager or text changed'+(stalePin ? ', or its frozen context' : '')+'; your text was kept.'+kept)); remindThinking(thinking); return 'discarded';
-      }
-      // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.
-      if (changed) next=before.slice(0,at)+cleaned+before.slice(at+orig.length);
-      if (here()) {
-        const {selectionStart,selectionEnd,selectionDirection,scrollTop,scrollLeft}=box;
-        if (changed) {
-          const end=at+orig.length, map=pos=>pos <= at ? pos : pos >= end ? pos+cleaned.length-orig.length : at+cleaned.length;
-          box.setRangeText(cleaned,at,end,'preserve');
-          // Native 'preserve' alone can highlight the replacement when the caret was inside it.
-          box.setSelectionRange(map(selectionStart),map(selectionEnd),selectionDirection);
-        } else box.value=next;
-        state.draftRevision++;
-        try { saveDraft(next); } catch (e) { composerProblem('Draft is visible but not saved: '+e.message,id,'storage'); notice('Draft is visible but not saved: '+e.message,true); }
-        fitDraft();
-        // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
-        if (changed) { box.scrollTop=scrollTop; box.scrollLeft=scrollLeft; }
-        else if (end === original.length || passage.sinceBreak) {
-          box.setSelectionRange(box.value.length,box.value.length);
-          box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
-        } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
-      }
-      if (drafts) { drafts.transition(id,{text:next,alt:{text:before,kind:'original'}}); drafts.mark(id,chained ? null : 'refined'); }
-      composerProblem(null,id,'operation');
-      const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
-      recordLastRefine(cache,result);
-      say(stated((passage.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' : usingSelection ? 'Refined selection.' : 'Refined.')+(changed ? ' The result landed; your later edits were kept.' : '')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : '')),false,!backupNote);
-      remindThinking(thinking);
-      return 'applied';
-    } catch (e) {
-      if (controller.signal.aborted) { say('Refine cancelled; text kept.'+(chained ? ' Nothing sent.' : '')); return 'cancelled'; }
-      stop(stated('Refine failed: '+e.message+' · text kept'+(chained ? '.' : '; tap Refine to retry.')),true);
-      drafts?.mark(id,'failed','Refine failed: '+e.message);
-      return e.discarded ? 'discarded' : 'failed';
-    }
-    finally { jobs.delete(id); if (drafts?.get(id)?.mark === 'refining') drafts.mark(id,null); syncRefine(); }
+  async function phoneRefine(mode='refine') {
+    const running=refiningPill();
+    if (running) { const out=composer.cancelRefine(running.id);notice('Refine cancelled; words kept. Nothing sent.',true);return out; }
+    const box=$('draft'), out=composer.refine(mainPill(),{
+      selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
+    if (out.refused) notice(out.refused,true);
+    return out;
   }
   // While R&S runs the screen stays awake, where the browser offers a Screen Wake Lock (iOS 18.4+ in a browser tab), so the
   // phone's own auto-lock cannot pause the page's provider call before the Send. The chain's outcome releases it, never a
@@ -4279,23 +3167,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone RA&S tap captures the Manager and selection once then queues Refine followed by Send on the same core pill. The core owns its wait and retained id and the actual job adapters hold activity leases. The inactive legacy chain body remains for the continuing deletion pass; cancel/failure and live browser proof are not yet certified.,
+  //   comment=The phone RA&S tap captures the Manager and selection once then queues Refine followed by Send on the same core pill. The core owns its wait and retained id and the actual job adapters hold activity leases.,
   // ]
   async function phoneRefineAndSend(mode='break') {
-    {
-      const box=$('draft'),pill=mainPill();
+    const box=$('draft'),pill=mainPill(),release=holdScreenAwake();
+    try {
       const out=composer.send(pill,{refineFirst:true,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
       if (out.refused) {notice(out.refused,true);return {reason:out.refused};}
-      return waitCorePill(pill);
-    }
-    // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
-    // The snapshot is this job's, taken before the first await; the reminder uses that thinking, not a later read.
-    const resolved=phoneResolved(), id=drafts ? drafts.activeId() : null, release=holdScreenAwake(), chain={};
-    try {
-      if (await phoneRefine(mode,true,resolved,chain) !== 'applied') return;
-      // To the Manager its Refine began on (chain.origin), even after another was selected meanwhile.
-      await phoneSend(true,id,false,chain.origin);
-      remindThinking(resolved.thinking);
+      return await waitCorePill(pill);
     } finally { release(); }
   }
   // @beacon[
@@ -4919,22 +3798,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@setRefineMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine…'s pop-up (Leg 11: the bottom row is Refine… · ⋯ · Send · maximize), the ⋯ menu's kind, over the text box and moving nothing: a tap on Refine… opens its six choices, unless a Refine is running on this draft (Refine… reads Cancel, and that tap cancels it). On the left each action alone, on the right the same then Send: Refine and After --- (phoneRefine, as their buttons were), Refine, then Send and After ---, then Send (phoneRefineAndSend, as RA&S was, held as Send is), Structure pass (structurePassNow: one pass over the whole draft now) and Structure pass, then Send (sendDictated: the pass, then Send, with Send now and ✕ Cancel send). A choice closes it, then runs; a tap outside, Escape, the button again or ⋯ closes it. Its items take the ⋯ items' ordinary click, the press hold and the live-keyboard range guard (wirePasteSelection); Refine… itself acts on its lift (wireTapOnLift).,
+  //   comment=Refine…'s pop-up (Leg 11: the bottom row is Refine… · ⋯ · Send · maximize), the ⋯ menu's kind, over the text box and moving nothing: a tap on Refine… opens its six choices, unless a Refine is running on this draft (Refine… reads Cancel, and that tap cancels it). On the left each action alone, on the right the same then Send: Refine and After --- (phoneRefine, as their buttons were), Refine, then Send and After ---, then Send (phoneRefineAndSend, as RA&S was, held as Send is), Structure pass (structurePassNow: one pass over the whole draft now) and Structure pass, then Send (the pass, then the ordinary Send). A choice closes it, then runs; a tap outside, Escape, the button again or ⋯ closes it. Its items take the ⋯ items' ordinary click, the press hold and the live-keyboard range guard (wirePasteSelection); Refine… itself acts on its lift (wireTapOnLift).,
   // ]
   function setRefineMenu(open) {
     setMoreMenu(false);
     $('refine-choices').hidden=!open; $('refine-menu').setAttribute('aria-expanded',String(open));
-  }
-  // Refine… → Structure pass: one pass over the whole draft now (the final pass's rule, whatever the length, after any pass
-  // in flight); its edits land as any pass's do (the flash, the bar's ↶). Nothing is sent.
-  async function structurePassNow() {
-    const id=drafts ? drafts.activeId() : null;
-    if (!structure) { notice('🧱 The structure pass is not available on this page: reload it.',true); return 'refused'; }
-    if (!String(draftText(id) || '').trim()) { notice('🧱 Nothing to structure: the draft is empty.'); return 'empty'; }
-    notice('🧱 Structure pass: reviewing the whole draft…',false,'status',true);
-    const out=await structure.finalPass(id);
-    if (out?.outcome === 'current') notice('🧱 The draft is as the last structure pass left it: nothing more to do.',false,'status',true);
-    return out?.outcome;
   }
   // ＋ New Manager: the desktop's New Manager (app.js openNewManager / launchNewManager /
   // adoptLaunchedManager), phone-sized: the same defaults route, the same one launch request and
@@ -5031,7 +3899,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function setNewForm(open) {
     $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open));
-    if (open) restoreAdded('new');
+    if (open) composer.openBox('new','new',null);
+    else if (composer.state().stack.includes('new')) composer.closeBox('new');
   }
   function renderNewManager() {
     const launching=state.launch?.phase === 'launching' &&
@@ -5039,21 +3908,22 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Native Claude keeps its original rule: only an in-flight native launch disables Start. An unresolved OC launch
     // holds Start only while the OpenCode runtime is the one shown; switching to Claude is never held by it.
     const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
-    // A form's Start/Send also waits while its own added box refines, as the composer's Send waits for its Refine.
-    $('new-start').disabled=launching || ocHeld || addedRuns.has('new'); text($('new-start'),launching ? 'Starting…' : 'Start');
+    // Refine and Start share the core's list; a running Refine does not block the Start tap.
+    $('new-start').disabled=launching || ocHeld || !composer.state().owner; text($('new-start'),launching ? 'Starting…' : 'Start');
     $('new').dataset.busy=String(!!state.launch); $('chat-more').dataset.busy=String(!!state.launch);  // ＋ pulses inside ⋯, so ⋯ does too
-    if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching' || addedRuns.has('sub'); text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
+    if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching' || !composer.state().owner; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
     for (const which of Object.keys(ADDED)) paintAdded(which);
   }
   // @beacon[
   //   id=opc-pane@phoneSaveNativeLaunch,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Persists a native launch's exact UUID and edited opening before its POST; reload only watches that UUID. Its opening stays here through adoption/readiness until the Send journal owns it or it is handed back to a draft.,
+   //   comment=Persists a native launch's retained UUID opening and opening-send id. This is the accepted launch handoff not an alternate unsent input store; adoption transfers its opening to a real core pill. Reload only watches the same launch and never reads the old launch or draft keys.,
   // ]
   function saveNativeLaunch(launch) {
     try { write(KEYS.launch,JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase,
-      selectionRevision:launch.selectionRevision,...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})})); }
+      selectionRevision:launch.selectionRevision,openingSendId:launch.openingSendId,
+      ...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})})); }
     catch (e) { notice('Launch first message is kept on this page but could not be saved: '+e.message,true); }
   }
   function forgetNativeLaunch(launch) {
@@ -5087,30 +3957,30 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. A positively accepted launch clears only the captured session-start words once that exact opening is verified in its local launch record; uncertain or failed launches and later edits keep them. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. A late reply names a choice made meanwhile rather than claiming the new Manager is being selected. given = {name, opening, sub} from ↳.,
+   //   comment=Native Start uses the core's captured name runtime model effort and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep its words. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
-    if (newRuntime() === 'opencode') return phoneLaunchOpenCode(given);
+    if ((given.runtime || newRuntime()) === 'opencode') return phoneLaunchOpenCode(given);
     const setForm=given.sub ? setSubForm : setNewForm;
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
-    const name=String(given.name ?? $('new-name').value).trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'xhigh';
+    const name=String(given.name ?? $('new-name').value).trim(), model=given.model || $('new-model').value.trim() || 'claude-opus-5-5', effort=given.effort || $('new-effort').value || 'xhigh';
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate a session UUID; nothing was launched.',true); return false; }
     $('new-name').blur();
-    const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};
+    const launch={uuid:given.sendId || crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),
+      openingSendId:given.openingSendId || crypto.randomUUID(),selectionRevision:state.selectionRevision};
     setForm(false);
     if (state.launch?.opening) {
       openingNotSent(null,state.launch.opening,'another launch took its place');
       delete state.launch.opening; forgetNativeLaunch(state.launch);
     }
     state.launch=launch; renderNewManager();
-    const added=captureAdded(given.sub ? 'sub' : 'new');
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
     saveNativeLaunch(launch);
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
-    let accepted=false;
+    let accepted=false, held=false;
     try {
       const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
       if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
@@ -5129,30 +3999,40 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
     }
     if (launch.phase === 'failed' && state.launch === launch) {
-      if (launch.opening) openingNotSent(null,launch.opening,'the launch was refused');
       forgetNativeLaunch(launch); state.launch=null;
     } else if (state.launch === launch) saveNativeLaunch(launch);
     if (accepted && state.launch === launch) {
       let saved=null; try { saved=JSON.parse(read(KEYS.launch) || 'null'); } catch (_) { /* words stay in their box */ }
-      clearAddedAtLaunch(added,opening,saved?.uuid === launch.uuid && saved?.opening === opening);
+      held=saved?.uuid === launch.uuid && (!opening || saved?.opening === opening);
     }
     renderNewManager();
     if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
-    return launch.phase === 'waiting';
+    return {acknowledged:accepted && held,reason:accepted && held ? null : 'The launch did not acknowledge a held opening; words stay.'};
   }
   // @beacon[
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation and journals one exact create intent; a created receipt remembers its model/thinking in shared recent models without holding adoption. Only a created launch whose stored journal holds the exact opening clears its captured session-start words; later edits and failed or uncertain launches keep them. Refusal returns its opening without overwriting a draft; lost replies remain query-only. given = {name, opening, sub} from ↳.,
+   //   comment=OpenCode Start prepares and executes the captured launch with the core's retained operation id. Only a created exact receipt and held opening acknowledge the input pill. Failed or uncertain creation leaves its words on the core; query-only adoption later hands the opening and its separate retained Send id to the same page Send slot.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
     // Claude runtime is free to start even if an OpenCode launch is unresolved (it is never held by that).
     if (state.launch && state.launch.runtime !== 'opencode') return false;
-    if (state.launch?.runtime === 'opencode') { if (state.launch.phase !== 'launching') await adoptOcLaunched(); return false; }
+    if (state.launch?.runtime === 'opencode') {
+      if (given.sendId && state.launch.operationId === given.sendId && state.launch.record) {
+        const record=await ocApi.poll(state.launch.record);
+        state.launch.record=record;
+        const held=record.receipt?.state==='created' && record.opening===given.opening;
+        if (held) void adoptOpenCodeLaunch(record);
+        return {acknowledged:held,reason:held ? null : 'Launch creation is not confirmed; words stay.'};
+      }
+      if (state.launch.phase !== 'launching') void adoptOcLaunched();
+      return false;
+    }
     if (!ocApi) { newStatus('OpenCode Manager support is not loaded on this page; reload it. Nothing was started.',true); return false; }
-    const name=String(given.name ?? $('new-name').value).trim(), agent=$('new-agent').value || 'manager', ref=newRef();
+    const name=String(given.name ?? $('new-name').value).trim(), agent=given.agent || $('new-agent').value || 'manager',
+      ref=given.model === undefined ? newRef() : given.model;
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
     if (!ref) { newStatus('Choose an available model from the catalog first; nothing is started.',true); return false; }
     const setForm=given.sub ? setSubForm : setNewForm;
@@ -5162,7 +4042,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       operationId:null,nativeId:null,record:null,polling:false};
     setForm(false);
     state.launch=launch; renderNewManager();
-    const added=captureAdded(given.sub ? 'sub' : 'new');
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
     newStatus('Starting '+name+' · OpenCode · '+agent+' · '+ocName(ref)+'.'+(opening ? ' Its first message goes out once it is selected.' : ' No opening turn is sent.')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
@@ -5170,7 +4049,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       const record=await ocApi.begin('launch',{name,agent,model:ref},{
         page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:state.selected,
-        selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null,...(opening ? {opening} : {})});
+        selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,backend:'opencode',sessionId:null,
+        openingSendId:given.openingSendId || crypto.randomUUID(),...(opening ? {opening} : {})},given.sendId);
       pendingLaunch={...launch,operationId:record.operationId,nativeId:record.nativeId,record,phase:'waiting'};
       if (state.launch === launch) state.launch=pendingLaunch;
       renderNewManager();
@@ -5181,22 +4061,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.launch={...state.launch,record:executed}; renderNewManager();
       if (executed.receipt?.state === 'created') {
         const held=ocApi.entries('launch').some(record=>record.operationId === executed.operationId && record.opening === opening);
-        clearAddedAtLaunch(added,opening,held);
-        await adoptOpenCodeLaunch(executed); return true;
+        void adoptOpenCodeLaunch(executed);
+        return {acknowledged:held,reason:held ? null : 'The launch did not hold its opening; words stay.'};
       }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
         setForm(true);
-        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch failed');
         state.launch=null; renderNewManager();
         newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
         return false;
       }
       newStatus('Launch intent saved; the same operation is checked for its created receipt — never a second conversation.');
-      return true;
+      return {acknowledged:false,reason:'Launch creation is not confirmed; words stay.'};
     } catch (e) {
       setForm(true);
       if (state.launch === launch || state.launch === pendingLaunch) {
-        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch did not finish');
         state.launch=null;
       } renderNewManager();
       newStatus('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
@@ -5207,7 +4085,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneAdoptOpenCodeLaunch,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Records a created OpenCode model/thinking once in shared recent choices then adopts that exact Manager unless a newer selection won; cancelled adoption returns its opening to a draft. The saved witness and first message survive reload until the one Send journal owns them.,
+   //   comment=Records a created OpenCode model/thinking once then adopts the exact Manager under the existing selection rules. Cancelled adoption hands its opening to a core pill; accepted adoption queues it through the same core Send slot and retained opening id. The launch holds the opening until that handoff.,
   // ]
   async function adoptOpenCodeLaunch(record) {
     if (state.launch?.operationId && record?.operationId && state.launch.operationId !== record.operationId) return;
@@ -5333,7 +4211,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneAdoptLaunched,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selects a native launch as soon as its row appears and hands its opening to phoneSendOpening; its persisted copy stays through readiness until the Send journal owns it. A missing/failed row or choosing another Manager hands the text back to a Sendable draft, never over Dan's other draft.,
+   //   comment=Selects a native launch when its row appears under the existing selection rule. Its persisted accepted opening stays through readiness until a core pill owns the retained-id Send. Missing or failed launch and choosing away hand words to another core pill without replacing Dan's current one.,
   // ]
   function adoptLaunched(rows) {
     const launch=state.launch, row=rows.get('cc-'+launch.uuid);
@@ -5388,10 +4266,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // A ＋ New Manager launch's first message: the saved default with its number filled in, unless unticked, then Dan's own
   // paragraphs from the box under it (firstOpening; empty: the default alone, as before; unticked or unavailable: the
   // paragraphs alone). Unavailable: the launch goes ahead without one, and says so.
-  async function newOpening(name) {
-    const added=$('new-added')?.value || '';
+  async function newOpening(name,added='',include=true) {
     let text='';
-    if ($('new-opening')?.checked !== false) {
+    if (include) {
       try {
         const order=globalThis.opcManagerOrder; if (!order?.opening) throw new Error('manager-order.js is not loaded');
         text=order.opening((await loadFirstMessages()).manager,name);
@@ -5409,14 +4286,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function setSubForm(open) {
     if (!$('sub-form')) return;
     $('sub-form').hidden=!open; $('new-sub').setAttribute('aria-expanded',String(open));
-    if (open) restoreAdded('sub');
+    if (open) composer.openBox('sub','sub',null);
+    else if (composer.state().stack.includes('sub')) composer.closeBox('sub');
   }
   function subStatus(value, error=false) { notice(value,error,'sub-status'); }
   // @beacon[
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft and restores the reason's own C8 words and Undo alternate (focused, with Refine, After ---, ⋯ and RA&S: phoneRefineAdded) with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
+   //   comment=Phone sub-session opening keeps the existing newest-primary naming template and shared runtime choices. Its reason is a core box with the shared recorder Refine After-break Undo and RA&S; closing cuts before returning to the front box. Start captures the opening and launch choices without reading an old input store.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
@@ -5448,116 +4326,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The persisted launch owns that text while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty. The launch path clears the captured reason only after a verified accepted hand-off; a failed or uncertain launch keeps it.,
+   //   comment=Sub-session Send captures the named sub-session editable opening runtime and model at the tap then queues its core reason behind existing chunk and Refine work. The launch acknowledgement alone removes those words once the opening is held. Failed or uncertain launch leaves the same core pill and retained id.,
   // ]
   async function phoneLaunchNewSub() {
-    const form=$('sub-form'), name=form.dataset.name, reason=$('sub-added'), opening=firstOpening($('sub-text').value,reason?.value || '',true);
-    if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
-    if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
-    $('sub-text').blur(); reason?.blur(); subStatus('');
-    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; } }
-    // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
-    else if ($('sub-status').dataset.error !== 'true')
-      subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
+    return submitLaunch('sub');
   }
   // ＋ New Manager's Start: the ordinary launch owns the verified hand-off of its captured paragraphs.
   async function phoneLaunchNewBox() {
-    return await phoneLaunchManager();
+    return submitLaunch('new');
   }
-  // ---- The words Dan adds when he starts a session: ↳'s reason and ＋'s paragraphs, each in its own box under the first
-  // message, with the text box's Refine, After ---, ⋯ (Paste, Undo Refine) and RA&S; the form's Send/Start is its Send.
-  // One more ordinary host of phoneRefine's pieces: the shared passage rule (refinePassage, breakPassage), the selected
-  // Manager's context read and checks (refineContext, sameManagerTarget, and phoneRefine's two frozen-pin checkpoints), refineRequest and opcRefineCore.callWithRetry with
-  // this browser's settings. The first message itself never goes to Refine; the drafts, their jobs and Send are untouched.
+  // Session-start inputs are ordinary single-text core boxes. The editable first-message
+  // template is captured with the launch choices; only the added words go through Refine.
   const ADDED={sub:{what:'the reason',start:'Send',send:'sub-send',status:'sub-status'},new:{what:'your paragraphs',start:'Start',send:'new-start',status:'new-status'}};
-  // Each box's running Refine ({controller, mode, chained}) and its one other version ({text, kind}: 'original' = before its last
-  // applied Refine, ⋯ → Undo Refine; 'refined' = a result that came after an edit, or the refined text after Undo: Use Refine result).
-  const addedRuns=new Map(), addedAlt=new Map();
-  // Each box's one 🎙 chunk-and-structure adapter (dictation-flow.js) and its one structure lane: chunks append to this
-  // box and Refine their own passage, and every Finish structures the whole box; nothing here sends or starts a launch.
-  const addedFlows=new Map(), addedLanes=new Map();
-  // These are ordinary C8 tuples in the existing draft prefix, not another store or an index. Their non-pill target
-  // keys are outside drafts.js's hex draft ids, so they never create a pill or replace its Restore slot.
-  const addedEdits=new Map();
-  let addedRecords=null, addedOwner=null;
-  function addedRecordOwner() {
-    if (addedRecords) return addedRecords;
-    addedOwner=state.page;
-    try {
-      const key=NS+'drafts~tab';
-      addedOwner=sessionStorage.getItem(key) || state.page;
-      sessionStorage.setItem(key,addedOwner);
-    } catch (_) { /* the same page-id fallback as the main drafts owner */ }
-    const storage={
-      get length(){return localStorage.length;},key:index=>localStorage.key(index),
-      getItem:key=>localStorage.getItem(key),removeItem:key=>localStorage.removeItem(key),
-      setItem:(key,value)=>write(key,value),
-    };
-    addedRecords=globalThis.opcEditRecords?.create({prefix:NS+'drafts:',storage,tabId:addedOwner,legacy:()=>null,
-      // This host never retires another host's records, including exact Send snapshots. Its own superseded tuple
-      // is released below only after the complete successor reads back, just as drafts.js's retirePast does.
-      referenced:()=>true});
-    return addedRecords;
-  }
-  function addedRecord(which) {
-    const owner=addedRecordOwner(); if (!owner) return null;
-    const held=addedEdits.get(which);
-    if (held) return owner.read(held.record.id) || held;
-    const entries=owner.read({targetKind:'main',key:'session-start:'+which,includeResolved:true});
-    const chosen=entries.find(entry=>entry.record.owner === addedOwner) || entries[0];
-    if (!chosen) return null;
-    const entry=chosen.record.owner === addedOwner ? owner.restore(chosen,{claim:true}) || chosen : chosen;
-    addedEdits.set(which,entry);
-    return entry;
-  }
-  function restoreAdded(which) {
-    const box=$(which+'-added'); if (!box) return;
-    const entry=addedRecord(which);
-    if (entry) {
-      box.value=entry.record.text;
-      const record=entry.record;
-      if (typeof record.original === 'string') addedAlt.set(which,{text:record.original,kind:'original'});
-      else if (typeof record.parked === 'string') addedAlt.set(which,{text:record.parked,kind:'refined'});
-      else addedAlt.delete(which);
-    }
-    paintAdded(which);
-  }
-  // @beacon[
-  //   id=opc-pane@phoneSaveAdded,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Persist one phone session-start box and its Undo or parked alternate through C8's existing API and draft prefix. Uses the main drafts per-tab owner, claims exact own versions on reload and only copies a foreign version on an edit. Every edit and dictated write saves synchronously with the existing quota-aware browser writer. Only a verified successor releases its own superseded tuples; memory-only failures keep the visible words and report in the form without holding Start or Send. No pill index Restore slot recorder or receipt changes.,
-  // ]
-  function saveAdded(which) {
-    const box=$(which+'-added'), owner=addedRecordOwner(); if (!box || !owner) return;
-    const previous=addedRecord(which), alt=addedAlt.get(which);
-    if (!previous && !box.value && !alt) return;
-    const patch={text:box.value,base:null,original:alt?.kind === 'original' ? alt.text : null,parked:alt?.kind === 'refined' ? alt.text : null};
-    const mine=previous?.record.owner === addedOwner;
-    const result=mine ? owner.transition(previous.record.id,patch) : owner.begin({targetKind:'main',key:'session-start:'+which,...patch});
-    if (!result) return;
-    addedEdits.set(which,result);
-    if (result.outcome === 'memoryOnly') {
-      addedSay(which,'These words are visible but not saved. Browser storage is full or unavailable; copy them before reloading.',true);
-      return;
-    }
-    if (result.witness) {
-      for (const entry of owner.read({targetKind:'main',key:'session-start:'+which,includeResolved:true}))
-        if (entry.record.owner === addedOwner && entry.record.id === result.record.id && entry.record.rev < result.record.rev && entry.witness)
-          owner.clear(entry.record.id,entry.witness,{released:true});
-    }
-  }
-  function captureAdded(which) {
-    const box=$(which+'-added');
-    return {which,text:box?.value || '',alt:JSON.stringify(addedAlt.get(which) || null)};
-  }
-  function clearAddedAtLaunch(captured,opening,held) {
-    if (!held || !captured || !opening || !opening.includes(captured.text.trim())) return;
-    const box=$(captured.which+'-added');
-    if (!box || box.value !== captured.text || JSON.stringify(addedAlt.get(captured.which) || null) !== captured.alt) return;
-    box.value=''; addedAlt.delete(captured.which);
-    saveAdded(captured.which); paintAdded(captured.which);
-  }
   function addedSay(which, value, error=false) { notice(value,error,ADDED[which].status); }
   function setAddedMenu(which, open=null) {
     for (const name of ['more','ras']) {
@@ -5565,267 +4345,114 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       $(which+'-'+name)?.setAttribute('aria-expanded',String(open === name));
     }
   }
-  // Its buttons follow its own run, as the text box's do: the pressed Refine or After --- reads Cancel, RA&S reads Cancel while
-  // its chain refines, and otherwise RA&S shares the form's Start/Send hold (renderNewManager).
+  function captureLaunch(which) {
+    const sub=which==='sub', name=String((sub ? $('sub-form').dataset.name : $('new-name').value) || '').trim(), runtime=newRuntime();
+    const template=sub ? $('sub-text').value : null;
+    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
+      openingSendId:crypto.randomUUID(),manager:capturedManager(),
+      ...(runtime==='opencode' ? {agent:$('new-agent').value || 'manager',model:newRef()} :
+        {model:$('new-model').value.trim() || 'claude-opus-5-5',effort:$('new-effort').value || 'xhigh'})};
+  }
+  function submitLaunch(which, {refineFirst=false,afterBreak=false}={}) {
+    if (!composer.state().boxes[which]) composer.openBox(which,which,null);
+    const pill=composer.state().shown[which], box=$(which+'-added'), to=captureLaunch(which);
+    const out=composer.send(pill,{to,refineFirst,afterBreak,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd});
+    if (out.refused) { addedSay(which,out.refused,true);return Promise.resolve({reason:out.refused}); }
+    const release=refineFirst ? holdScreenAwake() : ()=>{};
+    return waitCorePill(pill).then(result=>{
+      const s=composer.state(), failed=s.pills[pill], current=s.pills[s.shown[which]];
+      // A refusal can reopen the form while its old pill is still Sending. Once
+      // it becomes Failed, show those kept words unless Dan already wrote anew.
+      if (result.reason && failed?.phase==='failed' && !$(which+'-form').hidden &&
+          current?.id!==pill && current?.phase==='writing' && !current.text && !current.work.length) composer.tapPill(pill);
+      return result;
+    }).finally(release);
+  }
   function paintAddedWarning(which,level=opcRefineResolver.thinkingFor(resolverStorage).thinking) {
-    const run=addedRuns.get(which);
-    if (!$(which+'-added')) return;
-    const warn=(part,cancelling)=>opcRefineCore.thinkingWarning(cancelling ? '' : level,$(which+'-'+part));
-    warn('refine',run && !run.chained && run.mode === 'refine');
-    warn('after',run && !run.chained && run.mode === 'break');
-    warn('ras',run?.chained);
-    opcRefineCore.thinkingWarning(level,$(which+'-ras-refine'),$(which+'-ras-break'));
+    const job=refiningPill(which)?.work[0];
+    for (const part of ['refine','after','ras','ras-refine','ras-break'])
+      opcRefineCore.thinkingWarning(job ? '' : level,$(which+'-'+part));
   }
   function paintAdded(which) {
-    if (!$(which+'-added')) return;
-    const run=addedRuns.get(which), alt=addedAlt.get(which), held=!!$(ADDED[which].send)?.disabled;
-    for (const [part,mode,label] of [['refine','refine','Refine'],['after','break','After ---']]) {
-      const button=$(which+'-'+part); if (!button) continue;
-      const mine=!!run && !run.chained && run.mode === mode;
-      text(button,mine ? 'Cancel' : label); button.disabled=!!run && !mine;
+    const s=composer.state(), p=s.pills[s.shown[which]], running=refiningPill(which);
+    for (const [part,after,label] of [['refine',false,'Refine'],['after',true,'After ---']]) {
+      const button=$(which+'-'+part);if (!button) continue;
+      const active=running && !!running.work[0].afterBreak === after;
+      text(button,active ? 'Cancel' : label);button.disabled=!s.owner;
     }
-    const ras=$(which+'-ras');
-    if (ras) { text(ras,run?.chained ? 'Cancel' : 'RA&S'); ras.disabled=run ? !run.chained : held; }
-    const undo=$(which+'-undo');
-    if (undo) { undo.hidden=!alt; text(undo,alt?.kind === 'refined' ? 'Use Refine result' : 'Undo Refine'); undo.disabled=!!run; }
-    if (run) setAddedMenu(which);
+    const undo=$(which+'-undo');if (undo) {undo.hidden=p?.undo == null;undo.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);text(undo,'Undo Refine');}
+    const ras=$(which+'-ras');if (ras) {text(ras,running?.phase==='waiting' ? 'Cancel' : 'RA&S');ras.disabled=!s.owner;}
     paintAddedWarning(which);
   }
-  // The box's one dictated write: save each chunk or structure result through C8, keeping caret and selection.
-  function phoneAddedWrite(which, text, map) {
-    const box=$(which+'-added'); if (!box) return;
-    if (!map) box.value=text;
-    else {
-      const a=box.selectionStart, b=box.selectionEnd, end=box.scrollHeight-box.clientHeight-box.scrollTop<2, top=box.scrollTop;
-      box.value=text;
-      try { box.setSelectionRange(map(a),map(b)); box.scrollTop=end ? box.scrollHeight : top; } catch (_) { /* not focusable */ }
-    }
-    saveAdded(which);
-  }
-  function phoneAddedLane(which) {
-    const held=addedLanes.get(which); if (held) return held;
-    if (!globalThis.opcStructure || !globalThis.opcRefineCore) return null;
-    const lane=opcStructure.lane({
-      active:()=>which,
-      enabled:()=>!$(which+'-form')?.hidden,
-      text:()=>{ const box=$(which+'-added'); return box ? box.value : null; },
-      busy:()=>!!addedFlows.get(which)?.busy(which) || addedRuns.has(which) || !!$(ADDED[which].send)?.disabled,
-      write:(id,text,map)=>phoneAddedWrite(which,text,map),
-      request:(id,text,signal)=>phoneRefineAdded(which,'structure',false,{value:text,start:0,end:text.length},null,signal),
-      say:(text,error)=>addedSay(which,text,error),
-    });
-    addedLanes.set(which,lane);
-    return lane;
-  }
   // @beacon[
-  //   id=opc-pane@phoneAddedFlow,
-  //   slice_labels=opc-pane,
+  //   id=opc-pane@mountLaunchComposers,
+  //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount the one chunk-and-structure adapter (dictation-flow.js opcDictationFlow.create) on a phone session-start box: this box's id text write and box, its own Refine busy, phoneRefineAdded for the chunk's exact region and Scribe doubt, and phoneAddedLane (one opcStructure.lane over this box's text alone) for every finish. Plain Finish only: no finish action here, so nothing is sent or started; the form's own Start/Send and its Close (which stops capture) stay unchanged.,
+  //   comment=Mount reason and New Manager on the one core snapshot recorder and work list. Existing launch owners receive captured choices and cleaned words; only their held-opening acknowledgement removes the input pill. Close cuts into the box and returns recording to the front box without a private flow store lane or alternate text.,
   // ]
-  function phoneAddedFlow(which) {
-    const box=$(which+'-added'); if (!box || !globalThis.opcDictationFlow || !globalThis.opcDictation) return null;
-    const held=addedFlows.get(which); if (held) return held;
-    const flow=opcDictationFlow.create({
-      doc:box.ownerDocument,
-      id:()=>which,
-      text:()=>{ const live=$(which+'-added'); return live ? live.value : null; },
-      write:(id,text,map)=>phoneAddedWrite(which,text,map),
-      box:()=>$(which+'-added'),
-      busy:()=>addedRuns.has(which),
-      refine:(id,region,doubted)=>paneActivity('refine',()=>phoneRefineAdded(which,'refine',false,region,doubted))(),
-      structure:()=>phoneAddedLane(which),
-      notice:(text,error)=>addedSay(which,text,error),
-      awake:holdScreenAwake,
-    });
-    addedFlows.set(which,flow);
-    flow.guard($(ADDED[which].send));
-    return flow;
-  }
-  // @beacon[
-  //   id=opc-pane@phoneRefineAdded,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Phone Refine of a session-start box (which = 'sub' | 'new'): the shared passage or After --- rule, selected Manager context and frozen-pin checks at both checkpoints, refineRequest and callWithRetry with the activation settings. Explicit no-context and OpenCode take no pin read. A complete result applies only to an unchanged box, keeping its original for Undo; an edit or stale second pin parks the result, and an outage fails except when edited. saveAdded persists the complete current and alternate tuple after apply or park. A dictated chunk uses its exact region and Scribe doubt with keepCaret, never selecting the result. Structure mode returns this box's raw structure result to phoneAddedLane without changing the box or Undo here. RA&S starts only after an applied result; the main drafts and Send are untouched. Resolves applied, cancelled, discarded, failed or refused.,
-  // ]
-  async function phoneRefineAdded(which, mode='refine', chained=false, region=null, doubted=null, signal=null) {
-    const host=ADDED[which], box=$(which+'-added'); if (!host || !box) return 'refused';
-    const structureMode=mode === 'structure';
-    if (!structureMode) {
-      const running=addedRuns.get(which);
-      if (running) { running.controller.abort(); return 'cancelled'; }
-    }
-    const lead=chained ? 'Refine & '+host.start+' · ' : '', stopped=chained ? 'Refine & '+host.start+' stopped · ' : '', after=chained ? ' Nothing started.' : '';
-    const stop=(value,error=true)=>{ if (structureMode) throw new Error(value); addedSay(which,(chained ? 'Refine & '+host.start+' stopped · ' : '')+value+after,error); return 'refused'; };
-    // A 🎙 chunk is an exact region of the box it just wrote; anything else is the shared passage rule (caret or selection).
-    const passage=region ? opcRefineCore.passage(region.value,region.start,region.end) : mode === 'break' ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage;
-    const t=state.target, selection=state.selectionRevision, omit=noContext();
-    // Bound to the Manager selected now, as phoneRefine is: selecting another meanwhile neither stops nor retargets it.
-    const holds=()=>drafts ? omit || originHolds(t,selection) : selection === state.selectionRevision && (omit || sameManagerTarget(t));
-    if (!original.trim()) return stop('Nothing to Refine yet.',chained);
-    if (!transcription.trim()) return stop((passage.sinceBreak ? 'Nothing after the last break line (---, ... or …)' : 'The selection is empty')+'; your words are kept.');
-    if (!omit && !registered(t) && !ocReady(t)) return stop('Refine reads the selected Manager’s conversation as its context: choose a validated Manager, or Refine without conversation context (Refine setup) · your words are kept.');
-    if (backendOf(t) === 'opencode' && !omit && !ocReady(t)) return stop('This OpenCode Manager is not validated yet · your words are kept.');
-    const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(), thinking=resolved.thinking;
-    const sub=opcRefineResolver.substitutionNote(resolved), stated=text=>sub ? text+' · '+sub : text;
-    if (!apiKey) return stop('Refine needs its key: Chat → Refine setup (under the text box) · your words are kept.');
-    const what=region ? 'the dictated chunk' : passage.sinceBreak ? 'the part after the last break line (---, ... or …)' : usingSelection ? 'the selection' : host.what;
-    const doubt=doubtedWords(transcription,doubted);
-    // This box's structure pass (phoneAddedLane): the same settings, validation and context read, then STRUCTURE MODE's
-    // request; its raw result is the lane's (it applies the edits and owns Undo), so the box and ⋯ are untouched here.
-    if (structureMode) {
-      const controller=new AbortController();
-      if (signal) { if (signal.aborted) controller.abort(); else signal.addEventListener('abort',()=>controller.abort(),{once:true}); }
-      const ctx=omit ? null : await refineContext(t,selection,controller.signal,resolved.budget*1024).catch(()=>null);
-      if (controller.signal.aborted) throw new Error('Structure pass cancelled');
-      const request=opcStructure.request({parts:shapedParts(resolved),history:ctx ? ctx.text : '',historyBoundaries:ctx ? historyBoundaries(ctx) : [],draft:transcription});
-      return await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,
-        system:request.system,user:request.user,anthropicUser:request.anthropicUser,routerCache:true,
-        cacheKey:'structure:'+(omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid)),signal:controller.signal});
-    }
-    const controller=new AbortController();
-    addedRuns.set(which,{controller,mode,chained}); renderNewManager();
-    try {
-      addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context (explicit choice)…' : '… reading this Manager’s context'));
-      const ctx=omit ? null : await refineContext(t,selection,controller.signal,resolved.budget*1024);
-      if (controller.signal.aborted) throw new Error('Refine cancelled');
-      // Checkpoint 1: phoneRefine's pin, before any provider call. OpenCode and explicit no-context take no read.
-      // A known-stale pin is the box's existing stop (refused, words kept); an outage fails, words kept.
-      const pin=!omit && backendOf(t) === 'claude' ? hostContextPin(ctx) : null;
-      if (!omit && backendOf(t) === 'claude') {
-        try { await revalidatePhonePin(t,pin,controller.signal); }
-        catch (e) {
-          if (controller.signal.aborted) throw new Error('Refine cancelled');
-          if (e?.stale) return stop('the selected Manager changed · your words are kept.');
-          throw e;
-        }
-      }
-      if (!holds()) throw new Error('the selected Manager changed');
-      const request=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : [],shapedParts(resolved),doubt);
-      addedSay(which,lead+'Refining '+what+(omit ? ' without conversation context' : ' with this Manager’s context')+'…');
-      const result=await opcRefineCore.callWithRetry({provider:p,model:resolved.model,apiKey,thinking,outputTokens:resolved.outputTokens,system:request.system,user:request.user,anthropicUser:request.anthropicUser,
-        routerCache:true,cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
-      if (controller.signal.aborted) throw new Error('Refine cancelled');
-      const cleaned=unmarkDoubted(String(result.text).replace(/\s+$/,''),doubt,transcription), next=original.slice(0,start)+cleaned+original.slice(end), cache=cacheLine(result.cache);
-      if (!cleaned.trim()) throw new Error('the provider answered with no text');
-      recordLastRefine(cache,result);
-      // Checkpoint 2: the same pin, after inference and before apply. A stale pin, a changed Manager or
-      // selection, or an edit takes the existing park and never applies. An outage fails, except an edited
-      // box, which takes that same park (L1's order).
-      let stalePin=false;
-      const edited=()=>box.value !== original;
-      if (!omit && backendOf(t) === 'claude') {
-        try { await revalidatePhonePin(t,pin,controller.signal); }
-        catch (e) {
-          if (controller.signal.aborted) throw new Error('Refine cancelled');
-          if (e?.stale) stalePin=true;
-          else if (!edited()) throw e;
-        }
-      }
-      let outcome='applied';
-      const changed=edited();
-      if (stalePin || !holds() || changed) {
-        // The existing park: edits stay, or the words stay, and the finished result waits in ⋯. Never applied.
-        addedAlt.set(which,{text:next,kind:'refined'}); outcome='discarded';
-        addedSay(which,stated(stopped+(changed
-          ? 'Refined, but '+host.what+' changed meanwhile: your edits stay, and the result waits in ⋯ → Use Refine result.'
-          : 'Refined, but the selected Manager or its frozen context changed: your words are kept, and the result waits in ⋯ → Use Refine result.')+after),true);
-      } else {
-        if (region) {
-          // A dictated chunk: typing may have moved the caret while it ran, so the caret is kept and the result never selected.
-          if (globalThis.opcDictationFlow?.keepCaret) opcDictationFlow.keepCaret(box,original,next,start,end); else box.value=next;
-        } else {
-          box.value=next;
-          if (end === original.length || passage.sinceBreak) { box.setSelectionRange(next.length,next.length); box.scrollTop=box.scrollHeight; }
-          else box.setSelectionRange(start,start+cleaned.length);
-        }
-        addedAlt.set(which,{text:original,kind:'original'});
-        addedSay(which,stated(lead+'Refined '+what+'.'+(cache ? ' '+cache : '')+(chained ? ' Starting…' : ' ⋯ → Undo Refine puts back your words.')));
-      }
-      saveAdded(which);
-      const warn=opcRefineCore.thinkingReminder(thinking); if (warn) $(host.status).append(element('span',warn,'m-think-warn'));
-      return outcome;
-    } catch (e) {
-      if (controller.signal.aborted) { addedSay(which,lead+'Refine cancelled; your words are kept.'+after); return 'cancelled'; }
-      addedSay(which,stated(stopped+'Refine failed: '+e.message+' · your words are kept.'+after),true);
-      return 'failed';
-    } finally { addedRuns.delete(which); renderNewManager(); }
-  }
-  // @beacon[
-  //   id=opc-pane@phoneRefineAddedAndSend,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Phone RA&S of a session-start box: its menu's Refine, then Send/Start ('refine') or After ---, then Send/Start ('break') runs phoneRefineAdded chained and, only when that Refine applied its result, the form's own launch (↳: phoneLaunchNewSub; ＋: phoneLaunchNewBox), which starts the new sub-session or Manager with the first message and the refined words; never the composer's Send or its selected Manager. Refine's stops start nothing; a launch already starting starts nothing and says so. Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
-  // ]
-  async function phoneRefineAddedAndSend(which, mode='refine') {
-    const release=holdScreenAwake();
-    try {
-      if (await phoneRefineAdded(which,mode,true) !== 'applied') return;
-      if ($(ADDED[which].send)?.disabled) return addedSay(which,'Refined; nothing started: a launch is already starting · tap '+ADDED[which].start+' once it is done.',true);
-      return which === 'sub' ? await phoneLaunchNewSub() : await phoneLaunchNewBox();
-    } finally { release(); }
-  }
-  // ⋯ → Undo Refine or Use Refine result: the box and its other version change places, as a draft chip's menu swaps them.
-  function swapAdded(which) {
-    const box=$(which+'-added'), alt=addedAlt.get(which);
-    if (!box || !alt || addedRuns.has(which)) return;
-    addedAlt.set(which,{text:box.value,kind:alt.kind === 'original' ? 'refined' : 'original'});
-    box.value=alt.text; paintAdded(which);
-    addedSay(which,alt.kind === 'original' ? 'Undo Refine: your words from before it are back; ⋯ → Use Refine result brings the refined text back.' : 'The refined text is back; ⋯ → Undo Refine puts back your words.');
-    saveAdded(which);
-  }
-  // The two boxes' buttons and menus (phoneStart): a press on them keeps the box's focus and the keyboard up, as the text
-  // box's action row does; a tap outside, Escape (phoneStart's) or a run closes its pop-up.
-  function wireAdded() {
+  function mountLaunchComposers() {
     for (const which of Object.keys(ADDED)) {
-      const node=part=>$(which+'-'+part), box=node('added'); if (!box) continue;
-      restoreAdded(which);
-      box.addEventListener('input',()=>saveAdded(which));
-      for (const part of ['refine','after','more','ras','ras-refine','ras-break','paste','undo']) node(part)?.addEventListener('pointerdown',event=>event.preventDefault());
-      node('refine').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'refine')));
-      node('after').addEventListener('click',paneActivity('refine',()=>phoneRefineAdded(which,'break')));
-      const chain=paneActivity('launch',mode=>phoneRefineAddedAndSend(which,mode));
-      node('more').addEventListener('click',()=>setAddedMenu(which,node('more-menu').hidden ? 'more' : null));
-      node('ras').addEventListener('click',()=>addedRuns.get(which)?.chained ? void phoneRefineAdded(which) : setAddedMenu(which,node('ras-menu').hidden ? 'ras' : null));
-      for (const [part,mode] of [['ras-refine','refine'],['ras-break','break']])
-        node(part).addEventListener('click',()=>{ setAddedMenu(which); if (!node('ras').disabled && !addedRuns.has(which)) return chain(mode); });
-      node('paste').addEventListener('click',()=>{
-        const pasting=phonePaste({box,say:(value,error)=>addedSay(which,value,error)});
-        setAddedMenu(which); return pasting.then(()=>saveAdded(which));
+      const box=$(which+'-added');if (!box) continue;
+      const controls=opcComposerView.controls(document), status=element('div',undefined,'opc-structure-text');
+      box.after(controls.node,status);
+      opcComposerView.mount({composer,box:which,textarea:box,...controls,status,
+        notice:(message,error)=>addedSay(which,message,error)});
+      const refine=after=>{
+        setAddedMenu(which);
+        const running=refiningPill(which);
+        const out=running ? composer.cancelRefine(running.id) : composer.refine(composer.state().shown[which],{
+          selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:after});
+        if (out.refused) addedSay(which,out.refused,true);
+      };
+      for (const part of ['refine','after','more','ras','ras-refine','ras-break','paste','undo'])
+        $(which+'-'+part)?.addEventListener('pointerdown',event=>event.preventDefault());
+      $(which+'-refine').addEventListener('click',()=>refine(false));
+      $(which+'-after').addEventListener('click',()=>refine(true));
+      $(which+'-more').addEventListener('click',()=>setAddedMenu(which,$(which+'-more-menu').hidden ? 'more' : null));
+      $(which+'-ras').addEventListener('click',()=>refiningPill(which)?.phase==='waiting' ? refine(false) : setAddedMenu(which,$(which+'-ras-menu').hidden ? 'ras' : null));
+      for (const [part,afterBreak] of [['ras-refine',false],['ras-break',true]])
+        $(which+'-'+part).addEventListener('click',()=>{setAddedMenu(which);void submitLaunch(which,{refineFirst:true,afterBreak});});
+      $(which+'-undo').addEventListener('click',()=>{setAddedMenu(which);composer.undo(composer.state().shown[which]);});
+      $(which+'-paste').addEventListener('click',()=>{
+        const pasted=phonePaste({box,say:(message,error)=>addedSay(which,message,error)});setAddedMenu(which);
+        return pasted.then(()=>composer.type(composer.state().shown[which],box.value));
       });
-      node('undo').addEventListener('click',()=>{ setAddedMenu(which); swapAdded(which); });
       document.addEventListener('pointerdown',event=>{
-        if ((!node('more-menu').hidden || !node('ras-menu').hidden) && !event.target.closest?.('#m-'+which+'-more, #m-'+which+'-more-menu, #m-'+which+'-ras, #m-'+which+'-ras-menu')) setAddedMenu(which);
+        if (!event.target.closest?.('#m-'+which+'-more, #m-'+which+'-more-menu, #m-'+which+'-ras, #m-'+which+'-ras-menu')) setAddedMenu(which);
       },true);
-      paintAdded(which);
-      // 🎙 This box's own recorder (dictation-flow.js phoneAddedFlow): its mic, ⏎ and finish menu sit beside the box. A
-      // chunk appends here and Refines its own passage, and Finish structures this box; Start/Send stay the form's own,
-      // and its Close stops capture (the last chunk still lands and is structured).
-      const flow=phoneAddedFlow(which);
-      if (flow?.controls && flow.controls.parentNode !== box.parentNode) box.parentNode?.insertBefore(flow.controls,box.nextSibling);
-      node('close')?.addEventListener('click',()=>{ void phoneAddedFlow(which)?.close(); });
     }
-  }
-  // A first message that could not go out: a Sendable draft, never over Dan's existing words.
-  function openingNotSent(id, text, why, error=true, label='First message not sent') {
-    const box=$('draft'); let where;
-    if (!box.value.trim()) { box.value=text; changedDraft(); where='it is in the text box: tap Send'; }
-    else {
-      if (drafts) try { const d=drafts.stage(text); where='it is on the '+drafts.nameOf(d.id)+' draft chip: select it and tap Send; your draft is kept'; } catch (_) { /* keep it visible below */ }
-      if (!where) {
-        const sub=$('sub-text'); sub.value=sub.value && sub.value !== text ? sub.value+'\n\n'+text : text;
-        if (!$('sub-form').dataset.name) $('sub-form').dataset.name=state.launch?.name || state.target?.title || '';
-        setSubForm(true);
-        where='it is in the reopened ↳ Sub-session box; your draft is kept';
+    composer.subscribe(s=>{
+      for (const which of Object.keys(ADDED)) {
+        const form=$(which+'-form');
+        if (form && !form.hidden && !s.stack.includes(which)) form.hidden=true;
+        paintAdded(which);
       }
-    }
-    notice(label+': '+why+' · '+where,error);
+    });
+  }
+  function openingNotSent(id,text,why,error=true,label='First message not sent') {
+    const staged=receiveMainPill(text,null);
+    notice(label+': '+why+' · its words are on the '+composer.state().pills[staged.id].color+' pill. Your box is untouched.',error);
+  }
+  async function postOpening(t,text,launch=null) {
+    const staged=receiveMainPill(text,t,{send:true,sendId:launch?.openingSendId || null});
+    if (launch) forgetNativeLaunch(launch);
+    return staged.outcome;
+  }
+  async function phoneSendOpeningOpenCode(sid,text,launchRecord=null) {
+    try {
+      const t=state.target;
+      if (state.selected!==sid || !ocReady(t) || t.sessionId!==sid)
+        return openingNotSent(sid,text,'the new Manager was not the Send target');
+      const staged=receiveMainPill(text,t,{send:true,sendId:launchRecord?.openingSendId || null});
+      if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true});
+      return await staged.outcome;
+    } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   // @beacon[
   //   id=opc-pane@phoneSendOpening,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone launch's first message, never the draft: waits for native input with its launch copy persisted, then hands it to one journaled Send; ACK clears nothing. Choosing away, a refusal or watch expiry returns a Sendable draft, using a chip when Dan's draft is nonempty. A host gap restarts the readiness watch.,
+   //   comment=The accepted launch owns its opening through the existing native-readiness watch. Readiness hands it to a real core pill with its retained opening id and one Send slot. Choosing away refusal or existing watch expiry returns a core pill without replacing the text in front. No browser Send journal is used.,
   // ]
   async function phoneSendOpening(executionId, text, launch=null) {
     try {
@@ -5857,61 +4484,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         if (state.launch === launch) { state.launch=null; renderNewManager(); } // Send or openingNotSent owns it now
       }
     }
-  }
-  async function postOpening(t, text, launch=null) {
-    restoreJournals();
-    if (pending(t)) return openingNotSent(t.executionId,text,'an earlier Send to it is unresolved');
-    state.sending=true; renderState();
-    let op, posted=false;
-    try {
-      const messageUuid=crypto.randomUUID();
-      op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},messageUuid,original:text,submitted:text.trim(),
-        createdAt:Date.now(),state:'pending',witness:frozenIntent(),opening:true,handledAck:true};
-      saveJournal(op); posted=true;
-      if (launch) forgetNativeLaunch(launch); // the same-ID Send journal now owns the text, before the POST
-      phoneApplyReceipt(op,await request('/api/claude/send',{...identity(t),messageUuid,original:op.original,submitted:op.submitted}));
-      notice('First message to '+t.title+': '+(state.journals.get(messageUuid)?.note || 'sent'));
-    } catch (e) {
-      if (op) {
-        op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
-        op.note=(op.state === 'refused' ? 'Host refused the first message: ' : 'Reply uncertain; querying same UUID only, never resending: ')+e.message;
-        try { saveJournal(op); } catch (_) { /* the notice below says what happened */ }
-      }
-      if (!op || op.state === 'refused') openingNotSent(t.executionId,text,e.message);
-      else notice('First message uncertain: '+e.message+' · querying its receipt only, never resent',true);
-    } finally { state.sending=false; wakeSendWaiters(); renderState(); renderJournals(); }
-  }
-  // @beacon[
-  //   id=opc-pane@phoneSendOpeningOpenCode,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Waits for the selected OpenCode Manager with its first message in the launch journal, then hands it to one Send intent before marking launch handled. Its operation-qualified local flight retires on checked release while HTTP waits; late evidence cannot replace a later Send's progress or owner. ACK clears no main draft; refusal or changed target hands words back without overwriting.,
-  // ]
-  async function phoneSendOpeningOpenCode(sid, text, launchRecord=null) {
-    try {
-    const started=Date.now();
-    while (state.selected === sid && !(ocReady(state.target) && state.target.sessionId === sid && !state.sending)) {
-      if (Date.now()-started > 60000) break;
-      await delay(1000);
-    }
-    const t=state.target;
-    if (state.selected !== sid || !ocReady(t) || t.sessionId !== sid || state.sending)
-      return openingNotSent(sid,text,'the new Manager was not the free Send target');
-    const flight={operationId:null}; state.sending=flight; renderState();
-    try {
-      const preparing=ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
-        selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:sid,selectionEpoch:state.selectionEpoch,
-        selectionMarker:state.selectionMarker,backend:'opencode',sessionId:sid,witness:t.witness,opening:true,handledAck:true});
-      if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); // begin saved the text before its first await
-      const record=await preparing;
-      flight.operationId=record.operationId;
-      const result=await ocApi.execute(record);
-      if (result.releasedAt || state.sending !== flight) return; // Shared execute retained the exact late receipt, not ownership of B's UI.
-      phoneApplyOcReceipt(result);
-      notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
-    } catch (e) { if (state.sending === flight) openingNotSent(sid,text,e.message); }
-    finally { if (state.sending === flight) { state.sending=false; wakeSendWaiters(); } renderState(); renderJournals(); }
-    } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   function closeRefineView() {
     state.refineViewSeq++; $('refine-sheet').hidden=true; document.body.classList.remove('m-sheet-open');
@@ -6207,12 +4779,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      // Programs and View are pages in frames and ★ Starred reads its own store: here only the receipts and controls the
+      // Programs and View are pages in frames and ★ Starred reads its own store: here only the controls the
       // Managers need, and the selected Manager's state for the composer under them.
-      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'starred' || state.view === 'running') { await pollReceipts(); pollControls(); observeAway(); return; }
+      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'starred' || state.view === 'running') { pollControls(); observeAway(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
-      // A slow old receipt must not hold up the current conversation's read cadence.
-      pollReceipts(); pollControls(); if (state.tune) void readTune();
+      pollControls(); if (state.tune) void readTune();
       if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); observeAway(); return; }
       // The chips' quota shading: one cached usage read per STRIP_USAGE_MS (poll runs only while the page is visible).
       if (Date.now() >= state.stripUsageNext) { state.stripUsageNext=Date.now()+STRIP_USAGE_MS; void phoneReadUsage(); }
@@ -6902,7 +5473,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function phoneStripDiagnostics() {
     setMoreMenu(false);
     startStripLog();
-    const report=phoneDiagnosticReport(dictation?.diagnostics?.() || [],stripLog.text());
+    const report={text:JSON.stringify(composer.diagnostics(),null,2)+'\n\n'+stripLog.text(),trace:composer.diagnostics()};
     const dialog=$('strip-log-box'), area=$('strip-log-text'), status=$('strip-log-status');
     const kb=text=>(new TextEncoder().encode(text).length/1024).toFixed(1);
     area.value=report.text; status.textContent='Snapshot: '+kb(area.value)+' KB. Tap Copy; nothing is sent or pasted into your draft.';
@@ -7095,7 +5666,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Start the actual phone page with its main textarea strip recorder and Send jobs on the one composer snapshot. Only selection preferences and existing control/launch owners restore here; no main draft mirror old draft store Send journal or original history is imported. Conversation and keyboard owners remain unchanged.,
+   //   comment=Start the phone with main reason and New Manager views on one composer and recorder. Reply's current host bridge hands sections to real core pills. Only selection and current control or accepted-launch metadata restore here; old draft mirror Send journal original history and start-box records are untouched. Conversation and keyboard owners stay unchanged.,
   // ]
   async function phoneStart() {
     const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
@@ -7149,10 +5720,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // as each Refine button's did. A choice closes the menu first (capture), then runs: Refine and After --- as their
     // buttons did; the then Send ones held as Send is (Send's hold), one lease across the Refine or the pass and the Send.
     const refineNow=paneActivity('refine',()=>phoneRefine());
-    $('refine-menu').addEventListener('click',()=>state.refineAbort ? void refineNow() : setRefineMenu($('refine-choices').hidden));
+    $('refine-menu').addEventListener('click',()=>refiningPill() ? void refineNow() : setRefineMenu($('refine-choices').hidden));
     $('refine-choices').addEventListener('click',()=>setRefineMenu(false),true);
     $('refine').addEventListener('click',refineNow);
-    $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',sendWithStructure));
+    $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',()=>phoneSend()));
     const rasChain=paneActivity('send',phoneRefineAndSend);
     for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
       $(id).addEventListener('click',()=>{ if (!$(id).disabled) return rasChain(mode); });
@@ -7187,14 +5758,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         return {...row,...data.target};
       },
       send(text, {automatic=false, origin=null, originals=null, replyCurrent=null} = {}) {
-        if (!drafts) throw new Error('drafts are unavailable on this page');
-        const alt=originals && originals.length ? {text:originals.join('\n\n'),kind:'original'} : null;
-        const d=drafts.stage(text, alt);
-        // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
-        notice('↩ Reply sending by itself from its '+drafts.nameOf(d.id)+' chip · your box is untouched: keep dictating, ＋ is safe.');
-        return {id:d.id,store:drafts,outcome:paneActivity('send',phoneSend)(true,d.id,automatic,origin,replyCurrent)};
+        if (replyCurrent && !replyCurrent()) throw new Error('The Reply destination changed before its tap was captured; words stay.');
+        const staged=receiveMainPill(text,origin || capturedManager(),{send:true});
+        notice('↩ Reply is on its '+composer.state().pills[staged.id].color+' pill. Your box is untouched: keep dictating.');
+        return staged;
       }}});
-    if (drafts) globalThis.opcReply?.shelf($('drafts'));
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
@@ -7230,7 +5798,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('first-save').addEventListener('click',()=>void saveFirstMessages(false));
     $('first-restore').addEventListener('click',()=>void saveFirstMessages(true));
     $('new-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchNewBox)();});
-    wireAdded();  // ↳'s reason and ＋'s paragraphs: their boxes' Refine, After ---, ⋯ and RA&S
+    mountLaunchComposers();
     $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
     $('new-agent').addEventListener('change',()=>newChoice());
     $('new-oc-model').addEventListener('change',()=>fillOcLaunchVariants());
@@ -7252,7 +5820,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
     opcRefineCore.watchThinkingWarning(paintThinking);
     $('thinking').addEventListener('change',()=>{saveSetting(opcRefineResolver.KEYS.think,$('thinking').value);opcRefineCore.thinkingChanged();});
-    $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');for (const job of jobs.values()) job.controller.abort();});
+    $('no-context').addEventListener('change',()=>{
+      saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');
+      for (const p of Object.values(composer.state().pills))
+        if (p.box==='main' && ['refine','chunk'].includes(p.work[0]?.kind) && ['running','cleaning'].includes(p.work[0]?.stage)) composer.cancelRefine(p.id);
+    });
     // Scrolling near either end of what is loaded reads the next batch that way (phonePage), on Dan's own scrolling only;
     // the batch above is placed once the conversation is still (scrollMoved: any scroll, a moving finger, the wheel).
     const conversation=$('conversation'), intent=()=>{ state.scrollIntent=performance.now(); }, moved=()=>{ state.scrollMoved=performance.now(); };
@@ -7312,14 +5884,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);
     await poll();
   }
+  registerPhoneComposers();
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,bindManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
+    paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchNewBox),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
-    starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
-    // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,READERS}};
+    starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,
+    // Pure rules for the targeted Node checks: backend identity and control evidence.
+    rules:{backendOf,mid,ocTarget,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

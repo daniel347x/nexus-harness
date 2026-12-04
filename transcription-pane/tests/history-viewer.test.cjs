@@ -308,6 +308,14 @@ function phoneRules() {
   const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
   const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
 const CONTEXT_SERVICE=fs.readFileSync(path.join(__dirname,'../static/context-service.js'),'utf8');
+const REFINE_CORE = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const STRUCTURE_PASS = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
+const DICTATION = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf8');
+const COMPOSER_CORE = fs.readFileSync(path.join(__dirname, '../static/composer-core.js'), 'utf8');
+const COMPOSER = fs.readFileSync(path.join(__dirname, '../static/composer.js'), 'utf8');
+const COMPOSER_VIEW = fs.readFileSync(path.join(__dirname, '../static/composer-view.js'), 'utf8');
+const PHONE_COMPOSER = fs.readFileSync(path.join(__dirname, '../static/phone-composer.js'), 'utf8');
+const COMPOSER_DELIVERY = fs.readFileSync(path.join(__dirname, '../static/composer-delivery.js'), 'utf8');
   const ORDER=fs.readFileSync(path.join(__dirname,'../static/manager-order.js'),'utf8');
   const storage={map:new Map(),get length(){return this.map.size;},key(i){return [...this.map.keys()][i] ?? null;},getItem(k){return this.map.get(k) ?? null;},setItem(k,v){this.map.set(k,String(v));},removeItem(k){this.map.delete(k);}};
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,localStorage:storage,fetch:async()=>{throw new Error('offline');},
@@ -317,7 +325,7 @@ const CONTEXT_SERVICE=fs.readFileSync(path.join(__dirname,'../static/context-ser
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);
   vm.runInContext(SHARED,ctx);vm.runInContext(ORDER,ctx);
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+REFINE_CORE+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   return ctx.__phone.rules;
 }
 

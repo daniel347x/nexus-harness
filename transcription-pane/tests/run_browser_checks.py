@@ -212,6 +212,9 @@ CDP_SUITES += ('phone-session-start-storage',)
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
                    'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'conversation-double-tap', 'held-send', 'phone-rounds-timing')
+# The actual main-phone composer, with trusted taps and the accepted retained-id reload boundary.
+SUITES += ('composer-phone',)
+DEVICE_SUITES += ('composer-phone',)
 
 
 def nexus_md_root():
