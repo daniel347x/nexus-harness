@@ -170,8 +170,41 @@ test('a direct ruling link reads only its id, clears incompatible filters and re
   assert.equal(t.asked.length,6);
 });
 
-test('read-only by construction: the file names no write, POST or ruling-changing command',()=>{
-  assert.doesNotMatch(source,/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+test('the history only reads; the one write is the fixed report action',async()=>{
+  const d=load(),calls=[],win={fetch:async(url,init={})=>{
+    calls.push({url,method:init.method||'GET',headers:init.headers,body:init.body===undefined?undefined:JSON.parse(init.body)});
+    return {status:200,json:async()=>url==='/api/desk/explain'
+      ? {schemaVersion:1,results:[{id:'DR-20270115-004',result:'started',reason:null}],reason:null}
+      : payload('all')};
+  }};
+  const m=d.createModel({transport:d.fetchTransport(win),clock:()=>NOW});
+  await m.load();await m.load({refresh:true});await m.set({since:'7d'});await m.set({since:'all'});
+  const before=calls.length;
+  await m.set({outcomes:['settled']});m.clear();
+  assert.equal(calls.length,before,'filter-only changes add no request');
+  await m.reveal('dr-20270115-002');
+  await d.explainTransport(win)({id:' dr-20270115-004 '});
+  const history=calls.filter(call=>call.method==='GET'),writes=calls.filter(call=>call.method!=='GET');
+  assert.equal(history.length,5);
+  for(const call of history){
+    assert.ok(call.url.startsWith('/api/desk/history?'));
+    const url=new URL(call.url,'http://fixture.invalid');
+    assert.ok([...url.searchParams.keys()].every(key=>['since','id','refresh'].includes(key)));
+    assert.equal(call.body,undefined);
+  }
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].method,'POST');assert.equal(writes[0].url,'/api/desk/explain');
+  assert.equal(writes[0].headers['Content-Type'],'application/json');
+  assert.deepEqual(writes[0].body,{schemaVersion:1,id:'DR-20270115-004'});
+  for(const call of calls){
+    assert.ok(['GET','POST'].includes(call.method),'no PUT, PATCH or DELETE');
+    assert.ok(call.method!=='POST'||call.url==='/api/desk/explain','no POST to another endpoint');
+    assert.ok(call.url.startsWith('/api/desk/history?')||call.url==='/api/desk/explain','no other endpoint');
+    assert.doesNotMatch(JSON.stringify({url:call.url,body:call.body}),/\b(close|confirm|wipe|rule|overrule)\b|--again/);
+  }
+  assert.doesNotMatch(source,/method:\s*['"`](PUT|PATCH|DELETE)['"`]/);
+  assert.equal((source.match(/method:\s*['"`]POST['"`]/g)||[]).length,1);
+  assert.equal((source.match(/\.fetch\(/g)||[]).length,2,'fetch is confined to the two exercised transports');
   assert.match(source,/\/api\/desk\/history\?since=/);
   assert.doesNotMatch(source,/desk (close|confirm|wipe|rule)\b/,'it only shows the overrule command, for Dan to run');
 });

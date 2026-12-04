@@ -90,6 +90,9 @@
 .desk-card-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .desk-nature { flex: 0 0 auto; font-size: 15px; line-height: 1; }
 .desk-nature[data-attention="high"] { outline: 2px solid #ff9f1a; outline-offset: 1px; border-radius: 50%; }
+.desk-report { flex: 0 0 auto; margin-left: auto; max-width: 100%; }
+.desk-report-link { display: inline-flex; align-items: center; min-height: 44px; padding: 4px 6px; color: var(--desk-link); font-size: 13px; white-space: nowrap; }
+.desk-report-start { padding: 4px 9px; font-size: 13px; white-space: nowrap; }
 .desk-outcome, .desk-state { padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; }
 .desk-outcome[data-outcome="settled"] { color: #7ee2a0; }
 .desk-outcome[data-outcome="going-ahead"] { color: #7fdbe0; }
@@ -189,3 +192,4 @@
 .desk[data-dense] .desk-card-title { font-size: 14.5px; }
 .desk[data-dense] .desk-toggle { min-height: 28px; }
 .desk[data-dense] .desk-explain > summary { min-height: 28px; padding: 4px 10px; }
+.desk[data-dense] .desk-report-link { min-height: 32px; }

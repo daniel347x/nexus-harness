@@ -113,3 +113,52 @@ test('behavioral red: Help says the orange information ring still asks for no de
   assert.match(text, /no decision needed/);
   assert.match(text, /three lines/);
 });
+
+test('absent at base: explain reasons distinguish starts, refusals, missing entries and transport failures', t => {
+  const d = load(); if (!d.explainReason) return t.skip('The exported explainReason helper is absent at base.');
+  const result = (result, reason = null) => ({status: 200, data: {schemaVersion: 1, results: [{id: RID, result, reason}], reason: null}});
+  for (const word of ['started', 'already']) assert.equal(d.explainReason(result(word), RID), null);
+  assert.equal(d.explainReason(result('not started', 'The Dock is unset.'), RID), 'The Dock is unset.');
+  assert.equal(d.explainReason(result('not started'), RID), 'not started');
+  assert.equal(d.explainReason({status: 200, data: {results: [], reason: 'This caller is refused.'}}, RID), 'This caller is refused.');
+  assert.equal(d.explainReason({status: 200, data: {results: [{id: 'DR-20270115-999', result: 'started'}], reason: null}}, RID), 'no result came back');
+  assert.equal(d.explainReason({status: 200, data: {results: [{id: 'DR-20270115-999', result: 'started'},
+    {id: RID, result: 'already'}]}}, RID), null, 'the matching entry need not be first');
+  assert.equal(d.explainReason({status: 502, data: {error: 'The child failed.'}}, RID), 'The child failed.');
+  assert.equal(d.explainReason({status: 200, data: {error: 'The results are missing.'}}, RID), 'The results are missing.');
+  assert.equal(d.explainReason({status: 400, data: null}, RID), 'HTTP 400');
+  assert.equal(d.explainReason({status: 404, data: {error: 'Not found'}}, RID), 'Generate report needs the pane server restarted once');
+  assert.equal(d.explainReason({status: 0, data: null, error: 'Network failed'}, RID), 'the pane server did not answer');
+});
+
+for (const selection of [{since: '24h'}, {since: 'one', id: RID}]) {
+  for (const reverse of [false, true]) test('behavioral red: the refresh floor wins in ' + (reverse ? 'old-first' : 'refresh-first') +
+    ' order for ' + selection.since + ', then ordinary reads still compete by readAt', async () => {
+    const d = load(), held = deferred(), m = d.createModel({transport: held.transport, clock: () => NOW});
+    const a = m.load(selection), b = m.load({...selection, refresh: true});
+    const fresh = reply(NOW + 1000, {state: 'writing', opened_at: '2027-01-15T07:59:00Z'});
+    const old = reply(NOW + 2000);
+    if (reverse) {
+      held.asked[0].resolve(old); await a;
+      assert.equal(m.slot(selection.since, selection.id).payload.readAt, NOW + 2000);
+      held.asked[1].resolve(fresh); await b;
+    } else {
+      held.asked[1].resolve(fresh); await b;
+      held.asked[0].resolve(old); await a;
+    }
+    const slot = m.slot(selection.since, selection.id);
+    assert.equal(slot.payload.rulings[0].report?.state, 'writing');
+    assert.equal(slot.payload.readAt, NOW + 1000);
+    const c = m.load(selection); held.asked[2].resolve(reply(NOW + 500)); await c;
+    assert.equal(slot.payload.readAt, NOW + 1000, 'a later-started ordinary read with older data does not win');
+    const e = m.load(selection); held.asked[3].resolve(reply(NOW + 3000)); await e;
+    assert.equal(slot.payload.readAt, NOW + 3000);
+    assert.equal(slot.pending, 0); assert.equal(slot.refreshing, 0); assert.equal(slot.error, null);
+  });
+}
+
+test('behavioral red: Help names the one on-demand Generate report action', () => {
+  const text = JSON.stringify(helpEntry());
+  assert.match(text, /Generate report/);
+  assert.match(text, /top right/);
+});

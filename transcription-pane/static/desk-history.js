@@ -1,9 +1,10 @@
 'use strict';
 
 // ⚖️ The Desk's decisions: every ruling the Desk has written (every outcome and state, newest first), from
-// `oc.sh desk history --json` through GET /api/desk/history. Read-only: nothing here changes a ruling.
+// `oc.sh desk history --json` through GET /api/desk/history. The sheet never changes a ruling's decision; its one action
+// asks the Desk for a report through the fixed explicit-id command, which writes only the ruling's report field.
 // One host-neutral component, as boom.js is: a host hands it an element and callbacks (transport, open, close, clock,
-// markdown, storage, dense) and it owns only its own windows, filters and payloads; never View's history, a
+// explain, markdown, storage, dense) and it owns only its own windows, filters and payloads; never View's history, a
 // conversation, a draft or the Send target. A handle opened from it goes to the host's opener. Today's host is View's
 // full-frame sheet (glimpse.js, ⋯ → ⚖️ Desk decisions, on the desktop and the phone alike).
 // The data is each ruling file's record as oc_desk.read_rulings parses it (spec UPUFQU §2.5): this file only lays it
@@ -152,12 +153,23 @@ const opcDeskHistory = (() => {
     const said = typeof reply.data?.error === 'string' ? reply.data.error.trim() : '';
     return said || 'HTTP ' + reply.status + (reply.data ? '' : ' with no readable reply');
   }
+  function explainReason(reply, id) {
+    if (!reply?.status) return 'the pane server did not answer';
+    if (reply.status === 404) return 'Generate report needs the pane server restarted once';
+    const data = reply.data;
+    if (reply.status !== 200 || !Array.isArray(data?.results))
+      return typeof data?.error === 'string' ? data.error : 'HTTP ' + reply.status;
+    const result = data.results.find(row => row?.id === rulingId(id));
+    if (result) return result.result === 'started' || result.result === 'already' ? null :
+      typeof result.reason === 'string' ? result.reason : 'not started';
+    return typeof data.reason === 'string' ? data.reason : 'no result came back';
+  }
 
   // @beacon[
   //   id=opc-pane@deskModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Desk view's DOM-free model: six hours initially and device-saved non-window filters including a boolean Sent to you (off for older saved sets). One ordered last-good slot per window or exact id; shown borrows only a narrowest wider window cut by written.at. reveal clears every incompatible filter and reads only that id; Week/All counts use held readings.,
+  //   comment=The Desk view's DOM-free model: six hours initially and device-saved non-window filters including a boolean Sent to you (off for older sets). Each window or exact-id slot has a refresh floor so a pre-refresh reply cannot replace a successful refresh despite a later readAt; ordinary replies retain their ordering. shown borrows only wider windows cut by written.at; reveal clears filters and reads one id. Week/All counts use held readings.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}, storage = null} = {}) {
     const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots, id: ''};
@@ -175,12 +187,13 @@ const opcDeskHistory = (() => {
     let seq = 0;
     function slot(since, id = state.id) {
       const key = since === 'one' ? 'id:' + id : since;
-      if (!slots.has(key)) slots.set(key, {since, id, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0});
+      if (!slots.has(key)) slots.set(key, {since, id, payload: null, receivedAt: null, error: null, pending: 0, refreshing: 0, latest: 0, applied: 0, floor: 0});
       return slots.get(key);
     }
     async function load({since = filters.since, id = state.id, refresh = false} = {}) {
       if (since === 'one' && !rulingId(id)) return false;
       const s = slot(since, id), mine = ++seq;
+      if (refresh) s.floor = mine;
       s.latest = mine; s.pending++; if (refresh) s.refreshing++;
       onChange('load');
       let reply;
@@ -189,7 +202,8 @@ const opcDeskHistory = (() => {
       const data = reply?.data, good = reply?.status === 200 && usable(data);
       if (good) {
         const held = s.payload, a = known(data.readAt) ? data.readAt : null, b = known(held?.readAt) ? held.readAt : null;
-        if (!held || (a !== null && b !== null ? a > b || (a === b && mine > s.applied) : mine > s.applied)) {
+        const belowFloor = mine < s.floor && s.applied >= s.floor, crossesFloor = mine >= s.floor && s.applied < s.floor;
+        if (!belowFloor && (crossesFloor || !held || (a !== null && b !== null ? a > b || (a === b && mine > s.applied) : mine > s.applied))) {
           const at = clock();
           s.payload = data; s.receivedAt = at; s.applied = mine;
           if (known(data.servedAt)) state.offset = data.servedAt - at;
@@ -247,12 +261,20 @@ const opcDeskHistory = (() => {
       return {status: response.status, data: await response.json().catch(() => null)};
     };
   }
+  function explainTransport(win) {
+    return async ({id}) => {
+      const response = await win.fetch('/api/desk/explain', {method: 'POST',
+        headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+        body: JSON.stringify({schemaVersion: 1, id: rulingId(id)})});
+      return {status: response.status, data: await response.json().catch(() => null)};
+    };
+  }
 
   // @beacon[
   //   id=opc-pane@deskMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the host-neutral Desk sheet with truthful routing icons and Sent to you counts; high-attention information alone gets an orange ring. A collapsed safe-Markdown report lead sits under Asked or a writing/error line; both folds survive repaints. Keeps Copy and the handle opener; normal show starts on six hours and exact links clear filters. Only Week/All confirm using held counts; highlight and latest-tap ownership remain.,
+  //   comment=Mounts the Desk sheet with shared routing icons/filter counts and high-information rings. The report slot links a landed report or starts the one fixed report action without confirmation, then refreshes the current selection; local refusals survive until retry or a writing/landed record. A safe-Markdown explanation folds under Asked and stays open across repaints. Copy and exact links remain; only Week/All confirm and no new timer is added.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -260,7 +282,8 @@ const opcDeskHistory = (() => {
     const opener = typeof options.open === 'function' ? options.open : null;
     const closer = typeof options.close === 'function' ? options.close : null;
     const markdown = typeof options.markdown === 'function' ? options.markdown : defaultMarkdown;
-    const ui = {shown: false, timer: 0, more: !!options.dense, open: new Set(), copied: null, cards: new Map(), revealSeq: 0, target: null};
+    const explain = options.explain || explainTransport(win);
+    const ui = {shown: false, timer: 0, more: !!options.dense, open: new Set(), copied: null, explain: new Map(), cards: new Map(), revealSeq: 0, target: null};
     const model = createModel({transport: options.transport || fetchTransport(win), clock, onChange: () => paint(), storage: options.storage || null});
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = String(text); return n; };
     const button = (cls, text, act, label) => {
@@ -420,6 +443,11 @@ const opcDeskHistory = (() => {
     }
     function card(r) {
       const box = el('article', 'desk-card'), id = String(r.id || '');
+      const report = r.report;
+      if (report && !['landed', 'writing', 'not started'].includes(report.state))
+        console.warn('desk: unknown report state', id, report.state);
+      if (report?.state === 'writing' || report?.state === 'landed') ui.explain.delete(id);
+      const action = ui.explain.get(id);
       box.dataset.id = id; box.dataset.outcome = r.outcome || ''; box.dataset.state = r.state || '';
       const top = el('div', 'desk-card-top');
       const kind = cardNature(r), nature = el('span', 'desk-nature', kind.mark);
@@ -435,6 +463,21 @@ const opcDeskHistory = (() => {
       top.append(nature, outcome);
       if (r.state && r.state !== 'active') { const s = el('span', 'desk-state', r.state); s.dataset.state = r.state; top.append(s); }
       top.append(el('span', 'desk-id', id), age(written(r)));
+      if (!report || ['landed', 'writing', 'not started'].includes(report.state)) {
+        const slot = el('span', 'desk-report'); slot.setAttribute('data-opc-no-handles', '');
+        if (report?.state === 'landed') {
+          if (report.address) {
+            const link = el('a', 'desk-report-link', 'Report ↗');
+            link.href = report.address; link.target = '_blank'; link.rel = 'noopener'; slot.append(link);
+          } else slot.append(el('span', 'desk-dim', 'Report ready'));
+        } else if (report?.state === 'writing') {
+          slot.append(Object.assign(el('span', 'desk-dim', '⏳'), {title: 'A report is being written'}));
+        } else {
+          const start = button('desk-btn desk-report-start', action?.starting ? 'Starting…' : 'Generate report', 'explain');
+          start.dataset.id = id; slot.append(start);
+        }
+        top.append(slot);
+      }
       const title = el('div', 'desk-card-title', r.title || r.question || id);
       const meta = el('div', 'desk-card-meta');
       const program = programOf(r);
@@ -446,8 +489,9 @@ const opcDeskHistory = (() => {
       box.append(top, title, meta);
       const rests = restsLine(r); if (rests) box.append(rests);
       if (r.question && r.question !== r.title) { const q = el('div', 'desk-question'); q.append(el('span', 'desk-k', 'Asked: '), r.question); box.append(q); }
-      const report = r.report;
-      if (report?.state === 'landed') {
+      if (action?.reason !== null && action?.reason !== undefined) {
+        box.append(el('div', 'desk-explain-status desk-dim', action.reason));
+      } else if (report?.state === 'landed') {
         if (typeof report.lead === 'string' && report.lead.trim()) {
           const fold = el('details', 'desk-explain'), key = 'explain:' + id;
           fold.open = ui.open.has(key);
@@ -462,7 +506,7 @@ const opcDeskHistory = (() => {
         line.append(age(started)); box.append(line);
       } else if (report?.state === 'not started') {
         box.append(el('div', 'desk-explain-status desk-dim', report.error));
-      } else if (report) console.warn('desk: unknown report state', id, report.state);
+      }
       if (r.ruling) { const text = el('div', 'desk-ruling desk-md'); markdown(text, String(r.ruling)); box.append(text); }
       if (r.recommend) { const rec = el('div', 'desk-recommend'); rec.append(el('span', 'desk-k', 'Recommended: '), String(r.recommend)); box.append(rec); }
       box.append(times(r));
@@ -510,13 +554,13 @@ const opcDeskHistory = (() => {
         const count = el('div', 'desk-count', kept.length === view.rulings.length ? view.rulings.length + ' decision' + (view.rulings.length === 1 ? '' : 's')
           : kept.length + ' of ' + view.rulings.length + ' decisions');
         // A card is built once per ruling record (a new reading brings new records); a filter change reuses it, its
-        // fold as it was. Only a Copy receipt rebuilds its own card.
+        // fold as it was. A Copy receipt or report-action state rebuilds only its own card.
         const ids = new Set();
         const cards = kept.map(r => {
-          const id = String(r.id || ''), held = ui.cards.get(id), copied = ui.copied === id;
+          const id = String(r.id || ''), held = ui.cards.get(id), copied = ui.copied === id, explain = ui.explain.get(id);
           ids.add(id);
-          if (held && held.r === r && held.copied === copied) return held.node;
-          const node = card(r); ui.cards.set(id, {r, copied, node}); return node;
+          if (held && held.r === r && held.copied === copied && held.explain === explain) return held.node;
+          const node = card(r); ui.cards.set(id, {r, copied, explain: ui.explain.get(id), node}); return node;
         });
         // The deep link's card stays marked through every repaint (a filter change, a new reading, a Copy receipt).
         for (const node of cards) {
@@ -552,6 +596,17 @@ const opcDeskHistory = (() => {
     function act(target) {
       const kind = target.dataset.deskAct, f = model.filters;
       if (kind === 'refresh') return void model.load({refresh: true});
+      if (kind === 'explain') {
+        const id = target.dataset.id;
+        ui.explain.set(id, {starting: true, reason: null}); paint();
+        void (async () => {
+          let reply;
+          try { reply = await explain({id}); } catch (error) { reply = {status: 0, data: null, error: error?.message || String(error)}; }
+          ui.explain.set(id, {starting: false, reason: explainReason(reply, id)});
+          await model.load({refresh: true});
+        })();
+        return;
+      }
       if (kind === 'close') return void closer?.();
       if (kind === 'since') {
         const since = target.dataset.since;
@@ -627,6 +682,6 @@ const opcDeskHistory = (() => {
     return Object.freeze({show, hide, reveal, refresh: () => model.load({refresh: true}), model, element: root, isShown: () => ui.shown});
   }
 
-  return Object.freeze({mount, createModel, levelSummary, evidence, reachedManager, cardNature, matches, ago, clockText, rulingId, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
+  return Object.freeze({mount, createModel, levelSummary, evidence, reachedManager, cardNature, matches, ago, clockText, rulingId, fetchTransport, explainTransport, explainReason, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
 })();
 globalThis.opcDeskHistory = opcDeskHistory;
