@@ -610,7 +610,7 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest.,
+#   comment=Seat either Conductor backend with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -938,7 +938,8 @@ async def run(args: argparse.Namespace) -> int:
         print(RULE)
         print(f"LAUNCH · {title}")
         print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
-               + (f"ADOPTING reserved row -{n:03d} (unbound)" if adopt else f"new number {n:03d}"))
+               + (f"ADOPTING reserved row -{n:03d} (unbound{'; hand-reserved at seeding' if qp else ''})"
+                  if adopt else f"new number {n:03d}"))
         print(f"  agent: {CONDUCTOR_AGENT}   model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
         if backend == "claude":
             print(f"  backend: CLAUDE CODE on Max (host {host.socket_path}) · role conductor (prompt replaces Claude Code's) · "

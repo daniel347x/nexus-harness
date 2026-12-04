@@ -448,7 +448,8 @@ def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(en
         record=None, now="2026-10-15 12:00", day="2026-10-15")
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert "ADOPTING reserved row -001" in out and len(env.wf.edits) == 1               # no new row: only the bind
+    assert "ADOPTING reserved row -001 (unbound; hand-reserved at seeding)" in out
+    assert len(env.wf.edits) == 1               # no new row: only the bind
     assert env.host.sent[0].startswith("You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at")
     rows = rows_of(env.wf.note)
     assert list(rows) == [1] and oc_binding.row_backend(rows[1]) == "claude"
