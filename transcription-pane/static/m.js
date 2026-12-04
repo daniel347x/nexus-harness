@@ -2863,8 +2863,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       throw new Error('Reconnect identity/generation mismatch; message not sent');
     return awaitReady({...t,...record,source:'host',capabilities:{...t.capabilities,...record.capabilities}},witness,original,'Connecting to '+t.title);
   }
-  // Observes the Send's Manager until its native input is ready: after a reconnect, or while a
-  // Manager is still starting (a fresh ＋ New Manager). An edit or another Manager cancels the Send.
+  // Observes the captured Send's Manager until its native input is ready:
+  // after reconnect or during launch. Later words and selection do not retarget it.
   async function awaitReady(live, witness, original, label) {
     for (;;) {
       guard(witness,original);
@@ -2874,7 +2874,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
         // Ready: the selection takes its new generation; a bound Send to another Manager leaves the selection alone.
         if (writable(live)) { if (state.selected === live.executionId) { state.target=live; renderState(data); state.nextList=0; } return live; }
-        notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send',false,'status',true);
+        notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · destination captured at Send',false,'status',true);
       } catch (e) {
         guard(witness,original);
         if (REFUSED.has(e.status)) throw e;

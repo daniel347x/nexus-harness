@@ -328,14 +328,28 @@
     if(STORAGE_ONLY) {
       await api.selectManager(A.executionId);
       const breakdown=()=>w.opcBrowserStorage.measure(w.localStorage);
-      // Real app writes, including the complete draft witness in each Send journal. No fake journal envelope here.
+      const core=()=>w.opcComposer.get();
+      const snapshot=()=>JSON.parse(phoneFixture.store.get('pane_composer_v1')).snapshot;
+      const snapshotPill=id=>{const s=snapshot();return s.pills.find(p=>p.id===(id||s.shown.main))||null;};
+      // Real app writes through the actual page: 50 synthetic upper-tail dictated messages. The core's one
+      // pane_composer_v1 snapshot holds the current words; an acknowledged Send leaves no browser journal.
       for(let i=0;i<50;i++) {
         edit(('Brain dump '+i+' · A realistic paragraph about the work. 😀\n').repeat(450));
         await api.send();
       }
+      await core().settled();
+      storageMeasurements={basis:'Actual phone page and core composer; 50 synthetic upper-tail dictated messages plus realistic recovery and settings holders; no device data',marksLocalBytes:0,afterFifty:breakdown()};
+      check('Fifty acknowledged phone Sends leave no per-Send browser journal and one current core snapshot',
+        storageMeasurements.afterFifty.kinds['Phone Send journals'].keys===0&&storageMeasurements.afterFifty.kinds['Phone Send journals'].bytes===0&&
+        ![...phoneFixture.store.keys()].some(key=>key.startsWith('pane_m_v1:send:'))&&
+        !phoneFixture.store.has('pane_m_v1:draft')&&!phoneFixture.store.has('pane_m_v1:original')&&
+        phoneFixture.store.has('pane_composer_v1')&&snapshotPill()?.text===''&&snapshotPill()?.sendId==null);
       // Other realistic holders, all isolated synthetic records. Marks have no localStorage cache: marks.js uses
-      // server stores, so their contribution is zero, not a guessed browser copy of the Library.
-      phoneFixture.store.set('pane_m_v1:original',JSON.stringify(Array.from({length:10},(_,i)=>({text:'Prior Refine original '+i+' '+ 'words '.repeat(1500),at:new Date().toISOString(),action:'Send'}))));
+      // server stores, so their contribution is zero, not a guessed browser copy of the Library. Every one of these
+      // bytes must survive the rest of this alias unchanged.
+      const seeded=new Map(),seed=(key,value)=>{phoneFixture.store.set(key,value);seeded.set(key,value);};
+      seed('pane_m_v1:original',JSON.stringify(Array.from({length:10},(_,i)=>({text:'Prior Refine original '+i+' '+ 'words '.repeat(1500),at:new Date().toISOString(),action:'Send'}))));
+      const holdersBefore=new Set(phoneFixture.store.keys());
       const notes=w.opcEditRecords.create({storage:w.localStorage,tabId:'fixture-note-owner'});
       for(let i=0;i<4;i++) notes.begin({targetKind:'note',key:'fixture-note-'+i,text:'Note words '.repeat(700),base:''});
       const oc=w.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:w.localStorage});
@@ -346,63 +360,143 @@
           intent:{schemaVersion:1,backend:'opencode',operationId,kind:'send',target:{backend:'opencode',sessionId:'ses_fixtureManager',witness:'a'.repeat(64)},original:text,submitted:text.trim()},
           receipt:{state:'delivered',acknowledged:true,nativeId,intentRef:operationId}});
       }
-      for(let i=0;i<20;i++) phoneFixture.store.set('pane_m_v1:control:fixture-'+i,JSON.stringify({schemaVersion:1,state:'applied',value:'claude-opus-5-5',at:phoneFixture.now}));
-      phoneFixture.store.set('pane_view_history_v1:phone',JSON.stringify({entries:Array.from({length:30},(_,i)=>({handle:'fixture-'+i,title:'A remembered View root '+i,description:'A short description.',source:'Chat'}))}));
-      phoneFixture.store.set('refine_system_prompt','A saved custom cleanup instruction. '.repeat(150));
-      storageMeasurements={basis:'Actual phone page and draft owner; 50 synthetic upper-tail dictated messages plus realistic recovery and settings holders; no device data',marksLocalBytes:0,afterFifty:breakdown()};
-      const prefix='pane_m_v1:send:',journal=[...phoneFixture.store].find(([key])=>key.startsWith(prefix));
-      const template=JSON.parse(journal[1]),long='  '+('A long dictated brain dump with complete words and emoji 😀.\n').repeat(1200)+'END Ω  ';
-      edit(long);
-      const originalBefore=phoneFixture.store.get('pane_m_v1:original'),draftsBefore=api.drafts().get(api.drafts().activeId()).text;
-      // A nearly full 5 MiB origin composed of finished, valid journals. Bypass the fake quota only while seeding
-      // old-profile data, exactly as a reload of an existing profile finds it.
-      for(const key of [...phoneFixture.store.keys()])if(key.startsWith(prefix))phoneFixture.store.delete(key);
-      let seq=0;
-      for(;;) {
-        const messageUuid='33333333-3333-4333-8333-'+String(++seq).padStart(12,'0');
-        const key=prefix+messageUuid,value=JSON.stringify({...template,messageUuid,createdAt:phoneFixture.now+seq,
-          state:'settled',handledAck:true,receipt:{durable:true,acknowledged:true}});
-        if(breakdown().totalBytes+2*(key.length+value.length)>5*1024*1024) break;
-        phoneFixture.store.set(key,value);
+      for(const [key,value] of [...phoneFixture.store]) if(!holdersBefore.has(key)) seeded.set(key,value);
+      for(let i=0;i<20;i++) seed('pane_m_v1:control:fixture-'+i,JSON.stringify({schemaVersion:1,state:'applied',value:'claude-opus-5-5',at:phoneFixture.now}));
+      seed('pane_view_history_v1:phone',JSON.stringify({entries:Array.from({length:30},(_,i)=>({handle:'fixture-'+i,title:'A remembered View root '+i,description:'A short description.',source:'Chat'}))}));
+      seed('refine_system_prompt','A saved custom cleanup instruction. '.repeat(150));
+      // The old profile's browser journals: synthetic finished, unresolved, unreadable and invalid keys, seeded only
+      // to prove the current page never imports, reads for work, removes or rewrites them. None is a template for a
+      // current Send.
+      const prefix='pane_m_v1:send:',oldTarget={backend:'claude',targetRef:'old-target-ref',executionId:'old-execution',generation:1,uuid:'99999999-9999-4999-8999-999999999999'};
+      const oldRecord=(i,state,extra={})=>{const original='Old phone Send '+i+' · '+'雪'.repeat(900);
+        return {schemaVersion:1,backend:'claude',messageUuid:'55555555-5555-4555-8555-'+String(i).padStart(12,'0'),
+          original,submitted:original.trim(),createdAt:phoneFixture.now+i,state,handledAck:true,target:oldTarget,
+          witness:{executionId:'old-execution',generation:1},...extra};};
+      for(const [i,state,extra] of [[1,'settled',{receipt:{durable:true,acknowledged:true}}],[2,'pending',{handledAck:false}],[3,'uncertain',{handledAck:false}],[4,'accepted',{handledAck:false}],[5,'refused',{}],[6,'released',{}]]) {
+        const op=oldRecord(i,state,extra);seed(prefix+op.messageUuid,JSON.stringify(op));
       }
-      phoneFixture.quota=5*1024*1024;
-      storageMeasurements.beforeLongSend=breakdown();
-      const before=phoneFixture.posts.length;
-      await api.send();
-      storageMeasurements.afterLongSend=breakdown();
-      check('Measured old-profile storage is dominated by finished phone Send journals',
-        storageMeasurements.beforeLongSend.kinds['Phone Send journals'].bytes>4*1024*1024);
+      seed(prefix+'broken','{unreadable phone record');
+      seed(prefix+'invalid',JSON.stringify({state:'settled',createdAt:0}));
+      const untouched=()=>[...seeded].every(([key,value])=>phoneFixture.store.get(key)===value);
+      const oldKeys=()=>[...phoneFixture.store.keys()].filter(key=>key.startsWith(prefix)).sort();
+      const seededOldKeys=oldKeys();
+      const fillOldProfile=()=>{
+        for(let i=0;;i++) {
+          const messageUuid='77777777-7777-4777-8777-'+String(i).padStart(12,'0'),key=prefix+messageUuid;
+          const original='A finished old phone Send '+i+' · '+('A complete dictated paragraph with words and emoji 😀. '.repeat(800));
+          const value=JSON.stringify({schemaVersion:1,backend:'claude',messageUuid,original,submitted:original.trim(),createdAt:phoneFixture.now-100000+i,
+            state:'settled',handledAck:true,target:oldTarget,witness:{executionId:'old-execution',generation:1},receipt:{durable:true,acknowledged:true}});
+          if(breakdown().totalBytes+2*(key.length+value.length)>5*1024*1024) return;
+          seed(key,value);
+        }
+      };
+      const long='  '+('A long dictated brain dump with complete words and emoji 😀.\n').repeat(1200)+'END Ω  ';
       if(BASELINE) {
-        check('Baseline reproduces quota refusal before POST and keeps the complete long draft',
-          phoneFixture.posts.length===before&&box.value===long&&el('status').textContent.includes('storage is full or unavailable'));
-      } else {
-        check('A long Send into a full finished-journal profile saves and reads its journal before exactly one POST',
-          phoneFixture.posts.length===before+1&&phoneFixture.posts.at(-1).journalBeforePost&&phoneFixture.posts.at(-1).body.original===long);
-        check('The exact ACK clears only the sent draft and Last original stays byte-for-byte intact',
-          box.value===''&&draftsBefore===long&&phoneFixture.store.get('pane_m_v1:original')===originalBefore);
-        check('Finished history stays within its byte budget after repeated long Sends',
-          breakdown().kinds['Phone Send journals'].bytes<=512*1024);
-        // Force a real quota exception after ordinary retention, then prove a single recovery retry, not merely
-        // startup cleanup. Everything besides finished journals and this exact attempt remains protected.
-        edit(long+' A second Send.');
-        const attempts=phoneFixture.storage.length,postCount=phoneFixture.posts.length;
-        phoneFixture.quota=breakdown().totalBytes+1024;
+        // [ap:JTKCJ5]: a storage failure never refuses the Send. The draft is durable first (words, no id); the
+        // Send's snapshot write then fails, so reload replays the words without an id and a later deliberate Send
+        // sends them again. The old before-fix receipt is kept as history only.
+        edit(long);
+        const durable=phoneFixture.store.get('pane_composer_v1'),durablePill=snapshotPill();
+        fillOldProfile();
+        const fullKeys=oldKeys().join();
+        phoneFixture.quota=1; // Every later snapshot write fails, including the smaller post-ACK clear.
+        storageMeasurements.beforeLongSend=breakdown();
+        const before=phoneFixture.posts.length;
         await api.send();
-        check('Quota recovery removes finished journals and retries the same exact durable write before posting',
-          phoneFixture.posts.length===postCount+1&&phoneFixture.posts.at(-1).journalBeforePost&&
-          phoneFixture.storage.slice(attempts).filter(row=>row[0]==='set'&&row[1]===prefix+phoneFixture.posts.at(-1).body.messageUuid).length>=2);
-        phoneFixture.quota=1;edit('A final complete draft that cannot fit.');
-        const failedBefore=phoneFixture.posts.length;await api.send();
-        check('A remaining failure names storage kinds and sizes beside copy guidance without posting or losing Last original',
-          phoneFixture.posts.length===failedBefore&&box.value==='A final complete draft that cannot fit.'&&
-          phoneFixture.store.get('pane_m_v1:original')===originalBefore&&el('status').textContent.includes('Storage use (UTF-16')&&
-          el('status').textContent.includes('Note edit records')&&el('status').textContent.includes('Copy your draft'));
+        await core().settled();
+        storageMeasurements.afterLongSend=breakdown();
+        const first=phoneFixture.posts.at(-1),body=first.body;
+        const firstAcknowledged=phoneFixture.receipts.get(body.messageUuid)?.acknowledged===true;
+        const held=phoneFixture.store.get('pane_composer_v1')===durable;
+        const requestsBefore=phoneFixture.requests.length,postsBefore=phoneFixture.posts.length;
+        await mount();
+        const reloadRequests=phoneFixture.requests.slice(requestsBefore),reloadedPill=snapshotPill();
+        const replayWords=box.value;
+        phoneFixture.quota=null;
+        const secondBefore=phoneFixture.posts.length;
+        await api.send();
+        const second=phoneFixture.posts.at(-1).body;
+        storageMeasurements.baselineHistory={oldCheck:'Baseline reproduces quota refusal before POST and keeps the complete long draft',oldReceipt:'refused before POST; complete long draft kept',supersededBy:'[ap:JTKCJ5] nonblocking storage failure; a later explicit Send may duplicate',observed:{acknowledged:firstAcknowledged,snapshotHeld:held,replayed:replayWords===long,secondId:second.messageUuid!==body.messageUuid}};
+        check('Baseline: a Send with a refused snapshot is still acknowledged, and the replayed words Send again under a new id (accepted duplicate, [ap:JTKCJ5])',
+          durablePill?.text===long&&durablePill?.sendId==null&&phoneFixture.posts.length===postsBefore+1&&
+          body.original===long&&body.submitted===long.trim()&&body.executionId===A.executionId&&body.targetRef===A.targetRef&&body.generation===A.generation&&
+          firstAcknowledged&&held&&replayWords===long&&reloadedPill?.text===long&&reloadedPill?.sendId==null&&
+          !reloadRequests.some(([u])=>u.startsWith('/api/claude/send')||u.startsWith('/api/claude/receipt'))&&
+          phoneFixture.posts.length===secondBefore+1&&second.original===long&&second.submitted===long.trim()&&second.messageUuid!==body.messageUuid&&
+          phoneFixture.receipts.get(second.messageUuid)?.acknowledged===true&&untouched()&&oldKeys().join()===fullKeys);
+      } else {
+        // R1/R2: the captured pill's exact snapshot is saved before the first adapter call; the exact
+        // acknowledgement records the retained id and only that pill leaves the core and the strip.
+        edit(long);
+        const p1=core().state().shown.main;
+        d.querySelector('#m-drafts .dr-add').click();
+        edit('Keep this other current pill.');
+        const p2=core().state().shown.main;
+        d.querySelector('#m-drafts .dr-pick[data-id="'+p1+'"]').click();
+        await until(()=>core().state().shown.main===p1);
+        const before=phoneFixture.posts.length;
+        await api.send();
+        await core().settled();
+        const sent=phoneFixture.posts.at(-1),body=sent.body,s=core().state();
+        check('A long Send keeps the complete long body and its exact captured destination for one adapter POST whose saved core snapshot precedes it',
+          phoneFixture.posts.length===before+1&&body.schemaVersion===1&&body.backend==='claude'&&body.executionId===A.executionId&&
+          body.generation===A.generation&&body.targetRef===A.targetRef&&body.original===long&&body.submitted===long.trim()&&
+          sent.saved?.sendId===body.messageUuid&&sent.saved?.phase==='sending'&&sent.saved?.text===long&&
+          sent.saved?.to?.executionId===A.executionId&&sent.saved?.to?.targetRef===A.targetRef&&
+          Object.keys(body).sort().join('|')==='backend|executionId|generation|messageUuid|original|schemaVersion|submitted|targetRef'&&body.steer===undefined&&
+          phoneFixture.receipts.get(body.messageUuid)?.acknowledged===true);
+        check('The exact acknowledgement removes only its own pill and every old key, including the old original, stays byte-for-byte unchanged',
+          s.pills[p1]===undefined&&!s.order.main.includes(p1)&&s.pills[p2]?.text==='Keep this other current pill.'&&
+          !d.querySelector('#m-drafts .dr-pick[data-id="'+p1+'"]')&&s.recent[0]?.sendId===body.messageUuid&&s.recent[0]?.to?.executionId===A.executionId&&
+          box.value===''&&snapshotPill(p1)===null&&untouched()&&oldKeys().join()===seededOldKeys.join());
+        edit(long+' · repeated one.');await api.send();
+        edit(long+' · repeated two.');await api.send();
+        check('Repeated long Sends leave no finished Send history to budget, and the one current snapshot and every old key are unchanged',
+          phoneFixture.posts.slice(-2).every(post=>post.body.original.startsWith(long))&&
+          snapshot().pills.every(p=>p.sendId==null)&&snapshotPill()?.text===''&&
+          oldKeys().join()===seededOldKeys.join()&&untouched()&&
+          breakdown().kinds['Phone Send journals'].keys===seededOldKeys.length);
+        fillOldProfile();
+        const fullKeys=oldKeys().join(),fullBytes=breakdown().kinds['Phone Send journals'].bytes;
+        phoneFixture.quota=breakdown().totalBytes;
+        storageMeasurements.beforeLongSend=breakdown();
+        const second=long+' A second Send.';
+        edit(second);
+        const sendUsable=!el('send').disabled;
+        const beforeSend=phoneFixture.posts.length;
+        await api.send();
+        storageMeasurements.afterLongSend=breakdown();
+        const fullSent=phoneFixture.posts.at(-1),fullBody=fullSent.body;
+        check('A full synthetic old-journal profile neither gates nor collects: one exact Send posts and every old key stays byte-unchanged',
+          sendUsable&&phoneFixture.posts.length===beforeSend+1&&fullBody.original===second&&fullBody.submitted===second.trim()&&
+          fullBody.executionId===A.executionId&&fullBody.targetRef===A.targetRef&&fullBody.generation===A.generation&&
+          Object.keys(fullBody).sort().join('|')==='backend|executionId|generation|messageUuid|original|schemaVersion|submitted|targetRef'&&fullBody.steer===undefined&&
+          fullSent.saved===null&&box.value===''&&core().state().recent[0]?.sendId===fullBody.messageUuid&&
+          phoneFixture.receipts.get(fullBody.messageUuid)?.acknowledged===true&&
+          oldKeys().join()===fullKeys&&breakdown().kinds['Phone Send journals'].bytes===fullBytes&&
+          untouched()&&el('status').textContent.includes('could not be saved for reload')&&el('status').dataset.error==='true');
+        phoneFixture.quota=1;
+        const last='A final complete draft that cannot fit.';
+        const attemptsAt=phoneFixture.storage.length;
+        edit(last);
+        const lastUsable=!el('send').disabled,lastOriginal=phoneFixture.store.get('pane_m_v1:original');
+        const beforeLast=phoneFixture.posts.length;
+        await api.send();
+        const lastSent=phoneFixture.posts.at(-1),lastBody=lastSent.body;
+        check('A remaining snapshot failure is visible and nonblocking: the exact Send posts, only in-memory words clear, and the old original stays byte-unchanged',
+          lastUsable&&phoneFixture.posts.length===beforeLast+1&&lastBody.original===last&&lastBody.submitted===last.trim()&&
+          lastBody.executionId===A.executionId&&lastBody.targetRef===A.targetRef&&
+          Object.keys(lastBody).sort().join('|')==='backend|executionId|generation|messageUuid|original|schemaVersion|submitted|targetRef'&&lastBody.steer===undefined&&
+          lastSent.saved===null&&box.value===''&&phoneFixture.receipts.get(lastBody.messageUuid)?.acknowledged===true&&
+          phoneFixture.store.get('pane_m_v1:original')===lastOriginal&&untouched()&&
+          phoneFixture.storage.slice(attemptsAt).some(([op,key])=>op==='set'&&key==='pane_composer_v1')&&
+          el('status').textContent.includes('could not be saved for reload')&&el('status').dataset.error==='true');
       }
       phoneFixture.quota=null;
       report();return;
     }
     if(JOURNAL_ONLY) {
-      await api.selectManager(A.executionId);edit('First exact journaled Send.');await api.send();
+      await api.selectManager(A.executionId);
       await checkJournalRetention();report();return;
     }
     if(RUNNING_ONLY) {
@@ -2015,47 +2109,126 @@
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);
 
     async function checkJournalRetention() {
-    // A months-old phone profile: clean its backlog even before a draft or setting is saved.
-    const prefix='pane_m_v1:send:',template=phoneFixture.posts.at(-1).op;
-    for(const key of [...phoneFixture.store.keys()])if(key.startsWith(prefix))phoneFixture.store.delete(key);
-    const seed=(i,state,target=A,extra={})=>{
-      const messageUuid='33333333-3333-4333-8333-'+String(i).padStart(12,'0');
-      const original='Retained phone original '+i+' '+ '雪'.repeat(900);
-      const op={...template,target:{...template.target,...target},messageUuid,original,submitted:original.trim(),createdAt:phoneFixture.now+i,
-        state,witness:{...template.witness,executionId:target.executionId},handledAck:true,...extra};
-      phoneFixture.store.set(prefix+messageUuid,JSON.stringify(op));return op;
-    };
-    for(let i=0;i<1005;i++)seed(i,['settled','refused','released'][i%3]);
-    const protectedOps=['pending','uncertain','accepted'].map((state,i)=>seed(2000+i,state,B,{createdAt:1}));
-    protectedOps.push(seed(2003,'settled',B,{createdAt:1,handledAck:false,receipt:{acknowledged:true}}));
-    const protectedRaw=new Map(protectedOps.map(op=>[prefix+op.messageUuid,phoneFixture.store.get(prefix+op.messageUuid)]));
-    phoneFixture.store.set(prefix+'broken','{unreadable phone record');
-    phoneFixture.store.set(prefix+'invalid',JSON.stringify({state:'settled',createdAt:0}));
-    const otherKeys=new Map([...phoneFixture.store].filter(([key])=>!key.startsWith(prefix)));
-    phoneFixture.quota=5*1024*1024;phoneFixture.receiptMode='null';phoneFixture.now+=3000;
+    // The old browser journals are seeded only as old keys: the current page must never import, read for work,
+    // prune, rewrite or evict them, and it needs no per-Send journal of its own. Current words and Undo live in
+    // the one core snapshot.
+    const prefix='pane_m_v1:send:',seeded=new Map(),seed=(key,value)=>{phoneFixture.store.set(key,value);seeded.set(key,value);};
+    const core=()=>w.opcComposer.get();
+    const snapshot=()=>JSON.parse(phoneFixture.store.get('pane_composer_v1')).snapshot;
+    const pill=id=>{const s=snapshot();return s.pills.find(p=>p.id===(id||s.shown.main))||null;};
+    const oldTarget={backend:'claude',targetRef:'old-target-ref',executionId:'old-execution',generation:1,uuid:'99999999-9999-4999-8999-999999999999'};
+    const oldRecord=(i,state,extra={})=>{const original='Old journaled phone Send '+i+' · '+'雪'.repeat(900);
+      return {schemaVersion:1,backend:'claude',messageUuid:'66666666-6666-4666-8666-'+String(i).padStart(12,'0'),
+        original,submitted:original.trim(),createdAt:phoneFixture.now+i,state,handledAck:true,target:oldTarget,
+        witness:{executionId:'old-execution',generation:1},...extra};};
+    const oldUuids=[];
+    for(const [i,state,extra] of [[1,'settled',{receipt:{durable:true,acknowledged:true}}],[2,'pending',{handledAck:false}],[3,'uncertain',{handledAck:false}],[4,'accepted',{handledAck:false}],[5,'refused',{}],[6,'released',{}]]) {
+      const op=oldRecord(i,state,extra);oldUuids.push(op.messageUuid);seed(prefix+op.messageUuid,JSON.stringify(op));
+    }
+    seed(prefix+'broken','{unreadable phone record');
+    seed(prefix+'invalid',JSON.stringify({state:'settled',createdAt:0}));
+    seed('pane_m_v1:original',JSON.stringify([{text:'Old Last original '+'words '.repeat(1500),at:new Date().toISOString(),action:'Send'}]));
+    seed('pane_view_history_v1:journal-fixture',JSON.stringify({entries:[{handle:'journal-fixture',title:'An ordinary old View entry',description:'A short description.',source:'Chat'}]}));
+    seed('opc_note_draft_v1:journal-fixture',JSON.stringify({schemaVersion:1,text:'An ordinary note record.',at:phoneFixture.now}));
+    const untouched=()=>[...seeded].every(([key,value])=>phoneFixture.store.get(key)===value);
+    const oldKeys=()=>[...phoneFixture.store.keys()].filter(key=>key.startsWith(prefix)).sort();
+    const seededOldKeys=oldKeys();
+    // Reset this focused alias's fixture models: the page owns no other durable store.
+    phoneFixture.mode='ack';phoneFixture.receiptMode='null';phoneFixture.hold=false;phoneFixture.failStorage=null;phoneFixture.quota=null;
+    phoneFixture.providerMode='ok';phoneFixture.live={native_session_state:'idle',primary_turn_open:false};
+    await api.selectManager(A.executionId);
+    const logAt=phoneFixture.storage.length,reqAt=phoneFixture.requests.length;
     await mount();
-    const finished=()=>[...phoneFixture.store].filter(([key])=>key.startsWith(prefix)&&!protectedRaw.has(key)&&!['broken','invalid'].some(s=>key===prefix+s));
-    check('reload prunes a 1005-Send backlog to exactly the newest 50 finished records',finished().length===50&&
-      finished().every(([,raw])=>JSON.parse(raw).createdAt>=phoneFixture.now-3000+955)&&api.state.journals.size===54);
-    check('pruning preserves every old unresolved UUID and ACK still needing handling',protectedOps.every(op=>api.state.journals.has(op.messageUuid))&&
-      protectedOps.every(op=>phoneFixture.store.has(prefix+op.messageUuid))&&phoneFixture.requests.some(([url])=>url.includes('messageUuid='+protectedOps[1].messageUuid)));
-    check('pruning leaves unreadable/invalid journals and all non-phone-Send storage untouched',phoneFixture.store.get(prefix+'broken')==='{unreadable phone record'&&
-      phoneFixture.store.get(prefix+'invalid')===JSON.stringify({state:'settled',createdAt:0})&&[...otherKeys].every(([key,value])=>phoneFixture.store.get(key)===value));
-    edit('Draft saves after backlog cleanup.');el('model').value='after-cleanup/model';el('model').dispatchEvent(new w.Event('change'));
-    check('startup cleanup frees draft and Refine-settings saves under a 5 MiB quota',JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value&&
-      phoneFixture.store.get('refine_'+el('provider').value+'_model')==='after-cleanup/model');
-    const longRunPosts=phoneFixture.posts.length;
-    for(let i=0;i<1050;i++){phoneFixture.now++;edit('Long-running phone Send '+i);await api.send();}
-    check('1050 more deliberate Sends stay journaled, clear on exact ACK and retain only 50 finished records',phoneFixture.posts.length===longRunPosts+1050&&
-      phoneFixture.posts.slice(longRunPosts).every(post=>post.journalBeforePost)&&box.value===''&&finished().length===50&&api.state.journals.size===54);
-    check('continued pruning never evicts any unresolved or unreadable Send',protectedOps.every(op=>phoneFixture.store.has(prefix+op.messageUuid))&&
-      phoneFixture.store.has(prefix+'broken')&&phoneFixture.store.has(prefix+'invalid'));
-    // Remaining protected/other site data can still exhaust quota: refuse visibly, never POST.
-    phoneFixture.quota=1;edit('Full storage must keep this draft.');const fullPosts=phoneFixture.posts.length;await api.send();
-    check('unrecoverable quota visibly explains safe recovery without an unjournaled POST',phoneFixture.posts.length===fullPosts&&box.value==='Full storage must keep this draft.'&&
-      el('status').dataset.error==='true'&&el('status').textContent.includes('storage is full or unavailable')&&el('status').textContent.includes('Copy your draft')&&
-      el('status').textContent.includes('do not clear site data while any Send is unresolved'));
+    const reads=phoneFixture.storage.slice(logAt).filter(([op,key])=>op==='get'&&seeded.has(key));
+    const imported=phoneFixture.requests.slice(reqAt).filter(([url])=>oldUuids.some(uuid=>url.includes(uuid)));
+    check('a reload neither reads nor prunes the seeded old phone-journal backlog, and imports none of it as current work',
+      reads.length===0&&imported.length===0&&untouched()&&oldKeys().join()===seededOldKeys.join()&&phoneFixture.store.has('pane_composer_v1'));
+    // The current words and Undo stay in the one core snapshot, not in an old mirror.
+    phoneFixture.store.set('refine_provider','openrouter');
+    phoneFixture.store.set('refine_openrouter_api_key','offline-not-a-key');
+    phoneFixture.store.set('refine_openrouter_model','fixture/model');
+    const original='  Current words to refine.  ',refined='Use [ap:ABC123] and buildContext.';
+    edit(original);
+    await click('refine',()=>!coreRefining()&&box.value===refined);
+    await core().settled();
+    const beforeReload={text:pill()?.text,undo:pill()?.undo},refinedId=core().state().shown.main;
+    await mount();
+    check('the shown pill keeps its words and Undo in the current core snapshot across reload, while every seeded old unresolved UUID stays byte-unchanged',
+      beforeReload.text===refined&&beforeReload.undo===original&&box.value===refined&&el('original').value===original&&
+      pill(refinedId)?.text===refined&&pill(refinedId)?.undo===original&&untouched()&&oldKeys().join()===seededOldKeys.join());
+    // The exact acknowledgement removes only its own pill; another current pill keeps its words and Undo.
+    d.querySelector('#m-drafts .dr-add').click();
+    edit('Send this second pill only.');
+    const secondId=core().state().shown.main;
+    const sentBefore=phoneFixture.posts.length;
+    await api.send();
+    const sent=phoneFixture.posts.at(-1),body=sent.body,s=core().state();
+    check('the exact acknowledgement removes only its own current pill while the other pill keeps its words and Undo in the core and strip',
+      phoneFixture.posts.length===sentBefore+1&&body.original==='Send this second pill only.'&&body.executionId===A.executionId&&body.targetRef===A.targetRef&&
+      sent.saved?.sendId===body.messageUuid&&s.pills[secondId]===undefined&&!s.order.main.includes(secondId)&&
+      s.pills[refinedId]?.text===refined&&s.pills[refinedId]?.undo===original&&!d.querySelector('#m-drafts .dr-pick[data-id="'+secondId+'"]')&&
+      !!d.querySelector('#m-drafts .dr-pick[data-id="'+refinedId+'"]')&&s.recent[0]?.sendId===body.messageUuid&&box.value===''&&untouched());
+    // A lost reply is an uncertain HTTP attempt, not a claimed delivery: the pill keeps the words, id and destination.
+    const failedText='  Failed uncertain current words.\n';
+    phoneFixture.mode='uncertain';
+    edit(failedText);
+    const failedId=core().state().shown.main,destA={executionId:api.state.target.executionId,targetRef:api.state.target.targetRef,generation:api.state.target.generation};
+    const failedBefore=phoneFixture.posts.length;
+    const outcome=await api.send();
+    const failedPost=phoneFixture.posts.at(-1),failedBody=failedPost.body,fs=core().state(),failedPill=pill(failedId);
+    check('a lost Send reply keeps the failed words, retained id and captured destination in the core snapshot',
+      phoneFixture.posts.length===failedBefore+1&&failedBody.original===failedText&&failedBody.executionId===destA.executionId&&failedBody.targetRef===destA.targetRef&&
+      failedPost.saved?.sendId===failedBody.messageUuid&&failedPost.saved?.phase==='sending'&&
+      outcome.reason?.includes('fixture lost Send reply')&&outcome.retainedId===failedBody.messageUuid&&
+      failedPill?.phase==='failed'&&failedPill?.text===failedText&&failedPill?.sendId===failedBody.messageUuid&&
+      failedPill?.to?.executionId===destA.executionId&&failedPill?.to?.targetRef===destA.targetRef&&
+      !fs.recent.some(row=>row.sendId===failedBody.messageUuid)&&
+      el('status').textContent.includes('Send failed or uncertain: fixture lost Send reply')&&el('status').dataset.error==='true');
+    // Reload restores that failed pill without running its Send again.
+    const reloadAt=phoneFixture.requests.length,failedPosts=phoneFixture.posts.length;
+    await mount();
+    const retryPill=pill(failedId),reloaded=phoneFixture.requests.slice(reloadAt);
+    d.querySelector('#m-drafts .dr-pick[data-id="'+failedId+'"]').click();
+    await until(()=>box.value===failedText);
+    check('reload restores the failed pill words, retained id and captured destination and starts no Send or receipt work',
+      !reloaded.some(([u])=>u.startsWith('/api/claude/send')||u.startsWith('/api/claude/receipt'))&&phoneFixture.posts.length===failedPosts&&
+      retryPill?.phase==='failed'&&retryPill?.text===failedText&&retryPill?.sendId===failedBody.messageUuid&&
+      retryPill?.to?.executionId===destA.executionId&&retryPill?.to?.targetRef===destA.targetRef&&
+      box.value===failedText&&el('structure').textContent.includes('Not sent')&&untouched());
+    // A deliberate retry keeps the same id and the captured destination even after selecting another Manager.
+    await api.selectManager(A.executionId);
+    const keptDestination={executionId:api.state.target.executionId,targetRef:api.state.target.targetRef,generation:api.state.target.generation};
+    await api.selectManager(B.executionId);
+    phoneFixture.mode='ack';
+    const retryBefore=phoneFixture.posts.length;
+    await api.send();
+    const retry=phoneFixture.posts.at(-1).body;
+    check('an explicit retry after selecting another Manager reuses the retained id and captured destination for one exact POST',
+      phoneFixture.posts.length===retryBefore+1&&retry.messageUuid===failedBody.messageUuid&&retry.original===failedText&&retry.submitted===failedText.trim()&&
+      retry.executionId===keptDestination.executionId&&retry.targetRef===keptDestination.targetRef&&retry.generation===keptDestination.generation&&
+      api.state.selected===B.executionId&&box.value===''&&core().state().pills[failedId]===undefined);
+    // A full quota cannot save the snapshot, but it never deletes old data or disables typing or Send.
+    await api.selectManager(A.executionId);
+    const quotaText='Words kept under an unrecoverable quota.',quotaStore=phoneFixture.store.get('pane_composer_v1');
+    phoneFixture.quota=1;
+    edit(quotaText);
+    check('a full quota is a visible nonblocking words failure: the typed words stay in the core and no old data is deleted to make room',
+      box.value===quotaText&&core().state().pills[core().state().shown.main]?.text===quotaText&&
+      phoneFixture.store.get('pane_composer_v1')===quotaStore&&untouched()&&oldKeys().join()===seededOldKeys.join()&&
+      el('status').textContent.includes('could not be saved for reload')&&el('status').dataset.error==='true'&&!el('send').disabled);
+    const quotaBefore=phoneFixture.posts.length,quotaPillId=core().state().shown.main,
+      destQuota={executionId:api.state.target.executionId,targetRef:api.state.target.targetRef,generation:api.state.target.generation};
+    await api.send();
+    const quotaSent=phoneFixture.posts.at(-1),quotaBody=quotaSent.body;
+    check('an unrecoverable quota is a visible nonblocking snapshot failure: the exact Send still posts and no old journal is collected',
+      phoneFixture.posts.length===quotaBefore+1&&quotaBody.original===quotaText&&quotaBody.submitted===quotaText&&
+      quotaBody.executionId===destQuota.executionId&&quotaBody.targetRef===destQuota.targetRef&&quotaSent.saved===null&&box.value===''&&
+      phoneFixture.receipts.get(quotaBody.messageUuid)?.acknowledged===true&&core().state().pills[quotaPillId]===undefined&&
+      untouched()&&oldKeys().join()===seededOldKeys.join()&&el('status').textContent.includes('could not be saved for reload'));
     phoneFixture.quota=null;
+    check('deliberate current Sends add no new browser per-Send journal and leave the seeded old journal family exactly as seeded',
+      oldKeys().join()===seededOldKeys.join()&&untouched()&&[secondId,failedId,quotaPillId].every(id=>core().state().pills[id]===undefined)&&
+      core().state().pills[refinedId]?.text===refined);
     }
     await checkJournalRetention();
     // ---- usage-limit halt (host quota_halt): Chat's ⛔ banner under the state line and the ⛔ on the Manager's chip,
