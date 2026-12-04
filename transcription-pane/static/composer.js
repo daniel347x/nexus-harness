@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot, not another store. Desktop admission observes only an earlier main Send completion before the existing work list can Send. Its read-only storageError never gates words. Job signals implement Cancel in the existing slot and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot. Desktop admission observes only an earlier main Send completion. Existing failure presentation receives the failed snapshot key and error without gating words. The bounded trace records only whitelisted captured destination identities including the acknowledged pill. Job signals implement Cancel and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -53,6 +53,7 @@
         if (!storage) throw new Error('browser storage is unavailable');
         lastStorageError = null; claimed = true;
       } catch (error) {
+        options.storageFailure?.({kind: 'composer snapshot', key: KEY, error: error.message});
         if (lastStorageError !== error.message) {
           lastStorageError = error.message;
           notice('Composer words remain on this page, but could not be saved for reload: ' + error.message, true);
@@ -61,10 +62,17 @@
     }
     const adapterFor = box => adapters.get(box.id) || adapters.get(box.kind) || {};
     function publish() { for (const fn of subscribers) fn(state); }
-    function trace(event, out) {
-      const pill = event.pill || state.shown[core.front(state)], p = state.pills[pill];
+    function trace(event, out, before) {
+      const pill = event.pill || before.shown[core.front(before)], p = state.pills[pill] || before.pills[pill];
+      // Never copy a destination object: it can also carry opening words or
+      // surface settings. Only these non-secret identity fields enter the log.
+      const to = p?.to, target = to?.origin || to?.row || to?.manager || to?.target || to;
+      const destination = target && typeof target === 'object' ? Object.fromEntries(
+        ['backend', 'source', 'executionId', 'sessionId', 'uuid', 'session', 'role', 'scope']
+          .filter(key => typeof target[key] === 'string').map(key => [key, target[key]])) : null;
       log.push({ n: ++eventNumber, at: now(), event: event.type, pill: pill || null, box: p?.box || core.front(state),
-        mode: state.recorder.mode, phase: p?.phase || null, work: p?.work.map(j => [j.kind, j.stage]) || [], refused: !!out.refused });
+        mode: state.recorder.mode, phase: p?.phase || null, work: p?.work.map(j => [j.kind, j.stage]) || [],
+        destination, refused: !!out.refused });
       if (log.length > 200) log.shift();
     }
     function observe(promise) {
@@ -184,9 +192,9 @@
         state = freeze(core.reduce(state, { type: 'say', audio: true }).state);
       }
       const priorSend = admission?.();
-      const out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend });
+      const before = state, out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend });
       if (!out.refused) state = freeze(out.state);
-      trace(event, out);
+      trace(event, out, before);
       if (!out.refused && state.owner) persist(); // the saved send id precedes its first adapter call
       publish();
       if (!out.refused && state.owner) effects(out.effects);
@@ -204,7 +212,7 @@
         box: state.shown[core.front(state)], rec: null, manager: null,
         queue: Object.values(state.chunks).slice(0, 12).map(c => [c.n, c.pill, c.status]), records: [],
         rows: log.slice(-24).map(row => [row.at.slice(11, 23), null, row.pill, row.pill, row.event,
-          { mode: row.mode, phase: row.phase, work: row.work, refused: row.refused }]) };
+          { mode: row.mode, phase: row.phase, work: row.work, destination: row.destination, refused: row.refused }]) };
       let text = encodeURIComponent(JSON.stringify(snapshot));
       while (text.length > 15000 && snapshot.rows.length) { snapshot.rows.shift(); text = encodeURIComponent(JSON.stringify(snapshot)); }
       return text;

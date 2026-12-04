@@ -5954,21 +5954,22 @@ The keyboard's smaller **visual viewport** does not decide this breakpoint. Maxi
 to see more of a long draft; there is no text-length limit.
 
 **Status never pops up.** Routine Refine and Send notes, a Manager switch, a caveat and the costly-thinking
-reminder at xhigh or max go to **⋯ → Status messages**. A stopped Send or Refine and a failed draft save
-also stay inline above the box, on that draft, until a successful retry. **Copy diagnostics** beside the
-problem copies the compact Finish trace, origin bytes by storage kind and the recent failed writers and
-their attempted sizes, never saved words or credentials. It sends nothing. An index-only save failure
-keeps the draft pills usable. A failed version write still attempts the independent draft mirror;
-reload can recover a newer mirror of that same draft and writer, even after repairing a stopped Refine mark.
-An origin that still refuses every write cannot promise reload recovery: keep the page open and copy the words.
+reminder at xhigh or max go to **⋯ → Status messages**. The reminder stays with the completion,
+Sending and failure notices. A user Cancel is neutral; a provider failure stays an error.
+A failed composer snapshot also shows the existing inline **Copy diagnostics** panel above the box,
+across pill changes, until storage recovers. Copy includes the bounded core trace's captured destination
+identity, origin sizes by storage kind, and the failed key and error, never saved words or credentials.
+It sends nothing and adds no persistence gate. There is one snapshot, not an index, version or mirror.
+An origin that still refuses every write cannot promise reload recovery; the accepted lost-id duplicate
+limitation is described under Send integrity.
 The text box itself shows the Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
 is solid green for two seconds; then nothing (the host's answer that it was not delivered, or may not have
 reached the Manager, stops them at once, with no green). It follows the Send's real receipt (a lost reply keeps it
 on until the receipt is found), shows whichever draft is in the box (the chips' → and ✓ say which draft
 went), and works with the keyboard up or down and maximized, moving nothing and never touching the
-draft's colour ring or its refining pulse. An error (a refused, failed, uncertain or released Send, a
-cancelled or failed Refine, every RA&S stop) turns the **⋯** red, and **Status messages** inside it,
+draft's colour ring or its refining pulse. An error (a refused, failed or uncertain Send, a
+failed Refine or a refused RA&S) turns the **⋯** red, and **Status messages** inside it,
 until you open that log, whatever notes follow; the mark covers nothing, maximized too, where ⋯ stays
 beside the box. **⋯ → Status messages** opens every note from this page load, quiet ones included. The
 log is page-local, not saved across a reload. Programs, View and Context behave the same way.

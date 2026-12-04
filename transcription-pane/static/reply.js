@@ -211,7 +211,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine adds the narrow explicit emoji-feedback rule for either Reply agent while keeping source wording and Manager questions. Every request uses its captured pill and signal. writerBlocks accounts for source; writer completion never acknowledges Send. Direct delivery uses the retained id and actual host acknowledgement. No text store recorder lane or queue lives here.,
+   //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps the narrow emoji-feedback rule and source wording. Each request uses its captured pill and signal. writerBlocks accounts for source; writer completion never acknowledges Send. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine(), core = globalThis.opcRefineCore;
@@ -366,8 +366,8 @@
     view.card.hidden = !p?.meta?.summary;
     if (config.sheet) view.message.lead.hidden = view.card.hidden;
     if (!view.card.hidden) engine().drawBlock(view.summary, p.meta.summary);
-    const waiting = pills(r.box).some(p => p.phase === 'waiting');
-    view.structureBar.hidden = !waiting && !p?.work.length && !p?.note && p?.undo == null;
+    const waiting = pills(r.box).some(p => p.phase === 'waiting'), failed=pills(r.box).some(p=>p.phase==='failed');
+    view.structureBar.hidden = !waiting && !failed && !p?.work.length && !p?.note && p?.undo == null;
     view.tickRow.hidden = isInstruction || !p;
     view.tick.checked = p?.meta?.ticked !== false; view.tick.disabled = !p?.text.trim();
     view.go.textContent = isInstruction ? writing ? 'Stop Claude' : '✍️ Short' : 'Send' + (pills(r.box).filter(actionable).length ? ' · ' + pills(r.box).filter(actionable).length : '');
@@ -473,6 +473,10 @@
     view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
     const binding = opcComposerView.mount({ composer: c, box, textarea: boxElement, strip, ...controls, undoButton: undo, restoreButton: restore,
       cancelSend: cancel, ownerStatus: owner, takeBack, status: workStatus, notice: (text, error) => said(r, text, error),
+      statusText:(s,p,waiting)=>{
+        const kept=p?.phase==='failed' ? p : (s.order[box] || []).map(id=>s.pills[id]).find(p=>p.phase==='failed');
+        return kept && !waiting ? c.status(kept.id)+' · Kept in the '+kept.color+' pill.' : p ? c.status(p.id) : '';
+      },
       onFinish: send => c.finish({ send, write: shown(box)?.role === 'instruction' }) });
     view.binding = binding;
     shut.addEventListener('click', () => close());

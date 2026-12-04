@@ -123,7 +123,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     resolveBinding:(identity,scope)=>conversationReader().resolveBinding(identity,scope),
     present:phonePresent,targetOwner:{choose:phoneChoose}});
   const composerProblems=new Map();
-  const composer=opcComposer.get({notice:(message,error)=>notice(message,error),awake:holdScreenAwake});
+  const composer=opcComposer.get({notice:(message,error)=>notice(message,error),awake:holdScreenAwake,
+    storageFailure:rememberStorageFailure});
   const mainPill=()=>composer.state().shown.main;
   Object.defineProperty(state,'sending',{get:()=>!!composer.state().sendingNow});
   function refiningPill(box='main') {
@@ -201,7 +202,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         acknowledged=latest.sendId;sendCue?.delivered();
         if (!composer.storageError()) notice('Delivered'+($('status').textContent.includes('settings unverified') ? ' · host settings unverified' : '')+'.');
       }
-      renderComposerSend();syncRefine();composerProblem(null,mainPill(),'paint');
+      renderComposerSend();syncRefine();
     });
     return view;
   }
@@ -209,10 +210,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Bind the shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records the provider counters and thinking disclosure without hiding an active snapshot failure. This port owns no words work list recorder or Send slot.,
+   //   comment=Bind shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records provider counters and the thinking reminder without hiding a snapshot failure. A successful zero-edit structure response keeps the existing nothing-to-change feedback only while its captured words and job still match. No words work list recorder or Send slot lives here.,
   // ]
   function phoneComposerPorts() {
-    return opcPhoneComposer.create({
+    const ports=opcPhoneComposer.create({
       resolve:phoneResolved,target:capturedManager,noContext,
       refineTarget:context=>context.to?.launch ? context.to.manager : context.to || capturedManager(),
       key:p=>{const key=setting('refine_'+p+'_api_key','').trim();if (!key) throw new Error('Enter or import your Refine key. Reading and Send need no key.');return key;},
@@ -229,6 +230,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         }
       },
     });
+    return {...ports,async structure(context) {
+      const ops=await ports.structure(context), p=composer.state().pills[context.pill];
+      if (p?.text===context.text && p.work[0]?.id===context.job.id && !composer.storageError()) {
+        const {edits,skipped}=opcStructure.plan(context.text,ops);
+        if (!edits.length) notice('🧱 Structure pass: nothing to change'+(skipped.length ? ' ('+skipped.length+' skipped)' : '')+'.');
+      }
+      return ops;
+    }};
   }
   // @beacon[
   //   id=opc-pane@registerPhoneComposers,
@@ -272,8 +281,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // each in the hidden status node and ⋯ → Status messages, an error marking ⋯ red; the box shows a Send (sendCue).
   function notice(text, error=false, id='status', quiet=false) {
     const node=$(id);
+    const reminder=id==='status' ? node.querySelector('.m-think-warn') : null;
     // An unchanged polling note must not replace its text node and discard a native selection.
-    if (node.textContent !== text) node.textContent = text;
+    if (node.textContent !== text && node.textContent !== text+(reminder ? ' '+reminder.textContent : '')) {
+      node.textContent = text+(reminder ? ' ' : '');
+      if (reminder) node.append(reminder);
+    }
     node.dataset.error = String(error);
     if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;
   }
@@ -328,13 +341,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneComposerProblem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Inline operation or storage failure keyed by the actual core pill. Reads no old draft record and creates no hold or confirmation. Its diagnostic Copy uses the core event trace without words or credentials.,
+   //   comment=Paint the existing inline Copy diagnostics panel from the active snapshot failure or an actual core pill problem. The page-wide save failure stays visible across pill changes and clears on recovery. No old draft record hold confirmation or second failure store; Copy uses the bounded trace without words or credentials.,
   // ]
   function composerProblem(message,id=mainPill(),kind='operation') {
     if (message) composerProblems.set(id,{message:String(message),kind,failure:state.lastStorageFailure || null});
     else if (!kind || composerProblems.get(id)?.kind === kind) composerProblems.delete(id);
     const node=$('composer-problem'); if (!node) return;
-    const problem=composerProblems.get(mainPill()) || composerProblems.get(null);
+    const failure=composer.storageError();
+    const problem=failure ? {message:'Composer words remain on this page, but could not be saved for reload: '+failure,
+      kind:'storage',failure:state.lastStorageFailure} : composerProblems.get(mainPill()) || composerProblems.get(null);
     const words=node.querySelector('.m-problem-text') || node;
     words.textContent=problem?.message || ''; node.hidden=!problem;
   }
@@ -2949,10 +2964,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     paintThinking();
     $('no-context').checked=noContext();
   }
-  // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
+  // The existing costly-level reminder belongs to the completed work and follows
+  // its Sending/error notices too. notice retains the same span for the status log.
   function remindThinking(level) {
-    // It goes the way of its line: under a quiet Refined/Send note, Status messages only (no toast); under an error, in its toast.
-    const text=opcRefineCore.thinkingReminder(level); if (text) $('status').append(element('span',text,'m-think-warn'));
+    const node=$('status'), current=node.querySelector('.m-think-warn'), text=opcRefineCore.thinkingReminder(level);
+    if (!text) current?.remove();
+    else if (current) current.textContent=text;
+    else node.append(' ',element('span',text,'m-think-warn'));
   }
   // The passage Refine cleans: the selection, or the whole box when nothing is selected (opcRefineCore.passage).
   function refinePassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd); }
@@ -3087,12 +3105,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The phone Refine action queues its actual selection or After-break passage on the core pill preserving the existing empty-passage no-provider outcome. A repeated action cancels the exact core job through its signal without changing words or sending. Completion observes only that job in the core and restores the existing success or failure wording cache counters thinking reminder and passage cue without certifying a dropped answer. Whole and tail results leave the caret at the actual end and scroll there without focus. Existing context pin request and provider owners stay ports; the core owns apply Undo and failure.,
+   //   comment=Queue the actual selection or After-break passage on its core pill preserving the empty-passage no-provider outcome. A repeated action cancels that job neutrally through its signal without changing words or sending. Completion observes only that job and keeps the existing success or failure wording counters thinking reminder and passage cue without certifying a dropped answer. Whole and tail results leave the caret at the actual end without focus. Existing context pin and provider owners stay ports; core owns apply Undo and failure.,
   // ]
   async function phoneRefine(mode='refine') {
     $('draft').classList.remove('m-refined');
     const running=refiningPill();
-    if (running) { const out=composer.cancelRefine(running.id);notice('Refine cancelled; words kept. Nothing sent.',true);return out; }
+    if (running) { const out=composer.cancelRefine(running.id);notice('Refine cancelled; words kept. Nothing sent.');return out; }
     const box=$('draft'),id=mainPill(),passage=opcRefineCore.passage(draftText(id),box.selectionStart,box.selectionEnd,mode==='break');
     if (!passage.transcription.trim()) {
       const refused=passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); text kept.' :
@@ -3150,16 +3168,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone RA&S tap captures the Manager and selection once then queues Refine followed by Send on the same core pill. The core owns its wait and retained id and the actual job adapters hold activity leases. A stopped Refine with no Send id keeps the existing Nothing sent status; failed or uncertain delivery never claims that.,
+   //   comment=The phone RA&S tap applies the existing empty-passage rule before capturing the Manager and queueing Refine then Send on the same pill. The core owns the wait and retained id. User Cancel stays neutral; provider failure stays red. A stopped Refine with no Send id keeps Nothing sent feedback; uncertain delivery never claims that. No extra persistence gate or Send owner.,
   // ]
   async function phoneRefineAndSend(mode='break') {
+    const passage=opcRefineCore.passage(draftText(mainPill()),$('draft').selectionStart,$('draft').selectionEnd,mode==='break');
+    if (!passage.transcription.trim()) return phoneRefine(mode);
     const box=$('draft'),pill=mainPill(),release=holdScreenAwake();
     try {
       const out=composer.send(pill,{refineFirst:true,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
       if (out.refused) {notice(out.refused,true);return {reason:out.refused};}
       const outcome=await waitCorePill(pill);
-      if (composer.state().owner && outcome.reason && !outcome.retainedId)
-        notice(outcome.reason+' · Nothing sent.',true);
+      if (composer.state().owner && outcome.reason && !outcome.retainedId) {
+        const cancelled=outcome.reason==='Refine cancelled; words kept. Nothing sent.';
+        notice(cancelled ? outcome.reason : outcome.reason+' · Nothing sent.',!cancelled);
+      }
       return outcome;
     } finally { release(); }
   }
@@ -5874,6 +5896,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     await poll();
   }
   registerPhoneComposers();
+  composer.subscribe(()=>composerProblem(null,mainPill(),'paint'));
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,bindManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchNewBox),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
