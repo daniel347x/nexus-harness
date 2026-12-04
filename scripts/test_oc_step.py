@@ -1430,6 +1430,131 @@ def test_the_lane_root_without_placement_fails_naming_it(monkeypatch, tmp_path):
     assert EARLIER_WORKING not in str(error.value) and "[ap:LANE]" not in str(error.value)
 
 
+@pytest.mark.parametrize("mark", ["", "📦 "])
+def test_the_lane_is_a_container_whether_its_dock_is_live_or_archive_served(monkeypatch, tmp_path, mark):
+    """WO3-1(a): the maintained lane fixture with a new-format receipt recording both roots, served
+    live or as the archives serve an exported Dock (every Dock node's name carrying the leading 📦
+    mark, the shape oc_view_story._plain_title and test_oc_view_story's exported-Dock fixture
+    model). Both roots are placed under their recorded parents, the lane is never unplaced, and the
+    derivation equals the identical live-served Dock's and the before-cut twin's exactly."""
+    from oc_archive_cut import EARLIER_WORKING
+    arrangement = {"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                   "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"],
+                   "[ap:WN]": ["[ap:WNR]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:UNIT0]", "[ap:WNR]"],
+               arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+
+    def dock_rows(prefix):
+        fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+               "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                                "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+               "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+               "reads": [{"ap": "[ap:R1]", "how": "note"}],
+               "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+        return [node("[ap:EARLY]", prefix + "Cost plan · earlier record, cut at -004"),
+                node("[ap:UNIT0]", prefix + "📁 Unit 0", "[ap:EARLY]"),
+                node("[ap:R1]", prefix + "⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+                node("[ap:EXIT0]", prefix + "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+                node("[ap:FIN0]", prefix + "⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+                node("[ap:LANE]", prefix + EARLIER_WORKING, "[ap:EARLY]"),
+                node("[ap:WNR]", prefix + "A kept working note", "[ap:LANE]")]
+
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock_rows(mark)}).inventory("[ap:PROG]"))
+    served_live = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock_rows("")}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock_rows(""), arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:OWN]")
+    assert twin_status == "valid" and twin_core, twin_diags
+    for got in (derived_core(tree, "[ap:OWN]"), derived_core(served_live, "[ap:OWN]")):
+        assert got == (twin_status, twin_core, twin_diags), got
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert t.vparent["[ap:UNIT0]"] == "[ap:PROG]"
+    assert t.vparent["[ap:WNR]"] == "[ap:WN]"  # the program's own 📁 Working notes
+    assert not any(entry["root"] == "[ap:LANE]" for entry in t.unplaced)
+
+
+def test_a_whole_closed_unit_and_a_working_note_after_export(monkeypatch, tmp_path):
+    """WO3-1(b): a closed unit cut whole plus one Working-notes page, the Dock archive-served with
+    every node 📦-marked, the receipt recording both placements; valid, with the before-cut twin's
+    core (the unit FINAL's leaf) — the shape the round's Q6 probe showed regressed at c50936dc from
+    the baseline's valid."""
+    arrangement = {"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                   "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"],
+                   "[ap:WN]": ["[ap:WNR]"]}
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "number": 4,
+                                        "frozen_roots": ["[ap:UNIT0]", "[ap:WNR]"],
+                                        "placements": [
+                                            {"root": "[ap:UNIT0]", "original_parent": "[ap:PROG]",
+                                             "after": None, "before": "[ap:WN]"},
+                                            {"root": "[ap:WNR]", "original_parent": "[ap:WN]",
+                                             "after": None, "before": None}]})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+    fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+           "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                            "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+           "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+           "reads": [{"ap": "[ap:R1]", "how": "note"}],
+           "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+    dock = [node("[ap:EARLY]", "📦 Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📦 📁 Unit 0", "[ap:EARLY]"),
+            node("[ap:R1]", "📦 ⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "📦 ⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "📦 ⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+            node("[ap:LANE]", "📦 📁 Working notes · earlier", "[ap:EARLY]"),
+            node("[ap:WNR]", "📦 A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:OWN]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:R1]"]), twin_diags
+    got = derived_core(tree, "[ap:OWN]")
+    assert got == (twin_status, twin_core, twin_diags), got
+
+
+def test_the_archived_lane_root_without_placement_fails_naming_it(monkeypatch, tmp_path):
+    """WO3-1(c): the archive-served lane fixture without the Working-notes root's placement raises
+    history_unreadable naming that root, never the lane (at the pre-fix bytes the lane was named)."""
+    from oc_archive_cut import EARLIER_WORKING
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "number": 4,
+                                        "frozen_roots": ["[ap:UNIT0]"],
+                                        "placements": [{"root": "[ap:UNIT0]", "original_parent": "[ap:PROG]",
+                                                        "after": None, "before": "[ap:WN]"}]})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+    fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+           "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                            "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+           "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+           "reads": [{"ap": "[ap:R1]", "how": "note"}],
+           "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+    dock = [node("[ap:EARLY]", "📦 Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📦 📁 Unit 0", "[ap:EARLY]"),
+            node("[ap:R1]", "📦 ⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "📦 ⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "📦 ⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+            node("[ap:LANE]", "📦 " + EARLIER_WORKING, "[ap:EARLY]"),
+            node("[ap:WNR]", "📦 A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:UNIT]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "[ap:WNR]" in str(error.value)
+    assert EARLIER_WORKING not in str(error.value) and "[ap:LANE]" not in str(error.value)
+
+
 def test_an_appended_attestation_makes_the_reader_shape_valid(monkeypatch, tmp_path):
     """Test 11's last leg: the attestation route's appended event, read back through
     recorded_placements, makes the adjudicator shape valid — discovery itself stays on the

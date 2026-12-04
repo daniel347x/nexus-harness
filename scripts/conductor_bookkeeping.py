@@ -548,8 +548,13 @@ class _Tree:
         root goes back to its recorded original parent and sibling order; everything else keeps its
         physical parent and order; a moved root's descendants travel with it; and a moved root without
         usable recorded placement stays physically under its earlier-record Dock, is named in
-        self.unplaced and is never walked. Building never raises and never mutates the caller's tree."""
+        self.unplaced and is never walked. The Dock's Working-notes lane is a container, never a moved
+        root: it is recognised by its title with the archives' leading 📦 marks removed
+        (oc_view_story._plain_title, the discovery owner's own normalisation), identically for a
+        live-served and an archive-served Dock. Building never raises and never mutates the caller's
+        tree."""
         from oc_archive_cut import EARLIER_WORKING
+        from oc_view_story import _plain_title
         self.vparent = {node["id"]: node.get("parent_id") for node in self.nodes}
         self.unplaced = []
         self.placed_age = {}
@@ -559,7 +564,8 @@ class _Tree:
                 dock = self.resolve(handle)
             except BookkeepingError:
                 continue  # an unresolvable Dock holds no reachable rows either way
-            lane = next((c for c in self.children.get(dock["id"], ()) if c["title"] == EARLIER_WORKING), None)
+            lane = next((c for c in self.children.get(dock["id"], ())
+                         if _plain_title(c["title"]) == EARLIER_WORKING), None)
             docks.append(dock)
             lanes[dock["id"]] = lane["id"] if lane else None
         processing = []
