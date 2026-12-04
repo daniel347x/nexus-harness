@@ -4448,7 +4448,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountLaunchComposers,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount reason and New Manager on the one core snapshot recorder and work list. Existing launch owners receive captured choices and cleaned words; only their held-opening acknowledgement removes the input pill. Close cuts into the box and returns recording to the front box without a private flow store lane or alternate text.,
+  //   comment=Mount reason and New Manager on the one core snapshot recorder and work list. Their existing inline work line also presents the shell's nonblocking snapshot error while a form is open. Launch owners receive captured choices and cleaned words; only held-opening acknowledgement removes input. Close cuts and returns recording to the front box without a private flow store lane or alternate text.,
   // ]
   function mountLaunchComposers() {
     for (const which of Object.keys(ADDED)) {
@@ -4456,6 +4456,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const controls=opcComposerView.controls(document), status=element('div',undefined,'opc-structure-text');
       box.after(controls.node,status);
       opcComposerView.mount({composer,box:which,textarea:box,...controls,status,
+        statusText:(s,p)=>{
+          const error=composer.storageError();status.dataset.error=String(!!error);
+          return error ? 'Composer words remain on this page, but could not be saved for reload: '+error : p ? composer.status(p.id) : '';
+        },
         notice:(message,error)=>addedSay(which,message,error)});
       const refine=after=>{
         setAddedMenu(which);

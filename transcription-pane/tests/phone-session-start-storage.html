@@ -3,6 +3,11 @@
 <style>body{margin:0;background:#151922;color:white}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
 <div id="phones"></div><pre id="results">running…</pre>
 <script>
+// The real phone page's session-start boxes (↳'s reason and ＋ New Manager's paragraphs) on the one shared composer.
+// Every observation is public: the box Dan sees, the core's exposed state (opcComposer.get().state()), the one saved
+// snapshot a reload restores (pane_composer_v1) and the page's held-opening launch record
+// (pane_m_v1:composer-launch). The deleted draft mirror, per-tab draft tuples, the Send journal and its witnesses are
+// neither read nor written.
 (async()=>{
   const checks=[],errors=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(done=>setTimeout(done,ms));
@@ -10,7 +15,20 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
   window.startFixtures={};
-  const storage=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key'],['pane_m_v1:no_context','true']]);
+  const SNAPSHOT='pane_composer_v1',LAUNCH='pane_m_v1:composer-launch';
+  const freshStorage=()=>new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-not-a-key'],['pane_m_v1:no_context','true']]);
+  const snapshotOf=storage=>{try{return JSON.parse(storage.get(SNAPSHOT)||'null')?.snapshot||null;}catch(_){return null;}};
+  const savedPill=(storage,which)=>{const s=snapshotOf(storage),id=s?.shown?.[which];return id?((s.pills||[]).find(pill=>pill.id===id)||null):null;};
+  const storageBytes=storage=>[...storage].reduce((size,[key,value])=>size+2*(key.length+value.length),0);
+  const visible=el=>{
+    if(!el) return false;
+    const win=el.ownerDocument.defaultView,rect=el.getBoundingClientRect(),style=win.getComputedStyle(el);
+    if(style.display==='none'||style.visibility==='hidden'||Number(style.opacity)===0) return false;
+    if(!(rect.width>0&&rect.height>0)) return false;
+    if(rect.top<0||rect.left<0||rect.bottom>win.innerHeight||rect.right>win.innerWidth) return false;
+    const hit=el.ownerDocument.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+    return !!hit&&(hit===el||el.contains(hit));
+  };
   try{
     const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
@@ -21,7 +39,7 @@
       uuid:'11111111-1111-4111-8111-111111111111',executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,
       targetRef:'target',sessionRef:'session',scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-355',
       createdAt:'2026-12-03T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
-    async function boot(id){
+    async function boot(id,storage=freshStorage()){
       const f=startFixtures[id]={storage,tab:new Map(),boots:0,launches:[],chunks:[],refines:[],errors,mode:'accepted'};
       const frame=document.createElement('iframe');document.getElementById('phones').append(frame);
       const mock=`
@@ -30,9 +48,9 @@
         addEventListener('unhandledrejection',event=>f.errors.push(String(event.reason?.stack||event.reason)));
         const adapter=store=>({get length(){return store.size;},key:i=>[...store.keys()][i]??null,
           getItem:key=>store.get(key)??null,setItem:(key,value)=>{
-            if(f.failOnceVersions&&key.startsWith('pane_m_v1:drafts:')){f.failOnceVersions=false;f.quotaRetries=(f.quotaRetries||0)+1;throw new DOMException('Fixture one-shot quota','QuotaExceededError');}
-            if(f.failVersions&&key.startsWith('pane_m_v1:drafts:'))throw new DOMException('Fixture full','QuotaExceededError');
-            if(f.failLaunch&&key==='pane_m_v1:launch')throw new DOMException('Fixture full','QuotaExceededError');
+            if(f.failOnceVersions&&key===${JSON.stringify(SNAPSHOT)}){f.failOnceVersions=false;f.snapshotFailures=(f.snapshotFailures||0)+1;throw new DOMException('Fixture one-shot quota','QuotaExceededError');}
+            if(f.failVersions&&key===${JSON.stringify(SNAPSHOT)}){f.snapshotFailures=(f.snapshotFailures||0)+1;throw new DOMException('Fixture full','QuotaExceededError');}
+            if(f.failLaunch&&key===${JSON.stringify(LAUNCH)})throw new DOMException('Fixture full','QuotaExceededError');
             store.set(key,String(value));
           },removeItem:key=>store.delete(key)});
         Object.defineProperty(window,'localStorage',{value:adapter(f.storage)});
@@ -81,7 +99,11 @@
         .replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+micCss+'</style></head>')
         .replace('</body>',()=>[mock,...scripts,'f.api=phoneManager;f.boots++;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await until(()=>f.api,'phone boot');
-      const p={f,frame,w:()=>frame.contentWindow,el:part=>frame.contentWindow.document.getElementById('m-'+part)};
+      const p={f,frame,w:()=>frame.contentWindow,el:part=>frame.contentWindow.document.getElementById('m-'+part),
+        core:()=>frame.contentWindow.opcComposer.get(),
+        saved:which=>savedPill(f.storage,which),
+        savedText:which=>savedPill(f.storage,which)?.text||'',
+        launch:()=>{try{return JSON.parse(f.storage.get(LAUNCH)||'null');}catch(_){return null;}}};
       await until(()=>p.el('managers').children.length,'Manager chips');
       p.el('managers').children[0].click();
       await until(()=>f.api.state.target,'selected Manager');
@@ -97,9 +119,7 @@
       await until(()=>p.f.boots>count&&p.f.api,'real document reload');
       await until(()=>p.el('managers').children.length,'reloaded Manager chips');
     };
-    const entries=which=>[...storage].filter(([key])=>key.startsWith('pane_m_v1:drafts:')).map(([,raw])=>JSON.parse(raw))
-      .filter(record=>record.key==='session-start:'+which);
-    const saved=(p,which)=>entries(which).filter(record=>record.owner===p.f.tab.get('pane_m_v1:drafts~tab')).sort((a,b)=>b.rev-a.rev)[0];
+    const takeBackButton=p=>[...p.w().document.querySelectorAll('#m-pills-block > button')].find(button=>button.textContent==='Take the pills back');
     const run=async(name,fn)=>{try{await fn();}catch(error){checks.push({name:name+' · '+String(error.stack||error),passed:false});}};
     await run('empty page',async()=>{
       const p=await boot('empty');
@@ -108,7 +128,7 @@
         check(which+' has the unchanged empty box and no Undo',p.el(which+'-added').value===''&&p.el(which+'-undo').hidden);
         p.el(which+'-close').click();
       }
-      check('opening untouched forms creates no saved session words',entries('sub').length+entries('new').length===0);
+      check('opening untouched forms creates no saved session words',p.savedText('sub')===''&&p.savedText('new')==='');
       p.frame.remove();
     });
     for(const which of ['sub','new'])await run(which+' typed reload',async()=>{
@@ -120,16 +140,16 @@
     for(const which of ['sub','new'])await run(which+' reload and launch',async()=>{
       const p=await boot(which),raw='The long '+which+' reason, typed before Refine. '.repeat(120);
       await open(p,which);type(p,which,raw);
-      check(which+' saves every typed edit through the existing C8 prefix',saved(p,which)?.text===raw);
+      check(which+' saves every typed edit in the one saved snapshot',p.saved(which)?.text===raw);
       p.el(which+'-refine').click();
       await until(()=>p.el(which+'-added').value==='Refined complete reason.','Refine applies');
-      check(which+' saves current words and the complete Undo alternate together',saved(p,which)?.text==='Refined complete reason.'&&saved(p,which)?.original===raw);
+      check(which+' saves current words and the complete Undo alternate together',p.saved(which)?.text==='Refined complete reason.'&&p.saved(which)?.undo===raw);
       await reload(p);
       check(which+' restores at page load before the form is opened',p.el(which+'-added').value==='Refined complete reason.');
       await open(p,which);
       check(which+' reopens with words and Undo available',p.el(which+'-added').value==='Refined complete reason.'&&!p.el(which+'-undo').hidden);
       p.el(which+'-more').click();p.el(which+'-undo').click();
-      check(which+' Undo after reload restores all original words',p.el(which+'-added').value===raw&&saved(p,which)?.parked==='Refined complete reason.');
+      check(which+' Undo after reload restores all original words',p.el(which+'-added').value===raw&&p.saved(which)?.undo==='Refined complete reason.');
       await reload(p);await open(p,which);
       p.el(which+'-more').click();p.el(which+'-undo').click();
       check(which+' the swapped Refine result also survives reload',p.el(which+'-added').value==='Refined complete reason.');
@@ -138,15 +158,15 @@
       const pcm=new (p.w().Int16Array)(9000);pcm.fill(11);p.w().testAudio.port.onmessage({data:pcm});
       p.el(which+'-form').querySelector('.opc-dictation-chunk').click();
       await until(()=>p.f.chunks.length&&p.f.refines.length>=2,'dictated chunk refines');
-      await until(()=>saved(p,which)?.text===p.el(which+'-added').value&&saved(p,which)?.original?.includes('A dictated chunk before reload.'),'chunk is saved');
-      const words=p.el(which+'-added').value,alt=saved(p,which).original;
+      await until(()=>p.saved(which)?.text===p.el(which+'-added').value&&p.saved(which)?.undo?.includes('A dictated chunk before reload.'),'chunk is saved');
+      const words=p.el(which+'-added').value,alt=p.saved(which).undo;
       await reload(p);await open(p,which);
-      check(which+' dictated chunk and its Undo survive a real reload',p.el(which+'-added').value===words&&saved(p,which)?.original===alt);
+      check(which+' dictated chunk and its Undo survive a real reload',p.el(which+'-added').value===words&&p.saved(which)?.undo===alt);
       p.el(which==='sub'?'sub-send':'new-start').click();
       await until(()=>p.f.launches.length===1,'accepted launch');
       await until(()=>p.el(which+'-added').value==='','launch clears words');
-      const launch=JSON.parse(storage.get('pane_m_v1:launch')||'null');
-      check(which+' clears only after the launch record holds the complete opening',launch?.opening?.includes(words)&&saved(p,which)?.text===''&&saved(p,which)?.original===null&&saved(p,which)?.parked===null);
+      const launch=p.launch();
+      check(which+' clears only after the launch record holds the complete opening',launch?.opening?.includes(words)&&!p.saved(which)&&p.el(which+'-undo').hidden);
       await reload(p);await open(p,which);
       check(which+' reload after accepted launch stays empty with no Undo',p.el(which+'-added').value===''&&p.el(which+'-undo').hidden);
       p.frame.remove();
@@ -162,13 +182,14 @@
       check(which+' Paste persists through its existing button handler',p.el(which+'-added').value===pasted);
       p.f.holdRefine=true;p.el(which+'-refine').click();
       await until(()=>p.f.releaseRefine,'held Refine');
-      const edited='Keep the words typed while Refine was running.';type(p,which,edited);
+      const pill=p.core().state().shown[which],edited='Keep the words typed while Refine was running.';type(p,which,edited);
       p.f.holdRefine=false;p.f.releaseRefine();
-      await until(()=>p.el(which+'-undo').textContent==='Use Refine result','parked result');
+      await until(()=>{const state=p.core().state(),row=state.pills[state.shown[which]];return row&&!row.work.length&&/did not apply/i.test(row.note||'');},'Refine completion');
+      check(which+' keeps the exact edit and drops the held Refine result',
+        p.el(which+'-added').value===edited&&p.saved(which)?.text===edited&&p.core().state().shown[which]===pill&&
+        p.el(which+'-undo').hidden&&!p.saved(which)?.undo);
       await reload(p);await open(p,which);
-      check(which+' reload keeps edits and the parked Refine result',p.el(which+'-added').value===edited&&saved(p,which)?.parked==='Refined complete reason.');
-      p.el(which+'-more').click();p.el(which+'-undo').click();
-      check(which+' Use Refine result after reload restores the parked words',p.el(which+'-added').value==='Refined complete reason.');
+      check(which+' reload keeps the edit with no parked copy',p.el(which+'-added').value===edited&&p.el(which+'-undo').hidden);
       type(p,which,'Refined complete reason. Extra words for this structure pass.');
       p.f.structure=true;
       const mic=p.el(which+'-form').querySelector('.opc-dictation-mic');
@@ -178,7 +199,8 @@
       await until(()=>p.el(which+'-added').value==='# Session reason\n\nRefined complete reason. Extra words for this structure pass.','final structure write');
       const structured=p.el(which+'-added').value;
       await reload(p);await open(p,which);
-      check(which+' final structure writes also persist before reload',p.el(which+'-added').value===structured);
+      check(which+' final structure writes also persist before reload',
+        p.el(which+'-added').value===structured&&p.saved(which)?.undo==='Refined complete reason. Extra words for this structure pass.');
       p.frame.remove();
     });
     await run('chunk before Refine',async()=>{
@@ -190,7 +212,7 @@
       p.el('sub-form').querySelector('.opc-dictation-chunk').click();
       await until(()=>p.f.releaseRefine,'raw chunk awaiting Refine');
       const raw=p.el('sub-added').value;
-      check('a raw dictated chunk is durable before its Refine finishes',raw.includes('A dictated chunk before reload.')&&saved(p,'sub')?.text===raw);
+      check('a raw dictated chunk is durable before its Refine finishes',raw.includes('A dictated chunk before reload.')&&p.saved('sub')?.text===raw);
       p.f.holdRefine=false;await reload(p);await open(p,'sub');
       check('reload during Refine restores the raw chunk, not just the preceding text',p.el('sub-added').value===raw);
       p.frame.remove();
@@ -199,44 +221,73 @@
       const p=await boot(mode);await open(p,'new');const words='Keep these words after '+mode;type(p,'new',words);
       if(mode==='storage failure')p.f.failLaunch=true;else p.f.mode=mode;
       p.el('new-start').click();await until(()=>p.f.launches.length,'launch answered');await sleep(80);
-      check(mode+' keeps the paragraphs and their saved version',p.el('new-added').value===words&&saved(p,'new')?.text===words);
+      check(mode+' keeps the paragraphs and their saved version',p.el('new-added').value===words&&p.saved('new')?.text===words);
       p.f.failLaunch=false;await reload(p);await open(p,'new');
       check(mode+' still keeps them after reload',p.el('new-added').value===words);
       p.frame.remove();
     });
     await run('several tabs and quota',async()=>{
-      const a=await boot('tab A');await open(a,'sub');type(a,'sub','Words from tab A.');
-      const b=await boot('tab B');await open(b,'sub');type(b,'sub','Words from tab B.');
-      const main=b.f.api.drafts(),draft=main.activeId();
-      main.setText(draft,'A separate ordinary draft.');
-      main.transition(draft,{text:'The refined ordinary draft.',alt:{text:'A separate ordinary draft.',kind:'original'}});
-      const witness=main.witnessOf(draft),before=[...storage].filter(([key])=>key.startsWith('pane_m_v1:drafts:')&&JSON.parse(storage.get(key)).key==='session-start:sub');
-      storage.set('pane_m_v1:send:held-fixture',JSON.stringify({state:'accepted',witness:{draftWitness:witness}}));
+      const shared=freshStorage(),LEGACY='Legacy words must never be imported.';
+      shared.set('pane_m_v1:drafts:fixture-legacy',JSON.stringify({v:8,id:'fixture-legacy',key:'session-start:sub',owner:'legacy-tab',rev:7,text:LEGACY}));
+      shared.set('pane_m_v1:draft',JSON.stringify({text:LEGACY+' Mirror.'}));
+      shared.set('pane_m_v1:original',JSON.stringify([{text:LEGACY+' Original.'}]));
+      const legacyKeys=['pane_m_v1:drafts:fixture-legacy','pane_m_v1:draft','pane_m_v1:original'];
+      const legacyBefore=legacyKeys.map(key=>[key,shared.get(key)]);
+      const a=await boot('tab A',shared);await open(a,'sub');type(a,'sub','Words from tab A.');
+      const b=await boot('tab B',shared);await open(b,'sub');type(b,'sub','Words from tab B.');
+      await open(b,'new');type(b,'new','New Manager words from tab B.');
+      const core=b.core(),held=core.receive('Exact held Send words.',{sendId:'held-send-fixture'}).pill;
+      const heldPill=pill=>JSON.stringify(((snapshotOf(shared)?.pills)||[]).find(row=>row.id===pill));
+      const heldBefore=heldPill(held),sessionBefore=JSON.stringify([b.saved('sub'),b.saved('new')]);
       type(b,'sub','Words from tab B.');
-      check('saving session words does not retire an exact Send snapshot',storage.get(witness.key)===witness.value);
-      main.setText(draft,'Later ordinary draft words.');
-      main.remove(draft);
-      main.restoreDeleted();
-      main.load();
-      check('pills, their sweep and Restore never show a session-start record',main.list().every(draft=>!draft.recordId||![...before].some(([,raw])=>JSON.parse(raw).id===draft.recordId)));
-      check('main draft retirement and Restore keep every session-start tuple byte for byte',before.every(([key,raw])=>storage.get(key)===raw));
+      check('saving session words does not retire an exact Send snapshot',!!heldBefore&&heldPill(held)===heldBefore&&JSON.parse(heldBefore).sendId==='held-send-fixture');
+      const main=core.state().shown.main;
+      core.type(main,'An independent main draft.');core.plus('main');
+      core.dispatch({type:'delete',pill:main,confirmed:true});core.restore();
+      const after=core.state();
+      check('pills, their sweep and Restore never show a session-start record',
+        [...after.order.main,after.bin].filter(Boolean).every(id=>after.pills[id].box==='main')&&
+        [...b.w().document.querySelectorAll('#m-drafts .dr-label')].every(label=>!label.textContent.includes('Words from tab B.')));
+      check('main pill retirement and Restore keep the saved session-start pill byte for byte',
+        JSON.stringify([b.saved('sub'),b.saved('new')])===sessionBefore);
+      type(a,'sub','Stale words must not replace the owner.');
+      check('a stale page refuses editing instead of overwriting the owner',
+        a.core().state().owner===false&&a.el('sub-added').value==='Words from tab A.'&&a.el('sub-added').readOnly===true&&
+        /open in another tab/i.test(a.el('sub-status').textContent));
+      await until(()=>{const button=takeBackButton(a);return button&&!button.hidden;},'Take the pills back');
+      takeBackButton(a).click();
+      await until(()=>a.core().state().owner,'taken back');
+      check('explicit Take back adopts the latest exact sub and new words',
+        a.el('sub-added').value==='Words from tab B.'&&a.el('new-added').value==='New Manager words from tab B.'&&
+        a.core().state().pills[a.core().state().shown.new]?.text==='New Manager words from tab B.');
+      check('old draft keys are neither imported nor modified',
+        legacyBefore.every(([key,raw])=>shared.get(key)===raw)&&!JSON.stringify(a.core().state()).includes(LEGACY)&&
+        !a.el('sub-added').value.includes(LEGACY)&&!a.el('new-added').value.includes(LEGACY));
+      await open(a,'sub');
+      a.el('sub-refine').click();
+      await until(()=>a.el('sub-added').value==='Refined complete reason.','pre-failure Refine applies');
+      a.f.failVersions=true;
+      const full='New visible words while storage is full.';type(a,'sub',full);
+      check('quota failure leaves editing and Start available',a.el('sub-added').value===full&&!a.el('sub-send').disabled);
+      check('quota failure keeps the words in memory, not in the failed snapshot',a.saved('sub')?.text==='Refined complete reason.');
+      const cue=a.el('sub-form').querySelector('.opc-structure-text');
+      // The save error must be visibly readable while the dropdown form is open, not merely present in a covered or hidden node.
+      check('quota failure reports through the existing form status',
+        !a.el('sub-form').hidden&&cue.dataset.error==='true'&&/not.*saved|could not.*save/i.test(cue.textContent)&&visible(cue));
+      a.f.failVersions=false;type(a,'sub',full);
+      check('the recovered snapshot keeps the exact words and their Undo',a.saved('sub')?.text===full&&a.saved('sub')?.undo==='Words from tab B.');
       await reload(a);await open(a,'sub');
-      check('a tab restores its own words rather than another tab’s later version',a.el('sub-added').value==='Words from tab A.');
-      await reload(b);await open(b,'sub');
-      check('the other tab independently restores its own words',b.el('sub-added').value==='Words from tab B.');
-      b.f.failVersions=true;type(b,'sub','New visible words while storage is full.');
-      check('quota failure leaves editing and Start available',b.el('sub-added').value==='New visible words while storage is full.'&&!b.el('sub-send').disabled);
-      check('quota failure reports through the existing form status',b.el('sub-status').dataset.error==='true'&&/not.*saved|could not.*save/i.test(b.el('sub-status').textContent));
-      b.f.failVersions=false;type(b,'sub','New visible words while storage is full.');
-      await reload(b);await open(b,'sub');
-      check('the next edit retries persistence without losing any visible words',b.el('sub-added').value==='New visible words while storage is full.');
-      check('saving another tab never rewrites this tab’s stored words',saved(a,'sub')?.text==='Words from tab A.');
-      b.f.failOnceVersions=true;type(b,'sub','Saved by the existing one-shot quota recovery.');
-      check('session-start writes use the existing quota-recovery retry',b.f.quotaRetries===1&&saved(b,'sub')?.text==='Saved by the existing one-shot quota recovery.');
-      const bytes=()=>[...storage].reduce((size,[key,value])=>size+2*(key.length+value.length),0);
-      for(let chunk=1;chunk<=100;chunk++)type(b,'sub',('Chunk '+chunk+' current words. ').repeat(500));
-      const own=entries('sub').filter(record=>record.owner===b.f.tab.get('pane_m_v1:drafts~tab'));
-      check('many edits keep one current tuple instead of cumulative draft history',own.length===1&&bytes()<1024*1024);
+      check('the next edit retries persistence without losing any visible words',a.el('sub-added').value===full);
+      a.f.failOnceVersions=true;a.f.snapshotFailures=0;
+      const once='One failed snapshot write keeps these words.';type(a,'sub',once);
+      check('one failed snapshot write keeps the words in memory and Start usable',
+        a.el('sub-added').value===once&&!a.el('sub-send').disabled&&a.f.snapshotFailures===1&&a.saved('sub')?.text===full);
+      type(a,'sub',once);
+      check('the next ordinary input persists the exact words and Undo',a.saved('sub')?.text===once&&a.saved('sub')?.undo==='Words from tab B.');
+      const bytes=()=>storageBytes(a.f.storage);
+      for(let chunk=1;chunk<=100;chunk++)type(a,'sub',('Chunk '+chunk+' current words. ').repeat(500));
+      const own=(snapshotOf(a.f.storage)?.pills||[]).filter(pill=>pill.box==='sub');
+      check('many edits keep one current pill instead of cumulative draft history',own.length===1&&bytes()<1024*1024);
       a.frame.remove();b.frame.remove();
     });
     check('no module errors occurred',errors.length===0);
