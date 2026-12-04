@@ -1,7 +1,9 @@
 // The session-start boxes' own Refine (↳'s reason, ＋'s paragraphs), desktop and phone: the real app.js and m.js in
 // offline VMs, an inert host and an inert provider. The first message never goes to Refine; RA&S starts the session only
-// when its Refine applied; an empty box launches exactly today's first message. The phone cases at the bottom are U11's
-// frozen-pin checkpoints on phoneRefineAdded (append, stale, outage, no-context, OpenCode, RA&S).
+// when its Refine applied; an empty box launches exactly today's first message. The pinned phone cases below use
+// actual core views and registered phone adapters for append, stale, outage, no-context, OpenCode and RA&S.
+// The three basic phone() cases still need their separate removed-API setup reconciliation.
+// Healthy RA&S keeps its frozen pill; later words get a fresh pill, while public Cancel still stops the launch.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
@@ -268,7 +270,8 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
   const urls = [], calls = [], launches = [];
   let release = null, eventsHeld = null, eventsCount = 0;
   const ctx = {console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,crypto:require('node:crypto').webcrypto,localStorage:store,
-    document:{hidden:false,body:node(),documentElement:node(),getElementById:id=>el(id),createElement:()=>node(),createTextNode:t=>({textContent:t}),addEventListener(){},removeEventListener(){}},
+    document:{hidden:false,body:node(),documentElement:node(),getElementById:id=>el(id),createElement:()=>node(),createTextNode:t=>({textContent:t}),addEventListener(){},removeEventListener(){},
+      querySelector(){return null;},querySelectorAll(){return[];}},
     innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),performance:{now:()=>Date.now()},
     navigator:{clipboard:{writeText:async()=>{}},sendBeacon(){return true;}},location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
     setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},
@@ -299,10 +302,16 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
   ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options);
     if (!hold) return {text:'Check the overnight test run.',cache:null};
     return new Promise(resolve => { release = () => resolve({text:'Check the overnight test run.',cache:null}); }); }};
-  const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
-    .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
+  const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n');
   vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + STRUCTURE_PASS + '\n' + DICTATION + '\n' + COMPOSER_CORE + '\n' + COMPOSER + '\n' + COMPOSER_VIEW + '\n' + PHONE_COMPOSER + '\n' + COMPOSER_DELIVERY + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
-  const api = ctx.api; api.drafts().load();
+  const api = ctx.api, composer = ctx.opcComposer.get();
+  // These boxes are actual core views over the registered phone adapters, not another text owner
+  // or a recreation of the deleted private session-start Refine API.
+  for (const which of ['sub','new']) {
+    composer.openBox(which,which);
+    ctx.opcComposerView.mount({composer,box:which,textarea:el('m-'+which+'-added'),document:ctx.document,
+      status:el('m-'+which+'-core-status'),undoButton:el('m-'+which+'-undo')});
+  }
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
   if (opencode) {
     const target = {backend:'opencode', sessionId:'ses_fixture01', witness:'wit-1', capabilities:{send:true}, title:'Manager-Session-9'};
@@ -312,7 +321,20 @@ function phonePinned({eventsMode = () => 'match', hold = false, holdSecond = fal
   }
   const pinReads = () => urls.filter(u => u.startsWith('/api/claude/events?') || u.startsWith('/api/claude/context?')).length;
   const eventsReads = () => urls.filter(u => u.startsWith('/api/claude/events?')).length;
-  return {ctx, api, el, calls, launches, urls, pinReads, eventsReads, release: () => { const go = release; release = null; go(); },
+  const input=(which,words)=>{
+    composer.openBox(which,which);
+    const id=composer.state().shown[which];composer.type(id,words);return id;
+  };
+  const queue=(which,{launch=false,...scope}={})=>{
+    const id=composer.state().shown[which];
+    const event=launch ? composer.send(id,{refineFirst:true,...scope}) : composer.refine(id,scope);
+    assert.equal(event.refused,null);
+    return {id,settled:composer.settled()};
+  };
+  const saved=id=>JSON.parse(storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===id);
+  return {ctx, api, el, calls, launches, urls, storage, composer, input, queue,
+    pill:id=>composer.state().pills[id],saved,pinReads,eventsReads,
+    release: () => { const go = release; release = null; go(); },
     releaseSecond: () => { const go = eventsHeld; eventsHeld = null; if (go) go(); }, secondHeld: () => eventsCount === 2 && !!eventsHeld};
 }
 
@@ -324,125 +346,136 @@ async function untilCalls(p) {
 function reason(p, words = 'raw reason words') {
   p.el('m-sub-form').dataset.name = 'Manager-Session-219-a';
   p.el('m-sub-text').value = 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: ';
-  p.el('m-sub-added').value = words;
+  return p.input('sub',words);
 }
 
 test('phone session-start: an append-tolerant pin applies, and both checkpoints read it', async () => {
   const p = phonePinned();
-  reason(p);
-  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'applied');
+  const id=reason(p),run=p.queue('sub');await run.settled;
   assert.equal(p.eventsReads(), 2);
   assert.equal(p.calls.length, 1);
   assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
-  assert.equal(p.el('m-sub-undo').textContent, 'Undo Refine');
+  assert.equal(p.pill(id).undo,'raw reason words');
+  assert.equal(p.saved(id).undo,'raw reason words');
+  assert.equal(p.saved(id).text,'Check the overnight test run.');
+  p.composer.undo(id);
+  assert.equal(p.el('m-sub-added').value,'raw reason words');
+  assert.equal(p.pill(id).undo,'Check the overnight test run.');
+  assert.equal(p.saved(id).undo,'Check the overnight test run.');
+  p.composer.undo(id);
+  assert.equal(p.el('m-sub-added').value,'Check the overnight test run.');
 });
 
 test('phone session-start: a stale pin at checkpoint 1 is refused, words kept, provider never called', async () => {
   const p = phonePinned({eventsMode: () => 'stale'});
-  reason(p);
-  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'refused');
+  const id=reason(p),run=p.queue('sub');await run.settled;
   assert.equal(p.calls.length, 0);
   assert.equal(p.eventsReads(), 1);
   assert.equal(p.el('m-sub-added').value, 'raw reason words');
-  assert.equal(p.el('m-sub-undo').hidden, true);
-  assert.match(p.el('m-sub-status').textContent, /your words are kept/);
+  assert.equal(p.pill(id).undo,null);
+  assert.equal(p.saved(id).text,'raw reason words');
+  assert.match(p.pill(id).note,/rewritten prefix/);
+  assert.equal(p.launches.length,0);
 });
 
-test('phone session-start: a stale pin at checkpoint 2 parks and never applies', async () => {
+test('phone session-start: a stale pin at checkpoint 2 drops the answer, keeps the words and saves no parked result', async () => {
   let mode = 'match';
   const p = phonePinned({eventsMode: () => mode, hold: true});
-  reason(p);
-  const pending = p.api.test.refineAdded('sub', 'refine');
+  const id=reason(p),run=p.queue('sub');
   await untilCalls(p);
   mode = 'stale';
   p.release();
-  assert.equal(await pending, 'discarded');
+  await run.settled;
   assert.equal(p.eventsReads(), 2);
   assert.equal(p.el('m-sub-added').value, 'raw reason words');
-  assert.equal(p.el('m-sub-undo').textContent, 'Use Refine result');
-  p.api.test.swapAdded('sub');
-  assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
+  assert.equal(p.pill(id).undo,null);
+  assert.equal(p.saved(id).text,'raw reason words');
+  assert.equal(p.saved(id).undo,null);
+  assert.equal(Object.hasOwn(p.pill(id),'alt'),false);
+  assert.equal(p.launches.length,0);
 });
 
 test('phone session-start: an unedited checkpoint-2 outage fails, parks nothing and applies nothing', async () => {
   let mode = 'match';
   const p = phonePinned({eventsMode: () => mode, hold: true});
-  reason(p);
-  const pending = p.api.test.refineAdded('sub', 'refine');
+  const id=reason(p),run=p.queue('sub');
   await untilCalls(p);
   mode = 'outage';
   p.release();
-  assert.equal(await pending, 'failed');
+  await run.settled;
   assert.equal(p.eventsReads(), 2);
   assert.equal(p.el('m-sub-added').value, 'raw reason words');
-  assert.equal(p.el('m-sub-undo').hidden, true);
-  assert.match(p.el('m-sub-status').textContent, /your words are kept/);
+  assert.equal(p.pill(id).undo,null);
+  assert.equal(p.saved(id).text,'raw reason words');
+  assert.match(p.pill(id).note,/bad gateway/);
+  assert.equal(p.launches.length,0);
 });
 
-test('phone session-start: an edited checkpoint-2 outage parks the finished result', async () => {
+test('phone session-start: an edited checkpoint-2 outage keeps every edited word without a parked copy or launch', async () => {
   let mode = 'match';
   const p = phonePinned({eventsMode: () => mode, hold: true});
-  reason(p);
-  const pending = p.api.test.refineAdded('sub', 'refine');
+  const id=reason(p),run=p.queue('sub');
   await untilCalls(p);
-  p.el('m-sub-added').value = 'raw reason words and more';
+  p.composer.type(id,'raw reason words and more');
   mode = 'outage';
   p.release();
-  assert.equal(await pending, 'discarded');
+  await run.settled;
   assert.equal(p.eventsReads(), 2);
   assert.equal(p.el('m-sub-added').value, 'raw reason words and more');
-  assert.equal(p.el('m-sub-undo').textContent, 'Use Refine result');
-  p.api.test.swapAdded('sub');
-  assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
+  assert.equal(p.saved(id).text,'raw reason words and more');
+  assert.equal(p.pill(id).undo,null);
+  assert.equal(Object.hasOwn(p.pill(id),'alt'),false);
+  assert.equal(p.launches.length,0);
 });
 
 test('phone session-start: explicit no-context takes no pin read and still applies', async () => {
   const p = phonePinned({noContext: true});
-  reason(p);
-  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'applied');
+  const id=reason(p),run=p.queue('sub');await run.settled;
   assert.equal(p.eventsReads(), 0);
   assert.equal(p.pinReads(), 0);
   assert.equal(p.calls.length, 1);
   assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
+  assert.equal(p.pill(id).undo,'raw reason words');
+  assert.equal(p.saved(id).text,'Check the overnight test run.');
 });
 
 test('phone session-start: OpenCode takes no pin read and still applies', async () => {
   const p = phonePinned({opencode: true});
-  reason(p);
-  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'applied');
+  const id=reason(p),run=p.queue('sub');await run.settled;
   assert.equal(p.eventsReads(), 0);
   assert.equal(p.pinReads(), 0);
   assert.equal(p.calls.length, 1);
   assert.match(p.calls[0].user, /raw reason words/);
   assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
+  assert.equal(p.saved(id).text,'Check the overnight test run.');
 });
 
 test('phone session-start RA&S: a stale pin never starts the session', async () => {
   let mode = 'match';
   const p = phonePinned({eventsMode: () => mode, hold: true});
-  reason(p);
-  const pending = p.api.test.refineAddedAndSend('sub', 'refine');
+  const id=reason(p),run=p.queue('sub',{launch:true});
   await untilCalls(p);
   mode = 'stale';
   p.release();
-  await pending; await settle();
+  await run.settled;
   assert.equal(p.launches.length, 0);
   assert.equal(p.el('m-sub-added').value, 'raw reason words');
-  assert.equal(p.el('m-sub-undo').textContent, 'Use Refine result');
-  assert.match(p.el('m-sub-status').textContent, /Nothing started/);
+  assert.equal(p.saved(id).text,'raw reason words');
+  assert.equal(p.pill(id).undo,null);
+  assert.equal(p.pill(id).work.some(job=>job.kind==='send'),false);
+  assert.match(p.pill(id).note,/rewritten prefix/);
 });
 
 // An edit typed while checkpoint 2's pin read is in flight, on ↳ and ＋ alike. The read is held open, the box is
 // edited, then the reply lands. A reading taken before that await would apply over the typed words.
 const ADDED_BOXES = ['sub', 'new'];
 const TYPED_DURING = 'raw reason words and more typed meanwhile';
-const PARKED_STATUS = /your edits stay, and the result waits in ⋯ → Use Refine result/;
 
 function fillAdded(p, which, words = 'raw reason words') {
-  if (which === 'sub') { reason(p, words); return; }
+  if (which === 'sub') return reason(p,words);
   p.el('m-new-name').value = 'Manager-Session-220';
   p.el('m-new-opening').checked = true;
-  p.el('m-new-added').value = words;
+  return p.input('new',words);
 }
 
 async function untilSecond(p) {
@@ -450,56 +483,109 @@ async function untilSecond(p) {
   throw new Error('checkpoint-2 pin read was not held');
 }
 
-test('phone session-start: an edit during a healthy checkpoint-2 read parks on ↳ and ＋', async () => {
+test('phone session-start: an edit during a healthy checkpoint-2 read keeps the edited words and drops the answer on ↳ and ＋', async () => {
   for (const which of ADDED_BOXES) {
     const p = phonePinned({holdSecond: true});
-    fillAdded(p, which);
-    const pending = p.api.test.refineAdded(which, 'refine');
+    const id=fillAdded(p,which),run=p.queue(which);
     await untilSecond(p);
-    p.el('m-' + which + '-added').value = TYPED_DURING;
+    p.composer.type(id,TYPED_DURING);
     p.releaseSecond();
-    assert.equal(await pending, 'discarded', which);
+    await run.settled;
     assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
-    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
-    assert.match(p.el('m-' + which + '-status').textContent, PARKED_STATUS, which);
-    p.api.test.swapAdded(which);
-    assert.equal(p.el('m-' + which + '-added').value, 'Check the overnight test run.', which);
+    assert.equal(p.saved(id).text,TYPED_DURING,which);
+    assert.equal(p.pill(id).undo,null,which);
+    assert.match(p.pill(id).note,/did not apply; words kept/,which);
+    assert.equal(p.launches.length,0,which);
   }
 });
 
-test('phone session-start: an edit during a checkpoint-2 outage parks and never fails, on ↳ and ＋', async () => {
+test('phone session-start: an edit during a checkpoint-2 outage keeps every edited word on ↳ and ＋ with no parked copy', async () => {
   for (const which of ADDED_BOXES) {
     let mode = 'match';
     const p = phonePinned({eventsMode: () => mode, holdSecond: true});
-    fillAdded(p, which);
-    const pending = p.api.test.refineAdded(which, 'refine');
+    const id=fillAdded(p,which),run=p.queue(which);
     await untilSecond(p);
-    p.el('m-' + which + '-added').value = TYPED_DURING;
+    p.composer.type(id,TYPED_DURING);
     mode = 'outage';
     p.releaseSecond();
-    const outcome = await pending;
-    assert.equal(outcome, 'discarded', which);
-    assert.notEqual(outcome, 'failed', which);
+    await run.settled;
     assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
-    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
-    assert.match(p.el('m-' + which + '-status').textContent, PARKED_STATUS, which);
-    p.api.test.swapAdded(which);
-    assert.equal(p.el('m-' + which + '-added').value, 'Check the overnight test run.', which);
+    assert.equal(p.saved(id).text,TYPED_DURING,which);
+    assert.equal(p.pill(id).undo,null,which);
+    assert.equal(Object.hasOwn(p.pill(id),'alt'),false,which);
+    assert.match(p.pill(id).note,/bad gateway/,which);
+    assert.equal(p.launches.length,0,which);
   }
 });
 
-test('phone session-start RA&S: an edit during a healthy checkpoint-2 read starts nothing, on ↳ and ＋', async () => {
+test('phone session-start RA&S: later words stay fresh while the captured pill launches once and clears only after its opening is held, on ↳ and ＋', async () => {
   for (const which of ADDED_BOXES) {
     const p = phonePinned({holdSecond: true});
-    fillAdded(p, which);
-    const pending = p.api.test.refineAddedAndSend(which, 'refine');
+    const id=fillAdded(p,which),run=p.queue(which,{launch:true});
     await untilSecond(p);
-    p.el('m-' + which + '-added').value = TYPED_DURING;
+    assert.equal(p.pill(id).text,'raw reason words',which);
+    assert.equal(p.pill(id).phase,'waiting',which);
+    assert.equal(p.launches.length,0,which);
+    const fresh=p.input(which,TYPED_DURING);
+    assert.notEqual(fresh,id,which);
+    const name=which==='sub'?'Manager-Session-219-a':'Manager-Session-220';
+    const opening=which==='sub'
+      ? 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.'
+      : 'Hello, Manager-Session-220.\n\nCheck the overnight test run.';
+    // Observe the existing storage boundary only. The real core can remove this input on its ACK
+    // only after the unchanged launch protocol holds this exact opening.
+    const removals=[],setItem=p.ctx.localStorage.setItem;
+    p.ctx.localStorage.setItem=(key,value)=>{
+      if(key==='pane_composer_v1'&&!JSON.parse(value).snapshot.pills.some(pill=>pill.id===id)){
+        const held=JSON.parse(p.storage.get('pane_m_v1:composer-launch')||'null');
+        removals.push({held:held?.opening===opening&&held?.phase==='waiting'&&held?.uuid===p.launches[0]?.nativeUuid,
+          launches:p.launches.length});
+      }
+      return setItem(key,value);
+    };
     p.releaseSecond();
-    await pending; await settle();
-    assert.equal(p.launches.length, 0, which);
+    await run.settled;
+    assert.equal(p.eventsReads(),2,which);
+    assert.equal(p.calls.length,1,which);
+    assert.match(p.calls[0].user,/raw reason words/,which);
+    assert.doesNotMatch(p.calls[0].user,/Greetings · sub-session|Hello, Manager-Session/,which);
+    const context=p.urls.find(url=>url.startsWith('/api/claude/context?'));
+    assert.equal(new URL(context,'http://fixture').searchParams.get('targetRef'),CLAUDE.targetRef,which);
+    assert.equal(p.launches.length,1,which);
+    assert.equal(p.launches[0].name,name,which);
+    const held=JSON.parse(p.storage.get('pane_m_v1:composer-launch'));
+    assert.equal(held.opening,opening,which);
+    assert.equal(held.uuid,p.launches[0].nativeUuid,which);
+    assert.ok(removals.length>0,which);
+    assert.equal(removals.every(row=>row.held&&row.launches===1),true,which);
+    assert.equal(p.pill(id),undefined,which);
+    assert.equal(p.saved(id),undefined,which);
+    assert.equal(p.composer.state().recent.find(row=>row.id===id)?.sendId,held.uuid,which);
+    assert.equal(p.pill(fresh).text,TYPED_DURING,which);
+    assert.equal(p.saved(fresh).text,TYPED_DURING,which);
     assert.equal(p.el('m-' + which + '-added').value, TYPED_DURING, which);
-    assert.equal(p.el('m-' + which + '-undo').textContent, 'Use Refine result', which);
-    assert.match(p.el('m-' + which + '-status').textContent, /Nothing started/, which);
+    assert.equal(p.urls.some(url=>url==='/api/claude/send'),false,which);
+  }
+});
+
+test('phone session-start RA&S: public Cancel keeps both pills and starts no launch on ↳ and ＋',async()=>{
+  for (const which of ADDED_BOXES) {
+    const p=phonePinned({hold:true}),id=fillAdded(p,which),run=p.queue(which,{launch:true});
+    await untilCalls(p);
+    const fresh=p.input(which,TYPED_DURING);
+    assert.notEqual(fresh,id,which);
+    assert.equal(p.composer.cancelRefine(id).refused,null,which);
+    p.release();await run.settled;
+    assert.equal(p.pill(id).text,'raw reason words',which);
+    assert.equal(p.saved(id).text,'raw reason words',which);
+    assert.equal(p.pill(id).phase,'writing',which);
+    assert.equal(p.pill(id).sendId,null,which);
+    assert.equal(p.pill(id).work.some(job=>job.kind==='send'),false,which);
+    assert.match(p.pill(id).note,/cancelled/,which);
+    assert.equal(p.pill(fresh).text,TYPED_DURING,which);
+    assert.equal(p.saved(fresh).text,TYPED_DURING,which);
+    assert.equal(p.el('m-'+which+'-added').value,TYPED_DURING,which);
+    assert.equal(p.launches.length,0,which);
+    assert.equal(p.urls.some(url=>url==='/api/claude/launch-manager'||url==='/api/claude/send'),false,which);
   }
 });
