@@ -22,7 +22,7 @@
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. Idle problem notes retain the existing error mark without blocking the pill. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
+  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. A closed single-text view clears when its acknowledged pill leaves; a later shown pill keeps its own words. Idle problem notes retain the error mark without blocking the pill. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
@@ -104,6 +104,10 @@
         textarea.value = p.text;
         textarea.setSelectionRange(from, to);
         textarea.scrollTop = moved ? textarea.scrollHeight : top;
+        resized = true;
+      } else if (!p && textarea.value) {
+        textarea.value = '';
+        textarea.setSelectionRange(0, 0);
         resized = true;
       }
       textarea.readOnly = !s.owner || !!frozen;

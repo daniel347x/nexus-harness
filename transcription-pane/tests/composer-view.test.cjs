@@ -107,6 +107,41 @@ test('ownership is the only tab read-only state, with one take-back control', ()
   r.view.destroy();
 });
 
+test('a closed single-text view clears only after its own adapter acknowledgement',async()=>{
+  const r=rig();let acknowledge;
+  r.c.register('sub',{send:()=>new Promise(resolve=>{acknowledge=resolve;})});
+  r.c.openBox('sub','sub');const id=r.c.state().shown.sub;
+  const textarea=new Node(r.doc,'TEXTAREA');
+  const view=mount({composer:r.c,box:'sub',textarea,document:r.doc});
+  r.c.type(id,'Reason held by the launch.');r.c.send(id);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(r.c.state().stack.includes('sub'),false);
+  assert.equal(textarea.value,'Reason held by the launch.');
+  assert.equal(r.c.state().pills[id].text,textarea.value);
+  acknowledge({acknowledged:true});await r.c.settled();
+  assert.equal(r.c.state().pills[id],undefined);
+  assert.equal(r.c.state().shown.sub,null);
+  assert.equal(textarea.value,'');
+  view.destroy();r.view.destroy();
+});
+
+test('an earlier single-text acknowledgement cannot clear a reopened box with later words',async()=>{
+  const r=rig();let acknowledge;
+  r.c.register('new',{send:()=>new Promise(resolve=>{acknowledge=resolve;})});
+  r.c.openBox('new','new');const first=r.c.state().shown.new;
+  const textarea=new Node(r.doc,'TEXTAREA');
+  const view=mount({composer:r.c,box:'new',textarea,document:r.doc});
+  r.c.type(first,'Earlier paragraphs.');r.c.send(first);
+  await new Promise(resolve=>setImmediate(resolve));
+  r.c.openBox('new','new');const later=r.c.state().shown.new;
+  assert.notEqual(later,first);r.c.type(later,'Later paragraphs.');
+  acknowledge({acknowledged:true});await r.c.settled();
+  assert.equal(r.c.state().pills[first],undefined);
+  assert.equal(r.c.state().pills[later].text,'Later paragraphs.');
+  assert.equal(textarea.value,'Later paragraphs.');
+  view.destroy();r.view.destroy();
+});
+
 test('refused cleanup keeps the pill error cue without blocking a later explicit Send', async () => {
   const r = rig(); r.c.register('main', {
     refine: async () => { throw Error('cleanup refused'); },
