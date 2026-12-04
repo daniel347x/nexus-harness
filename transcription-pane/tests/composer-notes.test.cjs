@@ -418,3 +418,51 @@ test('Close during a note recording cuts and cleans into the real core pill with
   assert.equal(f.bodies('structure').length, 0); assert.equal(n.saved.length, 0);
   note(f); assert.equal(f.q('textarea').value, 'Typed prefix.\n\nWords spoken before Close.');
 });
+
+test('the ordinary writer releases its provider screen hold before waiting for the checked-block picker', async () => {
+  let holds = 0, releases = 0;
+  const f = page(), n = note(f);
+  f.ctx.opcNoteEditor.configure({ awake: () => { holds++; return () => { releases++; }; } });
+  f.q('.opc-note-write').click(); await settle();
+  assert.ok(f.q('.opc-note-picker'));
+  assert.equal(holds, 1); assert.equal(releases, 1);
+  f.q('.opc-note-picker-ok').click(); await n.c.settled();
+  assert.equal(releases, 1);
+});
+
+test('opening a failed note clears its row mark immediately without altering its kept core words or base', async () => {
+  const f = page(), n = note(f, { save: async () => false });
+  input(f, 'Kept failed note words.'); const id = pill(n.c).id;
+  f.q('.opc-note-save').click(); await n.c.settled();
+  assert.equal(f.ctx.opcNoteEditor.status(key), 'failed');
+  note(f, { text: 'Newer fetched note.' });
+  assert.equal(f.ctx.opcNoteEditor.status(key), '');
+  assert.equal(pill(n.c).id, id); assert.equal(pill(n.c).text, 'Kept failed note words.');
+  assert.equal(pill(n.c).meta.base, 'Original saved base.');
+});
+
+test('a session with no messages retains the precise empty-history writer reason and sends no writer request', async () => {
+  const f = page({ history: '' }), n = note(f, { key: 'session:claude:empty-fixture', context: { session: 'session:claude:empty-fixture' } });
+  f.q('.opc-note-write').click(); await n.c.settled();
+  assert.equal(f.state.writers.length, 0);
+  assert.ok(f.q('.opc-note-status').textContent.includes('its conversation has no messages yet'));
+});
+
+test('a keyless through writer uses the same core without inventing a row key or pending sidebar entry', async () => {
+  let finish;
+  const calls = [], f = page({ beforeWriter: () => new Promise(resolve => { finish = resolve; }) });
+  const n = note(f, { key: null }); f.ctx.opcNoteEditor.subscribe((...args) => calls.push(args));
+  f.q('.opc-note-ras-write-full').click(); await settle();
+  assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  assert.deepEqual(Array.from(f.ctx.opcNoteEditor.pending()), []); assert.deepEqual(calls, []);
+  finish(); await n.c.settled(); assert.equal(n.saved.length, 1); assert.deepEqual(calls, []);
+});
+
+test('hidden and detached Delete controls cannot ask another question or issue another Save', async () => {
+  let questions = 0;
+  const f = page(), n = note(f, { text: '' }); f.ctx.confirm = () => { questions++; return true; };
+  const hidden = f.q('.opc-note-delete'); hidden.click(); assert.equal(questions, 0);
+  const saves = []; note(f, { save: async text => { saves.push(text); return true; } }); input(f, 'Delete once.'); const button = f.q('.opc-note-delete');
+  button.click(); button.click(); await n.c.settled();
+  assert.equal(questions, 1); assert.deepEqual(saves, ['']);
+});
