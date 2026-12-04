@@ -192,7 +192,8 @@
     await dictate('First message after viewing Grok and returning to the Manager',current);
     await dictate('Second message after returning to the Manager',current);
     check('Both switch routes ran ordinary Sends, each once, to the Manager that was selected',
-      f.sends.length>=9&&f.sends.slice(-2).every(send=>send.executionId===current.executionId));
+      f.sends.length===6&&f.sends.every((send,i)=>send.executionId===
+        [older,current,current,older,current,current][i].executionId));
     check('The old unreadable Send records were left untouched through every Send',
       f.badKeys.every(key=>f.storage.has(key)));
     // RETIRED with named replacements (no deleted-internal observation remains): the valid-journal
@@ -256,8 +257,10 @@
       f.holdStructure=false;pass.release();
       await until(()=>f.sends.length>before&&!api.state.sending,mode+' ordinary Send');
       const actual=f.sends.at(-1);
-      const saved=(()=>{try{const snap=JSON.parse(f.storage.get('pane_composer_v1')||'{}').snapshot||null;
-        return (snap?.pills||[]).find(pill=>pill.sendId===actual.messageUuid)||null;}catch(_){return null;}})();
+      // The acknowledged pill is already removed. Observe the snapshot captured
+      // by the inert route at POST entry, not a later snapshot after its ACK.
+      const admitted=f.admissions.find(row=>row.messageUuid===actual.messageUuid),
+        saved=admitted?.saved.length===1 ? admitted.saved[0] : null;
       f.routes.push({mode,targetAtFinish:older.executionId,selectedDuringPass,chunkContext:chunk.contextId,structureContext:pass.contextId,
         actualTarget:actual.executionId,posts:f.sends.length-before,draftEmpty:box.value==='',savedPill:saved&&{phase:saved.phase}});
       check(mode+': the final pass is followed by one actual Send, not a formatted draft left unsent',
@@ -265,7 +268,7 @@
       check(mode+': the chunk Refine, structure pass and Send all retain the Manager chosen at Finish-and-send',
         chunk.contextId===older.executionId&&pass.contextId===older.executionId&&actual.executionId===older.executionId);
       check(mode+': the page saved that Send\'s pill with its id before the POST',
-        saved?.phase==='sending');
+        saved?.phase==='sending'&&saved.text===actual.original&&admitted.target===actual.executionId);
       if(mode==='view-only Grok')await api.leaveViewer();
     }
     await finishingAcross('view-only Grok');
