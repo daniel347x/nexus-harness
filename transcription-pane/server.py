@@ -72,7 +72,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
                                   outcome and state (`oc.sh desk history --json`, a child off the request thread,
-                                   desk_history.py), newest first, reused 15 s; read-only, nothing stored; same origin as /m
+                                  desk_history.py), newest first, reused 15 s; read-only, nothing stored; same origin as /m
   POST /api/desk/explain           one fixed explicit-id report request through DeskHistory, same-origin JSON only
   GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
                                   state, read by oc.sh children off the request thread (backup_status.py), reused 45 s

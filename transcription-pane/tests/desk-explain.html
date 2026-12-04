@@ -151,7 +151,7 @@
       check('behavioral red: lead tables keep whole words and an 8ch cell floor at ' + width + ' px',
         !!table && w.getComputedStyle(body).overflowWrap === 'normal' && w.getComputedStyle(body).wordBreak === 'normal' &&
         w.getComputedStyle(table).overflowX === 'auto' && parseFloat(w.getComputedStyle(table.querySelector('td')).minWidth) > 20);
-      check('behavioral red: controls and cards stay contained and Generate report is never truncated at ' + width + ' px',
+      check('preserved green: layout stays contained as report controls join the top row at ' + width + ' px',
         doc.documentElement.scrollWidth <= doc.documentElement.clientWidth + 1 &&
         $$('.desk-report button').every(node => node.scrollWidth <= node.clientWidth + 1 &&
           node.getBoundingClientRect().right <= width + 1 && node.getBoundingClientRect().height >= 32));
