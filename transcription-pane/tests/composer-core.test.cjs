@@ -56,6 +56,23 @@ test('R2/R4: reverse transcription answers still append and clean in cut order',
   assert.deepEqual(r.s.pills.p1.work, []);
 });
 
+test('chunk cleanup keeps the raw chunk and earlier words in the one persisted Undo slot',()=>{
+  const r=rig();r.type('p1','Earlier words.');r.act({type:'record'});r.cut('raw chunk words');
+  r.act({type:'heard',chunk:1,text:'raw chunk words'});r.done('p1','Clean chunk words.');
+  const raw='Earlier words.\n\nraw chunk words',cleaned='Earlier words.\n\nClean chunk words.';
+  assert.equal(r.s.pills.p1.text,cleaned);
+  assert.equal(r.s.pills.p1.undo,raw);
+  const restored=C.fromSnapshot(C.snapshot(r.s));
+  assert.equal(restored.pills.p1.text,cleaned);
+  assert.equal(restored.pills.p1.undo,raw);
+  const undone=C.reduce(restored,{type:'undo',pill:'p1'}).state;
+  assert.equal(undone.pills.p1.text,raw);
+  assert.equal(undone.pills.p1.undo,cleaned);
+  const redone=C.reduce(undone,{type:'undo',pill:'p1'}).state;
+  assert.equal(redone.pills.p1.text,cleaned);
+  assert.equal(redone.pills.p1.undo,raw);
+});
+
 test('R2: an empty visible pill with uncut audio can still be left with ＋', () => {
   const r = rig(); r.act({ type: 'record' }); r.act({ type: 'say', audio: true });
   r.act({ type: 'plus', box: 'main' });

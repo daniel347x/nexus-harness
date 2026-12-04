@@ -273,6 +273,8 @@ test('phone added boxes: an applied final structure pass keeps earlier words and
     const prefix='Earlier words.\n\n',id=p.input(which,prefix);
     p.composer.record();await p.composer.settled();p.speak();p.composer.pause();await p.composer.settled();
     assert.equal(p.pill(id).text,prefix+clean);
+    assert.equal(p.pill(id).undo,prefix+'check the overnight test run');
+    assert.equal(p.saved(id).undo,prefix+'check the overnight test run');
     assert.match(p.calls.at(-1).user,/WORDS THE SPEECH RECOGNISER DOUBTED/);
     p.composer.finish({send:false});await p.composer.settled();
     assert.match(p.calls.at(-1).user,/STRUCTURE MODE/);

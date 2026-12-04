@@ -2331,7 +2331,9 @@ With a phone keyboard open or a short landscape screen, the toolbar shares a com
 the conversation keeps its room. Maximize puts the recorder and Delete/Restore in its thumb
 margin; restoring the normal view brings the picker back. Idle state stays on the pill,
 while work, failure and Undo have a status line.
-There is one Undo, no parked-result menu, no idle structure pass and no old-original history.
+The one Undo holds the complete text before the last applied Refine (including chunk cleanup)
+or structure pass in that pill's snapshot. There is no parked-result menu, idle structure pass
+or old-original history.
 One tab owns the snapshot; another offers one tap to take it back, never a merge.
 The build's complete page proof and remaining surface work are recorded in [ap:M3HAJR].
 
