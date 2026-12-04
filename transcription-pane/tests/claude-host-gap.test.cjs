@@ -174,7 +174,8 @@ test('the unjournaled required POSTs carry no browser timer; journaled Send and 
 function phoneNode(id){
   const node={id:id||'',children:[],dataset:{},attributes:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',innerHTML:'',value:'',
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(){},prepend(){},insertBefore(){},replaceChildren(){},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
+     setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
+     setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},
     scrollIntoView(){},closest(){return null;},querySelector(){return null;},querySelectorAll(){return [];},getClientRects(){return [];},
     getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   return node;
@@ -205,37 +206,73 @@ function phone({cue=false}={}){
   vm.runInContext(SHARED,ctx);
   vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+REFINE_CORE+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const api=ctx.__phone;
+  const composer=ctx.opcComposer.get();
+  ctx.opcComposerView.mount({composer,box:'main',textarea:el('m-draft'),document:ctx.document});
   api.state.target={...row};api.state.selected=row.executionId;
-  return {api,el,server,timers,ctx,row};
+  return {api,el,server,timers,ctx,row,composer,
+    type:text=>composer.type(composer.state().shown.main,text),
+    pill:id=>composer.state().pills[id],
+    snapshot:()=>JSON.parse(storage.getItem('pane_composer_v1')).snapshot};
 }
 
-test('phone: a Send pressed in a gap waits with no cutoff, journals only after it, and posts exactly once',async()=>{
-  const p=phone();p.el('m-draft').value='hello';p.server.gap=500;
+async function acknowledgePhone(p,number){
+  await settle(()=>p.server.count('/api/claude/send')===number);
+  const calls=p.server.calls.filter(c=>c.url==='/api/claude/send'),id=calls[number-1].body.messageUuid;
+  p.server.receipts.get(id).acknowledged=true;
+}
+
+test('phone: a Send pressed in a gap keeps its saved core id, waits with no cutoff, and posts exactly once',async()=>{
+  const p=phone();p.type('hello');p.server.gap=500;
+  const id=p.composer.state().shown.main;
   const send=p.api.send();
   await settle(()=>p.server.gap<490);
   assert.match(p.el('m-status').textContent,/Waiting for the Claude host · nothing sent yet/);
   assert.equal(p.server.count('/api/claude/send'),0);
-  p.server.gap=0;await send;
+  const retained=p.pill(id).sendId;
+  assert.equal(p.snapshot().pills.find(row=>row.id===id).sendId,retained);
+  p.server.gap=0;await acknowledgePhone(p,1);await send;
   assert.equal(p.server.count('/api/claude/send'),1);
+  const body=p.server.calls.find(c=>c.url==='/api/claude/send').body;
+  assert.equal(body.messageUuid,retained);assert.equal(body.original,'hello');assert.equal(body.executionId,p.row.executionId);
+  assert.equal(p.pill(id),undefined);
 });
 
 test('phone: an expired preflight read is part of the wait',async()=>{
-  const p=phone();p.el('m-draft').value='hello';p.server.hang=true;
+  const p=phone();p.type('hello');p.server.hang=true;
   const send=p.api.send();
   await settle(()=>p.timers.some(x=>x.ms===12000));
+  assert.equal(p.server.count('/api/claude/send'),0);
   p.timers.find(x=>x.ms===12000).fn();
-  await send;
+  await acknowledgePhone(p,1);await send;
   assert.equal(p.server.count('/api/claude/send'),1);
 });
 
-test('phone: changing the text or the Manager during the wait cancels with nothing posted',async()=>{
-  for(const change of [p=>{p.el('m-draft').value='edited';},p=>{p.api.state.selectionRevision++;}]){
-    const p=phone();p.el('m-draft').value='hello';p.server.gap=1e6;
+// [ap:DR97VH]: later words and global selection cannot cancel or redirect a frozen pill.
+test('phone: later text or Manager changes leave the readiness wait on its captured pill and destination',async()=>{
+  for(const changeManager of [false,true]){
+    const p=phone();p.type('hello');p.server.gap=1e6;
+    const id=p.composer.state().shown.main;
     const send=p.api.send();
     await settle(()=>p.server.count('/api/claude/state')>3);
-    change(p);await send;
+    const retained=p.pill(id).sendId,fresh=p.composer.state().shown.main;
+    p.type('edited later words');
+    if(changeManager){
+      p.api.state.selectionRevision++;
+      p.api.state.selected='cc-22222222-2222-4222-8222-222222222222';
+      p.api.state.target={...p.row,executionId:p.api.state.selected,uuid:'22222222-2222-4222-8222-222222222222',targetRef:ref('N')};
+    }
+    const selected=p.api.state.selected;
     assert.equal(p.server.count('/api/claude/send'),0);
-    assert.match(p.el('m-status').textContent,/changed; message not sent, draft kept/);
+    assert.equal(p.pill(id).text,'hello');assert.equal(p.pill(id).sendId,retained);
+    assert.equal(p.pill(id).to.executionId,p.row.executionId);
+    p.server.gap=0;await acknowledgePhone(p,1);await send;
+    const body=p.server.calls.find(c=>c.url==='/api/claude/send').body;
+    assert.equal(body.original,'hello');assert.equal(body.submitted,'hello');
+    assert.equal(body.messageUuid,retained);assert.equal(body.executionId,p.row.executionId);
+    assert.equal(body.targetRef,p.row.targetRef);assert.equal(body.generation,p.row.generation);
+    assert.equal(p.pill(id),undefined);
+    assert.equal(p.pill(fresh).text,'edited later words');assert.equal(p.el('m-draft').value,'edited later words');
+    assert.equal(p.api.state.selected,selected);
   }
 });
 
@@ -291,25 +328,39 @@ test('desktop: a Send whose own answer is withheld stops as undelivered, in red,
   assert.equal(f.server.count('/api/claude/send'),1);
 });
 
-test('phone: after a host restart a withheld Send reads not delivered and an uncertain one may not have reached; red, off the box, held, never resent',async()=>{
-  const words={withheld:/^Not delivered: the host withheld it, so nothing reached the Manager; never resent\. Release held Send…, then send it again\.$/,
-    uncertain:/^May not have reached the Manager: the host cannot tell; never resent\. Check the conversation; if it is not there, Release held Send…, then send it again\.$/};
+// [ap:DR97VH]: the core retains failed words and ids, not a journal Release lock.
+// These are HTTP attempt counts. Semantic once-only delivery is proved separately
+// by composer-delivery and composer-phone's retained-id cases, not this fake server.
+test('phone: a withheld or uncertain Send keeps its words and id; only an explicit retry reuses that captured attempt',async()=>{
   for(const name of ['withheld','uncertain']){
-    const p=phone({cue:true}),buttons=[];p.el('m-release').append=b=>buttons.push(b);
-    p.el('m-draft').value='hello';await p.api.send();
-    assert.equal(p.el('m-draft').dataset.sendState,'sending',name+': accepted, on its way');
-    const [first]=p.server.receipts.keys();
+    const p=phone({cue:true});p.type('hello');
+    const id=p.composer.state().shown.main,send=p.api.send();
+    await settle(()=>p.server.count('/api/claude/send')===1);
+    assert.equal(p.pill(id).phase,'sending');
+    const first=p.pill(id).sendId;
     Object.assign(p.server.receipts.get(first),RESOLVED[name]);p.server.live={pending_message_uuids:[first]};
-    await p.api.pollReceipts();
-    assert.match(p.el('m-status').textContent,words[name]);
+    await send;await p.composer.settled();
+    const failed=p.pill(id),saved=p.snapshot().pills.find(row=>row.id===id);
+    assert.equal(failed.phase,'failed');assert.equal(failed.text,'hello');assert.equal(failed.sendId,first);
+    assert.equal(failed.to.executionId,p.row.executionId);assert.equal(failed.to.targetRef,p.row.targetRef);
+    assert.equal(saved.text,'hello');assert.equal(saved.sendId,first);
+    assert.match(p.el('m-status').textContent,/Send failed or uncertain/);
     assert.equal(p.el('m-status').dataset.error,'true',name+': the ⋯ turns red');assert.equal(p.el('m-status').dataset.toast,undefined);
-    assert.equal(p.el('m-draft').dataset.sendState,undefined,name+': nothing more is on its way, so the box stops showing it');
-    assert.equal(p.el('m-send').disabled,true,name+': the hold stays');
-    assert.match(buttons.at(-1).title,new RegExp('^Message '+first+' · '+(name==='withheld'?'Not delivered':'May not have reached')));
-    await p.api.releaseSend(first);
-    p.el('m-draft').value='hello again';await p.api.send();
+    assert.equal(p.server.count('/api/claude/send'),1,'failure starts no new attempt by itself');
+    p.type('hello again');
+    const fresh=p.composer.state().shown.main;
+    assert.notEqual(fresh,id);assert.equal(p.el('m-draft').value,'hello again');
+    p.composer.tapPill(id);
+    const retry=p.api.send();
+    await acknowledgePhone(p,2);await retry;
     const posts=p.server.calls.filter(c=>c.url==='/api/claude/send');
-    assert.equal(posts.length,2,name+': send it again goes once');assert.equal(posts[1].body.steer,true);
-    assert.equal(posts.filter(c=>c.body.messageUuid===first).length,1,name+': the first is never resent');
+    assert.equal(posts.length,2,'one initial HTTP attempt and one explicit retry');
+    assert.equal(posts[1].body.messageUuid,first);
+    for(const field of ['original','submitted','executionId','targetRef','generation'])assert.equal(posts[1].body[field],posts[0].body[field]);
+    assert.equal(posts[1].body.steer,true,'fresh readiness still supplies the existing busy-host steer rule');
+    assert.equal(p.pill(id),undefined);
+    assert.equal(p.pill(fresh).text,'hello again');
+    p.composer.tapPill(fresh);
+    assert.equal(p.el('m-draft').value,'hello again');
   }
 });
