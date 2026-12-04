@@ -481,13 +481,17 @@
     c.register(open.boxId, ports);
   }
   async function writeRequest(open, context) {
-    const settings = writerSettings(); let data = null, why = '';
+    const settings = writerSettings(), started = Date.now(), mode = context.job.mode, label = writerLabel(settings);
+    let data = null, why = '';
+    say(open, 'Claude is writing a ' + mode + ' note (' + label + ')… reading its conversation');
     try { data = await noteConversation(open, refineSettings(), context.signal); } catch (error) { if (context.signal.aborted) throw error; why = error.message; }
     if (context.signal.aborted) throw cancelled();
     const subject = open.context.session ? data?.history : data?.item;
     if (!subject?.trim()) throw new Error('Claude can’t write this note: ' + (open.context.session ? 'its conversation could not be read' : open.context.view ? 'its View renders could not be read' : 'the item this note is about could not be read') + (why ? ' (' + why + ')' : ''));
     const kind = open.context.session || open.context.view ? null : subjectKind(data);
     const request = writerRequest(open, data, context.text, { mode: context.job.mode, kind }); open.lastWrite = request;
+    const said = (kind === 'call' ? callSaid(data) : contextSaid(open, data)) + (context.text.trim() ? ' and your note’s text' : '');
+    say(open, 'Claude is writing a ' + mode + ' note (' + label + ') ' + said + ', ' + sizeSaid(utf8Size(request.system) + utf8Size(request.user)) + ' in all… it usually takes under a minute.');
     const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal: context.signal,
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
     const reply = await response.json().catch(() => null);
@@ -495,6 +499,7 @@
     let blocks = parseBlocks(reply.text);
     if (!blocks.length) throw new Error('Claude answered with no text');
     if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];
+    say(open, 'Claude wrote ' + blocks.length + ' ' + mode + ' block' + (blocks.length === 1 ? '' : 's') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + '). Check the ones to keep, then OK.');
     const through = composer().state().pills[context.pill]?.work.find(j => j.id === context.job.id)?.through;
     if (through) return writerNoteText(blocks, kind);
     if (current?.boxId !== open.boxId) throw cancelled();
@@ -591,6 +596,8 @@
     if (p?.note) say(open, c.status(p.id), true);
     else if (p?.work.length) say(open, c.status(p.id));
     open.local.textContent = c.storageError() ? 'not kept locally' : '';
+    open.takeBack.hidden = s.owner;
+    if (!open.microphone.title.includes('ElevenLabs')) open.microphone.title += ' · ElevenLabs Scribe';
     count(open);
     opcRefineCore.thinkingWarning(refineSettings().thinking, open.refine, open.after, open.ras, ...open.rasChoices);
     if (open.write) {
@@ -610,13 +617,13 @@
           announced.set(failed.id, failed.note); notify(open.name + ': ' + failed.note + ' Open the note to save it again.', { error: true });
         }
       } else if (current?.boxId === boxId) mark(open.key, '', null);
+      else if (statuses.get(open.key)?.status === 'pending') mark(open.key, '', null);
       const recent = s.recent.find(r => r.box === boxId);
       if (!pending && !failed && recent && announced.get(boxId) !== recent.id) {
         announced.set(boxId, recent.id); mark(open.key, 'done', recent.id);
         setTimeout(() => { if (statuses.get(open.key)?.token === recent.id) mark(open.key, '', null); }, DONE_MS);
       }
     }
-    paint();
   }
   function noteStatus(key) {
     const list = boxPills('note:' + key);
@@ -628,7 +635,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open any of the five note hosts over its core pill and original base. Keep the existing window context writer and Save callback on both devices; restore only the new snapshot, never old edit records. Save and RA&S close at admission while rows derive pending or failed status from the core. Reopened later words and windows survive an earlier acknowledgement.,
+  //   comment=Open any shared note host over its core pill and original base on both devices. Save and RA&S close at admission; rows derive pending or failed status from core work. Retained operations stay selectable after reopen and late acknowledgement leaves later words alone. Cancel discards changed edits into the one bin without a question; confirmed Delete uses empty Save with Undo. Only the new snapshot restores words, never old edit records.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null, base } = args;
@@ -657,7 +664,10 @@
     const shown = noteContext?.item ? messageView({ key: noteContext.item, ref: message?.ref, text: message?.text, excerpt: message?.excerpt, box }) : null;
     if (shown) { layer.dataset.message = 'true'; panel.dataset.message = 'small'; panel.append(shown.node); if (work !== panel) panel.append(work); }
     const status = el('div', 'opc-note-status'), local = el('small', 'opc-note-local'); status.setAttribute('role', 'status'); local.setAttribute('role', 'status');
-    const ownerStatus = el('p', 'opc-composer-owner'), takeBack = button('Take back', 'opc-composer-take-back');
+    const ownerStatus = el('p', 'opc-composer-owner'), takeBack = button('Take back', 'opc-composer-take-back', () => {
+      c.takeBack();
+      if (!current) open(args);
+    });
     const state = { key, boxId, noteText: saved, name: String(title) + (noteContext?.item && subtitle ? ' (' + subtitle + ')' : ''), context: noteContext, saver,
       afterSave: typeof afterSave === 'function' ? afterSave : null, box, layer, work, status, local, count: counter, shown, selection: null, opener: activeControl(), picker: null };
     let write = null, writeFull = null, writerChip = null, writerPanel = null;
@@ -712,7 +722,7 @@
     structureNode.append(structureText, structureCancel);
     tools.append(controls.node, refineButton, after, undo, restore); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
     const retained = retainedPills(c, boxId), entry = textEntry(box); work.append(retained.node, entry.node, structureNode, ownerStatus, takeBack, local, status, actions); layer.append(panel);
-    Object.assign(state, { retained, entry, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
+    Object.assign(state, { retained, entry, takeBack, microphone: controls.microphone, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); if (state.picker) state.cancelPicker?.(); else if (!rasMenu.hidden) menu(false); else close();
@@ -727,9 +737,10 @@
     state.onSelection = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     document.addEventListener('selectionchange', state.onSelection); window.addEventListener('keydown', state.onKey, true);
     current = state; descriptors.set(boxId, state); register(state);
-    state.mount = opcComposerView.mount({ composer: c, box: boxId, textarea: box, ...controls, undoButton: undo, restoreButton: restore, cancelSend: structureCancel, ownerStatus, takeBack,
+    state.mount = opcComposerView.mount({ composer: c, box: boxId, textarea: box, ...controls, undoButton: undo, restoreButton: restore, cancelSend: structureCancel, ownerStatus,
       status: structureText, resized: () => count(state), notice: (text, error) => say(state, text, error) });
-    if (!subscribed) { subscribed = true; c.subscribe(observe); } else paint();
+    if (!subscribed) { subscribed = true; c.subscribe(observe); }
+    state.unwatch = c.subscribe(paint);
     document.body.classList.add('opc-note-open'); document.body.append(layer);
     try { box.focus({ preventScroll: true }); box.setSelectionRange(box.value.length, box.value.length); } catch (_) {}
     box.scrollTop = box.scrollHeight; return true;
@@ -743,9 +754,14 @@
     const open = current; if (!open) return false;
     current = null;
     const through = boxPills(open.boxId).some(p => p.work.some(j => j.kind === 'write' && j.through));
-    if (through) open.acceptPicker?.(); else open.cancelPicker?.();
+    if (through) open.acceptPicker?.();
+    else {
+      open.cancelPicker?.();
+      const writing = boxPills(open.boxId).find(p => p.phase === 'waiting' && p.work.some(j => j.kind === 'write'));
+      if (writing) composer().cancelSend(writing.id);
+    }
     if (closeBox !== false) composer().closeBox(open.boxId);
-    open.mount?.destroy(); open.shown?.abort(); open.entry.abort(); open.box.value = '';
+    open.unwatch?.(); open.mount?.destroy(); open.shown?.abort(); open.entry.abort(); open.box.value = '';
     window.removeEventListener('keydown', open.onKey, true); document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
     if (!document.querySelector('.opc-note-editor')) document.body.classList.remove('opc-note-open');

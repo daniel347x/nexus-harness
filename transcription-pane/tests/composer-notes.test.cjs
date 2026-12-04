@@ -183,14 +183,21 @@ test('the ordinary note writer waits for checked blocks in the core slot and pub
 });
 
 test('Full then Save closes at admission, keeps every writer block and acknowledges only the existing note saver', async () => {
-  let complete;
+  let complete, acknowledge;
   const blocks = ['**Topic summary:**\nFirst.', '**Topic summary:**\nSecond.'];
-  const f = page({ writerText: blocks.join('\n<<<NOTE-BLOCK>>>\n'), beforeWriter: () => new Promise(resolve => { complete = resolve; }) }), n = note(f);
+  const saved = [], f = page({ writerText: blocks.join('\n<<<NOTE-BLOCK>>>\n'), beforeWriter: () => new Promise(resolve => { complete = resolve; }) });
+  const n = note(f, { save: (text, capture) => {
+    saved.push({ text, capture }); return new Promise(resolve => { acknowledge = resolve; });
+  } });
   input(f, 'Writer source.'); const id = pill(n.c).id;
   f.q('.opc-note-ras-write-full').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
-  await settle(); assert.equal(n.saved.length, 0); assert.equal(f.ctx.opcNoteEditor.status(key), 'pending');
-  complete(); await n.c.settled();
-  assert.equal(f.ctx.opcNoteEditor.noteParts.envelope(n.saved[0]).body, blocks.join('\n\n---\n\n'));
+  await settle(); assert.equal(saved.length, 0); assert.equal(f.ctx.opcNoteEditor.status(key), 'pending');
+  complete(); await settle();
+  assert.equal(saved[0].capture.base, 'Original saved base.');
+  assert.equal(snapshotPill(f, id).undo, 'Writer source.');
+  assert.equal(f.ctx.opcNoteEditor.noteParts.envelope(saved[0].text).body, blocks.join('\n\n---\n\n'));
+  assert.equal(n.after.length, 0);
+  acknowledge(true); await n.c.settled();
   assert.equal(n.c.state().pills[id], undefined);
   assert.equal(n.after.length, 1); assert.equal(f.state.sends.length, 0);
 });
@@ -368,3 +375,46 @@ for (const sheet of [false, true]) for (const received of [false, true]) {
     next.q('.opc-note-save').click(); await m.c.settled(); assert.equal(m.c.state().pills[id], undefined);
   });
 }
+
+test('confirmed Delete saves empty only after one question, retains pre-delete words in Undo on failure, and retries the id after reload', async () => {
+  const storage = new Map(), calls = [], f = page({ storage }); let questions = 0;
+  f.ctx.confirm = () => { questions++; return true; };
+  const n = note(f, { save: async (text, capture) => { calls.push(capture); throw new Error('delete not confirmed'); } });
+  input(f, 'Edits before Delete.'); const id = pill(n.c).id;
+  f.q('.opc-note-delete').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  await n.c.settled();
+  assert.equal(questions, 1); assert.equal(calls[0].text, ''); assert.equal(calls[0].base, 'Original saved base.');
+  assert.equal(snapshotPill(f, id).text, ''); assert.equal(snapshotPill(f, id).undo, 'Edits before Delete.');
+  await n.c.destroy();
+  const next = page({ storage }), m = note(next, { save: async (text, capture) => { calls.push(capture); return true; } });
+  assert.equal(pill(m.c).undo, 'Edits before Delete.');
+  next.q('.opc-note-save').click(); await m.c.settled();
+  assert.equal(calls[1].text, ''); assert.equal(calls[1].operationId, calls[0].operationId);
+  assert.equal(calls[1].retry, true); assert.equal(m.c.state().pills[id], undefined);
+});
+
+test('declining Delete leaves note edits and id unchanged, and Undo of a failed Delete restores the exact words with a fresh identity', async () => {
+  const f = page(), n = note(f, { save: async () => false });
+  input(f, 'Words before empty Delete.'); const id = pill(n.c).id;
+  f.ctx.confirm = () => false; f.q('.opc-note-delete').click();
+  assert.equal(f.ctx.opcNoteEditor.isOpen(), true); assert.equal(pill(n.c).text, 'Words before empty Delete.');
+  assert.equal(pill(n.c).sendId, null);
+  f.ctx.confirm = () => true; f.q('.opc-note-delete').click(); await n.c.settled();
+  const deletedId = n.c.state().pills[id].sendId;
+  note(f, { save: async () => false }); f.q('.opc-note-undo').click();
+  assert.equal(f.q('textarea').value, 'Words before empty Delete.'); assert.equal(pill(n.c).sendId, null);
+  f.q('.opc-note-save').click(); await n.c.settled();
+  assert.notEqual(n.c.state().pills[id].sendId, deletedId);
+});
+
+test('Close during a note recording cuts and cleans into the real core pill with no Save or background structure', async () => {
+  const f = page({ refineText: passage }), n = note(f);
+  input(f, 'Typed prefix.'); const id = pill(n.c).id;
+  f.replyDictation('Words spoken before Close.'); n.c.record(); await n.c.settled(); f.talk();
+  f.ctx.opcNoteEditor.close(); await n.c.settled();
+  assert.equal(f.ctx.opcNoteEditor.text(), null);
+  assert.equal(n.c.state().pills[id].text, 'Typed prefix.\n\nWords spoken before Close.');
+  assert.equal(snapshotPill(f, id).text, n.c.state().pills[id].text);
+  assert.equal(f.bodies('structure').length, 0); assert.equal(n.saved.length, 0);
+  note(f); assert.equal(f.q('textarea').value, 'Typed prefix.\n\nWords spoken before Close.');
+});

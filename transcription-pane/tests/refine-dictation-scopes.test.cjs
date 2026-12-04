@@ -79,7 +79,7 @@ test('note: a dictated chunk appends and refines as exactly its region with the 
   assert.match(refine[0].text, /⟦dictation⟧/);
   assert.equal(f.state.saved.length, 0, 'a dictated chunk never saves');
 
-  await f.tap('.opc-dictation-chunk');           // paused: plain Finish (the note flow has no Send)
+  await finishOnly(f);                          // shared paused action Saves; the menu's Finish does not
   await settle();
   assert.equal(box.value, 'Existing note words.\n\n## The dictated part\n\n' + UNMARKED, 'the final structure pass landed');
   assert.equal(f.bodies('structure').length, 1, 'one final structure request');
@@ -91,7 +91,7 @@ test('note: an ordinary typed region Refine carries no Scribe doubt block', asyn
   const box = openNote(f, { text: 'Existing note words.' });
   f.replyDictation(CHUNK, DOUBT);
   await dictatePause(f); await settle();
-  await f.tap('.opc-dictation-chunk'); await settle();      // finish the recording: idle again
+  await finishOnly(f); await settle();                    // finish without saving: idle again
   const from = box.value.indexOf('Existing note words.');
   box.setSelectionRange(from, from + 'Existing note words.'.length); f.document.activeElement = box;
   f.q('.opc-note-refine').click(); await settle();
@@ -101,27 +101,28 @@ test('note: an ordinary typed region Refine carries no Scribe doubt block', asyn
   assert.doesNotMatch(typed.text, /[⟦⟧]/);
 });
 
-// KNOWN PRODUCTION FAILURE (reported to the lead, not weakened): note-editor.js close() clears the live edit record when the
-// note's text still equals its base, even with a recording open. The queued chunk's writeDraft then calls
-// edit-records transition() on the cleared id, which returns null and keepText throws "reading 'outcome'": the chunk is left
-// appended but unrefined and unpersisted. A note whose text differs from its base at close (typed first) keeps its chunk.
-test('note: Close lets the queued chunk land and refine in the detached editor, and reopening shows the draft; nothing is saved', async () => {
+// Close cuts and cleans in the same core pill. The detached DOM is not a words
+// owner; only explicit Finish, proved above, runs the final structure pass.
+test('note: Close lets the queued chunk land and refine in the core pill, and reopening shows the draft; nothing is saved', async () => {
   const f = page({ refineText: CLEAN, structureOps: HEADING });
   const box = openNote(f, { key: 'item:claude:sess1@m1', text: 'Existing note words.' });
+  const c = f.ctx.opcComposer.get(), id = c.state().shown['note:item:claude:sess1@m1'];
   f.replyDictation(CHUNK, DOUBT);
   await f.tap('.opc-dictation-mic'); f.talk();
   f.ctx.opcNoteEditor.close();                    // ✕ while recording: its last chunk is cut and kept
   await settle(120); await f.advance(500); await settle(120);
   assert.equal(f.ctx.opcNoteEditor.text(), null, 'the presentation is closed');
-  assert.match(box.value, /The cleaned dictation words are here\./,
+  const kept = c.state().pills[id], snapshot = JSON.parse(f.ctx.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p => p.id === id);
+  assert.match(kept.text, /The cleaned dictation words are here\./,
     'the queued chunk still appended and refined into the owned note: ' + JSON.stringify(f.state.notices.slice(-2)));
-  assert.doesNotMatch(box.value, /[⟦⟧]/);
-  assert.match(box.value, /## The dictated part/, 'its final structure pass still landed while detached');
+  assert.doesNotMatch(kept.text, /[⟦⟧]/);
+  assert.equal(snapshot.text, kept.text, 'the actual core words survive reload');
+  assert.equal(f.bodies('structure').length, 0, 'Close starts no background structure pass');
   assert.equal(f.state.saved.length, 0, 'closing is not a Save');
 
   const again = openNote(f, { key: 'item:claude:sess1@m1', text: '' });
   assert.match(again.value, /The cleaned dictation words are here\./, 'reopening recovers the refined draft');
-  assert.match(again.value, /## The dictated part/);
+  assert.equal(again.value, snapshot.text);
 });
 
 test('reply: a dictated chunk lands in its pill with the doubt block, plain Finish structures without sending, and a typed Refine has no doubt', async () => {

@@ -103,6 +103,8 @@
     const c = composer(), s = c.state(), v = view, p = shown(v.boxId);
     if (!s.stack.includes(v.boxId)) { close(false); return; }
     v.retained.paint(s);
+    v.takeBack.hidden = s.owner;
+    if (!v.microphone.title.includes('ElevenLabs')) v.microphone.title += ' · ElevenLabs Scribe';
     v.refine.textContent = ['refine', 'chunk'].includes(p?.work[0]?.kind) ? 'Cancel Refine' : 'Refine';
     v.undo.hidden = p?.undo == null;
     if (p?.note) { v.status.textContent = c.status(p.id); v.status.dataset.error = String(!!p.note); }
@@ -181,7 +183,10 @@
       if (p) c.cancelSend(p.id);
     });
     const closeButton = button('Close', 'boom-question-close', () => close());
-    const ownerStatus = el('p', 'opc-composer-owner'), takeBack = button('Take back', 'opc-composer-take-back');
+    const ownerStatus = el('p', 'opc-composer-owner'), takeBack = button('Take back', 'opc-composer-take-back', () => {
+      c.takeBack();
+      if (!view) open({ handle, title, submit, sheet, cast });
+    });
     top.append(el('h2', 'opc-note-title', 'Ask a new question'), closeButton);
     const actions = el('div', 'opc-note-actions'), controls = opcComposerView.controls(document, { finishSend: true, finishLabel: 'Answer question' });
     actions.append(controls.node, refineButton, after, undo, sendButton);
@@ -195,9 +200,9 @@
         event.preventDefault(); event.stopImmediatePropagation(); send(r);
       } else if (engine().refineKey(event)) { event.preventDefault(); event.stopImmediatePropagation(); refine(r); }
     };
-    view = { ...r, retained, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey,
+    view = { ...r, retained, takeBack, microphone: controls.microphone, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey,
       opener: document.activeElement, answerSelect: castUI.answerSelect, gatherSelect: castUI.gatherSelect };
-    view.mount = opcComposerView.mount({ composer: c, box: r.boxId, textarea: box, ...controls, cancelSend, ownerStatus, takeBack,
+    view.mount = opcComposerView.mount({ composer: c, box: r.boxId, textarea: box, ...controls, cancelSend, ownerStatus,
       notice: (text, error) => say(r, text, error) });
     view.unwatch = c.subscribe(paint);
     window.addEventListener('keydown', onKey, true);
