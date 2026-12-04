@@ -179,15 +179,20 @@ async function parityDesktop(events){
 }
 async function parityPhone(events){
   const elements=new Map(),store=new Map([['refine_anthropic_api_key','offline-not-a-key']]);
-  const el=id=>{ if(!elements.has(id)) elements.set(id,{value:'',dataset:{},style:{},textContent:'',hidden:false,
-    selectionStart:0,selectionEnd:0,classList:{add(){},remove(){}},setAttribute(name,value){this[name]=String(value);},toggleAttribute(name,force){const on=force===undefined?this[name]==null:!!force;if(on)this[name]='';else delete this[name];return on;},
-    setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},querySelector(){return null;},
-    replaceChildren(){},append(){},addEventListener(){},removeEventListener(){}}); return elements.get(id); };
+  // One inert node, the shape the sibling phone fixtures use; the real box view owns what it shows.
+  const node=(id='')=>({id,children:[],dataset:{},attributes:{},style:{setProperty(){},removeProperty(){}},hidden:false,
+    textContent:'',value:'',readOnly:false,selectionStart:0,selectionEnd:0,scrollTop:0,scrollHeight:100,
+    classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(){},prepend(){},insertBefore(){},replaceChildren(){},remove(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},
+    setSelectionRange(a,b){this.selectionStart=a;this.selectionEnd=b;},scrollIntoView(){},closest(){return null;},
+    querySelector(){return null;},querySelectorAll(){return[];},getClientRects(){return[];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}});
+  const el=id=>{ if(!elements.has(id)) elements.set(id,node(id)); return elements.get(id); };
   const t={source:'host',role:'Manager',scope:'main',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),backend:'claude'};
   const context=parityContext();
-  const ctx={TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
-    document:{getElementById:el,addEventListener(){},removeEventListener(){},hidden:false},navigator:{},window:{matchMedia:()=>({matches:true})},
-    localStorage:{getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value)},
+  const ctx={console,URL,TextEncoder,TextDecoder,AbortController,DOMException,URLSearchParams,crypto:require('node:crypto').webcrypto,
+    document:{getElementById:el,createElement:()=>node(),createTextNode:text=>({textContent:String(text)}),addEventListener(){},removeEventListener(){},
+      querySelector(){return null;},querySelectorAll(){return[];},hidden:false,body:node('body')},navigator:{},window:{matchMedia:()=>({matches:true})},
+    localStorage:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value),removeItem:key=>store.delete(key)},
     setTimeout:()=>1,clearTimeout(){},setInterval(){throw new Error('phone provider has no deadline');},
     fetch:async url=>{
       url=String(url);
@@ -205,10 +210,21 @@ async function parityPhone(events){
   vm.createContext(ctx);
   const read=name=>fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+read('context-service.js')+'\n'+__u23Selection+'\n'+read('structure-pass.js')+'\n'+read('dictation.js')+'\n'+read('composer-core.js')+'\n'+read('composer.js')+'\n'+read('composer-view.js')+'\n'+read('phone-composer.js')+'\n'+read('composer-delivery.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'')+'\nthis.phone=phoneManager;',ctx);
+  // Words enter through the real public composer; the real phone view keeps the box a view of the one pill.
+  const composer=ctx.opcComposer.get();
+  ctx.opcComposerView.mount({composer,box:'main',textarea:el('m-draft'),document:ctx.document});
+  const id=composer.state().shown.main;
   ctx.phone.state.target=t;ctx.phone.state.selected=t.executionId;
-  el('m-draft').value='raw words';
-  const outcome=await ctx.phone.refine();
-  return {outcome,words:el('m-draft').value,original:el('m-original').value,stored:store.get('pane_m_v1:original')};
+  composer.type(id,'raw words');
+  // The phone's Refine is its core job now: completion is the composer's, not the call's return value.
+  await ctx.phone.refine();
+  await composer.settled();
+  const pill=composer.state().pills[id];
+  const snapshot=JSON.parse(store.get('pane_composer_v1')||'{"snapshot":{"pills":[]}}').snapshot;
+  const saved=(snapshot.pills||[]).find(p=>p.id===id);
+  // The core's Undo exists only after a Refine that applied its result; a refusal keeps the words with no Undo.
+  const outcome=pill&&pill.undo==='raw words'&&pill.text==='clean'?'applied':'failed';
+  return {outcome,words:el('m-draft').value,original:pill?.undo||pill?.text,stored:saved?.text};
 }
 test('U11: the same pinned envelopes decide the same way on the desktop and the phone',async()=>{
   const modes={

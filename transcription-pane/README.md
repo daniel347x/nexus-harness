@@ -1914,23 +1914,25 @@ cannot retire it, replace its progress or clear the released words. A proven loc
 failure before the execute transport is invoked is instead recorded as **not sent**, with its reason;
 the draft/original stay and no unresolved hold returns on reload. Preparation's `/intent` request is
 not a Send. Exact native evidence can clear only the
-unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
-its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
-older work monotonically. Another target's receipt cannot clear or hold the current draft.
+unchanged same target/draft and persisted original on the deferred desktop path. Its reload keeps its draft;
+edits, retargets and away-and-back changes invalidate older work monotonically. Another target's receipt
+cannot clear or hold the current draft. The phone core instead retains each failed pill's id and captured
+destination; explicit retry uses that id, and only its adapter acknowledgement removes that pill.
 
-**Browser storage:** a Send keeps its complete text and exact draft witness; it is never cropped to fit.
-Finished history now has a **512 KiB / 50 whole-record budget per journal family**, rather than 50
-arbitrarily large phone Sends or unbounded OpenCode history. The desktop's native journal keeps one
+**Deferred desktop browser storage:** a Send keeps its complete text and exact draft witness; it is never cropped to fit.
+Finished history has a **512 KiB / 50 whole-record budget per journal family**. The desktop's native journal keeps one
 slot per execution/generation, not one per Send, and applies the same finished-history budget.
 Pending, uncertain and accepted operations, unreadable records, and ACKs still needing draft handling
 are never collected. On a quota error, the owning page frees finished journals oldest first and retries
 the exact write once; drafts, Last original and note recovery are untouched. If it still fails, Send
 does not POST and Status messages keeps the copy-your-draft guidance plus sizes by storage kind
 (UTF-16 key + value estimates, not message text). No new Send limit or confirmation is added.
-Reload `/m`, then tap Send; desktop browser assets also activate on reload, with no server restart.
-Legacy Claude keys, originals and unresolved receipts remain; no site-storage clear is a recovery step.
-PC and phone drafts remain independent. OpenCode browser slots are `pane_manager_v1:opencode:*` on desktop and
-`pane_m_v1:manager:opencode:*` on phone; the pane's private durable journal is
+Browser assets activate on reload, with no server restart. The phone core uses only `pane_composer_v1`
+for its words and Undo, leaves old storage untouched, and never collects finished phone journals.
+Snapshot failure stays visible without blocking typing or Send; if a delivered id was not saved, reload
+can restore old words without it and a later explicit Send can duplicate them. No site-storage clear is a recovery step.
+The deferred desktop's OpenCode browser slots are `pane_manager_v1:opencode:*`; retired phone slots
+`pane_m_v1:manager:opencode:*` are neither imported nor rewritten. The pane's private durable journal is
 `~/.local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3`.
 
 **Refine** and **What Refine sends** use the selected OpenCode Manager's genuine main user/assistant
@@ -6568,8 +6570,9 @@ The historical `u07-exact` fixtures explicitly seed the pre-retention writer to 
 settlement and foreign-tab cases meaningful. The retained pressure fixtures still carry superseded phone
 index/mirror assumptions; their reconciliation is tracked in [ap:M3HAJR], not claimed as new-core acceptance.
 
-Send-storage checks: `node --test transcription-pane/tests/browser-storage.test.cjs` covers size-only
-diagnostics, byte budgets, one quota retry, desktop reference-index races and both OpenCode prefixes.
+Send-storage checks: `node --test transcription-pane/tests/browser-storage.test.cjs` covers the shared
+journal helper's size-only diagnostics, byte budgets, one quota retry, desktop reference-index races
+and retained legacy OpenCode prefixes; it is not phone-core storage acceptance.
 The browser runner's `--suite phone-storage` proves the actual phone core keeps the complete long body,
 captures its destination, saves its id before the adapter when storage works, and removes only the
 acknowledged pill. Old keys stay untouched; no finished Send history or collector is created.

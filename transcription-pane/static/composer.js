@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One page's composer shell: makes nonblocking snapshot writes before effects owns the one tab token and runs the recorder and surface adapters. Job signals implement Refine Cancel in the core's existing slot; recorder readiness repaints only after hardware opens. Lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
+  //   comment=One page's composer shell: makes nonblocking snapshot writes before effects owns the one tab token and runs the recorder and surface adapters. Its read-only storageError reports the existing save failure for presentation and never gates words or work. Job signals implement Refine Cancel in the core's existing slot; recorder readiness repaints only after hardware opens. Lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -250,6 +250,7 @@
       },
       status: pill => core.status(state, pill),
       recorderLine: () => core.recorderLine(state),
+      storageError: () => lastStorageError,
       diagnostics: () => copy(log),
       traceHeader,
       async settled() { while (pending.size) await Promise.all([...pending]); },
