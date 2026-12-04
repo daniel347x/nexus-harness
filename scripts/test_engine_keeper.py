@@ -72,6 +72,32 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     assert Keeper(s.store, s, boot_at=None, world={"meta": {"feeds": memory_feeds()}}).number == 3   # counts on
 
 
+def test_the_capture_context_names_the_pass_its_step_and_its_workflowy_deadline_mid_pass(monkeypatch):
+    """What a capture of a hung keeper reads of the keeper itself ([ap:16HJLP]; engine.capture's Python view): the pass,
+    the step it is in and that pass's Workflowy deadline as it stands, read without a lock (a capture may interrupt a
+    pass holding one), and no step or deadline between passes."""
+    from engine.meta import Meta
+    from workflowy_invocation import current_pass_deadline
+    s, _ = wired()
+    k = keeper(s)
+    seen: dict = {}
+    real = Meta.step
+
+    def meta_step(self, now=None):
+        current_pass_deadline().expire("node read")          # a call of this pass missed its answer
+        seen["mid"] = k.capture_context()
+        return real(self, now)
+    monkeypatch.setattr(Meta, "step", meta_step)
+    k.run_pass(T0)
+    mid = seen["mid"]
+    assert (mid["pass"], mid["step"], mid["pass_started_at"]) == (1, "meta", T0)
+    assert mid["workflowy"]["per_call"] == 25.0 and mid["workflowy"]["total"] == 60.0
+    assert mid["workflowy"]["first_miss"] == "no answer to node read within 25 s" and mid["workflowy"]["misses"] == 1
+    assert mid["workflowy"]["waiting_calls"] == 0 and 0 <= mid["workflowy"]["spent"] < 1
+    after = k.capture_context()
+    assert (after["pass"], after["step"], after["workflowy"]) == (1, None, None)
+
+
 def test_a_keeper_silent_five_minutes_makes_every_role_unknown_and_programs_reach_the_primary():
     s, _ = wired()
     s.hand_over("inbox", to=A, now=T0)
