@@ -282,7 +282,9 @@ def test_pending_and_job_failure_expose_content_free_progress_without_controllin
     store.start()
     try:
         wait_for(lambda: bool(store.health.get("job_failure")))
-        wait_for(lambda: store.jobs.empty())
+        # Idle means nothing queued AND nothing in flight: the queue empties when the worker takes its last job, but
+        # that job is counted consumed only when it completes (ObservationQueue accounts the executing job).
+        wait_for(lambda: (lambda p: p["queued_jobs"] == 0 and p["in_flight"] is None)(store.jobs.snapshot()))
         status = store.snapshot()
         failure = status["observation"]["job_failure"]
         assert failure["exception_type"] == "ValueError" and failure["location"] == "_consume.request" and failure["count"] == 1
