@@ -1970,15 +1970,17 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
   session stamped `ANALYST.wallclock`.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
-- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (the installed unit passes `--no-fleet`: the once-over stays off until it can start on the ladder's room check). A running program with a live Conductor,
+- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
   notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
   nothing while the tripwire's halt stands.
 - `fleet [--dry-run]`: the once-over across programs, started by the sweep every six hours while two or more programs are
-  active: one fresh Opus 5.5 xhigh seat through the Desk's launcher (`memory.seats.start_seat`, kind `fleet-optimizer`,
-  doctrine `agents/memory/fleet-optimizer.md`), its run folder `…/optimizer/fleet/FO-‹stamp›/` (`run.json`,
-  `brief.md`, its `report.md`). It tells the inbox only when something is worth acting on.
+  active: one fresh frontier seat chosen by room on the `wallclock_optimizers` ladder (as a program's pass is; it
+  waits when no rung is open), started through `oc_seat.sh quick --row ANALYST.wallclock` with no program. Its socket
+  (its doctrine `agents/memory/fleet-optimizer.md`, then its brief) goes in the current primary Manager Session Dock;
+  its run folder is `…/optimizer/fleet/FO-‹stamp›/` (`run.json`, `brief.md`, its `report.md`). It tells the inbox only
+  when something is worth acting on.
 - `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
   enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
   engine's minute check watches it (`oc_engine.JOBS`), quiet while it is not installed.
