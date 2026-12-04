@@ -220,9 +220,9 @@ def test_launch_pins_executable_user_data_and_profile_with_one_url(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------- the workspace seam
-# The seam's interim content is the broker's existing rule (every registered page counts) until the View pane program's
-# canonical definition ([ap:CFTJBQ]) replaces it; only the first case below pins that interim rule. The attempt's cases
-# pass a stand-in definition (a page at workspace://… counts, nothing else), so they hold whatever definition lands.
+# The seam keeps the broker's existing rule (every registered page counts). The first case below pins its documented,
+# accepted limitation; the attempt's cases pass a stand-in definition (a page at workspace://… counts, nothing else),
+# so they hold for any real-tab rule that replaces the seam.
 
 STRAYS = ["https://workflowy.com/", "https://blog.workflowy.com/", "https://workflowy.com/",
           "https://status.workflowy.com/", "https://status.workflowy.com/"]     # the broker's roster on 2026-12-04
@@ -242,10 +242,16 @@ def roster(*urls, connection="chrome-personal"):
                           for i, url in enumerate(urls)]}
 
 
-def test_the_interim_seam_is_the_brokers_existing_rule_every_registered_page_counts():
+def test_dans_accepted_limitation_stray_pages_count_and_suppress_the_replacement_only_no_page_opens_one(attempt):
+    """Decision [ap:BQXKNA]: the seam is the broker's rule. Only stray pages registered: they count, so the absence of
+    a workspace tab is not seen and nothing opens. No page at all: one replacement, at the plain home page."""
     assert tab.workspace_endpoints(roster(*STRAYS)) == roster(*STRAYS)["endpoints"] and tab.has_tabs(roster(*STRAYS))
+    assert asyncio.run(tab.replace_tab(Broker(roster(*STRAYS)), present=tab.workspace_endpoints,
+                                       url=tab.replacement_url())) == {"outcome": "present"} and attempt == []
     assert tab.workspace_endpoints(roster()) == [] and not tab.has_tabs(roster())
-    assert tab.replacement_url() == tab.replacement_url("https://workflowy.com/#/x") == tab.WORKFLOWY_URL
+    done = asyncio.run(tab.replace_tab(Broker(roster(), roster()), present=tab.workspace_endpoints,
+                                       url=tab.replacement_url("https://workflowy.com/#/x")))
+    assert done["outcome"] == "opened" and attempt == [("Default", tab.WORKFLOWY_URL)]
 
 
 # ---------------------------------------------------------------------------------------------- the engine's attempt

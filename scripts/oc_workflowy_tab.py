@@ -7,8 +7,8 @@ in the unique enabled NEXUS, non-work profile only while the broker has no tabs.
 
 The engine check (oc_engine) makes the same one attempt (replace_tab) when Dan's
 workspace tab is gone. What counts as that tab, and what a replacement opens, is
-the workspace seam below. Its interim content is the broker's existing rule, until
-the View pane program's canonical definition replaces it.
+the workspace seam below: the broker's existing rule, so every registered page
+counts, stray pages included (Dan's accepted limitation).
 """
 from __future__ import annotations
 
@@ -177,20 +177,22 @@ def has_tabs(status: dict) -> bool:
 
 # ---------------------------------------------------------------------------------------------- the workspace seam
 # Which registered pages count as Dan's Workflowy workspace tab, and what a replacement opens: answered here and only
-# here, so the View pane program's canonical definition ([ap:CFTJBQ]) replaces this seam alone. Until it lands the
-# seam keeps the broker's existing rule, as has_tabs does: every registered page counts (Conductor -017's ruling on
-# [ap:HBVQ8P], amendment [ap:MMT87K]). So stray pages still hide an absence, and a replacement opens the plain home
-# page. No URL, title, DOM, process or freshness test is made here.
+# here. It keeps the broker's existing rule, as has_tabs does: every registered page counts, and a replacement opens
+# the plain home page. KNOWN, ACCEPTED LIMITATION (Dan, Manager-Session-359, decision [ap:BQXKNA]): while only stray
+# pages (workflowy.com's home page, blog, status) are registered they count, so they hide a missing workspace tab and
+# no replacement opens; the engine acts only when the broker lists no page at all. A real-tab rule belongs to the
+# extension's own program; when one lands it replaces this seam alone. No URL, title, DOM, process or freshness test
+# is made here.
 
 
 # @beacon[
 #   id=oc-workflowy-tab@workspace_endpoints,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=THE workspace seam: which broker endpoints count as Dan's Workflowy workspace tab, with replacement_url (what a replacement opens) beside it. The engine check asks only here. Interim content is the broker's existing rule (every registered endpoint counts, as has_tabs; replacement at the plain home page) until the View pane program's canonical definition ([ap:CFTJBQ]) replaces it.,
+#   comment=THE workspace seam: which broker endpoints count as Dan's Workflowy workspace tab, with replacement_url (what a replacement opens) beside it. The engine check asks only here. It keeps the broker's existing rule (every registered endpoint counts, as has_tabs; replacement at the plain home page). Dan's accepted limitation ([ap:BQXKNA]): stray pages alone count, hide a missing workspace tab and suppress the replacement; a real-tab rule from the extension's program would replace this seam alone.,
 # ]
 def workspace_endpoints(status: dict) -> list[dict]:
-    """The broker endpoints that count as Dan's workspace tab, in roster order (the seam): interim, every one."""
+    """The broker endpoints that count as Dan's workspace tab, in roster order (the seam): every one, strays included."""
     return [e for e in status["endpoints"] if isinstance(e, dict)]
 
 
