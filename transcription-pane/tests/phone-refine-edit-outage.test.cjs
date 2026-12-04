@@ -1,9 +1,8 @@
 'use strict';
-// U11 Leg 3 · L1. The judge's ready cases (U11-audit1-174), now in the tree.
-// With drafts active, a draft edited while its phone Refine runs, and the checkpoint-2 pin read then
-// failing with an outage (HTTP 502), the finished result is still parked in that draft's menu (Use Refine result).
-// Control: the same edit with a healthy pin read.
-// Runs the actual drafts.js + refine-defaults.js + refine-core.js + m.js of the tree it sits in, inert provider.
+// The original U11 edited-word and checkpoint-2 outage controls, through the actual
+// phone ports and core. Parked results are an accepted DROP: the edited words stay
+// in the pill and its one snapshot, with no second sendable copy of the answer.
+// The healthy control and the 502 case both retain their exact word-retention truth.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
@@ -66,12 +65,12 @@ function fixture(eventsMode) {
     __u23Selection + '\n' +
     read('structure-pass.js') + '\n' + read('dictation.js') + '\n' + read('composer-core.js') + '\n' + read('composer.js') + '\n' + read('composer-view.js') + '\n' + read('phone-composer.js') + '\n' + read('composer-delivery.js') + '\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
-  const drafts = ctx.phone.drafts();
-  assert.ok(drafts, 'drafts store present');
-  drafts.load('raw words');
-  el('m-draft').value = 'raw words';
+  const composer = ctx.opcComposer.get();
+  ctx.opcComposerView.mount({composer, box:'main', textarea:el('m-draft'), document:ctx.document});
+  const id = composer.state().shown.main;
+  composer.type(id, 'raw words');
   ctx.phone.state.target = target; ctx.phone.state.selected = target.executionId;
-  return { ctx, el, drafts, urls, release: () => { const go = release; release = null; go(); } };
+  return { ctx, el, composer, id, ls, urls, release: () => { const go = release; release = null; go(); } };
 }
 
 async function untilProvider(f) {
@@ -82,35 +81,35 @@ async function untilProvider(f) {
 async function editedRun(mode) {
   let eventsMode = 'match';
   const f = fixture(() => eventsMode);
-  const id = f.drafts.activeId();
-  const pending = f.ctx.phone.refine();
+  const id = f.id;
+  await f.ctx.phone.refine();
   await untilProvider(f);
   // Dan keeps dictating into the same draft while the provider works (what changedDraft does on input).
-  f.el('m-draft').value = 'raw words and more';
-  f.drafts.setText(id, 'raw words and more');
+  f.composer.type(id, 'raw words and more');
   eventsMode = mode;
   f.release();
-  const outcome = await pending;
-  const d = f.drafts.get(id);
-  return { outcome, text: d.text, alt: d.alt, mark: d.mark, note: d.note, box: f.el('m-draft').value,
+  await f.composer.settled();
+  const d = f.composer.state().pills[id], saved = JSON.parse(f.ls.getItem('pane_composer_v1')).snapshot.pills.find(p => p.id === id);
+  return { text: d.text, alt: d.alt, note: d.note, saved, box: f.el('m-draft').value,
     status: f.el('m-status').textContent, eventsReads: f.urls.filter(u => u.startsWith('/api/claude/events?')).length };
 }
 
-test('U11 judge · edited draft, healthy checkpoint-2 pin read: result parked in the draft menu (control)', async () => {
+test('edited phone pill, healthy checkpoint-2 pin read: words kept and stale result dropped (control)', async () => {
   const r = await editedRun('match');
   console.log('# control', JSON.stringify(r));
   assert.equal(r.text, 'raw words and more');
   assert.equal(r.box, 'raw words and more');
-  assert.equal(r.outcome, 'discarded');
-  assert.equal(r.alt?.kind, 'refined');
-  assert.equal(r.alt?.text, 'clean');
+  assert.equal(r.saved.text, 'raw words and more');
+  assert.equal(r.alt, undefined, 'no parked words owner');
+  assert.match(r.note, /dropped|did not apply/i);
 });
 
-test('U11 judge · edited draft, checkpoint-2 pin read outage (502): is the finished result still parked?', async () => {
+test('edited phone pill, checkpoint-2 pin read outage (502): words kept in the one snapshot', async () => {
   const r = await editedRun('outage');
   console.log('# outage', JSON.stringify(r));
   assert.equal(r.text, 'raw words and more', 'the edited words are kept');
   assert.equal(r.box, 'raw words and more', 'the box keeps the edited words');
-  assert.equal(r.alt?.kind, 'refined', 'finished result parked as Use Refine result (outcome ' + r.outcome + ')');
-  assert.equal(r.alt?.text, 'clean');
+  assert.equal(r.saved.text, 'raw words and more', 'the one snapshot keeps the edited words');
+  assert.equal(r.alt, undefined, 'the refused result is not parked in another owner');
+  assert.match(r.note, /bad gateway|failed|dropped/i);
 });
