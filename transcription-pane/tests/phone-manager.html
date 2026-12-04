@@ -246,7 +246,10 @@
         }else if(u.pathname==='/api/claude/send'){
           const key='pane_m_v1:send:'+body.messageUuid,raw=fixture.store.get(key),op=raw&&JSON.parse(raw);
           const lastGet=fixture.storage.findLastIndex(x=>x[0]==='get'&&x[1]===key),lastSet=fixture.storage.findLastIndex(x=>x[0]==='set'&&x[1]===key);
-          fixture.posts.push({body,op,journalBeforePost:!!op&&lastGet>lastSet&&op.original===body.original&&op.submitted===body.submitted&&op.messageUuid===body.messageUuid});
+          // The real core pill snapshot as it stands at this adapter call: the page persists it before effects run.
+          const snapshot=(()=>{try{return JSON.parse(fixture.store.get('pane_composer_v1')||'{}').snapshot||null;}catch(_){return null;}})();
+          const saved=(snapshot?.pills||[]).find(pill=>pill.sendId===body.messageUuid)||null;
+          fixture.posts.push({body,op,saved,journalBeforePost:!!op&&lastGet>lastSet&&op.original===body.original&&op.submitted===body.submitted&&op.messageUuid===body.messageUuid});
           fixture.onSend?.(body);
           if(fixture.hold)return new Response(JSON.stringify(env({status:'settings',error:'host settings held'})),{status:409});
           const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,
@@ -317,6 +320,10 @@
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
+    // The actual main pill's core Refine work, read from the page's own composer state (m.js's refiningPill rule):
+    // a refine or chunk clean running on the shown pill, or on a waiting pill.
+    const coreRefining=()=>{const s=w.opcComposer.get().state(),runs=p=>!!p&&['refine','chunk'].includes(p.work[0]?.kind)&&['running','cleaning'].includes(p.work[0]?.stage);
+      return runs(s.pills[s.shown.main])||(s.order.main||[]).some(id=>s.pills[id]?.phase==='waiting'&&runs(s.pills[id]));};
     await mount();
     if(STORAGE_ONLY) {
       await api.selectManager(A.executionId);
@@ -1503,7 +1510,7 @@
     check('the phone has no settings import field',!el('import')&&!d.getElementById('m-import'));
     check('phone Refine thinking offers low through max, the API names',[...el('thinking').options].map(o=>o.value).join()==='low,medium,high,xhigh,max');
     edit('  alpha bravo charlie one two three buildContext  \n');
-    await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
+    await click('refine',()=>!coreRefining()&&box.value.startsWith('Use [ap:ABC123]'));
     const provider=phoneFixture.providers.at(-1),built=phoneFixture.builder;
     check('actual Refine delegates context/whole text to shared core and provider; the deprecated protected-terms block is gone',built.transcription==='  alpha bravo charlie one two three buildContext  \n'&&
       built.history.includes('Newest Manager')&&provider.messages[0].content==='Imported system'&&
@@ -1514,7 +1521,8 @@
       Array.isArray(phoneFixture.coreOptions.anthropicUser)&&phoneFixture.coreOptions.anthropicUser.map(part=>part.text).join('')===phoneFixture.coreOptions.user&&
       phoneFixture.coreOptions.cacheKey==='claude:'+A.executionId);
     check('phone Refine reads the WHOLE selected-Manager conversation by default and retains full original',phoneFixture.contexts.at(-1).historyMode==='whole'&&!Object.hasOwn(phoneFixture.contexts.at(-1),'budgetBytes')&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&
-      el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&phoneFixture.store.get('pane_m_v1:original')===el('original').value);
+      el('original').value==='  alpha bravo charlie one two three buildContext  \n'&&
+      (()=>{const s=JSON.parse(phoneFixture.store.get('pane_composer_v1')).snapshot,p=s.pills.find(x=>x.id===s.shown.main);return p?.undo===el('original').value;})());
     // The shared setting selects the established 50 KiB read.
     phoneFixture.store.set('refine_history_mode','budgeted');
     check('whole-box Refine leaves only the caret at the end, no selection or Refine ring',box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&!box.classList.contains('m-refined'));
@@ -1525,7 +1533,7 @@
       ['more','send','new-more','sub-more'].every(id=>!el(id).dataset.refineWarning)&&(!color||w.getComputedStyle(el('refine-menu')).boxShadow.includes(color==='red'?'4px':'2px')));
     const thinkAt=async level=>{el('thinking').value=level;el('thinking').dispatchEvent(new w.Event('change'));
       checkThinking(level,({max:'red',xhigh:'orange'})[level]);edit('  alpha bravo charlie one two three buildContext  \n');
-      await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));return el('status').querySelector('.m-think-warn');};
+      await click('refine',()=>!coreRefining()&&box.value.startsWith('Use [ap:ABC123]'));return el('status').querySelector('.m-think-warn');};
     const maxWarn=await thinkAt('max'),warnStyle=w.getComputedStyle(maxWarn||d.body);
     check('a Refine completed at max: beneath the usual Refined line, a small red “Reminder: you are currently set to max” ['+[maxWarn?.textContent,warnStyle.color,warnStyle.fontSize]+']',
       el('status').firstChild?.nodeType===3&&el('status').firstChild.textContent.startsWith('Refined.')&&maxWarn?.textContent==='Reminder: you are currently set to max'&&
@@ -1542,7 +1550,7 @@
     el('thinking').value='high';el('thinking').dispatchEvent(new w.Event('change'));
     phoneFixture.cacheProbe={read:31744,write:1434};
     edit('  alpha bravo charlie one two three buildContext  \n');
-    await click('refine',()=>!api.state.refineAbort&&box.value.startsWith('Use [ap:ABC123]'));
+    await click('refine',()=>!coreRefining()&&box.value.startsWith('Use [ap:ABC123]'));
     check('phone Refine appends the provider-reported cache read/write counts to its success line',
       el('status').textContent.startsWith('Refined.')&&/cache: read [0-9.]+K · wrote 1\.4K/.test(el('status').textContent));
     phoneFixture.cacheProbe=null;
@@ -1565,8 +1573,9 @@
     const before=phoneFixture.posts.length;
     await click('send',()=>!api.state.sending&&box.value==='');
     const sent=phoneFixture.posts.at(-1),body=sent.body;
-    check('real Send saves and reads exact journal before one schema-correct POST',phoneFixture.posts.length===before+1&&sent.journalBeforePost&&body.schemaVersion===1&&body.backend==='claude'&&
-      body.executionId===A.executionId&&body.generation===A.generation&&body.original==='Use [ap:ABC123] and buildContext.'&&body.submitted===body.original&&sent.op.witness&&sent.op.createdAt);
+    check('real Send saves the exact captured pill snapshot before one schema-correct POST',phoneFixture.posts.length===before+1&&sent.saved?.sendId===body.messageUuid&&sent.saved?.phase==='sending'&&
+      sent.saved?.text===body.original&&sent.saved?.to?.executionId===body.executionId&&sent.saved?.to?.targetRef===A.targetRef&&
+      body.schemaVersion===1&&body.backend==='claude'&&body.executionId===A.executionId&&body.generation===A.generation&&body.original==='Use [ap:ABC123] and buildContext.'&&body.submitted===body.original);
     check('exact durable ACK clears the unchanged real textarea only after persisted clear',box.value===''&&JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===''&&api.state.journals.get(body.messageUuid).receipt.acknowledged);
     check('Send clears the Refine-done ring',!box.classList.contains('m-refined'));
 
@@ -1582,7 +1591,7 @@
     };
     const pasted=await paste('Before 雪\nOLD\nAfter 🦊',9,12,'new 🦊\r\npassage');
     check('paste replacing a selection selects exactly normalized Unicode/multiline pasted text',box.value.slice(box.selectionStart,box.selectionEnd)===pasted&&box.selectionStart===9&&
-      JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value);
+      (()=>{const s=JSON.parse(phoneFixture.store.get('pane_composer_v1')).snapshot;return s.pills.find(x=>x.id===s.shown.main)?.text===box.value;})());
     const fullPaste=box.value,range=[box.selectionStart,box.selectionEnd];
     // These range guards protect a LIVE keyboard, not activeElement left over after hide-keyboard. Model that viewport
     // explicitly; full-height controls' native focus defaults are separately exercised by phone-shell-lifetime.
@@ -1590,7 +1599,7 @@
     rangeKeyboard(true);
     const touch=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el('refine').dispatchEvent(touch);
     check('live-keyboard Refine touch preserves the editor range and focus',touch.defaultPrevented&&d.activeElement===box&&box.selectionStart===range[0]&&box.selectionEnd===range[1]);
-    await click('refine',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    await click('refine',()=>!coreRefining()&&box.classList.contains('m-refined'));
     check('Refine sends only the selected paste with untouched surrounding draft as read-only context',phoneFixture.builder.transcription===pasted&&
       phoneFixture.builder.draftBefore===fullPaste.slice(0,range[0])&&phoneFixture.builder.draftAfter===fullPaste.slice(range[1])&&
       box.value===fullPaste.slice(0,range[0])+'Use [ap:ABC123] and buildContext.'+fullPaste.slice(range[1])&&el('original').value===fullPaste&&
@@ -1627,7 +1636,7 @@
     el('rv-close').click();
     check('Close returns to the same draft and selection',sheet.hidden&&!d.body.classList.contains('m-sheet-open')&&box.value==='Draft before.\n\nSELECTED passage\n\nDraft after.'&&
       box.selectionStart===15&&box.selectionEnd===31);
-    await click('refine',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    await click('refine',()=>!coreRefining()&&box.classList.contains('m-refined'));
     const refinedMessages=phoneFixture.providers.at(-1).messages;
     check('the Full prompt is exactly what Refine then sends',phoneFixture.providers.length===sentBeforeView+1&&refinedMessages[0].content===shownPrompt[0]&&refinedMessages[1].content===shownPrompt[1]);
     phoneFixture.longContext=false;phoneFixture.contextFailure=true;box.setSelectionRange(0,0);await api.refineView();
@@ -1649,7 +1658,8 @@
     check('⋯ → Paste starts exactly one clipboard read synchronously from its click and closes the menu',phoneFixture.clipboardReads===clipboardReads+1&&el('more-menu').hidden);
     await until(()=>box.value==='before OLD\n\nbutton 🦊\npassage after');
     check('Paste never replaces a selection: the new passage follows it as its own paragraph and only it is selected',box.selectionStart===12&&
-      box.value.slice(box.selectionStart,box.selectionEnd)==='button 🦊\npassage'&&JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value);
+      box.value.slice(box.selectionStart,box.selectionEnd)==='button 🦊\npassage'&&
+      (()=>{const s=JSON.parse(phoneFixture.store.get('pane_composer_v1')).snapshot;return s.pills.find(x=>x.id===s.shown.main)?.text===box.value;})());
     edit('');box.blur();phoneFixture.clipboardText='first thought';await api.paste();
     check('Paste into an empty box selects all of it and opens no keyboard (the box is not focused)',box.value==='first thought'&&box.selectionStart===0&&
       box.selectionEnd===13&&d.activeElement!==box);
@@ -1672,7 +1682,7 @@
     edit(breakDraft);box.focus();box.setSelectionRange(breakDraft.length,breakDraft.length);await until(breakIdle);
     rangeKeyboard(true);
     const breakKept=touchDown('refine-break'),breakSent=phoneFixture.providers.length;
-    await click('refine-break',()=>!api.state.refineAbort&&box.value===breakDraft.slice(0,breakAt)+refinedText+'\n');
+    await click('refine-break',()=>!coreRefining()&&box.value===breakDraft.slice(0,breakAt)+refinedText+'\n');
     check('After --- refines only the text after the last break line (an iPhone ellipsis here): everything above is draft-before, only that block is replaced and the caret lands at the actual end ['+JSON.stringify(phoneFixture.builder.transcription)+']',
       breakKept&&phoneFixture.providers.length===breakSent+1&&phoneFixture.builder.transcription==='New dictation one.\n\nNew two.'&&phoneFixture.builder.draftBefore===breakDraft.slice(0,breakAt)&&
       !phoneFixture.builder.draftAfter.trim()&&box.value===breakDraft.slice(0,breakAt)+refinedText+'\n'&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&!box.classList.contains('m-refined')&&
@@ -1680,15 +1690,15 @@
     check('After --- leaves no selection, so its button is ready rather than dimmed',breakIdle()&&!el('refine-break').disabled);
     edit(breakDraft);await until(breakIdle);box.setSelectionRange(0,12);await until(()=>!breakIdle());
     check('a selection made in the box dims After --- through the box/document selection events, and a tap on it still keeps the range',touchDown('refine-break')&&box.selectionStart===0&&box.selectionEnd===12);
-    await click('refine-break',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    await click('refine-break',()=>!coreRefining()&&box.classList.contains('m-refined'));
     check('After --- under a selection defers to it, exactly as Refine: just the selection, the rest as context',phoneFixture.builder.transcription==='Old refined.'&&
       phoneFixture.builder.draftAfter===breakDraft.slice(12)&&box.value===refinedText+breakDraft.slice(12)&&el('status').textContent.startsWith('Refined selection.'));
     box.setSelectionRange(3,3);await until(breakIdle);
     check('collapsing the selection brings After --- back',breakIdle());
-    edit(breakDraft);box.setSelectionRange(5,5);await click('refine',()=>!api.state.refineAbort&&box.value===refinedText);
+    edit(breakDraft);box.setSelectionRange(5,5);await click('refine',()=>!coreRefining()&&box.value===refinedText);
     check('Refine with no selection still refines the whole box, --- lines and all',phoneFixture.builder.transcription===breakDraft&&!phoneFixture.builder.draftBefore&&box.value===refinedText&&
       el('status').textContent.startsWith('Refined.'));
-    edit('Just one block.\n\nTwo.');box.setSelectionRange(3,3);await click('refine-break',()=>!api.state.refineAbort&&box.value===refinedText);
+    edit('Just one block.\n\nTwo.');box.setSelectionRange(3,3);await click('refine-break',()=>!coreRefining()&&box.value===refinedText);
     check('After --- with no --- line is Refine on the whole box',phoneFixture.builder.transcription==='Just one block.\n\nTwo.'&&!phoneFixture.builder.draftBefore&&box.value===refinedText&&
       el('status').textContent.startsWith('Refined.'));
     edit('Done.\n\n---\n\n');box.setSelectionRange(0,0);const emptySent=phoneFixture.providers.length;await api.refineBreak();
@@ -1731,9 +1741,10 @@
     check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
       new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
     el('view-chat').click();await until(()=>!api.state.pollBusy);
-    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'&&x[1]!=='pane_read_aloud_route_v1'
+    check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')&&x[1]!=='pane_read_aloud_lead_ins_v1'&&x[1]!=='pane_read_aloud_route_v1'&&x[1]!=='pane_composer_v1'
       // U32's one resolver reads the shared Refine settings keys on every surface (same origin, same settings);
-      // everything else under pane_ stays the PC's own draft/target/journal namespace, untouched here.
+      // pane_composer_v1 is this page's own core composer snapshot; everything else under pane_ stays the PC's own
+      // draft/target/journal namespace, untouched here.
       &&x[1]!=='pane_refine_output_tokens'&&x[1]!=='pane_context_kb'));
     edit('  Before edit.\n\nUnicode 雪  ');phoneFixture.onSend=()=>edit('Written while Send awaited ACK.');await api.send();phoneFixture.onSend=null;
     check('real edit interleaved inside Send POST-to-ACK window survives exact ACK; boundaries alone trim',box.value==='Written while Send awaited ACK.'&&
