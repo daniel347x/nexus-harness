@@ -5474,12 +5474,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStripDiagnostics,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One diagnostics tap opens a stable investigation-sized Finish trace with no event loss. Copy writes synchronously in its click and reports Copying then Copied size or manual selection. Full log including strip geometry remains an explicit larger choice; reopening resets to the small report and no action writes to a message draft.,
+  //   comment=Opens a stable snapshot of core event facts and the existing thumb-strip geometry. Copy starts inside its click and reports Copying then Copied size or manual selection. Full log uses that complete captured snapshot rather than an absent legacy Finish report. No action writes to a message pill.,
   // ]
   function phoneStripDiagnostics() {
     setMoreMenu(false);
     startStripLog();
     const report={text:JSON.stringify(composer.diagnostics(),null,2)+'\n\n'+stripLog.text(),trace:composer.diagnostics()};
+    report.full=report.text;
     const dialog=$('strip-log-box'), area=$('strip-log-text'), status=$('strip-log-status');
     const kb=text=>(new TextEncoder().encode(text).length/1024).toFixed(1);
     area.value=report.text; status.textContent='Snapshot: '+kb(area.value)+' KB. Tap Copy; nothing is sent or pasted into your draft.';
