@@ -7,32 +7,93 @@
     const node=id=>frame.contentWindow.document.getElementById('m-'+id);
     const type=text=>{const box=node('draft');box.value=text;box.dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));};
     const reload=async()=>{
-      f.seed=[...f.storage];f.api=null;frame.srcdoc=frame.srcdoc;
+      f.seed=[...f.storage];f.api=null;f.clearFailId=null;f.clearSaw=null;frame.srcdoc=frame.srcdoc;
       await until(()=>f.api,'reloaded phone');await until(()=>f.api.state.target,'restored Manager');
     };
+    const combo=()=>frame.contentWindow.opcComposer.get();
+    const core=()=>combo().state();
+    const shownId=()=>core().shown.main;
+    const pill=id=>core().pills[id]||null;
+    const chip=id=>node('drafts').querySelector('.dr-pick[data-id="'+id+'"]');
+    const durable=()=>JSON.parse(f.storage.get('pane_composer_v1')).snapshot;
+    const durablePill=id=>durable().pills.find(p=>p.id===id)||null;
+    const settle=()=>combo().settled();
+    const selectPill=async id=>{const c=chip(id);if(!c)throw Error('missing pill '+id);c.click();await until(()=>shownId()===id,'pill '+id+' selected');};
+    const oneClearFailure=id=>{f.clearFailId=id;f.clearSaw=null;};
     await choose(older);
     if(which==='index'){
       type('These complete words already have a durable version.');
-      f.failIndex=true;await reload();
-      check('Leg 7: an index failure does not hide the recovered draft pill',
-        !!f.api.drafts()&&!node('drafts').hidden&&node('draft').value==='These complete words already have a durable version.');
-      check('Leg 7: the index failure is visible on the composer',!node('composer-problem')?.hidden&&/storage|Index/i.test(node('composer-problem')?.textContent));
-    } else if(which==='mirror'||which==='mirror-busy'){
+      f.failSnapshot=true;await reload();
+      const id=shownId(),c=chip(id);
+      check('Leg 7: a failed snapshot write on reopen keeps the complete durable words on the real pill and in the box',
+        !!pill(id)&&pill(id).text==='These complete words already have a durable version.'&&
+        !!c&&c.getClientRects().length>0&&!node('drafts').hidden&&
+        node('draft').value==='These complete words already have a durable version.');
+      check('Leg 7: the reopen failure is visible on the page status line',
+        node('status').dataset.error==='true'&&node('more').dataset.error==='true'&&
+        /could not be saved for reload/i.test(node('status').textContent));
+      f.failSnapshot=false;
+    } else if(which==='mirror'){
       type('The older saved draft.');
-      if(which==='mirror-busy')f.api.drafts().mark(f.api.drafts().activeId(),'refining');
-      await sleep(10);f.failVersions=true;
+      await sleep(10);f.failSnapshot=true;
       const words='The complete newer words survive even when the immutable draft write cannot fit. '.repeat(20);
       type(words);
-      check('Leg 7: a failed version write still attempts and verifies the full draft mirror',
-        JSON.parse(f.storage.get('pane_m_v1:draft')).text===words);
-      check('Leg 7: a persistence failure stays visibly on the composer',!node('composer-problem')?.hidden&&/not.*saved/i.test(node('composer-problem')?.textContent));
-      f.failVersions=false;await reload();
-      check('Leg 7: reload recovers a newer same-draft mirror rather than the stale saved version'+(which==='mirror-busy'?' after a stopped Refine repair':''),node('draft').value===words&&!!f.api.drafts());
+      const id=shownId();
+      check('Leg 7: a failed snapshot write keeps the complete newer words in live memory and reports the failure',
+        pill(id)?.text===words&&node('draft').value===words&&
+        node('status').dataset.error==='true'&&/could not be saved for reload/i.test(node('status').textContent));
+      check('Leg 7: the failed write leaves the durable snapshot at the older words',
+        durablePill(id)?.text==='The older saved draft.');
+      f.failSnapshot=false;
+      type(words);
+      check('Leg 7: an ordinary input after storage recovers writes the full new words',
+        durablePill(id)?.text===words&&durablePill(id)?.sendId==null);
+      await reload();
+      check('Leg 7: reload restores those exact newer words from the one snapshot',
+        node('draft').value===words&&pill(shownId())?.text===words);
+    } else if(which==='mirror-busy'){
+      type('The words a running Refine holds.');
+      await sleep(10);
+      const base=node('draft').value,id=shownId(),job=()=>pill(id)?.work[0];
+      f.holdRefine=true;
+      f.api.refine();
+      await until(()=>f.refines.at(-1)?.held,'held Refine');
+      check('Leg 7: the live Refine keeps its held job and exact words on the pill',
+        job()?.kind==='refine'&&job()?.stage==='running'&&pill(id)?.text===base);
+      f.failSnapshot=true;
+      type(base);
+      check('Leg 7: a failed snapshot write during the live Refine keeps the exact words and job',
+        pill(id)?.text===base&&job()?.kind==='refine'&&job()?.stage==='running'&&
+        node('status').dataset.error==='true'&&/could not be saved for reload/i.test(node('status').textContent));
+      f.refines.at(-1).release();f.holdRefine=false;
+      await settle();
+      const refined=pill(id)?.text;
+      check('Leg 7: the released real Refine applies and keeps one exact preceding Undo in memory',
+        refined==='A complete dictated message for this Manager.'&&pill(id)?.undo===base&&f.sends.length===0);
+      f.failSnapshot=false;
+      type(refined);
+      check('Leg 7: an ordinary input after recovery saves the applied words and their one Undo',
+        durablePill(id)?.text===refined&&durablePill(id)?.undo===base);
+      const providersBeforeReload=f.refines.length;
+      await reload();
+      check('Leg 7: reload restores the applied words and Undo and starts no work',
+         node('draft').value===refined&&pill(shownId())?.undo===base&&
+         (pill(shownId())?.work||[]).length===0&&f.sends.length===0&&f.refines.length===providersBeforeReload);
     } else if(which==='visible'){
-      type('A complete message that cannot be journaled.');
-      f.quota=1;const before=f.sends.length;await f.api.send();
-      check('Leg 7: a failed pre-POST journal stays unposted with full words',f.sends.length===before&&node('draft').value==='A complete message that cannot be journaled.');
-      check('Leg 7: a Send stop is visible inline without opening Status',!node('composer-problem')?.hidden&&/Not posted|Not sent/.test(node('composer-problem')?.textContent));
+      const words='A complete message that cannot be journaled.';
+      type(words);f.failSnapshot=true;
+      const id=shownId(),before=f.sends.length,queries=(f.receiptQueries||[]).length;
+      await f.api.send();
+      check('Leg 7: a failed snapshot write does not block the one unchanged Send',
+        f.sends.length===before+1&&f.sends.at(-1).original===words&&f.sends.at(-1).submitted===words.trim()&&
+        f.sends.at(-1).executionId===older.executionId);
+      check('Leg 7: the exact ACK removes only its in-memory pill and leaves the fresh empty pill',
+        !pill(id)&&shownId()!==id&&pill(shownId())?.text===''&&node('draft').value===''&&
+        (f.receiptQueries||[]).length===queries);
+      check('Leg 7: the failure stays reported and the pre-Send durable words without an id are the accepted reload boundary',
+        node('status').dataset.error==='true'&&/could not be saved for reload/i.test(node('status').textContent)&&
+        durablePill(id)?.text===words&&durablePill(id)?.sendId==null);
+      f.failSnapshot=false;
     } else if(which==='diagnostics'){
       const words='Private fixture words must never enter the investigation copy.';
       type(words);f.quota=1;await f.api.send();
@@ -48,169 +109,187 @@
     } else if(which==='dismiss'){
       const key=f.badKeys[1],raw=f.storage.get(key),settled={...JSON.parse(raw),state:'settled',handledAck:true,
         receipt:{durable:true,acknowledged:true,status:'acknowledged'}};
-      const eligible=JSON.stringify(settled);f.storage.set(key,eligible);await reload();
-      const button=()=>[...node('unreadable').querySelectorAll('.m-record-dismiss')][0];
-      check('Leg 7: only a settled acknowledged handled set-aside record offers Dismiss',button()?.textContent==='Dismiss'&&
-        node('unreadable').querySelectorAll('.m-record-dismiss').length===1);
-      let confirmations=0;
-      frame.contentWindow.confirm=()=>{confirmations++;return false;};button().click();
-      check('Leg 7: cancelling Dismiss leaves the exact finished record',confirmations===1&&f.storage.get(key)===eligible);
-      frame.contentWindow.confirm=()=>{f.storage.set(key,JSON.stringify({...settled,state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false}}));return true;};
-      button().click();await f.api.loadManagers();
-      check('Leg 7: a record changed to unresolved during confirmation is never removed',f.storage.has(key)&&!button());
-      f.storage.set(key,eligible);await f.api.loadManagers();
-      frame.contentWindow.confirm=()=>true;const count=f.sends.length;button().click();
-      check('Leg 7: confirmed Dismiss removes only that finished record and never resends',
-        !f.storage.has(key)&&f.storage.has(f.badKeys[0])&&f.sends.length===count&&!f.api.state.badJournals.has(key));
+      const eligible=JSON.stringify(settled);f.storage.set(key,eligible);
+      const bytes={[f.badKeys[0]]:f.storage.get(f.badKeys[0]),[key]:eligible};
+      const before=f.sends.length,queries=(f.receiptQueries||[]).length;
+      let confirmations=0;frame.contentWindow.confirm=()=>{confirmations++;return true;};
+      const survives=()=>f.badKeys.every(k=>f.storage.get(k)===bytes[k])&&
+        node('unreadable').children.length===0&&!node('unreadable').querySelector('.m-record-dismiss')&&
+        !node('unreadable').querySelector('button');
+      await reload();
+      check('Leg 7: old eligible and unresolved Send records stay byte-identical with no Dismiss control',
+        survives()&&node('send').disabled===false&&confirmations===0&&
+        f.sends.length===before&&(f.receiptQueries||[]).length===queries);
+      await reload();
+      check('Leg 7: a second reopen changes nothing, asks nothing and posts nothing',
+        survives()&&confirmations===0&&f.sends.length===before&&(f.receiptQueries||[]).length===queries);
     } else if(which==='leg9-ack-cleanup'){
-      // Leg 9, finding 1: an exact ACK arrives, its journal record saves, and only the draft's local cleanup fails
-      // (the Last-originals hand-off). The delivery must stay visible and never read as sendable retained text, and an
-      // ordinary Send of those same unchanged words asks once, plainly, before any second POST.
-      type('The words before the Refine park here as the Undo original the cleanup must hand off.');
-      await f.api.refine();
-      const delivered=node('draft').value;
-      f.failOriginals=true;
-      await f.api.send();
-      const op=()=>[...f.api.state.journals.values()].find(o=>o.original===delivered);
-      f.leg9={ackCleanup:{note:op()?.note,problem:node('composer-problem')?.textContent,sendDisabled:node('send').disabled,
-        box:node('draft').value,marker:!!op()?.uncleared,posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)}};
+      type('The words before the Refine park here as the Undo original.');
+      await f.api.refine();await settle();
+      const delivered=node('draft').value,id=shownId();
+      oneClearFailure(id);
       const before=f.sends.length;
-      const questionUp=()=>!!node('composer-question')&&!node('composer-question').hidden;
-      const second=f.api.send();
-      await until(()=>f.sends.length>before||questionUp(),'the resend question or an unasked second POST');
-      f.leg9.ackCleanup.questionShown=!!node('composer-question')&&!node('composer-question').hidden;
-      f.leg9.ackCleanup.secondTap={posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)};
-      check('Leg 9: an ordinary Send of delivered unchanged words never POSTs without asking',
-        f.sends.length===before&&!node('composer-question')?.hidden&&/already delivered/i.test(node('composer-question')?.textContent||''));
-      node('question-no').click(); const refused=await second;
-      check('Leg 9: No sends nothing and the delivered words stay in the box',
-        f.sends.length===before&&node('draft').value===delivered);
-      const third=f.api.send();
-      await until(questionUp,'the question asks again on every tap');
-      node('question-yes').click(); const resent=await third;
-      check('Leg 9: an explicit Yes re-sends exactly once, as a new message with a new UUID',
-        f.sends.length===before+1&&f.sends.at(-1).messageUuid!==f.sends[before-1].messageUuid&&f.sends.at(-1).submitted===delivered.trim());
-      const fourth=f.api.send();
-      await until(questionUp,'the question for a dismissal');
-      frame.contentWindow.document.body.dispatchEvent(new frame.contentWindow.Event('pointerdown',{bubbles:true}));
-      const dismissed=await fourth;
-      check('Leg 9: dismissing the question (a tap outside it) sends nothing',f.sends.length===before+1);
-      check('Leg 9: the delivered-but-uncleared draft is named delivered with its clear failure, never "text retained"',
-        op()?.state==='settled'&&op()?.receipt?.acknowledged===true&&!/text retained/i.test(op()?.note||'')&&
-        /delivered/i.test(op()?.note||'')&&/could not clear/i.test(op()?.note||'')&&!!op()?.uncleared);
-      check('Leg 9: the inline problem stays while the delivered draft remains, and only the question holds a re-send',
-        !node('composer-problem')?.hidden&&/could not clear/i.test(node('composer-problem')?.textContent||'')&&
-        node('draft').value===delivered&&node('send').disabled===false);
+      await f.api.send();
+      const uuid=f.sends.at(-1).messageUuid;
+      check('Leg 9: the exact ACK clears its captured pill in memory even when the snapshot clear fails',
+        !pill(id)&&pill(shownId())?.text===''&&shownId()!==id&&node('draft').value===''&&
+        core().recent[0]?.sendId===uuid&&f.sends.length===before+1);
+      check('Leg 9: the last durable snapshot keeps the captured pill sending with its id and complete words',
+        durablePill(id)?.phase==='sending'&&durablePill(id)?.sendId===uuid&&durablePill(id)?.text===delivered);
+      f.clearFailId=null;f.clearSaw=null;
+      const second=await f.api.send();
+      check('Leg 9: a bare Send on the fresh empty pill posts nothing and asks nothing',
+        f.sends.length===before+1&&second.reason==='There is nothing to send.'&&
+        node('composer-question').hidden&&pill(shownId())?.text==='');
+      const thirdBefore=f.sends.length;
+      type('Explicitly typed new words after the delivered message.');
+      await f.api.send();
+      check('Leg 9: explicit new typing is one new message with a new id and one body',
+        f.sends.length===thirdBefore+1&&f.sends.at(-1).messageUuid!==uuid&&
+        f.sends.at(-1).original==='Explicitly typed new words after the delivered message.'&&
+        node('composer-question').hidden);
+      check('Leg 9: the delivered id is named by the core, not a retained-text note',
+        core().recent.some(row=>row.sendId===uuid)&&!/text retained/i.test(node('status').textContent));
+      f.leg9={ackCleanup:{note:null,problem:node('status').textContent,sendDisabled:node('send').disabled,
+        box:node('draft').value,marker:false,posts:f.sends.length,uuids:f.sends.map(s=>s.messageUuid)}};
     } else if(which==='leg9-retry'){
-      // Leg 9, (c): the cleanup is retried when storage allows — the next successful draft save, then the next reload.
-      type('The first words whose cleanup hand-off fails after delivery.');
-      await f.api.refine();
-      const delivered=node('draft').value,id=f.api.drafts().activeId();
-      f.failOriginals=true; await f.api.send();
-      check('Leg 9: the failed cleanup leaves the delivered draft uncleared on its chip',
-        node('draft').value===delivered&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered));
-      f.failOriginals=false;
-      type(delivered); await sleep(60);   // a clean save of the same words retries the exact-match cleanup
-      check('Leg 9: the next successful draft save retries the cleanup and clears the delivered draft',
-        node('draft').value===''&&f.sends.length===1&&![...f.api.state.journals.values()].some(o=>o.uncleared));
-      await until(()=>!f.api.drafts().get(id),'the cleared chip retires');
-      check('Leg 9: the retried clear leaves no inline problem and no second POST',
-        node('composer-problem')?.hidden!==false&&f.sends.length===1);
-      type('The second words whose cleanup also fails before a reload.');
-      await f.api.refine();
-      const delivered2=node('draft').value,id2=f.api.drafts().activeId();
-      f.failOriginals=true; await f.api.send();
-      check('Leg 9: the second delivered draft is uncleared before the reload',
-        node('draft').value===delivered2&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered2));
-      f.failOriginals=false; await reload();
-      await until(()=>!f.api.drafts().get(id2),'the reload-cleared chip retires');
-      check('Leg 9: the next reload retries the cleanup and clears the delivered draft',
-        node('draft').value===''&&f.sends.length===2&&![...f.api.state.journals.values()].some(o=>o.uncleared));
+      type('The first words whose snapshot clear fails after delivery.');
+      await f.api.refine();await settle();
+      const delivered=node('draft').value,id=shownId();
+      oneClearFailure(id);
+      const before=f.sends.length;await f.api.send();
+      const uuid=f.sends.at(-1).messageUuid;
+      check('Leg 9: the failed clear leaves the delivered pill only in the last durable snapshot',
+        !pill(id)&&pill(shownId())?.text===''&&durablePill(id)?.phase==='sending'&&
+        durablePill(id)?.sendId===uuid&&durablePill(id)?.text===delivered);
+      f.clearFailId=null;f.clearSaw=null;
+      type('');
+      await sleep(60);
+      check('Leg 9: the next successful ordinary save keeps the fresh current state and does not resurrect the delivered pill',
+        !durablePill(id)&&pill(shownId())?.text===''&&f.sends.length===before+1&&node('composer-question').hidden);
+      type('The second words whose snapshot clear also fails before a reload.');
+      await f.api.refine();await settle();
+      const delivered2=node('draft').value,id2=shownId();
+      oneClearFailure(id2);
+      const before2=f.sends.length;await f.api.send();
+      const uuid2=f.sends.at(-1).messageUuid;
+      check('Leg 9: the second delivered pill is cleared in memory but retained in the durable sending snapshot',
+        !pill(id2)&&durablePill(id2)?.sendId===uuid2&&durablePill(id2)?.text===delivered2);
+      f.clearFailId=null;f.clearSaw=null;
+      await reload();
+      const restored=pill(id2);
+      check('Leg 9: reload restores the exact words and retained id as a failed pill and starts no Send or receipt work',
+        restored?.phase==='failed'&&restored.sendId===uuid2&&restored.text===delivered2&&
+        f.sends.length===before2+1&&(f.receiptQueries||[]).length===0);
+      await selectPill(id2);
+      const before3=f.sends.length;await f.api.send();
+      check('Leg 9: an explicit chip selection and retry repeat exactly that id and words once',
+        f.sends.length===before3+1&&f.sends.at(-1).messageUuid===uuid2&&f.sends.at(-1).original===delivered2);
     } else if(which==='leg9-edited'){
-      // Leg 9, (d): words edited after the delivered Send send as new words with no question (today's rule stands).
-      type('The delivered words that a failed cleanup leaves standing.');
-      await f.api.refine();
-      const delivered=node('draft').value;
-      f.failOriginals=true; await f.api.send();
-      check('Leg 9: the delivered draft is uncleared before the edit',
-        node('draft').value===delivered&&[...f.api.state.journals.values()].some(o=>o.uncleared&&o.original===delivered));
-      f.failOriginals=false;
+      type('The delivered words that a failed snapshot clear leaves standing.');
+      await f.api.refine();await settle();
+      const delivered=node('draft').value,id=shownId();
+      oneClearFailure(id);await f.api.send();
+      const uuid=f.sends.at(-1).messageUuid;
+      f.clearFailId=null;f.clearSaw=null;
+      await reload();
+      const restored=pill(id);
+      check('Leg 9: reload restores the delivered pill and its retained id before the edit',
+        restored?.phase==='failed'&&restored.sendId===uuid&&restored.text===delivered);
+      await selectPill(id);
       const edited='Completely new words typed after that delivered message.';
       type(edited);
       const asked=node('composer-question');
-      await f.api.send();
-      check('Leg 9: edited words send as new words with no question',
-        f.sends.length===2&&f.sends.at(-1).submitted===edited.trim()&&(!asked||asked.hidden));
-      check('Leg 9: the edited draft clears on its own delivered receipt',node('draft').value==='');
+      check('Leg 9: edited words retire the delivered id before Send',
+        pill(id)?.text===edited&&pill(id)?.sendId==null&&pill(id)?.phase==='writing'&&asked.hidden);
+      const before=f.sends.length;await f.api.send();
+      check('Leg 9: edited words send as new words with a new id and no question',
+        f.sends.length===before+1&&f.sends.at(-1).messageUuid!==uuid&&
+        f.sends.at(-1).original===edited&&asked.hidden);
+      check('Leg 9: only their own exact ACK removes the edited pill',
+        !pill(id)&&pill(shownId())?.text===''&&node('draft').value==='');
     } else if(which==='leg9-save-failure'){
-      // Leg 9, finding 2: a real exact ACK followed by a throwing local receipt save. The delivery is never shown as
-      // uncertain; the same UUID keeps being queried and nothing is re-POSTed.
       const words='A delivered message whose local receipt save then fails.';
       type(words);
-      f.failSettledJournal=true;
+      const id=shownId();oneClearFailure(id);
+      const before=f.sends.length,queries=(f.receiptQueries||[]).length;
       await f.api.send();
-      const uuid=f.sends[0].messageUuid,op=f.api.state.journals.get(uuid);
-      check('Leg 9: a real ACK with a failed local receipt save is shown delivered, never uncertain',
-        op?.state==='settled'&&op?.receipt?.acknowledged===true&&!/uncertain/i.test(op?.note||'')&&
-        /delivered/i.test(op?.note||'')&&/could not save the receipt/i.test(op?.note||''));
-      check('Leg 9: one POST, the same UUID, and the delivered words still in the box',
-        f.sends.length===1&&f.sends[0].messageUuid===uuid&&node('draft').value===words);
-      const before=f.sends.length,queries=(f.receiptQueries=f.receiptQueries||[]).length;
-      // A re-tap is held by the existing unresolved-prior rule (the receipt is not durably settled, so Send holds):
-      // it says to check the receipt, polls the same UUID, and never re-POSTs. Hold semantics are unchanged.
-      const again=f.api.send();
-      await until(()=>f.notices.some(note=>/Earlier Send .* was unresolved/.test(note))&&f.sends.length===before,'the unresolved hold stops the re-tap');
-      await again;
-      check('Leg 9: the re-tap never re-POSTs while the receipt is not durably settled',f.sends.length===before);
-      await f.api.pollReceipts();
-      check('Leg 9: the follow-up query stays on the same UUID and never re-POSTs',
-        f.receiptQueries.length>queries&&f.receiptQueries.slice(queries).every(q=>q===uuid)&&f.sends.length===before);
-      f.leg9={saveFailure:{note:op?.note,queries:f.receiptQueries.slice(queries)}};
+      const uuid=f.sends[0].messageUuid;
+      check('Leg 9: the exact ACK is delivered in memory and is never reclassified as a failed standing pill',
+        !pill(id)&&core().recent[0]?.sendId===uuid&&f.sends.length===before+1);
+      check('Leg 9: one POST, no receipt GET for an acknowledged response, and the failed-clear snapshot keeps the exact id and words',
+        f.sends.length===before+1&&f.sends[0].messageUuid===uuid&&(f.receiptQueries||[]).length===queries&&
+        durablePill(id)?.phase==='sending'&&durablePill(id)?.sendId===uuid&&durablePill(id)?.text===words);
+      f.clearFailId=null;f.clearSaw=null;
+      const fresh=pill(shownId());
+      check('Leg 9: the fresh empty pill exists and a bare Send on it posts nothing',
+        fresh?.text===''&&node('composer-question').hidden&&
+        (await f.api.send(),f.sends.length===before+1));
+      await reload();
+      const restored=pill(id);
+      check('Leg 9: reload restores a failed retained-id pill, not a falsely claimed durable delivered receipt, and does not auto-send',
+        restored?.phase==='failed'&&restored.sendId===uuid&&restored.text===words&&
+        f.sends.length===before+1&&(f.receiptQueries||[]).length===queries);
+      await selectPill(id);
+      const beforeRetry=f.sends.length;await f.api.send();
+      check('Leg 9: explicit selection and retry repeat the same id and words once',
+        f.sends.length===beforeRetry+1&&f.sends.at(-1).messageUuid===uuid&&f.sends.at(-1).original===words);
+      f.leg9={saveFailure:{note:restored?.note,queries:(f.receiptQueries||[]).slice(queries)}};
     } else if(which==='migration'){
-      type('A fixture Send to obtain a real settled journal.');await f.api.send();
-      await until(()=>!f.api.state.sending&&node('draft').value==='','fixture ACK');
-      const template=[...f.api.state.journals.values()].at(-1),draft=f.api.drafts().active(),
-        latest=JSON.parse(f.api.drafts().witnessOf(draft.id).value),prefix='pane_m_v1:drafts:',mirror=JSON.parse(f.storage.get('pane_m_v1:draft'));
       const longest='The longest historical original has words that a failed current write must not erase. '.repeat(280);
-      for(const key of [...f.storage.keys()])if(key.startsWith(prefix))f.storage.delete(key);
+      const bytes=()=>[...f.storage].reduce((n,[k,v])=>n+2*(k.length+v.length),0);
+      const prefix='pane_m_v1:drafts:';
+      const latest={id:'old',owner:'old',key:'old',rev:0,at:Date.now(),text:'The successfully saved prefix.',original:longest,parked:null,
+        meta:{facadeRev:0,latestTuple:false}};
       for(let rev=1;rev<=90;rev++){
         const original=longest.slice(0,Math.floor(longest.length*rev/90));
-        const record={...latest,rev,at:Date.now()+rev,text:'The successfully saved prefix.',original,parked:null,
-          meta:{...latest.meta,facadeRev:rev,latestTuple:false}};
+        const record={...latest,rev,at:Date.now()+rev,original,meta:{...latest.meta,facadeRev:rev,latestTuple:false}};
         f.storage.set(prefix+record.id+'~'+encodeURIComponent(record.owner)+'~'+rev,JSON.stringify(record));
       }
-      // Last original is the current draft's alternate; migration also hands the longest historical one to the same holder.
-      f.storage.set('pane_m_v1:draft',JSON.stringify({...mirror,text:'The successfully saved prefix.'}));
-      const bytes=()=>[...f.storage].reduce((n,[k,v])=>n+2*(k.length+v.length),0);
+      f.storage.set('pane_m_v1:drafts',JSON.stringify({schemaVersion:1,order:['old'],active:'old',deleted:null}));
+      f.storage.set('pane_m_v1:draft',JSON.stringify({text:'The successfully saved prefix.'}));
+      f.storage.set('pane_m_v1:original',JSON.stringify([{text:longest,at:Date.now()}]));
+      const oldTarget={schemaVersion:1,backend:'claude',targetRef:'old-target-ref',executionId:'old-execution',generation:1,uuid:'99999999-9999-4999-8999-999999999999'};
       for(let i=0;bytes()<4.9*1024*1024;i++){
         const uuid='77777777-7777-4777-8777-'+String(i).padStart(12,'0'),message='Finished historical message. '.repeat(250).trim();
-        f.storage.set('pane_m_v1:send:'+uuid,JSON.stringify({...template,messageUuid:uuid,original:message,submitted:message,
-          createdAt:Date.now()-10000-i,witness:{...template.witness,draftWitness:null}}));
+        f.storage.set('pane_m_v1:send:'+uuid,JSON.stringify({schemaVersion:1,backend:'claude',target:oldTarget,messageUuid:uuid,
+          original:message,submitted:message,createdAt:Date.now()-10000-i,state:'settled',handledAck:true,
+          receipt:{durable:true,acknowledged:true},witness:{executionId:'old-execution',generation:1,draftWitness:null}}));
       }
-      f.quota=5*1024*1024;f.beforeMigration={bytes:bytes(),keys:f.storage.size,longestChars:longest.length};
+      const oldKeys=[...f.storage.keys()].filter(k=>k==='pane_m_v1:draft'||k==='pane_m_v1:drafts'||k==='pane_m_v1:original'||
+        k.startsWith('pane_m_v1:drafts:')||k.startsWith('pane_m_v1:send:'));
+      const oldCopy=new Map(oldKeys.map(k=>[k,f.storage.get(k)]));
+      f.quota=bytes()+512*1024;
+      f.beforeMigration={bytes:bytes(),keys:f.storage.size,longestChars:longest.length};
+      type(longest);
+      await f.api.refine();await settle();
+      const refined=node('draft').value;
+      check('Leg 7: the current one-level Last original display remains complete',
+        node('original').value===longest&&pill(shownId())?.undo===longest);
       await reload();
-      check('Leg 7: full-origin reload frees superseded own history without losing the longest original',
-        bytes()<1024*1024&&JSON.parse(f.storage.get('pane_m_v1:original')).some(entry=>entry.text===longest)&&!!f.api.drafts());
-      check('Leg 7: the current one-level Last original display remains complete',node('original').value===longest);
-      const oldId=f.api.drafts().activeId();
-      // Since 2026-12-03 the ✕ on a pill holding words (here its alternate) asks first (Dan's request); confirming deletes.
+      check('Leg 7: the full-origin reload leaves every seeded old draft/version/mirror/original/Send byte-unchanged and imports none',
+        oldKeys.every(k=>f.storage.get(k)===oldCopy.get(k))&&oldKeys.length>100&&!!pill(shownId())&&
+        pill(shownId())?.text===refined&&pill(shownId())?.undo===longest);
+      check('Leg 7: the current one-level Last original display survives the reload',node('original').value===longest);
+      const oldId=shownId();
       let asked=0;frame.contentWindow.confirm=()=>{asked++;return true;};
       node('drafts').querySelector('[data-id="'+oldId+'"] + .dr-delete').click();
-      check('Leg 7: X closes a recovered old pill after the full-origin reload (after its confirmation)',!f.api.drafts().get(oldId)&&asked===1);
+      check('Leg 7: X closes a recovered old pill after the full-origin reload (after its confirmation)',
+        !core().order.main.includes(oldId)&&core().bin===oldId&&asked===1&&!chip(oldId));
       frame.contentWindow.document.querySelector('.dr-restore').click();
-      check('Leg 7: Restore deleted draft retains its complete alternate',f.api.drafts().active().alt.text===longest);
-      const id=f.api.drafts().activeId();
+      check('Leg 7: Restore deleted draft retains its complete text and Undo',
+        pill(core().shown.main)?.text===refined&&pill(core().shown.main)?.undo===longest);
+      const id=shownId();
       type('A complete new message after storage recovery.');
-      await f.api.refine();
-      check('Leg 7: Refine applies after the full-origin reload',f.api.drafts().get(id).mark==='refined');
+      await f.api.refine();await settle();
+      check('Leg 7: Refine applies after the full-origin reload',
+        pill(id)?.text==='A complete dictated message for this Manager.'&&
+        pill(id)?.undo==='A complete new message after storage recovery.');
       const clean=node('draft').value;
-      const swap=()=>{
-        node('drafts').querySelector('[data-id="'+id+'"]').dispatchEvent(new frame.contentWindow.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
-        frame.contentWindow.document.querySelector('.dr-menu button').click();
-      };
-      swap();
-      check('Leg 7: one-level Undo Refine still restores the complete original',node('draft').value==='A complete new message after storage recovery.');
-      swap();
+      node('structure-undo').click();
+      check('Leg 7: one-level Undo Refine still restores the complete original',
+        node('draft').value==='A complete new message after storage recovery.'&&pill(id)?.undo===clean);
+      node('structure-undo').click();
       check('Leg 7: Use Refine result restores the clean text',node('draft').value===clean);
       const kept=node('draft').value;await reload();
       check('Leg 7: all newly saved words survive the next reload',node('draft').value===kept);
@@ -219,7 +298,8 @@
       const audio=new frame.contentWindow.Int16Array(16000);audio.fill(7);frame.contentWindow.testAudio.port.onmessage({data:audio});
       node('mic').click();await until(()=>node('mic').dataset.state==='paused','recovered pause');node('mic-pause').click();
       await until(()=>f.sends.length===before+1&&!f.api.state.sending&&node('draft').value==='','recovered Finish and send');
-      check('Leg 7: a recovered full origin finishes and sends once through the ordinary journal',f.sends.length===before+1&&f.sends.at(-1).submitted.includes('A complete dictated message for this Manager.'));
+      check('Leg 7: a recovered full origin finishes and sends once through the one ordinary Send',
+        f.sends.length===before+1&&f.sends.at(-1).submitted.includes('A complete dictated message for this Manager.'));
       f.afterMigration={bytes:bytes(),keys:f.storage.size};
     }
     check('Leg 7: the storage fixture has no uncaught browser errors',f.errors.length===0);
@@ -229,13 +309,17 @@
   };
   let html=await (await fetch('phone-first-dictated-send.html')).text();
   html=html.replace('setItem:(key,value)=>store.set(key,String(value))',`setItem:(key,value)=>{
-    if(f.failOriginals&&key==='pane_m_v1:original')throw new DOMException('Fixture originals storage is full','QuotaExceededError');
-    if(f.failSettledJournal&&key.startsWith('pane_m_v1:send:')&&String(value).includes('"state":"settled"'))throw new DOMException('Fixture journal storage is full','QuotaExceededError');
-    if(f.failIndex&&key==='pane_m_v1:drafts')throw new DOMException('Index storage is full','QuotaExceededError');
-    if(f.failVersions&&key.startsWith('pane_m_v1:drafts:'))throw new DOMException('Draft version storage is full','QuotaExceededError');
-    const used=[...store].reduce((n,[k,v])=>n+(k===key?0:2*(k.length+v.length)),2*(key.length+String(value).length));
+    key=String(key);value=String(value);
+    if(f.failSnapshot&&key==='pane_composer_v1')throw new DOMException('Fixture composer snapshot is full','QuotaExceededError');
+    if(f.clearFailId&&key==='pane_composer_v1'){
+      let parsed=null;try{parsed=JSON.parse(value);}catch(_){}
+      const own=(parsed?.snapshot?.pills||[]).find(p=>p.id===f.clearFailId);
+      if(own&&own.phase==='sending')f.clearSaw=f.clearFailId;
+      else if(!own&&f.clearSaw===f.clearFailId)throw new DOMException('Fixture composer snapshot clear is full','QuotaExceededError');
+    }
+    const used=[...store].reduce((n,[k,v])=>n+(k===key?0:2*(k.length+v.length)),2*(key.length+value.length));
     if(f.quota&&used>f.quota)throw new DOMException('Fixture storage is full','QuotaExceededError');
-    store.set(key,String(value));
+    store.set(key,value);
   }`);
   html=html.replace('await choose(older);','await ('+cases.toString()+')(); return;\nawait choose(older);');
   document.open();document.write(html);document.close();
