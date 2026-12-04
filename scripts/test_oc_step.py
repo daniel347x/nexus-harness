@@ -2569,3 +2569,174 @@ def test_chain2_r3_repeat_that_stops_again_keeps_the_step_entry(tmp_path):
     assert set(first["pending"]) == {"record and human"} == set(second["pending"])
     assert second["pending"]["record and human"]["outcome"] == "failed"
     assert first["outcome"] == second["outcome"] == "failed" and not runtime.started
+
+
+# --- X1 step outcome (U1 maintenance, Desk-134 DR-20261204-127): one rule — a step is
+# --- `completed` only when every step of the plan completed and the pass journaled no
+# --- failure; such a pass settles every pending entry an earlier pass left, under any
+# --- name. F holds the receipt capture's lost or failed reply; S sweeps every Workflowy
+# --- read, write and inventory scry of a step once; the control holds the P3 boundary
+# --- (a native start reconciled with conclusive evidence journals no failure, and its
+# --- pass reports completed).
+
+
+class X1SweepRuntime(StepRuntime):
+    """StepRuntime that counts every Workflowy note read, write call and inventory scry
+    as one position and fails exactly one chosen position once: unreachable (nothing
+    applied) or, for writes, applied with its reply lost. Its start double checks only
+    the starting job's own row, because on a resumed fan-out an earlier job's row is
+    legitimately already running (the maintained StepRuntime asserts every row)."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.position = 0
+        self.fail_at = None
+        self.mode = "unreachable"
+        self.log = []
+
+    def _tick(self, kind, what):
+        self.position += 1
+        self.log.append((self.position, kind, what))
+        return self.position == self.fail_at
+
+    async def read_note(self, handle):
+        if self._tick("read", handle):
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep).")
+        return await super().read_note(handle)
+
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if verb == "resolve":
+            return await super().call(family, verb, params, invocation_id=invocation_id)
+        what = f"{family}.{verb} " + str(params.get("node_handle") or params.get("parent_handle")
+                                         or params.get("handles") or params.get("handle"))
+        if self._tick("write", what):
+            if self.mode == "lost":
+                await super().call(family, verb, params, invocation_id=invocation_id)
+                raise ConnectionError("The applied reply was lost (x1_outcome sweep).")
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep).")
+        return await super().call(family, verb, params, invocation_id=invocation_id)
+
+    async def start(self, compiled, *, journal, job):
+        self.events.append("start " + job["key"])
+        state = B._record(self.notes[journal.plan["state"]["handle"]][1], journal.plan["state"]["key"])
+        socket = journal.data["produce"]["sockets"][job["key"]]
+        assert any(r["socket"] == socket and r["status"] == "starting" for r in state["in_flight"])
+        self.started.append(copy.deepcopy(compiled))
+        target = f"cc-created-{len(self.started)}"
+        result = {"status": "running", "target": target, "kind": compiled["owner"],
+                  "raw_exit": 0, "output": "The existing owner accepted its first send."}
+        self.native[job["key"]] = result
+        return result
+
+    async def inventory(self, program):
+        if self._tick("scry", program):
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep scry).")
+        return await super().inventory(program)
+
+
+@pytest.mark.parametrize("mode", ["unreachable", "lost"])
+def test_x1_outcome_receipt_capture_outage_first_pass_is_not_completed(tmp_path, mode):
+    """X1: a lost or failed reply on the step's first write (its receipt capture) must
+    not end the first pass `completed` with only {check, receipt} done and no start; the
+    repeat, with Workflowy working, completes every step and reports `completed` with
+    one start."""
+    runtime = X1SweepRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    clean = X1SweepRuntime(tmp_path / "clean")
+    install(clean, run_block(next=full_job(), start=start_for()))
+    execute(clean)
+    position = next(p for p, kind, what in clean.log if what.startswith("anchor.point.capture"))
+    runtime.fail_at, runtime.mode = position, mode
+    first = execute(runtime)
+    runtime.fail_at = None
+    assert first["outcome"] != "completed", (
+        "A step whose first pass ran only its receipt capture is reported completed.")
+    assert not runtime.started, "The first pass started a worker although its capture is the only effect."
+    assert set(first.get("steps", {})) == {"check", "receipt"}
+    second = execute(runtime)
+    assert second["outcome"] == "completed" and not second.get("pending"), (
+        "A repeat with Workflowy working completes every step.")
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+
+
+def _x1_sweep_install(runtime, fanout):
+    if fanout:
+        run = run_block(next=[full_job(key="one"), full_job(key="two")],
+                        start=[start_for("one"), start_for("two")])
+        install(runtime, run, briefing="### Job · one\nDo the first job.\n### Job · two\nDo the second job.")
+    else:
+        install(runtime, run_block(next=full_job(), start=start_for()))
+
+
+@pytest.mark.parametrize("fanout", [False, True])
+@pytest.mark.parametrize("mode", ["unreachable", "lost"])
+def test_x1_outcome_single_fault_sweep_every_position_completes(tmp_path_factory, mode, fanout):
+    """U1-C2-R3-H1: each Workflowy read, write and inventory scry of a step fails once
+    (writes also as an applied write with its reply lost), then the same operation is
+    repeated once. Every judged position must end `completed` with an empty pending list
+    and exactly one start per job — a stale `execution` or `start id <key> known` entry
+    may not outlive the completing repeat. A position whose first pass itself reported
+    `completed` with nothing done is X1's own signature, named apart: the F cases above
+    cover it in both modes."""
+    clean = X1SweepRuntime(tmp_path_factory.mktemp("clean"))
+    _x1_sweep_install(clean, fanout)
+    assert execute(clean)["outcome"] == "completed"
+    jobs = 2 if fanout else 1
+    judged = [(p, k, w) for p, k, w in clean.log if mode == "unreachable" or k == "write"]
+    stale, false_completed, raised = [], [], 0
+    for position, kind, what in judged:
+        runtime = X1SweepRuntime(tmp_path_factory.mktemp("p"))
+        _x1_sweep_install(runtime, fanout)
+        runtime.fail_at, runtime.mode = position, mode
+        seen = {}
+        try:
+            first = execute(runtime)
+            seen["outcome"], seen["starts"] = first["outcome"], len(runtime.started)
+        except Exception:  # noqa: BLE001 - a first pass may end by raising; the repeat is what is judged
+            raised += 1
+        runtime.fail_at = None
+        second = execute(runtime)
+        problems = []
+        if second.get("pending"):
+            problems.append(f"pending {sorted(second['pending'])}")
+        if second["outcome"] != "completed":
+            problems.append(f"outcome {second['outcome']}")
+        if len(runtime.started) != jobs:
+            problems.append(f"{len(runtime.started)} starts, expected {jobs}")
+        statuses = {key: value.get("status") for key, value in second.get("starts", {}).items()}
+        if any(status != "running" for status in statuses.values()):
+            problems.append(f"start statuses {statuses}")
+        if not problems:
+            continue
+        row = {"position": position, "kind": kind, "what": what, "problems": problems,
+               "first_outcome": seen.get("outcome"), "first_starts": seen.get("starts")}
+        if seen.get("outcome") == "completed" and seen.get("starts") == 0:
+            false_completed.append(row)
+        else:
+            stale.append(row)
+    print(f"X1 S mode={mode} fanout={fanout} judged={len(judged)} first-pass-raised={raised} "
+          f"stale={len(stale)} false-completed={len(false_completed)}")
+    for row in stale + false_completed:
+        print("X1 S residual " + json.dumps(row, sort_keys=True))
+    assert not stale, (
+        f"Single-fault sweep ({mode}, fanout={fanout}) leaves {len(stale)} stale positions that a "
+        f"completing repeat does not settle: {stale}")
+    assert not false_completed, (
+        f"Single-fault sweep ({mode}, fanout={fanout}) leaves X1 positions whose first pass reported "
+        f"completed with nothing done: {false_completed}")
+
+
+def test_x1_outcome_control_reconciled_native_start_completes_its_pass(tmp_path):
+    """P3 boundary control: a pass whose native start is reconciled with conclusive
+    evidence — which journals no failure — reports `completed` on that same pass. The
+    first pass is stopped by the recording outage; the repeat reconciles the already
+    running start without invoking the owner again and completes every step."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = ("after native acknowledgement", "main"), 2
+    first = execute(runtime)
+    assert first["outcome"] != "completed" and first["starts"]["main"]["status"] == "running"
+    second = execute(runtime)
+    assert len(runtime.started) == 1, "The reconciling pass must not invoke the owner again."
+    assert second["outcome"] == "completed" and not second.get("pending"), (
+        "A pass whose native start was reconciled with conclusive evidence must report completed.")

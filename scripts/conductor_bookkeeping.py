@@ -3981,6 +3981,17 @@ async def _step_wait(journal, *, runtime, max_s):
 
 
 def _step_outcome(journal):
+    """One rule (Desk-134 DR-20261204-127 · X1 and Ledger U1-C2-R3-H1): a step is
+    `completed` only when every step of the plan completed and the pass journaled no
+    failure; such a pass settles every pending entry an earlier pass left, under any
+    name (the settle half lives in execute_step's final else). Pending entries still
+    decide unknown and failed first, and the wait codes still decide their own
+    outcomes; the plain fall-through additionally requires the plan's last step
+    (`wait`) to have completed. The plan's steps run in order, so an unfinished `wait`
+    row means some step never ran, however empty the pending list is: a publication
+    that settled its own earlier failure must not seal `completed` over steps that
+    never ran. A native start reconciled with conclusive evidence journals no failure
+    and completes its pass as before."""
     if journal.data.get("pending"):
         return "unknown" if any(p["outcome"] == "unknown" for p in journal.data["pending"].values()) else "failed"
     codes = [r["raw_exit"] for r in journal.data.get("waits", {}).get("observed", [])]
@@ -3990,6 +4001,8 @@ def _step_outcome(journal):
         return "still running"
     if any(code != 0 for code in codes):
         return "failed"
+    if journal.data.get("steps", {}).get("wait", {}).get("status") != "completed":
+        return "in progress"
     return "completed"
 
 
@@ -4156,6 +4169,15 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                 except Exception as follow_error:
                     journal.failure("id readback", "unknown", str(follow_error))
                 await _step_wait(journal, runtime=runtime, max_s=max_s)
+        else:
+            # A pass that reaches here completed every step of the plan and journaled
+            # no failure: any failure journaled inside the try raises instead, so an
+            # entry still pending at this point was left by an earlier pass. Settle
+            # every one, under any name — a stale "execution" or "start id <key>
+            # known" effect must not outlive the completing repeat (Ledger
+            # U1-C2-R3-H1) — and let the outcome come only from what this pass did.
+            for name in sorted(journal.data.get("pending", {})):
+                journal.recovered(name)
         # Any path that reaches here saw the wait step complete: an entry an earlier
         # failed pass journaled under "wait" is settled with it, like every completed step.
         journal.recovered("wait")
