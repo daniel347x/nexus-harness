@@ -75,6 +75,14 @@ connectivity before publishing. An index refresh does not invalidate a stable co
 its saved index. K retries a missed repository after the others rather than holding up their copies. It does not
 heal missing objects from a remote. A clone that disappears still trips the missing-source alarm.
 
+**The whole nexus-data repository** also gets its own daily Library recovery copy, including `memory/` (rulings,
+claims, `horizon.md`, `desk-modes.yaml`) and all program records/artifacts. `library_repository.source` selects only
+that repository; no other K repository enters the Library. The shared Git capture saves every ref, object, reflog,
+index and working change, including ignored/untracked files for this item. It repacks only the private staged Git
+store, then compresses it; it never repacks or changes the source. The receipt and recovery manifest record the
+capture window and whether source metadata/working-file stamps changed during it. A changing source is reported,
+not described as an atomic current checkout; later edits need the next copy.
+
 ## Where it goes
 
 `E:\WSL-Backup\snapshots\YYYYMMDDTHHMMZ-15m|daily\`: one folder per run, each a restore point with its base: `A.tar.gz`,
@@ -99,9 +107,10 @@ the option stays off until Dan decides. To protect against loss of E:, set `grou
 `config/backup.json` from `null` to `"/mnt/d/WSL-Git-Backup"` and run `oc.sh backup init` once. The next daily
 run copies K's archives there with the same checksums and independent dated retention. It is outside
 SyncBack's `D:\Backup` mirror. **Backblaze watches D:** and may upload the copies, including private code.
-K does not enter the Manager Library. With the setting left at `null`, K stays on E: and cannot survive loss of E:.
+Ordinary K snapshots do not enter the Manager Library. Only the separate nexus-data item below reaches it.
+With the setting left at `null`, the other K repositories stay on E: and cannot survive loss of E:.
 
-## The Library copy (daily, credential-free)
+## The Library copy (daily, best-effort credential scrub)
 
 `oc.sh backup library` runs after the daily base under the same lock (`run --tier daily --library`), and builds from
 the newest good local snapshots into **`E:\__daniel347x\__Files\ManagerLibrary\system-backup\`** (marker
@@ -115,6 +124,10 @@ a new name: never an overwrite, never between 08:45 and 09:15 (checked at the st
 there is recorded, not a failure; the hourly unit catches up after 09:15 when today's set is missing.
 The separate `memory\…-daily-memory\` folder carries M from the newest good daily local copy and keeps three good
 copies, with no monthly copies. It uses the same lock, staging, credential check, guarded delete and SyncBack window.
+`nexus-data\…-daily-nexus\K-0.tar.gz` is the separate whole-repository recovery capsule, with its receipt: daily only
+after the 05:15 base, newest **three good copies** (`library_repository.newest`), no monthly copies. It is captured
+live under the same Library lock and checked with offline `git fsck`; Git bytes are preserved intact, not
+credential-masked. Hourly catch-up notices either missing separate item even if the ordinary daily set landed.
 `--dry-run` builds and checks everything and moves nothing; `--weekly` / `--no-weekly` override the day.
 
 **Credentials (`library_credentials` in `config/backup.json`, the one switch; `none` now).** With `none`: each group's
@@ -138,7 +151,7 @@ into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_
 guard; G parsed; and the newest archive of each K repository, including any held copy, unpacked one at a time for
 offline `git fsck --full`. K's working files are checked as bytes, not parsed. A named snapshot checks only the
 archives present on that date. If the second disk is enabled, its retained checksums are checked too.
-The Library's newest daily set, daily memory index, weekly transcripts and host copy and every export get the same (a
+The Library's newest daily set, daily memory index, nexus-data Git capsule, weekly transcripts and host copy and every export get the same (a
 secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
 thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
 and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
@@ -160,7 +173,7 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 - **Git backup:** a repository missed once is a warning in `oc.sh backup status`, not an alert. The same repository
   missing on two consecutive K runs turns status red until it gets a good copy. The warning or error names its
   last good snapshot, if there is one. Other repositories still get their new copies.
-- **Library:** `status` turns red when the Library has no daily set or good memory index within 26 hours, a weekly item is over 8 days
+- **Library:** `status` turns red when its daily set, memory index or nexus-data copy is missing or over 26 hours old, a weekly item is over 8 days
   old, or the last Library run failed.
 - **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
   shows a Windows notification when the newest good run is over 45 minutes old, an alarm is latched, or WSL is down.
@@ -188,6 +201,11 @@ and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those lin
 ```bash
 bash …/oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
 ```
+
+For the Library's nexus-data copy, check `K-0.tar.gz` against its `receipt.json` checksum and unpack it into a new
+empty side folder (`tar -xzf K-0.tar.gz -C NEW_FOLDER`). Run `git --git-dir=NEW_FOLDER/git fsck --full`. It has the
+same `git/`, `index.json` and `changes/` format described below: reconstruct from the saved index, then apply the
+working overlays and listed removals. No remote or original checkout is needed.
 
 Use the original absolute path if the name is ambiguous; omit `--repo` for every archive present on that date.
 If a repository was missed, select its last good snapshot from `oc.sh backup status` instead.
@@ -232,5 +250,6 @@ it as `/etc/sudoers.d/91-wsl-backup` (no dot in the name, or sudo ignores it), `
 The tool deletes only through `guarded_delete`: inside a root holding its marker (`.oc-backup-root.json`), the
 resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\`,
 `weekly\` and `memory\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only disposable
-Git workspaces under the marked Linux stage are removed as trees. It never deletes symlinks, a root, `/`, the
+Git workspaces under the marked Linux stage are removed as trees. The Library's `nexus-data\` capsule folders use
+the same guarded delete and their own date pattern. It never deletes symlinks, a root, `/`, the
 home, a drive or Library exports. Nothing it reads from a source is written.

@@ -68,6 +68,7 @@ def env(tmp_path):
            make_db(home / ".local/state/opencode-companion/claude-headless/host.sqlite3", rows=120)]
     # Groups A-F on this fake home; never the real Library (the lenv fixture adds G-J and a fake Library).
     cfg = {key: value for key, value in REAL_CONFIG.items() if key != "library_root"}
+    cfg.pop("library_repository", None)  # ordinary fixtures never read the real nexus-data source
     cfg.update(home=str(home), local_root=str(root), state_dir=str(state),
                groups={g: v for g, v in json.loads(json.dumps(REAL_CONFIG["groups"])).items() if g in "ABCDEF"})
     cfg["groups"]["C"]["full_shards"] = 2
@@ -477,6 +478,8 @@ def test_the_real_config_loads_and_names_both_roots():
     assert ob.group_tiers(cfg["groups"]["M"]) == ["daily"]
     assert cfg["groups"]["M"]["retention"] == {"newest": 1}
     assert cfg["groups"]["M"]["library"] == {"daily": "memory", "newest": 3}
+    assert cfg["library_repository"] == {"source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
+                                         "newest": 3, "level": 6}
     assert {Path(path).name for path in cfg["groups"]["I"]["windows_startup_links"]} == {
         "AHK - MoveAllWindowsToCurrentMonitor.lnk",
         "AHK - NotesDirQuickOpen.lnk",
@@ -947,6 +950,163 @@ def test_memory_status_and_verify_notice_a_missing_library_copy(menv):
     assert ob.library_due(menv.cfg, T0 + timedelta(minutes=20)), "catch up M even if today's daily set already landed"
     entry = verify(menv, expect=ob.EXIT_FAILED)
     assert entry["checks"]["Library daily memory"]["status"] == "failed"
+
+
+@pytest.fixture
+def renv(lenv):
+    """A live Library source with memory records and a complete ordinary Git store, independent of local K."""
+    repo = lenv.tmp / "repositories/nexus-data"
+    write(repo / ".gitignore", "*.local\nignored/\n")
+    write(repo / "memory/claims/the-desk.md", "a claim\n")
+    write(repo / "memory/rulings/ruling.md", "a ruling\n")
+    write(repo / "memory/horizon.md", "the horizon\n")
+    write(repo / "memory/desk-modes.yaml", "mode: normal\n")
+    write(repo / "programs/records.json", '{"records": []}\n')
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Repository data")
+    lenv.cfg["library_repository"] = {"source": str(repo), "newest": 3, "level": 6}
+    return SimpleNamespace(**vars(lenv), repository=repo)
+
+
+def repository_receipt(env, entry):
+    name = next(name for name in entry["items"] if name.endswith("-daily-nexus"))
+    return env.lib / "nexus-data" / name, entry["items"][name]["K"]
+
+
+def test_library_repository_restores_all_refs_index_and_working_data_without_source_writes(renv):
+    repo = renv.repository
+    git(repo, "branch", "unpublished")
+    git(repo, "tag", "retained-tag")
+    git(repo, "update-ref", "refs/decisions/retained", "HEAD")
+    write(repo / "memory/claims/the-desk.md", "a stashed claim\n")
+    git(repo, "stash", "push", "-qm", "Keep the old claim")
+    write(repo / "memory/claims/the-desk.md", "a staged claim\n")
+    git(repo, "add", "memory/claims/the-desk.md")
+    write(repo / "memory/claims/the-desk.md", "the current working claim\n")
+    (repo / "programs/records.json").unlink()
+    write(repo / "memory/rulings/new.md", "an uncommitted ruling\n")
+    write(repo / "ignored/important.local", "ignored data is still repository data\n")
+    write(repo / "node_modules/record.local", "no ordinary K exclusion applies to this Library item\n")
+    (repo / "binary.local").write_bytes(b"\0\1\xff")
+    (repo / "memory/rulings/alias").symlink_to("new.md")
+    refs = git(repo, "show-ref")
+    before = tree_fingerprint(repo)
+    prepare(renv)
+    folder, item = repository_receipt(renv, library_run(renv, 10))
+    assert item["status"] == "ok" and item["fsck"] == "ok"
+    assert item["credentials"] == "Git recovery bytes preserved intact"
+    assert not item["repositories"][str(repo)]["capture"]["source_changed"]
+    dest = renv.tmp / "restored-repository"
+    dest.mkdir()
+    restored = ob.restore_git_group(folder, item, dest, str(repo))
+    assert str(repo) in restored
+    admin = f"--git-dir={dest / 'git'}"
+    assert git(dest, admin, "show-ref") == refs
+    assert git(dest, admin, "stash", "list") == git(repo, "stash", "list")
+    assert git(dest, admin, "cat-file", "blob", ":memory/claims/the-desk.md") == b"a staged claim\n"
+    assert list((dest / "git/objects/pack").glob("*.pack")), "only the private copy is repacked"
+    manifest = json.loads((dest / "index.json").read_text())
+    record = manifest["worktrees"][0]
+    checkout = dest / "checkout"
+    checkout.mkdir()
+    git(dest, admin, f"--work-tree={checkout}", "checkout-index", "--all")
+    import shutil
+    shutil.copytree(dest / record["overlay"], checkout, dirs_exist_ok=True, symlinks=True)
+    for relative in record["removed"]:
+        (checkout / relative).unlink(missing_ok=True)
+    assert (checkout / "memory/claims/the-desk.md").read_text() == "the current working claim\n"
+    assert (checkout / "memory/rulings/new.md").read_text() == "an uncommitted ruling\n"
+    assert (checkout / "memory/rulings/alias").readlink() == Path("new.md")
+    assert (checkout / "memory/horizon.md").read_text() == "the horizon\n"
+    assert (checkout / "memory/desk-modes.yaml").read_text() == "mode: normal\n"
+    assert (checkout / "ignored/important.local").read_text() == "ignored data is still repository data\n"
+    assert (checkout / "node_modules/record.local").exists()
+    assert (checkout / "binary.local").read_bytes() == b"\0\1\xff"
+    assert not (checkout / "programs/records.json").exists()
+    assert tree_fingerprint(repo) == before, "no source repack, cleanup, index refresh or working-file mutation"
+    checked = verify(renv)
+    assert checked["checks"]["Library daily repository"]["fsck"] == "ok"
+
+
+def test_library_repository_dry_run_uses_the_same_capture_and_leaves_no_copy(renv):
+    prepare(renv)
+    entry = library_run(renv, 10, dry_run=True)
+    _, item = repository_receipt(renv, entry)
+    assert item["status"] == "ok" and item["fsck"] == "ok" and item["packed"]
+    assert entry["moved"] == [] and not list((renv.lib / "nexus-data").glob("*"))
+    assert not list((renv.root / ob.LIBRARY_STAGE).iterdir())
+    assert staged_left(renv) == []
+
+
+def test_library_repository_retention_keeps_three_good_copies_and_uses_guard(renv, monkeypatch):
+    prepare(renv)
+    deleted, real_delete = [], ob.guarded_delete
+    def tracked(path, zone, cfg):
+        deleted.append((Path(path).name, zone.name))
+        return real_delete(path, zone, cfg)
+    monkeypatch.setattr(ob, "guarded_delete", tracked)
+    for day in range(5):
+        library_run(renv, day * 1440 + 10)
+    sets = ob._library_sets(renv.lib / "nexus-data", ob.LIBRARY_REPOSITORY_RE)
+    assert [s["name"] for s in sets] == [f"202611{d}T1025Z-daily-nexus" for d in (26, 27, 28)]
+    assert ("20261124T1025Z-daily-nexus", "library-repository") in deleted
+    assert len(list((renv.lib / "daily").iterdir())) == 5
+    unreadable = dict(sets[0], name="20261101T1025Z-daily-nexus", receipt=None)
+    failed = dict(sets[0], name="20261130T1025Z-daily-nexus", receipt={"items": {"K": {"status": "failed"}}})
+    plan = ob.plan_library_thinning([], [], renv.cfg, repository=[unreadable, *sets, failed])
+    assert unreadable["name"] in plan["keep"]
+    assert {s["name"] for s in sets} <= set(plan["keep"])
+    assert plan["remove"] == [{"name": failed["name"], "zone": "library-repository"}]
+
+
+def test_library_repository_reports_concurrent_source_changes_and_keeps_a_coherent_copy(renv, monkeypatch):
+    repo = renv.repository
+    prepare(renv)
+    old_head = git(repo, "rev-parse", "HEAD")
+    capture = ob._git_checkout_members
+    def advance_source(*args):
+        write(repo / "memory/claims/the-desk.md", "a concurrent new claim\n")
+        git(repo, "add", "memory/claims/the-desk.md")
+        git(repo, "commit", "-qm", "Concurrent source commit")
+        return capture(*args)
+    monkeypatch.setattr(ob, "_git_checkout_members", advance_source)
+    folder, item = repository_receipt(renv, library_run(renv, 10))
+    assert item["repositories"][str(repo)]["capture"]["source_changed"]
+    assert "source changed during capture" in item["note"].lower()
+    dest = renv.tmp / "concurrent-recovery"
+    dest.mkdir()
+    ob.restore_git_group(folder, item, dest, str(repo))
+    assert git(dest, f"--git-dir={dest / 'git'}", "rev-parse", "HEAD") == old_head
+    assert (dest / "changes/0/memory/claims/the-desk.md").read_text() == "a concurrent new claim\n"
+    assert item["fsck"] == "ok"
+
+
+def test_library_repository_missing_source_does_not_publish_or_rotate_old_copies(renv):
+    prepare(renv)
+    folder, _ = repository_receipt(renv, library_run(renv, 10))
+    renv.repository.rename(renv.tmp / "repository-aside")
+    entry = library_run(renv, 1450, expect=ob.EXIT_FAILED)
+    assert any("repository" in failure for failure in entry["failures"])
+    assert entry["thinning"]["skipped"] == "this run was not clean"
+    assert folder.is_dir() and len(list((renv.lib / "nexus-data").iterdir())) == 1
+
+
+def test_library_repository_status_catch_up_and_verify_detect_missing_or_corrupt_copy(renv):
+    prepare(renv)
+    settings = renv.cfg.pop("library_repository")
+    library_run(renv, 10)
+    renv.cfg["library_repository"] = settings
+    assert ob.library_due(renv.cfg, T0 + timedelta(minutes=20)), "new repository coverage catches up today"
+    assert any("nexus-data" in p for p in ob.library_status(renv.cfg, T0)["problems"])
+    folder, item = repository_receipt(renv, library_run(renv, 20))
+    assert not ob.library_due(renv.cfg, T0 + timedelta(minutes=30))
+    assert ob.library_status(renv.cfg, T0)["repository"]["newest"] == folder.name
+    assert any("nexus-data" in p for p in ob.library_status(renv.cfg, T0 + timedelta(hours=27))["problems"])
+    assert verify(renv)["checks"]["Library daily repository"]["fsck"] == "ok"
+    (folder / item["packed"][0]["file"]).write_bytes(b"broken recovery archive")
+    checked = verify(renv, 31, expect=ob.EXIT_FAILED)
+    assert checked["checks"]["Library daily repository"]["status"] == "failed"
 
 
 def every_library_byte(lib):

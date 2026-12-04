@@ -5,6 +5,11 @@
   "local_root": "/mnt/e/WSL-Backup",
   "library_root": "/mnt/e/__daniel347x/__Files/ManagerLibrary/system-backup",
   "library_credentials": "none",
+  "library_repository": {
+    "source": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
+    "newest": 3,
+    "level": 6
+  },
   "state_dir": "/var/lib/wsl-backup",
   "ladder": {
     "15m": 8,

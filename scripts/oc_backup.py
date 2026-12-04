@@ -29,6 +29,8 @@ E:\\WSL-Backup\\.staging-library, credential-free while library_credentials is "
 OpenCode's credential tables emptied, every known secret value masked, then every byte searched for each value),
 and moves each folder into ManagerLibrary\\system-backup under a new name, never overwriting and never inside
 SyncBack's 08:45-09:15 window; weekly it adds the host database and the full transcripts.
+Its separate daily nexus-data item reuses the Git recovery capture, repacks only the staged object store and
+keeps three recent Library capsules. It preserves Git bytes and includes ignored working files for this repository.
 
 Deletes: thinning and the tool's own leftovers only, each through guarded_delete: inside a marked root,
 path-resolved, name-checked, with flat snapshot folders and private Git staging workspaces. Sources are only read.
@@ -98,6 +100,7 @@ STAGE_FILE_RE = re.compile(r"[A-JLM]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
 LIBRARY_MEMORY_RE = re.compile(r"(\d{8}T\d{4}Z)-daily-memory")
+LIBRARY_REPOSITORY_RE = re.compile(r"(\d{8}T\d{4}Z)-daily-nexus")
 EXPORT_FILE_RE = re.compile(r"\d{8}-\d{6}-[^/\x00]*\.json\.gz")  # a pre-delete export keeps the daemon's own name
 LIBRARY_STAGE_FILE_RE = re.compile(f"(?:{SNAPSHOT_FILE_RE.pattern})|(?:{EXPORT_FILE_RE.pattern})")
 LIBRARY_STAGE = ".staging-library"
@@ -238,7 +241,7 @@ def _snapshot_zones(root, marker_id):
 
 def zones(cfg, library=False):
     """Where the tool deletes: thinned snapshots, crashed runs' temporary folders, staging copies, the Library's
-    staging folders and private Git workspaces; with library=True also its daily, weekly and memory sets
+    staging folders and private Git workspaces; with library=True also its daily, weekly, memory and repository sets
     (never its exports)."""
     root = check_root(cfg["local_root"], LOCAL_ID, cfg)
     stage = check_root(stage_dir(cfg), STAGE_ID, cfg)
@@ -257,6 +260,9 @@ def zones(cfg, library=False):
                                       LIBRARY_WEEKLY_RE, "dir", SNAPSHOT_FILE_RE)
         out["library-memory"] = Zone("library-memory", lib, LIBRARY_ID, Path(os.path.realpath(lib / "memory")),
                                       LIBRARY_MEMORY_RE, "dir", SNAPSHOT_FILE_RE)
+        out["library-repository"] = Zone("library-repository", lib, LIBRARY_ID,
+                                          Path(os.path.realpath(lib / "nexus-data")),
+                                          LIBRARY_REPOSITORY_RE, "dir", SNAPSHOT_FILE_RE)
     return out
 
 
@@ -1281,7 +1287,7 @@ def _stage_git_members(members, workspace):
 
 
 def _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots, excluded_roots, allow_ignored, slot):
-    """Measure live files against the already captured index and HEAD, not an index that can move under the scan."""
+    """Read changes against the captured index; the Library repository also includes every ignored working file."""
     rel = next((path.relative_to(root) for root in roots if path.is_relative_to(root)), Path(path.name))
     patterns = gcfg.get("exclude", [])
     record = {"path": str(path), "state": "missing"}
@@ -1316,6 +1322,10 @@ def _git_worktree_changes(cfg, gcfg, repo, path, admin, workspace, roots, exclud
     others = _git_read(cfg, gcfg, path, "ls-files", "-z", "--others", "--exclude-standard", *ignore_options,
                        options=source_index)
     untracked = {os.fsdecode(rel) for rel in others.split(b"\0") if rel and not rel.endswith(b"/")}
+    if gcfg.get("include_ignored"):
+        others = _git_read(cfg, gcfg, path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                           options=source_index)
+        untracked.update(os.fsdecode(rel) for rel in others.split(b"\0") if rel and not rel.endswith(b"/"))
     ignored = {rel for rel in allow_ignored.get(path, [])
                if Path(rel).parts and not Path(rel).is_absolute() and ".." not in Path(rel).parts
                and not _git_excluded(rel, patterns)
@@ -1419,8 +1429,27 @@ def _check_git_archive(cfg, gcfg, path, stage, packed):
         return manifest
 
 
+def _git_source_witness(repo):
+    """A bounded capture's source inventory: admin metadata and working-file stamps, without reading file bodies."""
+    tree = walk_tree(repo, ["."], lambda rel: ".git" in Path(rel).parts, stable=True)
+    rows = [(m["rel"], m.get("stamp") or m.get("link")) for m in
+            list(tree["files"].values()) + tree["links"] + _git_admin_members(repo)]
+    rows += [("unreadable", row) for row in tree["unreadable"]]
+    encoded = json.dumps(sorted(rows, key=lambda r: r[0]), sort_keys=True).encode()
+    return {"sha256": hashlib.sha256(encoded).hexdigest(), "working_files": len(tree["files"]),
+            "unreadable": len(tree["unreadable"])}
+
+
+# @beacon[
+#   id=backup@pack_git_repository,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=The shared Git recovery capture: stages objects and metadata, witnesses refs, checks connectivity and saves each checkout's changes against its captured index. The Library opts into ignored files, before/after source witnesses and repacking only the private staged object store; ordinary K copies stay unchanged.,
+# ]
 def _pack_git_repository(cfg, gcfg, repo, target, stage, roots, excluded_roots, allow_ignored, pool):
-    """Stage one coherent Git store and its working overlays, then write one archive."""
+    """Capture a Git store and overlays; optional Library compaction never writes in the source repository."""
+    before = _git_source_witness(repo) if gcfg.get("capture_witness") else None
+    started = iso(utc_now())
     with _git_workspace(cfg, stage) as workspace:
         objects = _stage_git_members(_git_admin_members(repo, objects=True), workspace)
         admin = _git_admin_members(repo)
@@ -1429,29 +1458,49 @@ def _pack_git_repository(cfg, gcfg, repo, target, stage, roots, excluded_roots, 
             raise SnapshotError("Git refs or worktree registrations changed during staging")
         _git_fsck(cfg, gcfg, workspace, full=False)
         records, work = _git_checkout_members(cfg, gcfg, repo, workspace, roots, excluded_roots, allow_ignored, pool)
-        index = _bytes_member("index.json", json.dumps({"repository": str(repo), "worktrees": records}, indent=1).encode())
+        capture = {}
+        if before is not None:
+            after = _git_source_witness(repo)
+            capture = {"started_at": started, "finished_at": iso(utc_now()), "before": before, "after": after,
+                       "source_changed": before != after,
+                       "basis": "Captured refs and indexes with working bytes read during the capture window."}
+        manifest = {"repository": str(repo), "worktrees": records}
+        if capture:
+            manifest["capture"] = capture
+        if gcfg.get("compact"):
+            # Only this disposable Git store is repacked. Keep unreachable packed objects as well as all refs,
+            # reflogs and indexes; loose unreachable objects remain in the staged store too.
+            _git_read(cfg, gcfg, workspace, "repack", "-a", "-d", "--keep-unreachable",
+                      options=(f"--git-dir={workspace / 'git'}", f"--work-tree={workspace}"))
+            tree = walk_tree(workspace, ["git/objects"], [], stable=True)
+            pointers = [m for m in objects if _git_external_object_pointer(m["rel"])]
+            objects = tree["dirs"] + tree["links"] + list(tree["files"].values()) + pointers
+            _git_fsck(cfg, gcfg, workspace, full=False)
+        index = _bytes_member("index.json", json.dumps(manifest, indent=1).encode())
         pack = _pack_members((target, gcfg.get("level", 1), [*objects, *metadata, *work, index]))
         if pack["errors"] or pack["short"]:
             raise SnapshotError(f"a staged member could not be read: {(pack['errors'] or pack['short'])[0]}")
     return ({k: pack[k] for k in ("file", "bytes", "sha256", "files", "raw_bytes")},
-            {"file": target.name, "worktrees": len(records), "dirty": sum(r["state"] == "changed" for r in records),
-             "working_bytes": sum(m.get("size", 0) for m in work)})
+             {"file": target.name, "worktrees": len(records), "dirty": sum(r["state"] == "changed" for r in records),
+              "working_bytes": sum(m.get("size", 0) for m in work), **({"capture": capture} if capture else {})})
 
 
 # @beacon[
 #   id=backup@pack_git_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Group K: stages objects first, witnesses refs and worktree registrations together and checks connectivity offline. Each worktree overlay uses the saved index. Retries missed repositories in later passes; publishes every good archive even when others miss, recording the per-repository streak. No checkout copies or source writes.,
+#   comment=Captures the ordinary K roots or an explicit repository list for the daily Library item, using the shared staged Git capture. Retries misses in later passes and records each repository independently; no source writes. K's exclusions and retention are unchanged.,
 # ]
 def pack_git_group(cfg, name, gcfg, tmpdir, zones_, earlier):
-    """Capture each repository independently, retry misses later, and publish the successful subset."""
+    """Capture discovered or explicitly named repositories independently, retrying misses in later passes."""
     started = time.monotonic()
     roots = sorted({_git_path(cfg, path) for path in gcfg.get("roots", [])})
     excluded_roots = [_git_path(cfg, path) for path in gcfg.get("exclude_worktree_roots", [])]
     allow_ignored = {_git_path(cfg, path): values for path, values in gcfg.get("allow_ignored", {}).items()}
     patterns = gcfg.get("exclude", [])
-    repos, missing = set(), []
+    explicit = {_git_path(cfg, path) for path in gcfg.get("repositories", [])}
+    repos = {p for p in explicit if (p / ".git").is_dir() and not (p / ".git").is_symlink()}
+    missing = [str(p) for p in explicit - repos]
     for root in roots:
         try:
             repos.update(p for p in root.iterdir() if not p.is_symlink() and not _git_excluded(p.name, patterns)
@@ -1805,7 +1854,7 @@ def _cleanup_leftovers(cfg, zones_):
 #   id=backup@run_snapshot,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup run: checks the local and stage markers, takes the single-flight lock, marks the current run and publishes this tier's shared and own-folder copies with receipts. Daily includes K (and its optional second disk); Git data never goes to the Library. Latches shrink alarms and thins after a clean run. The daily Library job or hourly catch-up follows under the same lock. Exit 0 ok or skipped, 1 failed, 3 alarm.,
+#   comment=oc.sh backup run: publishes this tier's snapshots under the single-flight lock, latches shrink alarms and thins after a clean run. Daily includes ordinary K and its optional second disk; these local snapshots stay out of the Library, whose job makes its own nexus-data capture. The Library job or hourly catch-up follows under the same lock. Exit 0 ok or skipped, 1 failed, 3 alarm.,
 # ]
 def run_snapshot(cfg, tier, now=None, library=None):
     """Snapshot this tier, copy K to its configured second disk if enabled, thin, then run the Library job if due."""
@@ -2649,7 +2698,7 @@ def _check_item(item, out_dir, needles, workers):
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library folder from good local snapshots: the daily set (A, B, changed C, G, H settings, I), separate daily memory index M, new exports, or weekly transcripts and host. M stays outside the daily set's long rotation. Credential checks and scrubbing are best effort and never block a copy.,
+#   comment=Builds a daily Library set, separate memory index or live nexus-data Git recovery item, new exports, or weekly transcripts and host. Memory and repository items have independent three-copy retention. Git bytes are preserved intact; other credential scrubs remain best effort.,
 # ]
 def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
     """Fill tmpdir for one Library folder; returns its items and failures (each item records what it carries)."""
@@ -2733,7 +2782,34 @@ def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
         run_item("F", lambda: _library_sqlite(cfg, "F", sources["F"], tmpdir, secrets, zl, workers))
     elif kind == "memory":
         run_item("M", lambda: _library_sqlite(cfg, "M", sources["M"], tmpdir, secrets, zl, workers))
+    elif kind == "repository":
+        run_item("K", lambda: _library_repository(cfg, tmpdir, zl))
     return items, failures
+
+
+# @beacon[
+#   id=backup@library_repository,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=The daily Library copy of the whole nexus-data repository: reuses the Git capture/retries and verifier, includes ignored working files, compacts only the staged store, preserves Git bytes and records concurrent source changes. No ordinary K repository is added to the Library.,
+# ]
+def _library_repository(cfg, tmpdir, zl):
+    """Build and verify one byte-preserving Git recovery capsule for the configured Library repository."""
+    settings = cfg["library_repository"]
+    source = _git_path(cfg, settings["source"])
+    gcfg = {"title": "nexus-data repository", "repositories": [str(source)], "level": settings.get("level", 6),
+            "include_ignored": True, "capture_witness": True, "compact": True}
+    item = pack_git_group(cfg, "K", gcfg, tmpdir, zl, {})
+    if item.get("missing_required") or item.get("missed_repositories") or str(source) not in item["repositories"]:
+        raise SnapshotError(f"the Library repository could not be captured: "
+                            f"{item.get('missed_repositories') or item.get('missing_required')}")
+    checked = _verify_git_group(cfg, gcfg, tmpdir, item, zl["git-check"])
+    item.update(fsck=checked["fsck"], credentials="Git recovery bytes preserved intact", checked=True)
+    capture = item["repositories"][str(source)]["capture"]
+    if capture["source_changed"]:
+        item["note"] = ("The source changed during capture. This copy preserves the captured refs and indexes "
+                        "with working bytes read during the recorded window; later edits need the next copy.")
+    return item
 
 
 def _library_c_state(lib, ctx):
@@ -2921,11 +2997,12 @@ def _move_in(tmpdir, final):
 #   id=backup@plan_library_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The Library's rotation: daily sets keep 14 days and monthly firsts, weekly items keep 4, and the separate memory index keeps its newest 3 good copies. Unreadable receipts stay, exports never rotate, and the shared per-run removal cap still applies.,
+#   comment=The Library's rotation: daily sets keep 14 days and monthly firsts, weekly items keep 4, and the separate memory and nexus-data items each keep their newest 3 good copies. Unreadable receipts stay, exports never rotate, and the shared removal cap still applies.,
 # ]
-def plan_library_thinning(daily, weekly, cfg, tz=None, memory=None):
-    """Plan the existing daily and weekly rotation plus M's independent newest-copy retention."""
+def plan_library_thinning(daily, weekly, cfg, tz=None, memory=None, repository=None):
+    """Keep the shared daily/weekly rotation and independent memory/repository newest-copy retention."""
     memory = memory or []
+    repository = repository or []
     tz = tz or datetime.now().astimezone().tzinfo
     rules = cfg.get("library_retention", {})
     keep_days, keep_weeks = int(rules.get("daily", 14)), int(rules.get("weekly", 4))
@@ -2936,7 +3013,7 @@ def plan_library_thinning(daily, weekly, cfg, tz=None, memory=None):
 
     local = lambda s: s["at"].astimezone(tz)
     good = [s for s in daily if s["receipt"]]
-    for snap in daily + weekly + memory:
+    for snap in daily + weekly + memory + repository:
         if not snap["receipt"]:
             mark(snap, "its receipt is unreadable: kept")
     for snap in _bucket_firsts(good, lambda s: local(s).date())[-keep_days:]:
@@ -2956,10 +3033,16 @@ def plan_library_thinning(daily, weekly, cfg, tz=None, memory=None):
     good_memory = [s for s in memory if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
     for snap in good_memory[-newest:]:
         mark(snap, f"daily memory: among the newest {newest} good copies")
-    candidates = sorted((s for s in daily + weekly + memory if s["name"] not in keep),
+    newest = int((cfg.get("library_repository") or {}).get("newest", 3))
+    good_repository = [s for s in repository
+                       if ((s["receipt"] or {}).get("items") or {}).get("K", {}).get("status") == "ok"]
+    for snap in good_repository[-newest:]:
+        mark(snap, f"daily repository: among the newest {newest} good copies")
+    candidates = sorted((s for s in daily + weekly + memory + repository if s["name"] not in keep),
                         key=lambda s: (s["at"], s["name"]))
     cap = int(cfg.get("max_removals_per_run", 4))
-    return {"keep": keep, "remove": [{"name": s["name"], "zone": "library-memory" if s in memory else
+    return {"keep": keep, "remove": [{"name": s["name"], "zone": "library-repository" if s in repository else
+                                     "library-memory" if s in memory else
                                      "library-daily" if s in daily else "library-weekly"}
                                      for s in candidates[:cap]], "deferred": [s["name"] for s in candidates[cap:]]}
 
@@ -2979,7 +3062,7 @@ def apply_library_thinning(cfg, plan, zl):
 
 
 def library_due(cfg, now=None):
-    """Catch up a missing daily set or memory copy after 05:15, outside SyncBack's window, unless a run failed today."""
+    """Catch up a missing daily, memory or repository copy after 05:15, unless a Library run failed today."""
     local = (now or _local_now()).astimezone()
     if (local.hour, local.minute) < (5, 15):
         return False
@@ -2991,11 +3074,16 @@ def library_due(cfg, now=None):
             return False
         sets = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
         if sets and sets[-1]["at"].astimezone(local.tzinfo).date() == local.date():
-            if "M" not in cfg["groups"]:
-                return False
-            memory = [s for s in _library_sets(lib / "memory", LIBRARY_MEMORY_RE)
-                      if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
-            if memory and memory[-1]["at"].astimezone(local.tzinfo).date() == local.date():
+            extras = []
+            if "M" in cfg["groups"]:
+                extras.append(("memory", LIBRARY_MEMORY_RE, "M"))
+            if cfg.get("library_repository"):
+                extras.append(("nexus-data", LIBRARY_REPOSITORY_RE, "K"))
+            def present(folder, pattern, group):
+                good = [s for s in _library_sets(lib / folder, pattern)
+                        if ((s["receipt"] or {}).get("items") or {}).get(group, {}).get("status") == "ok"]
+                return good and good[-1]["at"].astimezone(local.tzinfo).date() == local.date()
+            if all(present(*extra) for extra in extras):
                 return False
         last = read_json(Path(cfg["local_root"]) / "receipts" / "library-last-run.json") or {}
         when = _age_minutes(last.get("started_at"), local.astimezone(timezone.utc))
@@ -3028,10 +3116,10 @@ def _library_guarded(cfg, root, now=None, weekly=None, dry_run=False, catch_up=F
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The Library job under the existing run lock: builds the daily set, separate daily memory index, exports and due weekly items in staging, checks them and moves each into a new dated folder outside SyncBack's window. Rotates only after a clean run with no latched alarm. A dry run builds and checks but moves nothing.,
+#   comment=The Library job under the existing run lock: builds the daily set, separate memory and nexus-data recovery items, exports and due weekly items in staging, verifies them and publishes new dated folders outside SyncBack's window. Independent retention runs only after a clean job with no alarm; a dry run moves nothing.,
 # ]
 def run_library(cfg, now=None, weekly=None, dry_run=False):
-    """Build the daily Library set, memory index and due weekly items under the existing run lock."""
+    """Build the daily Library items and due weekly copies under the existing run lock."""
     try:
         zones_ = zones(cfg)
     except GuardError as error:
@@ -3097,6 +3185,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
         [p for p in plan if p[0] == "host"]
     if "M" in cfg["groups"]:
         plan.append(("memory", f"{stamp}-daily-memory", "library-memory", "M"))
+    if cfg.get("library_repository"):
+        plan.append(("repository", f"{stamp}-daily-nexus", "library-repository", None))
     ctx = {"lib": lib, "b_staged": None}
     entry.update(sets={}, items={}, failures=[], problems=[], moved=[], notes=[])
     refused = None
@@ -3149,7 +3239,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
     else:
         tplan = plan_library_thinning(_library_sets(lib / "daily", LIBRARY_DAILY_RE),
                                       _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE), cfg, tz,
-                                      memory=_library_sets(lib / "memory", LIBRARY_MEMORY_RE))
+                                      memory=_library_sets(lib / "memory", LIBRARY_MEMORY_RE),
+                                      repository=_library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE))
         entry["thinning"]["removed"], problems = apply_library_thinning(cfg, tplan, zl)
         entry["problems"] += problems
     outcome = "failed" if entry["failures"] else "refused" if refused else "ok"
@@ -3195,7 +3286,7 @@ def _library_line(item):
 
 
 def library_status(cfg, now):
-    """Report freshness and disk use for the Library's daily, memory and weekly sets, exports and last run."""
+    """Report freshness and disk use for the Library's daily, memory, repository and weekly items."""
     out = {"root": cfg.get("library_root"), "credentials": cfg.get("library_credentials", "none"), "problems": []}
     stale = cfg.get("stale_minutes", {})
     try:
@@ -3207,6 +3298,7 @@ def library_status(cfg, now):
     weekly = [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE) if s["receipt"]]
     exports = _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))
     memory = _library_sets(lib / "memory", LIBRARY_MEMORY_RE) if "M" in cfg["groups"] else []
+    repository = _library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE) if cfg.get("library_repository") else []
     age = lambda s: _age_minutes(s["receipt"].get("finished_at"), now) if s.get("receipt") else None
     out["daily"] = {"count": len(daily), "newest": daily[-1]["name"] if daily else None,
                     "age_minutes": age(daily[-1]) if daily else None}
@@ -3221,6 +3313,13 @@ def library_status(cfg, now):
                          "age_minutes": age(good[-1]) if good else None}
         if not good or out["memory"]["age_minutes"] is None or out["memory"]["age_minutes"] > limit:
             out["problems"].append(f"Library: no daily memory index within {limit / 60:.0f} h")
+    if cfg.get("library_repository"):
+        good = [s for s in repository if ((s["receipt"] or {}).get("items") or {}).get("K", {}).get("status") == "ok"]
+        out["repository"] = {"count": len(good), "newest": good[-1]["name"] if good else None,
+                             "age_minutes": age(good[-1]) if good else None,
+                             "source": cfg["library_repository"]["source"]}
+        if not good or out["repository"]["age_minutes"] is None or out["repository"]["age_minutes"] > limit:
+            out["problems"].append(f"Library: no daily nexus-data repository within {limit / 60:.0f} h")
     out["weekly"] = {}
     for label in ("host", "transcripts"):
         own = [s for s in weekly if s["label"] == label]
@@ -3232,7 +3331,7 @@ def library_status(cfg, now):
     out["exports"] = {"folders": len(exports), "files": sum(len(((e["receipt"] or {}).get("items") or {})
                                                                 .get("H", {}).get("exports") or {}) for e in exports)}
     total = 0
-    for snap in daily + weekly + exports + memory:
+    for snap in daily + weekly + exports + memory + repository:
         with contextlib.suppress(OSError):
             total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
     out["bytes"] = total
@@ -4097,6 +4196,8 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                         "exports": _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))}
             if "M" in cfg["groups"]:
                 lib_sets["memory"] = _library_sets(lib / "memory", LIBRARY_MEMORY_RE)
+            if cfg.get("library_repository"):
+                lib_sets["repository"] = _library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE)
         except GuardError as error:
             checks["library"] = {"status": "failed", "error": str(error)}
     # 1. Every packed file's checksum: every local snapshot (or the one) and every Library set.
@@ -4213,6 +4314,16 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                 snap = good[-1]
                 checks[key] = {"status": "ok", "snapshot": snap["name"]}
                 db_jobs.append((key, snap["path"], "M", snap["receipt"]["items"]["M"], ()))
+        if lib and cfg.get("library_repository"):
+            good = [s for s in newest.get("repository", [])
+                    if (s["receipt"].get("items") or {}).get("K", {}).get("status") == "ok"]
+            key = "Library daily repository"
+            if not good:
+                checks[key] = {"status": "failed", "error": "the Library holds no good repository copy"}
+            else:
+                snap = good[-1]
+                checks[key] = {"status": "ok", "snapshot": snap["name"]}
+                git_jobs.append((key, snap, snap["receipt"]["items"]["K"], None))
         for g, folder, group, gentry, empty in db_jobs:
             try:
                 checks[g].update(_verify_db(cfg, folder, group, gentry, stage, empty))
@@ -4240,7 +4351,7 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
             try:
                 if gentry.get("status") != "ok":
                     raise SnapshotError(gentry.get("error") or "no good Git copy")
-                checks[key].update(_verify_git_group(cfg, cfg["groups"]["K"], snap["path"], gentry,
+                checks[key].update(_verify_git_group(cfg, cfg["groups"].get("K", {}), snap["path"], gentry,
                                                      zones_["git-check"], sources=sources))
             except (OSError, SnapshotError, EOFError, tarfile.TarError, ValueError, zlib.error) as error:
                 checks[key].update(status="failed", error=f"{type(error).__name__}: {error}"[:300])
