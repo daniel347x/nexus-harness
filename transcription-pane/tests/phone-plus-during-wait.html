@@ -184,6 +184,10 @@
       el('mic').click(); await until(()=>el('mic').dataset.state==='paused','B pauses');   // its chunk goes
       await until(()=>pillText(p,B)?.includes('Refined chunk 3'),'B\'s chunk lands in B');
       check('2 · B\'s pill holds only B\'s words',pillText(p,B)==='Refined chunk 3 prose.',JSON.stringify(pillText(p,B)));
+      // The recorder has no destination of its own: the earlier tap showed A so
+      // Dan could cancel it. Return to B before finishing B's words.
+      d.querySelector('#m-drafts .dr-chip[data-id="'+B+'"]').click();
+      await until(()=>shownPill(p)===B,'B back in the box');
       el('mic-pause').click(); await sleep(60);
       await until(()=>fixture.sends.length===1,'B sends itself once');
       check('2 · B alone sent, once',fixture.sends[0].submitted==='Refined chunk 3 prose.',JSON.stringify(fixture.sends[0].submitted));
@@ -224,6 +228,7 @@
       el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);  // ⏸: chunk 2
       el('mic-pause').click(); await until(()=>el('send-cancel').hidden===false,'A has a waiting Send');
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','a fresh pill records');   // 🎙 on the busy pill, no ＋ first
+      await until(()=>pillText(p,A)===openText+'\n\nRefined chunk 1 prose.','A\'s first chunk cleanup while the second stays held');
       const fresh=shownPill(p),aWords=pillText(p,A);
       check('4 · the chunks phase: 🎙 on the busy pill opens a fresh pill and records at once',
         fresh!==A&&el('mic').dataset.state==='recording'&&aWords===openText+'\n\nRefined chunk 1 prose.',{fresh,A,aWords});
