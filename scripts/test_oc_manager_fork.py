@@ -859,9 +859,9 @@ def test_the_native_note_names_the_actual_opencode_tools_and_not_the_claude_ones
     doctrine = oc_seat.launch_doctrine(sid=NEW, session="227", title="X", forklift=forklift, bell="auto",
                                        runtime="opencode")
     assert "(the `shell` tool, `timeout: 300000`; --row is the job's codebook row" in doctrine
-    assert "write its job file and launch it in one `shell` call" in doctrine
+    assert "write its job file (and any shape Brief file) and launch it in one `shell` call" in doctrine
     assert "Bash `timeout`" not in doctrine and "Bash call" not in doctrine
-    assert "one `workflowy_node` (`verb: edit`) search/replace" in doctrine
+    assert "Write nothing to the Board, Residue or .oc_config.json." in doctrine
     assert text.endswith("never a native subagent for program work.")
 
 
@@ -882,10 +882,14 @@ def test_the_native_note_keeps_every_duty_of_the_shared_doctrine(forklift):
                   "PROGRAM ENGAGEMENT [ap:FWSV8B], in your routing reads, gives the guidelines",
                   "Leave the `subagent` tool unused (never for program work)"):
         assert words in text, words
-    for words in ("You are the Manager for each program you launch", "only local Anchor Points in this session's Dock",
-                  f"Created by {'forklift' if forklift else 'quick fork worker'} \"X\" (ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9).",
-                  "Edit no other existing Anchor Point", "its one Board-row insert",
-                  "Launch each program once, in the foreground",
+    for words in ("You launch for the Manager, one program at a time, by ⚡ QUICK PROGRAM [ap:XUWU84] "
+                  "*For the Manager* (in this group)",
+                   "only local Anchor Points in this session's Dock",
+                   f"Created by {'forklift' if forklift else 'quick fork worker'} \"X\" (ses_0a1b2c3d4e5f60718293a4b5c6d7e8f9).",
+                   "Edit no other existing Anchor Point",
+                   "`oc.sh quick` writes each program's card and no Board row; the Manager adds a full program's "
+                   "Board row from your report.",
+                   "Launch each program once, in the foreground",
                   "Skip QUICK PROGRAM's background launch and its doorbell step"):
         assert words in doctrine, words
     assert "launch no program" not in text and "You are no longer the Manager" not in text
