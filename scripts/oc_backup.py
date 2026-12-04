@@ -2979,8 +2979,7 @@ def apply_library_thinning(cfg, plan, zl):
 
 
 def library_due(cfg, now=None):
-    """The hourly catch-up: today's Library set is missing, it is past 05:15 and outside SyncBack's window, and no
-    Library run failed today (a failure waits for a fix, and status is red meanwhile)."""
+    """Catch up a missing daily set or memory copy after 05:15, outside SyncBack's window, unless a run failed today."""
     local = (now or _local_now()).astimezone()
     if (local.hour, local.minute) < (5, 15):
         return False
@@ -2992,7 +2991,12 @@ def library_due(cfg, now=None):
             return False
         sets = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
         if sets and sets[-1]["at"].astimezone(local.tzinfo).date() == local.date():
-            return False
+            if "M" not in cfg["groups"]:
+                return False
+            memory = [s for s in _library_sets(lib / "memory", LIBRARY_MEMORY_RE)
+                      if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
+            if memory and memory[-1]["at"].astimezone(local.tzinfo).date() == local.date():
+                return False
         last = read_json(Path(cfg["local_root"]) / "receipts" / "library-last-run.json") or {}
         when = _age_minutes(last.get("started_at"), local.astimezone(timezone.utc))
         if last.get("outcome") == "failed" and when is not None and when < (local.hour * 60 + local.minute):

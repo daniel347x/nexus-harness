@@ -940,9 +940,11 @@ def test_memory_status_and_verify_notice_a_missing_library_copy(menv):
     report = ob.library_status(menv.cfg, T0)
     assert report["memory"]["count"] == 1
     assert not any("memory index" in p for p in report["problems"])
+    assert not ob.library_due(menv.cfg, T0 + timedelta(minutes=20))
     assert any("memory index" in p for p in ob.library_status(menv.cfg, T0 + timedelta(hours=27))["problems"])
     folder = next((menv.lib / "memory").iterdir())
     ob.guarded_delete(folder, ob.zones(menv.cfg, library=True)["library-memory"], menv.cfg)
+    assert ob.library_due(menv.cfg, T0 + timedelta(minutes=20)), "catch up M even if today's daily set already landed"
     entry = verify(menv, expect=ob.EXIT_FAILED)
     assert entry["checks"]["Library daily memory"]["status"] == "failed"
 
