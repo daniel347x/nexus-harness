@@ -454,6 +454,7 @@ RATE_MODEL_AGENTS = {
     ("openai", "gpt-6.2-astra"): "astra62",
     ("xai", "grok-4.7"): "grok47sub",
     ("zai-coding-plan", "glm-5.3"): "glm53sub",
+    ("zai-coding-plan", "glm-5.4"): "glm54sub",
     ("zai-coding-plan", "glm-5.3-flash"): "glm53sub-flash",
     ("kimi-code-plan-global", "k3.1-pro"): "kimi31",
 }

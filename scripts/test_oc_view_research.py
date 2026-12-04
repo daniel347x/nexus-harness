@@ -667,12 +667,12 @@ def test_grok_start_refusal_falls_back_once_to_glm_and_not_to_gpt(tmp_path, monk
     monkeypatch.setattr(research.seat, "start_quick", start)
     monkeypatch.setattr(research.seat, "wait_any", lambda sid, max_s: 0)
     monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {
-        "gatherer": {"sessionId": sid, "status": "available", "model": "zai-coding-plan/glm-5.3", "effort": "high",
+        "gatherer": {"sessionId": sid, "status": "available", "model": "zai-coding-plan/glm-5.4", "effort": "high",
                      "input": 1, "output": 1, "reasoning": 0, "cache_read": 0, "cache_write": 0, "cost": 0},
         "helpers": []})
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
     assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.GROK_START_FALLBACK]
-    assert launches[1]["model"].startswith("zai-coding-plan/glm-5.3")
+    assert launches[1]["model"].startswith("zai-coding-plan/glm-5.4")
     assert not any("gpt-6.1-sol" in item["model"] or item["agent"].startswith("quick-sol") for item in launches)
     assert result["investigator"]["agent"] == research.GROK_START_FALLBACK
     assert result["investigator"]["fallback"] is True
@@ -1205,10 +1205,10 @@ def test_the_start_fallback_and_the_default_follow_the_mode(tmp_path, monkeypatc
                                                **kwargs)
         return [agent for agent, _, _ in started], facts
 
-    assert research.research_fallback() == "quick-glm53sub-max"
+    assert research.research_fallback() == "quick-glm54sub-max"
     assert research.research_fallback(no_chinese=True) == "quick-haiku55-xhigh"
     agents, facts = launch(fallback=research.research_fallback())
-    assert agents == ["quick-grok47sub-xhigh", "quick-glm53sub-max"] and facts["fallback"] is True
+    assert agents == ["quick-grok47sub-xhigh", "quick-glm54sub-max"] and facts["fallback"] is True
     assert started[-1][1:] == ("A", 0.5)
     agents, facts = launch(fallback=research.research_fallback(no_chinese=True), no_chinese=True)
     assert agents == ["quick-grok47sub-xhigh", "quick-haiku55-xhigh"] and facts["noChinese"] is True

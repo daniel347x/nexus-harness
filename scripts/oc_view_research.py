@@ -29,7 +29,7 @@ Tool mode (``run["tools"]``, the run's tool_numbers; specification [ap:GMOCN3] �
 gatherer its own brief (prepare_research's tool form: the job by route, outside or select; the
 frame, the earlier questions and the question inline in its first message; asking the program's
 agents; the dossier and ``earlier N``; ``view_run --measure``), its own default and start fallback
-(``quick-grok47sub-xhigh``; ``quick-glm53sub-max``, under the rule ``quick-haiku55-xhigh``,
+(``quick-grok47sub-xhigh``; ``quick-glm54sub-max``, under the rule ``quick-haiku55-xhigh``,
 OC_VIEW_RESEARCH_FALLBACK), and renders its manifest by node identity into packet evidence
 (``text``) and outside material (``outsideText``) through render_handoff, the render the owner
 and ``view_run --measure`` share.
@@ -66,7 +66,7 @@ import oc_seat as seat
 DEFAULT_RESEARCH_AGENT = "quick-grok47sub-high"
 RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
 # A Grok start refusal falls back here once. Never the CAST row's Sol fallback.
-GROK_START_FALLBACK = "quick-glm53sub-high"
+GROK_START_FALLBACK = "quick-glm54sub-high"
 # The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a program below): no Chinese-provider model runs for
 # the boom. Company-facing programs carry it automatically, whoever starts the boom (CAST [ap:DDXU5A]'s exception):
 # root AP core -> root UUID. The providers are an allow-list, so a new Chinese provider never slips through.
@@ -77,7 +77,7 @@ NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai")
 # Tool mode's gatherer ([ap:GMOCN3] §6.4, §10): its default (research_agent_choice(tools=True); the sealed boom keeps
 # DEFAULT_RESEARCH_AGENT) and its one start fallback (research_fallback), GLM's highest level and, under the rule, Haiku.
 TOOL_RESEARCH_AGENT = "quick-grok47sub-xhigh"
-TOOL_START_FALLBACK = "quick-glm53sub-max"
+TOOL_START_FALLBACK = "quick-glm54sub-max"
 TOOL_NO_CHINESE_FALLBACK = "quick-haiku55-xhigh"
 RESEARCH_FALLBACK_ENV = "OC_VIEW_RESEARCH_FALLBACK"
 # The tool-mode gatherer's legwork helpers: CAST's helper default; under the no-Chinese rule NO_CHINESE_FALLBACK only.
@@ -185,7 +185,7 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 
 def research_fallback(*, no_chinese=False) -> str:
     """Tool mode's one start fallback for a Grok gatherer refused before a session exists: OC_VIEW_RESEARCH_FALLBACK
-    when it names a registered quick agent (allowed under the rule), else quick-glm53sub-max, or under the no-Chinese
+    when it names a registered quick agent (allowed under the rule), else quick-glm54sub-max, or under the no-Chinese
     rule quick-haiku55-xhigh. The sealed boom keeps _launch_gatherer's own GROK_START_FALLBACK / NO_CHINESE_FALLBACK."""
     default = TOOL_NO_CHINESE_FALLBACK if no_chinese else TOOL_START_FALLBACK
     env = (os.environ.get(RESEARCH_FALLBACK_ENV) or "").strip()
