@@ -5,8 +5,10 @@ The four no-op kinds of symptom 2 ([ap:X6YKXD]) as fixtures, the cause table on 
 (read from the Claude host's receipts and OpenCode's user messages on 2026-11-30), doubt ringing, a stall after a
 Manager's word ringing once on both runtimes, the boom's three lost inputs ([ap:0F7Z97] §3: the first after a
 registration, the first after a followed handover, two in one pass), the fork doorbell's claim on the new rows, and
-the batch record. Every scenario is played through Meta's in-memory feeds (the cards, sessions, records and write
-journal the keeper's one look reads): the watches see only Meta's journal and views, as in production.
+the batch record. A halt told by its question, never by its card's time: one unchanged open question rings once,
+its re-stops after Dan's or a Manager's word rest, and the Docket's 12-04 day replays ([ap:0WO8YD], [ap:SXD4S0]).
+Every scenario is played through Meta's in-memory feeds (the cards, sessions, records and write journal the keeper's
+one look reads): the watches see only Meta's journal and views, as in production.
 """
 from __future__ import annotations
 
@@ -161,7 +163,8 @@ class World:
     def facts_args(self):
         f = self.facts
         return {"state": f["state"], "result": f["result"], "landed": f["landed"], "heading": f["heading"],
-                "owed": (f["card"] or {}).get("owed"), "question": f["question"], "why": f["why"]}
+                "owed": (f["card"] or {}).get("owed"), "question": f["question"], "why": f["why"],
+                "card_state": (f["card"] or {}).get("state"), "card_at": (f["card"] or {}).get("at") or 0}
 
     def world(self):
         return {"ring": lambda w, ring, now: self.rings.append(ring) or {"n": len(self.rings), "to": "inbox",
@@ -291,9 +294,12 @@ def user(mid, at, stamp):
     return {"id": mid, "type": "user", "time": {"created": at * 1000}, "metadata": {"stamp": stamp} if stamp else {}}
 
 
-def facts(*, state="working", result=None, landed=None, heading=None, owed=None, question=None, why=()):
+def facts(*, state="working", result=None, landed=None, heading=None, owed=None, question=None, why=(),
+          card_state=None, card_at=0):
+    """A program's records as a World plays them; ``card_state``/``card_at``: its 📇 card's Result (oc.sh card)."""
     return {"kind": "quick", "state": state, "result": result, "landed": landed, "heading": heading,
-            "question": question, "card": {"state": None, "at": 0, "owed": list(owed or [])}, "why": list(why)}
+            "question": question, "card": {"state": card_state, "at": card_at, "owed": list(owed or [])},
+            "why": list(why)}
 
 
 def watched(store, *, target=COND, conductor=True):
@@ -597,6 +603,261 @@ def test_a_watch_registered_from_inside_a_running_event_loop_still_finds_its_con
         return ia.describe_target(PROG)                                  # synchronous, inside the launch's loop
     assert asyncio.run(a_launch()) == {"target": COND, "program": PROG, "conductor": True, "why": None}
     assert ia.describe_target(PROG)["target"] == COND                    # and from plain code (inbox_agent watch)
+
+
+# ------------------------------------------------------------------ a halt rings once per question ([ap:0WO8YD])
+
+QUESTION = "The earlier build-go question remains unanswered while Dan discusses the revised design."
+WORD = {"dan": CLAUDE["Manager's Dan rules"], "manager": CLAUDE["fork's steer"]}
+
+
+def snap(**kw):
+    """A facts snapshot as ``W.snapshot`` makes it: a quick program at work, nothing landed, asked or owed."""
+    return {"kind": "quick", "state": "running", "result": None, "landed": None, "heading": None, "question": None,
+            "card_state": None, "card_at": 0, "owed": [], "unreadable": False, **kw}
+
+
+HALTED = snap(state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1)
+
+
+@pytest.mark.parametrize("base, now, changes", [
+    (HALTED, {**HALTED, "card_at": T0 + 700}, []),
+    (snap(question=QUESTION, card_state="running", card_at=T0 + 650), {**HALTED, "card_at": T0 + 800}, []),
+    (snap(question=QUESTION, card_state="halted", card_at=T0 + 1), {**HALTED, "card_at": T0 + 800}, []),
+    (snap(state="halted", card_state="halted", card_at=T0 + 1), snap(state="halted", card_state="halted",
+                                                                    card_at=T0 + 700), []),
+    (None, HALTED, ["halt"]),
+    ({**HALTED, "question": "May I deploy?"}, HALTED, ["halt"]),
+    (snap(), HALTED, ["halt"]),
+    (snap(), snap(state="halted"), ["halt"]),
+    (snap(card_state="running"), snap(state="halted", card_state="halted"), ["halt"]),
+    (HALTED, {**HALTED, "question": None}, ["halt"]),
+    (snap(question="Which schema?"), snap(question="Which schema, now?"), ["question"]),
+], ids=["the card's time alone", "back from running, its card rewritten", "back from running, its card kept",
+        "no question, the card's time alone", "a first read", "a changed question", "a question asked as it halts",
+        "a silent first halt", "a silent halt after a running card", "its question withdrawn",
+        "a question asked at work"])
+def test_a_halt_is_told_by_its_question_never_by_the_cards_time(base, now, changes):
+    """[ap:0WO8YD] on [ap:V6J5NV]: the old rule rang a halt whenever a halted program's card got a new Result time or
+    it came back to halted from a stop that was not one, so one unchanged open question rang Dan again and again on
+    12-04. A halt is a first read, a changed question, or a halt that names no question after a stop that was not one
+    (it has no question to be told by, so it still rings); the same non-empty question across a re-stop is no news."""
+    assert W.facts_changed(base, now) == changes
+
+
+OWED = ["Dan: the revised design is ready for the ongoing discussion.", "Dan: the paused state remains a proposal."]
+REWORDED = ["Dan: the two answers are ready for the ongoing discussion.", OWED[1]]
+NEW_ROW = "the Manager: confirm the archive cut"
+
+
+@pytest.mark.parametrize("base, now, changes", [
+    ({**HALTED, "owed": OWED}, {**HALTED, "owed": REWORDED, "card_at": T0 + 700}, []),
+    ({**HALTED, "owed": OWED}, {**HALTED, "owed": [f"Dan: answer — {QUESTION}"], "card_at": T0 + 700}, []),
+    ({**HALTED, "owed": OWED}, {**HALTED, "owed": OWED + [NEW_ROW]}, ["owed"]),
+    ({**HALTED, "owed": OWED}, {**HALTED, "owed": REWORDED + [NEW_ROW], "card_at": T0 + 700}, ["owed"]),
+    (snap(question=QUESTION, owed=OWED), snap(question=QUESTION, owed=REWORDED), ["owed"]),
+    ({**HALTED, "owed": OWED}, {**HALTED, "question": "May I deploy?", "owed": REWORDED}, ["halt", "owed"]),
+    (snap(state="halted", owed=OWED), snap(state="halted", owed=REWORDED), ["owed"]),
+], ids=["reworded one for one", "reworded and shrunk", "a net-new row", "a net-new row among rewordings",
+        "reworded while at work", "reworded with a changed question", "reworded on a halt naming no question"])
+def test_on_the_same_open_question_owed_rows_reworded_or_removed_are_no_news_and_a_net_new_row_rings(base, now,
+                                                                                                    changes):
+    """[ap:SXD4S0]: the Docket's Conductor reworded its card's Owed line at each re-stop on one question, so four of
+    12-04's repeats rang as `owed` too. On a stop on the same non-empty open question, Owed rows only reworded or
+    removed restate it: no news. A net-new row (more rows than before) still rings, and every other Owed keeps its
+    rule: at work, with a changed question, on a halt that names no question."""
+    assert W.facts_changed(base, now) == changes
+
+
+def halted_once(store, world, sb, owed=()):
+    """The Conductor ends its turn halted on its open question, its 📇 card halted too: the one ring it needs."""
+    watched(store)
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 1,
+                       owed=list(owed)), T0)
+    assert [(r["kind"], r["event"]) for r in world.rings] == [("halt", "seat.halted")]
+
+
+RESTOPS = {   # what the Conductor does after the word, ending halted on the same question again: one pass a turn
+    "the card's time alone": [("done", {"card_at": T0 + 701})],
+    "back from running": [("waiting", {"state": "running", "card_state": "running", "card_at": T0 + 650}),
+                          ("done", {"state": "halted", "card_state": "halted", "card_at": T0 + 801})],
+    "nothing new": [("done", {})],
+}
+
+
+@pytest.mark.parametrize("word", ["dan", "manager"])
+@pytest.mark.parametrize("shape", list(RESTOPS))
+def test_halted_again_on_the_same_question_after_dans_or_a_managers_word_rests_and_never_rings(shape, word):
+    """[ap:0WO8YD]: after the halt rang, Dan's or a Manager's word wakes the Conductor, which stops again on the same
+    open question: with only its card's time moved, after a stretch back at work (its quick_state and card running
+    meanwhile), or with nothing new at all. The first two rang a second halt and the third a stall; each now rests
+    (seat.rested, log only), and the one halt it rang stands."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:word", WORD[word]), T0 + 600)
+    for n, (phase, changes) in enumerate(RESTOPS[shape]):
+        run(sb, world.turn(phase, **changes), T0 + 700 + 100 * n)
+    assert [r["kind"] for r in world.rings] == ["halt"]
+    rested = [e for e in store.events() if e["kind"] == "seat.rested"][-1]
+    assert kinds(store)[-1] == ("seat.rested", word) and rested["delivery"] == "log only"
+    assert rested["said"] == f"rested after {W.SAID[word]}, halted on the same open question"
+
+
+@pytest.mark.parametrize("phase, changes, rings", [
+    ("done", {"question": "May I deploy the revised design?", "card_at": T0 + 701}, "halt"),
+    ("done", {"state": "done", "result": "[ap:RESLT1]", "landed": "Result", "heading": "9:## Result",
+              "card_state": "done", "card_at": T0 + 701}, "result"),
+    ("gone", {}, "gone"),
+    ("failed", {}, "failed"),
+    ("attention", {}, "attention"),
+    ("done", {"why": ["its root could not be read (timeout)"]}, "unreadable"),
+], ids=["a new question", "its finish", "its death", "an error end", "a stop that needs attention",
+        "unreadable facts"])
+def test_after_dans_word_a_real_new_stop_on_a_halted_program_still_rings(phase, changes, rings):
+    """What the rest must never swallow ([ap:0WO8YD]): after the halt rang and Dan's word woke the Conductor, a new
+    question, its finish, its death, a turn that ended on an error, a stop that needs attention and facts that cannot
+    be read each ring as themselves, as before."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn(phase, **changes), T0 + 700)
+    assert [r["kind"] for r in world.rings] == ["halt", rings] and world.rings[-1]["cause"] == "dan"
+
+
+@pytest.mark.parametrize("owed, rings", [
+    (REWORDED, ["halt"]),
+    ([f"Dan: answer — {QUESTION}"], ["halt"]),
+    (OWED + [NEW_ROW], ["halt", "owed"]),
+], ids=["reworded one for one", "shrunk", "a net-new row"])
+def test_halted_again_on_the_same_question_its_owed_reworded_or_shrunk_rests_and_a_net_new_row_rings(owed, rings):
+    """[ap:SXD4S0]: after the halt rang and Dan's word woke the Conductor, it stops again on the same question with its
+    card rewritten. Its Owed reworded one for one, or shrunk, is that same stop: it rests. A net-new Owed row is a new
+    request and rings (socket.landed, `owed`), as it always did."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb, owed=OWED)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", owed=owed, card_at=T0 + 701), T0 + 700)
+    assert [r["kind"] for r in world.rings] == rings
+    if len(rings) == 1:
+        assert kinds(store)[-1] == ("seat.rested", "dan")
+    else:
+        assert (world.rings[-1]["event"], world.rings[-1]["changes"]) == ("socket.landed", ["owed"])
+
+
+def test_halted_again_on_the_same_question_after_an_input_of_unknown_cause_still_stalls():
+    """Doubt rings: only Dan's or a Manager's word turns a stop on the same open question into a rest. After an input
+    no stamp names, a stop that brings nothing new is still a stall (seat.stalled), as before."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:typed", None), T0 + 600)
+    run(sb, world.turn("done"), T0 + 700)
+    assert [(r["kind"], r["cause"]) for r in world.rings] == [("halt", "resume"), ("stalled", "unknown")]
+
+
+def test_a_halt_that_names_no_question_still_rings_and_its_bare_restop_after_a_steer_still_stalls():
+    """What the fix must not swallow: a halt that names no question has no identity to be told by. Its first stop
+    rings (a halt after a stop that was not one); after a Manager's steer, the same silent halt with nothing new is a
+    stall as before, never a rest; halting silently again after a stretch back at work rings again (no question
+    says it is the same halt)."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("waiting"), T0)                                   # at work, waiting on its worker: logged
+    run(sb, world.turn("done", state="halted", card_state="halted", card_at=T0 + 601), T0 + 600)
+    assert [r["kind"] for r in world.rings] == ["halt"]                  # a silent first halt rings
+    run(sb, world.turn("running", "2:steer", WORD["manager"]), T0 + 700)
+    run(sb, world.turn("done"), T0 + 800)
+    assert [(r["kind"], r["cause"]) for r in world.rings] == [("halt", "resume"), ("stalled", "manager")]
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 900)
+    run(sb, world.turn("waiting", state="running", card_state="running", card_at=T0 + 950), T0 + 1000)
+    run(sb, world.turn("done", state="halted", card_state="halted", card_at=T0 + 1101), T0 + 1100)
+    assert [r["kind"] for r in world.rings] == ["halt", "stalled", "halt"]
+
+
+DOCKET, DOCKET_COND = "[ap:T10QLX]", "ses_dc0b9a2d4ffeJqoogDZzzlWAlP"
+FIRST_GO = "Dan: may we proceed with the design and staged build?"
+STAMP = {"ask": CLAUDE["worker question"], "relay": CLAUDE["inbox relay"], "dan": CLAUDE["Manager's Dan rules"],
+         "manager": CLAUDE["fork's steer"], "notice": CLAUDE["host notice"], "peer": CLAUDE["worker's report"]}
+
+
+def utc(clock):
+    """12-04 HH:MM UTC on this replay's clock: T0 is 04:18, when the Docket's Conductor started and its watch opened."""
+    hours, minutes = map(int, clock.split(":"))
+    return T0 + ((hours - 4) * 60 + minutes - 18) * 60
+
+
+def owes(line, result, card, **more):
+    """A stop as the Docket's Conductor wrote it: quick_state halted, its Result socket landed, its 📇 card's halted
+    Result written at ``card`` with one Owed line."""
+    return {"state": "halted", "result": result, "landed": "Result", "heading": "40:## Result",
+            "card_state": "halted", "card_at": utc(card), "owed": [line], **more}
+
+
+# [ap:V6J5NV]'s seven rings of 12-04, as the engine journal (events 25700-33909, watch 1141) and the program's
+# nexus-data history (README.md and CARD.md) record them: each of the Docket Conductor's looks as (clock, phase, the
+# cause of the input that woke it, the records it changed). From 11:32 its question kept one text; each re-stop
+# reworded its card's one Owed line and moved the card's time, and its quick_state went to running while it waited.
+DOCKET_DAY = [
+    ("05:06", "waiting", None, {"state": "running"}),
+    ("05:10", "waiting", "ask", {}),
+    ("06:21", "done", None, owes("Dan: review the interactive report [ap:FPSB36] and give the go or requested changes.",
+                                 "[ap:M31G9S]", "06:20", question=FIRST_GO)),
+    ("06:23", "done", "relay", {}),
+    ("10:31", "waiting", "dan", {"state": "running"}),
+    ("10:34", "waiting", "ask", {}),
+    ("10:52", "waiting", None, {}),
+    ("11:33", "done", None, owes("Dan: the revised design at [ap:FPSB36] is ready for the ongoing discussion.",
+                                 "[ap:M66WR7]", "11:32", question=QUESTION)),
+    ("11:47", "waiting", "dan", {"state": "running"}),
+    ("11:55", "done", "manager", owes("Dan: the two answers are ready for the ongoing discussion at [ap:SUFRGN].",
+                                      "[ap:6U9KL1]", "11:54")),
+    ("12:04", "done", "dan", owes("Dan: the paused-state recommendation and the build authorization remain pending.",
+                                  "[ap:6U9KL1]", "12:03")),
+    ("12:10", "done", "notice", owes("Dan: the existing build-go card DR-20261204-053 remains open, unchanged.",
+                                     "[ap:6U9KL1]", "12:09")),
+    ("12:21", "done", "peer", {}),
+    ("12:29", "waiting", "dan", {"state": "running"}),
+    ("12:52", "waiting", "dan", {}),
+    ("13:22", "done", None, {"state": "halted", "result": "[ap:S4E19C]", "card_at": utc("13:21")}),
+    ("13:53", "waiting", "dan", {}),
+    ("14:01", "done", None, owes(f"Dan: answer — {QUESTION}", "[ap:S4E19C]", "14:00")),
+]
+
+
+def docket_day():
+    """DOCKET_DAY through Meta's feeds and the watches' real step, the program waited on as it was → its rings."""
+    from engine.seats import policy
+    store, world = Store.memory(), World(DOCKET_COND, DOCKET)
+    sb = W.Watches(store)
+    W.register(store, key="T10QLX", target=DOCKET_COND, program=DOCKET, conductor=True, by="oc.sh quick", now=T0)
+    policy.wait_on(store, DOCKET, now=T0)
+    for clock, phase, word, changes in DOCKET_DAY:
+        if word:
+            world.turn("running", f"{clock}:{word}", STAMP[word])
+        run(sb, world.turn(phase, **changes), utc(clock))
+    return store, [(r["kind"], r["cause"], r["changes"], r["class"]) for r in world.rings]
+
+
+def test_the_docket_day_rings_its_first_halt_and_its_changed_question_and_rests_on_every_repeat():
+    """[ap:V6J5NV]: on 12-04 the Docket rang Dan at once seven times (06:22, 11:34, 11:55, 12:04, 12:10, 13:22, 14:01),
+    the last five on one unchanged question; the engine journal recorded each ring's changes as halt and owed (13:22:
+    halt alone). The old rule replays those seven exactly. Now its first halt (06:22) and its changed question (11:34)
+    ring at once, and the five repeats rest: after the Manager's or Dan's word on the same open question, and after
+    the Desk's notice as any notice does ([ap:0WO8YD], [ap:SXD4S0])."""
+    store, rings = docket_day()
+    assert rings == [("halt", "ask", ["halt", "owed"], "at once"), ("halt", "ask", ["halt", "owed"], "at once")], \
+        " · ".join(map(str, rings))
+    rests = [(e["cause"], e["said"]) for e in store.events() if e["kind"] == "seat.rested"]
+    again = "halted on the same open question"
+    assert rests == [("relay", "rested after the inbox's relay of the primary's answer"),
+                     ("manager", f"rested after a Manager's steer, {again}"),
+                     ("dan", f"rested after Dan's ruling, {again}"),
+                     ("notice", "rested after a notice"), ("peer", "rested after a message from its program"),
+                     ("dan", f"rested after Dan's ruling, {again}"), ("dan", f"rested after Dan's ruling, {again}")]
 
 
 # ------------------------------------------------------------------ the boom's three lost inputs ([ap:0F7Z97] §3)

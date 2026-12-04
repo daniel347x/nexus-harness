@@ -15,7 +15,8 @@ What a caller learns:
   delivered), the only ones these watches ring, re-register, find or claim: a mirrored row is the doorbell rule's.
 - ``cause(stamp)``: a send stamp → relay · ask · dan · manager · resume · notice · peer · unknown (Meta's rule).
 - ``facts_changed(base, now)``: what changed between two facts snapshots (the ring table's diff); a finish is compared
-  as ``finish`` names it, against the one the watch holds (``held``, kept with its facts), so it rings once.
+  as ``finish`` names it, against the one the watch holds (``held``, kept with its facts), so it rings once; a halt by
+  its question, never by the card's time.
 - ``migrate_plan`` / ``migrate_apply``: the inbox's state-file watches into ``sb_watches`` (§19.1).
 
 What it hides: the turn's cause (the most-ringing of the inputs since its last turn end), the handover grace (a
@@ -258,6 +259,19 @@ def _halted(s: dict) -> bool:
     return s.get("state") == "halted" or s.get("card_state") == "halted"
 
 
+def _question(s: dict | None) -> str | None:
+    """A facts snapshot's open question, its identity (the text; None when it names none)."""
+    return (s or {}).get("question") or None
+
+
+def _same_question(base: dict | None, now: dict) -> bool:
+    """``now`` halted on the same non-empty question the watch's facts ``base`` hold ([ap:0WO8YD]): that question
+    rang when it was new, so asking it again is no news, whether only the card's time moved or the program ran in
+    between. A stop that names no question has no identity to match and is never one."""
+    return bool(_halted(now) and _question(now) and base and not base.get("migrated")
+                and _question(now) == _question(base))
+
+
 def _finished(s: dict) -> bool:
     return (s.get("kind") == "quick" and s.get("state") == "done" and s.get("landed") in ("Result", None)) \
         or s.get("card_state") == "done" or (s.get("kind") is None and s.get("landed") == "Result")
@@ -303,7 +317,7 @@ def held(base: dict | None, now: dict) -> dict | None:
 #   id=engine-sb@facts_changed,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (a HALT, or its question changed), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
+#   comment=What changed between the facts a watch last held and now (§15.3; renamed from changes, spec VXED27 §19, so the engine has one changes, Meta's question): halt (a first HALT, a changed question, or a HALT naming no question after a stop that was not one; a halt is told by its question, never by the card's time, so a stop on the same non-empty open question is no news, [ap:0WO8YD]), partial, result (a finish the watch does not hold: a new Result handle, a new card Result part, or a second landing that moved the socket's marker line; the same finish read again, however its socket's landing reads now, is no news: finish), question, owed (an Owed entry not there before; an Owed that only shrank, as a relay's answer leaves it, is no news; on a stop on the same open question, rows only reworded or removed restate it and are no news, while a net-new row, more rows than before, still rings, [ap:SXD4S0]), unreadable (doubt rings). A watch migrated from the bell holds only its old ring's kind: the same state now is no change.,
 # ]
 def facts_changed(base: dict | None, now: dict) -> list[str]:
     """→ the changes that ring, in order (empty: nothing the facts hold changed)."""
@@ -314,8 +328,8 @@ def facts_changed(base: dict | None, now: dict) -> list[str]:
             return []
         base = None
     found = []
-    if _halted(now) and (base is None or not _halted(base) or now["question"] != base.get("question")
-                         or now["card_at"] != base.get("card_at")):
+    if _halted(now) and (base is None or _question(now) != _question(base)
+                         or not (_halted(base) or _question(now))):   # a silent halt after a stop that was not one
         found.append("halt")
     if now.get("landed") == "PARTIAL" and (base is None or (now["landed"], now["heading"], now["result"])
                                            != (base.get("landed"), base.get("heading"), base.get("result"))):
@@ -325,8 +339,9 @@ def facts_changed(base: dict | None, now: dict) -> list[str]:
         found.append("result")
     if now.get("question") and "halt" not in found and (base is None or now["question"] != base.get("question")):
         found.append("question")
-    if set(now.get("owed") or []) - set((base or {}).get("owed") or []):
-        found.append("owed")
+    owed, before = now.get("owed") or [], (base or {}).get("owed") or []
+    if set(owed) - set(before) and (not _same_question(base, now) or len(owed) > len(before)):
+        found.append("owed")   # on a stop on the same open question, only a net-new row ([ap:SXD4S0])
     return found
 
 
@@ -343,7 +358,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold, so a turn end of a finished program whose Result is unchanged is no news whatever woke it), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer; a session gone after its program finished rings what this watch has not said yet (a finish first seen at its end, even after a newer turn end replaced the pending one, is socket.landed) and rests once its finish has rung. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold, so a turn end of a finished program whose Result is unchanged is no news whatever woke it), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word (the most-ringing cause since the last turn end; seat.stalled) unless the program halted again on the same open question that already rang, which rests ([ap:0WO8YD]), else seat.rested or seat.waiting; a stop a named restart explains rests (§20); a program whose facts already hold its finish only rests after a steer; a session gone after its program finished rings what this watch has not said yet (a finish first seen at its end, even after a newer turn end replaced the pending one, is socket.landed) and rests once its finish has rung. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind whatever the table does (a sent seat.waiting reads waiting, a sent seat.rested resting: stopped without a next step is the classifier's own stall alone). A decision that fails stays pending and is decided again next pass.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -564,7 +579,9 @@ class Watches:
     def _classify(self, w: dict, mark: dict, turn: str, now: float, world: dict) -> str:
         """One turn end, decided once (§15.3), as one kind and its event (``EVENT_OF``); the delivery table (§17)
         decides only whether it is logged or rung, never what it is called. A session gone after its program finished
-        says what changed since this watch last decided (a finish not yet rung rings as that finish), else it rests."""
+        says what changed since this watch last decided (a finish not yet rung rings as that finish), else it rests.
+        A stop with nothing new after Dan's or a Manager's word, halted on the same open question that already rang,
+        rests ([ap:0WO8YD]); after an unknown word it still stalls (doubt rings)."""
         pending = mark.pop("pending")
         facts = self._facts(w)
         snap = snapshot(facts)
@@ -593,6 +610,8 @@ class Watches:
             kind, said = "rested", f"rested after {SAID[why]}"
         elif why in STEERS and _finished(snap):   # a Conductor resting after it answered a steer: nothing is owed
             kind, said = "rested", f"rested after {SAID[why]}; its program had already finished"
+        elif why in STEERS and _same_question(w.get("facts"), snap):   # halted again on the question that already rang
+            kind, said = "rested", f"rested after {SAID[why]}, halted on the same open question"
         else:   # nothing running, nothing in the background, no change, after Dan's, a Manager's or an unknown word
             kind = "stalled"
         if kind in ("gone", "stalled"):   # a stop the world explains is named and rests, never a death (§20)
