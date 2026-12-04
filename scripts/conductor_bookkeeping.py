@@ -208,17 +208,30 @@ def _verdict_record(note):
     return found[0] if len(found) == 1 else None
 
 
-def _record(note, key, *, required=False):
+def _record(note, key, *, required=False, skip_quoted_scalar=False):
     """Read one typed mapping, fenced or bare, without reserializing its surroundings.
 
     Only yaml, yml and bare fenced blocks are records; a closing fence never
     opens another block, and a key-looking line inside a plain fenced example is
-    not a bare top-level record.
+    not a bare top-level record. With skip_quoted_scalar=True — the history
+    classifier's optional dispatch read only — a candidate block whose every
+    column-0 `<key>:` key line carries an inline quoted scalar is skipped before
+    parsing: it is a pointer at the record preserved elsewhere in the note (a
+    consolidation's account-metadata block), provably not the record itself, so
+    the strict loader never meets its unrelated prose. The outside-fence bare
+    fallback, the one-record check and `required` are unchanged.
     """
     found = []
     blocks = _fence_blocks(note)
     for info, body, *_ in blocks:
         if info in RECORD_INFOS and re.search(rf"\b{re.escape(key)}\s*:", body):
+            if skip_quoted_scalar:
+                key_line = re.compile(rf"^{re.escape(key)}[ \t]*:")
+                quoted_line = re.compile(
+                    rf"{re.escape(key)}[ \t]*:[ \t]*(?:'(?:[^'\n]|'')*'|\"(?:[^\"\\\n]|\\.)*\")[ \t]*$")
+                key_lines = [line for line in body.splitlines() if key_line.match(line)]
+                if key_lines and all(quoted_line.fullmatch(line) for line in key_lines):
+                    continue  # a pointer at the preserved record, never parsed for this read
             value = _yaml(body)
             if isinstance(value, dict) and key in value:
                 found.append(value[key])
@@ -520,7 +533,9 @@ def compile_start(start: dict | None, refs: dict) -> dict | None:
 
 
 class _Tree:
-    """One ordered normalized snapshot, with the existing handle resolver vocabulary."""
+    """One ordered normalized snapshot, with the existing handle resolver vocabulary; its parent
+    lookup and child order are the one virtual placement model, re-homing each moved root from its
+    recorded placement ([ap:CJ00F8])."""
     def __init__(self, tree):
         from oc_archive_inventory import HandleIndex, inventory_row
         self.tree = tree
@@ -539,6 +554,338 @@ class _Tree:
             self.children[node["parent_id"]].append(node)
         root = tree.get("root")
         self.root = self.resolve(root.get("id") if isinstance(root, dict) else root)
+        self._build_placements(tree)
+
+    def _build_placements(self, tree):
+        """One virtual placement model, built once before any consumer runs ([ap:CJ00F8]): every moved
+        root goes back to its recorded original parent and sibling order; everything else keeps its
+        physical parent and order; a retained archive root that a recorded placement uses as an anchor
+        is first restored to its witnessed gap among the live siblings (_restore_retained_anchors) —
+        NEXUS's archive serving order is a display projection, never chronology; a moved root's
+        descendants travel with it; and a moved root without usable recorded placement stays physically
+        under its earlier-record Dock, is named in self.unplaced and is never walked. The Dock's
+        Working-notes lane is a container, never a moved root: it is recognised by its title with the
+        archives' leading 📦 marks removed (oc_view_story._plain_title, the discovery owner's own
+        normalisation), identically for a live-served and an archive-served Dock. Building never
+        raises and never mutates the caller's tree."""
+        from oc_archive_cut import EARLIER_WORKING
+        from oc_view_story import _plain_title
+        self.vparent = {node["id"]: node.get("parent_id") for node in self.nodes}
+        self.unplaced = []
+        self.placed_age = {}
+        docks, lanes = [], {}
+        for handle in tree.get("earlier_records") or ():
+            try:
+                dock = self.resolve(handle)
+            except BookkeepingError:
+                continue  # an unresolvable Dock holds no reachable rows either way
+            lane = next((c for c in self.children.get(dock["id"], ())
+                         if _plain_title(c["title"]) == EARLIER_WORKING), None)
+            docks.append(dock)
+            lanes[dock["id"]] = lane["id"] if lane else None
+        processing = []
+        for dock_index, dock in enumerate(docks):
+            lane_id = lanes[dock["id"]]
+            members = [c["id"] for c in self.children.get(dock["id"], ()) if c["id"] != lane_id]
+            if lane_id:
+                members += [c["id"] for c in self.children.get(lane_id, ())]
+            recorded = tree.get("dock_root_order") or {}
+            listed = {str(r) for r in recorded.get(str(dock["id"])) or ()}
+            known = [r for r in dict.fromkeys(str(r) for r in recorded.get(str(dock["id"])) or ())
+                     if r in set(members)]
+            rest = [r for r in members if r not in listed]
+            for place, root_id in enumerate(known + rest):
+                processing.append(((dock_index, place), root_id, dock["id"]))
+        placements = tree.get("placements") or {}
+        containers = {dock["id"] for dock in docks} | {lane for lane in lanes.values() if lane}
+        pending = {root_id for _age, root_id, _dock in processing}
+        decided = {}
+
+        def anchor_state(anchor, parent_id):
+            if anchor is None:
+                return "null"
+            if anchor in self._retained_invalid:
+                return "invalid"  # a retained archive anchor whose evidence failed a named check
+            if anchor in decided:
+                if decided[anchor][0] == "unplaced" or self.vparent.get(anchor) != parent_id:
+                    return "gone"  # unplaced, or displaced under another parent
+                return "stands"
+            if anchor in pending:
+                return "pending"
+            if anchor not in self.index.rows:
+                return "gone"
+            return "stands" if self.vparent.get(anchor) == parent_id else "gone"
+
+        def refuse(root_id, dock_id, why):
+            decided[root_id] = ("unplaced", why)
+            self.unplaced.append({"root": root_id, "ap": self.ref(self.index.rows[root_id]),
+                                  "why": why, "dock": str(dock_id)})
+            return "unplaced"
+
+        def place(root_id, parent_id, index, step, age):
+            node_row = self.index.rows[root_id]
+            current = self.vparent.get(root_id)
+            if current is not None and current in self.children:
+                try:
+                    self.children[current].remove(node_row)
+                except ValueError:
+                    pass
+            siblings = self.children[parent_id]
+            siblings.insert(index, node_row)
+            self.vparent[root_id] = parent_id
+            self.placed_age[root_id] = age
+            target = index  # step past consecutive rows an older cut already placed at that point
+            while 0 <= target + step < len(siblings):
+                other = self.placed_age.get(siblings[target + step]["id"])
+                if other is None or other >= age:  # same cut and live rows are never stepped past
+                    break
+                target += step
+            if target != index:
+                siblings.insert(target, siblings.pop(index))
+            decided[root_id] = ("placed", age)
+            return "placed"
+
+        def decide(age, root_id, dock_id):
+            pairs = []
+            for item in placements.get(root_id) or []:
+                item = item if isinstance(item, dict) else {}
+                value = item.get("placement") if isinstance(item.get("placement"), dict) else {}
+                source = str(item.get("source") or "unknown")
+                parent = value.get("original_parent")
+                ok = isinstance(parent, str) and bool(parent)
+                for key in ("after", "before"):
+                    if key not in value:
+                        ok = False
+                    elif value[key] is not None and (not isinstance(value[key], str) or not value[key]):
+                        ok = False
+                pairs.append((value if ok else None, source))
+            if any(value is None for value, _source in pairs):
+                sources = sorted({source for value, source in pairs if value is None})
+                return refuse(root_id, dock_id,
+                              f"malformed placement evidence ({', '.join(sources)})")
+            if not pairs:
+                return refuse(root_id, dock_id, "no recorded placement")
+            distinct = {}
+            for value, source in pairs:
+                key = (value.get("original_parent"), value.get("after"), value.get("before"))
+                distinct.setdefault(key, []).append(source)
+            if len(distinct) > 1:
+                sources = sorted({source for group in distinct.values() for source in group})
+                return refuse(root_id, dock_id, f"conflicting placements ({', '.join(sources)})")
+            parent, after, before = next(iter(distinct))
+            if parent not in self.index.rows:
+                return refuse(root_id, dock_id, "original parent missing")
+            if parent in containers:
+                return refuse(root_id, dock_id, "original parent is an archive container")
+            seen, current = set(), parent
+            while current and current not in seen:
+                if current == root_id:
+                    return refuse(root_id, dock_id, "virtual-parent cycle")
+                seen.add(current)
+                current = self.vparent.get(current)
+            a_state, b_state = anchor_state(after, parent), anchor_state(before, parent)
+            for value, state in ((after, a_state), (before, b_state)):
+                if state == "invalid":  # before any other anchor test: bad evidence never stands at the tail
+                    row = self.index.rows.get(value)
+                    return refuse(root_id, dock_id, f"retained archive anchor {self.ref(row) if row else value} "
+                                                    f"unusable: {self._retained_invalid[value]}")
+            ids = [node["id"] for node in self.children[parent]]
+            if after is None:  # it stood first under its parent (or was its only child)
+                return place(root_id, parent, 0, +1, age)
+            if a_state == "pending" or (a_state == "gone" and b_state == "pending"):
+                return None  # waits for a later pass
+            if a_state == "stands":
+                if b_state == "stands" and ids.index(before) < ids.index(after):
+                    return refuse(root_id, dock_id, "anchors contradict the current order")
+                return place(root_id, parent, ids.index(after) + 1, +1, age)
+            if a_state == "gone" and b_state == "stands":
+                return place(root_id, parent, ids.index(before), -1, age)
+            return refuse(root_id, dock_id, "anchors unresolved")
+
+        self._retained_invalid = {}
+        self._restore_retained_anchors(tree, processing)
+        waiting = list(processing)
+        while waiting:
+            still = []
+            for age, root_id, dock_id in waiting:
+                if decide(age, root_id, dock_id) is None:
+                    still.append((age, root_id, dock_id))
+            if len(still) == len(waiting):  # a pass that decided nothing ends the loop
+                for _age, root_id, dock_id in still:
+                    refuse(root_id, dock_id, "anchor cycle")
+                break
+            waiting = still
+
+    def _restore_retained_anchors(self, tree, processing):
+        """Relocate each retained archive root that a recorded placement uses as an anchor from
+        NEXUS's display tail to its witnessed gap among the live siblings, before any moved-root
+        decision runs. Serving an archived subtree after its parent's live children is a display
+        projection, never chronology. The tree's `retained_anchor_order` carries, per selected
+        root, witnesses the inventory read from the root's own archive export and the snapshot
+        the referring placement event cites. Only the virtual child lists change, only by moving
+        a selected root within its unchanged parent — no node dict, priority, physical parent,
+        caller row or moved root changes, and the recorded placements still decide each moved
+        root's exact spot afterwards. A root whose evidence is unavailable, whose witnesses are
+        unusable or contradict the current sibling order, that cannot be witnessed into one gap,
+        or that shares a gap with another selected root without exactly one witnessed order, is
+        recorded in self._retained_invalid and never stands at the display tail: the dependent
+        moved-root decision is refused by name."""
+        retained = tree.get("retained_anchor_order") or {}
+        if not retained:
+            return
+        moved = {root_id for _age, root_id, _dock in processing}
+
+        def archive_root(node):
+            marker = node.get("_nexus_archive")
+            return isinstance(marker, dict) and marker.get("archive_root") == node["id"]
+
+        def sibling_ids(witness):
+            return [str(s.get("id")) for s in witness.get("siblings") or () if isinstance(s, dict)]
+
+        def witness_legs(witness, root_id):
+            """(member id, before r) pairs over the live skeleton, or None when the witness is
+            unusable: its retained priority is missing, equals a live sibling's current priority,
+            or its sibling list does not hold the root it witnesses. The snapshot's document
+            order constrains the members it lists; the retained priority constrains them all."""
+            priority = witness.get("priority")
+            if priority is None:
+                return None
+            order, legs = None, []
+            ids = sibling_ids(witness)
+            if witness.get("siblings"):
+                if root_id not in ids:
+                    return None
+                order = {member: at for at, member in enumerate(ids)}
+            for member in skeleton:
+                served = member.get("priority")
+                if served is None or served == priority:
+                    return None  # an equal or missing priority makes that witness unusable
+                if order is not None and member["id"] in order:
+                    legs.append((member["id"], order[member["id"]] < order[root_id]))
+                legs.append((member["id"], served < priority))
+            return legs
+
+        def ordered_after(stranger_id, group_ids):
+            """Whether the group's own witnesses order an unselected root inside the gap after
+            every selected root: False when a witness orders it before one or none orders it."""
+            seen = False
+            for root_id in group_ids:
+                for witness in (retained.get(root_id) or {}).get("witnesses") or ():
+                    ids = sibling_ids(witness)
+                    if stranger_id not in ids or root_id not in ids:
+                        continue
+                    if ids.index(stranger_id) > ids.index(root_id):
+                        seen = True
+                    else:
+                        return False
+            return seen
+
+        by_parent = defaultdict(list)
+        for root_id, entry in retained.items():
+            if root_id not in self.index.rows:
+                self._retained_invalid[root_id] = "the retained anchor row is not in this tree"
+                continue
+            by_parent[self.vparent.get(root_id)].append(root_id)
+        for parent_id, roots in by_parent.items():
+            children = self.children.get(parent_id) or []
+            skeleton = [n for n in children if n["id"] not in moved and not archive_root(n)]
+            at = {n["id"]: i for i, n in enumerate(skeleton)}
+            bounds = {}
+            for root_id in roots:
+                entry = retained.get(root_id) or {}
+                unavailable = [str(reason) for reason in entry.get("unavailable") or ()]
+                if unavailable:
+                    self._retained_invalid[root_id] = "; ".join(unavailable)
+                    continue
+                before, after, usable = set(), set(), 0
+                for witness in entry.get("witnesses") or ():
+                    legs = witness_legs(witness, root_id)
+                    if legs is None:
+                        continue
+                    usable += 1
+                    for member, is_before in legs:
+                        (before if is_before else after).add(member)
+                if not usable:
+                    self._retained_invalid[root_id] = "no usable retained-anchor witness"
+                    continue
+                lower = max((at[m] for m in before), default=-1) + 1
+                upper = min((at[m] for m in after), default=len(skeleton))
+                if lower > upper:
+                    self._retained_invalid[root_id] = "witnessed bounds contradict the current sibling order"
+                elif lower < upper:
+                    self._retained_invalid[root_id] = "the witnessed gap is underdetermined among the live siblings"
+                else:
+                    bounds[root_id] = upper
+            gaps = defaultdict(list)
+            for root_id, gap in bounds.items():
+                gaps[gap].append(root_id)
+            for gap in sorted(gaps):
+                group = gaps[gap]
+                if len(group) == 1:
+                    order, why = list(group), None
+                else:
+                    order, why = self._gap_order(group, retained)
+                if order is None:
+                    for root_id in group:
+                        self._retained_invalid[root_id] = why
+                    continue
+                prev_id = skeleton[gap - 1]["id"] if gap else None
+                span_end = next((i for i, n in enumerate(children) if n["id"] == skeleton[gap]["id"]),
+                                len(children)) if gap < len(skeleton) else len(children)
+                group_ids = set(order)
+                ambiguous = None
+                for stranger in children[((next((i for i, n in enumerate(children) if n["id"] == prev_id), -1)
+                                           if prev_id else -1) + 1):span_end]:
+                    if stranger["id"] in at or stranger["id"] in group_ids:
+                        continue
+                    if not ordered_after(stranger["id"], group_ids):
+                        ambiguous = (f"ambiguous gap: the unselected root {self.ref(stranger)} inside it "
+                                     f"is not ordered against the selected roots by their witnesses")
+                        break
+                if ambiguous:
+                    for root_id in group:
+                        self._retained_invalid[root_id] = ambiguous
+                    continue
+                rows = [self.index.rows[root_id] for root_id in order]
+                for row in rows:
+                    children.remove(row)
+                slot = (next(i for i, n in enumerate(children) if n["id"] == prev_id) + 1) if prev_id else 0
+                children[slot:slot] = rows
+
+    def _gap_order(self, group, retained):
+        """The one order of several selected roots sharing a witnessed gap, taken from their
+        witnesses' own sibling lists: (order, None), or (None, reason) when the witnesses
+        conflict, cycle, or leave more than one possible order. Never ordered by identifier,
+        served priority, creation time or event arrival."""
+        edges = defaultdict(set)
+        for root_id in group:
+            for witness in (retained.get(root_id) or {}).get("witnesses") or ():
+                ids = [str(s.get("id")) for s in witness.get("siblings") or () if isinstance(s, dict)]
+                if root_id not in ids:
+                    continue
+                for other in group:
+                    if other == root_id or other not in ids:
+                        continue
+                    if ids.index(other) > ids.index(root_id):
+                        edges[root_id].add(other)
+                    else:
+                        edges[other].add(root_id)
+        for root_id in group:
+            if any(root_id in edges[other] for other in edges[root_id]):
+                return None, "conflicting retained-anchor witness order"
+        indegree = {root_id: sum(root_id in edges[other] for other in group if other != root_id)
+                    for root_id in group}
+        placed, order = set(), []
+        while len(order) < len(group):
+            ready = [root_id for root_id in group if root_id not in placed and not indegree[root_id]]
+            if len(ready) != 1:
+                return None, ("cyclic retained-anchor witness order" if not ready
+                              else "no unique retained-anchor order in the shared gap")
+            placed.add(ready[0])
+            order.append(ready[0])
+            for other in edges[ready[0]]:
+                indegree[other] -= 1
+        return order, None
 
     def resolve(self, handle):
         if handle in self.index.rows:
@@ -572,7 +919,7 @@ class _Tree:
         activity: opening a build against a spec is implementation."""
         if "DECISION" not in node["title"]:
             return False
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUTHOR":
             return True
         gate = self.gate(node)
@@ -596,12 +943,13 @@ class _Tree:
 
     def below(self, node, ancestor):
         seen = set()
-        while node:
-            if node["id"] == ancestor["id"]:
+        current = node["id"]
+        while current:
+            if current == ancestor["id"]:
                 return True
-            _require(node["id"] not in seen, "The history tree has an ancestor cycle.", code="history_unreadable")
-            seen.add(node["id"])
-            node = self.index.rows.get(node["parent_id"])
+            _require(current not in seen, "The history tree has an ancestor cycle.", code="history_unreadable")
+            seen.add(current)
+            current = self.vparent.get(current)
         return False
 
     def path(self, scope):
@@ -613,7 +961,7 @@ class _Tree:
                 path.append(node)
             if node["id"] == self.root["id"]:
                 return list(reversed(path))
-            node = self.index.rows.get(node["parent_id"])
+            node = self.index.rows.get(self.vparent.get(node["id"]))
         raise BookkeepingError("The assignment scope is outside this program.", code="history_unreadable")
 
     def administrative(self, node):
@@ -638,7 +986,7 @@ class _Tree:
         if re.search(r"📁\s*Spec\s+audit", name, re.I) or re.search(r"\bspec\b", name, re.I) \
                 or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I):
             return True
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUDITOR":
             return True
         target = dispatch.get("target")
@@ -672,10 +1020,8 @@ class _Tree:
                 elif "⚖️" in name and "DECISION" in name and not re.search(
                     r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I) and not self.authoring(node):
                     out.append(node)
-        # A normalized inventory may retain linked earlier-record roots separately.
-        if scope["id"] == self.root["id"]:
-            for earlier in self.tree.get("earlier_records", []):
-                visit(self.resolve(earlier))
+        # A placed moved root is reached through its virtual parent; an unplaced root
+        # stays physically under its Dock, which no walk ever visits.
         visit(scope)
         return out
 
@@ -687,9 +1033,17 @@ class _Tree:
         gate = self.consolidation(node)
         return bool(gate and str(gate.get("status", "")).lower() == "accepted")
 
+    def dispatch(self, node):
+        """The classifier's own optional dispatch read: a fenced block whose column-0
+        `dispatch:` key lines all carry inline quoted scalars is a pointer at the dispatch
+        preserved elsewhere in the note (a consolidation's account-metadata block), never a
+        dispatch record, and is not parsed here; every other candidate keeps the strict
+        read's outcomes, including its malformed and one-record-only failures."""
+        return _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
+
     def lineage(self, node, consolidation, seen=()):
         gate = self.gate(node)
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)
         review = bool(re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I) or
                       dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
         if not review or node["id"] in seen:
@@ -992,7 +1346,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1000,6 +1354,16 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     SPEC_ARTIFACT_TITLE rule; a title that merely mentions them is never an input."""
     t = _Tree(tree)
     _mapping(assignment, "assignment")
+    if t.unplaced:
+        count = len(t.unplaced)
+        first = "; ".join(f"{u['ap']} ({u['why']}, earlier-record Dock {str(u['dock'])[:8]})"
+                          for u in t.unplaced[:3])
+        raise BookkeepingError(
+            f"This program's moved history is unreadable: {count} moved row(s) have no usable recorded "
+            f"placement: {first}. Attest their original placement from a retained pre-cut inventory "
+            "snapshot: bash scripts/oc.sh archive_cut \"<program>\" --attest-dock <dock handle> "
+            "--attest-snapshot <snapshot.json> (add --attest-apply to append the event).",
+            code="history_unreadable")
     path = t.path(assignment.get("scope", t.ref(t.root)))
     history = _History(t, {**assignment, "scope": t.ref(path[-1])}, policy)
     history.scope(t.root)  # Independence must never conceal an invalid record.
@@ -1954,6 +2318,11 @@ def _open_prefix_sizes(context):
     if context["state"]["kind"] == "quick":
         return []
     tree = _Tree(context["tree"])
+    if tree.unplaced:  # never walk: a walk that misses unplaced rows would claim a chronology
+        return [{"unit": tree.ref(unit), "prefix": None, "bytes": None, "basis": "PREFIX note subtree UTF-8",
+                 "reason": "The PREFIX measurement is unavailable: moved rows lack recorded placement."}
+                for unit in tree.nodes
+                if re.search(r"\bUnit\b", unit["title"]) and not unit.get("completed")]
     history = _History(tree, {}, context["policy"])
     out = []
     for unit in tree.nodes:
@@ -4379,6 +4748,185 @@ def _earlier_record_order(records, root_note):
     return [records[index] for index in decorated]
 
 
+def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
+    """The inventory's in-memory retained-anchor evidence for every archived subtree root the
+    recorded placements name as an anchor: the archive serving order is a display projection,
+    and the root's own archive export plus the snapshot the referring placement event cites are
+    what decide where it stands. Returns {root: {"witnesses": [...], "unavailable": [...]}} —
+    one witness per distinct referring event, full (with the snapshot's ordered siblings) when
+    that event cites a snapshot, else one priority-only witness from the archive export alone
+    (the forward case, where only a cut receipt names the root and cites no snapshot). A root is
+    selected only when its marker says it is an archive subtree root, it is not a cut-moved
+    root, some placement's after or before names it, and its current physical parent equals that
+    placement's original parent. Each failed check is one unavailable string naming the check
+    and the file: nothing here raises for evidence it cannot read, writes anything, or searches
+    for a file the marker and the event do not name. Parsed files are cached by exact path
+    within one call, so every referring root shares one read of each file."""
+    from oc_archive_cut import ScryArtifacts, program_tree
+    from oc_archive_inventory import DOCK_TAGS, inventory_from_snapshot, parent_cycles, unix_time
+
+    cache = {}
+
+    def read_file(value):
+        """One parsed read per exact path in this call, with its observed sha-256."""
+        path = ScryArtifacts.local_path(value)
+        key = str(path)
+        if key in cache:
+            return cache[key]
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            cache[key] = {"error": f"could not be read ({error})"}
+            return cache[key]
+        found = {"digest": sha256(data).hexdigest()}
+        try:
+            found["json"] = json.loads(data.decode("utf-8"))
+        except (UnicodeError, ValueError) as error:
+            cache[key] = {"error": f"is not readable JSON ({error})"}
+            return cache[key]
+        cache[key] = found
+        return found
+
+    def placement_of(item):
+        return item.get("placement") if isinstance(item, dict) and isinstance(item.get("placement"), dict) else {}
+
+    def archive_evidence(row, marker):
+        """The archive export's root record and header, validated against the marker:
+        ({record, digest, exported_at}, None), or (None, reason)."""
+        found = read_file(marker.get("archive_file"))
+        name = marker.get("archive_file")
+        if found.get("error"):
+            return None, f"the archive export named by the marker ({name}) {found['error']}"
+        parsed = found["json"]
+        header = parsed.get("archive") if isinstance(parsed, dict) else None
+        if not isinstance(header, dict):
+            return None, f"the archive export named by the marker ({name}) has no archive header"
+        if str(row["id"]) not in [str(r) for r in header.get("root_ids") or ()]:
+            return None, f"the archive export named by the marker ({name}) does not hold the root in its root_ids"
+        if header.get("exported_at") != marker.get("exported_at"):
+            return None, (f"the archive export named by the marker ({name}) was exported at "
+                          f"{header.get('exported_at')!r}, not the marker's {marker.get('exported_at')!r}")
+        claimed = [r for r in parsed.get("nodes") or () if isinstance(r, dict) and r.get("id") == row["id"]]
+        if len(claimed) != 1:
+            return None, (f"the archive export named by the marker ({name}) holds {len(claimed)} "
+                          f"records for the root, not exactly one")
+        return {"record": claimed[0], "digest": found["digest"], "exported_at": header.get("exported_at")}, None
+
+    def snapshot_witness(item, evidence, row, marker, archive):
+        """One full witness from the placement event's cited snapshot, or (None, reason)."""
+        found = read_file(evidence.get("snapshot"))
+        name = evidence.get("snapshot")
+        if found.get("error"):
+            return None, f"the cited snapshot ({name}) {found['error']}"
+        if found["digest"] != evidence.get("sha256"):
+            return None, (f"the cited snapshot ({name}) does not match the placement event's "
+                          f"evidence.sha256")
+        parsed = found["json"]
+        if not isinstance(parsed, dict) or not parsed.get("inventory_complete"):
+            return None, f"the cited snapshot ({name}) is not marked inventory_complete"
+        if parent_cycles((parsed.get("nodes_export") or {}).get("nodes") or ()):
+            return None, f"the cited snapshot ({name}) holds a parent-pointer cycle"
+        try:
+            terrain = inventory_from_snapshot(parsed, root_id, DOCK_TAGS)
+        except ValueError as error:
+            return None, f"the cited snapshot ({name}) cannot be read: {error}"
+        if root_id not in (terrain["root"].get("ap_id"), terrain["root"]["id"], terrain["root"]["uuid"]):
+            return None, f"the cited snapshot ({name}) is not this program's inventory"
+        stamp = terrain["snapshot_timestamp"]
+        if unix_time(stamp) is None:
+            return None, f"the cited snapshot ({name}) has no readable snapshot_timestamp"
+        _proot, program, children = program_tree(terrain["root"], terrain["rows"])
+        siblings = [{"id": i, "priority": program[i].get("priority")}
+                    for i in children.get(row.get("parent_id")) or ()]
+        held = next((s["priority"] for s in siblings if s["id"] == row["id"]), None)
+        if held is None:
+            return None, f"the cited snapshot ({name}) does not list the root under its original parent"
+        if held != archive["record"].get("priority"):
+            return None, (f"the cited snapshot ({name}) holds the root at priority {held!r}, not the "
+                          f"archive record's {archive['record'].get('priority')!r}")
+        return {"original_parent": row.get("parent_id"), "priority": archive["record"].get("priority"),
+                "siblings": siblings, "snapshot": evidence.get("snapshot"),
+                "snapshot_sha256": evidence.get("sha256"), "snapshot_timestamp": stamp,
+                "dock": item.get("dock"), "position": item.get("position"),
+                "archive_file": marker.get("archive_file"), "archive_sha256": archive["digest"],
+                "archive_exported_at": archive["exported_at"]}, None
+
+    def root_entry(row, named, marker):
+        """One selected root's mapping entry: its witnesses and every named failure."""
+        archive, reason = archive_evidence(row, marker)
+        if reason:
+            return {"witnesses": [], "unavailable": [reason]}
+        record = archive["record"]
+        if record.get("parent_id") != row.get("parent_id"):
+            return {"witnesses": [], "unavailable": [
+                f"the archive export named by the marker ({marker.get('archive_file')}) holds the root "
+                f"under {record.get('parent_id')!r}, not the placement's original parent "
+                f"{row.get('parent_id')!r}"]}
+        citing = []
+        for item in named:
+            position = item.get("position")
+            event = (events[position] if isinstance(position, int) and isinstance(events, list)
+                     and 0 <= position < len(events) else None)
+            evidence = event.get("evidence") if isinstance(event, dict) else None
+            if isinstance(evidence, dict) and isinstance(evidence.get("snapshot"), str) and evidence["snapshot"]:
+                citing.append((item, evidence))
+        witnesses, unavailable = [], []
+        if citing:
+            seen = set()
+            for item, evidence in citing:
+                key = (item.get("dock"), item.get("position"))
+                if key in seen:
+                    continue  # one witness per distinct referring event
+                seen.add(key)
+                witness, reason = snapshot_witness(item, evidence, row, marker, archive)
+                if witness:
+                    witnesses.append(witness)
+                if reason:
+                    unavailable.append(reason)
+        else:  # the forward case: no snapshot-citing event references the root
+            item = named[0]
+            witnesses.append({"original_parent": row.get("parent_id"), "priority": record.get("priority"),
+                              "siblings": None, "snapshot": None, "snapshot_sha256": None,
+                              "snapshot_timestamp": None, "dock": item.get("dock"),
+                              "position": item.get("position"), "archive_file": marker.get("archive_file"),
+                              "archive_sha256": archive["digest"],
+                              "archive_exported_at": archive["exported_at"]})
+        return {"witnesses": witnesses, "unavailable": unavailable}
+
+    rows = {}
+    for row in nodes or ():
+        identifier = row.get("id") if isinstance(row, dict) else None
+        if identifier and identifier not in rows:
+            rows[identifier] = row
+    referring = {}
+    for moved_id, items in (placements or {}).items():
+        for item in items or ():
+            value = placement_of(item)
+            for key in ("after", "before"):
+                anchor = value.get(key)
+                if isinstance(anchor, str) and anchor:
+                    referring.setdefault(anchor, []).append(item)
+    out = {}
+    for anchor_id, items in referring.items():
+        row = rows.get(anchor_id)
+        if row is None:
+            continue
+        marker = row.get("_nexus_archive")
+        if not isinstance(marker, dict) or marker.get("archive_root") != row["id"]:
+            continue  # a live-served anchor keeps today's path
+        if anchor_id in placements:
+            continue  # a cut-moved root's own placement decides it; it anchors nothing here
+        named = [item for item in items if placement_of(item).get("original_parent") == row.get("parent_id")]
+        if not named:
+            continue  # physically elsewhere: the existing gone behaviour stands
+        try:
+            out[anchor_id] = root_entry(row, named, marker)
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError, IndexError) as error:
+            out[anchor_id] = {"witnesses": [],
+                              "unavailable": [f"the retained-anchor evidence could not be read ({error})"]}
+    return out
+
+
 # @beacon[
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
@@ -4397,8 +4945,18 @@ class BookkeepingRuntime:
         surface daemon refusals before projection. The program's earlier-record Docks are
         discovered through the existing oc_view_story owner (cut ledger, root-note lines,
         siblings), read archive-inclusively, and returned oldest first with their rows.
-        A named Dock that cannot be read is a named preflight failure; a discovery
-        source that cannot be read prints its note to standard error, never a refusal."""
+        The cut ledger's recorded placements (oc_archive_cut.recorded_placements) come back
+        beside them as `placements` and each Dock's moved-root order as `dock_root_order`,
+        for the history reader's virtual placement; an unreadable ledger keeps today's
+        standard-error note and yields no placements. The retained-anchor order comes back
+        beside them too as `retained_anchor_order`: for each archived subtree root the recorded
+        placements name as an anchor, witnesses read by _retained_anchor_order from the root's
+        own archive export and the snapshot the referring placement event cites — NEXUS's
+        archive serving order is a display projection, and such an anchor stands at its
+        witnessed gap among the live siblings, never at the display tail; evidence that fails a
+        check is a named unavailable reason, never a refusal. A named Dock that cannot be read
+        is a named preflight failure; a discovery source that cannot be read prints its note to
+        standard error, never a refusal."""
         from oc_archive_inventory import inventory_from_scry
         from oc_view_story import _earlier_records
         value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
@@ -4422,9 +4980,19 @@ class BookkeepingRuntime:
         by_dock = defaultdict(list)
         for row in rows:
             by_dock[row["earlier_record"]["dock"]].append(row)
+        nodes = [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))]
+        try:
+            from oc_archive_cut import ledger_read, recorded_placements
+            events = ledger_read()
+            placements, dock_order = recorded_placements(events, root_row["id"], root_row.get("ap_id"))
+        except (OSError, UnicodeError, ValueError):
+            events, placements, dock_order = [], {}, {}
+        retained = _retained_anchor_order(nodes, events, root_row["id"], root_row.get("ap_id"), placements)
         return {"root": root_row["id"],
-                "nodes": [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))],
-                "earlier_records": [record["handle"] for record in ordered]}
+                "nodes": nodes,
+                "earlier_records": [record["handle"] for record in ordered],
+                "placements": placements, "dock_root_order": dock_order,
+                "retained_anchor_order": retained}
 
     async def children(self, parent):
         tree = await self.inventory(parent)
@@ -4575,6 +5143,9 @@ class BookkeepingRuntime:
         return {"raw_exit": code, "output": output, "observation": observation}
 
     async def returned_observation(self, returned, *, plan):
+        """Route one returned socket to its evidence: a relay series first, then
+        the seat producer with the canonical program; an unmatched row, or one
+        without a session, stays None."""
         t = _Tree(plan["context"]["tree"])
         program = plan["context"]["root"].get("ap_id") or plan["program"]
         rows = plan["state"]["value"].get("in_flight", []) if plan["state"]["kind"] == "full" else [
@@ -4596,7 +5167,7 @@ class BookkeepingRuntime:
                     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
                     return next((r for r in reversed(records) if r.get("kind") == "relay" and r.get("series") == row["series"]), None)
             return None
-            return await asyncio.to_thread(seat_return_evidence, target, program=program) if target else None
+        return await asyncio.to_thread(seat_return_evidence, target, program=program) if target else None
 
     async def handler_join(self, producer):
         # The page's author is provenance. Join only an actual matching native caller,

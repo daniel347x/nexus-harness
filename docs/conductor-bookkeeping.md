@@ -55,7 +55,24 @@ planning. The inventory includes the program's earlier-record Docks, discovered
 through the existing links and read archive-inclusively, oldest first; an
 earlier-record Dock that is named but cannot be read is a preflight failure,
 and a discovery source that cannot be read is reported on standard error
-without stopping the plan. If Workflowy refuses `node.scry`, preflight reports
+without stopping the plan. The cut ledger's recorded placement comes back with
+the inventory, and the history reader re-homes each moved row at its recorded
+original parent and sibling order — one virtual placement that `rows`, `below`,
+`path` and every other ancestry consumer sees. A retained archive root that a
+recorded placement names as an anchor comes back with `retained_anchor_order` —
+witnesses read from the root's own archive export and the placement event's
+cited snapshot — and the reader stands it at its witnessed gap among the live
+siblings before those decisions: NEXUS serves archived subtrees after the live
+children, a display projection the reader never mistakes for chronology, and
+evidence that fails a check keeps the anchor's dependents unplaced with the
+named reason. A moved row without usable
+recorded placement is the named `history_unreadable` failure, never a root or
+creation-time guess. An older cut can be attested from a retained pre-cut
+inventory snapshot: `bash scripts/oc.sh archive_cut "<program>" --attest-dock
+<dock handle> --attest-snapshot <snapshot.json>` prints the placement event as
+a dry run (the placement is as of the snapshot; the window up to the cut is
+unobserved), and adding `--attest-apply` appends it to the cut ledger. If
+Workflowy refuses `node.scry`, preflight reports
 the daemon's error code and message, not a missing inventory root. A refusal
 during initial preflight makes no bookkeeping write or launch.
 

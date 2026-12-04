@@ -1,6 +1,7 @@
 """P3 uses real forms, journals and exact edits with controlled native owners."""
 import asyncio
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -686,11 +687,14 @@ def test_inventory_still_refuses_terrain_the_daemon_reports_truncated():
 # --- WorkOrder WO-3: the production inventory includes earlier-record Docks. ---
 
 def earlier_reply(rows):
-    """One complete nested scry body for a fixture tree whose root is rows[0]."""
+    """One complete nested scry body for a fixture tree whose root is rows[0]; every row's other
+    fields (a marker, a priority) travel through untouched."""
     def raw(row):
         parent = row.get("parent_id", row.get("parent"))
         return {"id": row["id"], "name": row.get("name"), "note": row["note"],
                 "parent_id": parent, "children_status": "complete",
+                **{key: value for key, value in row.items()
+                   if key not in ("id", "name", "note", "parent_id", "parent", "children")},
                 "children": [raw(other) for other in rows
                              if other.get("parent_id", other.get("parent")) == row["id"]]}
     root = raw(rows[0])
@@ -732,8 +736,117 @@ def closed_earlier_unit(dock, unit, leaf, *, exit_handle=None, final_id="[ap:FIN
                   "accepted": {"by": "C", "decision": "[ap:AFINAL]", "cites": "none"}})]
 
 
-def test_inventory_includes_root_note_earlier_record():
+def ledger_cut(monkeypatch, tmp_path, *, program="[ap:PROG]", root="[ap:PROG]", dock, moved,
+               arrangement, number=4):
+    """One new-format cut receipt, appended to the test's isolated ledger: discovery plus placements
+    computed from the declared pre-cut arrangement by the production anchor helper (A) — the
+    arrangement is the before-cut twin, never tuned to make an assertion pass."""
+    from oc_archive_cut import order_anchors
+    children = {parent: list(siblings) for parent, siblings in arrangement.items()}
+    placements = []
+    for handle in moved:
+        parent = next(p for p, siblings in children.items() if handle in siblings)
+        after, before = order_anchors(children, parent, handle)
+        placements.append({"root": handle, "original_parent": parent, "after": after, "before": before})
+    ledger = tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as line:
+        line.write(json.dumps({"event": "cut", "program": program, "root": root, "dock": dock,
+                               "number": number, "frozen_roots": list(moved),
+                               "placements": placements}) + "\n")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    return placements
+
+
+def ledger_line(monkeypatch, tmp_path, event, path=None):
+    """Append one raw ledger line (an old-format receipt, an attestation event) to its own file."""
+    ledger = Path(path) if path is not None else tmp_path / "archive" / "cuts.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as line:
+        line.write(json.dumps(event) + "\n")
+    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+
+
+def adjudicator_live():
+    """WO2-2(a)'s live scope: the unit holds R2 under its accepted PREFIX P2, which absorbs P1;
+    the unit's Implementation dock, with the assignment's chain, follows the accepted rows."""
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"),
+            result("[ap:R2]", "[ap:OWN]"),
+            consolidation("[ap:P2]", "[ap:OWN]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+            accept("[ap:P2]", "[ap:OWN]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:OWN]"),
+            node("[ap:CHAIN]", "📁 Chain 1", "[ap:IM]")]
+
+
+def adjudicator_dock():
+    """The cut shape of WO2-2(a): P1 (whose scope is the unit), its row R1 and P1's acceptance
+    moved flat into the Dock."""
+    return [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            result("[ap:R1]", "[ap:EARLY]"),
+            node("[ap:P1]", "⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE", "[ap:EARLY]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2,
+                  "status": "accepted", "covers": {"scope": "[ap:OWN]", "absorbs": [], "rows": ["[ap:R1]"]},
+                  "sources": ["[ap:R1]"], "evidence": ["[ap:R1]"],
+                  "accepted": {"by": "C", "decision": "[ap:AP1]", "cites": "none"}}),
+            node("[ap:AP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:EARLY]",
+                 {"on": "[ap:P1]", "target": {"ap": "[ap:P1]", "version": "rev 2"}})]
+
+
+ADJUDICATOR_MOVED = ["[ap:R1]", "[ap:P1]", "[ap:AP1]"]
+ADJUDICATOR_ARRANGEMENT = {"[ap:OWN]": ["[ap:R1]", "[ap:P1]", "[ap:AP1]", "[ap:R2]", "[ap:P2]",
+                                        "[ap:AP2]", "[ap:IM]"]}
+ADJUDICATOR_SCOPE = "[ap:CHAIN]"
+TWO_UNITS_ARRANGEMENT = {"[ap:PROG]": ["[ap:UN1]", "[ap:UN2]"],
+                         "[ap:UN1]": ["[ap:IM1]"],
+                         "[ap:IM1]": ["[ap:LGA]"],
+                         "[ap:UN2]": ["[ap:IM2]"],
+                         "[ap:IM2]": ["[ap:MGA]"]}
+
+
+def two_units_live():
+    """Two open units; U1's Implementation holds a finished leg no consolidation names yet."""
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UN1]", "📁 Unit 1", "[ap:PROG]"),
+            node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"),
+            node("[ap:UN2]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM2]", "📁 Implementation", "[ap:UN2]"),
+            node("[ap:MGA]", "⚖️ RESULT · Leg 2 · continues · @25c090b2", "[ap:IM2]")]
+
+
+def two_units_dock():
+    return [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            node("[ap:LGA]", "⚖️ RESULT · Leg 1 · continues · @25c090b2", "[ap:EARLY]")]
+
+
+def twin_tree(live, dock_rows, arrangement):
+    """The before-cut twin: the same rows under their original parents, in the declared order."""
+    nodes = [copy.deepcopy(row) for row in live]
+    parents = {child: parent for parent, siblings in arrangement.items() for child in siblings}
+    by_id = {row["id"]: row for row in nodes}
+    for handle in [h for siblings in arrangement.values() for h in siblings]:
+        if handle not in by_id:  # the moved rows join the twin under their original parent
+            source = next(row for row in dock_rows if row["id"] == handle)
+            twin_row = copy.deepcopy({**source, "parent": parents[handle]})
+            by_id[handle] = twin_row
+            nodes.append(twin_row)
+    for row in nodes:
+        if row["id"] in parents:
+            row["parent"] = parents[row["id"]]
+    order = [h for siblings in arrangement.values() for h in siblings]
+    nodes.sort(key=lambda row: order.index(row["id"]) if row["id"] in order else len(order))
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+def derived_core(tree, scope="[ap:OWN]", **assignment):
+    got = B.derive_inputs(tree, {"scope": scope, **assignment}, {})
+    return got["history_status"], [i["ap"] for i in got["inputs"]], got["diagnostics"]
+
+
+def test_inventory_includes_root_note_earlier_record(monkeypatch, tmp_path):
     # The owner's reply seam: JSON strings, exactly what the real client answers.
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:PAST]"],
+               arrangement={"[ap:PROG]": ["[ap:PAST]", "[ap:OWN]"]})
     live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n"),
             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
     runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")},
@@ -748,13 +861,10 @@ def test_inventory_includes_root_note_earlier_record():
 
 
 def test_inventory_includes_ledger_earlier_record(monkeypatch, tmp_path):
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:PAST]"],
+               arrangement={"[ap:PROG]": ["[ap:PAST]", "[ap:OWN]"]})
     live = [node("[ap:PROG]", "PROGRAM"),
             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
-    ledger = tmp_path / "archive" / "cuts.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
-                                  "dock": "[ap:EARLY]"}) + "\n", encoding="utf-8")
-    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
     runtime = earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")})
     tree = asyncio.run(runtime.inventory("[ap:PROG]"))
     assert tree["earlier_records"] == ["[ap:EARLY]"]
@@ -766,27 +876,10 @@ def test_inventory_includes_ledger_earlier_record(monkeypatch, tmp_path):
 def test_live_prefix_absorbs_a_moved_prefix(monkeypatch, tmp_path):
     """A live accepted PREFIX absorbs a PREFIX an archive cut moved into the
     program's earlier-record Dock, so the derivation stays valid."""
-    ledger = tmp_path / "archive" / "cuts.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
-                                  "dock": "[ap:EARLY]"}) + "\n", encoding="utf-8")
-    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
-    live = [node("[ap:PROG]", "PROGRAM"),
-            result("[ap:R2]", "[ap:PROG]"),
-            consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
-            accept("[ap:P2]", "[ap:PROG]"),
-            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
-    moved = node("[ap:P1]", "⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE", "[ap:EARLY]",
-                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2,
-                  "status": "accepted", "covers": {"scope": "[ap:PROG]", "absorbs": [], "rows": ["[ap:R1]"]},
-                  "sources": ["[ap:R1]"], "evidence": ["[ap:R1]"],
-                  "accepted": {"by": "C", "decision": "[ap:AP1]", "cites": "none"}})
-    accepted = node("[ap:AP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:EARLY]",
-                    {"on": "[ap:P1]", "target": {"ap": "[ap:P1]", "version": "rev 2"}})
-    earlier = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
-               result("[ap:R1]", "[ap:EARLY]"),
-               moved,
-               accepted]
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=ADJUDICATOR_MOVED,
+               arrangement=ADJUDICATOR_ARRANGEMENT)
+    live = adjudicator_live()
+    earlier = adjudicator_dock()
     runtime = earlier_runtime(live, {"[ap:EARLY]": earlier})
     tree = asyncio.run(runtime.inventory("[ap:PROG]"))
     derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
@@ -798,11 +891,10 @@ def test_earlier_records_order_by_cut(monkeypatch, tmp_path):
     ledger -306, root-note -162 and a hand-made Dock whose line says -036, and
     the sibling pair -301 / -301 · 2026-12-01. The older FINAL's leaf leads the
     derived core."""
-    ledger = tmp_path / "archive" / "cuts.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps({"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
-                                  "dock": "[ap:LATE]"}) + "\n", encoding="utf-8")
-    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(ledger))
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:HAND]", moved=["[ap:PASTH]"],
+               arrangement={"[ap:PROG]": ["[ap:PASTH]", "[ap:PASTL]", "[ap:OWN]"]}, number=36)
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:LATE]", moved=["[ap:PASTL]"],
+               arrangement={"[ap:PROG]": ["[ap:PASTL]", "[ap:OWN]"]}, number=306)
     live = [node("[ap:PROG]", "Cost plan",
                  note="Earlier record, cut at -036: [ap:HAND]\nEarlier record, cut at -162: [ap:MID]\n",
                  parent_id="11111111-1111-4111-8111-111111111111"),
@@ -903,9 +995,204 @@ def test_unreadable_ledger_note_is_printed(monkeypatch, tmp_path, capsys):
     assert any(row["id"] == "[ap:R1]" for row in tree["nodes"])
 
 
+# --- U1 maintenance: the inventory's retained-anchor order evidence. ---
+
+RETAINED_ARCHIVE = {"archive": {"root_ids": ["[ap:R]"], "source_parent_id": "[ap:PROG]",
+                                "exported_at": "2026-12-03T02:28:53Z"},
+                    "nodes": [{"id": "[ap:R]", "parent_id": "[ap:PROG]", "name": "📦 📁 Unit R",
+                               "note": "", "priority": 200}]}
+RETAINED_SNAPSHOT_RECORDS = [
+    {"id": "[ap:PROG]", "ap_id": "[ap:PROG]", "parent_id": "[ap:OUTSIDE]", "name": "[ap:PROG] PROGRAM",
+     "note": "", "priority": None},
+    {"id": "[ap:A]", "ap_id": "[ap:A]", "parent_id": "[ap:PROG]", "name": "[ap:A] A", "note": "",
+     "priority": 100},
+    {"id": "[ap:R]", "ap_id": "[ap:R]", "parent_id": "[ap:PROG]", "name": "[ap:R] R", "note": "",
+     "priority": 200},
+    {"id": "[ap:C]", "ap_id": "[ap:C]", "parent_id": "[ap:PROG]", "name": "[ap:C] C", "note": "",
+     "priority": 300}]
+
+
+def retained_world(tmp_path, *, archive=RETAINED_ARCHIVE, records=RETAINED_SNAPSHOT_RECORDS,
+                   write_archive=True):
+    """A fake archive export and a fake complete pre-cut snapshot in tmp_path."""
+    archive_path = tmp_path / "workflowy" / "unit-r-export.json"
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_archive:
+        archive_path.write_text(json.dumps(archive), encoding="utf-8")
+    snapshot_path = tmp_path / "snapshots" / "314.json"
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot_path.write_text(json.dumps({"inventory_complete": True,
+                                         "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00",
+                                         "nodes_export": {"nodes": records}}), encoding="utf-8")
+    return archive_path, snapshot_path
+
+
+def retained_row(archive_path, archive_id="[ap:R]", name="📦 📁 Unit R"):
+    """The served row of an archived subtree root: the marker, never the 📦 title, says so."""
+    return node(archive_id, name, "[ap:PROG]", priority=999,
+                _nexus_archive={"archive_file": str(archive_path), "archive_root": archive_id,
+                                "exported_at": "2026-12-03T02:28:53Z", "archive_name": name,
+                                "state": "active"})
+
+
+def retained_placement_event(snapshot_path, sha256, anchor="[ap:R]"):
+    """One placement event whose evidence cites the snapshot file exactly as attestation stores it."""
+    return {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+            "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]",
+                            "after": anchor, "before": "[ap:C]"}],
+            "evidence": {"snapshot": str(snapshot_path), "sha256": sha256,
+                         "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00"}}
+
+
+def retained_mapping(events, nodes, program="[ap:PROG]"):
+    """The loader called directly on the runtime's row shape, through the production
+    recorded_placements."""
+    from oc_archive_cut import recorded_placements
+    from oc_archive_inventory import inventory_row
+    normalized = [inventory_row({**n, "id": n.get("id") or n.get("uuid"),
+                                 "parent_id": n.get("parent_id", n.get("parent"))}, i)
+                  for i, n in enumerate(nodes)]
+    placements, _order = recorded_placements(events, program, program)
+    return B._retained_anchor_order(normalized, events, program, program, placements)
+
+
+def test_inventory_supplies_retained_anchor_order(monkeypatch, tmp_path):
+    archive_path, snapshot_path = retained_world(tmp_path)
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    ledger_line(monkeypatch, tmp_path, retained_placement_event(snapshot_path, digest))
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+            node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+            retained_row(archive_path)]
+    kept = copy.deepcopy(live)
+    runtime = earlier_runtime(live, {"[ap:DOCK]": [node("[ap:DOCK]", "Cost plan · earlier record")]})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    entry = tree["retained_anchor_order"]["[ap:R]"]
+    assert entry["unavailable"] == []
+    assert entry["witnesses"] == [{
+        "original_parent": "[ap:PROG]", "priority": 200,
+        "siblings": [{"id": "[ap:A]", "priority": 100}, {"id": "[ap:R]", "priority": 200},
+                     {"id": "[ap:C]", "priority": 300}],
+        "snapshot": str(snapshot_path), "snapshot_sha256": digest,
+        "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00",
+        "dock": "[ap:DOCK]", "position": 0,
+        "archive_file": str(archive_path),
+        "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "archive_exported_at": "2026-12-03T02:28:53Z"}]
+    # the returned physical rows are unchanged
+    by_id = {row["id"]: row for row in tree["nodes"]}
+    for original in kept:
+        row = by_id[original["id"]]
+        for key in ("id", "ap_id", "name", "note", "priority", "_nexus_archive"):
+            assert row.get(key) == original.get(key), (original["id"], key)
+        assert row["parent_id"] == original["parent"]
+        if not row.get("_root_metadata_missing"):  # the scry root's completion is None by contract
+            assert row.get("completed") == original.get("completed"), original["id"]
+
+
+def test_retained_anchor_order_names_unreadable_evidence(monkeypatch, tmp_path):
+    """A digest mismatch, a parent mismatch and a missing file each give one unavailable string
+    naming the check and the file."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(snapshot_path, "0" * 64)], nodes)
+    assert mapping["[ap:R]"]["witnesses"] == []
+    assert "does not match the placement event's evidence.sha256" in mapping["[ap:R]"]["unavailable"][0]
+    assert str(snapshot_path) in mapping["[ap:R]"]["unavailable"][0]
+    # an archive export whose root record sits under another parent
+    moved = {**RETAINED_ARCHIVE, "nodes": [{**RETAINED_ARCHIVE["nodes"][0], "parent_id": "[ap:ELSEWHERE]"}]}
+    archive_path, snapshot_path = retained_world(tmp_path, archive=moved)
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(
+        snapshot_path, hashlib.sha256(snapshot_path.read_bytes()).hexdigest())], nodes)
+    assert "not the placement's original parent" in mapping["[ap:R]"]["unavailable"][0]
+    # a missing archive file
+    archive_path, snapshot_path = retained_world(tmp_path, write_archive=False)
+    archive_path.unlink(missing_ok=True)  # the earlier sub-case wrote one at the same path
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(
+        snapshot_path, hashlib.sha256(snapshot_path.read_bytes()).hexdigest())], nodes)
+    assert "could not be read" in mapping["[ap:R]"]["unavailable"][0]
+    assert str(archive_path) in mapping["[ap:R]"]["unavailable"][0]
+
+
+def test_retained_anchor_order_reads_each_distinct_file_once(monkeypatch, tmp_path):
+    """Two anchors whose events cite one snapshot share one read of it; each archive export is
+    read once too."""
+    records = RETAINED_SNAPSHOT_RECORDS + [
+        {"id": "[ap:S]", "ap_id": "[ap:S]", "parent_id": "[ap:PROG]", "name": "[ap:S] S", "note": "",
+         "priority": 250}]
+    archive_path, snapshot_path = retained_world(tmp_path, records=records)
+    second = tmp_path / "workflowy" / "unit-s-export.json"
+    second.parent.mkdir(parents=True, exist_ok=True)
+    second.write_text(json.dumps({"archive": {"root_ids": ["[ap:S]"], "source_parent_id": "[ap:PROG]",
+                                              "exported_at": "2026-12-03T02:28:53Z"},
+                                  "nodes": [{"id": "[ap:S]", "parent_id": "[ap:PROG]",
+                                             "name": "📦 📁 Unit S", "note": "", "priority": 250}]}),
+                      encoding="utf-8")
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    events = [retained_placement_event(snapshot_path, digest, anchor="[ap:R]"),
+              retained_placement_event(snapshot_path, digest, anchor="[ap:S]")]
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             retained_row(archive_path), retained_row(second, archive_id="[ap:S]", name="📦 📁 Unit S")]
+    reads = []
+    original = Path.read_bytes
+
+    def counting(path):
+        reads.append(str(path))
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    mapping = retained_mapping(events, nodes)
+    assert set(mapping) == {"[ap:R]", "[ap:S]"}
+    assert all(entry["unavailable"] == [] and entry["witnesses"] for entry in mapping.values())
+    assert reads.count(str(snapshot_path)) == 1
+    assert reads.count(str(archive_path)) == 1 and reads.count(str(second)) == 1
+
+
+def test_retained_anchor_order_ignores_live_served_and_unreferenced_roots(monkeypatch, tmp_path):
+    """A live-served anchor (no marker) and an archive root no placement names are never
+    selected."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    event = {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+             "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]", "after": "[ap:C]",
+                             "before": None}],
+             "evidence": {"snapshot": str(snapshot_path), "sha256": digest}}
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    assert retained_mapping([event], nodes) == {}
+
+
+def test_retained_anchor_order_forward_cut_witness(monkeypatch, tmp_path):
+    """A cut receipt cites no snapshot: its anchor still gets one witness, built from the archive
+    export alone with the receipt's dock and position."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    event = {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+             "number": 4, "frozen_roots": ["[ap:M]"],
+             "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]", "after": "[ap:R]",
+                             "before": "[ap:C]"}]}
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([event], nodes)
+    assert mapping["[ap:R]"]["unavailable"] == []
+    assert mapping["[ap:R]"]["witnesses"] == [{
+        "original_parent": "[ap:PROG]", "priority": 200, "siblings": None,
+        "snapshot": None, "snapshot_sha256": None, "snapshot_timestamp": None,
+        "dock": "[ap:DOCK]", "position": 0, "archive_file": str(archive_path),
+        "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "archive_exported_at": "2026-12-03T02:28:53Z"}]
+
+
 def test_plain_parent_sibling_note_is_printed(monkeypatch, tmp_path, capsys):
     """A program root under a plain (non-Dock) parent is a supported layout:
     the refused sibling listing prints its note and never refuses the plan."""
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:PAST]"],
+               arrangement={"[ap:PROG]": ["[ap:PAST]", "[ap:OWN]"]})
     live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n",
                  parent_id="11111111-1111-4111-8111-111111111111"),
             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
@@ -920,6 +1207,585 @@ def test_plain_parent_sibling_note_is_printed(monkeypatch, tmp_path, capsys):
     assert tree["earlier_records"] == ["[ap:EARLY]"]
     derived = B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
     assert derived["history_status"] == "valid", derived["diagnostics"]
+
+
+# --- WO2-2 as amended ([ap:CJ00F8]): moved history is reconstructed from recorded placement. ---
+
+def test_moved_rows_read_at_their_own_scope_adjudicator_unit(monkeypatch, tmp_path):
+    """WO2-2(a): a live scope's accepted PREFIX absorbs a PREFIX whose row, the PREFIX and its
+    acceptance were moved flat into the Dock; with recorded placement the derivation is valid and
+    its ordered core equals the before-cut twin's exactly."""
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=ADJUDICATOR_MOVED,
+               arrangement=ADJUDICATOR_ARRANGEMENT)
+    tree = asyncio.run(earlier_runtime(adjudicator_live(),
+                                       {"[ap:EARLY]": adjudicator_dock()}).inventory("[ap:PROG]"))
+    twin = twin_tree(adjudicator_live(), adjudicator_dock(), ADJUDICATOR_ARRANGEMENT)
+    twin_status, twin_core, twin_diags = derived_core(twin, ADJUDICATOR_SCOPE)
+    assert (twin_status, twin_core) == ("valid", ["[ap:P2]"]), twin_diags
+    status, core, diags = derived_core(tree, ADJUDICATOR_SCOPE)
+    assert (status, core) == ("valid", ["[ap:P2]"]), diags
+    assert core == twin_core
+
+
+def test_a_moved_row_stays_in_its_own_scope_prefix(monkeypatch, tmp_path):
+    """WO2-2(b): a live unit's accepted PREFIX covers [R1, R2] and only R1 moved; valid, and the
+    unit chain's core equals the before-cut control's [P1]."""
+    arrangement = {"[ap:OWN]": ["[ap:R1]", "[ap:P1]", "[ap:AP1]", "[ap:R2]", "[ap:IM]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:R1]"], arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"),
+            result("[ap:R2]", "[ap:OWN]"),
+            consolidation("[ap:P1]", "[ap:OWN]", ["[ap:R1]", "[ap:R2]"]),
+            accept("[ap:P1]", "[ap:OWN]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:OWN]"),
+            node("[ap:CHAIN]", "📁 Chain 1", "[ap:IM]")]
+    dock = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            result("[ap:R1]", "[ap:EARLY]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:CHAIN]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:P1]"]), twin_diags
+    status, core, diags = derived_core(tree, "[ap:CHAIN]")
+    assert (status, core) == ("valid", ["[ap:P1]"]), diags
+    assert core == twin_core
+
+
+def test_a_moved_row_returns_to_its_chain_inside_a_unit(monkeypatch, tmp_path):
+    """A row moved out of a chain's Implementation inside a unit returns to that chain — not to
+    another unit, and never to the root — and both units derive exactly as the twin."""
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:LGA]"],
+               arrangement=TWO_UNITS_ARRANGEMENT)
+    tree = asyncio.run(earlier_runtime(two_units_live(),
+                                       {"[ap:EARLY]": two_units_dock()}).inventory("[ap:PROG]"))
+    t = B._Tree(tree)
+    assert "[ap:LGA]" in [row["id"] for row in t.rows(t.index.rows["[ap:UN1]"])]
+    assert "[ap:LGA]" not in [row["id"] for row in t.rows(t.index.rows["[ap:UN2]"])]
+    twin = twin_tree(two_units_live(), two_units_dock(), TWO_UNITS_ARRANGEMENT)
+    for scope in ("[ap:UN1]", "[ap:UN2]"):
+        twin_status, twin_core, twin_diags = derived_core(twin, scope)
+        status, core, diags = derived_core(tree, scope)
+        assert (status, core) == (twin_status, twin_core), (scope, twin_diags, diags)
+
+
+def test_a_moved_absorbed_prefix_two_levels_deep(monkeypatch, tmp_path):
+    """A moved absorbed PREFIX stays in its scope through transitive absorption: P3 absorbs P2
+    (moved, with its acceptance), which absorbed P1; valid, core equal to the twin's."""
+    arrangement = {"[ap:OWN]": ["[ap:R1]", "[ap:P1]", "[ap:AP1]", "[ap:R2]", "[ap:P2]", "[ap:AP2]",
+                                "[ap:R3]", "[ap:P3]", "[ap:AP3]", "[ap:IM]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:P2]", "[ap:AP2]"],
+               arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"),
+            result("[ap:R1]", "[ap:OWN]"),
+            consolidation("[ap:P1]", "[ap:OWN]", ["[ap:R1]"]),
+            accept("[ap:P1]", "[ap:OWN]"),
+            result("[ap:R2]", "[ap:OWN]"),
+            result("[ap:R3]", "[ap:OWN]"),
+            consolidation("[ap:P3]", "[ap:OWN]", ["[ap:R3]"], absorbs=["[ap:P2]"]),
+            accept("[ap:P3]", "[ap:OWN]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:OWN]"),
+            node("[ap:CHAIN]", "📁 Chain 1", "[ap:IM]")]
+    dock = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            node("[ap:P2]", "⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE", "[ap:EARLY]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "PREFIX", "rev": 2,
+                  "status": "accepted", "covers": {"scope": "[ap:OWN]", "absorbs": ["[ap:P1]"],
+                                                   "rows": ["[ap:R2]"]},
+                  "sources": ["[ap:R2]"], "evidence": ["[ap:R2]"],
+                  "accepted": {"by": "C", "decision": "[ap:AP2]", "cites": "none"}}),
+            node("[ap:AP2]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:EARLY]",
+                 {"on": "[ap:P2]", "target": {"ap": "[ap:P2]", "version": "rev 2"}})]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:CHAIN]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:P3]"]), twin_diags
+    status, core, diags = derived_core(tree, "[ap:CHAIN]")
+    assert (status, core) == ("valid", ["[ap:P3]"]), diags
+    assert core == twin_core
+
+
+def test_a_moved_acceptance_decision_stays_with_its_consolidation(monkeypatch, tmp_path):
+    """A moved acceptance DECISION of a SYNTHESIZE is resolved through the virtual placement, so
+    the live consolidation still validates exactly as before the cut."""
+    arrangement = {"[ap:OWN]": ["[ap:R1]", "[ap:R2]", "[ap:P1]", "[ap:AP1]", "[ap:IM]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:AP1]"], arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]"),
+            result("[ap:R1]", "[ap:OWN]"),
+            result("[ap:R2]", "[ap:OWN]"),
+            consolidation("[ap:P1]", "[ap:OWN]", ["[ap:R1]", "[ap:R2]"]),
+            node("[ap:IM]", "📁 Implementation", "[ap:OWN]"),
+            node("[ap:CHAIN]", "📁 Chain 1", "[ap:IM]")]
+    dock = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            node("[ap:AP1]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2", "[ap:EARLY]",
+                 {"on": "[ap:P1]", "target": {"ap": "[ap:P1]", "version": "rev 2"}})]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:CHAIN]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:P1]"]), twin_diags
+    status, core, diags = derived_core(tree, "[ap:CHAIN]")
+    assert (status, core) == ("valid", ["[ap:P1]"]), diags
+    assert core == twin_core
+
+
+def closed_chain(order, *, exit_parent="[ap:UN3]"):
+    """The recon's probe-4 shape: continues legs, a DECISION, a done leg, the certification, and an
+    accepted SYNTHESIZE FINAL naming every activity row."""
+    legs = {"[ap:LGA]": ("⚖️ RESULT · Leg 1 · continues · @25c090b2", "[ap:IM3]"),
+            "[ap:DCA]": ("⚖️ DECISION · open a chain", "[ap:IM3]"),
+            "[ap:LGB]": ("⚖️ RESULT · Leg 2 · continues · @25c090b2", "[ap:IM3]"),
+            "[ap:LGC]": ("⚖️ RESULT · Leg 3 · done · @25c090b2", "[ap:IM3]"),
+            "[ap:EXIT]": ("⚖️ DECISION · unit CERTIFIED", exit_parent)}
+    rows = ["[ap:LGA]", "[ap:DCA]", "[ap:LGB]", "[ap:LGC]", "[ap:EXIT]"]
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UN3]", "📁 Unit 3", "[ap:PROG]"),
+            node("[ap:IM3]", "📁 Implementation", "[ap:UN3]"),
+            *[node(handle, name, parent) for handle, (name, parent) in legs.items() if handle in order],
+            consolidation("[ap:FN3]", "[ap:UN3]", rows, kind="FINAL"),
+            accept("[ap:FN3]", "[ap:UN3]"),
+            node("[ap:UN4]", "📁 Unit 4", "[ap:PROG]")]
+
+
+def closed_chain_dock(moved):
+    parts = {"[ap:DCA]": node("[ap:DCA]", "⚖️ DECISION · open a chain", "[ap:EARLY]"),
+             "[ap:LGC]": node("[ap:LGC]", "⚖️ RESULT · Leg 3 · done · @25c090b2", "[ap:EARLY]"),
+             "[ap:EXIT]": node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:EARLY]")}
+    return [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            *[parts[handle] for handle in moved]]
+
+
+CHAIN_ARRANGEMENT = {"[ap:PROG]": ["[ap:UN3]", "[ap:UN4]"],
+                     "[ap:UN3]": ["[ap:IM3]", "[ap:EXIT]", "[ap:FN3]", "[ap:AFN3]"],
+                     "[ap:IM3]": ["[ap:LGA]", "[ap:DCA]", "[ap:LGB]", "[ap:LGC]"]}
+CHAIN_LIVE = [node("[ap:PROG]", "PROGRAM"),
+              node("[ap:UN3]", "📁 Unit 3", "[ap:PROG]"),
+              node("[ap:IM3]", "📁 Implementation", "[ap:UN3]"),
+              node("[ap:LGA]", "⚖️ RESULT · Leg 1 · continues · @25c090b2", "[ap:IM3]"),
+              node("[ap:LGB]", "⚖️ RESULT · Leg 2 · continues · @25c090b2", "[ap:IM3]"),
+              consolidation("[ap:FN3]", "[ap:UN3]",
+                            ["[ap:LGA]", "[ap:DCA]", "[ap:LGB]", "[ap:LGC]", "[ap:EXIT]"], kind="FINAL"),
+              accept("[ap:FN3]", "[ap:UN3]"),
+              node("[ap:UN4]", "📁 Unit 4", "[ap:PROG]")]
+
+
+def test_a_moved_exit_witness_keeps_its_final_valid(monkeypatch, tmp_path):
+    """A moved exit witness named in a live chain FINAL's evidence is below its scope again only
+    through the virtual placement; the FINAL keeps its exit witness and the core of the twin."""
+    arrangement = {**CHAIN_ARRANGEMENT}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:DCA]", "[ap:LGC]", "[ap:EXIT]"],
+               arrangement=arrangement)
+    live = [row for row in CHAIN_LIVE if row["id"] not in ("[ap:DCA]", "[ap:LGC]", "[ap:EXIT]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": closed_chain_dock(
+        ["[ap:DCA]", "[ap:LGC]", "[ap:EXIT]"])}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, closed_chain_dock(["[ap:DCA]", "[ap:LGC]", "[ap:EXIT]"]), arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:UN4]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:FN3]"]), twin_diags
+    status, core, diags = derived_core(tree, "[ap:UN4]")
+    assert (status, core) == ("valid", ["[ap:FN3]"]), diags
+    assert core == twin_core
+    assert not any("no exit witness" in d["message"] for d in diags)
+
+
+def test_interleaved_cuts_keep_chronology(monkeypatch, tmp_path):
+    """The DECISION and Leg 3 move in one cut, the certification in a second (its anchor recorded
+    after the first cut's rows had left), and the derivation stays valid with the twin's core."""
+    first = {**CHAIN_ARRANGEMENT}
+    second = {**CHAIN_ARRANGEMENT, "[ap:IM3]": ["[ap:LGA]", "[ap:LGB]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:DCA]", "[ap:LGC]"],
+               arrangement=first, number=4)
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:EXIT]"],
+               arrangement=second, number=5)
+    live = [row for row in CHAIN_LIVE if row["id"] not in ("[ap:DCA]", "[ap:LGC]", "[ap:EXIT]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": closed_chain_dock(
+        ["[ap:DCA]", "[ap:LGC]", "[ap:EXIT]"])}).inventory("[ap:PROG]"))
+    t = B._Tree(tree)
+    assert [row["id"] for row in t.children["[ap:IM3]"]] == ["[ap:LGA]", "[ap:DCA]", "[ap:LGB]", "[ap:LGC]"]
+    assert [row["id"] for row in t.rows(t.index.rows["[ap:UN3]"])] == [
+        "[ap:LGA]", "[ap:DCA]", "[ap:LGB]", "[ap:LGC]", "[ap:EXIT]", "[ap:FN3]", "[ap:AFN3]"]
+    twin = twin_tree(live, closed_chain_dock(["[ap:DCA]", "[ap:LGC]", "[ap:EXIT]"]), CHAIN_ARRANGEMENT)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:UN4]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:FN3]"]), twin_diags
+    status, core, diags = derived_core(tree, "[ap:UN4]")
+    assert (status, core) == ("valid", ["[ap:FN3]"]), diags
+    assert core == twin_core
+
+
+def test_exclusion_blindness_survives_a_cut(monkeypatch, tmp_path):
+    """Exclusion through below and path: a clean-room reader blinded to its unit's Implementation
+    dock does not receive the unit's moved leg, and a sibling unit's reader receives neither."""
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:LGA]"],
+               arrangement=TWO_UNITS_ARRANGEMENT)
+    tree = asyncio.run(earlier_runtime(two_units_live(),
+                                       {"[ap:EARLY]": two_units_dock()}).inventory("[ap:PROG]"))
+    twin = twin_tree(two_units_live(), two_units_dock(), TWO_UNITS_ARRANGEMENT)
+    for scope, assignment in (("[ap:UN1]", {"scope": "[ap:UN1]", "reads_forbidden": ["[ap:IM1]"]}),
+                              ("[ap:UN2]", {"scope": "[ap:UN2]"})):
+        twin_got = B.derive_inputs(twin, assignment, {})
+        cut_got = B.derive_inputs(tree, assignment, {})
+        assert cut_got["history_status"] == "valid" == twin_got["history_status"], (scope, cut_got)
+        assert [i["ap"] for i in cut_got["inputs"]] == [i["ap"] for i in twin_got["inputs"]]
+        assert [i["ap"] for i in cut_got["inputs"]] == [], scope  # the moved leg reaches neither reader
+
+
+def test_conflicting_placements_fail_named(monkeypatch, tmp_path):
+    """Two different recorded placements for one root are a named history_unreadable, never a
+    silent choice."""
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:LGA]"],
+               arrangement=TWO_UNITS_ARRANGEMENT)
+    ledger_line(monkeypatch, tmp_path, {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "placements": [], "unplaced": [], "evidence": {}})
+    ledger_line(monkeypatch, tmp_path, {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]",
+                                        "placements": [{"root": "[ap:LGA]", "original_parent": "[ap:PROG]",
+                                                        "after": None, "before": None}],
+                                        "unplaced": [], "evidence": {}})
+    tree = asyncio.run(earlier_runtime(two_units_live(),
+                                       {"[ap:EARLY]": two_units_dock()}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:UN2]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "conflicting placements" in str(error.value)
+
+
+def test_a_placement_whose_parent_is_absent_fails_named(monkeypatch, tmp_path):
+    """A placement whose original parent is absent from the tree is the named failure."""
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]"})
+    ledger_line(monkeypatch, tmp_path, {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]",
+                                        "placements": [{"root": "[ap:LGA]", "original_parent": "[ap:NOPE]",
+                                                        "after": None, "before": None}],
+                                        "unplaced": [], "evidence": {}})
+    tree = asyncio.run(earlier_runtime(two_units_live(),
+                                       {"[ap:EARLY]": two_units_dock()}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:UN2]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "original parent missing" in str(error.value) and "[ap:LGA]" in str(error.value)
+
+
+def test_no_evidence_fails_named_for_every_shape(monkeypatch, tmp_path):
+    """For each moved-row shape, the same fixture without recorded placement raises the named
+    history_unreadable, naming the roots and the attestation route — never root placement."""
+    # shape 1: the root-note dock with a closed unit moved whole
+    live = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit(
+        "[ap:EARLY]", "[ap:PAST]", "[ap:R1]")}, json_strings=True).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "[ap:PAST]" in str(error.value) and "attest" in str(error.value)
+    # shape 2: the ledger-named dock, old-format receipt (no placement field)
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]"})
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": closed_earlier_unit(
+        "[ap:EARLY]", "[ap:PAST]", "[ap:R1]")}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable" and "[ap:PAST]" in str(error.value)
+    # shape 3: the adjudicator shape, old-format receipt
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]"}, path=tmp_path / "s3" / "cuts.jsonl")
+    tree = asyncio.run(earlier_runtime(adjudicator_live(),
+                                       {"[ap:EARLY]": adjudicator_dock()}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "3 moved row(s)" in str(error.value) and "[ap:R1]" in str(error.value)
+    # shape 4: the order-by-cut shape, old receipts for both numbered docks
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:HAND]"}, path=tmp_path / "s4" / "cuts.jsonl")
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:LATE]"}, path=tmp_path / "s4" / "cuts.jsonl")
+    chain_live = [node("[ap:PROG]", "Cost plan",
+                       note="Earlier record, cut at -036: [ap:HAND]\nEarlier record, cut at -162: [ap:MID]\n",
+                       parent_id="11111111-1111-4111-8111-111111111111"),
+                  node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    older = closed_earlier_unit("[ap:HAND]", "[ap:PASTH]", "[ap:ROLD]", final_id="[ap:FINALOLD]")
+    older[0] = node("[ap:HAND]", "Cost plan · earlier record")
+    newer = closed_earlier_unit("[ap:LATE]", "[ap:PASTL]", "[ap:RNEW]", final_id="[ap:FINALNEW]")
+    newer[0] = node("[ap:LATE]", "Cost plan · earlier record, cut at -306")
+    mid = [node("[ap:MID]", "Cost plan · earlier record, cut at -162")]
+    tree = asyncio.run(earlier_runtime(chain_live, {"[ap:HAND]": older, "[ap:MID]": mid, "[ap:LATE]": newer},
+                                      dock_reply={"rows": []}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "[ap:PASTH]" in str(error.value) and "[ap:PASTL]" in str(error.value)
+    # shape 5: the plain-parent sibling dock
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]"}, path=tmp_path / "s5" / "cuts.jsonl")
+    plain = [node("[ap:PROG]", "PROGRAM", note="Earlier record: [ap:EARLY]\n",
+                  parent_id="11111111-1111-4111-8111-111111111111"),
+             node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    refusal = {"success": False, "operation": "anchor.dock.peek",
+               "error": {"code": "operation_failed",
+                         "message": "RuntimeError: Node 11111111-1111-4111-8111-111111111111 is not an Anchor Dock."}}
+    tree = asyncio.run(earlier_runtime(plain, {"[ap:EARLY]": closed_earlier_unit(
+        "[ap:EARLY]", "[ap:PAST]", "[ap:R1]")}, dock_reply=refusal).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable" and "[ap:PAST]" in str(error.value)
+
+
+def test_an_unplaced_root_is_unreachable(monkeypatch, tmp_path):
+    """With one unplaced root: the derivation raises by name, no walk ever lists the root or its
+    descendants, the size measurement answers unavailable without raising, and the runtime child
+    listing stays physical."""
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]"})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:OWN]", "📁 Unit 2", "[ap:PROG]")]
+    dock = closed_earlier_unit("[ap:EARLY]", "[ap:PAST]", "[ap:R1]")
+    runtime = earlier_runtime(live, {"[ap:EARLY]": dock})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:OWN]"}, {})
+    assert error.value.code == "history_unreadable"
+    t = B._Tree(tree)
+    walked = [row["id"] for row in t.rows(t.root)]
+    assert "[ap:PAST]" not in walked and "[ap:R1]" not in walked
+    leaves = B._History(t, {}, {}).scope(t.root)
+    assert "[ap:PAST]" not in [leaf.get("ap") for leaf in leaves]
+    sizes = B._open_prefix_sizes({"state": {"kind": "full"}, "tree": tree, "policy": {}})
+    assert sizes and all(row["prefix"] is None and row["bytes"] is None
+                         and row["basis"] == "PREFIX note subtree UTF-8"
+                         and "moved rows lack recorded placement" in row["reason"] for row in sizes)
+    assert [row["id"] for row in asyncio.run(runtime.children("[ap:PROG]"))] == ["[ap:OWN]"]
+    assert [row["id"] for row in asyncio.run(runtime.children("[ap:EARLY]"))] == ["[ap:PAST]"]
+
+
+def test_the_lane_container_is_never_a_moved_root(monkeypatch, tmp_path):
+    """Through the production inventory: a program-lane moved root and a Working-notes root moved
+    through the earlier lane are both placed; the lane itself is a container, never unplaced."""
+    from oc_archive_cut import EARLIER_WORKING
+    arrangement = {"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                   "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"],
+                   "[ap:WN]": ["[ap:WNR]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:UNIT0]", "[ap:WNR]"],
+               arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+    dock = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📁 Unit 0", "[ap:EARLY]"),
+            result("[ap:R1]", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]",
+                 {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+                  "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                                   "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+                  "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+                  "reads": [{"ap": "[ap:R1]", "how": "note"}],
+                  "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}),
+            node("[ap:LANE]", EARLIER_WORKING, "[ap:EARLY]"),
+            node("[ap:WNR]", "A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert t.vparent["[ap:UNIT0]"] == "[ap:PROG]"
+    assert t.vparent["[ap:WNR]"] == "[ap:WN]"  # the program's own 📁 Working notes
+    assert not any(entry["root"] == "[ap:LANE]" for entry in t.unplaced)
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:OWN]")
+    assert twin_status == "valid" and twin_core, twin_diags
+    status, core, diags = derived_core(tree, "[ap:OWN]")
+    assert (status, core) == (twin_status, twin_core), diags
+
+
+def test_the_lane_root_without_placement_fails_naming_it(monkeypatch, tmp_path):
+    from oc_archive_cut import EARLIER_WORKING
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:UNIT0]"],
+               arrangement={"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                            "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"]})
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "number": 5, "frozen_roots": ["[ap:WNR]"],
+                                        "placements": []})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]")]
+    dock = [node("[ap:EARLY]", "Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📁 Unit 0", "[ap:EARLY]"),
+            result("[ap:R1]", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]",
+                 {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+                  "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                                   "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+                  "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+                  "reads": [{"ap": "[ap:R1]", "how": "note"}],
+                  "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}),
+            node("[ap:LANE]", EARLIER_WORKING, "[ap:EARLY]"),
+            node("[ap:WNR]", "A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:UNIT]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "[ap:WNR]" in str(error.value)
+    assert EARLIER_WORKING not in str(error.value) and "[ap:LANE]" not in str(error.value)
+
+
+@pytest.mark.parametrize("mark", ["", "📦 "])
+def test_the_lane_is_a_container_whether_its_dock_is_live_or_archive_served(monkeypatch, tmp_path, mark):
+    """WO3-1(a): the maintained lane fixture with a new-format receipt recording both roots, served
+    live or as the archives serve an exported Dock (every Dock node's name carrying the leading 📦
+    mark, the shape oc_view_story._plain_title and test_oc_view_story's exported-Dock fixture
+    model). Both roots are placed under their recorded parents, the lane is never unplaced, and the
+    derivation equals the identical live-served Dock's and the before-cut twin's exactly."""
+    from oc_archive_cut import EARLIER_WORKING
+    arrangement = {"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                   "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"],
+                   "[ap:WN]": ["[ap:WNR]"]}
+    ledger_cut(monkeypatch, tmp_path, dock="[ap:EARLY]", moved=["[ap:UNIT0]", "[ap:WNR]"],
+               arrangement=arrangement)
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+
+    def dock_rows(prefix):
+        fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+               "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                                "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+               "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+               "reads": [{"ap": "[ap:R1]", "how": "note"}],
+               "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+        return [node("[ap:EARLY]", prefix + "Cost plan · earlier record, cut at -004"),
+                node("[ap:UNIT0]", prefix + "📁 Unit 0", "[ap:EARLY]"),
+                node("[ap:R1]", prefix + "⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+                node("[ap:EXIT0]", prefix + "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+                node("[ap:FIN0]", prefix + "⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+                node("[ap:LANE]", prefix + EARLIER_WORKING, "[ap:EARLY]"),
+                node("[ap:WNR]", prefix + "A kept working note", "[ap:LANE]")]
+
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock_rows(mark)}).inventory("[ap:PROG]"))
+    served_live = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock_rows("")}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock_rows(""), arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:OWN]")
+    assert twin_status == "valid" and twin_core, twin_diags
+    for got in (derived_core(tree, "[ap:OWN]"), derived_core(served_live, "[ap:OWN]")):
+        assert got == (twin_status, twin_core, twin_diags), got
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert t.vparent["[ap:UNIT0]"] == "[ap:PROG]"
+    assert t.vparent["[ap:WNR]"] == "[ap:WN]"  # the program's own 📁 Working notes
+    assert not any(entry["root"] == "[ap:LANE]" for entry in t.unplaced)
+
+
+def test_a_whole_closed_unit_and_a_working_note_after_export(monkeypatch, tmp_path):
+    """WO3-1(b): a closed unit cut whole plus one Working-notes page, the Dock archive-served with
+    every node 📦-marked, the receipt recording both placements; valid, with the before-cut twin's
+    core (the unit FINAL's leaf) — the shape the round's Q6 probe showed regressed at c50936dc from
+    the baseline's valid."""
+    arrangement = {"[ap:PROG]": ["[ap:UNIT0]", "[ap:WN]", "[ap:UNIT]"],
+                   "[ap:UNIT0]": ["[ap:R1]", "[ap:EXIT0]", "[ap:FIN0]"],
+                   "[ap:WN]": ["[ap:WNR]"]}
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "number": 4,
+                                        "frozen_roots": ["[ap:UNIT0]", "[ap:WNR]"],
+                                        "placements": [
+                                            {"root": "[ap:UNIT0]", "original_parent": "[ap:PROG]",
+                                             "after": None, "before": "[ap:WN]"},
+                                            {"root": "[ap:WNR]", "original_parent": "[ap:WN]",
+                                             "after": None, "before": None}]})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+    fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+           "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                            "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+           "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+           "reads": [{"ap": "[ap:R1]", "how": "note"}],
+           "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+    dock = [node("[ap:EARLY]", "📦 Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📦 📁 Unit 0", "[ap:EARLY]"),
+            node("[ap:R1]", "📦 ⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "📦 ⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "📦 ⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+            node("[ap:LANE]", "📦 📁 Working notes · earlier", "[ap:EARLY]"),
+            node("[ap:WNR]", "📦 A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    twin = twin_tree(live, dock, arrangement)
+    twin_status, twin_core, twin_diags = derived_core(twin, "[ap:OWN]")
+    assert (twin_status, twin_core) == ("valid", ["[ap:R1]"]), twin_diags
+    got = derived_core(tree, "[ap:OWN]")
+    assert got == (twin_status, twin_core, twin_diags), got
+
+
+def test_the_archived_lane_root_without_placement_fails_naming_it(monkeypatch, tmp_path):
+    """WO3-1(c): the archive-served lane fixture without the Working-notes root's placement raises
+    history_unreadable naming that root, never the lane (at the pre-fix bytes the lane was named)."""
+    from oc_archive_cut import EARLIER_WORKING
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "number": 4,
+                                        "frozen_roots": ["[ap:UNIT0]"],
+                                        "placements": [{"root": "[ap:UNIT0]", "original_parent": "[ap:PROG]",
+                                                        "after": None, "before": "[ap:WN]"}]})
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:WN]", "📁 Working notes", "[ap:PROG]"),
+            node("[ap:UNIT]", "📁 Unit 2", "[ap:PROG]"),
+            node("[ap:IM]", "📁 Implementation", "[ap:UNIT]"),
+            node("[ap:OWN]", "📁 Chain 1", "[ap:IM]")]
+    fin = {"artifact": "CONSOLIDATION", "form": "SELECT", "kind": "FINAL", "rev": 2,
+           "status": "accepted", "covers": {"scope": "[ap:UNIT0]", "absorbs": [],
+                                            "rows": ["[ap:R1]", "[ap:EXIT0]"]},
+           "sources": ["[ap:R1]"], "evidence": ["[ap:EXIT0]"],
+           "reads": [{"ap": "[ap:R1]", "how": "note"}],
+           "accepted": {"by": "C", "decision": "[ap:AFIN0]", "cites": "none"}}
+    dock = [node("[ap:EARLY]", "📦 Cost plan · earlier record, cut at -004"),
+            node("[ap:UNIT0]", "📦 📁 Unit 0", "[ap:EARLY]"),
+            node("[ap:R1]", "📦 ⚖️ RESULT · done · @25c090b2", "[ap:UNIT0]"),
+            node("[ap:EXIT0]", "📦 ⚖️ DECISION · unit CERTIFIED", "[ap:UNIT0]"),
+            node("[ap:FIN0]", "📦 ⚖️ CONSOLIDATION · accepted · FINAL · SELECT", "[ap:UNIT0]", fin),
+            node("[ap:LANE]", "📦 " + EARLIER_WORKING, "[ap:EARLY]"),
+            node("[ap:WNR]", "📦 A kept working note", "[ap:LANE]")]
+    tree = asyncio.run(earlier_runtime(live, {"[ap:EARLY]": dock}).inventory("[ap:PROG]"))
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, {"scope": "[ap:UNIT]"}, {})
+    assert error.value.code == "history_unreadable"
+    assert "[ap:WNR]" in str(error.value)
+    assert EARLIER_WORKING not in str(error.value) and "[ap:LANE]" not in str(error.value)
+
+
+def test_an_appended_attestation_makes_the_reader_shape_valid(monkeypatch, tmp_path):
+    """Test 11's last leg: the attestation route's appended event, read back through
+    recorded_placements, makes the adjudicator shape valid — discovery itself stays on the
+    older cut's plain receipt."""
+    import oc_archive_cut as A
+    ledger_line(monkeypatch, tmp_path, {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]",
+                                        "dock": "[ap:EARLY]", "at": "2026-12-02T19:00:00+00:00"})
+    names = {"[ap:PROG]": "[ap:PROG] PROGRAM", "[ap:OWN]": "[ap:OWN] 📁 Unit 2",
+             "[ap:IM]": "[ap:IM] 📁 Implementation", "[ap:CHAIN]": "[ap:CHAIN] 📁 Chain 1",
+             "[ap:R1]": "[ap:R1] ⚖️ RESULT · done · @25c090b2",
+             "[ap:P1]": "[ap:P1] ⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE",
+             "[ap:AP1]": "[ap:AP1] ⚖️ DECISION · CONSOLIDATION accepted @rev 2",
+             "[ap:R2]": "[ap:R2] ⚖️ RESULT · done · @25c090b2",
+             "[ap:P2]": "[ap:P2] ⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE",
+             "[ap:AP2]": "[ap:AP2] ⚖️ DECISION · CONSOLIDATION accepted @rev 2"}
+    arrangement = ADJUDICATOR_ARRANGEMENT
+    records = [{"id": "[ap:PROG]", "parent_id": None, "priority": None, "name": names["[ap:PROG]"],
+                "note": "", "created_at": 1, "modified_at": 1},
+               {"id": "[ap:OWN]", "parent_id": "[ap:PROG]", "priority": 0, "name": names["[ap:OWN]"],
+                "note": "", "created_at": 1, "modified_at": 1}]
+    records += [{"id": handle, "parent_id": "[ap:OWN]", "priority": position, "name": names[handle],
+                 "note": "", "created_at": 1, "modified_at": 1}
+                for position, handle in enumerate(arrangement["[ap:OWN]"])]
+    snapshot = {"snapshot_timestamp": "2026-12-01T00:00:00Z", "inventory_complete": True,
+                "read_warnings": [], "nodes_export": {"nodes": records}}
+    event = A.attest_placements(snapshot, "[ap:PROG]", "[ap:EARLY]", ADJUDICATOR_MOVED,
+                                cut_ats=["2026-12-02T19:00:00+00:00"])
+    assert len(event["placements"]) == 3 and event["unplaced"] == []
+    assert all(item["original_parent"] == "[ap:OWN]" for item in event["placements"])
+    A.ledger_append(event)
+    tree = asyncio.run(earlier_runtime(adjudicator_live(),
+                                       {"[ap:EARLY]": adjudicator_dock()}).inventory("[ap:PROG]"))
+    status, core, diags = derived_core(tree, ADJUDICATOR_SCOPE)
+    assert (status, core) == ("valid", ["[ap:P2]"]), diags
 
 
 # --- WorkOrder WO-5: identity by resolved node, not spelling. ---
@@ -960,3 +1826,33 @@ def test_returned_socket_alias_resolves_the_same_row(tmp_path, spelling):
         assert state["support"][0]["state"] == "resolved"
     else:
         assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"] == []
+
+
+def test_step_records_the_ordinary_return(tmp_path, monkeypatch):
+    """WO2-1(c): a page whose returned entry names the in-flight ordinary seat
+    worker, with no pre-written observation and the production producer bound,
+    publishes that return's incoming episode and its handled record under one
+    canonical return id, with no unavailable-completion limitation."""
+    import oc_claude
+    monkeypatch.setattr(oc_claude, "status", lambda target: {
+        "phase": "done",
+        "record": {"last_input_uuid": "native-input-7",
+                   "last_activity_at": "2026-12-01T05:55:00Z"},
+        "last_result": {"cursor": 70},
+    })
+    runtime = StepRuntime(tmp_path)
+    runtime.returned_observation = B.BookkeepingRuntime.returned_observation.__get__(runtime)
+    install(runtime, run_block())
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    path = Path(result["observations"]["path"])
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if path.exists() else []
+    seat = [r for r in records if r.get("target_session") == "cc-worker"]
+    assert seat, "no observation of the returned ordinary seat reached returns.jsonl"
+    assert len({r["return_id"] for r in seat}) == 1
+    handled = [r for r in seat if r.get("handled_at")]
+    assert handled and all(r["program"] == "[ap:PROG]" for r in handled)
+    assert handled[-1]["handler"] == "Conductor" and handled[-1]["base_session"] == "cc-conductor"
+    assert not any("completion episode for [ap:OLD]" in str(line)
+                   for line in result["observations"].get("limitations", []))

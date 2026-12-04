@@ -1,0 +1,1039 @@
+{
+  "tree": {
+    "root": "2e98e700-ec51-4775-aa48-391db356983b",
+    "nodes": [
+      {
+        "id": "2e98e700-ec51-4775-aa48-391db356983b",
+        "name": "[ap:6MU3WV] 🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) #wfy-ns--local #prog-root #sift-programs--expand #sift-sessions--suppress #curated--suppress #meta-meta--suppress",
+        "note": "# Conversation view: deep audit and respecification\n\nFull program on Dan's go [ap:2END53] (Manager-Session-251): **an Opus 5.5 max reconnaissance that categorizes everything the Manager App's conversation view is** (the conversation listing and its loading, the rounds list, stars, notes and marks and their storage, the ⋯ menus, the Refine agents, from the browser to the server, desktop and phone) → **one to four or more GPT-6.1 Sol Fast max category audits** on prompt-author prompts → **one merged final audit** (Opus 5.5 max) → **a real specification set** (Sol Fast max: architectural changes separated from smaller ones, units sized for one session each) → **an Opus 5.5 max strictness pass that edits in place** → **HALT for Dan before any implementer**, with a confidence level. Then, on his go only: implementers, a dual (split) general audit per unit, at most two remediation chains of at most three rounds each, and a final single Opus 5.5 max whole-unit audit. Read-only on the repositories until the HALT. Conductor Claude Opus 5.5 xhigh. No Astra, no Fable.\n\nSkyView [ap:I1V0AY] · StageConfiguration [ap:M6UPLV] (accepted rev 2, [ap:AM66TA]) · ConductorState [ap:VMBC0W] · Ledger [ap:2ANCK8] · Doctrine pointers [ap:UKBKIU] · 📁 Working notes `67eca961` · Snapshot map [ap:RN5FDM] · Brief [ap:WO6SWF] rev 1 · authorization [ap:2END53] · the red flag it answers [ap:ZMQTSR] (the ⋯-menus program [ap:RNGDW3]) · Dan's direction [ap:1OL0H4]. Project Maps: the Manager App's `9e210387` (Slice Catalog `74bd1a7a`, source-map FOLDER `25a49a99`, pane subfolder `5882dd36`, documentation [ap:3FAH7A]) and its parent OPENCODE-COMPANION [ap:K8FSEV].\n\n```yaml\nprogram_interface:\n  state: \"[ap:VMBC0W]\"\n  schema_version: 1\n  seeded_by: \"6be1e26b-2585-4048-8060-4dd56b936126\"\n  seed:\n    state: accepted\n    skyview: {handle: \"[ap:I1V0AY]\", revision: 1}\n    master_spec: null                       # this program authors its specification set in the authoring stage\n    stage_configuration: {handle: \"[ap:M6UPLV]\", revision: 1}\n    authorization:\n      by: Dan\n      record: \"[ap:2END53]\"\n      first_step: \"Accept the seed and create the Conductor's fixtures, then the authoring stage's first step: the Opus 5.5 max reconnaissance and categorization lead seat (doubling as the pre-pass), as Brief [ap:WO6SWF] describes.\"\n    acceptance_record: \"[ap:AM66TA]\"                # StageConfiguration ACCEPTED (rev 2), Conductor -001, 2026-11-03, on Dan's authority [ap:2END53]\n  seal: null\n  sessions:\n    - number: 326\n      execution: {backend: claude, id: \"cc-f2220a7a-e493-4642-9da2-06e2d07e0012\", model: \"anthropic/claude-opus-5-5\", variant: \"xhigh\"}   # bound by oc_launch.py 2026-12-04 · Claude Code on Max · title label, model and level verified on the host · ignition acknowledged · model anthropic/claude-opus-5-5 variant xhigh\n      entry_action: resume\n      human_present: false\n      authority: \"[ap:W698VN]\"\n      state: running\n      report: null\n      briefs: [\"[ap:DIBZND]\", \"[ap:JI8QVD]\"]\n  sessions_archive: \"[ap:IAZ2CP]\"\n  sessions_archive_version: 142\n```",
+        "parent_id": "1ec22cc6-6cb1-4cfd-8d80-744205154681",
+        "_root_metadata_missing": true,
+        "created_at": null,
+        "modified_at": null,
+        "completed": null,
+        "priority": null,
+        "uuid": "2e98e700-ec51-4775-aa48-391db356983b",
+        "title": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers)",
+        "ap_id": "[ap:6MU3WV]",
+        "tags": [
+          "#wfy-ns--local",
+          "#prog-root",
+          "#sift-programs--expand",
+          "#sift-sessions--suppress",
+          "#curated--suppress",
+          "#meta-meta--suppress"
+        ],
+        "order": 0,
+        "is_dock": true,
+        "self_bytes": 3357,
+        "sibling_order": null,
+        "in_program": true
+      },
+      {
+        "id": "a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+        "name": "[ap:NOCN4K] ⚖️ DECISION · U31 prepares now and takes line 2 beside U23 · order exception to MasterSpec §9.3 · on [ap:AHD5T6] · Manager-Session-339 under [ap:9YT8P2] · Conductor 296 #prog-decision--expand #frozen",
+        "note": "For the human → [ap:DXOHOD]\n\n```yaml\ngate_record:\n  artifact: Decision\n  target: 'MasterSpec [ap:6CQWSR] §9.3 order, for U31 beside U23 only; U31 One context service ([ap:PAEIMO] rev 3 LOCKED)'\n  baseline_version: 4cec63fc3375050ca552b634ffd455ee7f8d8118   # main; tree 75da00d45869bde907d0a797b9979846f6df6d2c\n  contract: ['[ap:PAEIMO] rev 3 LOCKED', '[ap:611CZL]', '[ap:L3WEGW]', '[ap:4F4I56]', '[ap:G8VQ8P]']\n  model: 'Claude Opus 5.5 xhigh · Conductor 296'\n  verdict: DECISION\n  authority: 'Manager-Session-339 rules under Dan''s delegation [ap:9YT8P2], relayed by Inbox-033 (received by C296 about 22:45Z), answering [ap:AHD5T6]. Not a direct ruling from Dan. The shape below is conductor · procedural (effort_bias: thorough) inside the relay_series grant (Dan [ap:FBLR4J], recorded by [ap:WHLNST]).'\n  halt_flags: []\n```\n\n**The ruling, verbatim:** *\"Yes, as you recommend: prepare U31 now and let its implementer take line 2 once its contract, tests and readiness reading are done, per the speed-up [ap:611CZL] and MasterSpec §9.1. Record it as an order exception to §9.3 like [ap:F7CM61]. No two workers on the same passage, keep-both merges with targeted checks on m.js, the loaders and README, and U31 integrates after U23 if both are ready at once.\"*\n\n**1 · The exception.** For U31 and U23 only, this overrides MasterSpec §9.3's numeric order for overlapping files. U31's prerequisites (U11, U12, U15) have landed, and §9.1 says U31/U32 can begin independently after them. U31 writes `app.js` `buildContext`, `m.js` `refineContext`, `note-editor.js` `noteConversation`, `reply.js` `contextOf`, `note_context.py`, `opencode_managers.py`, `claude_reader.py` and a new `context-service.js`; U23 writes `sessions.js`, `m.js` `selectManager`/`viewerSession`/`phoneOpenSession`/`managerChat`/`phoneShowTurn`/`phoneShowItem` and the new `conversation-selection.js` (plan [ap:Q2BF7O]). The shared files are `m.js` (different functions), the three HTML loader lists and README passages: no two workers on the same passage; keep-both merges with targeted checks on `m.js`, the loaders and the README; if both are ready at once, U23 integrates first. Other units keep §9.3 as written. It changes no bar, review, contract, evidence or acceptance.\n\n**2 · Line 2.** U31's implementer work (an armed relay series, or an ordinary leg) is the program's second primary line (allocator `lines 2`). It starts only after its plan, acceptance tests and readiness reading are done. Preparation seats (pre-pass, author, test author, reader) are not lines.\n\n**3 · Shape** (the same front end as U23 by [ap:G8VQ8P], for the same reasons): a new lean `opus55-xhigh` pre-pass reads at main `4cec63fc`; its fork is U31's author and decides the cut. Where the unit cuts into several small pieces (its gates G1–G3 suggest it does), it runs as a relay series with a Working-note piece plan under the locked contract (no new spec audit: `dial.UnitSpec: none`, the contract is LOCKED, the plan decides no new behaviour; `rtm: off`, StageConfiguration rev 23 forbids retrofitting locked specs); if it fits one or two ordinary legs, the author says so and the unit runs as ordinary DeepSeek legs, each with a readiness reading. Knobs and cast as [ap:G8VQ8P] §4–§5: `series_legs: 8`, never padded; `acceptance_tests: every_behavioural` by the `quick-sol61-max` test author; `checks: placed`; one readiness reading per series; split series audits; step-down `quick-ds41go-flash` and the declared outage order, step-up and frontier `quick-sol61-high`, finder `quick-sol61-max`, adjudicator `quick-opus55-max`. DeepSeek legs and readings off-peak only (not weekdays 01:00–04:00 or 06:00–10:00 UTC).\n\n**4 · Base.** Branch `cv-u31-296` from main `4cec63fc` in worktree `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/conversation-view-u31-296` (created by C296, clean). U23 stays on `cv-u23-295` at `cf700978`.\n\n**5 · Scopes.** Unit node `📁 Unit U31 · One context service` follows this row, with its `📁 Implementation · U31` and `📁 Working notes · U31`.",
+        "parent_id": "2e98e700-ec51-4775-aa48-391db356983b",
+        "priority": 57500,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1795992807,
+        "modifiedAt": 1796238116,
+        "completedAt": null,
+        "completed": false,
+        "children_status": "complete",
+        "uuid": "a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+        "title": "⚖️ DECISION · U31 prepares now and takes line 2 beside U23 · order exception to MasterSpec §9.3 · on [ap:AHD5T6] · Manager-Session-339 under [ap:9YT8P2] · Conductor 296",
+        "ap_id": "[ap:NOCN4K]",
+        "tags": [
+          "#prog-decision--expand",
+          "#frozen"
+        ],
+        "created_at": 1795992807.0,
+        "modified_at": 1796238116.0,
+        "order": 536,
+        "is_dock": false,
+        "self_bytes": 4285,
+        "sibling_order": 24,
+        "in_program": true
+      },
+      {
+        "id": "69f74b36-61be-41b5-81fe-4c0e22e58081",
+        "name": "[ap:MXYW2B] ⚖️ DECISION · commission the usage-ledger fix for OpenCode 2.4.2 message parts, plus a re-ingest, as a high-confidence fix · on [ap:A2S7LJ] · Manager-Session-341 via Inbox-035 · Conductor 299 · unblocks U23 and U31 #prog-decision--expand #frozen",
+        "note": "For the human → [ap:Q8ZU99]\n\n```yaml\ngate_record:\n  artifact: Decision\n  target: 'scripts/usage_db_turns.py live OpenCode ingest (OpenCode 2.4.2 keeps message parts in opencode.db session_part)'\n  contract: ['[ap:A2S7LJ]']\n  verdict: DECISION\n  halt_flags: []\n  authority: 'conductor L1 · high_confidence_fix grant (Dan [ap:D0ZNUK], recorded [ap:Y96M7O]) and Dan''s standing ruling [ap:HB0SBQ], as Manager-Session-341 read them (writes, via Inbox-035, about 05:00Z 11-30): \"Yes, commission it under this program''s grant ... no one else holds this one: the 2.4.2 upgrade fork [ap:2LN08Q] is finished.\"'\n```\n\n**Decision.** This program commissions the fix it asked the Manager about ([ap:A2S7LJ]): one quick implementer makes the usage ledger read OpenCode 2.4.2's `session_part` rows (by `message_id`, in `ordinal` order) when a message's own content is empty, makes the ingest's change signature see those parts, and rehearses the re-ingest of every OpenCode session since the upgrade on a copy of the ledger. The Conductor reviews the diff, merges to `main`, pushes, updates the primary checkout, then runs the live re-ingest and checks that leg `ses_dd5607a3` shows its 65 tool calls. Then it rules on U23's stop and resumes U23's relay; U31's start follows (off-peak, U23 first).\n\n**The grant's checks (fresh, about 05:05Z):** `oc.sh view --running` and `view --recent 30 --records` show no work on the usage ledger (the Manager's *Ledger pass* helpers curate program Ledgers in Workflowy, not `usage.db`); `scripts/usage_db_turns.py` has no commit on `origin/main` since `522e42d3` (the 2.4.2 upgrade); the primary checkout is clean on `main` `8cdd1d22`. The Claude host rebuild's small release 5 is about to fast-forward `main` (scripts/claude_headless only, plus the App's send receipt), so the fix branches from `origin/main` and is rebased at merge if main has moved.\n\n**Seat.** `quick-opus55-xhigh`: shared infrastructure that the relay's safety checks stand on, where a wrong read is silent; Claude has room (personal 0%, third 59% weekly). No audit: a targeted fail-first test, the copy rehearsal and the Conductor's review of the diff (the Conductor as reviewer) fit a fix of this size.\n\n**Not in scope:** any other OpenCode reader that is blind in the same way but that no relay check or ledger path depends on; the worker reports it with a recommendation.\n\n→ dispatched: the socket beside this DECISION, below it.\n\n## Review and landing · Conductor 299 · 2026-11-30 about 06:05Z\n\n**Accepted, the Conductor as reviewer.** The RESULT [ap:YTZJQG] (For the human [ap:86WYCZ]) landed `done` at `eceb3283` on branch `usage-parts-299`. The Conductor read the diff (`opencode_parts.py` new: `has_parts`, `message_parts`, `with_parts`, `parts_signature`; `usage_db_turns.opencode_message` and `ingest_turns`; `usage_db_sources.PART_COLUMNS` and `ingest_opencode`; `oc_telemetry` loaders) against the purpose. The merge sits in one place, OpenCode's own `withParts` rule (assistant rows only, parts first). A session with no parts keeps its old signature, so nothing older is rebuilt. The calls catch-up runs once, recorded under the state key `opencode-parts:‹db›`. The fail-first test went 7 of 8 red on `8cdd1d22` and 8 green on the fix.\n\n- **Main.** Rebased onto `origin/main` `f4a2c9f4` (the ★ tags work had moved it; disjoint), giving `48e2e825` (tests) and **`016510b9`** (fix; tree `c2cca3cf`). The same 12 targeted files rerun on that tree: 405 passed, exit 0. Fast-forwarded `main` and pushed (`ls-remote` = `016510b9`); the primary checkout is at `016510b9`.\n- **Live re-ingest**, between timer builds, with no relay live: `oc.sh usage_db build --since 2026-11-29T18:00:00Z --json`, exit 0 in 43 s (06:00:14–06:01:00Z). Turns: 103 OpenCode sessions re-ingested; calls: 5,080 changed, `parts_reread_since` 1795977837.625; phases: 5,006 calls updated.\n- **Verified** with the worker's query: `example_tool_calls` **65** (`ses_dd5607a3`) · `split_sessions` 103 · `split_sessions_without_tool_calls` **0** · `split_tool_calls` 8,193 · `opencode_calls_with_tools_since_split` 4,909 · `parts_reread` set. The rehearsal had 65 · 95 · 0 · 7,871 · 4,693; the live counts are higher, as expected.\n- **Receipts** in `oc-scratch/opencode-companion/receipts/conversation-view/usage-parts-299-C299/`: `targeted-016510b9.log`, `live-reingest.json`, and the worker's `compare.json`, `rehearsal-receipt.json` and `targeted-2.log`. The 3 GB rehearsal copy and the worktree are removed; the branch stays as history.\n- **Follow-ups, the Manager's to route** (not this program's contract): three blind readers no check depends on (`oc_search.py`, `oc_view_now._db_messages`, `oc_view_story._native_messages`/`_round_lead_in`); the Proposal on per-call OpenCode tool clocks (held back: it would change every stored row).\n\nNext: the ruling on U23's `not_run` stop, then `relay resume` at 10:00Z (the step-down seat is DeepSeek; weekday 06:00–10:00Z is blocked), and U31's `relay start` beside it.",
+        "parent_id": "2e98e700-ec51-4775-aa48-391db356983b",
+        "priority": 58300,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1796015132,
+        "modifiedAt": 1796324442,
+        "completedAt": null,
+        "completed": false,
+        "children_status": "complete",
+        "uuid": "69f74b36-61be-41b5-81fe-4c0e22e58081",
+        "title": "⚖️ DECISION · commission the usage-ledger fix for OpenCode 2.4.2 message parts, plus a re-ingest, as a high-confidence fix · on [ap:A2S7LJ] · Manager-Session-341 via Inbox-035 · Conductor 299 · unblocks U23 and U31",
+        "ap_id": "[ap:MXYW2B]",
+        "tags": [
+          "#prog-decision--expand",
+          "#frozen"
+        ],
+        "created_at": 1796015132.0,
+        "modified_at": 1796324442.0,
+        "order": 538,
+        "is_dock": false,
+        "self_bytes": 5281,
+        "sibling_order": 25,
+        "in_program": true
+      },
+      {
+        "id": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+        "name": "📦 📁 Unit U31 · One context service · beside U23 on line 2 #frozen",
+        "note": "One per-job context service and genuine-prose admission for main, note and Reply Refine, with the existing frozen-prefix semantics on both devices (AC9/O9/C10). Contract: MasterSpec [ap:6CQWSR] §9.2 row U31 → [ap:PAEIMO] rev 3 LOCKED. Opened by Conductor 296, 2026-11-29, by DECISION [ap:NOCN4K] (Manager-Session-339 under [ap:9YT8P2]: a §9.3 order exception beside U23).",
+        "parent_id": "2e98e700-ec51-4775-aa48-391db356983b",
+        "priority": 66502,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1795992828,
+        "modifiedAt": 1796149304,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-6MU3WV-unit-U31-oversized-353.json",
+          "archive_name": "Conversation view [ap:6MU3WV] · Unit U31 · archived whole for size (Manager-Session-353)",
+          "exported_at": "2026-12-03T02:28:54Z",
+          "archive_root": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+        "title": "📦 📁 Unit U31 · One context service · beside U23 on line 2",
+        "ap_id": null,
+        "tags": [
+          "#frozen"
+        ],
+        "created_at": 1795992828.0,
+        "modified_at": 1796149304.0,
+        "order": 1217,
+        "is_dock": false,
+        "self_bytes": 448,
+        "sibling_order": 97,
+        "in_program": true
+      },
+      {
+        "id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "name": "[ap:9GE8N0] 📦 🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314 #wfy-ns--local #sift-programs--expand #sift-sessions--suppress #curated--suppress #meta-meta--suppress",
+        "note": "Moved out of [ap:6MU3WV] (Conductor -314, 2026-12-02), from 📦 Carried forward from Manager Sessions 274–320 · 2026-11-24 (f37f1633): frozen pages that waited out their window (MasterSpec [ap:NMAS6N] §6), this program's earlier record, part of its history ([ap:IABDLR]).",
+        "parent_id": "1ec22cc6-6cb1-4cfd-8d80-744205154681",
+        "_root_metadata_missing": true,
+        "created_at": null,
+        "modified_at": null,
+        "completed": null,
+        "priority": null,
+        "uuid": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "title": "📦 🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+        "ap_id": "[ap:9GE8N0]",
+        "tags": [
+          "#wfy-ns--local",
+          "#sift-programs--expand",
+          "#sift-sessions--suppress",
+          "#curated--suppress",
+          "#meta-meta--suppress"
+        ],
+        "order": 0,
+        "is_dock": true,
+        "self_bytes": 554,
+        "sibling_order": null,
+        "in_program": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "5f772310-8671-4852-ba99-0ec7007348b3",
+        "name": "[ap:VI4YMQ] 📦 📜 ConductorState history · Conductor 296 handoff prune #frozen",
+        "note": "# 📜 ConductorState history · Conductor 296 handoff prune\n\nVerbatim keys pruned from ConductorState [ap:VMBC0W] v3124 at Conductor 296's handoff (2026-11-30 about 00:05Z): the C295 conductor, F1 and pre-pass lines, the C295-era current_frontier and next_step, C295's handoff block, and C296's resolved assignment records (U23 test author pass 1, series author 2 F3, series author 3 F5 row). Frozen write_once; never written again.\n\n```yaml\nconductor_state_pruned:\n  conductor_c295: 'Conductor 295 on Claude Opus 5.5 xhigh (Claude Code cc-9179abe0-4fff-4130-8b5e-88be3c11bc16), self-resume successor of C294; registry row 295 activated 21:37Z (human_present false; Briefs DIBZND rev 1 and JI8QVD on the row, both read). Resume reconciliation: seal null; no pending HALT; no history_invalid (U22 closed: FINAL [ap:Y313KK] accepted, unit frozen); in_flight empty at resume; no new allocator line, Dan steer, Manager steer or worker question. Boom resume question not asked (handoff minutes old, nothing in flight). Act pages read: 1Z061L, 24ZVP5, PNMOTT, H7FOFB, OQZPRN, 6CKACG, OM45NJ, TDWESX, 47K1C8, Y4DHSH. U23 opened (unit ec63099d, Implementation 5c4548f6, Working notes dbfd1b4c); shape DECISION [ap:G8VQ8P] (human [ap:AT9WT3]).'\n  f1_u23_c295: 'Series author [ap:VL3CS0] (cc-bd6f7528, fork of the pre-pass) F1 done 22:20Z at context 0.60 (its handoff: F3 goes to a NEW fork of pre-pass cc-56c15009 on a new socket ✍️ Series author · U23 · 2, reading the plan, its F1 Result and the test author''s pass-1 report). Plan [ap:Q2BF7O] rev 1 DRAFT: 12 pieces P1-P12, one series of about five legs (L1 P1,P2 · L2 P3,P5 · L3 P9,P4 frontier · L4 P6,P7,P8 · L5 P10,P11,P12), checks after P2 and P4; no Series 2. Standing prompt [ap:N1JDL0] drafted; test author prompt [ap:KD1YKN] written (XY27PH section 1 in; C295 added the SkyView line). Contract questions Q1-Q9 in plan section 6; the plan implements each recommendation. Q1 (phone Programs Read on a listed Manager and the OpenCode promotion become read-only; P11 isolated so it can be struck), Q2 (every Show read-only, a Manager opened from View shows view only, CV-226) and Q3 (Reconnect drops the list walk; Send target from the resident inventory row) change what Dan sees: asked of the Manager. Q4-Q9 accepted as planned (technical, inside the contract). Boom answer [ap:8Z38O0] (no ruling found on Q1; U09 Opening is never an action supports read-only). Ledger note owed: CV-14 destination text predates MasterSpec rev 3 disposition 6. Series author scratch /mnt/c/tmp/u23-295/.'\n  prepass_u23_c295: 'Pre-pass [ap:HBKLNM] cc-56c15009-e3da-416d-afb2-ef6c1437dac5 (opus55-xhigh) done 21:58Z at measured 0.459 (above the 0.35 aim). C295 forks it anyway for the series author (its reading is the plan''s value; U26 S1 forked at 0.42); later jobs may go to fresh forks of it. Open items it lists for the plan: phone Programs Read on a listed Manager retargets Send (Axiom 8 question); observeState resync owner U23 vs U42; view-intent keys unverified; CV-22 Ledger row not located, CV-14 destination mismatch; app.js and browser-storage.js not read.'\n  current_frontier: 'U22 closed (FINAL [ap:Y313KK] accepted, published at main cf700978, mapped); main is now 919efbf9 (Starred hide-hang, keep both at U23 integration). U23 open (unit ec63099d, Implementation 5c4548f6, Working notes dbfd1b4c): relay series per DECISION [ap:G8VQ8P]; plan [ap:Q2BF7O] rev 1 DRAFT (12 pieces P1-P12, one series of about five legs); test author pass 1 running. U60 closed earlier (FINAL [ap:XD9IA5]). U27, U29, U34, U36, U41 and U42 wait on U23; U31 is dependency-ready (line-2 question [ap:AHD5T6] pending). Dan owes a desktop and /m reload (U22 browser assets).'\n  next_step: 'C295 handoff (22:35Z): U23 relay front end, F2 running. IN FLIGHT: test author [ap:KD1YKN] pass 1 (ses_dd69856b5ffep6lksmxfRFrdlw, quick-sol61-max): start a background oc_seat.sh wait on it at resume. ON ITS RETURN (F3, guidance [ap:24ZVP5]): the series author [ap:VL3CS0] (cc-bd6f7528) is at 0.60, its handoff, so do not resume it: create ✍️ Series author · U23 · 2 in U23 Working notes dbfd1b4c (prog-recon, session_role SERIES_AUTHOR), a fresh fork of pre-pass cc-56c15009-e3da-416d-afb2-ef6c1437dac5 ([ap:HBKLNM]; forks start near 0.46) whose job continues the series author job from the plan [ap:Q2BF7O], its F1 Result in [ap:VL3CS0], the boom answer [ap:8Z38O0] and the test author pass-1 report: F3 = amend the plan (rev 1 in place, revision log) and the standing prompt [ap:N1JDL0], write ## Dispositions in [ap:KD1YKN], fold in any Manager answers to Q1-Q3. Then F4 test author pass 2 (resume ses_dd69856b on a ↪ Job child of [ap:KD1YKN]) commits T23 on cv-u23-295 (worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/conversation-view-u23-295 at cf700978); F5 the series author line per acceptance file, series.acceptance_files and the two audit prompts into [ap:V1DYBC] / [ap:969XBZ] (quote L3WEGW What counts as evidence, What the finder looks for and Where to look first verbatim in that follow-up); F6 readiness reader on the first step-down agent quick-ds41go-flash (off-peak only; fresh detached worktree at the base; READINESS READING [ap:31ZMEB] section 4 prompt, --row AUDIT_SPEC.readiness); F7 the answer; F9 arm (Block SERIES [ap:PNMOTT]; push cv-u23-295 first; open the S1 row in the relay watch [ap:37W1E2]). PENDING MANAGER QUESTIONS: (1) U31 on line 2 beside U23 as a MasterSpec 9.3 numeric-order exception, record [ap:AHD5T6]: on yes, record a DECISION and open the U31 front end; (2) U23 Q1-Q3 (phone Programs Read and the OpenCode promotion read-only via the isolated P11; every Show read-only, CV-226; Reconnect drops its list walk), record [ap:WJVVP2]: record each answer by DECISION in U23 Implementation 5c4548f6 and give it to the series author; an unanswered one holds nothing until arming, when the plan recommendation stands, flagged. Q4-Q9 accepted as planned by C295. Ledger note owed at the next Ledger write: CV-14 destination text predates MasterSpec rev 3 disposition 6. Off-peak DeepSeek: not weekdays 01:00-04:00 or 06:00-10:00 UTC (Monday 11-30 from 01:00 UTC). Earlier next_step texts: [ap:IXQ4MK] (C295 interim and C294), [ap:6YAWPX], [ap:TJYRWU].'\n  resolved_f5_u23: {socket: '[ap:HOQ79V]', role: SERIES_AUTHOR, note: 'U23 F5: Q1-Q3 answered by [ap:60JOFF] into plan section 6 (Q3 edge check), dispositions of T13-T16 in [ap:Z744WO], one line per acceptance file at 0ce061c4, series.acceptance_files and test ids into [ap:N1JDL0], both audit prompts into [ap:V1DYBC] / [ap:969XBZ]'}\n  series_author_2_u23_c296: 'Series author 2 [ap:CM3IZY] cc-aaf20cb0-053f-4989-82c7-87a5a3c982e5 (fork of pre-pass cc-56c15009) F3 DONE about 22:50Z at context 0.62 (past its 0.60 handoff: do NOT resume it). Plan [ap:Q2BF7O] rev 1 DRAFT amended in place (14 amendments, revision-log entry rev 1 amended at F3), standing prompt [ap:N1JDL0] amended, ## Dispositions in [ap:KD1YKN] (T1-T12 all amended; tests affected listed). Q7 settled by T1 (real rows carry recorded role). NEW Q10: binding route answers role unknown for OpenCode and native, so CV-81 faces (i) and (iii) keep no read dots there; author recommends truthful unknown, U23 browser-only, Ledger residue for the next binding-route owner (alternative: one small server.py _binding_opencode piece). F5 goes to a NEW fork of the pre-pass on ✍️ Series author · U23 · 3, seeded with [ap:Q2BF7O], [ap:N1JDL0], [ap:KD1YKN] with its Dispositions, [ap:CM3IZY] Result F3 and the test author pass-2 Result [ap:Z744WO].'\n  test_author_u23_c296: 'Test author [ap:KD1YKN] ses_dd69856b5ffep6lksmxfRFrdlw (quick-sol61-max) pass 1 LANDED about 22:52Z: 25 test done-when rows, contract coverage, browser fixture reuse, existing-test updates, items T1-T12; no test code, worktree clean; session idle at about 287K read. F4 = resume it (oc_seat.sh resume ses_dd69856b5ffep6lksmxfRFrdlw --socket on a ↪ Job child of [ap:KD1YKN] --no-wait) after F3 dispositions land.'\n  handoff:\n    reason: 'context about 0.55 of the 0.60 launch target (Conductor 295, 22:35Z), at a clean boundary: F1 landed and F2 is a test-author pass of about 45 minutes; the next acts (F3 on a fresh series-author fork, then F4-F9) need room this session no longer has.'\n    stopped_at: 'U23 opened (DECISION [ap:G8VQ8P], human [ap:AT9WT3]); pre-pass [ap:HBKLNM] done; series author F1 [ap:VL3CS0] done (plan [ap:Q2BF7O], standing prompt [ap:N1JDL0], test-author prompt [ap:KD1YKN]); test author pass 1 started; Manager asked [ap:AHD5T6] and [ap:WJVVP2]; ConductorState pruned into [ap:IXQ4MK] (frozen); Conductor Report 295 linked in registry row 295.'\n    in_flight_note: 'Test author [ap:KD1YKN] ses_dd69856b5ffep6lksmxfRFrdlw: expected to land pass 1 (test-plan rows and T-items, no test code) within about 45 minutes; C295''s background wait on it may ring into C295, which yields it to the successor. Series author cc-bd6f7528 idle at 0.60: do not resume it; fork the pre-pass again. Pre-pass cc-56c15009 idle: the fork base.'\n    pending_halt: null\n    chat_only_notes: 'Steer received: Conductor -001 of [ap:O7KDA6] merge note (main 919efbf9), recorded in future_requests, no reply needed. A boom gatherer for the series author asked C295 in chat; answered: no ruling outside the contracts on the phone Programs Read or OpenCode promotion (U23 [ap:5LMQ74] section 2 and 6, MasterSpec C4, U42 owns phone attachment), and U23 owns the opener half of the legacy list-fallback removal ([ap:5LMQ74] section 6 and 11 item 3; U13 [ap:39HUXR] section 6; no later split DECISION found). Launcher warned ChatGPT hot at the test author start; seat kept (cast). No Dan steer, no Manager answer yet, no allocator line.'\n    next_step: 'See the live next_step.'\n    next_reads: ['[ap:24ZVP5]', '[ap:L3WEGW]', '[ap:PNMOTT]', '[ap:31ZMEB]', '[ap:H7FOFB]', '[ap:Y4DHSH]', '[ap:9SMN82]', '[ap:TDWESX]', '[ap:47K1C8]', '[ap:6CKACG]', '[ap:Q2BF7O]', '[ap:VL3CS0]', '[ap:G8VQ8P]', '[ap:5LMQ74]']\n    resume_sentence: 'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:6MU3WV].'\n    successor: {number: 296, opencode_session_id: null, execution: {backend: claude, id: 'cc-1d191ca8-1376-4d78-8c0a-6fbe9bf1781d'}, seated_at: '2026-11-29T22:27Z', by: 'self-resume; title and model verified; ignition acknowledged (d92e817c); row 295 stopped and archived at [ap:IAZ2CP]; report [ap:TKLK9M] (human [ap:NN15MQ], frozen); the script wrote no state pointer (16 MiB SSE limit), recorded here by C295'}\n```\n",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 2900,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1795996770,
+        "modifiedAt": 1796238303,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "5f772310-8671-4852-ba99-0ec7007348b3",
+        "title": "📦 📜 ConductorState history · Conductor 296 handoff prune",
+        "ap_id": "[ap:VI4YMQ]",
+        "tags": [
+          "#frozen"
+        ],
+        "created_at": 1795996770.0,
+        "modified_at": 1796238303.0,
+        "order": 124,
+        "is_dock": false,
+        "self_bytes": 10583,
+        "sibling_order": 28,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "219a0697-fce5-48b8-9adc-61dc8d355be6",
+        "name": "[ap:B254CX] 📦 Conductor Report · 296 #prog-report--expand #frozen",
+        "note": "For the human → [ap:4H5V6G]\n\n```yaml\nconductor_report:\n  schema_version: 1\n  program: '[ap:6MU3WV]'\n  session_number: 296\n  opencode_session_id: null\n  execution: {backend: claude, id: 'cc-1d191ca8-1376-4d78-8c0a-6fbe9bf1781d', model: anthropic/claude-opus-5-5, variant: xhigh}\n  recorded_at: '2026-11-30T00:05Z'\n  author: 'Conductor 296 (Claude Opus 5.5 xhigh, Claude Code on Max)'\n  reconstructed: false\n  occasion: handoff\n  observed_state: in_progress\n  conductor_state: '[ap:VMBC0W]'\n```\n\n## Deliverables\nNo product code this session; both units are in their relay front ends.\n- **U23 (Selection, descriptor and view intent):**\n  - F3 by series author 2 [ap:CM3IZY]: plan [ap:Q2BF7O] rev 1 DRAFT amended, dispositions T1–T12.\n  - F4 by the test author [ap:Z744WO]: T23 = `0ce061c4` (tree `c4f3fd0e`), local on `cv-u23-295`, not yet pushed; 15 acceptance files plus three fixture helpers; human account [ap:MGER9Y].\n  - F5 by series author 3 [ap:HOQ79V]: all 15 files match their plan rows; `series.acceptance_files` (23 entries) filled in the standing prompt [ap:N1JDL0]; both audit prompts written ([ap:V1DYBC], [ap:969XBZ]).\n  - F6: readiness reading [ap:ELQTKH] running.\n- **U31 (One context service), opened beside U23 on line 2:** DECISION [ap:NOCN4K]; unit `9bf1e7e6`, Implementation `e3c7078e`, Working notes `74b69dcf`; branch `cv-u31-296` at main `4cec63fc`. Pre-pass [ap:9HBMIC] done (0.37). F1 by series author [ap:Y2JDZD]: plan [ap:4M5S7K] rev 1 DRAFT (12 pieces), standing prompt draft [ap:F1HOWO], test author prompt [ap:VMNUD4]. F2 test author pass 1 landed. F3 series author 2 [ap:CHYXR6] running.\n\n## Evidence\n- DECISIONs: [ap:NOCN4K] (U31 order exception, Manager-Session-339 under [ap:9YT8P2]); [ap:60JOFF] (Dan's Q1–Q3 ruling, quoted); [ap:2CNY56] (U31 CQ1–CQ8).\n- Manager questions: [ap:AHD5T6] answered (ruled); [ap:WJVVP2] answered (Dan); Q10 [ap:LGNTKV] answered (Manager-Session-340: carry on as recommended).\n- Test receipts: `oc-scratch/opencode-companion/receipts/conversation-view/U23-acceptance/T23-295/` (named in [ap:Z744WO]).\n\n## Continuation\nConductorState [ap:VMBC0W]: its `handoff` block and live `next_step` (U23 F7 and F9 arming; U31 F4–F9). Superseded state pruned into [ap:VI4YMQ] (frozen).\n\n## Notes for the Manager\n- **OpenCode Go hit its weekly limit** (23:58Z): the U23 readiness reader moved to the Ollama DeepSeek route; arm the relay's step-down list from `quick-ds41ollama-flash` until Go reopens.\n- Launcher warned ChatGPT hot at both Sol test-author starts; seats kept by Dan's cast ruling [ap:3KM88G].\n- Series-author forks of the U23 pre-pass start near 0.46 and land near 0.60 after one job, so each U23 author job has been a fresh fork (three so far); the U31 pre-pass is leaner (0.37).\n- Two Ledger items owed at the next Ledger write: CV-14's destination text (predates MasterSpec rev 3 disposition 6); U23 Q10's residue (recorded role on OpenCode and native exact-binding replies).\n- Steer received: worker on [ap:I93T0X] of [ap:CWNQG6], merge note main `4cec63fc` (program-card outcome; disjoint from U23), recorded; no reply needed.\n- No allocator line this session (in force: lines 2, closed none, next Conductor `opus55-xhigh`).",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 3000,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1795996811,
+        "modifiedAt": 1796238307,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "219a0697-fce5-48b8-9adc-61dc8d355be6",
+        "title": "📦 Conductor Report · 296",
+        "ap_id": "[ap:B254CX]",
+        "tags": [
+          "#prog-report--expand",
+          "#frozen"
+        ],
+        "created_at": 1795996811.0,
+        "modified_at": 1796238307.0,
+        "order": 125,
+        "is_dock": false,
+        "self_bytes": 3273,
+        "sibling_order": 29,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "ffb98c03-4f35-4a14-978d-861067b1dfad",
+        "name": "[ap:XYTNQ9] 📦 📜 ConductorState history · Conductor 297 handoff prune #frozen",
+        "note": "Superseded ConductorState keys pruned verbatim by Conductor 297 at its handoff (about 01:10Z 2026-11-30), from [ap:VMBC0W] v3132: the C296 conductor line and handoff block, the pre-handoff next_step (C297 interim lines plus C296s text), and the resolved C296 and C297 front-end assignment records. Frozen write_once; the live state is [ap:VMBC0W].\n\n```yaml\nconductor_state_pruned:\n  conductor_c296: 'Conductor 296 on Claude Opus 5.5 xhigh (Claude Code cc-1d191ca8-1376-4d78-8c0a-6fbe9bf1781d), self-resume successor of C295; registry row 296 activated 22:29Z (human_present false; Briefs DIBZND rev 1 and JI8QVD on the row, both read). Resume reconciliation: seal null; no pending HALT; no history_invalid (U22 closed, FINAL [ap:Y313KK] accepted; U23 open, Implementation 5c4548f6 holds only DECISION [ap:G8VQ8P]); in_flight: test author [ap:KD1YKN] running (two helper children UIMPWN, EX9QVN; background wait armed 22:28Z); no new allocator line (lines 2, closed none, last look 10:45Z), no Dan steer, no Manager answer yet to [ap:AHD5T6] or [ap:WJVVP2], no worker question. Boom resume question not asked (C295 handoff minutes old, nothing landed since, its chat_only_notes recorded). Act pages read: 24ZVP5, L3WEGW, H7FOFB, TDWESX, 47K1C8, Y4DHSH, P4AH5X, NPXTVF, 1Z061L, 31ZMEB. F3 socket [ap:CM3IZY] (✍️ Series author · U23 · 2, dbfd1b4c, prog-recon) created 22:33Z with its dispatch; NOT yet forked: fork pre-pass cc-56c15009-e3da-416d-afb2-ef6c1437dac5 onto it (oc_seat.sh fork --base cc-56c15009-e3da-416d-afb2-ef6c1437dac5 --socket \"[ap:CM3IZY]\" --row SPEC_AUTHOR.write --no-wait) once the test author pass 1 lands; add any Manager answer to Q1-Q3 under ## Manager answers at the end of its note first.'\n  next_step: 'C297 at 00:37Z, U23 PATH TO ARMING: (a) DONE: T17 landed T23b 219de6b1 (t17_u23_c297); (b) RUNNING since 00:36Z: SECOND READING [ap:GYNZYJ] of P9, P4, P6, P10 only (ses_dd61dfce, quick-ds41ollama-flash, fresh worktree u23-readiness-s1-r2 at T23b), started before the 01:00Z window; never a third reading; a reader that lands nothing is started once more on quick-ds41cmdcode-flash, but only off-peak (after 04:00Z); (c) series author 5 = a NEW fork of pre-pass cc-56c15009 onto ✍️ Series author · U23 · 5 (series author 4 [ap:7ALTXM] is at 0.634), dispatch modeled on [ap:7ALTXM], seeded with the plan, the standing prompt, [ap:ELQTKH] Dispositions, [ap:7ALTXM] Result F7, T17''s Result and the second reading: it answers the second reading (Dispositions in its socket; a piece still misread is re-cut or frontier, its proposal, your DECISION) and writes its one line for T17''s changed file at T23b, updating series.acceptance_files if T17 added a file; (d) F9 ARM per [ap:24ZVP5] Arming, with T23b as the base (push cv-u23-295 first). PEAK CAUTION: DeepSeek legs are off-peak only (not weekdays 01:00-04:00 or 06:00-10:00 UTC); arming near 06:00Z means legs would run into the morning window: decide then (arm at 10:00Z, or ask the Manager whether a running relay may cross it). Earlier at 00:08Z: U31 F3 landed (series_author_2_u31_c297); U31 F4 test author pass 2 running on [ap:3SFTVA] (ses_dd6590d4, background wait armed). U23 F6 reader still running (background wait armed). Test analyst deferred by C297''s procedural choice to beside the U23 relay wait, after T31 lands, so its window (since 21:20Z, hot list [ap:B2OROY]) holds both test authors'' complete runs; cast quick-glm53sub-flash-max, model socket [ap:OVLU3A]. Act pages read by C297: 24ZVP5, L3WEGW, PNMOTT, 31ZMEB, J2F2IV, H7FOFB, 6CKACG, TDWESX, 47K1C8, 9SMN82, 4OHHH0, BQP053 (not yet: Y4DHSH, BCT1EE, 4676H2). Then C296''s text: C296 handoff (about 00:05Z 11-30). TWO IN FLIGHT: re-arm a background oc_seat.sh wait on each at resume. (1) U23 F6 readiness reader [ap:ELQTKH] ses_dd6433b8effed54uvxwe7JFtSJ (quick-ds41ollama-flash; OpenCode Go is WALLED, weekly limit). (2) U31 F3 series author 2 [ap:CHYXR6] cc-a6738842-c949-4f9b-a1a6-3c21fb2a99fa. U23 NEXT on the reading''s return (F7, guidance [ap:24ZVP5]): check completeness (a RATING line per piece; tests read = the acceptance tests named); series author 3 [ap:HOQ79V] (cc-37d7a719-5d5c-43ab-b620-5479891d73af) is at about 0.60: resume it on a ↪ Job child of [ap:HOQ79V] only if the reading is compact, else fork pre-pass cc-56c15009-e3da-416d-afb2-ef6c1437dac5 onto a new ✍️ Series author · U23 · 4 in dbfd1b4c, seeded with [ap:Q2BF7O], [ap:N1JDL0], [ap:HOQ79V] Result F5 and the reading; it writes ## Dispositions in [ap:ELQTKH] and amends; a second reading only of named pieces (fresh worktree), never a third; remove worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/u23-readiness-s1-r1 once answered. Then F9 ARM (read Block SERIES [ap:PNMOTT] and [ap:24ZVP5] Arming and Start once): a DECISION opening Series 1 adopts the plan; create 📁 Series 1 in U23 Implementation 5c4548f6, move in [ap:N1JDL0] and [ap:ELQTKH], create the split audit dock and move [ap:V1DYBC] and [ap:969XBZ] into it; PUSH cv-u23-295 (T23 0ce061c4) first; check every acceptance file committed, pushed and unmodified; a helper compare; the first leg socket header byte-exact; sha256 of [ap:N1JDL0] via node.read output_file; relay start with --agent quick-ds41ollama-flash,quick-ds41cmdcode-flash,quick-ds41opendesign-flash,quick-ds41-flash (Go walled; put quick-ds41go-flash first again only when it reopens), step-up and implementer quick-sol61-high, finder quick-sol61-max, adjudicator quick-opus55-max, --legs 8, --audit; one background relay wait --max 6900; open the S1 row in the relay watch [ap:37W1E2]. DeepSeek legs and readings OFF-PEAK only: not weekdays 01:00-04:00 or 06:00-10:00 UTC (Monday 11-30 from 01:00). U31 NEXT on F3''s return: F4 = resume the U31 test author ses_dd6590d44ffeaCEIgHzOC1ukLb on a ↪ Job 1 child of [ap:VMNUD4] (pass 2: write and commit T31 on cv-u31-296 at 4cec63fc; clause [ap:BQP053]; C296''s U23 pass-2 Job [ap:Z744WO] is the model); then F5 on the U31 series author (resume [ap:CHYXR6] if it has room, else fork pre-pass cc-fcfea49c-0bff-4e14-90c3-40fb534ab2cf onto ✍️ Series author · U31 · 3), quoting the three L3WEGW audit paragraphs verbatim as [ap:HOQ79V] does; F6 readiness (fresh detached worktree at T31, off-peak), F7, F9 arm on line 2; U23 integrates first if both are ready at once. LEDGER: both owed items written by C297 (CV-274; CV-14 status note). Earlier next_step texts: [ap:VI4YMQ] (C295 handoff text), [ap:IXQ4MK], [ap:6YAWPX], [ap:TJYRWU].'\n  resolved_f2_u31: {socket: '[ap:VMNUD4]', session_id: 'ses_dd6590d44ffeaCEIgHzOC1ukLb', role: TEST_AUTHOR (IMPL.acceptance_tests), agent: quick-sol61-max, since: '2026-11-29T23:33Z', status: 'pass 1 landed about 23:57Z; pass 2 resumes this session on a ↪ Job child of [ap:VMNUD4] after F3', posture: 'launcher warned ChatGPT hot (23:32Z); seat kept: Sol is the cast test_author by Dan''s ruling [ap:3KM88G]', note: 'U31 F2 test author pass 1 (plan rows and T-items, no test code) against plan [ap:4M5S7K]'}\n  series_author_u31_c296: 'U31 series author [ap:Y2JDZD] cc-d63415e2-d293-429e-9b8c-9eb6911eb6ce (fork of pre-pass cc-fcfea49c) F1 DONE about 23:30Z at context 0.59 (worker target 0.65): plan [ap:4M5S7K] rev 1 DRAFT, 12 pieces P1-P12 (P6, P12 no acceptance tests); test author prompt written into [ap:VMNUD4] (SkyView line, XY27PH section 1 in: checked by C296); standing prompt draft in [ap:F1HOWO]; boom answered (addendum in its Result). Contract questions CQ1-CQ8, the plan follows each recommendation; Conductor ruled by DECISION [ap:2CNY56] (human [ap:JZ2RU3]) in U31 Implementation e3c7078e: CQ1-CQ5, CQ7, CQ8 accepted as recommended; CQ6 the context gauge [ap:DBZFS0] stays U31''s tether as a Series 2 piece after U23 integrates (U31 FINAL never closes with it undisposed). Give [ap:2CNY56] to the series author at F3. Room: F3 probably fits warm; F5/F7 likely need a fresh fork of pre-pass cc-fcfea49c onto the same socket, with the plan by handle.'\n  readiness_2_u23_c297: 'U23 S1 SECOND reading (started 00:36Z before the 01:00Z window; worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/u23-readiness-s1-r2 at T23b) [ap:GYNZYJ] ses_dd61dfcecffel5s60Ij373P7Ao (quick-ds41ollama-flash, 99 turns, $0.24) DONE about 00:47Z: pieces 4, yes 3 (P9, P4, P10), unsure 1 (P6 unclear: the plan never sets state.viewOnly on a binding-only Show though P6.R9 and P6.R18 require it; failure notices collide with the base sameView return), tests read 36, tests differing 2, decisions left 29, not found 2, not checkable 7. NEVER A THIRD READING: P6 gets its outcome from series author 5''s proposal and C''s DECISION at arming (frontier, re-cut, or high + tests-first + check after). Worktree u23-readiness-s1-r2 stays until answered, then removed.'\n  series_author_4_u23_c297: 'U23 F7 series author 4 [ap:7ALTXM] cc-e08739a9-a9f6-4746-8449-700b1e5d6e18 (fork of pre-pass cc-56c15009) DONE about 00:33Z at 0.634 (target 0.65; do NOT resume). Plan [ap:Q2BF7O] 45 edits and standing prompt [ap:N1JDL0] 44 edits (rev 1 DRAFT, log \"amended in place at F7\"); finder prompt [ap:V1DYBC] two seam lines plus the U53 known red; adjudicator unchanged. Dispositions in [ap:ELQTKH]: 171 items (57 amended, 25 answered, 89 not a gap), 12 paraphrases all match, P4/P6/P9/P10 amended keeping routes, risks and checks; P9.4 now skips the inherited U53 red by name. Q10 recorded answered. No contract question open. tests affected: T17 (P6 producer-shaped History descriptor). second reading: P4, P6, P9, P10. Series 1 cut unchanged: L1 P1,P2 (check after P2) step-down; L2 P3,P5; L3 P9,P4 frontier (check after P4); L4 P6,P7,P8; L5 P10,P11,P12. Recommends arming only after the second reading''s dispositions. The second reading''s answer needs a NEW fork of pre-pass cc-56c15009 (series author 5), seeded with the plan, the standing prompt, [ap:ELQTKH] Dispositions, [ap:7ALTXM] Result F7 and T17''s Result; it also writes the one line for T17''s changed file.'\n  readiness_worktree_c297: 'removed /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/u23-readiness-s1-r1 at 00:34Z (reading answered).'\n  readiness_u23_s1_c297: 'U23 S1 readiness reading [ap:ELQTKH] DONE about 00:25Z (ses_dd6433b8effed54uvxwe7JFtSJ, quick-ds41ollama-flash, 101 turns, $0.32; its first start ses_dd6440dc on quick-ds41go-flash died on the OpenCode Go WEEKLY 429, so ARM THE RELAY with --agent starting quick-ds41ollama-flash while Go is walled): complete (12 RATING lines; tests read 80). READINESS pieces 12, yes 8, unsure 4 (P4, P6, P9, P10, all unclear), no 0, tests differing 5, decisions left 73, not found 2, not checkable 2. P9.4 runs phone-opencode-managers.test.cjs whole, red at base for the inherited U53 first-message test. Worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/u23-readiness-s1-r1 (detached at T23) stays until the reading is answered, then removed.'\n  series_author_2_u31_c297: 'U31 F3 series author 2 [ap:CHYXR6] cc-a6738842-c949-4f9b-a1a6-3c21fb2a99fa DONE about 00:03Z at context 0.54 (target 0.65): CQ1-CQ8 recorded per [ap:2CNY56] in plan section 7; Series 2 named for the context gauge [ap:DBZFS0]; T1-T8 amended, T9 not a gap, T10 answered; Dispositions in [ap:VMNUD4]; no contract question open. F5: resume [ap:CHYXR6] warm if the pass-2 report is compact (room fits a compact F5); F7 and later probably a fresh fork of pre-pass cc-fcfea49c onto the same socket.'\n  series_author_3_u23_c296: 'U23 series author 3 [ap:HOQ79V] cc-37d7a719-5d5c-43ab-b620-5479891d73af F5 DONE about 23:52Z at about 0.60 (worker target 0.65): Q1-Q3 answered in plan section 6 by [ap:60JOFF]; T13-T16 disposed in [ap:Z744WO] (tests affected none); all 15 acceptance files match their plan rows at 0ce061c4; series.acceptance_files lists 23 (15 plus 8 unchanged inputs) in [ap:N1JDL0]; test ids added; both audit prompts written into [ap:V1DYBC] (finder, GPT warning) and [ap:969XBZ] (adjudicator, criterion verbatim). Only Q10 open, and Manager-Session-340 (via Inbox-034, about 23:55Z) says carry on as planned: U23 browser-only; LEDGER ITEM OWED at the next Ledger write: recorded role on OpenCode and native binding replies goes to the next binding-route owner (with the CV-14 destination note). F7: resume it only if the reading is compact (it is at 0.60); otherwise fork the pre-pass cc-56c15009 again onto ✍️ Series author · U23 · 4.'\n  q1_q3_c296: 'ANSWERED: Dan rules (Manager-Session-339, about 23:10Z): accept all three recommendations; no choose-or-view pop-up now. Recorded by DECISION [ap:60JOFF] (human [ap:4PS4MX]) in U23 Implementation 5c4548f6. Give it to the next U23 series author (F5 socket): fold Q1-Q3 answered into plan section 6 citing [ap:60JOFF]; P11 stays; Q3 edge: check whether the resident inventory row can be missing on the restart Send-back path, and only then keep one inventory read for targetRef. Earlier: Manager-Session-339 (via Inbox-033, about 22:47Z): Q1-Q3 brought to Dan; it will send his answer; go ahead with the test author pass and Q4-Q9 as planned. So nothing holds; P11 stays isolated; fold Dan''s answer in at the next series-author turn (before arming) when it comes. Q10 (binding route role unknown for OpenCode and native) sent to the Manager by C296 23:00Z, recommending the series author''s truthful-unknown reading; record [ap:LGNTKV]; holds nothing.'\n  handoff:\n    reason: 'context about 0.53 of the 0.60 launch target (Conductor 296, about 00:05Z 11-30), at a clean boundary: two support workers running; the next acts (U23 F7 and the F9 arming with its moves, compare helper, leg header, sha and relay start; U31 F4-F9) need more room than this session has left.'\n    stopped_at: 'U31 F3 series author 2 [ap:CHYXR6] started; U23 F6 readiness [ap:ELQTKH] started (on Ollama after the Go 429); ConductorState pruned into [ap:VI4YMQ] (frozen); Conductor Report 296 [ap:B254CX] (human [ap:4H5V6G]).'\n    in_flight_note: '[ap:ELQTKH] ses_dd6433b8effed54uvxwe7JFtSJ: the U23 S1 readiness reading, expected within about 45 minutes; a reader that lands nothing is started once more on the next agent (quick-ds41cmdcode-flash). [ap:CHYXR6] cc-a6738842-c949-4f9b-a1a6-3c21fb2a99fa: U31 F3, expected within about 30 minutes. C296''s background waits may ring into C296, which yields them to the successor.'\n    pending_halt: null\n    chat_only_notes: 'Answered in chat (the oc.sh ask Q&A records sit under each socket): test author [ap:KD1YKN] T13 (keep the minimal glimpse-view Running regex correction, the original red recorded) and the item-stars U19 red (known inherited, main 47d9909f, C260 classification); the boom gatherer [ap:7D0OPR] for the U31 series author (my word on rulings and outside changes; Ledger not checked). Manager-Session-340 (via Inbox-034): carry on with Q10 as recommended. No allocator line this session (lines 2, closed none, conductor opus55-xhigh). OpenCode Go weekly limit reached about 23:58Z.'\n    next_step: 'See the live next_step.'\n    next_reads: ['[ap:24ZVP5]', '[ap:L3WEGW]', '[ap:PNMOTT]', '[ap:J2F2IV]', '[ap:31ZMEB]', '[ap:H7FOFB]', '[ap:Y4DHSH]', '[ap:TDWESX]', '[ap:47K1C8]', '[ap:4OHHH0]', '[ap:BQP053]', '[ap:6CKACG]', '[ap:BCT1EE]']\n    resume_sentence: 'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:6MU3WV].'\n    successor: {number: 297, opencode_session_id: null, execution: {backend: claude, id: 'cc-6baa272a-89e7-4cf1-b02c-f93fe6161c9e'}, seated_at: '2026-11-30T00:02Z', by: 'self-resume; title and model verified; ignition acknowledged (5e23af06); row 296 stopped and archived at [ap:IAZ2CP]; report [ap:B254CX] (human [ap:4H5V6G], frozen); the script wrote no state pointer (16 MiB SSE limit), recorded here by C296'}\n```",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 3100,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1796000607,
+        "modifiedAt": 1796238312,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "ffb98c03-4f35-4a14-978d-861067b1dfad",
+        "title": "📦 📜 ConductorState history · Conductor 297 handoff prune",
+        "ap_id": "[ap:XYTNQ9]",
+        "tags": [
+          "#frozen"
+        ],
+        "created_at": 1796000607.0,
+        "modified_at": 1796238312.0,
+        "order": 127,
+        "is_dock": false,
+        "self_bytes": 15727,
+        "sibling_order": 30,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+        "name": "[ap:G5UMZP] 📦 Conductor Report · 297 #prog-report--expand #frozen",
+        "note": "For the human → [ap:98QS7S]\n\n```yaml\nconductor_report:\n  schema_version: 1\n  program: '[ap:6MU3WV]'\n  session_number: 297\n  opencode_session_id: null\n  execution: {backend: claude, id: 'cc-6baa272a-89e7-4cf1-b02c-f93fe6161c9e', model: anthropic/claude-opus-5-5, variant: xhigh}\n  recorded_at: '2026-11-30T01:05Z'\n  author: 'Conductor 297 (Claude Opus 5.5 xhigh, Claude Code on Max)'\n  reconstructed: false\n  occasion: handoff\n  observed_state: in_progress\n  conductor_state: '[ap:VMBC0W]'\n```\n\n## Deliverables\nNo product code this session. Both units are in their relay front ends, and U23's is now closed.\n\n**U23 (Selection, descriptor and view intent):**\n- F6, readiness reading 1 [ap:ELQTKH], on DeepSeek via Ollama: 12 pieces, 8 yes, 4 unclear.\n- F7, series author 4 [ap:7ALTXM]: the plan [ap:Q2BF7O] and the standing prompt [ap:N1JDL0] amended, with 171 dispositions. It asked for test T17 and a second reading.\n- T17, from a fresh Sol test author [ap:RXB7YQ]: commit `219de6b1` on T23 `0ce061c4`, local on `cv-u23-295`, not pushed.\n- Readiness reading 2 [ap:GYNZYJ], of P9, P4, P6 and P10: three yes, P6 unclear.\n- Series author 5 [ap:3C8VGK]: P6's gaps closed, P6, P7 and P8 moved to `route: frontier`, T17's two files match, ready to arm.\n- **Series 1 opened** by DECISION [ap:4BLMKH] (human account [ap:OZNVYW]): five legs and two checks. Arming is owed, and the relay starts no earlier than 04:00Z (DeepSeek off-peak).\n- Both readiness worktrees removed.\n\n**U31 (One context service):**\n- F3, series author 2 [ap:CHYXR6]: CQ1–CQ8 recorded, T1–T10 disposed.\n- F4, the test author's pass 2 [ap:3SFTVA]: T31 `94873495` on `cv-u31-296`, local, not pushed; 32 test files, 205 ids; items T11–T13; human account [ap:YSNC73].\n- F5, series author 3 [ap:1K7745]: running.\n\n**Ledger:**\n- CV-274 (OBLIGATION): U23 Q10's recorded-role residue, for the next owner of the binding route.\n- CV-14: a status note recording that MasterSpec rev 3 disposition 6 routes it to U23, whose P6 builds it.\n\n## Evidence\n- DECISION [ap:4BLMKH].\n- The two readings with their dispositions: [ap:ELQTKH] and [ap:GYNZYJ].\n- The series-author Results: [ap:7ALTXM] and [ap:3C8VGK].\n- The test Results: [ap:RXB7YQ] and [ap:3SFTVA].\n- Receipts: `oc-scratch/opencode-companion/receipts/conversation-view/U23-acceptance/T23-295/T17-297/` and `.../U31-acceptance/T31-296/pass2/`.\n\n## Continuation\nConductorState [ap:VMBC0W] v3133 holds the authoritative `handoff` block and the live `next_step`, which lists U23's arming acts in order and U31's F5–F9. Superseded state is pruned into [ap:XYTNQ9] (frozen).\n\n## Notes for the Manager\n- **The off-peak rule.** I read DeepSeek's off-peak rule as governing starts. Both readings started before 01:00Z and ran past it. The relay's first DeepSeek leg is held to 04:00Z, and a step-down leg due inside 06:00–10:00Z will be held by `relay cancel` and `relay resume`.\n- **U23 series-author forks:** each one starts at 0.46 and lands at 0.60 or above after one job, so this session used two more fresh forks (five in all on U23).\n- **Merge note received:** the ★ tags quick program, main `33800fd9`. It is recorded for keep-both at both integrations. I answered the Manager fork's pre-check question in chat.\n- **Not yet classified:** T12's two `phone-send-reading` keyboard-up anchor reds (U31) need classifying against a control before U31 arms.\n- **ChatGPT ran hot:** the launcher warned at the Sol test-author start, and I kept the seat by Dan's cast ruling [ap:3KM88G].\n- No allocator line, Dan steer or direct worker steer this session.",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 3200,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1796000715,
+        "modifiedAt": 1796238324,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+        "title": "📦 Conductor Report · 297",
+        "ap_id": "[ap:G5UMZP]",
+        "tags": [
+          "#prog-report--expand",
+          "#frozen"
+        ],
+        "created_at": 1796000715.0,
+        "modified_at": 1796238324.0,
+        "order": 128,
+        "is_dock": false,
+        "self_bytes": 3634,
+        "sibling_order": 31,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "166b5ad7-b49b-4add-8858-514d5320eece",
+        "name": "[ap:O3OTYC] 📦 📜 ConductorState history · Conductor 298 handoff prune #frozen",
+        "note": "Superseded ConductorState keys pruned at Conductor 298's handoff (2026-11-30 about 04:40Z), verbatim from [ap:VMBC0W] v3139: the C297 conductor line and its handoff block, the C298 interim next_step (which carries the C297 text), and the resolved front-end assignment records of C296, C297 and C298. Frozen write_once.\n\n```yaml\nconductor_state_prune:\n  conductor_c297: 'Conductor 297 on Claude Opus 5.5 xhigh (Claude Code cc-6baa272a-89e7-4cf1-b02c-f93fe6161c9e), self-resume successor of C296; registry row 297 activated about 00:01Z (human_present false; Briefs DIBZND rev 1 and JI8QVD on the row, both read). Resume reconciliation: seal null; no pending HALT; no history_invalid (U23 Implementation 5c4548f6 holds DECISIONs G8VQ8P and 60JOFF only; U31 Implementation e3c7078e holds DECISION 2CNY56 only); background waits armed on both in-flight workers. Boom resume question not asked (C296 handoff minutes old, its chat_only_notes recorded).'\n  series_author_5_u23_c297: 'U23 series author 5 [ap:3C8VGK] cc-2dc0d302-730d-40f0-b32d-2201b15d8f25 DONE about 00:56Z at 0.60 (do NOT resume): second reading answered (85 items: 25 amended, 60 not a gap; 4 paraphrases match); P6 fixed (state.viewOnly on a binding-only open; failure notices before the sameView return; the exact open''s navigation intent taken after open returns, since open/close advance navSeq); P6, P7, P8 route frontier; tests affected none; T17 files match at 219de6b1; series.acceptance_files 23 (repin the two T17 blobs); no contract question; READY TO ARM. Recorded by DECISION [ap:4BLMKH] (human [ap:OZNVYW]) in U23 Implementation 5c4548f6. Worktree u23-readiness-s1-r2 removed 00:57Z.'\n  t31_u31_c297: 'U31 F4 test author pass 2 [ap:3SFTVA] ses_dd6590d44ffeaCEIgHzOC1ukLb DONE about 00:58Z: T31 = 948734954f7accb927fab095488fb7207886881e, tree 9fa504b2cf922ac7a978aa683d3db3716756c11e, local tag/commit on cv-u31-296 at 4cec63fc (NOT pushed), clean; 32 files all under transcription-pane/tests/; 205 test ids with base outcomes; receipts U31-acceptance/T31-296/pass2/; human child [ap:YSNC73]; Proposals none. New items T11 (inner non-host guard placement unreachable without a hook: proof limit), T12 (extra existing-suite reds: phone-manager 2 rows = the account-bound GPT historical quota row, KNOWN INHERITED on main 47d9909f per the Manager-Session-334 merge note, C260 classification; phone-send-reading 2 keyboard-up reading-anchor geometry checks: NOT YET CLASSIFIED, the Conductor classifies against a control before arming), T13 (whole-Node runs before later pieces carry planned reds). Session about 70% used: a later alignment goes to a FRESH test-author session.'\n  t17_u23_c297: 'U23 T17 test author [ap:RXB7YQ] ses_dd6289235ffeXt5iv3Zs2AQOAJ (quick-sol61-max, fresh) DONE about 00:33Z: T23b = 219de6b14274b864a094527bc1c2d1b2881c5085, tree c42f91fda525383624494e22ddeac765be7bace4, one local test-only commit on T23 0ce061c4 (cv-u23-295, not pushed, clean). Changed desktop-selection.test.cjs (blob 6dc9a8f7) and u23-desktop-fixture.cjs (blob c8f1d908, makeDOM Node.matches selector only); both already in series.acceptance_files (no new entry; repin blobs). New test U23-P6 · a real History turn opens its archived copy exactly without a descriptor key (P6.1): red at base (binding read [] then old not-listed notice); the 12 existing P6 rows and u23-p6-history 1/3 unchanged. Receipts U23-acceptance/T23-295/T17-297/. Proposals none; no T18. Series base is now T23b.'\n  t23_c296: 'U23 test author pass 2 [ap:Z744WO] (ses_dd69856b, quick-sol61-max) DONE about 23:45Z: T23 = 0ce061c4b6f43e6d29f3342e96d943d9a7a029cb, tree c4f3fd0ea6adf0a15df9968bc7dbd661eb03e043, local only (not pushed) on cv-u23-295; worktree clean; 15 acceptance files plus three u23-*-fixture.cjs helpers; product and static bytes equal cf700978; new items T13 (Running regex, C296-approved), T14, T15, T16 (inherited item-stars U19 repaint red, main 47d9909f, C260 classification); Proposals none; human child [ap:MGER9Y]. Session at about 600K of 872K (69%): a later test alignment goes to a FRESH test-author session (same prompt plus pass-1 plan, dispositions and [ap:Z744WO]).'\n  series_author_3_u31_c298:\n    - {socket: '[ap:1K7745]', session_id: 'cc-dbcc3f37-d3d7-499e-b6a5-9c19e4716079', forked_from: 'cc-fcfea49c-0bff-4e14-90c3-40fb534ab2cf (U31 pre-pass [ap:9HBMIC], 0.37)', role: SERIES_AUTHOR, agent: opus55-xhigh, since: '2026-11-30T01:00Z', status: 'DONE about 01:12Z at 0.64, do NOT resume (C298)', note: 'U31 F5 series author 3: answer T11-T13 in [ap:3SFTVA], one line per acceptance file at T31 94873495, series.acceptance_files and test ids into [ap:F1HOWO], both audit prompts into [ap:OD8IZB] / [ap:WVI8DT]; series author 2 [ap:CHYXR6] at 0.54 not resumed (too little room for 32 files and two prompts)'}\n  t14_u31_c298:\n    - {socket: '[ap:NDITGO]', session_id: 'ses_dd5f96283ffea1xMjKdvezVxig', role: TEST_AUTHOR, agent: quick-sol61-max, since: '2026-11-30T01:16Z', status: 'DONE about 01:25Z: T31b = 9c551a84dcdbc6675fddbe81eb202348ccc6c545, tree ead1095b1ea88a921535d3b93abff9916d51a6ff, local on cv-u31-296 (not pushed); note-owned-recovery.js blob bd198d6fb1467ce431244609d6cc2d785d8ee69e (was d8f5eed0); note-editor 295/0 and note-writer 102 pass plus the 1 planned P10 red, both unchanged; P6.1 sweep 73 to 72 paths (this harness gone); T15 an evidence qualification only (the note-editor comparison used a base control receipt); receipts U31-acceptance/T31-296/T14-298/; Proposals none', note: 'U31 T14: note-owned-recovery.js three asset lists load context-service.js after refine-settings.js; one local test-only commit on T31 94873495 (= T31b), not pushed; started 01:17Z despite the posture''s ChatGPT-hot warning: the test_author row is Sol by Dan''s cast (rev 23) and the job is one small file'}\n  readiness_u31_c298:\n    - {socket: '[ap:60SQBL]', session_id: 'ses_dd5604950ffelEx44HJUw2MiSo', role: READINESS_READER, agent: quick-ds41ollama-flash, since: '2026-11-30T04:03Z', status: 'DONE about 04:18Z: 12/12 yes; tests read 206, tests differing 3, decisions left 42, not found 0, not checkable 12; receipts oc-scratch/.../receipts/conversation-view/U31-S1/readiness-p8, -p8-preserved, -p9-preserved, -p10, -p11 and oc-scratch/opencode-companion/readiness-u31-node.txt; worktree u31-readiness-s1-r1 to remove once answered', note: 'U31 S1 F6 first reading at T31b 9c551a84 in oc-worktrees/u31-readiness-s1-r1; answered at F7 by a FRESH fork of pre-pass cc-fcfea49c onto a new Series author U31 4 socket'}\n  handoff:\n    reason: 'context about 0.57 of the 0.60 launch target (Conductor 297, about 01:05Z 11-30), at a clean boundary: the U23 front end is closed and Series 1 opened by [ap:4BLMKH] (arming owed; relay start not before 04:00Z off-peak); U31 F5 is running.'\n    stopped_at: 'DECISION [ap:4BLMKH] (human [ap:OZNVYW]) opening U23 Series 1; U31 F5 series author 3 [ap:1K7745] forked; Ledger CV-274 and a CV-14 status note; ConductorState pruned into [ap:XYTNQ9] (frozen); Conductor Report 297 (linked in registry row 297).'\n    in_flight_note: '[ap:1K7745] cc-dbcc3f37-d3d7-499e-b6a5-9c19e4716079: U31 F5, expected within about 40 minutes; C297''s background wait may ring into C297, which yields it to the successor.'\n    pending_halt: null\n    chat_only_notes: 'Answered in chat: the Manager-Session-340 fork cc-cb18855c asked, for Dan''s ★ tags request, whether anything ahead reworks the ★ list, item kind or marks registry: no unit ahead does (CV-268/269 hold U27/U30 to openList''s listening entrances); asked it to avoid showStar, browseUuid, phoneShowItem, openList''s listening functions and U23''s frozen item-stars.html, desktop-item-stars.html and phone-viewer.html, to keep loader and suite lines additive, and to send a merge note; an independent quick program was preferred to weaving it in. It merged main 33800fd9 (in future_requests; reply optional, none sent). No allocator line, no Dan steer, no Manager question this session.'\n    next_step: 'See the live next_step.'\n    next_reads: ['[ap:24ZVP5]', '[ap:PNMOTT]', '[ap:L3WEGW]', '[ap:J2F2IV]', '[ap:31ZMEB]', '[ap:IULRU4]', '[ap:H7FOFB]', '[ap:Y4DHSH]', '[ap:KP29P7]', '[ap:TDWESX]', '[ap:47K1C8]', '[ap:9SMN82]', '[ap:4OHHH0]', '[ap:BQP053]', '[ap:6CKACG]', '[ap:BCT1EE]']\n    resume_sentence: 'You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. Resuming from [ap:6MU3WV].'\n    successor: {number: 298, opencode_session_id: null, execution: {backend: claude, id: 'cc-71ead759-70fe-445f-b6f0-43d7d18dac42'}, seated_at: '2026-11-30T01:07Z', by: 'self-resume; title and model verified; ignition acknowledged (8927cdcb); row 297 stopped and archived at [ap:IAZ2CP]; report [ap:G5UMZP] (human [ap:98QS7S], frozen); the script wrote no state pointer (16 MiB SSE limit), the root already names [ap:VMBC0W]'}\n  next_step: 'C298 04:35Z: U23 SERIES 1 STOPPED 04:10Z, exit 3 check_failed: not_run (C7 \"No test ran after the last edit\" on leg 1 [ap:DVROOH] and its one BACK; series report [ap:53RRR2]). Cause found by C298, outside this program: since OpenCode 2.4.2 (about 17-18Z 11-29) the usage ledger records NO OpenCode tool calls. 2.4.2 keeps parts in opencode.db session_part, session_message.data.content is empty, and scripts/usage_db_turns.py reads only session_message (leg ses_dd5607a3: 65 tool parts in session_part, 0 in tool_calls; every OpenCode session since about 18:45Z shows tool_calls 0). So C7 fails every OpenCode leg, and C2/claims pass on empty data. ASKED the Manager (Inbox-035), record [ap:A2S7LJ]: who fixes usage_db_turns.py (read session_part) plus a re-ingest, or may this program commission it. HOLD the relay until the fix lands; then rule by DECISION and relay resume --series \"[ap:IPNS3P]\" --ruling (not before 10:00Z: the next leg is step-down). Evidence for the ruling: C298 re-ran leg 1 done-when at head 370c3ab1: P1 7/7, P2 19/19, the whole conversation-selection.test.cjs 27/27, P1.2 and P2.3 rg exit 1 (receipts oc-scratch/opencode-companion/receipts/conversation-view/U23-S1-C298-leg1-check/). Note the resume credits nothing from that landing: the next leg re-takes P1, P2 from the head. No answer by about 05:05Z: decide by the HALT table, failing toward the human. Older C298 04:05Z text: U23 Series 1 relay STARTED 04:03Z ([ap:IPNS3P], one background relay wait --max 6900); S1 row opened in [ap:37W1E2]; pre-screen root listed in [ap:0FW1W2]. U31 F6 reader [ap:60SQBL] ses_dd5604950ffelEx44HJUw2MiSo STARTED 04:03Z (background wait). PEAK GUARD: at about 05:52Z, if the relay still runs, relay cancel --series \"[ap:IPNS3P]\" (a running leg lands; nothing new starts), and relay resume at 10:00Z; a stop before then (check_due after P2) is ruled and resumed only at 10:00Z if its next leg is step-down. On the reader''s return: fork pre-pass cc-fcfea49c onto a new Series author U31 4 socket (F7). Older C298 01:16Z text: U23 SERIES 1 ARMED, START OWED AT 04:00Z (not before: Monday off-peak). Dock [ap:IPNS3P] 7cde9efe (📁 Series 1 · U23 P1–P12) holds [ap:N1JDL0], [ap:ELQTKH], [ap:GYNZYJ], the split audit dock [ap:DR12OX] f2e25fe8 (with [ap:V1DYBC], [ap:969XBZ]) and leg 1 socket [ap:DVROOH] (pieces [P1, P2]; sha256 da7c390247f3e3255d337053ffb14e6b6572558ff6bdf172ebfd4d0aaf104755). cv-u23-295 pushed at T23b 219de6b1. Compare clean by script; six provenance-reference drops in P6, P8, P10, P12 ruled to stand (arming record appended to [ap:4BLMKH]). At 04:00Z: oc.sh relay start --series \"[ap:IPNS3P]\" --program \"[ap:6MU3WV]\" --agent quick-ds41ollama-flash,quick-ds41cmdcode-flash,quick-ds41opendesign-flash,quick-ds41-flash --step-up-agent quick-sol61-high --implementer-agent quick-sol61-high --legs 8 --audit \"[ap:DR12OX]\" --finder-agent quick-sol61-max --adjudicator-agent quick-opus55-max --worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/conversation-view-u23-295 --scratch /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion --then ‹the --then of [ap:4BLMKH]›; then one background relay wait --max 6900; list the prescreen root in [ap:0FW1W2]; open the S1 row in [ap:37W1E2]. U31: F5 [ap:1K7745] DONE about 01:12Z at 0.64 (T11-T13 answered; 48 acceptance files; both audit prompts written; new T14). T14 DONE (job [ap:NDITGO]): series base is now T31b 9c551a84dcdbc6675fddbe81eb202348ccc6c545 (tree ead1095b); the series author repins note-owned-recovery.js (blob bd198d6f) and reads it (its one line). phone-send-reading two keyboard-up checks CLASSIFIED KNOWN INHERITED CV-38 by C298 control: the same two failed at unchanged base 4cec63fc (21 checks, 2 failed; receipts oc-scratch/opencode-companion/receipts/conversation-view/U31-control-298/phone-send-reading-4cec63fc/), the same two at T31 (pass2/phone-reading-alone). Tell the series author for S11. Then F6: socket [ap:60SQBL] (🔎 Readiness · U31 · S1, the §4 prompt verbatim, slots filled) and its fresh worktree oc-worktrees/u31-readiness-s1-r1 (detached at T31b, clean) are READY; at 04:00Z: oc_seat.sh quick --agent quick-ds41ollama-flash --socket \"[ap:60SQBL]\" --program \"[ap:6MU3WV]\" --row AUDIT_SPEC.readiness --no-wait, with a background wait; then F7 by a FRESH fork of pre-pass cc-fcfea49c onto a new ✍️ Series author · U31 · 4 (seat 3 at 0.64), which answers the reading, names CV-38 in S11, reads T14 changed file and repins. Then arm on line 2; U23 integrates first if both are ready. C297 handoff text follows. ONE IN FLIGHT (C297): re-arm a background oc_seat.sh wait on it at resume: U31 F5 series author 3 [ap:1K7745] cc-dbcc3f37-d3d7-499e-b6a5-9c19e4716079 (fork of U31 pre-pass cc-fcfea49c), expected within about 40 minutes. U23 NEXT = F9 ARM Series 1, opened by DECISION [ap:4BLMKH] (human [ap:OZNVYW]), whose note lists the arming acts in order (read Block SERIES [ap:PNMOTT], [ap:24ZVP5] Arming and Start once, and PROMPT AUTHOR [ap:IULRU4] section 5): create a LOCAL dock 📁 Series 1 in U23 Implementation 5c4548f6 (note: Series 1 · U23 · standing prompt [ap:N1JDL0] · opened per [ap:4BLMKH]); move in [ap:N1JDL0], [ap:ELQTKH] and [ap:GYNZYJ]; create the split audit dock inside it (its note holds no prompt) and move in [ap:V1DYBC] and [ap:969XBZ]; push cv-u23-295 at T23b 219de6b14274b864a094527bc1c2d1b2881c5085; check every series.acceptance_files entry committed, pushed and unmodified (git -C ‹worktree› status --porcelain -- ‹files›); a helper compare (plan [ap:Q2BF7O] pieces vs the standing prompt pieces word for word, block entries field by field, acceptance-file bytes at 219de6b1 against the series author lines: [ap:HOQ79V] at 0ce061c4 for 21 files, [ap:3C8VGK] for the two T17 files); the first leg socket ⏳ U23 · S1 Leg 1 · step-down implementer with the [ap:24ZVP5] header copied byte-exact (series 1, leg 1, role step-down implementer, pieces [P1, P2], standing_prompt {ap: [ap:N1JDL0], sha256 of its note via node.read output_file then sha256sum}, clause [ap:J2F2IV], step_up null, ruling null) and the line after it; relay start NOT BEFORE 04:00Z Monday (DeepSeek off-peak: not weekdays 01:00-04:00 or 06:00-10:00 UTC; if a step-down leg would start inside 06:00-10:00, relay cancel before it starts and relay resume at 10:00; a running leg finishes): oc.sh relay start --series ‹Series 1 dock› --program [ap:6MU3WV] --agent quick-ds41ollama-flash,quick-ds41cmdcode-flash,quick-ds41opendesign-flash,quick-ds41-flash (OpenCode Go is walled: put quick-ds41go-flash first only when it reopens) --step-up-agent quick-sol61-high --implementer-agent quick-sol61-high --legs 8 --audit ‹audit dock› --finder-agent quick-sol61-max --adjudicator-agent quick-opus55-max --worktree /mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees/conversation-view-u23-295 --scratch ‹the program scratch root, DEVELOPMENT ARTIFACTS [ap:KP29P7] section 2› --then ‹the --then text of [ap:4BLMKH]›; one background relay wait --max 6900 (Bash timeout 7200000); list ‹scratch›/relay/‹series core›/prescreen/ in [ap:0FW1W2] until the verdict; open the S1 row in the relay watch [ap:37W1E2]. The first stop is expected at check_due after P2 (a piece check on quick-sol61-max, a session that is not the finder; prompt in [ap:24ZVP5] The piece check). Until 04:00Z: oc.sh timer, or end the turn with U31''s wait armed. U31 NEXT on F5''s return: read [ap:1K7745] Result F5; classify T12''s two phone-send-reading keyboard-up reading-anchor checks against a control (phone-manager''s two rows are KNOWN INHERITED: main 47d9909f, Manager-Session-334 merge note, C260 classification) and give the series author the classification for its known-reds line; then F6 readiness reading of U31 S1 (a fresh detached worktree at T31 948734954f7accb927fab095488fb7207886881e, quick-ds41ollama-flash first, the [ap:31ZMEB] section 4 prompt verbatim, --row AUDIT_SPEC.readiness, off-peak only), F7 (the series author, warm if it has room, else a fresh fork of cc-fcfea49c), F9 arm on line 2 (U23 integrates first if both are ready at once). At each unit''s integration keep both with every merge note in future_requests (newest: the ★ tags quick program, main 33800fd9). Earlier next_step texts: [ap:XYTNQ9] (C297 interim and C296 texts), [ap:VI4YMQ], [ap:IXQ4MK], [ap:6YAWPX], [ap:TJYRWU].'\n```\n",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 3300,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1796012918,
+        "modifiedAt": 1796238327,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "166b5ad7-b49b-4add-8858-514d5320eece",
+        "title": "📦 📜 ConductorState history · Conductor 298 handoff prune",
+        "ap_id": "[ap:O3OTYC]",
+        "tags": [
+          "#frozen"
+        ],
+        "created_at": 1796012918.0,
+        "modified_at": 1796238327.0,
+        "order": 130,
+        "is_dock": false,
+        "self_bytes": 17263,
+        "sibling_order": 32,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      },
+      {
+        "id": "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+        "name": "[ap:FXLBKN] 📦 Conductor Report · 298 #prog-report--expand #frozen",
+        "note": "For the human → [ap:2NMW05]\n\n```yaml\nconductor_report:\n  schema_version: 1\n  program: '[ap:6MU3WV]'\n  session_number: 298\n  opencode_session_id: null\n  execution: {backend: claude, id: 'cc-71ead759-70fe-445f-b6f0-43d7d18dac42', model: anthropic/claude-opus-5-5, variant: xhigh}\n  recorded_at: '2026-11-30T04:32Z'\n  author: 'Conductor 298 (Claude Opus 5.5 xhigh, Claude Code on Max)'\n  reconstructed: false\n  occasion: handoff\n  observed_state: blocked\n  conductor_state: '[ap:VMBC0W]'\n```\n\n## Deliverables\n\nNo product code reached main.\n\n**U23, Selection, descriptor and view intent:**\n- Series 1 armed: dock [ap:IPNS3P], split audit dock [ap:DR12OX], leg 1 socket [ap:DVROOH]. `cv-u23-295` was pushed at T23b `219de6b1`.\n- The arming compare was done by script: blocks and acceptance bytes are equal, and six source references the standing prompt leaves out were ruled to stand. The record is appended to [ap:4BLMKH].\n- The relay started at 04:03Z, off-peak. Leg 1 built P1 and P2 at `370c3ab1` (local) in about six minutes.\n- The relay stopped at 04:10Z on `check_failed: not_run`: an infrastructure defect (Notes, below), not the leg's work.\n\n**U31, One context service:**\n- F5, series author 3 [ap:1K7745]: T11–T13 answered; 48 acceptance files; both audit prompts written; new item T14.\n- T14, test author [ap:NDITGO]: T31b `9c551a84`, a harness-only fix to `note-owned-recovery.js`.\n- Control run: the two `phone-send-reading` keyboard-up reds are inherited (Ledger CV-38).\n- F6, readiness reading [ap:60SQBL]: 12 of 12 pieces yes.\n- F7, series author 4 [ap:MX34E5]: 12 items amended, P8's transport errors kept; ready to arm.\n\n## Evidence\n- Series report [ap:53RRR2] and leg 1 [ap:DVROOH].\n- My re-run of leg 1's done-when checks at `370c3ab1` (receipts `oc-scratch/opencode-companion/receipts/conversation-view/U23-S1-C298-leg1-check/`): P1 7/7, P2 19/19, the whole file 27/27, both searches clean.\n- Control receipts: `…/receipts/conversation-view/U31-control-298/phone-send-reading-4cec63fc/`.\n- T14 receipts: `…/U31-acceptance/T31-296/T14-298/`.\n\n## Continuation\nConductorState [ap:VMBC0W] v3140 holds the `handoff` block and the live `next_step`:\n1. The Manager's answer on [ap:A2S7LJ].\n2. U23's ruling and resume, once the ledger is fixed.\n3. U31's arming acts in order (its relay starts only after the fix).\n\nSuperseded state is pruned into [ap:O3OTYC] (frozen).\n\n## Notes for the Manager\n- **The ledger defect.** Since OpenCode 2.4.2, the usage ledger records no OpenCode tool calls: parts live in `session_part`, and `scripts/usage_db_turns.py` reads only `session_message`. The relay's C7 therefore fails every OpenCode leg, and C2 and the claims check pass on empty data. I asked the Manager on duty (Inbox-035) who fixes it, or whether this program may [ap:A2S7LJ]. Both relay series wait on it.\n- **Merge notes recorded** for keep-both: ★ tags `37c53e61` and `8cdd1d22`, and the Running ⋯ menu `f80322d5` and `1d3c095a`. The latter changed our frozen `run_browser_checks.py` and U31's `phone-manager.html` on main. No reply was needed.\n- **Cost:** F7's fork was a cache MISS (the pre-pass base went cold after an hour). ChatGPT read hot at T14's Sol start, which was kept per Dan's cast.\n- No Dan steer, allocator line or direct worker steer this session.\n",
+        "parent_id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "priority": 3400,
+        "data": {
+          "layoutMode": "bullets"
+        },
+        "createdAt": 1796013033,
+        "modifiedAt": 1796238331,
+        "completedAt": null,
+        "completed": false,
+        "_nexus_archive": {
+          "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-a-deep-audit-and-respecification-6MU3WV-earlier-record-314.json",
+          "archive_name": "🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers) · earlier record, cut at -314",
+          "exported_at": "2026-12-02T19:20:54Z",
+          "archive_root": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "state": "active"
+        },
+        "children_status": "complete",
+        "uuid": "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+        "title": "📦 Conductor Report · 298",
+        "ap_id": "[ap:FXLBKN]",
+        "tags": [
+          "#prog-report--expand",
+          "#frozen"
+        ],
+        "created_at": 1796013033.0,
+        "modified_at": 1796238331.0,
+        "order": 131,
+        "is_dock": false,
+        "self_bytes": 3357,
+        "sibling_order": 33,
+        "in_program": true,
+        "archived": true,
+        "earlier_record": {
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "handle": "[ap:9GE8N0]",
+          "archived": false
+        }
+      }
+    ],
+    "earlier_records": [
+      "cc53ef31-2539-4f65-9de9-54e1962765b5"
+    ],
+    "placements": {
+      "5f772310-8671-4852-ba99-0ec7007348b3": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+            "before": "219a0697-fce5-48b8-9adc-61dc8d355be6"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ],
+      "219a0697-fce5-48b8-9adc-61dc8d355be6": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "5f772310-8671-4852-ba99-0ec7007348b3",
+            "before": "ffb98c03-4f35-4a14-978d-861067b1dfad"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ],
+      "ffb98c03-4f35-4a14-978d-861067b1dfad": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "219a0697-fce5-48b8-9adc-61dc8d355be6",
+            "before": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ],
+      "9d4ec4ef-2b18-4574-9fa9-c90e0534483d": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "ffb98c03-4f35-4a14-978d-861067b1dfad",
+            "before": "166b5ad7-b49b-4add-8858-514d5320eece"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ],
+      "166b5ad7-b49b-4add-8858-514d5320eece": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+            "before": "01d0ec4c-3a3d-42eb-840a-3f70948c1991"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ],
+      "01d0ec4c-3a3d-42eb-840a-3f70948c1991": [
+        {
+          "placement": {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "after": "166b5ad7-b49b-4add-8858-514d5320eece",
+            "before": "69f74b36-61be-41b5-81fe-4c0e22e58081"
+          },
+          "source": "placement",
+          "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+          "position": 21
+        }
+      ]
+    },
+    "dock_root_order": {
+      "cc53ef31-2539-4f65-9de9-54e1962765b5": [
+        "5f772310-8671-4852-ba99-0ec7007348b3",
+        "219a0697-fce5-48b8-9adc-61dc8d355be6",
+        "ffb98c03-4f35-4a14-978d-861067b1dfad",
+        "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+        "166b5ad7-b49b-4add-8858-514d5320eece",
+        "01d0ec4c-3a3d-42eb-840a-3f70948c1991"
+      ]
+    },
+    "retained_anchor_order": {
+      "9bf1e7e6-e425-41d6-a970-cf90f980cef4": {
+        "witnesses": [
+          {
+            "original_parent": "2e98e700-ec51-4775-aa48-391db356983b",
+            "priority": 57600,
+            "siblings": [
+              {
+                "id": "29e05a16-fcdd-4133-a460-88d7445fe3a4",
+                "priority": 50
+              },
+              {
+                "id": "25e6c4cb-4067-449d-9568-7e70d666f8f3",
+                "priority": 200
+              },
+              {
+                "id": "68982c89-ea78-4137-bb3e-02b6db6a6f3c",
+                "priority": 300
+              },
+              {
+                "id": "67eca961-ce06-492f-ab57-42686506061d",
+                "priority": 500
+              },
+              {
+                "id": "b54b6966-df69-4062-82ba-6bcd395c8046",
+                "priority": 600
+              },
+              {
+                "id": "894c67f5-46a6-49ea-afaa-7fe6b838f4c2",
+                "priority": 700
+              },
+              {
+                "id": "ff3b4ef5-f65f-45a5-8310-c1d0451d24c2",
+                "priority": 1000
+              },
+              {
+                "id": "802efe30-5cd6-4bd5-af08-a6f97f1e0e64",
+                "priority": 1200
+              },
+              {
+                "id": "a4c2cb90-cbaf-4f42-98d6-1bbc1078eaa8",
+                "priority": 31600
+              },
+              {
+                "id": "3bf1745d-ef09-4d97-b46b-fc6595a9d834",
+                "priority": 31900
+              },
+              {
+                "id": "69320f08-3d6c-4200-a0ff-aea16306aa1c",
+                "priority": 32200
+              },
+              {
+                "id": "df243adc-6526-4a36-ab9f-c45dee49654c",
+                "priority": 34400
+              },
+              {
+                "id": "f57936e9-4e5b-4ccd-af82-a9de366b34b7",
+                "priority": 40500
+              },
+              {
+                "id": "03e150a3-3a68-4489-944a-39240cffba93",
+                "priority": 42500
+              },
+              {
+                "id": "4854786a-6cd0-4785-aa90-500d7119b053",
+                "priority": 43400
+              },
+              {
+                "id": "65512191-707f-4960-970d-18cfc30fbe61",
+                "priority": 43800
+              },
+              {
+                "id": "ee642fe4-6a22-430f-81e8-ee514f06f905",
+                "priority": 44300
+              },
+              {
+                "id": "d3fff43c-5a91-46aa-b8c9-560f966773be",
+                "priority": 45900
+              },
+              {
+                "id": "77275192-80fa-445a-bcae-d8dc166ea59d",
+                "priority": 46000
+              },
+              {
+                "id": "061578a7-b3b6-4aae-a827-a77decf8a939",
+                "priority": 46200
+              },
+              {
+                "id": "cd44a8cb-7498-4a16-bcfb-9590309855e0",
+                "priority": 48300
+              },
+              {
+                "id": "64a802a9-cf16-4922-babd-5055866d597f",
+                "priority": 48400
+              },
+              {
+                "id": "1bc52b02-bbbd-4c34-a7ff-cc4000c55d0a",
+                "priority": 48700
+              },
+              {
+                "id": "41373e0c-6a61-49c9-8757-9410a5b78701",
+                "priority": 50800
+              },
+              {
+                "id": "b66ab8a1-4356-42ca-be14-8eb64b8b7681",
+                "priority": 51200
+              },
+              {
+                "id": "72223818-2790-4924-9030-d12b6cbd0e91",
+                "priority": 53800
+              },
+              {
+                "id": "18a459d8-edbe-447d-a0e9-8fde1cd2cada",
+                "priority": 53900
+              },
+              {
+                "id": "c67216e1-46b4-447d-b608-56f32938ce9a",
+                "priority": 54200
+              },
+              {
+                "id": "cdaef870-0831-41f0-9682-4a33a93c28ca",
+                "priority": 54300
+              },
+              {
+                "id": "a65135cc-5516-448f-b440-d6411bc3ba52",
+                "priority": 54400
+              },
+              {
+                "id": "720ec879-31f2-42f1-b828-3f6eeaf973bc",
+                "priority": 54500
+              },
+              {
+                "id": "63e91203-10d7-40ea-beae-83e52605baa5",
+                "priority": 54600
+              },
+              {
+                "id": "b2d6a28b-91ec-4be9-a007-148ca4287504",
+                "priority": 54700
+              },
+              {
+                "id": "d01d2462-f2b4-4515-9259-bc2862bfd9ae",
+                "priority": 54800
+              },
+              {
+                "id": "1f817b63-3a27-4a60-b345-507419f24ddf",
+                "priority": 54900
+              },
+              {
+                "id": "f602b800-bdb5-43ca-b959-3316b6365547",
+                "priority": 55000
+              },
+              {
+                "id": "3f339bbb-235f-4bbd-9aae-799c42a56237",
+                "priority": 55100
+              },
+              {
+                "id": "5310d92a-4fbd-4fd2-ae23-3d081ec6af0d",
+                "priority": 55200
+              },
+              {
+                "id": "df12ff60-f132-4c9b-8e0c-96643bfcb58b",
+                "priority": 55300
+              },
+              {
+                "id": "009b78f8-84aa-4589-ba3a-f8c2b49a5c69",
+                "priority": 55400
+              },
+              {
+                "id": "89612d08-0081-43f1-861f-fab330087ea4",
+                "priority": 55500
+              },
+              {
+                "id": "8834ccb9-e0b3-42fd-8abc-0c1fcf2e1250",
+                "priority": 55600
+              },
+              {
+                "id": "27d5fccf-0abf-48e1-8953-faa0ae17fda9",
+                "priority": 55700
+              },
+              {
+                "id": "7071f4eb-62e9-4675-92d1-7cd790705f13",
+                "priority": 55800
+              },
+              {
+                "id": "e1ad36d8-2772-460e-9901-dca64f06b1d0",
+                "priority": 55900
+              },
+              {
+                "id": "faf47655-3cc7-487e-9c06-9c94a17c1fea",
+                "priority": 56000
+              },
+              {
+                "id": "b1b2c9ca-743b-4acf-96c4-f0f91555f07e",
+                "priority": 56100
+              },
+              {
+                "id": "6194bacc-fbe4-4637-be57-1c01cc814ec0",
+                "priority": 56200
+              },
+              {
+                "id": "12ae9099-8b82-4272-8a35-cfc8191ef559",
+                "priority": 56300
+              },
+              {
+                "id": "ed621b5e-7639-4924-960e-d43119ace696",
+                "priority": 56400
+              },
+              {
+                "id": "d8143290-57f9-42dc-81b0-47e574faaacc",
+                "priority": 56500
+              },
+              {
+                "id": "e12df903-585a-41a2-b06a-61dbf8ba913b",
+                "priority": 56600
+              },
+              {
+                "id": "0c1b1e97-1639-4676-a18b-e7ca9977f015",
+                "priority": 56700
+              },
+              {
+                "id": "7611b9dd-debd-4d80-934e-20118543a28d",
+                "priority": 56800
+              },
+              {
+                "id": "fac86d48-8254-4526-b1ec-ac03f0fc8532",
+                "priority": 56900
+              },
+              {
+                "id": "6d5f2bb1-f382-4f0e-8dd8-b719cfa0be60",
+                "priority": 57000
+              },
+              {
+                "id": "f2c594fb-0ea4-4e66-bded-40147f28fb67",
+                "priority": 57100
+              },
+              {
+                "id": "ec63099d-27c5-46c4-bec5-2333888549ba",
+                "priority": 57200
+              },
+              {
+                "id": "0202033b-c739-4db2-bf58-782d33c79b75",
+                "priority": 57300
+              },
+              {
+                "id": "f3e5bad3-817e-46c2-8eb1-d1f040754206",
+                "priority": 57400
+              },
+              {
+                "id": "a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+                "priority": 57500
+              },
+              {
+                "id": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+                "priority": 57600
+              },
+              {
+                "id": "5f772310-8671-4852-ba99-0ec7007348b3",
+                "priority": 57700
+              },
+              {
+                "id": "219a0697-fce5-48b8-9adc-61dc8d355be6",
+                "priority": 57800
+              },
+              {
+                "id": "ffb98c03-4f35-4a14-978d-861067b1dfad",
+                "priority": 57900
+              },
+              {
+                "id": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+                "priority": 58000
+              },
+              {
+                "id": "166b5ad7-b49b-4add-8858-514d5320eece",
+                "priority": 58100
+              },
+              {
+                "id": "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+                "priority": 58200
+              },
+              {
+                "id": "69f74b36-61be-41b5-81fe-4c0e22e58081",
+                "priority": 58300
+              },
+              {
+                "id": "5c883eea-8b02-4086-b3d0-1cc54f097f99",
+                "priority": 58400
+              },
+              {
+                "id": "cdb3696d-d190-41bd-acbe-40a437625110",
+                "priority": 58500
+              },
+              {
+                "id": "1a93c1a1-5dce-41f7-91d0-9878ef5e7de2",
+                "priority": 58600
+              },
+              {
+                "id": "b4c1e6f6-0a96-433b-93a1-6ee0da2ca03f",
+                "priority": 58700
+              },
+              {
+                "id": "7375640d-53b1-4404-8c84-0a984ad754a8",
+                "priority": 58800
+              },
+              {
+                "id": "6511907f-9173-4233-958c-86250595559d",
+                "priority": 58900
+              },
+              {
+                "id": "84fe9f55-18e2-41e7-a05a-51e49a93bb8d",
+                "priority": 59000
+              },
+              {
+                "id": "10bcd0b9-583e-4de9-9252-c3899ad38ff0",
+                "priority": 59100
+              },
+              {
+                "id": "c6bebb6b-2f86-486c-87d5-bd77a90b275e",
+                "priority": 59200
+              },
+              {
+                "id": "5036c704-29d6-44f8-8560-184f38057fb8",
+                "priority": 59300
+              },
+              {
+                "id": "81b7c7ae-da50-4aed-aeb9-8640157f8ce1",
+                "priority": 59400
+              },
+              {
+                "id": "57434eaa-275a-439e-b499-e64a10d5d146",
+                "priority": 59500
+              },
+              {
+                "id": "1b184cda-d3a0-4e86-9ba4-96f6c1659e04",
+                "priority": 59600
+              },
+              {
+                "id": "8ad13413-1e4a-4c28-a89a-012b766eadd6",
+                "priority": 59700
+              },
+              {
+                "id": "58e93b24-c6b6-4ca1-a8b5-4ed80741da48",
+                "priority": 59800
+              },
+              {
+                "id": "9ea5c3fa-921f-4cd0-a8ef-6796fd280d54",
+                "priority": 59900
+              },
+              {
+                "id": "2e7b5c7d-8b22-4195-974f-3f2735a110c2",
+                "priority": 60000
+              },
+              {
+                "id": "323ba4eb-995a-4eb9-96f3-c441fcb3cb07",
+                "priority": 60100
+              },
+              {
+                "id": "080984c3-ac92-4a66-8310-0d0e1e69816c",
+                "priority": 60200
+              },
+              {
+                "id": "3e20c8f2-bb30-4646-8472-e3f0f5aed244",
+                "priority": 60300
+              },
+              {
+                "id": "bf886ff0-de95-4361-a07f-bb29cac90380",
+                "priority": 60400
+              },
+              {
+                "id": "b4b91de3-273c-4359-9df3-30269a3669b0",
+                "priority": 60500
+              },
+              {
+                "id": "bf5ecb46-4854-4dc5-b180-b825eca0cc6b",
+                "priority": 60600
+              },
+              {
+                "id": "658bc187-c770-4207-ba55-cb16528bfbd5",
+                "priority": 60700
+              },
+              {
+                "id": "b91c3865-b681-4e25-9e8e-59cb90eb3175",
+                "priority": 60800
+              },
+              {
+                "id": "fd05f0be-fc09-408a-a1b8-460968ab9a3c",
+                "priority": 60900
+              },
+              {
+                "id": "04d9ac4c-e930-4656-a91b-f47e5c83b680",
+                "priority": 61000
+              },
+              {
+                "id": "6e96c806-48ce-431a-9ef5-4393beb6dce8",
+                "priority": 61100
+              },
+              {
+                "id": "5d3f38eb-122a-4d34-8049-c9fad759c770",
+                "priority": 61200
+              },
+              {
+                "id": "3868a3ff-0c7a-4ab5-ad15-b72e67e8cea8",
+                "priority": 61300
+              },
+              {
+                "id": "8149a8fa-94ca-478e-88b2-0e64a883116d",
+                "priority": 61400
+              },
+              {
+                "id": "d27e6cf2-f5e5-41eb-b4be-ee9a9bb11c53",
+                "priority": 61500
+              },
+              {
+                "id": "787a1251-12f2-4b18-aa7b-37bdceafd077",
+                "priority": 61600
+              },
+              {
+                "id": "60c54507-fe4d-4365-bd0c-7ba6793cc3cd",
+                "priority": 61700
+              },
+              {
+                "id": "ef924b51-2e8a-4231-994b-ea8cb8c57e6f",
+                "priority": 61800
+              },
+              {
+                "id": "19049df2-39db-4591-87da-0c79f90cb670",
+                "priority": 61900
+              },
+              {
+                "id": "3438bfaa-8bea-4bba-8f9e-033478482403",
+                "priority": 62000
+              },
+              {
+                "id": "22f7cd27-973f-4ac7-ba78-2e67dc4cbd28",
+                "priority": 62100
+              },
+              {
+                "id": "288e1f2b-b390-4d48-8803-74f4658b31f5",
+                "priority": 62200
+              }
+            ],
+            "snapshot": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/cost-plan-032/legacy-snapshot-proof/job-2/program-scoped/314-6MU3WV.json",
+            "snapshot_sha256": "dcf335549dd3ae43137c42ecc5c7a1de0f1486881c084e7dd0559cd42e1aa6c0",
+            "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00",
+            "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+            "position": 21,
+            "archive_file": "E:\\__daniel347x\\__Files\\ManagerLibrary\\workflowy\\program-conversation-view-6MU3WV-unit-U31-oversized-353.json",
+            "archive_sha256": "ff61abeddaa264ee28c65beec532d38cab1a8dfdc030ab9b6c685dc88d25e48d",
+            "archive_exported_at": "2026-12-03T02:28:54Z"
+          }
+        ],
+        "unavailable": []
+      }
+    }
+  },
+  "provenance": {
+    "physical_inventory": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/cost-plan-032/legacy-snapshot-proof/job-3/inventory.json",
+    "physical_inventory_sha256": "8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20",
+    "retained_ids": [
+      "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+      "166b5ad7-b49b-4add-8858-514d5320eece",
+      "219a0697-fce5-48b8-9adc-61dc8d355be6",
+      "2e98e700-ec51-4775-aa48-391db356983b",
+      "5f772310-8671-4852-ba99-0ec7007348b3",
+      "69f74b36-61be-41b5-81fe-4c0e22e58081",
+      "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+      "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+      "a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+      "cc53ef31-2539-4f65-9de9-54e1962765b5",
+      "ffb98c03-4f35-4a14-978d-861067b1dfad"
+    ],
+    "source_node_count": 3979,
+    "fixture_node_count": 11,
+    "omitted_nodes": 3968,
+    "node_bytes": [
+      {
+        "id": "2e98e700-ec51-4775-aa48-391db356983b",
+        "note_sha256": "e4a42ab41e2a8b7369b57ece31cbbfb833ed639c3c5fc55da748f53decebd990",
+        "record_sha256": "3cbe145536e26b607b95d2e3bbda89d8e2b19e418f8ef183917f7169af0cdb54"
+      },
+      {
+        "id": "a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+        "note_sha256": "6827e6dfe0b944a90757c3a06f3358ebda7dd102643ca1ab8493ac7a3792fc10",
+        "record_sha256": "065a1431b3ba024ef309dff03574d348ed866cb006d12aa0ac847d8fb17ee4a7"
+      },
+      {
+        "id": "69f74b36-61be-41b5-81fe-4c0e22e58081",
+        "note_sha256": "d36aac3f1ebd12f1a99f1da6f5745ecb4ad9f4c215551d9c06a5c1a1e5b4345f",
+        "record_sha256": "996a14f2241c065cbfb5e64f158a589d875046295d1153492b033ad5d3a06217"
+      },
+      {
+        "id": "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+        "note_sha256": "4f0ee22c240e0e23e655adb64ee76580a928f7e5380251366c8702ee8db99217",
+        "record_sha256": "92ea32e936f409600f2d4220adb24340534467752692aaaabfd6b1ba94efe373"
+      },
+      {
+        "id": "cc53ef31-2539-4f65-9de9-54e1962765b5",
+        "note_sha256": "9e5edf3ab919e9c21ff36367c1aadac7a72c224071db4385c45d7514ed252b12",
+        "record_sha256": "339098f246935c78cace8e4b0e81640145929ce3ca217dd34b803feacd563e4c"
+      },
+      {
+        "id": "5f772310-8671-4852-ba99-0ec7007348b3",
+        "note_sha256": "6c94e2025858b08d875ba7195f1ea6f0f43164e8540b17c7d1e694db31d87dca",
+        "record_sha256": "b79bdbfe55c2bf0e29c2794f83c72835ff4cf24ed7a928e272b2ab25f2db10fc"
+      },
+      {
+        "id": "219a0697-fce5-48b8-9adc-61dc8d355be6",
+        "note_sha256": "d4940fcc99b9a1132a0078cbd7e090a5180184df56aa29e95fa6dcd03c03fda4",
+        "record_sha256": "66cb5d53e51721d05a512952213855729bc4311136d3efb00de6bea291d50dbf"
+      },
+      {
+        "id": "ffb98c03-4f35-4a14-978d-861067b1dfad",
+        "note_sha256": "c68e9f14536091240d4711621c0436c9019d4b103bb278236833bc59d1cbdf7a",
+        "record_sha256": "a201ffde715e076ce09e040472995daf8af7693ddc25bfd10eed2a73549677f0"
+      },
+      {
+        "id": "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+        "note_sha256": "05eb05ea906e1c3f92ec65e35c83335e9e3390288f4e889b50cdf8e27a623752",
+        "record_sha256": "69b69050eaaa009aff5ce028327daaf714d485e7790f83a691a5161db99fc97b"
+      },
+      {
+        "id": "166b5ad7-b49b-4add-8858-514d5320eece",
+        "note_sha256": "f68236e8ababe1a56650cf77ce316e6a1afb030db2d68c5b56a8c1cb06456c9e",
+        "record_sha256": "945db824b9937d2f63f5496fb5b948f2e149fa38de7e1bc37480223aeb238b7c"
+      },
+      {
+        "id": "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+        "note_sha256": "c1aa7f62696fdfad5b57ee8f6b40f788a88586abbb9c28339824c43bec7b914f",
+        "record_sha256": "59c96c3852241461cec67cf22ee1c8293a4a70bbee3768c18edfe94e7539c2d0"
+      }
+    ],
+    "placements": "Original placement objects and both anchors are copied unchanged from the real supported ledger.",
+    "reduction": "Only the root, one retained archive root, its two live gap witnesses, the earlier-record Dock and the exact moved chain are retained. Descendants and unrelated nodes are omitted. Every retained physical row is unchanged; no note is truncated.",
+    "metadata": "The proposed inventory-only metadata is derived from verified original snapshot siblings and the retained archive root record. It is not a new event or a claimed complete snapshot."
+  },
+  "observed_at_pin": {
+    "pin": "d236a88a72df233c067aa39a4786c5c1584d79ad",
+    "unplaced": [
+      {
+        "root": "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+        "ap": "[ap:FXLBKN]",
+        "why": "anchors contradict the current order",
+        "dock": "cc53ef31-2539-4f65-9de9-54e1962765b5"
+      }
+    ]
+  },
+  "proposed_regression": "Assert no unplaced root and the witnessed local order after the bounded repair; at the supplied pin the no-unplaced assertion fails on the actual contradictory-anchor outcome."
+}
