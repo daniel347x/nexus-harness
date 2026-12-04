@@ -58,7 +58,7 @@ SCRIPTED_HEADS = (
 REPLY = re.compile(r"^\*\*↩ REPLY TO AN EARLIER (?:MESSAGE|TOOL CALL)\.\*\*")
 USER_SAYS = re.compile(r"(?m)^\*\*User says:\*\*[ \t]*")
 REPLY_BREAK = "\n\n---\n\n"  # transcription-pane/static/reply.js: BREAK and section()
-REPLY_VERSION = "2"
+REPLY_VERSION = "3"
 ADDS = re.compile(re.escape(ADDS_LABEL).replace(re.escape("{nnn}"), r"\S+"))
 TERMINAL = re.compile(r'^\s*(?:\$ |daniel347x@|Traceback|  File "|[A-Za-z]+Error:|\d{2}:\d{2}:\d{2}\b)')
 FIRST_PERSON = re.compile(r"\b(?:I|I'm|I'll|I've|me|my|we|let's|you)\b", re.I)
@@ -66,6 +66,7 @@ FIRST_PERSON = re.compile(r"\b(?:I|I'm|I'll|I've|me|my|we|let's|you)\b", re.I)
 
 @dataclass
 class ReplySection:
+    """One App flow section; a words-only section has an empty prefix and no item key."""
     prefix: str
     text: str
     item_key: str | None = None
@@ -75,15 +76,15 @@ class ReplySection:
 #   id=opc-memory@parse_replies,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Extracts every App Reply pill at its section boundary into the complete agent-written prefix and only the words after User says; fenced examples do not start sections.,
+#   comment=Partitions mixed App turns at exact unfenced Reply separators in any order: actual Reply sections keep their agent prefix separate from User says while plain sections keep all their words. Fenced examples are data and turns without a Reply header retain ordinary classification.,
 # ]
 def parse_replies(text: str) -> tuple[ReplySection, ...]:
-    """The App joins complete sections with REPLY_BREAK; a missing delimiter has no Dan span."""
-    if not REPLY.match(text):
-        return ()
-    starts, fence = [], None
+    """Return source-order Reply and plain sections, or () when no actual Reply header exists."""
+    starts, fence = [0], None
     offset = 0
     for line in text.splitlines(keepends=True):
+        if not fence and offset and text.endswith(REPLY_BREAK, 0, offset):
+            starts.append(offset)
         opening = chunking.FENCE_OPEN.match(line.rstrip("\r\n"))
         if fence:
             closing = chunking.FENCE_CLOSE.match(line.rstrip("\r\n"))
@@ -91,19 +92,20 @@ def parse_replies(text: str) -> tuple[ReplySection, ...]:
                 fence = None
         elif opening:
             fence = opening[1]
-        elif REPLY.match(line) and (offset == 0 or text[:offset].endswith(REPLY_BREAK)):
-            starts.append(offset)
         offset += len(line)
     sections = []
     for n, start in enumerate(starts):
         end = starts[n + 1] - len(REPLY_BREAK) if n + 1 < len(starts) else len(text)
         section = text[start:end]
+        if not REPLY.match(section):
+            sections.append(ReplySection("", section.strip()))
+            continue
         says = USER_SAYS.search(section)
         prefix = section[:says.end()] if says else section
         target = re.search(r"(?m)^Turn id:\s*`([^`]+)`", prefix)
         sections.append(ReplySection(prefix.strip(), section[says.end():].strip() if says else "",
                                      target[1] if target else None))
-    return tuple(sections)
+    return tuple(sections) if any(section.prefix for section in sections) else ()
 
 
 @dataclass
@@ -119,7 +121,7 @@ class Verdict:
 #   id=opc-memory@classify_turn,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies turns by their declared origin and sender including historical Manager coordination markers; every Reply prefix is separate and only words after each User says enter Dan's turn.,
+#   comment=Classifies declared origins and senders before mixed Reply flows; plain words survive before between and after Reply sections, only actual Reply prefixes become L3 context, and each Reply contributes its User says text and named source without upgrading generated summaries to Dan's words.,
 # ]
 def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
     """First matching rule wins, including known diagnostic reports; prior assistant text is context only."""
@@ -151,11 +153,11 @@ def classify_turn(turn: dict, prev_assistant_text: str = "") -> Verdict:
     for name, pattern in SCRIPTED_HEADS:
         if pattern.match(text):
             return Verdict("drop", "head:" + name, "")
-    if REPLY.match(text):
-        sections = parse_replies(text)
-        return Verdict("dan", "reply" if all(USER_SAYS.search(s.prefix) for s in sections) else "reply:unsure",
+    if sections := parse_replies(text):
+        replies = tuple(section for section in sections if section.prefix)
+        return Verdict("dan", "reply" if all(USER_SAYS.search(s.prefix) for s in replies) else "reply:unsure",
                        "\n\n".join(s.text for s in sections if s.text),
-                       sections[0].item_key if sections else None, sections)
+                       replies[0].item_key, replies)
     return Verdict("dan", "default", text)
 
 

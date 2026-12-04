@@ -1,6 +1,9 @@
 """Reply fixtures mirror the App's complete section and separator grammar."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from memory import chunking, edges, l1_history as l1, quote, refs, store
 
@@ -94,6 +97,136 @@ def test_fenced_reply_examples_are_not_new_pills():
     text = section(words) + l1.REPLY_BREAK + section("I want the second real pill.", message="second")
     parsed = l1.parse_replies(text)
     assert len(parsed) == 2 and parsed[0].text == words
+
+
+def test_reply_separator_matches_the_app_bytes():
+    app = Path(__file__).resolve().parents[1] / "transcription-pane/static/reply.js"
+    assert f"BREAK = {l1.REPLY_BREAK!r}" in app.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("order", [
+    ("leading", "reply"),
+    ("reply", "trailing"),
+    ("reply", "between", "second"),
+    ("leading", "reply", "between", "second", "trailing"),
+    ("leading", "between", "reply", "trailing"),
+])
+def test_words_only_positions_keep_l1_words_and_real_reply_contexts(order, tmp_path, monkeypatch):
+    own = {
+        "leading": "I want to investigate a new topic about a reading list.",
+        "reply": "Please keep my first answer exactly.",
+        "between": "Separately, I have another unrelated question.",
+        "second": "I also want my second answer kept.",
+        "trailing": "And I want to keep this final unrelated thought.",
+    }
+    generated = "The Manager proposed a generated plan for the older topic."
+    parts = {**own, "reply": section(own["reply"], summary=generated),
+             "second": section(own["second"], message="second", summary=generated)}
+    text = l1.REPLY_BREAK.join(parts[name] for name in order)
+    expected = "\n\n".join(own[name] for name in order)
+    actual_replies = [name for name in order if name in ("reply", "second")]
+    verdict = l1.classify_turn(user(text))
+    assert (verdict.kind, verdict.reason, verdict.text) == ("dan", "reply", expected)
+    assert len(verdict.reply_sections) == len(actual_replies)
+    assert verdict.replies_to == f"item:{SOURCE}@{MESSAGE}"
+    assert all(part.prefix.startswith("**↩ REPLY") for part in verdict.reply_sections)
+    targets = {f"h:{SOURCE}#{MESSAGE}": {"text": "The first original source."},
+               f"h:{SOURCE}#second": {"text": "The second original source."}}
+    doc = l1.make_doc(SESSION, user(text), lookup=targets.get)
+    assert "\n\n".join(c["text"] for c in doc["chunks"][2:]) == expected
+    assert all(c["class"] == "said" for c in doc["chunks"][2:])
+    assert len(doc["companions"]) == len(actual_replies)
+    for companion in doc["companions"]:
+        assert (companion["level"], companion["author"]) == (3, "program-agent")
+        prefix = "\n\n".join(c["text"] for c in companion["chunks"])
+        assert generated in prefix
+        assert not any(words in prefix for words in own.values())
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    result = l1.ingest(SimpleNamespace(store=db, full=True), {}, sessions=[{
+        **SESSION, "turns": [
+            {"role": "assistant", "id": MESSAGE, "seq": 0, "text": targets[f"h:{SOURCE}#{MESSAGE}"]["text"]},
+            {"role": "assistant", "id": "second", "seq": 1, "text": targets[f"h:{SOURCE}#second"]["text"]},
+            user(text),
+        ],
+    }])
+    key = f"h:{SOURCE}#{TURN}"
+    indexed = db.doc_text(key)
+    assert all(words in indexed for words in own.values() if words in expected)
+    assert all(marker not in indexed for marker in ("REPLY TO AN EARLIER", "Turn id:", "User says:", generated))
+    assert result["reply_sections"] == len(actual_replies)
+    assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context' AND level=3").fetchone()[0] == len(actual_replies)
+    expected_targets = {f"h:{SOURCE}#{MESSAGE if name == 'reply' else 'second'}" for name in actual_replies}
+    assert {row[0] for row in db.execute("SELECT dst FROM edges WHERE src=? AND rel='replies_to'", (key,))} == expected_targets
+    assert db.execute("SELECT count(*) FROM edges WHERE src=? AND rel='reply_context'", (key,)).fetchone()[0] == len(actual_replies)
+    assert db.execute("SELECT count(*) FROM edges WHERE rel='summarizes'").fetchone()[0] == len(actual_replies)
+    db.close()
+
+
+def test_leading_fenced_examples_are_plain_words_not_reply_context():
+    example = section("Quoted example words.", message="not-a-real-target")
+    plain = "My literal example follows.\n\n```text" + l1.REPLY_BREAK + example + "\n```\n\nMy own ending."
+    text = plain + l1.REPLY_BREAK + section("My actual reply.")
+    verdict = l1.classify_turn(user(text))
+    assert verdict.reason == "reply" and verdict.text == plain + "\n\nMy actual reply."
+    assert len(verdict.reply_sections) == 1
+    assert verdict.replies_to == f"item:{SOURCE}@{MESSAGE}"
+
+
+@pytest.mark.parametrize("text", [
+    "An ordinary first part." + l1.REPLY_BREAK + "An ordinary second part.",
+    "I am discussing a literal header:\n" + section("Not an App section boundary."),
+    "```text" + l1.REPLY_BREAK + section("Only a quoted example.") + "\n```",
+])
+def test_non_reply_turns_keep_their_existing_default_classification(text):
+    verdict = l1.classify_turn(user(text))
+    assert (verdict.reason, verdict.text, verdict.reply_sections) == ("default", text, ())
+
+
+def test_reply_version_rederives_unchanged_old_default_turn(tmp_path, monkeypatch):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    first, answer = "I want this unrelated opening kept.", "My exact answer to the old topic."
+    text = first + l1.REPLY_BREAK + section(answer)
+    turn = user(text)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(l1, "classify_turn", lambda t, *a: l1.Verdict("dan", "default", t["text"]))
+        old = l1.make_doc(SESSION, turn)
+    db.upsert_doc(old, old["chunks"], old["edges"])
+    key = old["key"]
+    assert "REPLY TO AN EARLIER" in db.doc_text(key)
+    watermark = SESSION["archived_at"] + 1000
+    store.set_meta(db, "l1_archived_at", watermark)
+    store.set_meta(db, "l1_filter_version", l1.FILTER_VERSION)
+    store.set_meta(db, "l1_reply_version", "2")
+    calls = []
+    session = {**SESSION, "turns": [
+        {"role": "assistant", "id": MESSAGE, "seq": 0, "text": "The original source."}, turn]}
+    def history_rows(*, after=0, **kwargs):
+        calls.append(after)
+        return [session] if after == 0 else []
+    monkeypatch.setattr(l1, "history_rows", history_rows)
+    args = SimpleNamespace(store=db, full=False)
+    # A classifier-only edit cannot revisit unchanged archived source above the old watermark.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(l1, "REPLY_VERSION", "2")
+        skipped = l1.ingest(args, {})
+    assert calls[-1] == watermark and skipped["sessions"] == 0
+    assert "REPLY TO AN EARLIER" in db.doc_text(key)
+    repaired = l1.ingest(args, {})
+    assert calls[-1] == 0 and repaired["changed"] == 1
+    assert repaired["reply_sections"] == repaired["companions_changed"] == 1
+    assert not repaired["migration"]["pending"]
+    assert json.loads(store.get_meta(db, "l1_reply_pending")) == []
+    assert all(words in db.doc_text(key) for words in (first, answer))
+    assert "REPLY TO AN EARLIER" not in db.doc_text(key)
+    assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 1
+    assert db.execute("SELECT dst FROM edges WHERE src=? AND rel='replies_to'", (key,)).fetchone()[0] == f"h:{SOURCE}#{MESSAGE}"
+    assert store.get_meta(db, "l1_reply_version") == l1.REPLY_VERSION != "2"
+    assert session["turns"][-1]["text"] == text
+    unchanged = l1.ingest(args, {})
+    assert calls[-1] == watermark and unchanged["changed"] == unchanged["companions_changed"] == 0
+    db.close()
 
 
 def old_leaking_doc(db, text):

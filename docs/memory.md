@@ -51,8 +51,10 @@ and maintenance so the timer skips ingest until the swap is complete.
 
 ## Words, replies and source context
 
-Level 1 contains Dan's turn words and his own App-note spans. Every Reply pill
-is split at `User says`: only the words after it enter his turn. Its complete
+Level 1 contains Dan's turn words and his own App-note spans. At each App Reply
+separator, a section with a Reply header is split at `User says`: only the words
+after it enter his turn. Plain words-only sections stay at level 1, whether
+leading, between Reply sections or trailing, including several in one turn. A Reply's complete
 header, opening excerpt, item key and generated summary become a level-3
 `reply-context` document, labelled agent-written, not Dan. His turn links to
 the context block and to the exact source message, using the source conversation's
@@ -80,6 +82,8 @@ date, and receive no recency discount or invented star date.
 Reply backfill rechecks incoming quotations and rebuilds exact-copy links.
 An unclear reference migration is reported in the ingest receipt; the safe
 context and source-edge corrections still land without guessing a new target.
+The Reply classification version triggers this backfill for unchanged archived
+turns too; a classifier edit alone would not revisit an older History watermark.
 
 ## The Desk acts as the Manager
 
