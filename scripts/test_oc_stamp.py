@@ -405,7 +405,8 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
-        "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles and k != "wall-clock optimizer"},
+        "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles
+                       and k not in ("wall-clock optimizer", "wall clock optimizer", "wallclock optimizer")},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
         "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in
                             ("oc_relay", "oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")),

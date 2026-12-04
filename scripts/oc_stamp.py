@@ -184,6 +184,8 @@ ROLE_ROWS: dict[str, str] = {
     "consolidation auditor": "AUDIT_CONSOL.single",
     "test analyst": "ANALYST.test_analyst",
     "wall-clock optimizer": "ANALYST.wallclock",
+    "wall clock optimizer": "ANALYST.wallclock",   # role_row's normalized key (hyphens read as spaces)
+    "wallclock optimizer": "ANALYST.wallclock",    # its socket's session_role: WALLCLOCK_OPTIMIZER
     "navigator": "READER.navigator",
     "planner": "READER.planner",
     "prose worker": "PROSE.prose",

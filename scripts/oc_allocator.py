@@ -1832,6 +1832,7 @@ SEAT_KINDS = {
     "implementer": "implementer", "prose worker": "implementer",
     "RECON": "recon", "pre-pass / base": "recon", "pre-pass fork": "recon",
     "consolidator": "consolidator", "navigator": "navigator", "test analyst": "test_analyst", "helper": "helper",
+    "wall-clock optimizer": "test_analyst", "fleet optimizer": "test_analyst",   # the test analyst's successor
     "quick worker": "quick_worker",
 }
 
