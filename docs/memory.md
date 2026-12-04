@@ -204,4 +204,6 @@ The export still owns its program, Dock and report paths. The memory writes only
 `memory/` (plus the agreed root README line), under the export's existing lock
 through `memory.gitwriter.MemoryWriter`. It stages exact paths, commits as
 `nexus-data memory`, recovers an interrupted intent, and never pushes.
+Claim additions prepare their topic files and allocate IDs inside `commit`,
+under that same lock after intent recovery.
 See spec [ap:UPUFQU] §6 and nexus-data's `memory/README.md`.

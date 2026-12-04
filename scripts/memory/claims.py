@@ -236,10 +236,10 @@ def _message(subject: str, reason: str, by: str) -> str:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Writes level-4 claims only after whole-turn quotation verification relay replacement and a said-only check of every piece; only the claim writer or a terminal may write; superseding and new claims share one exact-path memory commit.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal; prepares topic files and allocates ids from recovered HEAD inside the memory writer's lock so interrupted claims survive without id reuse; superseding and new claims share one exact-path commit.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
-    """Validate each draft independently; commit the accepted batch once."""
+    """Prepare and allocate after locked recovery; validate each draft independently."""
     dry = getattr(args, "dry_run", False)
     category = seats.caller_category() if dry else _allowed(args)
     if category is None:
@@ -252,60 +252,67 @@ def cmd_claim_add(args, cfg) -> int:
     if not isinstance(payload, dict) or not isinstance(payload.get("claims"), list):
         raise ValueError("a claim draft needs a claims list")
     repo, now = _repo(cfg), _now()
-    topics = read_topics(repo)
-    existing = {item["id"]: item for item in _all_claims(topics)}
     by = _written_by(category) if category in {"terminal", "claim-writer"} else category
-    accepted, refused, changed, superseded = [], [], set(), []
-    for n, draft in enumerate(payload["claims"], 1):
-        try:
-            claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
-        except (ValueError, TypeError, KeyError) as error:
-            reason = str(error)
-            if "quotation" not in reason.lower():
-                reason = "quotation draft refused: " + reason
-            refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
-                            "reason": reason})
-            continue
-        slug = claim["topic"]
-        if slug not in topics:
-            header = "\n".join(line if line.startswith(">") else "> " + line
-                               for line in str(draft["topic_header"]).splitlines())
-            topics[slug] = {"title": draft["topic_title"], "header": header, "claims": []}
-        accepted.append(claim)
-        topics[slug]["claims"].append(claim)
-        changed.add(slug)
-        for ident in claim["supersedes"]:
-            old = existing[ident]
-            old["state"] = "superseded"
-            # The allocated id is filled below, immediately before the commit.
-            old["superseded_by"] = claim
-            changed.add(old["topic"])
-            superseded.append(ident)
-    commit = None
-    if accepted:
-        # The claim writer is the only owner of memory/claims/. Allocate from
-        # committed headings at HEAD immediately before S takes the export lock;
-        # the export and Desk may move HEAD but never allocate claim ids.
-        day = now.strftime("%Y%m%d")
-        prefix = f"CLM-{day}-"
-        occupied = []
-        for rel in repo.ls_files("memory/claims/"):
-            text = repo.show(rel) or ""
-            occupied.extend(int(match.group(1)) for match in re.finditer(
-                rf"^## {prefix}(\d+)(?: ·|$)", text, re.M))
-        counter = max(occupied, default=0)
-        for claim in accepted:
-            counter += 1
-            claim["id"] = prefix + f"{counter:03d}"
-        for item in _all_claims(topics):
-            if isinstance(item.get("superseded_by"), dict):
-                item["superseded_by"] = item["superseded_by"]["id"]
-        if not dry:
+    accepted, refused, superseded = [], [], []
+
+    def prepare(current_repo: Repo) -> tuple[dict[str, bytes], str]:
+        # On a write, MemoryWriter invokes this only after recovering any
+        # intent, with its export lock still held. Read the topics here too,
+        # so appending to a recovered topic cannot overwrite its lost claims.
+        topics = read_topics(current_repo)
+        existing = {item["id"]: item for item in _all_claims(topics)}
+        changed = set()
+        for n, draft in enumerate(payload["claims"], 1):
+            try:
+                claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
+            except (ValueError, TypeError, KeyError) as error:
+                reason = str(error)
+                if "quotation" not in reason.lower():
+                    reason = "quotation draft refused: " + reason
+                refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
+                                "reason": reason})
+                continue
+            slug = claim["topic"]
+            if slug not in topics:
+                header = "\n".join(line if line.startswith(">") else "> " + line
+                                   for line in str(draft["topic_header"]).splitlines())
+                topics[slug] = {"title": draft["topic_title"], "header": header, "claims": []}
+            accepted.append(claim)
+            topics[slug]["claims"].append(claim)
+            changed.add(slug)
+            for ident in claim["supersedes"]:
+                old = existing[ident]
+                old["state"] = "superseded"
+                # The allocated id is filled below, immediately before the commit.
+                old["superseded_by"] = claim
+                changed.add(old["topic"])
+                superseded.append(ident)
+        if accepted:
+            prefix = f"CLM-{now:%Y%m%d}-"
+            occupied = []
+            for rel in current_repo.ls_files("memory/claims/"):
+                text = current_repo.show(rel) or ""
+                occupied.extend(int(match.group(1)) for match in re.finditer(
+                    rf"^## {prefix}(\d+)(?: ·|$)", text, re.M))
+            counter = max(occupied, default=0)
+            for claim in accepted:
+                counter += 1
+                claim["id"] = prefix + f"{counter:03d}"
+            for item in _all_claims(topics):
+                if isinstance(item.get("superseded_by"), dict):
+                    item["superseded_by"] = item["superseded_by"]["id"]
+        files = {}
+        if accepted and not dry:
             files = {f"memory/claims/{slug}.md": formats.render_topic_file(topics[slug]).encode("utf-8")
                      for slug in sorted(changed)}
-            subject = f"memory · L4 · {run or 'terminal'} · {len(accepted)} claims ({len(superseded)} supersede)"
-            commit = MemoryWriter(repo.path, Path(cfg["state_dir"])).commit(
-                files, _message(subject, "oc.sh mem claim add", by))
+        subject = f"memory · L4 · {run or 'terminal'} · {len(accepted)} claims ({len(superseded)} supersede)"
+        return files, _message(subject, "oc.sh mem claim add", by)
+
+    commit = None
+    if dry:
+        prepare(repo)  # Preview only: no lock, recovery, intent or write.
+    else:
+        commit = MemoryWriter(repo.path, Path(cfg["state_dir"])).commit(prepare)
     data = {"written": [] if dry else accepted, "accepted": accepted, "refused": refused,
             "superseded": superseded, "commit": commit, "dry_run": dry}
     if not dry:
