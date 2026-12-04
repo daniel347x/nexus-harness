@@ -200,6 +200,7 @@
     // An uncertain retry is the same Send, including its destination, not a new message
     // with the same id to whichever Manager happens to be selected after a reload.
     if (!p.sendId) p.to = clone(opts.to === undefined ? target(s, p.box) : opts.to);
+    delete p.finishOnly; // an ordinary explicit Send is still usable after refused chunk cleanup
     p.phase = 'waiting'; p.note = '';
     if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued',
       selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd, afterBreak: !!opts.afterBreak });
@@ -231,7 +232,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Failed manual Refine stops its continuation. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Failed or unapplied Refine and chunk cleanup keep words and stop their queued continuation including a joined Reply Send; an explicit later Send stays usable. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -355,6 +356,7 @@
       }
       case 'record':
         if (r.mode !== 'off') return no('The microphone is already ' + r.mode + '.');
+        for (const p of Object.values(s.pills)) delete p.finishOnly;
         r.mode = 'recording'; r.heard = ''; r.audio = false; r.starting = true;
         ctx.effects.push({ do: 'mic', what: 'start' }); break;
       case 'micReady':
@@ -380,9 +382,13 @@
         r.mode = 'off'; r.starting = false; ctx.effects.push({ do: 'mic', what: 'stop' });
         const id = n ? s.chunks[n].pill : s.shown[front(s)], p = s.pills[id];
         if (!p || FROZEN.has(p.phase)) break;
+        const finishOnly = !!p.finishOnly; delete p.finishOnly;
         if (p.text.trim() || p.work.length) enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
-        if (e.send) { const why = sendPill(ctx, id, { to: e.to }); if (why) ctx.notes.push(why); }
-        else pump(ctx, id);
+        if (e.send && !finishOnly) { const why = sendPill(ctx, id, { to: e.to }); if (why) ctx.notes.push(why); }
+        else {
+          if (e.send && finishOnly) p.note += ' Finish only; nothing was sent. Tap Send when ready.';
+          pump(ctx, id);
+        }
         break;
       }
       case 'send': {
@@ -450,16 +456,24 @@
           } else {
             p.note = ok ? 'The Refine result did not apply; words kept.' : 'Refine failed: ' + (e.reason || 'no result') + ' · words kept.';
             ctx.notes.push(p.note);
-            if (job.kind === 'refine') {
-              p.work = p.work.filter(j => !['send', 'write'].includes(j.kind));
-              p.phase = 'writing'; if (!p.sendId) p.to = null;
+            if (job.kind === 'chunk' && r.mode !== 'off') p.finishOnly = true;
+            for (const owner of Object.values(s.pills)) {
+              if (owner.id !== p.id && !owner.work.some(j => j.kind === 'send' && j.parts?.includes(p.id))) continue;
+              const sends = owner.work.filter(j => j.kind === 'send'), parts = sends.flatMap(j => j.parts || []);
+              owner.work = owner.work.filter(j => !['send', 'write'].includes(j.kind));
+              owner.phase = 'writing'; if (!owner.sendId) owner.to = null;
+              if (job.kind === 'chunk' && sends.length) owner.note = p.note + ' Finish only; nothing was sent. Tap Send when ready.';
+              for (const id of parts) if (s.pills[id]?.phase === 'waiting') s.pills[id].phase = 'writing';
             }
           }
           if (job.kind === 'chunk') delete s.chunks[job.n];
         } else if (job.kind === 'structure') {
           if (ok && p.text === job.base) {
             const { edits } = root.opcStructure.plan(p.text, e.result);
-            if (edits.length) { p.undo = p.text; setText(p, root.opcStructure.apply(p.text, edits).text); }
+            if (edits.length) {
+              const note = p.note; p.undo = p.text; setText(p, root.opcStructure.apply(p.text, edits).text);
+              p.note = note; // formatting does not turn a refused cleanup's Finish into a successful Send
+            }
           } else ctx.notes.push('The structure result did not apply; the words stay.');
         } else if (job.kind === 'write') {
           if (ok) {

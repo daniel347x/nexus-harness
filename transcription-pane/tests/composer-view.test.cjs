@@ -107,6 +107,23 @@ test('ownership is the only tab read-only state, with one take-back control', ()
   r.view.destroy();
 });
 
+test('refused cleanup keeps the pill error cue without blocking a later explicit Send', async () => {
+  const r = rig(); r.c.register('main', {
+    refine: async () => { throw Error('cleanup refused'); },
+    send: async () => ({acknowledged:true}),
+  });
+  r.c.type('p1', 'raw words'); r.c.refine('p1'); await r.c.settled();
+  assert.equal(r.c.state().pills.p1.phase, 'writing');
+  assert.equal(r.parts('p1').pick.dataset.mark, 'failed');
+  assert.equal(r.parts('p1').pick.children[1].textContent, '!');
+  assert.equal(r.o.textarea.value, 'raw words');
+  assert.equal(r.o.textarea.readOnly, false);
+  assert.equal(r.o.sendButton.disabled, false);
+  r.o.sendButton.fire('click'); await r.c.settled();
+  assert.equal(r.c.state().pills.p1, undefined);
+  r.view.destroy();
+});
+
 test('destroy removes every view listener, chip and subscription without deleting core words', () => {
   const r = rig(); r.c.type('p1', 'kept'); const pick = r.parts('p1').pick;
   r.view.destroy(); assert.equal(r.o.strip.children.length, 0);

@@ -399,6 +399,51 @@ test('a failed manual Refine stops RA&S without sending or losing its words', ()
   assert.match(C.status(r.s, 'p1'), /provider unavailable/);
 });
 
+for (const outcome of ['failed', 'unapplied']) for (const timing of ['before Finish', 'after Finish queued']) test((outcome === 'failed' ? 'a failed' : 'an unapplied') + ' chunk cleanup ' + timing + ' downgrades to Finish; a later explicit Send remains usable', () => {
+  const r = rig(); r.act({type:'record'}); r.cut('raw chunk words');
+  r.act({type:'heard', chunk:1, text:'raw chunk words'});
+  if (outcome === 'unapplied') r.type('p1', 'raw chunk words and a later edit');
+  const kept = r.s.pills.p1.text;
+  if (timing === 'after Finish queued') {
+    r.act({type:'finish', send:true});
+    assert.ok(r.s.pills.p1.work.some(j => j.kind === 'send'));
+  } else r.act({type:'pause'});
+  if (outcome === 'failed') r.act({type:'jobFailed', pill:'p1', reason:'cleanup refused'});
+  else r.done('p1', 'a result that cannot replace the edited passage');
+  if (timing === 'before Finish') r.act({type:'finish', send:true});
+  assert.equal(r.s.pills.p1.text, kept);
+  assert.equal(r.s.sendingNow, null);
+  assert.ok(!r.s.pills.p1.work.some(j => j.kind === 'send'));
+  assert.equal(r.s.pills.p1.work[0].kind, 'structure', 'the plain Finish pass still completes');
+  r.done('p1', []);
+  assert.match(C.status(r.s, 'p1'), /nothing was sent/);
+  assert.equal(r.s.pills.p1.text, kept);
+  assert.equal(r.s.pills.p1.phase, 'writing');
+  assert.equal(r.s.sendingNow, null);
+  r.act({type:'send', pill:'p1'});
+  assert.equal(r.s.sendingNow, 'p1');
+  assert.equal(r.s.pills.p1.text, kept);
+});
+
+test('a refused contributing Reply chunk stops its joined Send, not an unrelated Send already on its way', () => {
+  const r = rig(); r.type('p1', 'an unrelated message'); r.act({type:'send', pill:'p1'});
+  write(r, 'reply:a'); const instruction = r.s.shown['reply:a'];
+  r.type(instruction, 'instruction'); r.act({type:'write', pill:instruction}); r.done(instruction, ['block one', 'block two']);
+  const [first, second] = r.s.order['reply:a'].filter(id => r.s.pills[id].role === 'block');
+  r.act({type:'tapPill', pill:second}); r.act({type:'record'}); r.cut('raw reply words');
+  r.act({type:'heard', chunk:1, text:'raw reply words'});
+  r.act({type:'send', pill:first});
+  r.act({type:'jobFailed', pill:second, reason:'cleanup refused'});
+  assert.equal(r.s.sendingNow, 'p1');
+  assert.equal(r.s.pills[first].text, 'block one');
+  assert.equal(r.s.pills[second].text, 'block two\n\nraw reply words');
+  assert.equal(r.s.pills[first].phase, 'writing');
+  assert.equal(r.s.pills[second].phase, 'writing');
+  assert.ok(!r.s.pills[first].work.some(j => j.kind === 'send'));
+  r.done('p1', {acknowledged:true});
+  assert.equal(r.s.sendingNow, null, 'settling the unrelated Send cannot restart the refused continuation');
+});
+
 test('Start keeps the existing empty-paragraph launch usable, unlike an empty chat Send', () => {
   const r = rig(); write(r, 'new', 'new');
   const pill = r.s.shown.new;

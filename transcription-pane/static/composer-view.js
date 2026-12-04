@@ -22,7 +22,7 @@
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
+  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. Idle problem notes retain the existing error mark without blocking the pill. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
@@ -124,8 +124,9 @@
         for (const id of ids) {
           const item = s.pills[id], chip = chips.get(id), phase = item.phase;
           chip.pill.style.setProperty('--dr', COLOR[item.color]); chip.text.textContent = label(item.text);
-          chip.mark.textContent = phase === 'failed' ? '!' : phase === 'sending' ? '→' : phase === 'waiting' ? '…' : item.work.length ? '⟳' : '';
-          chip.pick.dataset.mark = phase === 'writing' && item.work.length ? 'refining' : phase;
+          const problem = phase === 'failed' || phase === 'writing' && !item.work.length && !!item.note;
+          chip.mark.textContent = problem ? '!' : phase === 'sending' ? '→' : phase === 'waiting' ? '…' : item.work.length ? '⟳' : '';
+          chip.pick.dataset.mark = problem ? 'failed' : phase === 'writing' && item.work.length ? 'refining' : phase;
           chip.pick.setAttribute('aria-pressed', String(s.shown[box] === id));
           chip.pick.setAttribute('aria-label', item.color + ' pill: ' + label(item.text));
           chip.pick.title = c.status(id); chip.pick.disabled = !s.owner;
