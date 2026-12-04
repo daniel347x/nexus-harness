@@ -897,6 +897,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
     rows = {job.unit: job.answers for job in oc_engine.JOBS if job.answers}
     assert rows == {"opencode": "opencode", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
                     "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
+                    "workflowy-tab": "workflowy-tab",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
     listener = socket.socket()
@@ -1223,6 +1224,192 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
     assert "opencode: ok · fake API answer; CPU:" in shown
     assert "claude-host: ok · fake host answers; busy excess 0; live excess -992" in shown
     assert "nexus-daemon: ok · fake control answer" in shown
+
+
+# ---------------------------------------------------------------------------------------------- the workspace tab
+# Dan's follow-up [ap:CJAZVV]: the minute check sees his Workflowy workspace tab gone, tells through the same sustained
+# alarm and one recovery, and opens one replacement. WHICH page is a workspace tab is the View pane program's to define
+# ([ap:CFTJBQ]); these cases replace oc_workflowy_tab's seam with an obvious stand-in (a URL naming "workspace"), so they
+# hold whatever definition lands. The provisional form itself is tested in test_oc_workflowy_tab.py. Faked at the edge
+# only: the broker's answers (w.broker: a roster, an exception, or read number → either), the profile and the launcher.
+
+PAGES = ["stray://home", "stray://blog", "stray://status"]
+
+
+def roster(*urls):
+    return {"success": True, "browser_connections": [{"connection_id": "chrome", "ws_open": True,
+                                                      "endpoint_count": len(urls)}],
+            "endpoints": [{"endpoint_id": f"tab-{i}", "title": "WorkFlowy - Organize your brain.", "url": url,
+                           "connection_id": "chrome", "seconds_since_seen": 2.5} for i, url in enumerate(urls)]}
+
+
+@pytest.fixture
+def tabs(monkeypatch, tmp_path):
+    import oc_workflowy_tab as tab
+    w = SimpleNamespace(broker=roster(), launches=[], fail=None, reads=0)
+
+    class Client:
+        deadline = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def call(self, family, verb, params):
+            assert (family, verb, params) == ("system", "broker.status", {})
+            w.reads += 1
+            reply = w.broker(w.reads) if callable(w.broker) else w.broker
+            if isinstance(reply, Exception):
+                raise reply
+            return json.dumps(reply)
+
+    def launch(profile, url=tab.WORKFLOWY_URL):
+        w.launches.append((profile.directory, url))
+        if w.fail:
+            raise RuntimeError(w.fail)
+    monkeypatch.setattr(tab, "TabClient", Client)
+    monkeypatch.setattr(tab, "open_tab", launch)
+    monkeypatch.setattr(tab, "chrome_roots", lambda: [tmp_path])
+    monkeypatch.setattr(tab, "resolve_profile", lambda roots: tab.Profile(tmp_path, "Default", "Personal", "p@x.net"))
+    monkeypatch.setattr(tab, "workspace_endpoints", lambda status: [e for e in status["endpoints"]
+                                                                    if "workspace" in e["url"]])
+    monkeypatch.setattr(tab, "replacement_url", lambda seen=None: seen or "workspace://home")
+    return w
+
+
+def tab_look(w, now, **kw) -> dict:
+    """One minute look, the keeper passing: the row's real answer read from the fake broker, then the real check."""
+    w.jobs = {"workflowy-tab": {"answer": oc_engine.answer(watchdog("workflowy-tab"))}}
+    return watch(w, now, **kw)
+
+
+def tab_memory() -> dict:
+    return oc_engine.recall()["jobs"]["workflowy-tab"]
+
+
+def test_the_rows_answer_reads_the_broker_and_only_the_seam_says_which_page_is_a_workspace(tabs):
+    tabs.broker = roster(*PAGES, "workspace://doc")
+    heard = oc_engine.answer(watchdog("workflowy-tab"))
+    assert heard["ok"] is True and heard["workspace"] == [{"url": "workspace://doc", "seconds_since_seen": 2.5,
+                                                           "connection_id": "chrome"}]
+    assert heard["said"].startswith("a workspace tab is registered: workspace://doc (seen 2.5 s ago); other pages: ")
+    tabs.broker = roster(*PAGES)                             # titled like Workflowy: a title never makes a workspace
+    heard = oc_engine.answer(watchdog("workflowy-tab"))
+    assert heard["workspace"] == [] and "no workspace tab: the broker lists 3 pages, none of them a workspace" in heard[
+        "said"]
+    tabs.broker = roster()
+    assert "lists no Workflowy page at all" in oc_engine.answer(watchdog("workflowy-tab"))["said"]
+    for broken in (OSError("the fake daemon is gone"), {"success": False}):
+        tabs.broker = broken
+        heard = oc_engine.answer(watchdog("workflowy-tab"))
+        assert heard["ok"] is False and "workspace" not in heard and "failed" in heard["said"]
+    assert tabs.launches == []                               # reading never opens anything
+
+
+@pytest.mark.parametrize("pages", [[], PAGES], ids=["no endpoints", "only stray pages"])
+def test_no_workspace_tab_opens_one_replacement_never_a_second_and_rings_once_after_fifteen_minutes(world, tabs,
+                                                                                                    pages):
+    tabs.broker = roster(*pages)
+    assert tab_look(world, T)["jobs"]["workflowy-tab"] == "watching"
+    assert tabs.launches == [("Default", "workspace://home")] and tab_memory()["tab_launch"]["launched"] is True
+    for minute in range(1, 15):
+        assert tab_look(world, T + minute * M)["jobs_told"] == []
+    assert len(tabs.launches) == 1 and world.sent == []
+    result = tab_look(world, T + 15 * M)
+    assert result["jobs_told"] == [("workflowy-tab", "alarm")] and len(tabs.launches) == 1
+    [(target, message, delivery)] = world.sent
+    assert target == PRIMARY and delivery == "steer" and message.startswith(
+        "Engine check writes: BACKGROUND JOB DOWN: workflowy-tab (Dan's Workflowy workspace tab")
+    for words in ("no workspace tab: the broker lists", "one replacement tab launched at 08:00 UTC in Chrome profile "
+                  "Default (Personal) at workspace://home", "no second one while this lasts"):
+        assert words in message
+    assert "p@x.net" not in message and inbox_items() == {}
+    for minute in (16, 30, 90):
+        tab_look(world, T + minute * M)
+    assert len(tabs.launches) == 1 and len(world.sent) == 1
+
+
+def test_a_dropped_workspace_tab_is_replaced_at_its_route_recovers_once_and_a_later_absence_gets_its_own(world, tabs):
+    tabs.broker = roster(*PAGES, "workspace://doc-a1b2c3d4e5f6")
+    assert tab_look(world, T)["jobs"]["workflowy-tab"] == "ok" and tabs.launches == []
+    tabs.broker = roster(*PAGES)                             # the tab crashed: its page left the broker
+    tab_look(world, T + M)
+    assert tabs.launches == [("Default", "workspace://doc-a1b2c3d4e5f6")]
+    for minute in range(2, 16):
+        tab_look(world, T + minute * M)
+    assert tab_look(world, T + 16 * M)["jobs_told"] == [("workflowy-tab", "alarm")]
+    tabs.broker = roster(*PAGES, "workspace://doc-a1b2c3d4e5f6")   # the replacement registers
+    for minute in range(17, 31):
+        assert tab_look(world, T + minute * M)["jobs_told"] == []
+    result = tab_look(world, T + 31 * M)
+    assert result["jobs_told"] == [("workflowy-tab", "recovery")] and len(world.sent) == 2
+    assert world.sent[1][1].startswith("Engine check writes: BACKGROUND JOB BACK: workflowy-tab")
+    assert tab_memory()["tab_launch"] is None and len(tabs.launches) == 1
+    tabs.broker = roster(*PAGES)                             # a later crash is a new episode: one replacement again
+    tab_look(world, T + 40 * M)
+    assert len(tabs.launches) == 2
+
+
+def test_a_workspace_tab_back_by_the_recheck_wins_and_spends_nothing(world, tabs):
+    tabs.broker = lambda read: roster(*PAGES) if read <= 2 else roster(*PAGES, "workspace://doc")
+    tab_look(world, T)                                       # read 1 the answer, 2 the recheck, 3 after the profile
+    assert tabs.launches == [] and "a workspace tab came back at 08:00 UTC" in tab_memory()["reason"]
+    assert tab_memory()["tab_launch"]["launched"] is False
+    tabs.broker, tabs.reads = roster(*PAGES), 0
+    tab_look(world, T + M)                                   # gone again in the same episode: still its one launch
+    assert len(tabs.launches) == 1
+
+
+def test_a_launcher_failure_is_said_never_relaunched_and_carried_by_the_alarm(world, tabs):
+    tabs.fail = "one Chrome launch attempted in Default; dispatcher failed, outcome unknown; no retry"
+    for minute in range(15):
+        tab_look(world, T + minute * M)
+    assert len(tabs.launches) == 1 and world.sent == []
+    tab_look(world, T + 15 * M)
+    assert ("the one replacement launch at 08:00 UTC in Chrome profile Default (Personal) failed (one Chrome launch "
+            "attempted in Default; dispatcher failed, outcome unknown; no retry)") in world.sent[0][1]
+    assert len(tabs.launches) == 1
+
+
+def test_a_profile_or_broker_failure_before_any_launch_is_said_and_tried_again_at_the_next_look(world, tabs,
+                                                                                               monkeypatch):
+    import oc_workflowy_tab as tab
+
+    def ambiguous(roots):
+        raise ValueError("expected one enabled non-work NEXUS profile, found 2: Default, Profile 2")
+    real = tab.resolve_profile
+    monkeypatch.setattr(tab, "resolve_profile", ambiguous)
+    tab_look(world, T)
+    assert tabs.launches == [] and ("no replacement could be opened at 08:00 UTC (ValueError: expected one enabled "
+                                    "non-work NEXUS profile, found 2") in tab_memory()["reason"]
+    tabs.broker = lambda read: roster() if read == 1 else OSError("the recheck is lost")
+    tabs.reads = 0
+    monkeypatch.setattr(tab, "resolve_profile", real)
+    tab_look(world, T + M)
+    assert tabs.launches == [] and "(OSError: the recheck is lost)" in tab_memory()["reason"]
+    tabs.broker = roster()
+    tab_look(world, T + 2 * M)
+    assert tabs.launches == [("Default", "workspace://home")]
+
+
+def test_an_unreadable_broker_is_a_failure_never_health_and_never_a_launch(world, tabs):
+    tabs.broker = OSError("the fake daemon is gone")
+    for minute in range(16):
+        result = tab_look(world, T + minute * M)
+    assert result["jobs_told"] == [("workflowy-tab", "alarm")] and tabs.launches == []
+    assert "its real answer failed (OSError)" in world.sent[0][1]
+
+
+def test_a_dry_run_and_a_tripwire_halt_open_nothing(world, tabs):
+    tabs.broker = roster(*PAGES)
+    result = tab_look(world, T, dry_run=True)
+    assert tabs.launches == [] and "a look that is not a dry run opens one replacement tab at workspace://home" in \
+        result["memory"]["jobs"]["workflowy-tab"]["reason"]
+    world.halt.write_text(json.dumps({"state": "halted", "incident": "20270115T080000Z",
+                                      "since": "2027-01-15T08:00:00Z"}), encoding="utf-8")
+    assert tab_look(world, T + M)["jobs"]["workflowy-tab"] == "halted" and tabs.launches == []
 
 
 def test_watchdog_thresholds_are_the_managers_recorded_package():

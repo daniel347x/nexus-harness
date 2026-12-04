@@ -127,7 +127,7 @@ def recovery(monkeypatch, tmp_path):
     profile(tmp_path)
     launches = []
     monkeypatch.setattr(tab, "chrome_roots", lambda: [tmp_path])
-    monkeypatch.setattr(tab, "open_tab", launches.append)
+    monkeypatch.setattr(tab, "open_tab", lambda p, url=tab.WORKFLOWY_URL: launches.append((p.directory, url)))
     return launches
 
 
@@ -217,6 +217,126 @@ def test_launch_pins_executable_user_data_and_profile_with_one_url(monkeypatch):
     assert '"--user-data-dir=C:\\Users\\test user\\AppData\\Local\\Google\\Chrome\\User Data"' in command
     assert command.count(tab.WORKFLOWY_URL) == command.count("--new-tab") == 1
     assert "--new-window" not in command and kwargs["check"] is True and kwargs["timeout"] == 30
+
+
+# ---------------------------------------------------------------------------------------------- the workspace seam
+# The seam's content is PROVISIONAL (the working #/ route form of [ap:HBVQ8P]'s amendment), not the View pane program's
+# canonical definition ([ap:CFTJBQ]): when that lands, these seam cases are replaced with it. The attempt's cases below
+# hold for any definition.
+
+STRAYS = ["https://workflowy.com/", "https://blog.workflowy.com/", "https://workflowy.com/",
+          "https://status.workflowy.com/", "https://status.workflowy.com/"]     # the broker's roster on 2026-12-04
+WORKSPACE = "https://workflowy.com/#/a1b2c3d4e5f6"
+
+
+def roster(*urls, connection="chrome-personal"):
+    """A broker status as system.broker.status answers it: one endpoint per URL, all on one open browser connection."""
+    return {"success": True,
+            "browser_connections": [{"connection_id": connection, "ws_open": True, "endpoint_count": len(urls)}],
+            "endpoints": [{"endpoint_id": f"tab-{i}", "alias": None, "title": "WorkFlowy - Organize your brain.",
+                           "url": url, "connection_id": connection, "seconds_since_seen": 3.9, "is_default": False}
+                          for i, url in enumerate(urls)]}
+
+
+@pytest.mark.parametrize("url, counts", [
+    (WORKSPACE, True), ("https://workflowy.com/#/", True), ("HTTPS://WorkFlowy.com/#/a1b2c3d4e5f6", True),
+    ("https://workflowy.com/", False), ("https://workflowy.com", False), ("https://workflowy.com/#", False),
+    ("https://workflowy.com/#a1b2c3d4e5f6", False), ("http://workflowy.com/#/a1b2c3d4e5f6", False),
+    ("https://blog.workflowy.com/", False), ("https://status.workflowy.com/#/a1b2c3d4e5f6", False),
+    ("https://workflowy.com.example.net/#/x", False), ("https://example.net/#/workflowy.com", False),
+    ("https://[broken/#/x", False), (None, False), ("", False), (42, False)])
+def test_the_provisional_seam_counts_only_an_https_workflowy_document_route(url, counts):
+    assert tab.is_workspace_url(url) is counts
+
+
+def test_the_provisional_seam_finds_no_workspace_among_the_live_stray_pages_and_finds_one_beside_them():
+    assert tab.workspace_endpoints(roster(*STRAYS)) == [] and tab.workspace_endpoints(roster()) == []
+    assert [e["url"] for e in tab.workspace_endpoints(roster(*STRAYS, WORKSPACE))] == [WORKSPACE]
+    assert tab.workspace_endpoints({"endpoints": ["not an endpoint", {"url": None}, {}]}) == []
+
+
+@pytest.mark.parametrize("seen, opened", [
+    (None, "home"), ("https://workflowy.com/", "home"), ("https://blog.workflowy.com/#/x", "home"),
+    (WORKSPACE, WORKSPACE), ("https://someone@workflowy.com:443/a/path?q=1#/a1b2c3d4e5f6", WORKSPACE),
+    ("https://workflowy.com/#/a b", "home"), ("https://workflowy.com/#/a b", "home"),
+    ("https://workflowy.com/#/a\tb", "https://workflowy.com/#/ab")])      # the URL parser itself drops a tab
+def test_a_replacement_reopens_the_last_workspace_route_rebuilt_else_the_document_home(seen, opened):
+    url = tab.replacement_url(seen)
+    assert url == (tab.WORKSPACE_HOME if opened == "home" else opened) and tab.is_workspace_url(url)
+
+
+# ---------------------------------------------------------------------------------------------- the engine's attempt
+
+@pytest.fixture
+def attempt(monkeypatch, tmp_path):
+    """replace_tab on the invented profile; each open_tab call is recorded with its URL, and none launches."""
+    profile(tmp_path)
+    launches = []
+    monkeypatch.setattr(tab, "chrome_roots", lambda: [tmp_path])
+    monkeypatch.setattr(tab, "open_tab", lambda p, url=tab.WORKFLOWY_URL: launches.append((p.directory, url)))
+    return launches
+
+
+def replace(broker, url=WORKSPACE):
+    return asyncio.run(tab.replace_tab(broker, present=tab.workspace_endpoints, url=url))
+
+
+@pytest.mark.parametrize("pages", [[], STRAYS], ids=["no endpoints", "only stray pages"])
+def test_no_workspace_tab_gets_exactly_one_launch_at_the_route_and_no_registration_wait(attempt, pages):
+    broker = Broker(roster(*pages), roster(*pages))
+    done = replace(broker)
+    assert done["outcome"] == "opened" and attempt == [("Default", WORKSPACE)]
+    assert done["profile"].directory == "Default" and done["connections"] == {"chrome-personal"}
+    assert len(broker.calls) == 2                         # the read and the recheck; registration is the next look's
+
+
+def test_a_registered_workspace_tab_opens_nothing_and_reads_no_profile(monkeypatch):
+    monkeypatch.setattr(tab, "chrome_roots", lambda: pytest.fail("must not inspect profiles"))
+    monkeypatch.setattr(tab, "open_tab", lambda *a, **k: pytest.fail("must not launch"))
+    assert replace(Broker(roster(*STRAYS, WORKSPACE))) == {"outcome": "present"}
+
+
+def test_a_workspace_tab_back_by_the_recheck_wins(attempt):
+    done = replace(Broker(roster(*STRAYS), roster(*STRAYS, WORKSPACE)))
+    assert done["outcome"] == "returned" and done["profile"].directory == "Default" and attempt == []
+
+
+@pytest.mark.parametrize("reply", [{"success": False}, {"success": True, "endpoints": []}, OSError("offline")])
+def test_an_unreadable_broker_never_launches(attempt, reply):
+    with pytest.raises((ValueError, OSError)):
+        replace(Broker(reply))
+    with pytest.raises((ValueError, OSError)):
+        replace(Broker(roster(*STRAYS), reply))                # the recheck unreadable: nothing opened either
+    assert attempt == []
+
+
+def test_a_failed_launch_is_its_one_attempt_spent_and_keeps_the_launchers_words(attempt, monkeypatch):
+    calls = []
+
+    def fails(p, url=tab.WORKFLOWY_URL):
+        calls.append(url)
+        raise RuntimeError(f"one Chrome launch attempted in {p.directory}; dispatcher failed, outcome unknown; no retry")
+    monkeypatch.setattr(tab, "open_tab", fails)
+    with pytest.raises(tab.LaunchFailed, match="^one Chrome launch attempted in Default; dispatcher failed") as raised:
+        replace(Broker(roster(*STRAYS), roster(*STRAYS)))
+    assert calls == [WORKSPACE] and raised.value.profile.directory == "Default"
+    assert isinstance(raised.value, RuntimeError)          # recover's caller and main see what they saw before
+
+
+def test_the_managers_recover_is_unchanged_any_endpoint_counts_and_it_opens_the_plain_home_page(recovery):
+    assert "already connected; opened nothing" in asyncio.run(tab.recover(Broker(roster(*STRAYS))))
+    result = asyncio.run(tab.recover(Broker(roster(), roster(), status(endpoints=True))))
+    assert "broker endpoint registered" in result and recovery == [("Default", tab.WORKFLOWY_URL)]
+
+
+def test_launch_opens_the_requested_route_as_its_one_url(monkeypatch):
+    calls = []
+    monkeypatch.setattr(Path, "is_file", lambda p: str(p) == "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe")
+    monkeypatch.setattr(tab.subprocess, "run", lambda argv, **kwargs: calls.append(argv))
+    tab.open_tab(tab.Profile(Path("/mnt/c/Users/u/AppData/Local/Google/Chrome/User Data"), "Default", "P", "p@x"),
+                 WORKSPACE)
+    command = base64.b64decode(calls[0][-1]).decode("utf-16-le")
+    assert command.count(WORKSPACE) == command.count("--new-tab") == command.count("https://") == 1
 
 
 def test_main_success_prints_one_line(monkeypatch, capsys):

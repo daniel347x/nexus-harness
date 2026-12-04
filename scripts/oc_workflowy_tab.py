@@ -4,6 +4,11 @@
 Read Chrome's profile records, never modify them. Open one plain Workflowy tab
 in the unique enabled NEXUS, non-work profile only while the broker has no tabs.
 --check does the same discovery without launching Chrome. No daemon restart.
+
+The engine check (oc_engine) makes the same one attempt (replace_tab) when Dan's
+workspace tab is gone. What counts as that tab, and the route a replacement opens,
+is the workspace seam below: provisional until the View pane program's canonical
+definition replaces it.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
 
 from oc_common import WorkflowyHTTP
 
@@ -129,7 +135,8 @@ def windows_path(path: Path) -> str:
     return match[1].upper() + ":\\" + match[2].replace("/", "\\")
 
 
-def open_tab(profile: Profile) -> None:
+def open_tab(profile: Profile, url: str = WORKFLOWY_URL) -> None:
+    """One explicit-profile Chrome launch of one new tab at ``url``; never retried, never a URL handed to Windows."""
     local_app = profile.root.parent.parent
     if os.name == "nt":
         choices = [Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe",
@@ -141,7 +148,7 @@ def open_tab(profile: Profile) -> None:
     if chrome is None:
         raise ValueError("Chrome executable not found")
     args = [f"--user-data-dir={windows_path(profile.root)}", f"--profile-directory={profile.directory}",
-            "--new-tab", WORKFLOWY_URL]
+            "--new-tab", url]
     # Start the explicit executable, never a URL or the default browser. ArgumentList is
     # one Windows-quoted string because PowerShell otherwise joins away argument boundaries.
     quote = lambda text: "'" + text.replace("'", "''") + "'"
@@ -169,27 +176,101 @@ def has_tabs(status: dict) -> bool:
     return bool(status["endpoints"] or any(c["endpoint_count"] for c in status["browser_connections"]))
 
 
+# ---------------------------------------------------------------------------------------------- the workspace seam
+# Which registered pages are Dan's Workflowy workspace tab, and the route a replacement opens: answered here and only
+# here, so aligning with the View pane program's canonical definition ([ap:CFTJBQ]) changes this seam alone.
+# PROVISIONAL, not canonical: the working form of [ap:HBVQ8P]'s amendment (Dan's ruling about 04:25 EST 12-04 on
+# [ap:CJAZVV]: proceed, align when that rule lands) is an https workflowy.com URL whose fragment is a #/ document route;
+# bare home, blog.workflowy.com and status.workflowy.com pages never count. The broker keeps the URL a page advertised
+# when it registered. No title, process or freshness test is added.
+WORKSPACE_HOME = "https://workflowy.com/#/"   # the replacement's route when no workspace route has been seen
+
+
+def is_workspace_url(url) -> bool:
+    """The provisional workspace test on one advertised URL (the seam)."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme == "https" and host == "workflowy.com" and parts.fragment.startswith("/")
+
+
+# @beacon[
+#   id=oc-workflowy-tab@workspace_endpoints,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=THE workspace seam, provisional: which broker endpoints are Dan's Workflowy workspace tab (is_workspace_url: an https workflowy.com URL with a #/ document route; bare home blog and status pages never count) and replacement_url, the route a replacement opens so that it counts. The engine check reads both here only; the View pane program's canonical definition ([ap:CFTJBQ]) replaces this seam whole.,
+# ]
+def workspace_endpoints(status: dict) -> list[dict]:
+    """The broker endpoints that are Dan's workspace tab, in roster order (the seam); every other page is a stray."""
+    return [e for e in status["endpoints"] if isinstance(e, dict) and is_workspace_url(e.get("url"))]
+
+
+def replacement_url(seen=None) -> str:
+    """The route a replacement workspace tab opens (the seam): the workspace route last seen, rebuilt from its fragment
+    so nothing else of an advertised URL reaches Chrome's command line, else WORKSPACE_HOME. Both pass is_workspace_url."""
+    if is_workspace_url(seen):
+        fragment = urlsplit(seen).fragment
+        if fragment.isprintable() and not any(ch.isspace() for ch in fragment):
+            return "https://workflowy.com/#" + fragment
+    return WORKSPACE_HOME
+
+
+class LaunchFailed(RuntimeError):
+    """open_tab's one attempt was made and failed, its outcome possibly unknown: never repeated by its caller."""
+
+    def __init__(self, message: str, profile: Profile | None = None):
+        super().__init__(message)
+        self.profile = profile
+
+
+# @beacon[
+#   id=oc-workflowy-tab@replace_tab,
+#   slice_labels=opc-basic,opc-engine,
+#   kind=ast,
+#   comment=The one bounded tab attempt recover and the engine check share: read the broker; resolve the one enabled personal NEXUS profile; read it again so a returning tab wins; then exactly one open_tab at url. present decides what counts (recover any endpoint, the engine the workspace seam). Returns present, returned or opened with the profile and the open browser connections; never waits for registration. A broker or profile failure raises before any launch; a failed launch raises LaunchFailed. Never closes or changes a tab.,
+# ]
+async def replace_tab(wf, *, present=has_tabs, url: str = WORKFLOWY_URL) -> dict:
+    """One attempt → {outcome: present | returned | opened, profile, connections (open browser connections before the
+    launch), url}. ``present(status)`` says whether a tab that counts is registered."""
+    if present(await broker_status(wf)):
+        return {"outcome": "present"}
+    profile = resolve_profile(chrome_roots())
+    # Profile reads can take a moment; do not open a tab if one came back meanwhile.
+    status = await broker_status(wf)
+    if present(status):
+        return {"outcome": "returned", "profile": profile}
+    connections = {c["connection_id"] for c in status["browser_connections"] if c.get("ws_open")}
+    try:
+        open_tab(profile, url)  # One attempt, including when its outcome is unknown or registration fails.
+    except Exception as error:
+        raise LaunchFailed(" ".join(str(error).split()), profile) from error
+    return {"outcome": "opened", "profile": profile, "connections": connections, "url": url}
+
+
 # @beacon[
 #   id=oc-workflowy-tab@recover,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Manager-only zero-endpoint recovery: resolve one enabled personal NEXUS Chrome profile; recheck the broker before one explicit-profile launch; wait up to three minutes for that browser connection to register an endpoint; never retry a launch or alter existing tabs. Check mode reads both broker and profile evidence without opening a tab.,
+#   comment=Manager-only zero-endpoint recovery through replace_tab (any endpoint counts, the plain home URL): resolve one enabled personal NEXUS Chrome profile; recheck the broker before one explicit-profile launch; wait up to three minutes for that browser connection to register an endpoint; never retry a launch or alter existing tabs. Check mode reads both broker and profile evidence without opening a tab.,
 # ]
 async def recover(wf, *, check: bool = False, wait_seconds: float = 180) -> str:
-    status = await broker_status(wf)
-    if has_tabs(status) and not check:
-        return "Workflowy tab already connected; opened nothing."
-    profile = resolve_profile(chrome_roots())
-    label = f"{profile.directory} ({profile.name}, {profile.email})"
     if check:
+        status = await broker_status(wf)
+        profile = resolve_profile(chrome_roots())
+        label = f"{profile.directory} ({profile.name}, {profile.email})"
         state = "Workflowy endpoint connected" if has_tabs(status) else "No Workflowy endpoint"
         return f"{state}; resolved Chrome {label}; check only, opened nothing."
-    # Profile reads can take a moment; do not open a tab if one came back meanwhile.
-    status = await broker_status(wf)
-    if has_tabs(status):
+    attempt = await replace_tab(wf)
+    if attempt["outcome"] == "present":
+        return "Workflowy tab already connected; opened nothing."
+    if attempt["outcome"] == "returned":
         return "Workflowy tab reconnected during profile discovery; opened nothing."
-    connection_ids = {c["connection_id"] for c in status["browser_connections"] if c.get("ws_open")}
-    open_tab(profile)  # One attempt, including when its outcome is unknown or registration fails.
+    profile, connection_ids = attempt["profile"], attempt["connections"]
+    label = f"{profile.directory} ({profile.name}, {profile.email})"
     deadline = time.monotonic() + wait_seconds
     wf.deadline = deadline
     while True:

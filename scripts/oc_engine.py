@@ -17,12 +17,14 @@
                                      frozen, and just after a start or the boot. The same look watches the background
                                      jobs (JOBS: the systemd rows of what should be running) from systemd's own record,
                                      and the parts with no systemd unit (OpenCode, the payload proxy, the Manager App,
-                                     the Claude host, the NEXUS daemon, two Windows tasks) by whether each answers, and
-                                     tells the primary, once a job's runs keep failing, a run hangs, no run has
-                                     ended well for too long, a service stays down, or the exporter's bookmark stands
-                                     still, and once when it runs well again; the Claude host's native processes
-                                     standing 20 above its busy/active sessions are a row of their own, told again
-                                     at each 20 more than the count last told. --dry-run looks and prints what it would
+                                     the Claude host, the NEXUS daemon, Dan's Workflowy workspace tab, two Windows
+                                     tasks) by whether each answers, and tells the primary, once a job's runs keep
+                                     failing, a run hangs, no run has ended well for too long, a service stays down, or
+                                     the exporter's bookmark stands still, and once when it runs well again; the Claude
+                                     host's native processes standing 20 above its busy/active sessions are a row of
+                                     their own, told again at each 20 more than the count last told. With no Workflowy
+                                     page registered it opens one replacement tab, once while that lasts (stray pages
+                                     count as a tab: Dan's accepted limitation). --dry-run looks and prints what it would
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
                                      unreadable, table, workflowy, step, recovered) composes that message as of now and
                                      routes it the same way as a dry run, sending nothing.
@@ -58,6 +60,7 @@ import sys
 import threading
 import time
 from typing import NamedTuple
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
@@ -275,12 +278,13 @@ CLAUDE_HEALTH = "claude-host-health"
 # running), less the keeper and this check, and the vendor's cloudflared-update; the daily pass among them (a start it
 # could not make fails its unit). A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export
 # timer --off` leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled. The rows with no
-# systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon, and the Windows tasks
-# that leave a file behind) are watched by the fact their row's check reads (answer); the one left out, the sign-in task
-# agent-ecosystem-start-after-reboot, runs once at sign-in, and whether it is switched on only Task Scheduler can say,
-# through Windows: the daily pass looks at it. The Claude host's answer is judged twice: CLAUDE_HEALTH, whether the
-# host answers in time (its row of ✅ A HEALTHY SYSTEM), and claude-host, its native processes against its busy/active
-# sessions (the count alarm, [ap:827QN4]).
+# systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon, Dan's Workflowy
+# workspace tab, and the Windows tasks that leave a file behind) are watched by the fact their row's check reads
+# (answer); the workspace tab's row also opens one replacement tab when none is registered (replace_workspace_tab). The
+# one left out, the sign-in task agent-ecosystem-start-after-reboot, runs once at sign-in, and whether it is switched on
+# only Task Scheduler can say, through Windows: the daily pass looks at it. The Claude host's answer is judged twice:
+# CLAUDE_HEALTH, whether the host answers in time (its row of ✅ A HEALTHY SYSTEM), and claude-host, its native
+# processes against its busy/active sessions (the count alarm, [ap:827QN4]).
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
@@ -311,6 +315,8 @@ JOBS = (
         answers="claude-host"),
     Job(CLAUDE_HEALTH, "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
     Job("nexus-daemon", "the Workflowy MCP daemon (NEXUS), port 8766 on Windows, continuous", answers="workflowy"),
+    Job("workflowy-tab", "Dan's Workflowy workspace tab, connected to the NEXUS broker from Chrome on Windows, "
+        "continuous", answers="workflowy-tab"),
     Job("oc-tripwire-e", "the E: sentinel watcher, a Windows task, its heartbeat every 5 minutes", 5 * MINUTE,
         answers="file:/mnt/c/ProgramData/oc-tripwire/state.json"),
     Job("wsl-backup-watchdog", "the backup watchdog, a Windows task, hourly at :07", HOUR,
@@ -327,7 +333,8 @@ REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a co
 CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's busy/active sessions ([ap:O1GL9M]);
 #                              while that alarm stands told, also how far above the count it last told it tells again
 CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
-WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host")
+WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
+WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB)
 PROC = Path("/proc")
 # systemd's own record of a run's end, by its catalogued message ids (sd-messages.h), never by the words it logs:
 SUCCEEDED = {False: "7ad2d189f7e94e70a38c781354912448",   # a system unit: "Deactivated successfully"
@@ -392,20 +399,52 @@ def export_positions() -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded, asked once a look and judged by two rows (claude-host-health: answered in time; claude-host: the count). Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
+#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded, asked once a look and judged by two rows (claude-host-health: answered in time; claude-host: the count); the NEXUS broker's registered pages, of which only the workspace seam (oc_workflowy_tab.workspace_endpoints) says which count as Dan's workspace tab (every registered page: Dan's accepted interim rule, so stray pages count too), with seconds_since_seen shown and no freshness rule. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts or opens anything.,
 # ]
 def answer(job: Job) -> dict:
-    """Read a real cheap answer for the three watchdog parts, including full-body latency and count facts (the Claude
+    """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
     host's, read once a look, is judged by two rows: CLAUDE_HEALTH and claude-host).
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
     only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
     Claude's denominator is the existing busy_sessions reader and host-owned predicate, not ask_live's idle owners;
-    both populations and gaps remain observations in the answer ([ap:O1GL9M]).
+    both populations and gaps remain observations in the answer ([ap:O1GL9M]). The workspace tab's row reads the
+    broker's roster (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered
+    page is Dan's workspace tab; this read opens nothing (replace_workspace_tab acts, from check).
     """
     where = job.answers
     started = time.monotonic()
     try:
+        if where == WORKSPACE_TAB:
+            import asyncio
+            import oc_workflowy_tab as tab
+
+            async def read():
+                client = tab.TabClient()
+                client.deadline = started + REAL_ANSWER_WAIT   # its handshake and the read, within the same bound
+                async with client as wf:
+                    return await tab.broker_status(wf)
+            status = asyncio.run(read())
+            found = tab.workspace_endpoints(status)
+            elapsed = time.monotonic() - started
+            strays = Counter(_page_name(e.get("url") if isinstance(e, dict) else None)
+                             for e in status["endpoints"] if not any(e is f for f in found))
+            pages = ", ".join(f"{name} ×{n}" if n > 1 else name for name, n in strays.most_common())[:240]
+            if found:
+                seen = found[0].get("seconds_since_seen")
+                said = (f"a workspace tab is registered: {found[0].get('url')}"
+                        + (f" (seen {seen:g} s ago)" if type(seen) in (int, float) else "")
+                        + (f" and {len(found) - 1} more" if len(found) > 1 else "")
+                        + (f"; other pages: {pages}" if pages else ""))
+            elif status["endpoints"]:
+                said = (f"no workspace tab: the broker lists {len(status['endpoints'])} pages, none of them a workspace "
+                        f"tab ({pages})")
+            else:
+                said = "no workspace tab: the broker lists no Workflowy page at all"
+            return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "pages": len(status["endpoints"]),
+                    "workspace": [{"url": e.get("url"), "seconds_since_seen": e.get("seconds_since_seen"),
+                                   "connection_id": e.get("connection_id")} for e in found],
+                    "said": f"{said}; the broker answered in {elapsed:.3f} s"}
         if where.startswith("file:"):
             path = Path(where[5:])
             if not path.parent.is_dir():
@@ -461,6 +500,15 @@ def answer(job: Job) -> dict:
         return {"ok": False, "said": ("it does not answer its health call" if where == "claude-host" else
                                       f"{where[5:]} cannot be read" if where.startswith("file:") else
                                       f"nothing answers at {where}") + f" ({said})"}
+
+
+def _page_name(url) -> str:
+    """A registered page in a few words for a status line: its host and path, never its fragment or query."""
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        return f"{parts.hostname}{parts.path or '/'}"[:60] if parts and parts.hostname else "a page with no URL"
+    except ValueError:
+        return "a page with an unreadable URL"
 
 
 # @beacon[
@@ -667,10 +715,12 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
     every look; a part with no unit that does not answer, or a Windows task's file older than two of its periods and a
     minute) and unreadable, each once it has lasted five minutes; else watching (a fault not yet past its limit),
     ok (its newest run passed and none has failed for fifteen minutes), off (switched off or not installed: Dan's
-    switch) or halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, and
-    the Claude host's answer, CLAUDE_HEALTH, and its count, claude-host) use FAILING_AFTER and CALM_AFTER, not the
-    older connection-only rows' five-minute rule; the count holds its episode at a look without a count, and while
-    its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the count last told (again)."""
+    switch) or halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, the
+    Claude host's answer, CLAUDE_HEALTH, and its count, claude-host, and Dan's Workflowy workspace tab) use FAILING_AFTER
+    and CALM_AFTER, not the older connection-only rows' five-minute rule; the count holds its episode at a look without
+    a count, and while its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the count last told
+    (again). With no workspace tab registered, the workspace tab's verdict also carries launch, the route check opens
+    once per episode (until the row is ok again)."""
     return {job.unit: _job_verdict(now, job, readings.get(job.unit) or {}, halt, memory.get(job.unit) or {})
             for job in JOBS}
 
@@ -688,10 +738,11 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
     switch = timer if job.every else service       # what says whether it should run: its timer, or the service itself
     carry = {"first_look_at": memory.get("first_look_at") or now, "trouble_since": None, "restarts": None,
              "bookmark": None, "bookmark_since": None}
+    launch = None    # the workspace tab row's one act, the route to open: judged here, done by check's replace_workspace_tab
 
     def said(state, reason, *, kind=None, since=None, good=None, **facts):
         return {"state": state, "kind": kind, "silent_since": since, "reason": reason, "carry": carry, "pass": None,
-                "last_pass_at": good, "facts": {k: v for k, v in facts.items() if v is not None}}
+                "last_pass_at": good, "launch": launch, "facts": {k: v for k, v in facts.items() if v is not None}}
 
     if halt:
         carry.update({k: memory.get(k) for k in carry if k != "first_look_at"})
@@ -764,6 +815,26 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                 base = carry["count_told"] = {"count": count, "at": now, "told": False}
             again = bool(base) and above and count >= base["count"] + CLAUDE_PROCESS_EXCESS
             counted = {"processes": count, "baseline": base}
+        if job.answers == WORKSPACE_TAB:
+            # One replacement per episode: from the first look with no workspace tab until the row is ok again (a
+            # workspace tab back for CALM_AFTER). A broker read that failed is no absence and opens nothing.
+            from oc_workflowy_tab import replacement_url
+            tabs, record = heard.get("workspace"), memory.get("tab_launch")
+            carry["tab_launch"] = record
+            carry["workspace_url"] = (tabs[0].get("url") if tabs else None) or memory.get("workspace_url")
+            if fresh and tabs == []:      # read in time, and no registered page is a workspace tab
+                fresh = False
+                if record and record.get("launched"):
+                    fact += f"; {tab_words(record, now)}; no second one while this lasts"
+                else:                     # this episode's one replacement is still owed (check opens it)
+                    launch = replacement_url(carry["workspace_url"])
+                    if record:
+                        fact += f"; {tab_words(record, now)}"
+            elif fresh and not isinstance(tabs, list):
+                fresh = False
+                fact += "; the broker's page list is unreadable"
+            elif record and record.get("launched"):
+                fact += f"; {tab_words(record, now)}"
         if fresh:
             good = now
             if watchdog and carry["probe_bad_at"] is not None:
@@ -773,6 +844,8 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                 good = carry["probe_good_since"]
             if count_row:
                 carry["count_told"] = None   # an ok look ends its episode (advance tells the one recovery)
+            if job.answers == WORKSPACE_TAB:
+                carry["tab_launch"] = None    # the episode is over: a later absence may open one replacement again
             return said(OK, fact, good=good)
         if watchdog:
             carry.update(probe_bad_at=now, probe_good_since=None)
@@ -1018,6 +1091,62 @@ def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | Non
     return text
 
 
+def tab_words(record: dict, now: float) -> str:
+    """The workspace tab row's replacement attempt in words, for its line, its alarm and engine status."""
+    at, outcome = _when(record.get("at"), now), record.get("outcome")
+    where = f" in Chrome profile {record['profile']}" if record.get("profile") else ""
+    if outcome == "opened":
+        return f"one replacement tab launched at {at}{where} at {record.get('url')}"
+    if outcome == "failed":
+        return f"the one replacement launch at {at}{where} failed ({record.get('detail')})"
+    if outcome == "returned":
+        return f"a workspace tab came back at {at}, before a replacement was opened"
+    return f"no replacement could be opened at {at} ({record.get('detail')}); the next look tries again"
+
+
+# @beacon[
+#   id=oc-engine@replace_workspace_tab,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The minute check's one act on Dan's desktop: when the workspace tab row's verdict asks (no workspace tab in a broker read made in time, none launched this episode, no halt), one oc_workflowy_tab.replace_tab under the workspace seam: read the broker so a returning tab wins, resolve the one enabled personal NEXUS profile, read again, then one open_tab at the replacement route; no wait for registration (the next look sees it). Its outcome rides the row's memory and words: opened or failed spends the episode's one launch until the row is ok again; a broker or profile failure before any launch is said and tried again at the next look. A dry run opens nothing. Never closes or changes a tab.,
+# ]
+def replace_workspace_tab(now: float, verdict: dict, *, dry_run: bool = False) -> dict:
+    """The workspace tab row's verdict after its one act (judged in _job_verdict, done here) → that verdict with the
+    attempt in its memory (carry: tab_launch), its reason and its alarm words. A dry run says what a look would open."""
+    url = verdict["launch"]
+    if dry_run:
+        return {**verdict, "reason": f"{verdict['reason']}; a look that is not a dry run opens one replacement tab at "
+                                     f"{url}"}
+    import asyncio
+    import oc_workflowy_tab as tab
+
+    async def attempt():
+        client = tab.TabClient()
+        client.deadline = time.monotonic() + REAL_ANSWER_WAIT   # its handshake and both reads (open_tab bounds itself)
+        async with client as wf:
+            return await tab.replace_tab(wf, present=tab.workspace_endpoints, url=url)
+
+    def named(profile) -> str | None:
+        return f"{profile.directory} ({profile.name})" if profile else None
+
+    record = {"at": now, "url": url, "launched": False}
+    try:
+        done = asyncio.run(attempt())
+        opened = done["outcome"] == "opened"
+        record.update(outcome="opened" if opened else "returned", launched=opened, profile=named(done.get("profile")))
+    except tab.LaunchFailed as error:      # open_tab was reached: its one attempt is spent, whatever became of it
+        record.update(outcome="failed", launched=True, detail=str(error)[:240], profile=named(error.profile))
+    except Exception as error:  # noqa: BLE001 — the broker or the profile, before any launch: said, tried again
+        # Only this code's own words and local file errors are quoted; a transport's remote body never is.
+        quoted = isinstance(error, (ValueError, OSError))
+        record.update(outcome="not opened", detail=(type(error).__name__ + (
+            f": {' '.join(str(error).split())}" if quoted else ""))[:240])
+    words = tab_words(record, now)
+    facts = verdict.get("facts") or {}
+    return {**verdict, "carry": {**verdict["carry"], "tab_launch": record}, "reason": f"{verdict['reason']}; {words}",
+            "facts": {**facts, "answer": f"{facts['answer']}; {words}" if facts.get("answer") else words}}
+
+
 def _family(kind: str) -> str:
     """The outage a kind belongs to: every silence of the keeper is one (hung, then stopped, is still one), its table
     another, Workflowy a third, a step that keeps raising a fourth (whichever steps raise)."""
@@ -1126,7 +1255,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies and the Claude host's one answer use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery, the host's answer judged as two rows (claude-host-health: answered in time; claude-host: native processes against busy/active, told again at CLAUDE_PROCESS_EXCESS above the count last told while its alarm stands). Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies, the Claude host's one answer and the broker's Workflowy pages use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery, the host's answer judged as two rows (claude-host-health: answered in time; claude-host: native processes against busy/active, told again at CLAUDE_PROCESS_EXCESS above the count last told while its alarm stands). When the workspace tab row's verdict asks, replace_workspace_tab opens one replacement tab before the jobs are told (once per episode). Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -1156,6 +1285,9 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
         # can delay or stop it.
         known = memory.get("jobs") or {}
         jobs = judge_jobs(now, world["jobs"] if "jobs" in world else job_readings(known), halt, known)
+        for unit, row in list(jobs.items()):
+            if row.get("launch"):        # the workspace tab row: none registered, this episode's one replacement owed
+                jobs[unit] = replace_workspace_tab(now, row, dry_run=dry_run)
         new["jobs"], told, jobs_sent = _tell_jobs(now, jobs, known, dry_run=dry_run, patience=patience)
         if not dry_run:
             remember(new)
