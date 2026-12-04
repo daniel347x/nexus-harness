@@ -206,7 +206,7 @@ def test_status_shows_the_last_capture_and_a_stopped_one(archive_env, monkeypatc
     assert h.status(settings())['capture_state'] == 'stale'
 
 
-def test_a_capture_under_the_sweeps_lock_skips_with_exit_0_and_the_sweep_completes(archive_env, monkeypatch, capsys):
+def test_capture_finishes_while_a_sweeps_archive_is_still_blocked(archive_env, monkeypatch, capsys):
     e = archive_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     sweep_sources = FakeSources(e.tmp / 'projects', e.sources.infos, e.sources.messages, e.sources.records)
@@ -226,19 +226,19 @@ def test_a_capture_under_the_sweeps_lock_skips_with_exit_0_and_the_sweep_complet
     try:
         assert entered.wait(20)
         code, summary = capture(e, monkeypatch, capsys)
-        assert code == 0 and summary['state'] == 'skipped' and summary['expected'] is True
-        assert re.search(r'the sweep \(pid \d+, since \S+\) holds the History lock', summary['reason'])
-        assert 'last_capture_at' not in meta(e.con)   # a skip writes nothing
+        assert code == 0 and summary['state'] == 'ok' and summary['archived'] == 2
+        assert 'last_capture_at' in meta(e.con) and 'last_sweep_at' not in meta(e.con)
+        assert thread.is_alive() and not release.is_set()  # capture did not wait for maintenance
     finally:
         release.set()
         thread.join(20)
-    assert 'error' not in outcome and outcome['result']['archived'] == 2 and outcome['result']['failed'] == 0
+    assert 'error' not in outcome and outcome['result']['unchanged'] == 2 and outcome['result']['failed'] == 0
     assert 'last_sweep_at' in meta(e.con)
     code, summary = capture(e, monkeypatch, capsys)   # released: the next run captures
     assert code == 0 and summary['state'] == 'ok' and summary['unchanged'] == 2
 
 
-def test_a_sweep_waits_out_a_running_capture_and_one_that_outwaits_it_is_run_again(archive_env, monkeypatch, capsys):
+def test_sweep_runs_beside_capture_but_still_honors_a_legacy_run_lock(archive_env, monkeypatch, capsys):
     e = archive_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     capture_sources = FakeSources(e.tmp / 'projects', e.sources.infos, e.sources.messages, e.sources.records)
@@ -250,14 +250,14 @@ def test_a_sweep_waits_out_a_running_capture_and_one_that_outwaits_it_is_run_aga
     thread.start()
     try:
         assert entered.wait(20)
-        threading.Timer(1.5, release.set).start()
-        result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry)   # waits for the capture's lock
+        result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry)
+        assert thread.is_alive() and not release.is_set()
     finally:
         release.set()
         thread.join(20)
     assert outcome['code'] == 0 and result['failed'] == 0 and 'last_sweep_at' in meta(e.con)
     printed = capsys.readouterr()
-    assert 'history sweep: waiting for the capture (pid' in printed.err
+    assert 'history sweep: waiting' not in printed.err
     assert json.loads(printed.out.removeprefix('history capture '))['state'] == 'ok'
     # A sweep that outwaits its limit exits 1, writes no last_sweep_at and is run again at the App's next check.
     e.con.execute("DELETE FROM meta WHERE key='last_sweep_at'")
@@ -273,7 +273,7 @@ def test_a_sweep_waits_out_a_running_capture_and_one_that_outwaits_it_is_run_aga
 
 
 @pytest.mark.parametrize('via', ['prune', 'sweep'])
-def test_no_capture_lands_between_a_trims_verification_and_its_deletion(trim_env, monkeypatch, capsys, via):
+def test_capture_runs_at_a_trim_deletion_without_changing_the_trimmed_copy(trim_env, monkeypatch, capsys, via):
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     seen = []
@@ -290,7 +290,8 @@ def test_no_capture_lands_between_a_trims_verification_and_its_deletion(trim_env
                          workflowy_factory=lambda: e.wf, host=e.host, pins=e.pins)['trim']
     assert result['deleted'] == [OC] and not result['failures']
     (code, summary), = seen
-    assert code == 0 and summary['state'] == 'skipped' and f'the {via} (pid {os.getpid()}' in summary['reason']
+    assert code == 0 and summary['state'] == 'ok'
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is not None
     assert capture(e, monkeypatch, capsys)[1]['state'] == 'ok'   # released after the run
 
 

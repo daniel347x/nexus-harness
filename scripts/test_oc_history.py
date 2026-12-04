@@ -123,7 +123,7 @@ def isolated_settings(tmp_path, monkeypatch):
     # The trim's keep directory reads the live Managers, standing agents and doorbells: never from a test.
     monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
     # Nor the live relay series' state files (their legs are kept inside programs not sealed).
-    monkeypatch.setattr(h, 'relay_named', lambda: set())
+    monkeypatch.setattr(h, 'relay_named', lambda cache=None: set())
 
 
 def record(kind, content=None, **extra):
@@ -2856,7 +2856,7 @@ def active_program(e, monkeypatch, woke=False, program_star=False):
     e.pins.set('session:claude:' + ids['starred'])
     if program_star:
         e.pins.set('program:ACTIVE')
-    monkeypatch.setattr(h, 'relay_named', lambda: {ids['relay']})
+    monkeypatch.setattr(h, 'relay_named', lambda cache=None: {ids['relay']})
     quick = f'  state: halted\n  active_socket: "[ap:LEG2]"\n  worker_sessions: ["{ids["worker"]}"]\n  support: []'
     e.wf.notes.update({'ACTIVE': ('[ap:ACTIVE] ⚡ QUICK PROGRAM · Holiday fixture', active_root(ids['conductor'], quick_state=quick)),
                        'LEG1': '## Task\nleg 1\n\n## Result\ndone', 'LEG2': '## Task\nleg 2\n\n## Result\ndone',
@@ -2959,7 +2959,7 @@ def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkey
         e.wf.notes['ACTIVE'] = (name, note.replace('  seal: null', '  seal: "[ap:SEAL02]"'))
         e.wf.notes['SEAL02'] = '```yaml\nprogram_seal:\n  state: sealed\n```'
     elif fault == 'relay':
-        monkeypatch.setattr(h, 'relay_named', lambda: (_ for _ in ()).throw(PermissionError('relay state')))
+        monkeypatch.setattr(h, 'relay_named', lambda cache=None: (_ for _ in ()).throw(PermissionError('relay state')))
     elif fault == 'keeps':
         e.keeps['error'] = 'fixture: directory unreadable'
     else:

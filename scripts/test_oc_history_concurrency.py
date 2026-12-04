@@ -1,0 +1,331 @@
+"""Synthetic History interleavings; no live sources, relay files, or stores."""
+import copy
+from dataclasses import replace
+import fcntl
+import json
+import os
+from pathlib import Path
+import tarfile
+import threading
+
+import pytest
+
+import oc_history as h
+from test_oc_history import (CC, MS, OC, SID, UUID, FakeSources, FakeTelemetry, append_turn,
+                             archive_env, body, data_rows, export_lines, fake_oc_delete,
+                             isolated_settings, oc_info, trim_env)
+from test_oc_history_capture import capture
+
+REAL_RELAY_NAMED = h.relay_named
+
+
+def settings():
+    return h.oc_history_settings.load()
+
+
+def maintenance_thread(e, *, sweep=False):
+    """Each real concurrent SQLite user owns its connection."""
+    outcome = {}
+
+    def run():
+        con = h.open_archive(settings().archive_path)
+        try:
+            kwargs = dict(sources=e.sources, workflowy_factory=lambda: e.wf, host=e.host, pins=e.pins)
+            if sweep:
+                outcome['result'] = h.sweep(con, replace(settings(), trim_enabled=True),
+                                            telemetry=FakeTelemetry(), **kwargs)['trim']
+            else:
+                outcome['result'] = h.prune(con, print_report=False, **kwargs)
+        except BaseException as error:
+            outcome['error'] = error
+        finally:
+            con.close()
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+@pytest.mark.parametrize('sweep', [False, True])
+def test_capture_defers_only_the_locked_key_and_retries_after_a_changed_original(trim_env, monkeypatch, capsys, sweep):
+    e = trim_env
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    entered, release = threading.Event(), threading.Event()
+    original = h.write_originals
+    calls = fake_oc_delete(e, monkeypatch)
+
+    def paused(*args, **kw):
+        entered.set()
+        assert release.wait(20)
+        return original(*args, **kw)
+    monkeypatch.setattr(h, 'write_originals', paused)
+    thread, outcome = maintenance_thread(e, sweep=sweep)
+    try:
+        assert entered.wait(20)
+        # The action passed fresh R7, but now both sources change.
+        append_turn(e, 'opencode', 'arrived during original creation')
+        append_turn(e, 'claude', 'unrelated conversation stays current')
+        before = e.con.execute('SELECT witness FROM sessions WHERE key=?', (OC,)).fetchone()[0]
+        code, summary = capture(e, monkeypatch, capsys)
+        assert code == 0 and summary['state'] == 'ok' and summary['archived'] == 1
+        assert summary['deferred'] == 1 and summary['deferred_ids'] == [OC]
+        assert body(e.con, CC)[-1]['text'] == 'unrelated conversation stays current'
+        assert e.con.execute('SELECT witness FROM sessions WHERE key=?', (OC,)).fetchone()[0] == before
+        assert 'last_capture_at' in dict(e.con.execute('SELECT key,value FROM meta'))
+        assert thread.is_alive() and not release.is_set()
+    finally:
+        release.set()
+        thread.join(20)
+    assert not thread.is_alive() and 'error' not in outcome
+    assert calls == [] and outcome['result']['deleted'] == []
+    assert outcome['result']['skipped'] and not outcome['result']['failures']
+    code, summary = capture(e, monkeypatch, capsys)
+    assert code == 0 and summary['archived'] == 1 and summary['deferred'] == 0
+    assert body(e.con, OC)[-1]['text'] == 'arrived during original creation'
+
+
+@pytest.mark.parametrize('source_changes', [False, True])
+def test_capture_cannot_publish_between_original_and_delete_but_other_keys_can(trim_env, monkeypatch, capsys,
+                                                                             source_changes):
+    e = trim_env
+    original = h.write_originals
+    observations = []
+
+    def after_original(con, configuration, row, removed, **kw):
+        result = original(con, configuration, row, removed, **kw)
+        archived = dict(con.execute('SELECT key,witness FROM sessions WHERE key=?', (OC,)))
+        # An actual independent descriptor must see the publication lock.
+        with pytest.raises(h.HistoryBusy):
+            with h.history_session_locks(configuration, removed, 'capture probe'):
+                pytest.fail('the original/deletion window was not locked')
+        if source_changes:
+            append_turn(e, 'opencode', 'later snapshot must not be stamped over the original')
+        append_turn(e, 'claude', 'capture still makes progress')
+        other = {}
+
+        def run_capture():
+            other['result'] = capture(e, monkeypatch, capsys)
+        thread = threading.Thread(target=run_capture)
+        thread.start()
+        thread.join(20)
+        assert not thread.is_alive()
+        assert other['result'][1]['deferred_ids'] == ([OC] if source_changes else [])
+        assert dict(con.execute('SELECT key,witness FROM sessions WHERE key=?', (OC,))) == archived
+        observations.append((archived[OC], result))
+        return result
+    monkeypatch.setattr(h, 'write_originals', after_original)
+    fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert result['deleted'] == ([] if source_changes else [OC]) and not result['failures']
+    witness, originals = observations[0]
+    assert e.con.execute('SELECT witness FROM sessions WHERE key=?', (OC,)).fetchone()[0] == witness
+    with tarfile.open(originals[0]['path'], 'r:gz') as saved:
+        manifest = json.load(saved.extractfile('manifest.json'))
+    assert manifest['witnesses'][OC] == json.loads(witness)
+    assert body(e.con, CC)[-1]['text'] == 'capture still makes progress'
+    if source_changes:
+        assert result['skipped'][0]['reason'] == 'witness-changed'
+        assert capture(e, monkeypatch, capsys)[1]['archived'] == 1
+        assert body(e.con, OC)[-1]['text'] == 'later snapshot must not be stamped over the original'
+
+
+@pytest.mark.parametrize('stage', ['recheck', 'original', 'delete', 'stamp'])
+def test_publication_locks_release_after_every_failed_trim_stage(trim_env, monkeypatch, stage):
+    e = trim_env
+    fake_oc_delete(e, monkeypatch)
+
+    def broken(*args, **kw):
+        raise OSError('synthetic ' + stage + ' failure')
+    if stage == 'recheck':
+        original = h.trim_plan
+
+        def plan(*args, **kw):
+            return broken() if kw.get('recheck_key') else original(*args, **kw)
+        monkeypatch.setattr(h, 'trim_plan', plan)
+    elif stage == 'original':
+        monkeypatch.setattr(h, 'write_originals', broken)
+    elif stage == 'stamp':
+        monkeypatch.setattr(h, '_mark_pruned', broken)
+    else:
+        import oc_sessions
+        monkeypatch.setattr(oc_sessions, '_delete', broken)
+    assert e.run()['failures']
+    # Session locks deliberately do not use maintenance's thread-local re-entry.
+    with h.history_session_locks(settings(), [OC], 'probe'):
+        with pytest.raises(h.HistoryBusy):
+            with h.history_session_locks(settings(), [OC], 'second independent descriptor'):
+                pytest.fail('a second descriptor acquired the same session lock')
+    with h.history_lock(settings(), 'after failure'):
+        pass
+
+
+def test_a_new_already_captured_descendant_cannot_join_an_unlocked_removal(trim_env, monkeypatch):
+    e = trim_env
+    original = h.trim_plan
+    child = 'ses_new12345678'
+    added = False
+
+    def plan(*args, **kw):
+        nonlocal added
+        if kw.get('recheck_key') == OC and not added:
+            added = True
+            e.sources.infos.append(oc_info(child, parentID=SID, metadata={}))
+            e.sources.messages[child] = []
+            h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=FakeTelemetry())
+            h.export_archive(e.con)
+        return original(*args, **kw)
+    monkeypatch.setattr(h, 'trim_plan', plan)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert added and calls == [] and not result['deleted'] and not result['failures']
+    assert result['skipped'][0]['reason'] == 'removal closure changed since planning'
+    assert result['skipped'][0]['blocked_by'] == 'opencode:' + child
+
+
+@pytest.mark.parametrize('backend', ['claude', 'opencode'])
+def test_an_older_sweep_cannot_overwrite_a_newer_capture(archive_env, monkeypatch, backend):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    append_turn(e, backend, 'older sweep snapshot')
+    key, sid = (CC, 'cc-' + UUID) if backend == 'claude' else (OC, SID)
+    original, landed = e.telemetry.session, []
+
+    def newer_capture(current):
+        if current == sid and not landed:
+            append_turn(e, backend, 'newer capture snapshot')
+            other = h.open_archive(settings().archive_path)
+            try:
+                sources = FakeSources(e.sources.projects, copy.deepcopy(e.sources.infos),
+                                      copy.deepcopy(e.sources.messages), copy.deepcopy(e.sources.records))
+                with h.history_capture_lock(settings()):
+                    result = h.capture(other, sources=sources, telemetry=FakeTelemetry())
+                assert key in result['written']
+                landed.append(data_rows(other))
+            finally:
+                other.close()
+        return original(current)
+    e.telemetry.session = newer_capture
+    result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry)
+    assert landed and not result['written'] and result['failed'] == 0
+    assert data_rows(e.con) == landed[0]
+    assert body(e.con, key)[-1]['text'] == 'newer capture snapshot'
+
+
+def test_capture_landing_after_export_is_held_until_its_backup_is_current(trim_env, monkeypatch, capsys):
+    e = trim_env
+    append_turn(e, 'opencode', 'captured after the sweep export')
+    assert capture(e, monkeypatch, capsys)[1]['archived'] == 1
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [] and not result['deleted']
+    assert 'export-stale' in {r['reason'] for r in h._trim_rows(result['plan']).values()}
+    # The executor's existing final snapshot export heals the image for the next action.
+    assert result['exports']['exported']
+    result = e.run()
+    assert result['deleted'] == [OC] and not result['failures']
+    image = next(r for r in export_lines(h.export_path(settings(), MS)) if r.get('key') == OC)
+    assert image['turns'][-1]['text'] == 'captured after the sweep export'
+
+
+def test_a_capture_skips_only_another_capture_or_a_legacy_maintenance_run(archive_env, monkeypatch, capsys):
+    e = archive_env
+    for name, holder in [(h.HISTORY_CAPTURE_LOCK_NAME, {'verb': 'capture', 'pid': 123}),
+                         (h.HISTORY_LOCK_NAME, {'verb': 'sweep', 'pid': 456})]:
+        path = Path(settings().lock_dir) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(holder).encode(), 0)
+        try:
+            code, summary = capture(e, monkeypatch, capsys)
+            assert code == 0 and summary['state'] == 'skipped'
+            assert str(holder['pid']) in summary['reason']
+        finally:
+            os.close(fd)
+    assert capture(e, monkeypatch, capsys)[1]['state'] == 'ok'
+
+
+def test_relay_extraction_reuses_only_identical_bytes_and_observes_every_change(tmp_path, monkeypatch):
+    import oc_relay
+    folder = tmp_path / 'relay'
+    folder.mkdir()
+    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
+    one, two = folder / 'one.json', folder / 'two.json'
+    one.write_text('{"leg":"ses_11111111","notes":"cc-12345678"}')
+    two.write_text('{"leg":"ses_22222222"}')
+    extract, extractions = h._state_names, []
+
+    def observed(texts):
+        extractions.extend(texts)
+        return extract(texts)
+    monkeypatch.setattr(h, '_state_names', observed)
+    cache = {}
+    expected = {'ses_11111111', 'ses_22222222', 'cc-12345678'}
+    for _ in range(100):
+        assert REAL_RELAY_NAMED(cache) == expected
+    assert len(extractions) == 2  # not 200 expensive whole-file regex scans
+    # Replacement with equal size and mtime still invalidates by inode/ctime.
+    before = one.stat()
+    replacement = folder / 'replacement.tmp'
+    replacement.write_text('{"leg":"ses_33333333","notes":"cc-12345678"}')
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(replacement, one)
+    two.unlink()
+    assert REAL_RELAY_NAMED(cache) == {'ses_33333333', 'cc-12345678'}
+    assert two not in cache and len(extractions) == 3
+    two.write_text('{"leg":"ses_44444444"}')
+    assert REAL_RELAY_NAMED(cache) == {'ses_33333333', 'ses_44444444', 'cc-12345678'}
+    one.write_text('{"leg":"ses_55555555"}')
+
+    read_bytes = Path.read_bytes
+
+    def unreadable(path, *args, **kwargs):
+        if path == one:
+            raise PermissionError('changed relay file cannot be read')
+        return read_bytes(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_bytes', unreadable)
+    with pytest.raises(PermissionError):
+        REAL_RELAY_NAMED(cache)
+    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
+    assert REAL_RELAY_NAMED(cache) == {'ses_55555555', 'ses_44444444'}
+
+
+def test_relay_file_changed_during_read_is_rehashed_on_the_next_recheck(tmp_path, monkeypatch):
+    import oc_relay
+    folder = tmp_path / 'relay'
+    folder.mkdir()
+    path = folder / 'one.json'
+    path.write_text('ses_11111111')
+    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
+    read = Path.read_bytes
+    changed = False
+
+    def changing(current, *args, **kw):
+        nonlocal changed
+        data = read(current, *args, **kw)
+        if not changed:
+            changed = True
+            current.write_text('ses_22222222')
+        return data
+    monkeypatch.setattr(Path, 'read_bytes', changing)
+    cache = {}
+    assert REAL_RELAY_NAMED(cache) == {'ses_11111111'}
+    assert REAL_RELAY_NAMED(cache) == {'ses_22222222'} and path in cache
+
+
+def test_relay_bytes_are_not_trusted_from_an_unchanged_stat_signature(tmp_path, monkeypatch):
+    import oc_relay
+    folder = tmp_path / 'relay'
+    folder.mkdir()
+    path = folder / 'one.json'
+    path.write_text('ses_11111111')
+    monkeypatch.setattr(oc_relay, 'state_root', lambda: folder)
+    cache = {}
+    assert REAL_RELAY_NAMED(cache) == {'ses_11111111'}
+    before = path.stat()
+    path.write_text('ses_22222222')
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    stat = Path.stat
+    monkeypatch.setattr(Path, 'stat', lambda current, *a, **kw: before if current == path else stat(current, *a, **kw))
+    assert REAL_RELAY_NAMED(cache) == {'ses_22222222'}

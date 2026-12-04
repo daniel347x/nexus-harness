@@ -4,9 +4,10 @@
 Archiving sources are read-only; the explicit prune executor alone removes
 verified live copies. This module alone writes the history archive; the pane
 does not import it. A session, its body and its unit are committed together.
-One run lock outside SQLite (history_lock, a flock on the WSL disk) keeps the 15-minute
-capture apart from the sweep and from any trim; there are deliberately no other locks,
-retries or source caches.
+Maintenance and captures have separate admission locks on WSL. Per-session
+publication locks keep capture writes out of a trim's verified removal closure;
+a busy key is deferred without blocking the rest of the capture. Relay reference
+extraction is reused within a prune only while each source file stays unchanged.
 Optional trim-plan count retention belongs only to the plan writer, not to
 conversation or operation-receipt retention. Automatic trimming is Dan's trim_enabled switch; manual prune
 is the Manager's one-run act on Dan's word. The host owns forget and junk:
@@ -1133,9 +1134,10 @@ def _older_capture(new, old):
 #   id=opc-history@write_session,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one session writer: preserve the durable restored_at fact across recaptures; row/body/compact-copy facts/unit commit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
+#   comment=The one session writer: take its publication lock without waiting so trimming defers only this key; preserve restored_at and commit row/body/compact-copy facts/unit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
 # ]
-def write_session(con, row, reduced, *, ledger, unit_telemetry):
+def write_session(con, row, reduced, *, ledger, unit_telemetry, settings=None):
+    """Publish one capture atomically, or raise HistoryBusy for this key only."""
     body = compact(reduced.turns).encode('utf-8')
     compressed = zlib.compress(body, 6)
     row.update(first_at=next((t['ts'] for t in reduced.turns if t['ts'] is not None), None),
@@ -1145,55 +1147,56 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
                turns=len(reduced.turns), turn_facts_json=compact(reduced.facts), notes_json=compact(reduced.notes),
                raw_bytes=reduced.raw_bytes, witness=reduced.witness, body_sha256=hashlib.sha256(body).hexdigest(),
                body_bytes=len(compressed), archive_version=ARCHIVE_VERSION)
-    con.execute('BEGIN IMMEDIATE')
-    try:
-        old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
-        # A trimmed conversation's stored copy is the only one left: nothing
-        # replaces it, not even a transcript re-created at its old path.
-        if old and old['pruned_at'] is not None:
+    with history_session_locks(settings or oc_history_settings.load(), [row['key']], 'archive'):
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            old = con.execute('SELECT * FROM sessions WHERE key=?', (row['key'],)).fetchone()
+            # A trimmed conversation's stored copy is the only one left: nothing
+            # replaces it, not even a transcript re-created at its old path.
+            if old and old['pruned_at'] is not None:
+                con.rollback()
+                return False
+            # A concurrent transcript capture may have landed after this run's
+            # census. A record-only launch must never replace that conversation.
+            if old and _witness_kind(row['witness']) == 'claude-record' and _witness_kind(old['witness']) != 'claude-record':
+                con.rollback()
+                return False
+            # An overlapping run may have landed a newer capture (and a prune may
+            # have verified it) while this run held an older one.
+            if old and _older_capture(row['witness'], old['witness']):
+                con.rollback()
+                return False
+            # Recheck under SQLite's transaction: overlapping runs may already have landed it.
+            if old and old['witness'] == row['witness'] and old['archive_version'] == ARCHIVE_VERSION:
+                con.rollback()
+                return False
+            unit = con.execute('SELECT max(archived_at) FROM units WHERE unit_key IN (?,?)',
+                               (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
+            row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
+            row['pruned_at'] = None
+            row['restored_at'] = old['restored_at'] if old else None
+            if old and period_for(old['created_at']) != period_for(row['created_at']):
+                _remember_export_periods(con, [period_for(value, grain)
+                                             for value in (old['created_at'], row['created_at'])
+                                             for grain in ('month', 'year')])
+            _upsert(con, 'sessions', SESSION_COLUMNS, row)
+            _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
+            if reduced.compact is not None:
+                raw = compact(reduced.compact, sort_keys=True).encode('utf-8')
+                _upsert(con, 'facts', FACTS_COLUMNS, {'key': row['key'], 'version': reduced.compact.get('v', 1),
+                        'codec': 'zlib-json', 'body': zlib.compress(raw, 6), 'sha256': hashlib.sha256(raw).hexdigest()})
+            else:
+                con.execute('DELETE FROM facts WHERE key=?', (row['key'],))  # never a copy of an older capture
+            refresh_unit(con, row['unit_key'], ledger, unit_telemetry, row['archived_at'])
+            if old and old['unit_key'] != row['unit_key']:
+                previous = con.execute('SELECT telemetry_json FROM units WHERE unit_key=?', (old['unit_key'],)).fetchone()
+                refresh_unit(con, old['unit_key'], ledger, json.loads(previous[0]) if previous and previous[0] else None,
+                             row['archived_at'])
+            con.commit()
+            return True
+        except BaseException:
             con.rollback()
-            return False
-        # A concurrent transcript capture may have landed after this run's
-        # census. A record-only launch must never replace that conversation.
-        if old and _witness_kind(row['witness']) == 'claude-record' and _witness_kind(old['witness']) != 'claude-record':
-            con.rollback()
-            return False
-        # An overlapping run may have landed a newer capture (and a prune may
-        # have verified it) while this run held an older one.
-        if old and _older_capture(row['witness'], old['witness']):
-            con.rollback()
-            return False
-        # Recheck under SQLite's transaction: overlapping runs may already have landed it.
-        if old and old['witness'] == row['witness'] and old['archive_version'] == ARCHIVE_VERSION:
-            con.rollback()
-            return False
-        unit = con.execute('SELECT max(archived_at) FROM units WHERE unit_key IN (?,?)',
-                           (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
-        row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
-        row['pruned_at'] = None
-        row['restored_at'] = old['restored_at'] if old else None
-        if old and period_for(old['created_at']) != period_for(row['created_at']):
-            _remember_export_periods(con, [period_for(value, grain)
-                                     for value in (old['created_at'], row['created_at'])
-                                     for grain in ('month', 'year')])
-        _upsert(con, 'sessions', SESSION_COLUMNS, row)
-        _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
-        if reduced.compact is not None:
-            raw = compact(reduced.compact, sort_keys=True).encode('utf-8')
-            _upsert(con, 'facts', FACTS_COLUMNS, {'key': row['key'], 'version': reduced.compact.get('v', 1),
-                    'codec': 'zlib-json', 'body': zlib.compress(raw, 6), 'sha256': hashlib.sha256(raw).hexdigest()})
-        else:
-            con.execute('DELETE FROM facts WHERE key=?', (row['key'],))  # never a copy of an older capture
-        refresh_unit(con, row['unit_key'], ledger, unit_telemetry, row['archived_at'])
-        if old and old['unit_key'] != row['unit_key']:
-            previous = con.execute('SELECT telemetry_json FROM units WHERE unit_key=?', (old['unit_key'],)).fetchone()
-            refresh_unit(con, old['unit_key'], ledger, json.loads(previous[0]) if previous and previous[0] else None,
-                         row['archived_at'])
-        con.commit()
-        return True
-    except BaseException:
-        con.rollback()
-        raise
+            raise
 
 
 def cheap_match(old, *, path=None, info=None):
@@ -1237,9 +1240,11 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; source-census failures stay explicit for seal backfill. Record-only launches, older overlapping captures and anything over a trimmed row cannot replace stored conversations (write_session rechecks inside its transaction); a transcript the host has forgotten is never re-captured. Preserve each transcript's own clocks (subagents never borrow the host's); wholly clockless files take mtime. Equal witnesses read no histories/telemetry; session/body/unit changes and empty-old-unit removal commit together.,
+#   comment=Archive selected conversations through host selected LISTs and OpenCode GETs; defer a publication-locked key without waiting and continue other keys. Source-census failures stay explicit for seal backfill. Record-only launches, older captures and trimmed rows cannot replace stored conversations; forgotten transcripts are never recaptured. Preserve each source's own clocks, using mtime only when wholly clockless. Equal witnesses read no histories/telemetry; session/body/unit changes commit together.,
 # ]
-def archive(con, selection, *, sources=None, telemetry=None):
+def archive(con, selection, *, sources=None, telemetry=None, settings=None):
+    """Archive selected sources; a trim defers only the keys it is removing."""
+    settings = settings or oc_history_settings.load()
     sources = sources or Sources()
     metrics, start = sources.metrics, time.perf_counter()
     owned_telemetry = telemetry is None
@@ -1312,7 +1317,13 @@ def archive(con, selection, *, sources=None, telemetry=None):
         entry = telemetry.session(row['id'])
         row['telemetry_json'] = compact(entry) if entry is not None else None
         unit_telemetry = telemetry.program(row['program_core']) if row['program_core'] else None
-        if write_session(con, row, reduced, ledger=ledger, unit_telemetry=unit_telemetry):
+        try:
+            written = write_session(con, row, reduced, ledger=ledger, unit_telemetry=unit_telemetry, settings=settings)
+        except HistoryBusy:
+            report.setdefault('deferred', []).append(row['key'])
+            report['skipped'] += 1
+            return
+        if written:
             report['archived'] += 1
             report['written'].append(row['key'])
         else:
@@ -1593,6 +1604,7 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 
 
 HISTORY_LOCK_NAME = 'history-run.lock'   # in lock_dir, on the WSL disk: flock is unreliable on /mnt/* (drvfs)
+HISTORY_CAPTURE_LOCK_NAME = 'history-capture.lock'
 HISTORY_LOCK_WAIT_SECONDS = 900          # a sweep or prune waits out a capture (seconds; its unit stops it at 14 min)
 _history_lock_held = threading.local()   # re-entry in one thread: the sweep's own prune runs inside its lock
 
@@ -1610,19 +1622,16 @@ class HistoryBusy(RuntimeError):
 #   id=opc-history@history_lock,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History's one run lock: a flock on lock_dir/history-run.lock (refused under /mnt), taken by capture, sweep and a real prune so no capture lands between a trim's verification and its deletion or inside the sweep's export-then-trim. Re-entrant in one thread (the sweep's prune); a busy lock waits up to wait_seconds, then raises HistoryBusy naming the holder.,
+#   comment=History's WSL flock primitive: maintenance shares history-run.lock, captures have independent admission, and session publication locks protect verified removal closures. Only the maintenance lock is re-entrant, by exact path; a busy lock waits at most wait_seconds then raises HistoryBusy. Maintenance advertises the per-session protocol for legacy capture compatibility.,
 # ]
 @contextmanager
-def history_lock(settings, verb, *, wait_seconds=0):
-    """Hold History's run lock for one capture, sweep or prune; HistoryBusy when another run keeps it."""
-    if getattr(_history_lock_held, 'verbs', None):
-        _history_lock_held.verbs.append(verb)
-        try:
-            yield
-        finally:
-            _history_lock_held.verbs.pop()
+def history_lock(settings, verb, *, wait_seconds=0, lock_name=HISTORY_LOCK_NAME):
+    """Hold one WSL flock; only maintenance may re-enter its exact lock path."""
+    path = Path(settings.lock_dir) / lock_name
+    held = getattr(_history_lock_held, 'paths', set())
+    if lock_name == HISTORY_LOCK_NAME and path in held:
+        yield
         return
-    path = Path(settings.lock_dir) / HISTORY_LOCK_NAME
     if str(path.absolute()).startswith('/mnt/'):
         raise RuntimeError(f'History lock {path} is on a mounted Windows drive, where flock is unreliable: '
                            'lock_dir must be a WSL folder')
@@ -1647,18 +1656,57 @@ def history_lock(settings, verb, *, wait_seconds=0):
                     told = True
                 time.sleep(1)
         os.ftruncate(fd, 0)
-        os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(),
+        os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(), 'publication_locks': 1,
                                'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}).encode(), 0)
-        _history_lock_held.verbs = [verb]
+        _history_lock_held.paths = held
+        held.add(path)
         try:
             yield
         finally:
-            _history_lock_held.verbs = []
+            held.discard(path)
             os.ftruncate(fd, 0)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
+
+@contextmanager
+def history_capture_lock(settings):
+    """Separate capture admission; honor an already-running legacy whole-run lock."""
+    with history_lock(settings, 'capture', lock_name=HISTORY_CAPTURE_LOCK_NAME):
+        path = Path(settings.lock_dir) / HISTORY_LOCK_NAME
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    holder = json.loads(os.pread(fd, 4096, 0) or b'{}')
+                except ValueError:
+                    holder = {}
+                if not isinstance(holder, dict) or holder.get('publication_locks') != 1:
+                    raise HistoryBusy(holder if isinstance(holder, dict) else {}) from None
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        yield
+
+
+# @beacon[
+#   id=opc-history@history_session_locks,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Per-session WSL publication locks: writers try one key without waiting; pruning locks its whole planned removal closure before fresh verification through original/deletion/stamping. Busy unrelated keys never block a capture pass. Deterministic key order and ExitStack release partial acquisitions and every exceptional exit; lock files are stable and never unlinked under a waiter.,
+# ]
+@contextmanager
+def history_session_locks(settings, keys, verb, *, wait_seconds=0):
+    """Exclude publication only for these permanent keys, never for a whole sweep."""
+    with ExitStack() as stack:
+        for key in sorted(set(keys)):
+            name = 'history-sessions/' + hashlib.sha256(key.encode('utf-8')).hexdigest() + '.lock'
+            stack.enter_context(history_lock(settings, verb, wait_seconds=wait_seconds, lock_name=name))
+        yield
 
 def tripwire_halt() -> str | None:
     """The sentinel tripwire's halt reason while one stands (oc_tripwire.halt_in_force), else None; never raises."""
@@ -1673,14 +1721,14 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep under History's run lock (waits out a capture, else HistoryBusy): archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled and no sentinel-tripwire halt stands (the CLI skips the whole sweep during a halt); hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
+#   comment=Daily child-process sweep under the maintenance lock, independent of capture admission: archive idle sessions and publish snapshot backups, then use the one executor in automatic mode only when trim_enabled and no tripwire halt stands. Per-session publication locks protect trim actions without starving capture; hand-restored conversations stay live. Persist last_sweep counts and duration.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
-    """Archive/publish, then optionally trim automatically, keeping hand-restored conversations."""
+    """Archive/publish, then trim automatically; captures run beside maintenance."""
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     with history_lock(settings, 'sweep', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
         start = time.perf_counter()
-        result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
+        result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry, settings=settings)
         finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
         halted = tripwire_halt() if settings.trim_enabled else None
         if halted:
@@ -1794,13 +1842,13 @@ CAPTURE_STALE_MINUTES = 45        # status: three missed 15-minute captures (the
 #   id=opc-history@capture,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The 15-minute capture (oc.sh history capture, its own system timer, under History's run lock): archive() with no idle filter, so every conversation changed since its last capture is copied, open ones included; no seal backfill, image export, trim or last_sweep_at. A half-written last line is a recorded skip the next run takes, and a failure once unchanged since the last run or torn for an hour; a conversation deleted by its owner mid-run (a fresh OpenCode 404, a vanished transcript) is a recorded gone; a missing transcript folder or any other source failure fails the run. Persists last_capture_at, last_capture and capture_incomplete in meta.,
+#   comment=The 15-minute capture under independent admission: archive every changed conversation, open ones included, while maintenance runs. A publication-locked key alone is deferred without waiting; its next capture retries. No seals/exports/trim or last_sweep_at. Torn final lines skip once then fail if unchanged or torn an hour; confirmed owner deletions are gone, source failures fail. Persist capture metadata and bounded deferred counts.,
 # ]
 def capture(con, settings=None, *, sources=None, telemetry=None):
-    """Copy every changed conversation, open ones included; the caller holds history_lock."""
+    """Copy changed conversations beside maintenance; the caller holds capture admission."""
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
-    result = archive(con, Selection(), sources=sources, telemetry=telemetry)
+    result = archive(con, Selection(), sources=sources, telemetry=telemetry, settings=settings)
     if not sources.projects.is_dir():   # an unreachable source is a failure, never "nothing changed"
         result['failed'] += 1
         result['failures'].append({'key': 'claude:*', 'reason': f'no Claude transcripts folder at {sources.projects}'})
@@ -1856,12 +1904,15 @@ def capture(con, settings=None, *, sources=None, telemetry=None):
 
 
 def capture_summary(result):
-    """The capture's bounded record: one journal line and meta.last_capture (sweep_summary's projections)."""
+    """One bounded journal/meta record, including per-key publication deferrals."""
     summary = {'state': result.get('state')}
     summary.update({key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'skipped', 'incomplete', 'gone', 'failed')})
     summary['duration_seconds'] = round(result['duration_seconds'], 2) if type(result.get('duration_seconds')) in (int, float) else None
     for key in ('incomplete', 'gone'):
         summary[key + '_ids'] = [_sweep_text(value, SWEEP_ID_JSON_BYTES) for value in result.get(key, [])[:SWEEP_DISPLAY_IDS]]
+    summary['deferred'] = len(result.get('deferred', []))
+    summary['deferred_ids'] = [_sweep_text(value, SWEEP_ID_JSON_BYTES)
+                               for value in result.get('deferred', [])[:SWEEP_DISPLAY_IDS]]
     summary['source_counts'] = {key: _sweep_count(value) for key, value in (result.get('source_counts') or {}).items()}
     for key in ('failures', 'source_failures'):
         summary[key], summary[key + '_count'] = _sweep_failures(result.get(key, []))
@@ -2512,13 +2563,42 @@ def _state_handles(texts):
     return {canonical(f'[ap:{core}]') for text in texts for core in re.findall(r'\[ap:([0-9A-Z]{6})\]', html.unescape(text or ''))}
 
 
-def relay_named():
-    """Every session id a relay series' state file names (its legs, their own sessions and attempts): a BACK resumes a
-    leg's own seat, and those files are on disk, not in Workflowy. Raises when a file cannot be read."""
+# @beacon[
+#   id=opc-history@relay_named,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Session ids named anywhere in relay state files; a BACK resumes its leg. Each call lists and reads files afresh; a prune-local SHA-256 cache reuses expensive decoding and regex extraction only for identical bytes, even if timestamps did not change. New or changed bytes are extracted, removed files leave the answer, and read failures still hold trimming. No cached eligibility or verification.,
+# ]
+def relay_named(cache=None):
+    """Read relay references, reusing extraction only for identical bytes.
+
+    A BACK resumes a leg's own seat. Scan the same whole texts, not a second
+    interpretation of relay JSON. Every recheck rereads and hashes the bytes:
+    size/mtime/ctime can all stay equal across rapid same-size writes. No error,
+    directory observation, or verification result is cached.
+    """
     from oc_relay import state_root
     folder = state_root()
-    return set() if not folder.is_dir() else _state_names(
-        [path.read_text(encoding='utf-8') for path in sorted(folder.glob('*.json'))])
+    cache = {} if cache is None else cache
+    try:
+        paths = sorted(path for path in folder.iterdir() if path.suffix == '.json')
+    except FileNotFoundError:
+        cache.clear()
+        return set()
+    names, present = set(), set(paths)
+    for path in paths:
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).digest()
+        hit = cache.get(path)
+        if hit is None or hit[0] != digest:
+            found = _state_names([data.decode('utf-8')])
+            cache[path] = digest, found
+        else:
+            found = hit[1]
+        names.update(found)
+    for path in set(cache) - present:
+        del cache[path]
+    return names
 
 
 def program_newest(points, days, now):
@@ -2628,11 +2708,11 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: a sealed program's conversations go together after its seal (seal/state/liveness and fresh lineaged program stars gate them); in a program that is not sealed each conversation goes once ended and idle trim_program_idle_days before the program's own newest activity (program_newest: a program waking from a quiet spell is measured as before it woke), unless the program still needs it (named by its root note or ConductorState, its newest Conductor, a pre-pass or fork base, a relay leg, a PARTIAL socket, a wait, a session star; a program star never holds a program not sealed; anything unreadable holds the program); a conversation of no program goes once ended, idle trim_freestanding_days and not kept (freestanding_keeps); an OpenCode conversation's program is Meta's ladder's (programs_for_opencode), and one whose owner it could not settle is held as unclear, never judged as of no program. Manager conversations go unless current. Automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast and are the host's questions (Sources.host_list): the records of no program, the programs not sealed and the fork bases come from History's remembered host rows brought current through changes (RememberedHostRows), never a whole-inventory read; reuses root/seal/state/keep observations, never verified results.,
+#   comment=The ONE R1-R7 trim rule: sealed programs go together after their seal; unsealed members go after ended and idle trim_program_idle_days before program_newest, unless structurally needed (state, Conductor, pre-pass/fork base, relay, PARTIAL, wait or session star). Freestanding conversations go after ended and idle trim_freestanding_days unless kept; current Managers and automatic hand restores stay. Meta owns OpenCode attribution; unclear owners stay. Fresh membership/status/stars and whole-subtree R7 verification remain uncached. Root/seal/state/keep observations may be reused, relay extraction only after rereading identical bytes. Host reads stay fast through Sources.host_list and remembered changes, never whole-inventory list.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-              programs=None, automatic=False, keeps=None, program_states=None):
+              programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
 
     A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
@@ -2655,6 +2735,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     Host observations explicitly opt out of a supplied connection's required wait.
     The default star store and WSL lock come together from this plan's settings.
     Automatic sweeps keep restored_at rows; explicit prune ignores that fact.
+    relay_cache reuses only extraction of identical relay bytes within one prune;
+    every recheck lists, reads and hashes again, propagating unreadable sources.
     R4 trusts stars only with a fresh ok standing (including lineage); without
     it every program is held. A program star holds a sealed program whole and
     nothing in a program not sealed; a session star holds its conversation in a
@@ -2833,7 +2915,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         relay, relay_error = set(), None
         if unsealed:
             try:
-                relay = relay_named()
+                relay = relay_named(relay_cache)
             except Exception as error:   # a relay series' legs cannot be told apart: no program not sealed is trimmed
                 relay_error = f'{type(error).__name__}: {error}'[:300]
                 failures.append({'source': 'relay', 'reason': relay_error})
@@ -3731,7 +3813,7 @@ def _print_restore(result):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions, holding History's run lock for a real run (re-entered inside the sweep's): carry automatic mode through fresh rechecks so hand-restored conversations stay live only in sweeps. Children-first actions require fresh R3/R4/R7 and verified originals; observed completion stamps pruned_at and republishes exports. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait.,
+#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each planned removal closure before fresh R3/R4/R7 through originals/deletion/stamping, reusing the one verification gate again after original creation; changed sources or enlarged closures stay live. Capture defers only locked keys. Reuse relay extraction only for freshly read identical bytes, never verification. Carry automatic hand-restore protection, children-first actions, observed completion and snapshot exports; explicit forget waits, tombstone observations stay fast.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -3744,13 +3826,19 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     The same Library star store is passed to every per-action recheck, which
     reads fresh standing and skips if the star list broke after planning.
     automatic is set only by sweep; explicit commands may trim restored rows.
+    Maintenance admission never excludes captures. Publication locks cover each
+    action's entire planned removal closure, from the fresh recheck through
+    originals and deletion; a closure enlarged since planning is not deleted.
+    Captures try these locks without waiting and continue unrelated keys. The
+    same R7 gate runs again after originals, so a source observed changing by a
+    deferred capture is not deleted under the original's earlier witness.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
     settings = settings or oc_history_settings.load()
     sources, host = sources or Sources(), host or HostConnection(host_socket())
     pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
-    run_lock = ExitStack()   # a real trim holds History's run lock: no capture between a verification and its deletion
+    run_lock = ExitStack()   # serialize trim executors; capture has separate admission and per-key publication
     if not dry_run:
         run_lock.enter_context(history_lock(settings, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS))
     owned = con is None
@@ -3760,9 +3848,10 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 seed_missing(settings)  # history prune and sessions --prune: never trim against an empty new archive
             con = open_archive(settings.archive_path, readonly=dry_run)
         exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
+        relay_cache = {}  # only extraction is reused; every recheck rereads every relay state file
         plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
                          workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
-                         exports=exports, programs=programs, automatic=automatic)
+                         exports=exports, programs=programs, automatic=automatic, relay_cache=relay_cache)
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'originals': [],
@@ -3797,8 +3886,9 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
             if row['backend'] == 'claude' and row['kind'] != 'subagent' and row.get('already_archived') and row.get('pruned_at') is None:
                 try:
                     removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == 'claude'}, row['key'])
-                    if not observe(row, removed):
-                        result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
+                    with history_session_locks(settings, removed, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
+                        if not observe(row, removed):
+                            result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
                 except Exception as error:
                     result['failures'].append({'key': row['key'], 'reason': str(error)})
         order, seen = [], set()
@@ -3818,51 +3908,72 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 result['waiting'].extend({'key': member, 'reason': "waiting for the host's `forget` verb"}
                     for member in _trim_descendants(rows, key) if member in plan['eligible'])
                 continue
-            fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
-                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports,
-                              automatic=automatic, keeps=plan.get('keeps'), program_states=plan.get('program_states'))
-            current = _trim_rows(fresh)
-            rows.update(current)
-            decision = current.get(key, {})
-            if not decision.get('eligible'):
-                skip(key, decision.get('reason', 'source-gone'), decision.get('blocked_by'))
-                continue
-            removed = decision['removes']
             try:
-                result['originals'].extend(write_originals(con, settings, decision, removed, sources=sources,
-                                                           host=host, state_root=plan['host'].get('state_root')))
-            except OriginalChanged as error:
-                skip(key, str(error))
-                continue
-            except Exception as error:
-                result['failures'].append({'key': key, 'reason': 'full original not written: ' + str(error)})
-                skip(key, 'full original not written: ' + str(error))
-                continue
-            try:
-                if row['backend'] == 'opencode':
-                    done, failed = _delete([row['id']])
-                    if failed or not done:
-                        result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})
-                        skip(key, 'OpenCode DELETE failed')
-                    else:
-                        result['deleted'].extend(_mark_pruned(con, removed))
-                else:
-                    try:
-                        answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
-                    except Exception as error:
-                        if 'unknown method' not in str(error).lower():
-                            raise
-                        plan['host']['forget'] = False
-                        result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
+                locked = set(_trim_descendants(rows, key))
+                with history_session_locks(settings, locked, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
+                    fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
+                                      older_than_days=older_than_days, program_facts=plan['program_facts'],
+                                      recheck_key=key, exports=exports, automatic=automatic,
+                                      keeps=plan.get('keeps'), program_states=plan.get('program_states'),
+                                      relay_cache=relay_cache)
+                    current = _trim_rows(fresh)
+                    rows.update(current)
+                    decision = current.get(key, {})
+                    if not decision.get('eligible'):
+                        skip(key, decision.get('reason', 'source-gone'), decision.get('blocked_by'))
                         continue
-                    refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
-                    if refusal:
-                        skip(key, refusal['reason'])  # not-ended/unknown/already-archived are skips, not failures
-                    elif row['id'] in answer.get('accepted', []):
-                        if not observe(row, removed):
-                            result['pending'].append({'key': key, 'job': answer.get('job'), 'reason': 'forget accepted; completion not yet observed'})
+                    removed = decision['removes']
+                    if unlocked := set(removed) - locked:
+                        skip(key, 'removal closure changed since planning', sorted(unlocked)[0])
+                        continue
+                    try:
+                        result['originals'].extend(write_originals(con, settings, decision, removed, sources=sources,
+                                                                   host=host, state_root=plan['host'].get('state_root')))
+                    except OriginalChanged as error:
+                        skip(key, str(error))
+                        continue
+                    except Exception as error:
+                        result['failures'].append({'key': key, 'reason': 'full original not written: ' + str(error)})
+                        skip(key, 'full original not written: ' + str(error))
+                        continue
+                    # A capture can now observe live changes while an original
+                    # is being made. Its publication is deferred, not that live
+                    # observation: re-use R7 immediately before deleting.
+                    changed = False
+                    for member in removed:
+                        ok, reason = verified(member, con=con, settings=settings, sources=sources, exports=exports)
+                        if not ok:
+                            skip(key, reason, member)
+                            changed = True
+                            break
+                    if changed:
+                        continue
+                    if row['backend'] == 'opencode':
+                        done, failed = _delete([row['id']])
+                        if failed or not done:
+                            result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})
+                            skip(key, 'OpenCode DELETE failed')
+                        else:
+                            result['deleted'].extend(_mark_pruned(con, removed))
                     else:
-                        skip(key, 'forget did not accept this id')
+                        try:
+                            answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
+                        except Exception as error:
+                            if 'unknown method' not in str(error).lower():
+                                raise
+                            plan['host']['forget'] = False
+                            result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
+                            continue
+                        refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
+                        if refusal:
+                            skip(key, refusal['reason'])  # not-ended/unknown/already-archived are skips, not failures
+                        elif row['id'] in answer.get('accepted', []):
+                            if not observe(row, removed):
+                                result['pending'].append({'key': key, 'job': answer.get('job'), 'reason': 'forget accepted; completion not yet observed'})
+                        else:
+                            skip(key, 'forget did not accept this id')
+            except HistoryBusy as error:
+                skip(key, str(error))
             except Exception as error:
                 result['failures'].append({'key': key, 'reason': str(error)})
                 skip(key, str(error))
@@ -4095,10 +4206,10 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History dispatch: install-capture manages the system timer without opening History; status reports the timer separately from the last capture. Sweep and capture print bounded summaries and retain full-result exit truth. Capture skips a busy run lock (exit 0); a sweep or prune that outwaits it exits 1. Writing verbs seed missing History from backups; the existing receipt owners stay separate.,
+#   comment=History dispatch: install-capture needs no archive; status separates timer and capture health. Capture has independent admission, defers only publication-locked keys, and still skips a running legacy whole-run lock. Sweep/prune serialize maintenance; bounded summaries retain full-result exit truth. Writers seed missing History from backups; receipt owners stay separate.,
 # ]
 def main(argv=None):
-    """Dispatch History and its timer; project the sweep and capture acknowledgements."""
+    """Dispatch independent capture and maintenance, retaining legacy-run compatibility."""
     args = parser().parse_args(argv)
     if args.verb == 'install-capture':
         try:
@@ -4146,7 +4257,7 @@ def main(argv=None):
         seed_missing(settings)  # a missing archive starts from its backups, never empty over them
     if args.verb == 'capture':
         try:
-            with history_lock(settings, 'capture'):
+            with history_capture_lock(settings):
                 con = open_archive(settings.archive_path)
                 try:
                     result = capture(con, settings)
@@ -4217,7 +4328,7 @@ def main(argv=None):
         con = open_archive(':memory:')
     try:
         sources = Sources()
-        result = archive(con, selection, sources=sources)
+        result = archive(con, selection, sources=sources, settings=settings)
         if selection.dry_run:
             keys = set(result['written']) | {r['key'] for r in con.execute('SELECT key,program_core FROM sessions')
                     if not selection.program or r['program_core'] == selection.program}
