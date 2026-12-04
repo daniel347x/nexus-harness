@@ -6415,7 +6415,8 @@ deliberately compatible. The reused Programs sidebar shares only its local displ
 (`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar; its pinned-family
 fold (`pane_sidebar_pinned_open`) is the phone's own.
 Browser/profile/origin-local storage is not a server backup. A failed composer snapshot keeps
-words and Undo on the page and visibly reports the failure; typing, Refine and Send stay usable.
+words and Undo on the page and reports the failure in the open composer, including inside
+the ↳ and ＋ forms; typing, Refine and Send stay usable.
 If every later write fails through acknowledged delivery, reload can restore older words without
 their send id, and a later explicit Send can duplicate them. No persistence gate or alternate store
 closes that accepted limitation.
