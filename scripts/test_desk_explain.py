@@ -862,7 +862,7 @@ def test_cli_one_card_exception_is_recorded_and_the_next_card_runs(cfg, draft, r
 def test_committed_defaults_and_user_overlay_are_the_activation_seam(tmp_path):
     root = oc_desk.REPO / "config/memory.json"
     shipped = json.loads(root.read_text())
-    assert shipped["desk_reports"] == {"dock": None, "writer": "quick-opus55-xhigh", "for": ["to-dan"]}
+    assert shipped["desk_reports"] == {"dock": "[ap:S1GYXQ]", "writer": "quick-opus55-xhigh", "for": ["to-dan"]}
     overlay = tmp_path / "memory.json"
     overlay.write_text('{"desk_reports": {"dock": "[ap:DOCK01]", "for": ["show_dan"]}}')
     loaded = oc_desk.config.load(root, user_path=overlay)
