@@ -6,9 +6,9 @@ in the unique enabled NEXUS, non-work profile only while the broker has no tabs.
 --check does the same discovery without launching Chrome. No daemon restart.
 
 The engine check (oc_engine) makes the same one attempt (replace_tab) when Dan's
-workspace tab is gone. What counts as that tab, and the route a replacement opens,
-is the workspace seam below: provisional until the View pane program's canonical
-definition replaces it.
+workspace tab is gone. What counts as that tab, and what a replacement opens, is
+the workspace seam below. Its interim content is the broker's existing rule, until
+the View pane program's canonical definition replaces it.
 """
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlsplit
 
 from oc_common import WorkflowyHTTP
 
@@ -177,46 +176,28 @@ def has_tabs(status: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------- the workspace seam
-# Which registered pages are Dan's Workflowy workspace tab, and the route a replacement opens: answered here and only
-# here, so aligning with the View pane program's canonical definition ([ap:CFTJBQ]) changes this seam alone.
-# PROVISIONAL, not canonical: the working form of [ap:HBVQ8P]'s amendment (Dan's ruling about 04:25 EST 12-04 on
-# [ap:CJAZVV]: proceed, align when that rule lands) is an https workflowy.com URL whose fragment is a #/ document route;
-# bare home, blog.workflowy.com and status.workflowy.com pages never count. The broker keeps the URL a page advertised
-# when it registered. No title, process or freshness test is added.
-WORKSPACE_HOME = "https://workflowy.com/#/"   # the replacement's route when no workspace route has been seen
-
-
-def is_workspace_url(url) -> bool:
-    """The provisional workspace test on one advertised URL (the seam)."""
-    if not isinstance(url, str):
-        return False
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-    except ValueError:
-        return False
-    return parts.scheme == "https" and host == "workflowy.com" and parts.fragment.startswith("/")
+# Which registered pages count as Dan's Workflowy workspace tab, and what a replacement opens: answered here and only
+# here, so the View pane program's canonical definition ([ap:CFTJBQ]) replaces this seam alone. Until it lands the
+# seam keeps the broker's existing rule, as has_tabs does: every registered page counts (Conductor -017's ruling on
+# [ap:HBVQ8P], amendment [ap:MMT87K]). So stray pages still hide an absence, and a replacement opens the plain home
+# page. No URL, title, DOM, process or freshness test is made here.
 
 
 # @beacon[
 #   id=oc-workflowy-tab@workspace_endpoints,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=THE workspace seam, provisional: which broker endpoints are Dan's Workflowy workspace tab (is_workspace_url: an https workflowy.com URL with a #/ document route; bare home blog and status pages never count) and replacement_url, the route a replacement opens so that it counts. The engine check reads both here only; the View pane program's canonical definition ([ap:CFTJBQ]) replaces this seam whole.,
+#   comment=THE workspace seam: which broker endpoints count as Dan's Workflowy workspace tab, with replacement_url (what a replacement opens) beside it. The engine check asks only here. Interim content is the broker's existing rule (every registered endpoint counts, as has_tabs; replacement at the plain home page) until the View pane program's canonical definition ([ap:CFTJBQ]) replaces it.,
 # ]
 def workspace_endpoints(status: dict) -> list[dict]:
-    """The broker endpoints that are Dan's workspace tab, in roster order (the seam); every other page is a stray."""
-    return [e for e in status["endpoints"] if isinstance(e, dict) and is_workspace_url(e.get("url"))]
+    """The broker endpoints that count as Dan's workspace tab, in roster order (the seam): interim, every one."""
+    return [e for e in status["endpoints"] if isinstance(e, dict)]
 
 
 def replacement_url(seen=None) -> str:
-    """The route a replacement workspace tab opens (the seam): the workspace route last seen, rebuilt from its fragment
-    so nothing else of an advertised URL reaches Chrome's command line, else WORKSPACE_HOME. Both pass is_workspace_url."""
-    if is_workspace_url(seen):
-        fragment = urlsplit(seen).fragment
-        if fragment.isprintable() and not any(ch.isspace() for ch in fragment):
-            return "https://workflowy.com/#" + fragment
-    return WORKSPACE_HOME
+    """What a replacement workspace tab opens (the seam). ``seen`` is the URL of the last endpoint that counted, kept
+    for a definition that reopens it; the interim rule opens the plain home page, as recover does."""
+    return WORKFLOWY_URL
 
 
 class LaunchFailed(RuntimeError):

@@ -220,13 +220,17 @@ def test_launch_pins_executable_user_data_and_profile_with_one_url(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------- the workspace seam
-# The seam's content is PROVISIONAL (the working #/ route form of [ap:HBVQ8P]'s amendment), not the View pane program's
-# canonical definition ([ap:CFTJBQ]): when that lands, these seam cases are replaced with it. The attempt's cases below
-# hold for any definition.
+# The seam's interim content is the broker's existing rule (every registered page counts) until the View pane program's
+# canonical definition ([ap:CFTJBQ]) replaces it; only the first case below pins that interim rule. The attempt's cases
+# pass a stand-in definition (a page at workspace://… counts, nothing else), so they hold whatever definition lands.
 
 STRAYS = ["https://workflowy.com/", "https://blog.workflowy.com/", "https://workflowy.com/",
           "https://status.workflowy.com/", "https://status.workflowy.com/"]     # the broker's roster on 2026-12-04
-WORKSPACE = "https://workflowy.com/#/a1b2c3d4e5f6"
+WORKSPACE = "workspace://doc"                                                   # a page the stand-in counts
+
+
+def standin(status):
+    return [e for e in status["endpoints"] if e["url"].startswith("workspace://")]
 
 
 def roster(*urls, connection="chrome-personal"):
@@ -238,31 +242,10 @@ def roster(*urls, connection="chrome-personal"):
                           for i, url in enumerate(urls)]}
 
 
-@pytest.mark.parametrize("url, counts", [
-    (WORKSPACE, True), ("https://workflowy.com/#/", True), ("HTTPS://WorkFlowy.com/#/a1b2c3d4e5f6", True),
-    ("https://workflowy.com/", False), ("https://workflowy.com", False), ("https://workflowy.com/#", False),
-    ("https://workflowy.com/#a1b2c3d4e5f6", False), ("http://workflowy.com/#/a1b2c3d4e5f6", False),
-    ("https://blog.workflowy.com/", False), ("https://status.workflowy.com/#/a1b2c3d4e5f6", False),
-    ("https://workflowy.com.example.net/#/x", False), ("https://example.net/#/workflowy.com", False),
-    ("https://[broken/#/x", False), (None, False), ("", False), (42, False)])
-def test_the_provisional_seam_counts_only_an_https_workflowy_document_route(url, counts):
-    assert tab.is_workspace_url(url) is counts
-
-
-def test_the_provisional_seam_finds_no_workspace_among_the_live_stray_pages_and_finds_one_beside_them():
-    assert tab.workspace_endpoints(roster(*STRAYS)) == [] and tab.workspace_endpoints(roster()) == []
-    assert [e["url"] for e in tab.workspace_endpoints(roster(*STRAYS, WORKSPACE))] == [WORKSPACE]
-    assert tab.workspace_endpoints({"endpoints": ["not an endpoint", {"url": None}, {}]}) == []
-
-
-@pytest.mark.parametrize("seen, opened", [
-    (None, "home"), ("https://workflowy.com/", "home"), ("https://blog.workflowy.com/#/x", "home"),
-    (WORKSPACE, WORKSPACE), ("https://someone@workflowy.com:443/a/path?q=1#/a1b2c3d4e5f6", WORKSPACE),
-    ("https://workflowy.com/#/a b", "home"), ("https://workflowy.com/#/a b", "home"),
-    ("https://workflowy.com/#/a\tb", "https://workflowy.com/#/ab")])      # the URL parser itself drops a tab
-def test_a_replacement_reopens_the_last_workspace_route_rebuilt_else_the_document_home(seen, opened):
-    url = tab.replacement_url(seen)
-    assert url == (tab.WORKSPACE_HOME if opened == "home" else opened) and tab.is_workspace_url(url)
+def test_the_interim_seam_is_the_brokers_existing_rule_every_registered_page_counts():
+    assert tab.workspace_endpoints(roster(*STRAYS)) == roster(*STRAYS)["endpoints"] and tab.has_tabs(roster(*STRAYS))
+    assert tab.workspace_endpoints(roster()) == [] and not tab.has_tabs(roster())
+    assert tab.replacement_url() == tab.replacement_url("https://workflowy.com/#/x") == tab.WORKFLOWY_URL
 
 
 # ---------------------------------------------------------------------------------------------- the engine's attempt
@@ -278,7 +261,7 @@ def attempt(monkeypatch, tmp_path):
 
 
 def replace(broker, url=WORKSPACE):
-    return asyncio.run(tab.replace_tab(broker, present=tab.workspace_endpoints, url=url))
+    return asyncio.run(tab.replace_tab(broker, present=standin, url=url))
 
 
 @pytest.mark.parametrize("pages", [[], STRAYS], ids=["no endpoints", "only stray pages"])
@@ -333,10 +316,11 @@ def test_launch_opens_the_requested_route_as_its_one_url(monkeypatch):
     calls = []
     monkeypatch.setattr(Path, "is_file", lambda p: str(p) == "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe")
     monkeypatch.setattr(tab.subprocess, "run", lambda argv, **kwargs: calls.append(argv))
+    route = "https://workflowy.com/a/requested/route"
     tab.open_tab(tab.Profile(Path("/mnt/c/Users/u/AppData/Local/Google/Chrome/User Data"), "Default", "P", "p@x"),
-                 WORKSPACE)
+                 route)
     command = base64.b64decode(calls[0][-1]).decode("utf-16-le")
-    assert command.count(WORKSPACE) == command.count("--new-tab") == command.count("https://") == 1
+    assert command.count(route) == command.count("--new-tab") == command.count("https://") == 1
 
 
 def test_main_success_prints_one_line(monkeypatch, capsys):
