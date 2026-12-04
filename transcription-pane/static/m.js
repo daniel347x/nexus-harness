@@ -1463,7 +1463,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Every View or rounds Show is read-only under one press intent, shared with the starred-item resolver when supplied. Reject an older cross-frame press before changing the view, and check after every page or viewer return before scrolling or flashing. A miss asks the one model: a not-yet-opened chat opens at the turn's own neighborhood and ensureRow bridges the exact row or item key without replacing the loaded run; the exact keyed and positional jumps keep their existing reader and tool behavior, never selecting a Manager or changing drafts or Send.,
+  //   comment=Every View or rounds Show begins a model navigation even for a resident hit with zero reads. A miss opens the chat if needed and ensureRow bridges the exact row or item under that same navigation. Only the current selection and model navigation may centre or flash; superseded does nothing, unavailable keeps the reading place and says so, and only the model's missing outcome reports removal. Reading never selects a Manager or changes drafts or Send.,
   // ]
   async function phoneShowTurn(turn,intent=null) {
     if (intent) { if (!selection.current(intent)) return false; }
@@ -1487,16 +1487,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor},{readOnly:true,intent});
       if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
     }
-    let chat=shown();
+    const chat=shown(), active=()=>shown() === chat && selection.current(intent);
+    // open installs its binding synchronously, invalidating older model navigation witnesses.
+    const opening=!find(chat) && !chat.model.snapshot().order.length ?
+      chat.model.open({binding:chat.binding,viewId:chat.viewId,at:Math.max(0,turn.seq-20)}) : null;
+    const nav=chat.model.beginNavigation(), current=()=>active() && chat.model.isCurrentNavigation(nav);
+    if (opening) { await opening; if (!current()) return false; }
     if (!find(chat)) {
-      const active=()=>shown() === chat && selection.current(intent);
-      if (!chat.model.snapshot().order.length) await chat.model.open({binding:chat.binding,viewId:chat.viewId,at:Math.max(0,turn.seq-20)});
-      if (!active()) return false;
-      const result=await chat.model.ensureRow({itemKey:key,rowId:key ? null : (turn.uuid || {seq:turn.seq}),seqHint:turn.seq},chat.model.beginNavigation(),{active});
-      if (!active() || result.outcome === 'superseded') return false;
+      const result=await chat.model.ensureRow({itemKey:key,rowId:key ? null : (turn.uuid || {seq:turn.seq}),seqHint:turn.seq},nav,{active});
+      if (!current() || result.outcome === 'superseded') return false;
+      if (result.outcome === 'missing') {
+        notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false;
+      }
+      if (result.outcome !== 'landed') { notice('That turn could not be reached just now; try Show again.',true,'read-status'); return false; }
     }
-    const row=find(shown());
-    if (!row) { notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false; }
+    if (!current()) return false;
+    const row=find(chat);
+    if (!row) { notice('That turn could not be reached just now; try Show again.',true,'read-status'); return false; }
     const call=key ? [...row.calls.values()].find(c=>c.data?.star?.key === key) || null : turn.call ? row.calls.get(turn.call) : null;
     if (call && !call.node.open && (!key || shown()?.reader.tool)) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
     const target=call ? (turn.part ? call.node.querySelector('pre.m-io[aria-label="Tool '+turn.part+'"]') || call.node : call.node) : row.node;
@@ -2624,17 +2631,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneFirst,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤒ First through the shared model. With row 0 resident the model's First reads nothing and the view scrolls to the top in place, every loaded row kept; otherwise a chat not yet opened opens at its first row, and an open one pauses for row zero and extends the window up to it, keeping every loaded row. ⤒'s pressed state is the window's own: true only while the window stops short of the newest row, written at the press and again after the await (a First with row 0 resident publishes no patch).,
+  //   comment=⤒ First delegates to the shared model and lands at the top only when its own navigation is still current and First landed. An unopened chat uses open's successful atStart coverage under its new binding witness. A superseded completion changes no host state; unavailable keeps the rows and reading place, rechecks Following there and reports that First could not be read. Row zero resident reads nothing; every loaded row stays subject to the model's window bound.,
   // ]
   async function phoneFirst() {
     const chat=shown(); if (!chat?.model) return;
     const active=()=>shown() === chat;
     $('first').setAttribute('aria-pressed','true'); state.follow=false;
     notice('Opening the conversation’s first message…',false,'read-status');
-    if (!chat.model.snapshot().binding) await chat.model.open({binding:chat.binding,viewId:chat.viewId,at:'first'});
-    else await chat.model.first(chat.model.beginNavigation(),{active});
-    if (!active()) return;
+    // open replaces the binding before returning its promise; take that binding's witness afterwards.
+    const opening=!chat.model.snapshot().binding ? chat.model.open({binding:chat.binding,viewId:chat.viewId,at:'first'}) : null;
+    const nav=chat.model.beginNavigation(), result=await (opening || chat.model.first(nav,{active}));
+    if (!active() || !chat.model.isCurrentNavigation(nav) || result?.outcome === 'superseded') return;
+    // open returns a row count, not a navigation outcome: only its successful start coverage proves arrival.
+    const snapshot=chat.model.snapshot(), landed=opening ?
+      typeof result === 'number' && !snapshot.lastError && snapshot.coverage.atStart : result.outcome === 'landed';
     $('first').setAttribute('aria-pressed',String(chat.start));  // a First with row 0 resident publishes no patch
+    if (!landed) {
+      followCheck();
+      notice('The first messages could not be read just now; try First again.',true,'read-status'); return;
+    }
     $('conversation').scrollTop=0; followCheck(); thumbStrip?.reading();
     notice(chat.start ? 'First messages · ↓ Latest returns to the newest.' : '',false,'read-status');
   }
