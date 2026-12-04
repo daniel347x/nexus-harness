@@ -190,7 +190,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       $('original').value=p?.undo || '';
       // Idle is already visible on its pill. Keep the work/failure/Undo line, not
       // an extra blank toolbar between the conversation and the words.
-      $('structure').hidden=!waiting && !p?.work.length && p?.phase!=='failed' && p?.undo==null;
+      $('structure').hidden=!waiting && !p?.work.length && p?.phase!=='failed' && p?.undo==null && !p?.note;
       $('structure-undo').hidden=p?.undo == null;
       del.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);
       const latest=s.recent.find(row=>row.box==='main');

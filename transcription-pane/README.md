@@ -2317,7 +2317,9 @@ one snapshot under `pane_composer_v1`, without importing or deleting old drafts.
 its pill and captures its destination; the box moves on, while chunks and Refine finish before
 that Send. A second Send waits for the first. Failed or uncertain delivery keeps the words and
 retained id; only the adapter acknowledgement removes them. Refine's Cancel stops its core job
-and continuation without losing words. Session-start words leave only once the launch holds
+and continuation without losing words. Refused or unapplied chunk cleanup keeps the raw words
+and downgrades that recording's Finish to stop without sending; ordinary Send stays usable.
+Session-start words leave only once the launch holds
 their captured opening. Reply's delivery bridge uses this same core Send slot; Reply's own
 instruction and blocks, notes and Boom are still awaiting their surface migration.
 
