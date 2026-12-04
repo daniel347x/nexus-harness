@@ -861,3 +861,190 @@ def test_mixed_implementation_dispatch_stays_activity():
     wrong = B.derive_inputs({"root": "[ap:PROG]", "nodes": mispinned}, {"scope": "[ap:27CKV3]"}, {})
     assert wrong["history_status"] == "history_invalid"
     assert any("cites a different rev" in d["message"] for d in wrong["diagnostics"])
+
+
+# --- WO2-2 as amended: the virtual placement model's anchor cases, exact. ---
+
+def placed_tree(nodes, placements, dock_order=None, earlier=("[ap:DOCK]",)):
+    """A normalized tree with earlier-record Docks and hand-recorded placements, in exactly the
+    shape oc_archive_cut.recorded_placements returns (each item's placement holds only
+    original_parent, after and before)."""
+    return {"root": "[ap:PROG]", "nodes": nodes, "earlier_records": list(earlier),
+            "placements": placements, "dock_root_order": dock_order or {}}
+
+
+def item(root, parent, after, before, source="cut", position=0):
+    return {"placement": {"original_parent": parent, "after": after, "before": before},
+            "source": source, "dock": "[ap:DOCK]", "position": position}
+
+
+def dock_fixture(*moved):
+    """The program root, one live child A, and the earlier-record Dock holding the given roots."""
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "kept live row", "[ap:PROG]"),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]")]
+    nodes += [node(handle, f"moved {handle[4:]}", "[ap:DOCK]") for handle in moved]
+    return nodes
+
+
+def placement_cases():
+    B = engine()
+    # an only child (both anchors null) is placed first, ahead of the live row that followed it
+    nodes = dock_fixture("[ap:M]") + []
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", None, None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:M]", "[ap:A]"]
+    assert t.unplaced == []
+    # a first child (after null) is placed before the live child that followed it
+    nodes = dock_fixture("[ap:M]", "[ap:C]")[:-1] + [node("[ap:C]", "younger live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", None, "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:M]", "[ap:A]", "[ap:C]"]
+    # after gone and before standing: placed immediately before before
+    nodes = dock_fixture("[ap:M]", "[ap:C]")[:-1] + [node("[ap:C]", "live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:B]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M]", "[ap:C]"]
+    # after gone and before null: unplaced, anchors unresolved — a last position is not stable
+    nodes = dock_fixture("[ap:M]")
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:B]", None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["anchors unresolved"]
+    assert "[ap:M]" not in [n["id"] for n in t.children["[ap:PROG]"]]
+    assert t.vparent["[ap:M]"] == "[ap:DOCK]"  # it stays physically under its Dock
+    # after displaced under another parent counts as gone
+    nodes = dock_fixture("[ap:M]", "[ap:C]")[:-1] + [node("[ap:C]", "live row", "[ap:PROG]"),
+                                                     node("[ap:Q]", "other dock", "[ap:OUT]"),
+                                                     node("[ap:B]", "displaced row", "[ap:Q]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:B]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M]", "[ap:C]"]
+    # both anchors standing in inverted order: unplaced, anchors contradict the current order
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:C]", "reordered live row", "[ap:PROG]"),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"), node("[ap:A]", "kept live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:A]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["anchors contradict the current order"]
+    # a live row created between the anchors is a gap, not a contradiction: placed after after
+    nodes = dock_fixture("[ap:M]") + [node("[ap:X]", "created later", "[ap:PROG]"),
+                                      node("[ap:C]", "live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:A]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M]", "[ap:X]", "[ap:C]"]
+
+
+def test_anchor_cases_place_or_refuse_exactly():
+    placement_cases()
+
+
+def test_fixpoint_shared_anchors_and_the_three_worked_cases():
+    B = engine()
+    # a same-cut chain whose receipt lists M2 (after M1) before M1 (after A): both are placed
+    nodes = dock_fixture("[ap:M1]", "[ap:M2]")
+    tree = placed_tree(nodes, {"[ap:M1]": [item("[ap:M1]", "[ap:PROG]", "[ap:A]", None)],
+                               "[ap:M2]": [item("[ap:M2]", "[ap:PROG]", "[ap:M1]", None)]},
+                       {"[ap:DOCK]": ["[ap:M2]", "[ap:M1]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M1]", "[ap:M2]"]
+    # worked case 1: original [A, B, C, D]; cut 1 moves B (after A); cut 2 moves C (after A)
+    nodes = dock_fixture("[ap:B]", "[ap:C]")[:-2] + [node("[ap:B]", "moved B", "[ap:DOCK]"),
+                                                     node("[ap:C]", "moved C", "[ap:DOCK]"),
+                                                     node("[ap:D]", "live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:B]": [item("[ap:B]", "[ap:PROG]", "[ap:A]", "[ap:C]")],
+                               "[ap:C]": [item("[ap:C]", "[ap:PROG]", "[ap:A]", "[ap:D]")]},
+                       {"[ap:DOCK]": ["[ap:B]", "[ap:C]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:B]", "[ap:C]", "[ap:D]"]
+    # worked case 2: original [A, M1, M2, C]; cut 1 moves M1 (after A) and M2 (after M1); cut 2 moves C
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "kept live row", "[ap:PROG]"),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M1]", "moved M1", "[ap:DOCK]"), node("[ap:M2]", "moved M2", "[ap:DOCK]"),
+             node("[ap:C]", "moved C", "[ap:DOCK]")]
+    tree = placed_tree(nodes, {"[ap:M1]": [item("[ap:M1]", "[ap:PROG]", "[ap:A]", "[ap:M2]")],
+                               "[ap:M2]": [item("[ap:M2]", "[ap:PROG]", "[ap:M1]", "[ap:C]")],
+                               "[ap:C]": [item("[ap:C]", "[ap:PROG]", "[ap:A]", None)]},
+                       {"[ap:DOCK]": ["[ap:M1]", "[ap:M2]", "[ap:C]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M1]", "[ap:M2]", "[ap:C]"]
+    # worked case 3: original [B, C, D]; cut 1 moves B (after null); cut 2 moves C (after null)
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:D]", "live row", "[ap:PROG]"),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:B]", "moved B", "[ap:DOCK]"), node("[ap:C]", "moved C", "[ap:DOCK]")]
+    tree = placed_tree(nodes, {"[ap:B]": [item("[ap:B]", "[ap:PROG]", None, "[ap:C]")],
+                               "[ap:C]": [item("[ap:C]", "[ap:PROG]", None, "[ap:D]")]},
+                       {"[ap:DOCK]": ["[ap:B]", "[ap:C]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:B]", "[ap:C]", "[ap:D]"]
+    # three cuts sharing one anchor: original [A, B, C, D]; B, C and D move in turn, each after A
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "kept live row", "[ap:PROG]"),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:B]", "moved B", "[ap:DOCK]"), node("[ap:C]", "moved C", "[ap:DOCK]"),
+             node("[ap:D]", "moved D", "[ap:DOCK]")]
+    tree = placed_tree(nodes, {"[ap:B]": [item("[ap:B]", "[ap:PROG]", "[ap:A]", "[ap:C]")],
+                               "[ap:C]": [item("[ap:C]", "[ap:PROG]", "[ap:A]", "[ap:D]")],
+                               "[ap:D]": [item("[ap:D]", "[ap:PROG]", "[ap:A]", None)]},
+                       {"[ap:DOCK]": ["[ap:B]", "[ap:C]", "[ap:D]"]})
+    t = B._Tree(tree)
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:B]", "[ap:C]", "[ap:D]"]
+    # two roots whose anchors name each other: both unplaced, anchor cycle, and the build returns
+    nodes = dock_fixture("[ap:M1]", "[ap:M2]")
+    tree = placed_tree(nodes, {"[ap:M1]": [item("[ap:M1]", "[ap:PROG]", "[ap:M2]", None)],
+                               "[ap:M2]": [item("[ap:M2]", "[ap:PROG]", "[ap:M1]", None)]},
+                       {"[ap:DOCK]": ["[ap:M1]", "[ap:M2]"]})
+    t = B._Tree(tree)
+    assert sorted(entry["why"] for entry in t.unplaced) == ["anchor cycle", "anchor cycle"]
+
+
+def test_virtual_parent_cycles_and_bad_evidence():
+    B = engine()
+    from oc_archive_cut import EARLIER_WORKING
+    # a moved root whose original_parent lies inside its own subtree
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved root", "[ap:DOCK]"), node("[ap:K]", "its child", "[ap:M]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:K]", None, None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    with pytest.raises(B.BookkeepingError) as raised:
+        B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert raised.value.code == "history_unreadable" and "virtual-parent cycle" in str(raised.value)
+    # two moved roots each recorded under a node in the other's subtree
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M1]", "moved one", "[ap:DOCK]"), node("[ap:K1]", "child of M1", "[ap:M1]"),
+             node("[ap:M2]", "moved two", "[ap:DOCK]"), node("[ap:K2]", "child of M2", "[ap:M2]")]
+    tree = placed_tree(nodes, {"[ap:M1]": [item("[ap:M1]", "[ap:K2]", None, None)],
+                               "[ap:M2]": [item("[ap:M2]", "[ap:K1]", None, None)]},
+                       {"[ap:DOCK]": ["[ap:M1]", "[ap:M2]"]})
+    t = B._Tree(tree)
+    assert any(entry["why"] == "virtual-parent cycle" for entry in t.unplaced)
+    with pytest.raises(B.BookkeepingError) as raised:
+        B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert raised.value.code == "history_unreadable" and "virtual-parent cycle" in str(raised.value)
+    # a recorded original_parent that is a Dock row
+    nodes = dock_fixture("[ap:M]")
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:DOCK]", None, None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["original parent is an archive container"]
+    # a recorded original_parent that is the lane row
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:LANE]", EARLIER_WORKING, "[ap:DOCK]"),
+             node("[ap:M]", "moved through the lane", "[ap:LANE]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:LANE]", None, None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["original parent is an archive container"]
+    # a malformed item beside a well-formed one: the root is not placed
+    nodes = dock_fixture("[ap:M]") + [node("[ap:C]", "live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:A]", "[ap:C]"),
+                                          {"placement": {"original_parent": "[ap:PROG]", "after": "[ap:A]"},
+                                           "source": "placement", "dock": "[ap:DOCK]", "position": 1}]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["malformed placement evidence (placement)"]
+    assert "[ap:M]" not in [n["id"] for n in t.children["[ap:PROG]"]]

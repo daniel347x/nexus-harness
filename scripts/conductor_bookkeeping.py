@@ -520,7 +520,9 @@ def compile_start(start: dict | None, refs: dict) -> dict | None:
 
 
 class _Tree:
-    """One ordered normalized snapshot, with the existing handle resolver vocabulary."""
+    """One ordered normalized snapshot, with the existing handle resolver vocabulary; its parent
+    lookup and child order are the one virtual placement model, re-homing each moved root from its
+    recorded placement ([ap:CJ00F8])."""
     def __init__(self, tree):
         from oc_archive_inventory import HandleIndex, inventory_row
         self.tree = tree
@@ -539,6 +541,150 @@ class _Tree:
             self.children[node["parent_id"]].append(node)
         root = tree.get("root")
         self.root = self.resolve(root.get("id") if isinstance(root, dict) else root)
+        self._build_placements(tree)
+
+    def _build_placements(self, tree):
+        """One virtual placement model, built once before any consumer runs ([ap:CJ00F8]): every moved
+        root goes back to its recorded original parent and sibling order; everything else keeps its
+        physical parent and order; a moved root's descendants travel with it; and a moved root without
+        usable recorded placement stays physically under its earlier-record Dock, is named in
+        self.unplaced and is never walked. Building never raises and never mutates the caller's tree."""
+        from oc_archive_cut import EARLIER_WORKING
+        self.vparent = {node["id"]: node.get("parent_id") for node in self.nodes}
+        self.unplaced = []
+        self.placed_age = {}
+        docks, lanes = [], {}
+        for handle in tree.get("earlier_records") or ():
+            try:
+                dock = self.resolve(handle)
+            except BookkeepingError:
+                continue  # an unresolvable Dock holds no reachable rows either way
+            lane = next((c for c in self.children.get(dock["id"], ()) if c["title"] == EARLIER_WORKING), None)
+            docks.append(dock)
+            lanes[dock["id"]] = lane["id"] if lane else None
+        processing = []
+        for dock_index, dock in enumerate(docks):
+            lane_id = lanes[dock["id"]]
+            members = [c["id"] for c in self.children.get(dock["id"], ()) if c["id"] != lane_id]
+            if lane_id:
+                members += [c["id"] for c in self.children.get(lane_id, ())]
+            recorded = tree.get("dock_root_order") or {}
+            listed = {str(r) for r in recorded.get(str(dock["id"])) or ()}
+            known = [r for r in dict.fromkeys(str(r) for r in recorded.get(str(dock["id"])) or ())
+                     if r in set(members)]
+            rest = [r for r in members if r not in listed]
+            for place, root_id in enumerate(known + rest):
+                processing.append(((dock_index, place), root_id, dock["id"]))
+        placements = tree.get("placements") or {}
+        containers = {dock["id"] for dock in docks} | {lane for lane in lanes.values() if lane}
+        pending = {root_id for _age, root_id, _dock in processing}
+        decided = {}
+
+        def anchor_state(anchor, parent_id):
+            if anchor is None:
+                return "null"
+            if anchor in decided:
+                if decided[anchor][0] == "unplaced" or self.vparent.get(anchor) != parent_id:
+                    return "gone"  # unplaced, or displaced under another parent
+                return "stands"
+            if anchor in pending:
+                return "pending"
+            if anchor not in self.index.rows:
+                return "gone"
+            return "stands" if self.vparent.get(anchor) == parent_id else "gone"
+
+        def refuse(root_id, dock_id, why):
+            decided[root_id] = ("unplaced", why)
+            self.unplaced.append({"root": root_id, "ap": self.ref(self.index.rows[root_id]),
+                                  "why": why, "dock": str(dock_id)})
+            return "unplaced"
+
+        def place(root_id, parent_id, index, step, age):
+            node_row = self.index.rows[root_id]
+            current = self.vparent.get(root_id)
+            if current is not None and current in self.children:
+                try:
+                    self.children[current].remove(node_row)
+                except ValueError:
+                    pass
+            siblings = self.children[parent_id]
+            siblings.insert(index, node_row)
+            self.vparent[root_id] = parent_id
+            self.placed_age[root_id] = age
+            target = index  # step past consecutive rows an older cut already placed at that point
+            while 0 <= target + step < len(siblings):
+                other = self.placed_age.get(siblings[target + step]["id"])
+                if other is None or other >= age:  # same cut and live rows are never stepped past
+                    break
+                target += step
+            if target != index:
+                siblings.insert(target, siblings.pop(index))
+            decided[root_id] = ("placed", age)
+            return "placed"
+
+        def decide(age, root_id, dock_id):
+            pairs = []
+            for item in placements.get(root_id) or []:
+                item = item if isinstance(item, dict) else {}
+                value = item.get("placement") if isinstance(item.get("placement"), dict) else {}
+                source = str(item.get("source") or "unknown")
+                parent = value.get("original_parent")
+                ok = isinstance(parent, str) and bool(parent)
+                for key in ("after", "before"):
+                    if key not in value:
+                        ok = False
+                    elif value[key] is not None and (not isinstance(value[key], str) or not value[key]):
+                        ok = False
+                pairs.append((value if ok else None, source))
+            if any(value is None for value, _source in pairs):
+                sources = sorted({source for value, source in pairs if value is None})
+                return refuse(root_id, dock_id,
+                              f"malformed placement evidence ({', '.join(sources)})")
+            if not pairs:
+                return refuse(root_id, dock_id, "no recorded placement")
+            distinct = {}
+            for value, source in pairs:
+                key = (value.get("original_parent"), value.get("after"), value.get("before"))
+                distinct.setdefault(key, []).append(source)
+            if len(distinct) > 1:
+                sources = sorted({source for group in distinct.values() for source in group})
+                return refuse(root_id, dock_id, f"conflicting placements ({', '.join(sources)})")
+            parent, after, before = next(iter(distinct))
+            if parent not in self.index.rows:
+                return refuse(root_id, dock_id, "original parent missing")
+            if parent in containers:
+                return refuse(root_id, dock_id, "original parent is an archive container")
+            seen, current = set(), parent
+            while current and current not in seen:
+                if current == root_id:
+                    return refuse(root_id, dock_id, "virtual-parent cycle")
+                seen.add(current)
+                current = self.vparent.get(current)
+            a_state, b_state = anchor_state(after, parent), anchor_state(before, parent)
+            ids = [node["id"] for node in self.children[parent]]
+            if after is None:  # it stood first under its parent (or was its only child)
+                return place(root_id, parent, 0, +1, age)
+            if a_state == "pending" or (a_state == "gone" and b_state == "pending"):
+                return None  # waits for a later pass
+            if a_state == "stands":
+                if b_state == "stands" and ids.index(before) < ids.index(after):
+                    return refuse(root_id, dock_id, "anchors contradict the current order")
+                return place(root_id, parent, ids.index(after) + 1, +1, age)
+            if a_state == "gone" and b_state == "stands":
+                return place(root_id, parent, ids.index(before), -1, age)
+            return refuse(root_id, dock_id, "anchors unresolved")
+
+        waiting = list(processing)
+        while waiting:
+            still = []
+            for age, root_id, dock_id in waiting:
+                if decide(age, root_id, dock_id) is None:
+                    still.append((age, root_id, dock_id))
+            if len(still) == len(waiting):  # a pass that decided nothing ends the loop
+                for _age, root_id, dock_id in still:
+                    refuse(root_id, dock_id, "anchor cycle")
+                break
+            waiting = still
 
     def resolve(self, handle):
         if handle in self.index.rows:
@@ -596,12 +742,13 @@ class _Tree:
 
     def below(self, node, ancestor):
         seen = set()
-        while node:
-            if node["id"] == ancestor["id"]:
+        current = node["id"]
+        while current:
+            if current == ancestor["id"]:
                 return True
-            _require(node["id"] not in seen, "The history tree has an ancestor cycle.", code="history_unreadable")
-            seen.add(node["id"])
-            node = self.index.rows.get(node["parent_id"])
+            _require(current not in seen, "The history tree has an ancestor cycle.", code="history_unreadable")
+            seen.add(current)
+            current = self.vparent.get(current)
         return False
 
     def path(self, scope):
@@ -613,7 +760,7 @@ class _Tree:
                 path.append(node)
             if node["id"] == self.root["id"]:
                 return list(reversed(path))
-            node = self.index.rows.get(node["parent_id"])
+            node = self.index.rows.get(self.vparent.get(node["id"]))
         raise BookkeepingError("The assignment scope is outside this program.", code="history_unreadable")
 
     def administrative(self, node):
@@ -672,10 +819,8 @@ class _Tree:
                 elif "⚖️" in name and "DECISION" in name and not re.search(
                     r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I) and not self.authoring(node):
                     out.append(node)
-        # A normalized inventory may retain linked earlier-record roots separately.
-        if scope["id"] == self.root["id"]:
-            for earlier in self.tree.get("earlier_records", []):
-                visit(self.resolve(earlier))
+        # A placed moved root is reached through its virtual parent; an unplaced root
+        # stays physically under its Dock, which no walk ever visits.
         visit(scope)
         return out
 
@@ -992,7 +1137,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1000,6 +1145,16 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     SPEC_ARTIFACT_TITLE rule; a title that merely mentions them is never an input."""
     t = _Tree(tree)
     _mapping(assignment, "assignment")
+    if t.unplaced:
+        count = len(t.unplaced)
+        first = "; ".join(f"{u['ap']} ({u['why']}, earlier-record Dock {str(u['dock'])[:8]})"
+                          for u in t.unplaced[:3])
+        raise BookkeepingError(
+            f"This program's moved history is unreadable: {count} moved row(s) have no usable recorded "
+            f"placement: {first}. Attest their original placement from a retained pre-cut inventory "
+            "snapshot: bash scripts/oc.sh archive_cut \"<program>\" --attest-dock <dock handle> "
+            "--attest-snapshot <snapshot.json> (add --attest-apply to append the event).",
+            code="history_unreadable")
     path = t.path(assignment.get("scope", t.ref(t.root)))
     history = _History(t, {**assignment, "scope": t.ref(path[-1])}, policy)
     history.scope(t.root)  # Independence must never conceal an invalid record.
@@ -1954,6 +2109,11 @@ def _open_prefix_sizes(context):
     if context["state"]["kind"] == "quick":
         return []
     tree = _Tree(context["tree"])
+    if tree.unplaced:  # never walk: a walk that misses unplaced rows would claim a chronology
+        return [{"unit": tree.ref(unit), "prefix": None, "bytes": None, "basis": "PREFIX note subtree UTF-8",
+                 "reason": "The PREFIX measurement is unavailable: moved rows lack recorded placement."}
+                for unit in tree.nodes
+                if re.search(r"\bUnit\b", unit["title"]) and not unit.get("completed")]
     history = _History(tree, {}, context["policy"])
     out = []
     for unit in tree.nodes:
@@ -4397,8 +4557,12 @@ class BookkeepingRuntime:
         surface daemon refusals before projection. The program's earlier-record Docks are
         discovered through the existing oc_view_story owner (cut ledger, root-note lines,
         siblings), read archive-inclusively, and returned oldest first with their rows.
-        A named Dock that cannot be read is a named preflight failure; a discovery
-        source that cannot be read prints its note to standard error, never a refusal."""
+        The cut ledger's recorded placements (oc_archive_cut.recorded_placements) come back
+        beside them as `placements` and each Dock's moved-root order as `dock_root_order`,
+        for the history reader's virtual placement; an unreadable ledger keeps today's
+        standard-error note and yields no placements. A named Dock that cannot be read is a
+        named preflight failure; a discovery source that cannot be read prints its note to
+        standard error, never a refusal."""
         from oc_archive_inventory import inventory_from_scry
         from oc_view_story import _earlier_records
         value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
@@ -4422,9 +4586,15 @@ class BookkeepingRuntime:
         by_dock = defaultdict(list)
         for row in rows:
             by_dock[row["earlier_record"]["dock"]].append(row)
+        try:
+            from oc_archive_cut import ledger_read, recorded_placements
+            placements, dock_order = recorded_placements(ledger_read(), root_row["id"], root_row.get("ap_id"))
+        except (OSError, UnicodeError, ValueError):
+            placements, dock_order = {}, {}
         return {"root": root_row["id"],
                 "nodes": [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))],
-                "earlier_records": [record["handle"] for record in ordered]}
+                "earlier_records": [record["handle"] for record in ordered],
+                "placements": placements, "dock_root_order": dock_order}
 
     async def children(self, parent):
         tree = await self.inventory(parent)
