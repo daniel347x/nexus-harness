@@ -366,6 +366,94 @@ def conductor_session(env):
     return c
 
 
+def paused_program_meta(monkeypatch, *, paused=True):
+    """The real Meta on in-memory adapters (never a stubbed answer, [ap:2UPBBM] §5.4) holding this program's root, with
+    Dan's pause block while ``paused``: Program Core's index then reads it paused (or running)."""
+    import oc_meta
+    from test_engine_meta import QUICK_NOTE, T0, meta_indexed, pause_block
+    note = QUICK_NOTE + (pause_block() if paused else "")
+    meta = meta_indexed(roots={PROG: {"name": f"{PROG} Demo #prog", "note": note,
+                                      "registry": [{"number": 1,
+                                                    "execution": {"backend": "opencode",
+                                                                  "id": "ses_cond0000000000000001"}}]}},
+                        opencode=[{"id": "ses_cond0000000000000001", "title": f"{PROG}-001 · Demo",
+                                   "metadata": {"kind": "conductor", "program": PROG},
+                                   "time": {"created": T0 * 1000, "updated": T0 * 1000}}])
+    assert [(c.handle, c.status) for c in meta.overview().programs] == [(PROG, "paused" if paused else "running")]
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    return meta
+
+
+@pytest.fixture
+def steer_events(env, monkeypatch):
+    """Every steer_event the delivery raises: (program, resumed), its one resume fact. resume_card is doubled to
+    record into env.resumed and return True (a card it actually stamped), so a stamped resume reads as one."""
+    import oc_allocator_queue
+    import oc_steer
+    seen = []
+
+    async def steer_event(program, args=None, text=None, *, resumed=False, fact=None):
+        seen.append((program, resumed))
+    monkeypatch.setattr(oc_allocator_queue, "steer_event", steer_event)
+
+    def resume_card(root, **kw):
+        env.resumed.append((root, kw))
+        return True
+    monkeypatch.setattr(oc_steer, "resume_card", resume_card)
+    return seen
+
+
+def test_u03_a_paused_opencode_conductor_takes_no_resume_from_a_question_or_allocator_line(
+        env, monkeypatch, steer_events):
+    """U03 [ap:2UPBBM] §6.4 A2, on an OpenCode Conductor (`sid=` a `kind: conductor` session): while Program Core's
+    index reads the program paused, a delivered --asks question and an --allocator write reach it but stamp nothing
+    (no resume_card, the queue event's resume false), so its pause stands."""
+    paused_program_meta(monkeypatch)
+    c = conductor_session(env)
+    code, out = steer(env, sid=c["id"], rules=False, asks=True)
+    assert code == 0, out
+    assert env.sent[0][0] == c["id"] and env.sent[0][1].startswith("Dan writes: ")
+    assert not env.resumed and steer_events == [(PROG, False)]
+    assert "⏸ [ap:PROG01] is paused (Program Core)" in out
+    code, out = steer(env, sid=c["id"], allocator=True, rules=False, asks=True, session=None)
+    assert code == 0, out
+    assert env.sent[-1][1].startswith("Seat allocator writes: ")
+    assert not env.resumed and steer_events == [(PROG, False), (PROG, False)]
+
+
+def test_u03_a_ruling_stamps_a_paused_opencode_conductor_and_a_question_an_unpaused_one(env, monkeypatch,
+                                                                                        steer_events):
+    """U03 A2: a ruling (--rules) is never asked about, so a paused program's card is stamped as before (halted_only);
+    a question while paused stamps nothing; an unpaused program's --asks question stamps exactly as before the pause."""
+    paused_program_meta(monkeypatch)
+    c = conductor_session(env)
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
+    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events == [(PROG, True)]
+    env.resumed, env.sent, env.stamps = [], [], []
+    code, out = steer(env, sid=c["id"], rules=False, asks=True)
+    assert code == 0, out
+    assert not env.resumed and steer_events == [(PROG, True), (PROG, False)]
+    env.resumed, env.sent, env.stamps = [], [], []
+    paused_program_meta(monkeypatch, paused=False)
+    code, out = steer(env, sid=c["id"], rules=False, asks=True)
+    assert code == 0, out
+    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events[-1] == (PROG, True)
+
+
+def test_u03_program_core_unreadable_holds_an_asks_steer_back_but_never_a_ruling(env, monkeypatch, steer_events):
+    """U03 A2's fail-closed half: Program Core cannot answer (the conftest fence: open_meta raises) → a question's
+    resume is held (no resume_card, resume false); a ruling is still stamped as before."""
+    c = conductor_session(env)
+    code, out = steer(env, sid=c["id"], rules=False, asks=True)
+    assert code == 0, out
+    assert not env.resumed and steer_events == [(PROG, False)]
+    assert "⏸ [ap:PROG01] is paused (Program Core)" in out
+    code, out = steer(env, sid=c["id"])
+    assert code == 0, out
+    assert env.resumed == [(PROG, {"halted_only": True})] and steer_events[-1] == (PROG, True)
+
+
 def test_a_conductor_steers_its_worker_as_itself_and_its_session_flag_is_ignored(env, monkeypatch):
     as_sender(monkeypatch, CONDUCTOR)
     s = dispatched()

@@ -188,6 +188,73 @@ def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeyp
     assert [N.msg_text(m) for m in texts] == ["earlier step 1", "earlier final", "closing final"]
 
 
+def paused_meta(monkeypatch, handle="[ap:PROG01]"):
+    """The real Meta on in-memory adapters ([ap:2UPBBM] §5.4: never a stubbed answer) holding this program's root with
+    Dan's pause block, so Program Core's index reads it paused; a program not named here has no root and no pause."""
+    import oc_meta
+    from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as claude_card, meta_indexed, pause_block
+    meta = meta_indexed(roots={handle: {"name": f"{handle} Demo #prog", "note": QUICK_NOTE + pause_block()}},
+                        claude=[claude_card(C1, program=handle, title=f"{handle}-001 · Demo",
+                                            created=PAUSED - 3600)])
+    assert [(c.handle, c.status) for c in meta.overview().programs] == [(handle, "paused")]
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    return meta
+
+
+def test_u03_a_paused_program_is_nows_paused_group_and_a_halt_is_still_needs_you(stores, monkeypatch):
+    """U03 §5.5 through NOW's own rows (program_rows, render_compact) and the real Meta: Program Core's pause puts the
+    program in Paused, ⏸ 'paused since ‹day›', busy or not, ahead of its halted card; Needs you keeps ✋ for the halted
+    program nobody paused; and the counts carry 'paused' only while a program is."""
+    import program_cards
+    from test_engine_meta import PAUSED
+    paused, halted = "[ap:PROG01]", "[ap:PROG02]"
+    paused_meta(monkeypatch, paused)
+    sessions = [session("ses_p1", f"{paused}-001 · PROGRAM · Paused one", NOW - 2 * HOUR, program=paused,
+                        kind="conductor"),
+                session("ses_p2", f"{paused}-001 ▸ worker", NOW - HOUR, parent="ses_p1", program=paused),
+                session("ses_h1", f"{halted}-001 · PROGRAM · Halted one", NOW - 3 * HOUR, program=halted,
+                        kind="conductor")]
+    pause_card = card("halted", ["Dan: route"], "Paused one")
+    pause_card["state_seen"] = {"value": "halted", "question": "May I deploy?", "at": 2}
+    cards = Cards({"PROG01": pause_card, "PROG02": card("halted", ["Dan: route"], "Halted one")})
+    w = window(sessions, {"ses_p2": "busy"})
+    rows = N.program_rows(w, cards=cards, now_ms=NOW)
+    assert {r.handle: r.group for r in rows} == {paused: "paused", halted: "needs_you"}   # busy or not, Paused first
+    lines = N.render_compact(rows, w, "48h", now_ms=NOW)
+    assert lines[0].startswith("NOW · active in the last 48h · 0 running · 1 need you · 1 paused · 0 finished")
+    row = {r.handle: r for r in rows}
+    assert row[paused].reason.startswith("paused since " + program_cards.since_day(PAUSED) + " · halted · ")
+    paused_line = next(l for l in lines if paused in l)
+    assert paused_line.startswith("⏸") and "paused since " + program_cards.since_day(PAUSED) in paused_line
+    assert "+1 busy" in paused_line
+    halted_line = next(l for l in lines if halted in l)
+    assert halted_line.startswith("✋") and "halted" in halted_line and "⏸" not in halted_line
+
+    only_halt = N.program_rows(window([sessions[2]], {}), cards=Cards({"PROG02": cards.cards["PROG02"]}), now_ms=NOW)
+    selection = N.select_rows(only_halt)
+    assert "paused" not in selection.counts                      # a snapshot with none reads exactly as before
+    assert "paused" not in N.render_compact(only_halt, window([sessions[2]], {}), "48h", now_ms=NOW)[0]
+
+
+def test_u03_a_paused_programs_star_is_not_beyond_and_a_named_row_is_paused(stores, monkeypatch):
+    """U03 §5.5 at NOW's edges: starred_beyond leaves a paused program out (its question waits on its card, not on the
+    window) and still lists an unpaused halted one; a named program with no session in sight reads its pause too."""
+    import oc_pins
+    import program_cards
+    from test_engine_meta import PAUSED
+    paused, halted = "[ap:PROG01]", "[ap:PROG02]"
+    paused_meta(monkeypatch, paused)
+    pause_card = card("halted", ["Dan: route"], "Paused one")
+    pause_card["state_seen"] = {"value": "halted", "question": "May I deploy?", "at": 2}
+    cards = Cards({"PROG01": pause_card, "PROG02": card("halted", ["Dan: route"], "Halted one")})
+    pins = {"program:PROG01": {"pinned_at": 1}, "program:PROG02": {"pinned_at": 2}}
+    monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: pins)
+    assert N.starred_beyond([], cards=cards) == ["[ap:PROG02]"]
+    row = N._named_row(paused, cards)
+    assert row.group == "paused" and row.reason.startswith("paused since " + program_cards.since_day(PAUSED))
+    assert N.row_line(row, {}, NOW).startswith("⏸ " + paused)
+
+
 def meta_of(monkeypatch, sessions=(), claude=()):
     """oc_view_now's Meta (spec VXED27 §5 M3): the real one (test_engine_meta.meta_over) holding these OpenCode
     sessions and Claude cards, as oc_meta.open_meta answers it."""

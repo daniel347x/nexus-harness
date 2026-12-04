@@ -207,6 +207,36 @@ def test_stopped_seal_is_forgettable_through_the_ledger_outcome_helper(env, monk
         'forgettable', 'sealed · stopped', True, 'stopped')
 
 
+def test_u03_a_paused_star_sits_in_paused_and_clear_leaves_it(env, monkeypatch, capsys):
+    """U03 §5.5 through the fallback and the real Meta: a starred program Program Core's index reads paused is in the
+    Paused group (title 'Paused' in the text), and --clear with no cores clears only forgettable, so its star stays
+    while a done star goes; a halted star is still Needs you."""
+    import oc_meta
+    import program_cards
+    from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as meta_card, meta_indexed, pause_block
+    paused, P = 'PAUS01', '[ap:PAUS01]'
+    meta = meta_indexed(roots={P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE + pause_block()}},
+                        claude=[meta_card(C1, program=P, title=f"{P}-001 · Demo", created=PAUSED - 3600)])
+    assert [(c.handle, c.status) for c in meta.overview().programs] == [(P, 'paused')]
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    env.seed(paused, state='halted', owed='Dan: choose the route')
+    env.seed('DONE01', state='done', owed='none')
+    env.seed('HALT01', state='halted')
+    assert cli.main(['--json']) == 0
+    data = json.loads(capsys.readouterr().out)
+    groups = {g['key']: [row['core'] for row in g['programs']] for g in data['groups']}
+    assert groups['paused'] == [paused] and groups['needs_you'] == ['HALT01'] and groups['forgettable'] == ['DONE01']
+    found = rows(data)[paused]
+    assert found['reason'].startswith('paused since ' + program_cards.since_day(PAUSED))
+    assert cli.main([]) == 0
+    text = capsys.readouterr().out
+    assert '\nPaused\n' in text and f'[ap:{paused}] · Program {paused} · paused since ' in text
+    assert cli.main(['--clear', '--json']) == 0
+    cleared = json.loads(capsys.readouterr().out)
+    assert [row['core'] for row in cleared['cleared']] == ['DONE01']
+    assert set(env.pins.all()) == {f'program:{paused}', 'program:HALT01'}
+
+
 def test_sync_is_uncapped_but_bounded_in_one_throwaway_process(env, monkeypatch):
     cores = [f'{n:06d}' for n in range(45)]
     calls = []

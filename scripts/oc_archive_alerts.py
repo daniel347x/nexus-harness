@@ -278,9 +278,10 @@ def program_issue(row, extra=""):
         from program_cards import since_day
         pause = row["paused"] if isinstance(row["paused"], dict) else {}
         said = str(pause.get("why") or "paused since " + since_day(pause.get("since")))
+        if said.startswith("paused since"):     # Program Core's answer; a pause it could not tell is never his word
+            said = said.replace("paused", "paused by Dan", 1)
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
-                f"{said.replace('paused', 'paused by Dan', 1)} · Release of its already-frozen pages stays his choice"
-                " · no seal is offered")
+                f"{said} · Release of its already-frozen pages stays his choice · no seal is offered")
     if category == "held_on_purpose":
         why = ("a quick program leaves whole when sealed, never by a cut" if row.get("outcome") == "quick" else
                "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {})))

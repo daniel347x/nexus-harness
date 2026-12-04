@@ -292,7 +292,7 @@ async def program_core(core: str, *, fresh: bool):
 
 
 # @beacon[
-#   id=opc-history@oc_seal_status.pause_hold,
+#   id=oc-seal-status@pause_hold,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
 #   comment=Is Dan's pause holding this program, for a script about to act on it (the automatic seal's admission and its lock recheck, quick_evidence, the old-session sweep's judge_root, the daily run's full-program row; U03 2UPBBM §5.4)? A root whose note holds no pause block asks nothing (None); one that does asks Program Core fresh (meta.program(p, fresh=True), on a thread): in force → paused since Dec 5; ended or lifted → None; an answer it cannot give (unreadable, a record it cannot read, a block its read did not see) counts as in force. Never decides a pause from the note itself.,
@@ -307,14 +307,15 @@ async def pause_hold(core: str, note: str | None) -> dict | None:
     from program_cards import since_day
     try:
         pause = (await program_core(core, fresh=True)).pause or {}
+        why = (f"its pause block {pause['unknown']}" if 'unknown' in pause else   # rules' problem follows those words
+               'Program Core read no pause in a root that holds one')
     except Exception as error:  # noqa: BLE001 — no answer: the pause counts as in force (§5.4)
-        pause = {'unknown': f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'}
+        pause, why = {}, f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'
     if pause.get('in_force'):
         return {'since': pause.get('since'), 'why': 'paused since ' + since_day(pause.get('since'))}
     if pause.get('in_force') is False:
         return None
-    return {'since': None, 'why': 'paused as far as can be told: '
-                                  + (pause.get('unknown') or 'Program Core read no pause in a root that holds one')}
+    return {'since': None, 'why': 'paused as far as can be told: ' + why}
 
 
 def known_cores() -> set[str]:

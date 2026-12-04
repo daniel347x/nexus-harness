@@ -682,3 +682,87 @@ def test_a_daemon_refusing_verified_export_stops_keeps_the_file_and_never_retrie
     report = receipt(env, dry=False)
     assert report["archive"]["outcome"] == "exported_not_deleted" and "does not know node.delete verified_export" in report["stop"]
     assert files(env) == ["manager-sessions-300-301.json"] and "block" in env.wf.nodes
+
+
+# ------------------------------------------ U03: Dan's pause keeps a silent program in the record (§6.5, §5.4)
+
+
+def pause_note(**kw):
+    from test_engine_meta import pause_block
+    return program_note() + pause_block(**kw)
+
+
+def core_over(env, monkeypatch, *, handles=("done",), claude=()):
+    """The real Program Core (Meta) whose records read this fake daemon's nodes as they are NOW."""
+    import oc_meta
+    from engine.meta import rules
+    from test_engine_meta import meta_indexed
+    roots = {f"[ap:{cf.sealed.core_of(env.wf.nodes[h])}]": {"name": env.wf.nodes[h]["name"],
+                                                           "note": env.wf.nodes[h]["note"], "registry": []}
+             for h in handles}
+    meta = meta_indexed(roots=roots, claude=list(claude))
+
+    def root(handle):
+        for node in env.wf.nodes.values():
+            if (rules.program_handle(handle) or handle) == f"[ap:{cf.sealed.core_of(node)}]":
+                return {"name": node["name"], "note": node["note"], "id": node["id"]}
+        return None
+    meta.feeds["records"].root = root
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    return meta
+
+
+def test_u03_a_paused_finished_program_moves_forward_not_into_the_archive(env, monkeypatch):
+    """§6.5: judge_root sees Dan's pause after the seal checks and before the Finished verdict; a pause in force moves
+    a finished program forward with 'paused since …', never archives it as finished."""
+    import program_cards
+    from test_engine_meta import PAUSED
+    env.wf.nodes["done"]["note"] = pause_note()
+    core_over(env, monkeypatch)
+    assert run(env) == 0
+    forward, archived = sides(receipt(env))
+    assert "DONE01" in forward and "DONE01" not in archived
+    entry = next(e for e in receipt(env)["plan"]["forward"] if e["core"] == "DONE01")
+    assert entry["reasons"] == ["paused since " + program_cards.since_day(PAUSED)]
+
+
+def test_u03_a_paused_block_program_core_cannot_answer_for_also_moves_forward(env):
+    """§5.4's fail-closed rule in judge_root: a block whose pause Program Core cannot answer (the conftest fence) moves
+    the program forward as 'paused as far as can be told', never archives it."""
+    env.wf.nodes["done"]["note"] = pause_note()
+    assert run(env) == 0
+    forward, archived = sides(receipt(env))
+    assert "DONE01" in forward and "DONE01" not in archived
+    entry = next(e for e in receipt(env)["plan"]["forward"] if e["core"] == "DONE01")
+    assert entry["reasons"][0].startswith("paused as far as can be told: Program Core could not answer")
+
+
+def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
+    """§6.5: a pause the record lifted holds nothing, while an in-force one moves the same finished program forward: the
+    lifted one archives with the block exactly as it did without one."""
+    from test_engine_meta import PAUSED
+    env.wf.nodes["done"]["note"] = pause_note()
+    core_over(env, monkeypatch)
+    assert run(env) == 0
+    forward, _ = sides(receipt(env))
+    assert "DONE01" in forward
+    env.wf.nodes["done"]["note"] = pause_note(lifted=PAUSED + 60)      # the same program, its pause lifted
+    assert run(env) == 0
+    forward, archived = sides(receipt(env))
+    assert "DONE01" in archived and "DONE01" not in forward
+    entry = next(e for e in receipt(env)["plan"]["archive"] if e["core"] == "DONE01")
+    assert entry["reasons"] == ["Finished: done, only its seal is owed; its sessions are quiet"]
+
+
+def test_u03_a_root_without_a_block_is_judged_as_before_and_program_core_is_not_asked(env, monkeypatch):
+    """§5.4: no block asks nothing; the finished program archives as before and Program Core's opener is never reached
+    for a pause. The same program holding the block moves forward instead (the ask that is not reached here)."""
+    import oc_meta
+    env.wf.nodes["done"]["note"] = pause_note()
+    assert run(env) == 0
+    assert "DONE01" in sides(receipt(env))[0]                         # a block: the pause moves it forward
+    env.wf.nodes["done"]["note"] = program_note()                     # no block: nothing to ask
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: pytest.fail("Program Core must not be asked"))
+    assert run(env) == 0
+    forward, archived = sides(receipt(env))
+    assert "DONE01" in archived and "QUICK1" in archived and "DONE01" not in forward
