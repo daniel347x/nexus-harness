@@ -41,7 +41,7 @@
       A:ocRow(SID_A,'OpenCode A','openrouter/deepseek/flash#medium','2026-10-21T10:00:00Z'),
       B:ocRow(SID_B,'OpenCode B','openrouter/deepseek/flash#medium','2026-10-21T09:00:00Z'),
       W:ocRow(SID_W,'OpenCode worker','openrouter/deepseek/flash#medium','2026-10-21T08:00:00Z'),C,
-      targets:[target(SID_A,WIT_A),target(SID_B,WIT_B)],sessions:new Map(),messages:new Map(),ops:new Map(),holdAck:new Set(),holdAckAll:false,
+      targets:[target(SID_A,WIT_A),target(SID_B,WIT_B)],sendAdmissions:[],sessions:new Map(),messages:new Map(),ops:new Map(),holdAck:new Set(),holdAckAll:false,
       lossSendOnce:false,lossLaunchOnce:false,conflictNext:false,busy:false,hideProgramsA:false,failClaudeInventory:false,holdModel:false,deferManager:false,witnessBump:false,completeLaunchOnReceipt:false,pendingLaunch:null,
       interruptedResult:true,interruptUncertain:false,controlApplied:true,now:Date.parse('2026-10-21T12:00:00Z'),seq:0,providerCalls:0,
       claudeReceipts:new Map(),postErrors:[],modelChoices:{}};
@@ -66,6 +66,8 @@
         removeItem:k=>fx.store.delete(k)}});
       const env=x=>({schemaVersion:1,backend:'opencode',...x}),claudeEnv=x=>({schemaVersion:1,backend:'claude',...x});
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      // Read-only admission copy: the real composer snapshot at the native POST entry, before any response code.
+      const snapshotAt=()=>{try{const saved=fx.store.get('pane_composer_v1');return saved?JSON.parse(saved).snapshot:null;}catch(_){return null;}};
       const targetOf=sid=>fx.targets.find(t=>t.sessionId===sid);
       const newId=kind=>{fx.seq++;return (kind==='launch'?'ses_':'msg_')+String(fx.seq).padStart(12,'0')+'S'+String(fx.seq).padStart(13,'0');};
       const ocRowOf=sid=>[fx.A,fx.B,fx.W].find(r=>r.id===sid)||fx.sessions.get(sid)||null;
@@ -198,6 +200,7 @@
             acceptedAt:fx.now/1000,acknowledged:false};
           fx.ops.set(rec.operationId,rec);return json(env(rec));
         }else if(u.pathname==='/api/opencode/send'){
+          fx.sendAdmissions.push({operationId:body.operationId,snapshot:snapshotAt()});
           fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
           if(!rec)return json(env({error:'missing'}),404);
           if(rec.state!=='prepared')return json(env(enrich(rec)));
@@ -270,13 +273,15 @@
         .replace(/  <script src="[^"]+"><\/script>/g,'')
         .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),reader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
-      w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
+      w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     const waitSend=()=>until(()=>!api.state.sending,'send settle');
-    const recs=()=>[...fx.store].filter(([k])=>k.startsWith('pane_m_v1:manager:opencode:send:')).map(([,v])=>JSON.parse(v));
+    const coreState=()=>w.opcComposer.get().state(),shownId=()=>coreState().shown.main,pillNamed=text=>Object.values(coreState().pills).find(pill=>pill.text===text);
+    const intentForSend=post=>fx.ops.get(post?.operationId)?.intent;
+    const lastSendIntent=()=>intentForSend(fx.sendPosts.at(-1));
     await mount();
     box=el('draft');
     // U23: ?u23=p9 runs only P9's checks over this fixture's real phone page, and reports a non-empty result.
@@ -342,58 +347,101 @@
       api.state.target.witness===WIT_A&&api.state.chat.reader.backend==='opencode'&&el('draft').getClientRects().length>0&&
       el('state').textContent.includes('OpenCode Manager'));
 
-    // Send with no conversation watcher: no events read may be needed, one journaled POST, exact native evidence clears text.
+    // Send with no conversation watcher: no events read may be needed, one native POST, the captured pill's snapshot at admission.
     const eventsBefore=fx.requests.filter(([u])=>u.startsWith('/api/opencode/events')).length;
     fx.busy=true;edit('Long dictated original 雪 with everything, no crop.');
     const original=box.value;
     await api.send();await waitSend();await until(()=>fx.sendPosts.length===1,'first send');
     let op=fx.intentPosts.at(-1);
+    const admission=fx.sendAdmissions.find(row=>row.operationId===op.operationId),
+      admittedPills=admission?.snapshot?.pills?.filter(pill=>pill.sendId===op.operationId)||[];
     check('busy Send is a native steer: full original/submitted/target/delivery saved before the one POST and no watcher read',op.kind==='send'&&op.original===original&&op.submitted===original.trim()&&
       op.delivery==='steer'&&op.target.sessionId===SID_A&&op.target.witness===WIT_A&&fx.sendPosts.length===1&&
-      fx.requests.filter(([u])=>u.startsWith('/api/opencode/events')).length===eventsBefore&&recs().length===1);
-    check('the exact pending steer clears the unchanged draft and retains the full original',box.value===''&&recs()[0].intent.original===original&&
-      JSON.parse(fx.store.get('pane_m_v1:draft')).text===''&&el('original').value===original&&/Durably pending/.test(el('status').textContent));
+      fx.requests.filter(([u])=>u.startsWith('/api/opencode/events')).length===eventsBefore&&
+      admittedPills.length===1&&admittedPills[0].phase==='sending'&&admittedPills[0].text===original&&admittedPills[0].sendId===op.operationId);
+    check('the exact pending steer clears the unchanged draft and keeps the exact body and operation',box.value===''&&
+      admittedPills.length===1&&admittedPills[0].text===original&&fx.sendPosts.at(-1).operationId===op.operationId&&
+      lastSendIntent()?.original===original&&!Object.values(coreState().pills).some(pill=>pill.sendId===op.operationId)&&
+      el('status').textContent==='Delivered.');
 
-    // A draft edit while the pre-Send manager read is in flight cancels before any journal/POST.
+    // Send captures its pill: a later edit lives on the real fresh pill and never changes the captured body/destination.
     const postsBeforeRace=fx.sendPosts.length;
-    fx.deferManager=true;edit('Race original');const raceSend=api.send();await until(()=>fx.managerRelease,'manager deferred');
-    edit('Race changed while awaiting');fx.managerRelease();fx.deferManager=false;await raceSend;await waitSend();
-    check('a draft edit during the pre-Send read is refused before begin/POST',box.value==='Race changed while awaiting'&&fx.sendPosts.length===postsBeforeRace&&/Text changed/.test(el('status').textContent));
+    fx.deferManager=true;edit('Race original');const racePill=shownId(),raceSend=api.send();await until(()=>fx.managerRelease,'manager deferred');
+    const laterPill=shownId();edit('Race changed while awaiting');fx.managerRelease();fx.deferManager=false;await raceSend;await waitSend();
+    const raceAdmission=fx.sendAdmissions.find(row=>row.operationId===fx.sendPosts.at(-1).operationId);
+    check('a later draft edit during the pre-Send read never changes the captured Send; the fresh pill keeps its exact id, words and snapshot',laterPill!==racePill&&fx.sendPosts.length===postsBeforeRace+1&&
+      lastSendIntent()?.original==='Race original'&&lastSendIntent()?.submitted==='Race original'&&lastSendIntent()?.target.sessionId===SID_A&&
+      coreState().pills[laterPill]?.text==='Race changed while awaiting'&&
+      JSON.parse(fx.store.get('pane_composer_v1')).snapshot.pills.find(pill=>pill.id===laterPill)?.text==='Race changed while awaiting'&&
+      raceAdmission?.snapshot?.pills?.filter(pill=>pill.sendId===fx.sendPosts.at(-1).operationId).length===1&&
+      !fx.sendPosts.some(send=>intentForSend(send)?.original==='Race changed while awaiting')&&fx.sendPosts.slice(postsBeforeRace).every(send=>intentForSend(send)?.target.sessionId===SID_A));
     // A changed creation/directory witness is a different target, never silently adopted.
-    fx.witnessBump=true;edit('Witness changed');await api.send();await waitSend();
-    check('a changed OpenCode creation/directory witness is refused, not adopted',fx.sendPosts.length===postsBeforeRace&&/witness changed/.test(el('status').textContent)&&box.value==='Witness changed');
+    const postsAfterRace=fx.sendPosts.length;
+    fx.witnessBump=true;edit('Witness changed');const witnessPill=shownId();await api.send();await waitSend();
+    check('a changed OpenCode creation/directory witness is refused, not adopted',fx.sendPosts.length===postsAfterRace&&/witness changed/.test(el('status').textContent)&&
+      coreState().pills[witnessPill]?.phase==='failed'&&coreState().pills[witnessPill]?.text==='Witness changed');
     fx.witnessBump=false;
 
-    // A lost reply/held receipt keeps Send locked; reload restores that same operation and never posts again.
-    fx.busy=false;fx.holdAckAll=true;edit('Lost but never repeated.');await api.send();await waitSend();
-    const held=recs().find(r=>r.intent.original==='Lost but never repeated.');
-    check('a held receipt keeps the unresolved Send locked with one POST and its original',!!held&&fx.sendPosts.length===2&&el('send').disabled&&box.value==='Lost but never repeated.');
-    const posts=fx.sendPosts.length;
+    // A held native receipt keeps the captured pill Sending; reload makes it Failed with its retained id and no automatic POST.
+    fx.busy=false;fx.holdAckAll=true;edit('Lost but never repeated.');const heldPill=shownId();api.send();
+    await until(()=>fx.sendPosts.length===postsAfterRace+1,'the held POST');
+    check('a held receipt keeps the unresolved Send on its frozen pill with one POST and its original',fx.sendPosts.length===postsAfterRace+1&&
+      coreState().pills[heldPill]?.phase==='sending'&&coreState().pills[heldPill]?.text==='Lost but never repeated.'&&coreState().sendingNow===heldPill);
+    const posts=fx.sendPosts.length,heldId=coreState().pills[heldPill]?.sendId,
+      readsBeforeReload=(fx.receiptReads||[]).filter(id=>id===heldId).length;
     await mount();box=el('draft');
-    check('reload rebinds the same OpenCode target and restores the unresolved lock without a second POST',api.state.selected===SID_A&&el('send').disabled&&box.value==='Lost but never repeated.'&&fx.sendPosts.length===posts);
-    fx.holdAckAll=false;await api.pollReceipts();await until(()=>box.value==='','restored exact text clears');
-    check('on the exact delivered receipt the restored unchanged draft may clear, original retained',box.value===''&&fx.sendPosts.length===posts&&
-      recs().find(r=>r.operationId===held.operationId).handledAck===true);
+    const restored=pillNamed('Lost but never repeated.');
+    check('reload rebinds the same OpenCode target and restores the unresolved Send as Failed without a second POST',api.state.selected===SID_A&&
+      !!heldId&&!!restored&&restored.phase==='failed'&&restored.sendId===heldId&&fx.sendPosts.length===posts&&
+      (fx.receiptReads||[]).filter(id=>id===heldId).length===readsBeforeReload);
+    await until(()=>d.querySelector('#m-drafts .dr-pick[data-id="'+restored.id+'"]'),'the failed chip');
+    d.querySelector('#m-drafts .dr-pick[data-id="'+restored.id+'"]').click();
+    await until(()=>coreState().shown.main===restored.id,'the failed pill shown');
+    fx.holdAckAll=false;const retryBefore=fx.sendPosts.length;el('send').click();
+    await until(()=>fx.sendPosts.length===retryBefore+1,'the explicit retry POST');
+    await until(()=>!coreState().pills[restored.id],'the exact ACK removes the failed pill');
+    check('on the explicit same-id retry the exact delivered receipt removes only that failed pill',box.value===''&&fx.sendPosts.length===retryBefore+1&&
+      fx.sendPosts.at(-1).operationId===restored.sendId&&lastSendIntent()?.original==='Lost but never repeated.'&&lastSendIntent()?.target.sessionId===SID_A);
 
-    // Edited draft never clears; a delayed ACK for A cannot clear or hold B.
-    fx.holdAckAll=true;edit('A original');await api.send();await waitSend();
-    edit('Edited after the Send.');fx.holdAckAll=false;await api.pollReceipts();
-    check('an edited draft is never cleared by a delayed ACK and the original stays in the journal',box.value==='Edited after the Send.'&&
-      recs().find(r=>r.intent.original==='A original').handledAck===true);
-    fx.holdAckAll=true;await api.send();await waitSend();
-    const heldA=recs().find(r=>r.intent.original==='Edited after the Send.');
+    // Fresh later words survive A's exact ACK; a second Send waits behind A with no id or POST until the slot frees.
+    fx.holdAckAll=true;edit('A original');const aPill=shownId();const aSend=api.send();
+    await until(()=>fx.sendPosts.length===retryBefore+2,'A held POST');
+    const aId=fx.sendPosts.at(-1).operationId;
+    edit('Edited after the Send.');const editedPill=shownId();
+    fx.holdAckAll=false;await until(()=>!coreState().pills[aPill],'A exact ACK');await aSend;
+    check('an edited draft is never cleared by a delayed ACK and the original stays in its admission snapshot',
+      coreState().pills[editedPill]?.text==='Edited after the Send.'&&!coreState().pills[aPill]&&
+      fx.sendAdmissions.find(row=>row.operationId===aId)?.snapshot.pills.find(pill=>pill.sendId===aId)?.text==='A original');
+    fx.holdAckAll=true;const secondPill=shownId();api.send();
+    await until(()=>fx.sendPosts.length===retryBefore+3,'the second A held POST');
+    const secondId=fx.sendPosts.at(-1).operationId;
     await api.selectManager(SID_B);await until(()=>api.state.target.sessionId===SID_B,'B selected');edit('B draft must survive A.');
-    fx.holdAckAll=false;await api.pollReceipts();
-    check('a delayed OpenCode ACK for A neither clears nor holds B',box.value==='B draft must survive A.'&&!el('send').disabled&&
-      recs().find(r=>r.operationId===heldA.operationId).handledAck===true);
+    const bPill=shownId();api.send();
+    await until(()=>coreState().pills[bPill]?.phase==='waiting'&&!coreState().pills[bPill]?.sendId,'B waits with no id');
+    const waitingB=coreState().pills[bPill];
+    const noBPost=fx.sendPosts.length;
+    fx.holdAckAll=false;await until(()=>!coreState().pills[bPill],'B sends after A');
+    check('a delayed OpenCode ACK for A neither clears nor holds B',fx.sendPosts.length===noBPost+1&&
+      waitingB.text==='B draft must survive A.'&&waitingB.to?.sessionId===SID_B&&!waitingB.sendId&&
+      lastSendIntent()?.original==='B draft must survive A.'&&lastSendIntent()?.target.sessionId===SID_B&&
+      fx.sendPosts.at(-1).operationId!==secondId&&!coreState().pills[bPill]&&!coreState().pills[secondPill]);
 
-    // A first admission with a different body is a visible conflict, never a clear; the release link is the way out.
-    fx.conflictNext=true;edit('Conflict text');await api.send();await waitSend();
-    check('a native conflict is shown, not acknowledged, and holds the same Send',el('status').dataset.error==='true'&&/different|conflict/i.test(el('status').textContent)&&box.value==='Conflict text'&&el('send').disabled);
-    await api.pollReceipts();await until(()=>el('release').querySelector('button'),'held-Send explanation button');
-    el('release').querySelector('button').click();await until(()=>d.querySelector('.pane-held-send-dialog')?.open,'held-Send explanation');
-    d.querySelector('.pane-held-send-dialog button:last-child').click();await until(()=>!el('send').disabled,'released send');
-    check('I checked — release it clears only the hold and retains the original',!el('send').disabled&&recs().find(r=>r.intent.original==='Conflict text').releasedAt>0);
+    // A first admission with a different body is visibly refused, never acknowledged; Release retires, explicit retry reuses the id.
+    const conflictTarget=api.state.target?.sessionId;
+    fx.conflictNext=true;edit('Conflict text');const conflictPill=shownId();const conflictSend=api.send();
+    await until(()=>fx.sendPosts.length===noBPost+2,'the conflict POST');await conflictSend;await waitSend();
+    const conflictId=fx.sendPosts.at(-1).operationId;
+    check('a native conflict is shown, not acknowledged, and keeps the same Send',el('status').dataset.error==='true'&&/different|conflict/i.test(el('status').textContent)&&
+      coreState().pills[conflictPill]?.phase==='failed'&&coreState().pills[conflictPill]?.text==='Conflict text'&&coreState().pills[conflictPill]?.sendId===conflictId&&
+      lastSendIntent()?.target.sessionId===conflictTarget&&!el('release').querySelector('button'));
+    await until(()=>d.querySelector('#m-drafts .dr-pick[data-id="'+conflictPill+'"]'),'the conflict chip');
+    d.querySelector('#m-drafts .dr-pick[data-id="'+conflictPill+'"]').click();
+    await until(()=>coreState().shown.main===conflictPill,'the conflict pill shown');
+    const conflictRetry=fx.sendPosts.length;el('send').click();
+    await until(()=>fx.sendPosts.length===conflictRetry+1,'the same-id conflict retry');
+    await until(()=>coreState().pills[conflictPill]?.phase==='failed'&&/different|conflict/i.test(el('status').textContent),'the conflict retry refused');
+    check('an explicit retry repeats the same id/body once and stays visibly refused',fx.sendPosts.at(-1).operationId===conflictId&&
+      lastSendIntent()?.original==='Conflict text'&&lastSendIntent()?.target.sessionId===conflictTarget&&coreState().pills[conflictPill]?.sendId===conflictId);
 
     // ＋ New Manager on OpenCode: real catalog + variant, one persisted launch intent, no opening turn.
     const claudeLaunchBefore=fx.requests.filter(([u])=>u.startsWith('/api/claude/launch-manager')).length;
@@ -527,9 +575,11 @@
     fx.store.set('pane_m_v1:send:'+cOp.messageUuid,JSON.stringify(cOp));
     fx.claudeReceipts.set(cOp.messageUuid,{execution_id:fx.C.executionId,generation:1,message_uuid:cOp.messageUuid,original:cOp.original,submitted:cOp.submitted,durable:true,acknowledged:true,status:'acknowledged'});
     fx.store.set('pane_m_v1:target',SID_A);fx.store.set('pane_m_v1:draft',JSON.stringify({schemaVersion:1,target:SID_A,text:'OpenCode draft kept'}));
-    await mount();await until(()=>api.state.selected===SID_A&&api.state.target,'reload mixed');box=el('draft');box.value='OpenCode draft kept';
-    await api.pollReceipts();
-    check('a delayed Claude ACK for another target neither clears nor holds the OpenCode Manager draft',box.value==='OpenCode draft kept'&&!el('send').disabled);
+    await mount();await until(()=>api.state.selected===SID_A&&api.state.target,'reload mixed');box=el('draft');
+    edit('OpenCode draft kept');const foreignPill=shownId();
+    await api.poll();
+    check('a delayed Claude ACK for another target neither clears nor holds the OpenCode Manager draft',box.value==='OpenCode draft kept'&&coreState().pills[foreignPill]?.text==='OpenCode draft kept'&&!el('send').disabled&&
+      api.state.target?.sessionId===SID_A&&fx.store.get('pane_m_v1:send:'+cOp.messageUuid)===JSON.stringify(cOp)&&!fx.requests.some(([u])=>u.includes(cOp.messageUuid)));
     fx.store.set('pane_m_v1:target:opencode:'+SID_A,JSON.stringify(target(SID_A,'f'.repeat(64))));await mount();
     await until(()=>api.state.target?.sessionId===SID_A,'saved witness reload');const beforeStaleSend=fx.sendPosts.length;
     edit('Must not silently follow a replaced witness');await api.send();
@@ -654,8 +704,9 @@
         el('new-agent').value==='manager-gpt'&&el('new-oc-model').value==='2'&&el('new-oc-variant').value==='xhigh');
       check('launch status stays visible outside both phone boxes',status.textContent.length>0&&status.getBoundingClientRect().height>0&&
         !form.contains(status)&&!other.contains(status));
-      if(!waiting)check(runtime+' '+(sub?'↳':'＋')+': the unsent first message is a Sendable draft of its own; the original draft stays',
-        api.drafts().list().some(draft=>draft.text===(sub?text:'Hello, Manager-Session-950.'))&&box.value==='Phone crisis draft.');
+      if(!waiting){const expected=sub?text:'Hello, Manager-Session-950.';
+        check(runtime+' '+(sub?'↳':'＋')+': the unsent first message is a Sendable draft of its own; the original draft stays',
+          coreState().order.main.some(id=>coreState().pills[id]?.text===expected)&&box.value==='Phone crisis draft.');}
       fx.launchGate=null;fx.launchOutcome=null;fx.nativeOutcome=null;
     }
     api.state.launch=null;
@@ -676,23 +727,23 @@
 
     // U52: actual phone restore/adoption owns the same terminal observation, without replaying create or Send.
     fx.orphanId='0e6dec7c-926a-4e85-930f-1706a4bbda06';
-    const orphanKey='pane_m_v1:manager:opencode:launch:new:'+fx.orphanId,words='Saved missing phone opening 😀 Ω',
+    const orphanKey='pane_m_v1:composer-operations:opencode:launch:new:'+fx.orphanId,words='Saved missing phone opening 😀 Ω',
       missingLaunch={operationId:fx.orphanId,kind:'launch',phase:'uncertain',createdAt:fx.now+1,opening:words,
         intent:{schemaVersion:1,backend:'opencode',kind:'launch',operationId:fx.orphanId,name:'Missing launch',agent:'manager',model:{providerID:'openai',id:'gpt-6.1-sol-fast'}},
         selected:api.state.selected,selectionEpoch:api.state.selectionEpoch,selectionMarker:api.state.selectionMarker};
     fx.store.set(orphanKey,JSON.stringify(missingLaunch));
     const count404=()=>fx.requests.filter(([u])=>u.includes('/api/opencode/receipt?')&&u.includes(fx.orphanId)).length,
       beforePosts=fx.intentPosts.length+fx.sendPosts.length+fx.launches.length+fx.controlPosts.length,
-      oldSelected=api.state.selected,draftsBefore=api.drafts().list().filter(r=>r.text===words).length;
+      oldSelected=api.state.selected,pillsBefore=Object.values(coreState().pills).filter(pill=>pill.text===words).length;
     await mount();box=el('draft');await sleep(20);
     await api.loadManagers();await api.loadManagers();
     check('U52 phone: explicit missing launch is read once, watch retired and full opening handed back once',count404()===1&&api.state.launch===null&&
       JSON.parse(fx.store.get(orphanKey)).handledLaunch&&JSON.parse(fx.store.get(orphanKey)).opening===words&&
-      api.drafts().list().filter(r=>r.text===words).length===draftsBefore+1&&box.value==='Phone crisis draft.'&&api.state.selected===oldSelected&&
+      Object.values(coreState().pills).filter(pill=>pill.text===words).length===pillsBefore+1&&box.value==='Phone crisis draft.'&&api.state.selected===oldSelected&&
       /creation is unknown/.test(el('status').textContent)&&el('status').dataset.error!=='true');
     await mount();box=el('draft');await api.loadManagers();
     check('U52 phone reload: no repeated missing read, hand-back, notice or semantic POST',count404()===1&&
-      api.drafts().list().filter(r=>r.text===words).length===draftsBefore+1&&box.value==='Phone crisis draft.'&&
+      Object.values(coreState().pills).filter(pill=>pill.text===words).length===pillsBefore+1&&box.value==='Phone crisis draft.'&&
       !/creation is unknown/.test(el('status').textContent)&&beforePosts===fx.intentPosts.length+fx.sendPosts.length+fx.launches.length+fx.controlPosts.length);
     check('no fixture/script error escaped during the run',fx.postErrors.length===0);
     const passed=checks.filter(c=>c.passed).length;
