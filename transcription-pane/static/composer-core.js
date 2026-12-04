@@ -149,6 +149,12 @@
         }
         // R5: only one Send on its way per page. The next one's head remains queued.
         if (s.sendingNow && s.sendingNow !== id) return;
+        // Confirmed note Delete is an empty Save. Capture every preceding job's
+        // completed words in the existing Undo exactly when this Send can start.
+        if (job.empty && s.boxes[p.box].kind === 'note') {
+          if (p.text !== '') { p.undo = p.text; setText(p, ''); }
+          delete job.empty;
+        }
         if (!p.text.trim() && !kindOf(s, p.box).allowEmpty) {
           p.work.shift(); p.phase = 'writing'; p.to = null;
           ctx.notes.push('The ' + name(s, id) + ' had nothing to ' + kindOf(s, p.box).verb + '; it is back to writing.');
@@ -219,7 +225,8 @@
     p.phase = 'waiting'; p.note = '';
     if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', continuation: true,
       selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd, afterBreak: !!opts.afterBreak });
-    enqueue(ctx, p, { kind: 'send', stage: 'queued', ...(opts.parts ? { parts: opts.parts } : {}) });
+    enqueue(ctx, p, { kind: 'send', stage: 'queued', ...(opts.parts ? { parts: opts.parts } : {}),
+      ...(opts.empty && s.boxes[p.box].kind === 'note' ? { empty: true } : {}) });
     if (kind.closes) { if (s.stack.includes(p.box)) closeBoxNow(ctx, p.box, true); }
     else if (s.shown[p.box] === id) showFresh(ctx, p.box);
     pump(ctx, id);
@@ -262,7 +269,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers return a whole string with one Undo and unchanged-text apply; ordinary writing keeps the shown frozen pill and queues dictated cuts there while through closes and Sends only after success. Empty note Save is allowed. Reply blocks still join through one Send and acknowledgement removes only matching source. Captured launch ids cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers return a whole string with one Undo and unchanged-text apply; ordinary writing keeps the shown frozen pill and queues cuts while through closes and Sends only after success. Empty Save is allowed; confirmed note Delete atomically moves pre-delete words to the same Undo at Send admission. Reply joins acknowledgement isolation captured ids cleanup stops and named reload/storage gaps remain.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -443,7 +450,7 @@
         if (FROZEN.has(p.phase)) return no('This pill is already ' + p.phase + '.');
         if (front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, 'Send');
         const why = sendPill(ctx, p.id, { to: e.to, refineFirst: !!e.refineFirst, afterBreak: !!e.afterBreak,
-          selectionStart: e.selectionStart, selectionEnd: e.selectionEnd });
+          selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, empty: !!e.empty });
         if (why) return no(why);
         break;
       }

@@ -6443,6 +6443,10 @@ writer with one Undo, Cancel, changed-word drops and through-Save. An ordinary n
 its shown pill frozen; dictated cuts queue behind it, while typing uses the existing frozen-pill
 status and Cancel. Through closes at admission; reopening takes a fresh pill. This is port proof,
 not certification of the note window's surface binding.
+Confirmed note Delete uses the same Send with `empty: true`: once its preceding jobs finish and
+the page Send slot is free, the core puts the pre-delete words in its one Undo and submits empty
+text. Refusal or uncertainty keeps that Undo and the retained id; acknowledgement removes only
+that pill. `composer-note-delete.test.cjs` covers this contract, including reload and explicit retry.
 `dictation-engine.test.cjs` checks the extracted `opcDictation.engine`, including the shell's real
 audio-to-work-list path. The existing recorder view delegates to that same engine; its deferred
 desktop callers keep their current controls and delivery behavior.

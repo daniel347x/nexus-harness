@@ -477,10 +477,10 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note, and ✍️ from that root's outer history (noteSubject). Save and background RA&S pass the captured base, exact text and operation id for this root's key through the existing roots writer, and a lost reply stays that same operation. Desktop or no editor retains the equally sized inline card box, its own base, native focus, and an on-demand versions list whose Use and Keep both joined actions are ordinary note saves. Saved-view notes remain independent.,
+    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note, and ✍️ from that root's outer history (noteSubject). A local shared editor is recognised by open rather than a versions API. Save and background RA&S pass the captured base, exact text and operation id for this root's key through the existing roots writer, and a lost reply stays that same operation. Desktop or no editor retains the equally sized inline card box, its own base, native focus, and an on-demand versions list whose Use and Keep both joined actions are ordinary note saves. Saved-view notes remain independent.,
     // ]
     function noteApi() {
-      if (globalThis.opcNoteEditor?.registerVersions) return globalThis.opcNoteEditor;
+      if (globalThis.opcNoteEditor?.open) return globalThis.opcNoteEditor;
       try { return globalThis.parent?.opcNoteEditor || null; } catch (_) { return null; }
     }
     function rootVersions(key) {
