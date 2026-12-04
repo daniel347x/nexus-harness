@@ -22,7 +22,7 @@
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. A closed single-text view clears when its acknowledged pill leaves; a later shown pill keeps its own words. Idle problem notes retain the error mark without blocking the pill. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
+  //   comment=One textarea strip recorder controls and derived status view for any composer box. Core words and passage edits keep the caret without another store. A closed acknowledged view clears only its old words. Cancel reads this box's waiting Send or block writer after the box advances, so the same control stops the actual core continuation. Hardware opening shows starting and controls use the shared tap owner. No queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
@@ -33,7 +33,7 @@
     const shown = () => c.state().shown[box];
     const waiting = s => {
       const here = s.pills[s.shown[box]];
-      return here?.phase === 'waiting' ? here : (s.order[box] || []).map(id => s.pills[id]).find(p => p.phase === 'waiting' && p.work.some(j => j.kind === 'send'));
+      return here?.phase === 'waiting' ? here : (s.order[box] || []).map(id => s.pills[id]).find(p => p.phase === 'waiting' && p.work.some(j => j.kind === 'send' || j.kind === 'write'));
     };
     const act = fn => { const out = fn(); if (out?.refused && !out.ask) options.notice?.(out.refused, false); return out; };
     const button = (className, text) => {

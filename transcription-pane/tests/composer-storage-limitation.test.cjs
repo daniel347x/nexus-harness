@@ -69,7 +69,7 @@ test('accepted limitation: writes failing through an acknowledged Send lose the 
   assert.deepEqual(healthy, core.snapshot(before.c.state()));
   assert.deepEqual(savedPill(env, id), {
     id: 'p1', box: 'main', color: 'yellow', role: null, text: words, undo: null,
-    phase: 'writing', to: null, sendId: null, note: '',
+    phase: 'writing', to: null, sendId: null, note: '', version: 1,
   });
   assert.equal(healthy.nextPill, 2);
   assert.equal(healthy.nextSend, 1);
@@ -169,7 +169,7 @@ test('control: a retained send id survives reload and the next Send reuses it fo
   assert.deepEqual(savedPill(env, id), {
     id: 'p1', box: 'main', color: 'yellow', role: null, text: words, undo: null,
     phase: 'failed', to: 'Manager A', sendId: failed.sendId,
-    note: 'Delivery was not acknowledged; it may have arrived.',
+    note: 'Delivery was not acknowledged; it may have arrived.', version: 1,
   });
 
   // Reload restores the failed pill with the same id and destination.

@@ -86,7 +86,7 @@ const AFTER = '[USER]\nGood, thanks.';
 const WRITER = '### The keyboard\nThe assistant says the keyboard button stays big while idle.';
 
 function page(options = {}) {
-  const c = clock(), store = new Map();
+  const c = clock(), store = options.storage || new Map();
   const state = {
     history: options.history ?? HISTORY, item: options.item ?? ITEM, after: options.after ?? AFTER,
     refineText: options.refineText ?? 'The cleaned dictated words are here.',
@@ -128,6 +128,7 @@ function page(options = {}) {
       history: state.history, item: state.item, after: state.after, historyBytes: state.history.length, afterBytes: state.after.length }) };
     if (u.startsWith('/api/note-writer')) {
       const body = JSON.parse(text); state.writers.push(body); state.events.push('writer');
+      await options.beforeWriter?.(body);
       return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
         text: typeof options.writerText === 'function' ? options.writerText(body) : options.writerText ?? WRITER }) };
     }
@@ -161,7 +162,7 @@ function page(options = {}) {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js',
-    'dictation.js', 'dictation-flow.js', 'note-editor.js', 'reply.js'].map(name => {
+    'dictation.js', 'dictation-flow.js', 'note-editor.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'reply.js'].map(name => {
       const source = read(name);
       // Argument-contract tests expose the exact existing function; no production function body is replaced.
       return name === 'reply.js' && options.exposeReplyChain
@@ -172,7 +173,12 @@ function page(options = {}) {
   ctx.opcNoteEditor.configure({ structureClock, notify: (text, error) => state.notices.push({ text, error }) });
   ctx.opcReply.configure({ structureClock, prefix: 'test_replies_v1:',
     host: { target: () => ({ session: 'claude:sess1', name: 'Manager-Session-1' }), focus() {},
-      origin: () => options.origin || null,
+      origin: () => options.origin || { executionId: 'fixture-Manager', uuid: 'fixture-uuid', generation: 1 },
+      deliver: async context => {
+        state.sends.push(context.text); state.sendOptions.push(context); state.events.push('send');
+        if (options.beforeSend) return options.beforeSend(context);
+        return { acknowledged: true, sendId: context.sendId };
+      },
       send: (text, intent) => { state.sends.push(text); state.sendOptions.push(intent); state.events.push('send');
         return { id: 'd' + state.sends.length, store: { get: () => null, nameOf: () => 'yellow', mark() {} } }; } } });
   const q = sel => document.body.querySelector(sel);

@@ -340,6 +340,55 @@ const sendPosts=(f)=>f.requests.filter(([url,method])=>url==='/api/opencode/send
 const intentPosts=(f)=>f.requests.filter(([url,method])=>url==='/api/opencode/intent'&&method==='POST');
 const savedSnapshot=f=>JSON.parse(f.storage.getItem('pane_composer_v1')).snapshot;
 
+function nativeLaunchBox() {
+  const base=fakePane(),bodies=[],native=new Map(),control={refuse:true};
+  const response=(data,status=200)=>({ok:status<400,status,text:async()=>JSON.stringify({schemaVersion:1,backend:'claude',...data}),json:async()=>data});
+  const server={...base,handle:async(url,options={})=>{
+    if(url==='/api/claude/launch-defaults')return response({defaults:{name:'Manager-Session-356',model:'claude-opus-5-5',effort:'xhigh'}});
+    if(url.startsWith('/api/claude/sessions'))return response({sessions:[],hasMore:false,status:'complete'});
+    if(url==='/api/claude/launch-manager'){
+      const body=JSON.parse(options.body);bodies.push(body);
+      if(control.refuse)return response({status:'refused',error:'fixture host refused the launch'},409);
+      const already=native.has(body.nativeUuid);
+      if(!already)native.set(body.nativeUuid,body);
+      return response({uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid,alreadyLaunched:already,sent:false});
+    }
+    return base.handle(url,options);
+  }};
+  const f=phoneRules(server,{dom:true});
+  f.el('new-runtime').value='claude';f.el('new-name').value='Manager-Session-356';
+  f.el('new-model').value='claude-opus-5-5';f.el('new-effort').value='xhigh';f.el('new-opening').checked=false;
+  return {...f,bodies,native,control};
+}
+
+test('phoneLaunchManager: refused Start retries the identical retained nativeUuid; a fresh pill starts with a different UUID',async()=>{
+  const f=nativeLaunchBox();await f.api.openNewManager();
+  f.el('new-opening').checked=false;
+  f.composer.type(f.composer.state().shown.new,'Exact opening paragraphs.');
+  await f.api.launchManager();
+  const failed=Object.values(f.composer.state().pills).find(p=>p.box==='new'&&p.phase==='failed');
+  assert.ok(failed.sendId);assert.equal(f.bodies.length,1);assert.equal(f.native.size,0);
+  const first=f.bodies[0];f.control.refuse=false;await f.api.launchManager();
+  assert.equal(f.bodies.length,2);assert.deepEqual(f.bodies[1],first);
+  assert.equal(f.bodies[1].nativeUuid,failed.sendId);assert.equal(f.native.size,1);
+  f.el('new-name').value='Manager-Session-357';await f.api.openNewManager();
+  f.el('new-opening').checked=false;
+  f.composer.type(f.composer.state().shown.new,'A genuinely new opening.');
+  await f.api.launchManager();
+  assert.equal(f.bodies.length,3);assert.notEqual(f.bodies[2].nativeUuid,first.nativeUuid);assert.equal(f.native.size,2);
+  assert.equal(f.requests.filter(([url,method])=>/\/api\/(?:claude|opencode)\/send/.test(url)&&method==='POST').length,0);
+});
+
+test('phoneLaunchManager: changing a failed pill’s launch choices mints a new UUID without changing its words',async()=>{
+  const f=nativeLaunchBox();await f.api.openNewManager();
+  f.el('new-opening').checked=false;
+  const id=f.composer.state().shown.new;f.composer.type(id,'Words stay while the model changes.');await f.api.launchManager();
+  f.el('new-model').value='claude-sonnet-5-5';f.control.refuse=false;await f.api.launchManager();
+  assert.equal(f.bodies.length,2);assert.notEqual(f.bodies[0].nativeUuid,f.bodies[1].nativeUuid);
+  assert.equal(f.bodies[1].model,'claude-sonnet-5-5');assert.equal(f.native.size,1);
+  assert.equal(f.api.state.launch?.opening,'Words stay while the model changes.');
+});
+
 for(const which of ['new','sub'])for(const result of ['created','failed','uncertain','edited meanwhile'])
 test('session-start words on an OpenCode '+which+' launch: '+result,async()=>{
   const server=fakePane(),f=phoneRules(server,{dom:true}),core=f.composer;

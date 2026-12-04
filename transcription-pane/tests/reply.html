@@ -17,7 +17,8 @@ globalThis.opcContextBootstrap = (async () => {
   } catch (_) {}
 })();
 </script>
-<script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script src="../static/drafts.js"></script><script src="../static/edit-records.js"></script><script src="../static/note-editor.js"></script>
+<script src="../static/structure-pass.js"></script><script src="../static/dictation.js"></script><script src="../static/composer-core.js"></script><script src="../static/composer.js"></script><script src="../static/composer-view.js"></script><script src="../static/composer-delivery.js"></script><script src="../static/reply.js"></script>
 <script>
 // reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
 // provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
@@ -58,7 +59,7 @@ globalThis.opcContextBootstrap = (async () => {
   try {
     localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','k');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');
     localStorage.setItem('refine_think_level','xhigh');localStorage.setItem('refine_note_writer_thinking','max');
-    R.configure({host:{target:()=>target,send(text){if(refuse)throw new Error(refuse);sent.push(text);return 'd1';}}});R.shelf(document.getElementById('row'));
+    R.configure({host:{target:()=>target,origin:()=>target,deliver(context){if(refuse)throw new Error(refuse);sent.push(context.text);return {acknowledged:true,handedOver:true};}}});
     // ---- Phase 1: an empty box, the standard Refine
     check('it opens at once, empty, the box focused, over the text box',open()&&box().value===''&&document.activeElement===box()&&getComputedStyle(layer()).position==='fixed'&&$('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
     check('Phase 1 reads Refine · After --- · RA&B · ✍️ Full · ✍️ Short, the go button last; the message shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Short'&&
@@ -178,10 +179,10 @@ globalThis.opcContextBootstrap = (async () => {
     // the other's event has not reached yet
     const K='item:opencode:'+SID+'@tabs',stored=()=>JSON.parse(replyRaw(K)||'null'),sentThere=[],opening={star:{key:K,ref:'r2'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two tabs.'};
     const frame=document.createElement('iframe');frame.style.cssText='position:fixed;left:-3000px;width:420px;height:400px';
-    frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','drafts.js','edit-records.js','note-editor.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
+    frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','drafts.js','edit-records.js','note-editor.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','composer-delivery.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
     document.body.append(frame);await new Promise(r=>frame.onload=r);
     const T=frame.contentWindow,B=T.opcReply,inT=s=>T.document.querySelector('.opc-reply '+s),typeThere=t=>{const b=inT('textarea');b.value=t;b.dispatchEvent(new T.Event('input',{bubbles:true}));};
-    B.configure({host:{target:()=>target,send(text){sentThere.push(text);return 'd2';}}});B.shelf(T.document.getElementById('row'));
+    B.configure({host:{target:()=>target,origin:()=>target,deliver(context){sentThere.push(context.text);return {acknowledged:true,handedOver:true};}}});
     R.open(opening);type('Initial words');await sleep(20);
     check('another tab follows the store with no reload: its gold ↩ and its chip',B.waiting(K)&&!!T.document.querySelector('.opc-reply-chip'));
     B.open(opening);

@@ -1184,6 +1184,41 @@ async function replyManagerOrigin(row) {
     claudeEnvelope(await fetchClaudeTarget(row.targetRef, null), row);
   return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
 }
+// @beacon[
+//   id=opc-pane@deliverCoreReply,
+//   slice_labels=opc-pane,opc-composer,
+//   kind=ast,
+//   comment=Desktop Reply's thin direct adapter into the same retained-id delivery as the phone. Reuse existing native readiness reconnect validation transport and busy-steer rules without staging a legacy draft or editing the desktop main Send owners. Only the Reply core pill and its exact acknowledgement own clearing; captured work never follows later selection.,
+// ]
+function deliverCoreReply(context) {
+  const current = () => {
+    const c = opcComposer.get(), p = c.state().pills[context.pill];
+    if (!c.state().owner || context.signal.aborted || !p || p.sendId !== context.sendId || p.text !== context.text)
+      throw new Error('This Reply job no longer owns its pill; words stay.');
+  };
+  const transport = opcComposerDelivery.create({
+    busy: claudeBusy,
+    async claudeReady(t, job) {
+      current();
+      if (!isClaudeManager(t) && reconnectableManager(t)) {
+        const record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), null), t);
+        current();
+        const ready = await awaitReconnectedManager(t, record, current);
+        t = await fetchClaudeTarget(ready.targetRef, null);
+        current();
+      }
+      const data = await claudeStateThroughGap(t, current); current();
+      const busy = claudeBusy(data.liveState), blocked = busy && claudeSteerBlock(data.liveState);
+      if (blocked) throw new Error('The Manager is busy: ' + busy + '. Nothing was queued.');
+      return { ...t, liveState: data.liveState };
+    },
+    async claudeRequest(path, body) { current(); const data = await claudeRequest(path, body); current(); return data; },
+    claudeReceipt(op, data) { claudeEnvelope(data, op.target); return opcComposerDelivery.claudeAcknowledgement(op, data); },
+    async openCodeReady(t) { current(); const data = await openCodeManagerApi().validate(t.sessionId); current(); return data; },
+    openCodeRequest: (path, body) => opcOpenCodeManager.request(path, body),
+  });
+  return transport.send(context);
+}
 let lastCurrentManager = null;
 // @beacon[
 //   id=opc-pane@olderManagerView,
@@ -4158,7 +4193,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The editor's dictation, composition state and drafts, Reply's read-only Programs lookup and staged ordinary Send with per-attempt outcome, backend-qualified controls and recovery, and global shortcuts. Reply owns its shortcuts while open. RA&S, held Send controls and the dictation menu keep their existing actions and close rules.,
+//   comment=The unchanged desktop main drafts controls recovery and shortcuts surround shared core Reply. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4176,8 +4211,8 @@ function wire() {
       paintDraftBox();
     } catch (e) { drafts = null; $('drafts').hidden = true; status('drafts unavailable (' + e.message + '); the box keeps one draft as before', 'err'); }
   } else if ($('drafts')) $('drafts').hidden = true;
-  // The reply view (reply.js) over this page, covering the text box: its message is one ordinary draft sent by the ordinary Send, a
-  // stopped Send leaving it on a chip; the ↩ on the conversation's heads (sessions frame) opens it through parent.opcReply.
+  // Shared Reply uses the page core, with direct Manager delivery and its own kept pills.
+  // Only non-Manager OpenCode follow/manual hands over to the deferred desktop owner.
   globalThis.opcReply?.configure({ host: {
     target() {
       const oc = state.ocManagerTarget, t = state.claudeTarget;
@@ -4192,13 +4227,20 @@ function wire() {
       return currentManagerFrame()?.read(backend === 'opencode' ? {sessionId:id} : {executionId:id}, true);
     },
     managerOrigin: replyManagerOrigin,
-    send(text, {automatic=false, origin=null, originals=null, replyCurrent=null} = {}) {
+    deliver(context) {
+      const origin=context.to, target=origin.target || origin;
+      if (origin.backend === 'claude' || !origin.target) return deliverCoreReply({...context,to:target});
+      // Explicit day-3 exception: non-Manager OpenCode follow/manual words transfer
+      // once to the existing desktop owner. This is acceptance of the handoff,
+      // not a retained-id delivery claim for the text-only legacy transport.
+      const text=context.text, automatic=true, originals=null, replyCurrent=null;
       if (!drafts) throw new Error('drafts are unavailable on this page');
       const alt = originals && originals.length ? { text: originals.join('\n\n'), kind: 'original' } : null;
       const d = drafts.stage(text, alt);
       // Said once as its chip appears: it is its own draft, sent by id, so the box, ＋ and dictation cannot touch it (drafts.stage).
       status('↩ Reply sending by itself from its ' + drafts.nameOf(d.id) + ' chip · the box is untouched: keep dictating, ＋ is safe', 'info');
-      return { id: d.id, store: drafts, outcome: send(d.id,automatic,undefined,origin,replyCurrent) };
+      void send(d.id,automatic,undefined,origin,replyCurrent);
+      return {acknowledged:true,handedOver:true,sendId:context.sendId};
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));

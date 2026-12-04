@@ -161,7 +161,7 @@ test('reply: explicit recorder continuation waits for the last chunk and structu
   f.talk(); await f.tap('.opc-dictation-mic'); await settle();
   const r=f.ctx.opcReply.reply('item:claude:sess1@instruction');
   assert.equal(f.bodies('refine').length,2);
-  assert.equal(r.instruction.text,r.instruction.refined);
+  assert.equal(r.instruction.meta.cleanedVersion,r.instruction.version || 0);
   assert.equal(f.q('.opc-dictation-chunk').textContent,'📤');
   await f.tap('.opc-dictation-chunk'); await settle();
   assert.equal(typeof release,'function');
@@ -200,7 +200,7 @@ for (const mode of ['short','full']) test('reply: RA&B '+mode+' reuses an exact 
   openInstruction(f); f.replyDictation(CHUNK);
   await dictatePause(f); await settle(); await finishOnly(f);
   const r=f.ctx.opcReply.reply('item:claude:sess1@instruction');
-  assert.equal(r.instruction.text,r.instruction.refined);
+  assert.equal(r.instruction.meta.cleanedVersion,r.instruction.version || 0);
   f.q('.opc-note-ras').click(); f.q('.opc-reply-rab-whole-'+mode).click(); await settle(160);
   assert.equal(f.bodies('refine').length,1,'RA&B does not clean completed chunks a second time');
   assert.equal(f.state.writers.length,1);
@@ -242,7 +242,7 @@ test('reply: a stale prepared instruction snapshot cannot bypass ordinary Refine
   assert.equal(transcriptionOf(f.bodies('refine')[0].text),'Current words.');
 });
 
-test('reply: a pill continuation uses captured Reply authority only after structure and the existing automatic Send owner', async () => {
+test('reply: a pill continuation uses captured Reply authority only after structure and the page core Send slot', async () => {
   const original={kind:'captured Manager'},options={origin:original,refineText:raw=>transcriptionOf(raw)};
   let release; options.beforeStructure=()=>new Promise(done=>{release=done;});
   const f=page(options),{key}=await openReplyPill(f);
@@ -252,8 +252,9 @@ test('reply: a pill continuation uses captured Reply authority only after struct
   options.origin={kind:'another Manager selected later'};
   release(); await settle(160);
   assert.equal(f.state.sends.length,1);
-  assert.equal(f.state.sendOptions[0].origin,original,'the ordinary origin captured at the tap is retained');
-  assert.equal(f.state.sendOptions[0].automatic,true,'the existing automatic owner handles earlier Send waits');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.state.sendOptions[0].to)),original,'the exact destination captured at the tap is retained');
+  assert.equal(f.state.sendOptions[0].sendId,f.ctx.opcComposer.get().state().recent[0].sendId,'the core owns the one acknowledged Send');
+  assert.equal(f.ctx.opcComposer.get().state().pills[f.ctx.opcComposer.get().state().shown.main].text,'','nothing was staged into main');
   assert.match(f.state.sends[0],new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
   assert.match(f.state.sends[0],/REPLY TO AN EARLIER MESSAGE/);
 });
@@ -270,7 +271,10 @@ test('reply: an unapplied chunk keeps edited words and takes the existing plain 
   assert.equal(f.state.writers.length,0);
   assert.equal(f.state.sends.length,0);
   assert.equal(f.q('textarea').value,'Words edited while the chunk was refining.');
-  assert.equal(f.ctx.opcReply.reply('item:claude:sess1@instruction').instruction.alt.parked,true,'the unaccepted result stays available through the existing parked alternate');
+  const source=f.ctx.opcReply.reply('item:claude:sess1@instruction').instruction;
+  assert.equal(source.text,'Words edited while the chunk was refining.');
+  assert.equal(JSON.parse(f.ctx.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p=>p.id===source.id).text,source.text);
+  assert.equal(Object.values(f.ctx.opcComposer.get().state().pills).some(p=>p.alt?.parked),false,'no parked alternate owns another copy');
 });
 
 test('reply: primary continuation cleans an unprocessed prefix before the existing Short block writer', async () => {
@@ -294,7 +298,8 @@ test('reply: Close keeps the reply as the owner of a chunk still out; it lands a
   await settle(120); await f.advance(500); await settle(120);
   assert.equal(f.ctx.opcReply.isOpen(), false);
   const pill = f.ctx.opcReply.reply(key).pills[0];
-  assert.equal(pill.text, 'Pill words before.\n\n## The dictated part\n\n' + UNMARKED, 'the stored pill is the owner; it kept the late chunk and its final structure pass');
+  assert.equal(pill.text, 'Pill words before.\n\n' + UNMARKED, 'the stored pill is the owner; it kept the late chunk cleanup');
+  assert.equal(f.bodies('structure').length,0,'Close cuts but does not Finish or add a background structure pass');
   assert.equal(f.state.sends.length, 0);
 
   assert.equal(f.ctx.opcReply.open({ star: { key, ref: null }, who: 'assistant', text: 'The keyboard button stays big while idle.' }), true);

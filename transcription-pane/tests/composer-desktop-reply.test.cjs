@@ -1,0 +1,91 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const {webcrypto} = require('node:crypto');
+const read = file => fs.readFileSync(path.join(__dirname,'../static',file),'utf8');
+const app = read('app.js');
+// Exact production entry bodies, not replacements for them. The surrounding
+// desktop IO functions are inert protocol endpoints in this closed Node proof.
+const direct = app.slice(app.indexOf('function deliverCoreReply('),app.indexOf('let lastCurrentManager'));
+const start = app.indexOf('    deliver(context) {',app.indexOf('globalThis.opcReply?.configure'));
+const legacy = 'function desktopReplyHost(context) {' + app.slice(start+'    deliver(context) {'.length,app.indexOf('\n    focus()',start)).replace(/,\s*$/,'');
+function fixture(backend) {
+  const storage=new Map(),records=new Map(),observations=[],accepted=[],sent=[];
+  const target=backend==='claude'?{backend:'claude',executionId:'cc-fixture',uuid:'fixture-uuid',generation:1,targetRef:'fixture-target',role:'Manager',source:'host'}:
+    {backend:'opencode',sessionId:'ses_123456789abcABCDEFGHIJKLMN',witness:'a'.repeat(64)};
+  const control={ack:false,mismatch:false,stageFails:false};
+  const reply=data=>({schemaVersion:1,backend,...data});
+  const ctx={console,crypto:webcrypto,AbortController,URLSearchParams,DOMException,setTimeout,clearTimeout,
+    localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},addEventListener(){},removeEventListener(){},
+    isClaudeManager:()=>true,reconnectableManager:()=>false,claudeBusy:()=>false,claudeSteerBlock:()=>false,
+    claudeStateThroughGap:async()=>({liveState:{}}),
+    claudeEnvelope(data,t){if(data.schemaVersion!==1||data.backend!=='claude'||data.executionId!==t.executionId||data.generation!==t.generation)throw Error('desktop envelope mismatch');return data;},
+    claudeRequest:async(url,body)=>{
+      observations.push({url,body});
+      if(!records.has(body.messageUuid)){records.set(body.messageUuid,body);accepted.push(body);}
+      const original=records.get(body.messageUuid);
+      return reply({executionId:target.executionId,generation:target.generation,receipt:{
+        execution_id:target.executionId,generation:target.generation,message_uuid:body.messageUuid,
+        original:control.mismatch?'wrong':original.original,submitted:original.submitted,durable:true,
+        acknowledged:control.ack,uncertain:!control.ack}});
+    },
+    openCodeManagerApi:()=>({validate:async()=>({target})}),
+    status(){},state:{},
+    drafts:{stage(text){if(control.stageFails)throw Error('inert staging refusal');const d={id:'legacy-'+(accepted.length+1),text};accepted.push(d);return d;},nameOf:id=>id},
+    send(id){sent.push(id);return Promise.resolve();},
+  };
+  ctx.globalThis=ctx;vm.createContext(ctx);
+  vm.runInContext(['refine-core.js','structure-pass.js','opencode-manager.js','composer-core.js','composer.js','composer-delivery.js'].map(read).join('\n;\n'),ctx);
+  const request=async(route,body)=>{
+    observations.push({url:route,body});
+    const id=body.operationId;
+    let record=records.get(id);
+    if(route==='intent'){
+      if(!record){record={operationId:id,kind:'send',intent:body,nativeId:'msg_123456789abcABCDEFGHIJKLMN',state:'prepared',acknowledged:false};records.set(id,record);}
+    }else if(route==='send'){
+      if(record.state==='prepared'){accepted.push(record);record.state=control.ack?'delivered':'uncertain';record.acknowledged=control.ack;}
+    }
+    if(control.ack&&record.state!=='prepared'){record.state='delivered';record.acknowledged=true;}
+    return reply({...record,...(control.mismatch&&route==='send'?{nativeId:'msg_123456789abcZZZZZZZZZZZZZZ'}:{})});
+  };
+  ctx.opcOpenCodeManager=Object.freeze({...ctx.opcOpenCodeManager,request});
+  vm.runInContext(direct+'\n'+legacy,ctx);
+  const core=ctx.opcComposer.get();core.openBox('reply:desktop','reply',null);
+  core.register('reply:desktop',{capture:()=>target,send:context=>ctx.deliverCoreReply(context)});
+  const id=core.receive('Exact desktop Reply words. 😀',{box:'reply:desktop'}).pill;
+  return {ctx,core,id,target,control,accepted,observations,sent,storage};
+}
+for(const backend of ['claude','opencode']) {
+  test('desktop Reply '+backend+' retains id and words after uncertainty; exact ACK removes only that pill with one semantic delivery',async()=>{
+    const f=fixture(backend);f.core.send(f.id);await f.core.settled();
+    const failed=f.core.state().pills[f.id];
+    assert.equal(failed.phase,'failed');assert.equal(failed.text,'Exact desktop Reply words. 😀');assert.ok(failed.sendId);
+    const before=failed.sendId;
+    assert.equal(f.accepted.length,1);
+    f.control.ack=true;f.core.send(f.id);await f.core.settled();
+    assert.equal(f.core.state().pills[f.id],undefined);assert.equal(f.accepted.length,1);
+    const ids=f.observations.filter(x=>x.body).map(x=>x.body.messageUuid||x.body.operationId);
+    assert.ok(ids.every(id=>id===before));
+  });
+  test('desktop Reply '+backend+' exact receipt mismatch never clears words and retained id',async()=>{
+    const f=fixture(backend);f.control.ack=true;f.control.mismatch=true;
+    f.core.send(f.id);await f.core.settled();
+    const failed=f.core.state().pills[f.id];
+    assert.equal(failed.phase,'failed');assert.equal(failed.text,'Exact desktop Reply words. 😀');assert.ok(failed.sendId);
+    const saved=JSON.parse(f.storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===f.id);
+    assert.equal(saved.sendId,failed.sendId);assert.equal(saved.text,failed.text);
+  });
+}
+test('desktop non-Manager Reply transfers once only after accepted legacy staging; failed staging keeps the core owner',async()=>{
+  const f=fixture('opencode'),origin={backend:'opencode',target:{id:'legacy-session'}};
+  f.core.register('reply:desktop',{capture:()=>origin,send:context=>f.ctx.desktopReplyHost(context)});
+  f.control.stageFails=true;f.core.send(f.id);await f.core.settled();
+  const failed=f.core.state().pills[f.id],id=failed.sendId;
+  assert.equal(failed.text,'Exact desktop Reply words. 😀');assert.equal(failed.phase,'failed');assert.equal(f.accepted.length,0);assert.equal(f.sent.length,0);
+  f.control.stageFails=false;f.core.send(f.id);f.core.send(f.id);await f.core.settled();
+  assert.equal(f.accepted.length,1);assert.equal(f.accepted[0].text,'Exact desktop Reply words. 😀');
+  assert.equal(f.sent.length,1);assert.equal(f.core.state().pills[f.id],undefined);
+  assert.equal(f.core.state().recent[0].sendId,id);
+});
