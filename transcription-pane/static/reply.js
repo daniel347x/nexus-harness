@@ -8,7 +8,8 @@
  *      button, and RA&B) or full (✍️ Full beside it: the prompt as it always was); a checkbox sheet (one block skips it). The heading is simply the block's first line, so it renders on the sheet and the card and stays in the quote of the
  *      message; a block without one (an old stored pill, or Claude left it out) is read whole, as ever. His instruction does double duty:
  *      where it makes clear what he wants to ask about a block, that block also carries a draft of his words after a REPLY_DRAFT_MARK line
- *      (splitDraft), never part of the summary; where it doesn't, it carries none and the box stays empty.
+ *      (splitDraft), never part of the summary. The writer cites exact source passages; writerBlocks accounts for every source word,
+ *      with only explicit agent directions removed. Unassigned words and new topics get kind: 'words' blocks, with no sent summary.
  *   3. One pill per block, in the draft chips' look: its summary, and the box for his own words, each pill refining on its own. A draft
  *      is simply the pill's text, already clean (refined), for him to edit, Refine or clear.
  * RA&B (Refine, then the blocks) and ✍️ Short / Full from the instruction free the box for his reply while they run: the instruction waits above as a one-line stub with the chain's
@@ -27,7 +28,7 @@
  * write), so a stale tab never writes over newer words and words edited in two tabs both stay. A record that fails validation becomes
  * a reply holding its raw text, so nothing about it can stop a page. Nothing is stored anywhere else, and a turn needs no star
  * (context.ref: the row's ref). The context is the whole turn, however long (context.whole), never the note's head-and-tail crop.
- * The prompts are fixed defaults (REPLY_* in refine-defaults.js); the rest is note-editor.js's engine, so neither keeps a copy.
+ * The prompts are fixed defaults (REPLY_* in refine-defaults.js); Reply supplies its own system to note-editor.js's shared request engine.
  * The message he is answering stays in view through all three phases (messageView in note-editor.js, shared with the Edit Note window).
  * What each control does at this moment is one table (TIPS): the desktop's hover text, set with each label in paint, and on the phone the
  * same words under a ? (showHelp). */
@@ -59,14 +60,83 @@
   // A block's heading, its first line when that is a Markdown heading, without the marks; '' when it has none.
   const HEADING_MARK = /^\s*#{1,6}[ \t]+/;
   const headingOf = summary => HEADING_MARK.test(summary) ? summary.replace(HEADING_MARK, '').split('\n')[0].replace(/(?:[ \t]+#+)?[ \t]*$/, '').replace(/[*`]/g, '') : '';
-  // A block as Claude wrote it, split at its first bare REPLY_DRAFT_MARK: the summary before it, the draft of his words after it. The quote
+  // A block as Claude wrote it, split at its first bare REPLY_DRAFT_MARK: the summary before it, source quotations after it. The quote
   // to the Manager is made from the summary, so nothing after a marker reaches it, wherever on a line the marker sits; one merely mentioned,
   // in backticks or quotes (a turn about this very code), is text. No marker, or nothing after it: a blank box.
   function splitDraft(block) {
+    const own = block.split('\n', 1)[0].trim() === REPLY_WORDS_MARK;
+    if (own) block = block.includes('\n') ? block.slice(block.indexOf('\n') + 1).trimStart() : '';
     const hit = new RegExp('(^|[^`\'"‘“])' + REPLY_DRAFT_MARK + '(?![`\'"’”])').exec(block);
-    if (!hit) return { summary: block, draft: '' };
+    if (!hit) return { summary: block, draft: '', ...(own ? { kind: 'words' } : {}) };
     const at = hit.index + hit[1].length;
-    return { summary: block.slice(0, at).replace(/\s+$/, ''), draft: block.slice(at + REPLY_DRAFT_MARK.length).replaceAll(REPLY_DRAFT_MARK, '').trim() };
+    return { summary: block.slice(0, at).replace(/\s+$/, ''), draft: block.slice(at + REPLY_DRAFT_MARK.length).trim(), ...(own ? { kind: 'words' } : {}) };
+  }
+  // @beacon[
+  //   id=opc-pane@replyWriterBlocks,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The Reply writer's source-backed boundary: drafts cite exact captured source passages; only explicitly quoted agent directions may be removed. Build text from source in source order, never model rewrites. Every unassigned passage becomes a words-only block. Malformed attribution or reasoning cannot erase source; a tool call combines only its summary blocks. This changes no composer or Send owner.,
+  // ]
+  function writerBlocks(text, source, call = false) {
+    const quotes = value => {
+      try { const list = JSON.parse(value); return Array.isArray(list) && list.every(s => typeof s === 'string' && s.trim()) ? list : []; }
+      catch (_) { return value.trim() ? [value.trim()] : []; }  // an exact legacy draft is also a source quotation
+    };
+    const raw = writerReasoning(text) ? [] : engine().parseBlocks(text), removed = [], blocks = [];
+    for (const part of raw) {
+      if (part.split('\n', 1)[0].trim() === REPLY_OMIT_MARK) {
+        try {
+          const list = JSON.parse(part.slice(part.indexOf('\n') + 1));
+          if (Array.isArray(list) && list.every(s => typeof s === 'string' && s.trim())) removed.push(...list);
+        } catch (_) { /* unusable removal evidence removes nothing */ }
+      } else {
+        const block = splitDraft(part);
+        if (block.summary.trim() && !reasoningBlock(block)) blocks.push({ ...block, passages: quotes(block.draft) });
+      }
+    }
+    if (call) {
+      const related = blocks.filter(b => b.kind !== 'words');
+      if (related.length > 1) {
+        const passages = related.flatMap(b => b.passages);
+        const joined = { summary: related.map(b => b.summary).join('\n\n'), draft: passages.length ? JSON.stringify(passages) : '', passages };
+        blocks.splice(0, blocks.length, joined, ...blocks.filter(b => b.kind === 'words'));
+      }
+    }
+    const claims = [], overlaps = (start, end, list = claims) => list.some(c => start < c.end && end > c.start);
+    const locate = passages => {
+      const found = []; let from = 0;
+      for (const passage of passages) {
+        let at = source.indexOf(passage, from);
+        while (at >= 0 && (overlaps(at, at + passage.length) || overlaps(at, at + passage.length, found))) at = source.indexOf(passage, at + 1);
+        if (at < 0) return [];  // never accept a partial or paraphrased draft
+        found.push({ start: at, end: at + passage.length }); from = at + passage.length;
+      }
+      return found;
+    };
+    for (const block of blocks) claims.push(...locate(block.passages).map(c => ({ ...c, block })));
+    // A draft wins over a conflicting removal. Each removed quotation must identify actual, still-unassigned source.
+    for (const passage of removed) claims.push(...locate([passage]).map(c => ({ ...c, omit: true })));
+    claims.sort((a, b) => a.start - b.start);
+    const result = [], fallback = { summary: '### Your words', kind: 'words' };
+    const append = (block, words) => {
+      if (!words.trim()) return;
+      const last = result.at(-1);
+      if (last?._block === block) last.draft += '\n\n' + words.trim();
+      else result.push({ summary: block.summary, ...(block.kind === 'words' ? { kind: 'words' } : {}), draft: words.trim(), _block: block });
+    };
+    let at = 0;
+    for (const claim of claims) {
+      append(fallback, source.slice(at, claim.start));
+      if (!claim.omit) append(claim.block, source.slice(claim.start, claim.end));
+      at = claim.end;
+    }
+    append(fallback, source.slice(at));
+    // Requested topics without words retain the ordinary empty-box lifecycle. Never use a model-written draft as text.
+    for (const block of blocks) if (!claims.some(c => c.block === block) && !block.draft.trim()) {
+      const next = result.findIndex(b => blocks.indexOf(b._block) > blocks.indexOf(block));
+      result.splice(next < 0 ? result.length : next, 0, { summary: block.summary, draft: '', ...(block.kind === 'words' ? { kind: 'words' } : {}), _block: block });
+    }
+    return result.map(({ _block, ...block }) => block);
   }
   // A chain on this page is working on the reply: RA&B's or the instruction's Refine, a pill's, or Claude writing its blocks.
   const running = r => jobs.has('i:' + r.key) || writers.has(r.key) || r.pills.some(p => jobs.has(p.id));
@@ -175,7 +245,7 @@
     } catch (_) { /* a dropped target's version remains until the next save; the logical reply no longer shows it */ }
     for (const pill of r.pills) {
       const saved = publishTarget(pill.id, r.key, 'replyPill', pill, {
-        summary: pill.summary, color: pill.color, ticked: pill.ticked, unread: pill.unread, refined: pill.refined || '',
+        summary: pill.summary, kind: pill.kind, color: pill.color, ticked: pill.ticked, unread: pill.unread, refined: pill.refined || '',
       });
       if (!saved || saved.outcome === 'memoryOnly') return false;
     }
@@ -208,7 +278,7 @@
       // pill records this page last saved).
       const shell = (reply.pills || []).find(item => item.id === pid);
       const state = pill.record.at >= entry.record.at || !shell ? fields
-        : { ...fields, unread: shell.unread, ticked: shell.ticked, summary: shell.summary, color: shell.color };
+        : { ...fields, unread: shell.unread, ticked: shell.ticked, summary: shell.summary, kind: shell.kind, color: shell.color };
       pills.set(pid, { ...prior, ...state, id: pid, text: pill.record.text, alt: pillAlt });
     }
     reply.pills = [...pills.values()];
@@ -321,11 +391,11 @@
   // Every field a painter, a Send or a merge reads, so a record that passes can stop nothing.
   const isObject = o => !!o && typeof o === 'object' && !Array.isArray(o);
   const isTarget = t => isObject(t) && typeof t.text === 'string' && typeof (t.refined ?? '') === 'string' && (t.alt == null || (isObject(t.alt) && typeof t.alt.text === 'string'));
-  const isPill = p => isTarget(p) && typeof p.id === 'string' && /^p[0-9a-z]*$/.test(p.id) && typeof p.summary === 'string' && Number.isSafeInteger(p.color) && p.color >= 0;
+  const isPill = p => isTarget(p) && typeof p.id === 'string' && /^p[0-9a-z]*$/.test(p.id) && typeof p.summary === 'string' && (p.kind == null || p.kind === 'words') && Number.isSafeInteger(p.color) && p.color >= 0;
   const isHolding = h => h == null || (isTarget(h) && (h.writeOnly == null || typeof h.writeOnly === 'boolean') && (h.send == null || typeof h.send === 'boolean') && (h.pick == null || (Array.isArray(h.pick) && h.pick.every(id => typeof id === 'string'))));
   // r.sheet: Claude's blocks waiting for his choice ({blocks: [{summary, draft}], asked}); r.said: what a chain that ended with the view
   // closed said ({text, error}), for the status line on reopening and the ↩ chip's mark.
-  const isSheet = s => s == null || (isObject(s) && typeof s.asked === 'string' && Array.isArray(s.blocks) && s.blocks.length > 0 && s.blocks.every(b => isObject(b) && typeof b.summary === 'string' && typeof b.draft === 'string'));
+  const isSheet = s => s == null || (isObject(s) && typeof s.asked === 'string' && Array.isArray(s.blocks) && s.blocks.length > 0 && s.blocks.every(b => isObject(b) && typeof b.summary === 'string' && typeof b.draft === 'string' && (b.kind == null || b.kind === 'words')));
   const isSaid = s => s == null || (isObject(s) && typeof s.text === 'string' && (s.sendStop == null || typeof s.sendStop === 'boolean'));
   const isReply = (r, key) => isObject(r) && r.schemaVersion === 1 && r.key === key && Number.isFinite(r.at) && (r.ref == null || typeof r.ref === 'string') && (r.active == null || typeof r.active === 'string')
     && isObject(r.turn) && typeof r.turn.session === 'string' && typeof r.turn.excerpt === 'string' && isTarget(r.instruction) && Array.isArray(r.pills) && r.pills.every(isPill) && isHolding(r.holding)
@@ -551,7 +621,7 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The existing per-target Reply Refine for its instruction and topic pills, extended with an optional exact dictated region and the shared Scribe doubt block. Manual requests retain their bytes and behavior. Recorded results keep the caret and use the same unchanged-text apply or parked alternate even with the view closed. Context prompts costs cancellation and region-triggered structure retain their existing owners; no second Refine job.,
+  //   comment=The existing per-target Reply Refine for instruction, related and words-only pills. Words-only pills explicitly use message mode with no summary. Optional exact dictated regions carry Scribe doubt; results keep the caret and the same unchanged-text apply or parked alternate even when closed. Costs cancellation and region-triggered structure keep their owners; no second job.,
   // ]
   async function refine(r, target, mode, region = null, doubted = null) {
     const id = targetId(r, target), running = jobs.get(id);
@@ -569,7 +639,7 @@
     let applied = false;
     try {
       say(r, 'Refining… reading the turn’s conversation');
-      const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '', call: turn.kind === 'call' });
+      const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.kind === 'words' ? '' : target.summary || '', call: turn.kind === 'call', message: target.kind === 'words' });
       say(r, 'Refining… ' + turn.said);
       const doubt = region ? core.doubtedWords(transcription, doubted) : '';
       const request = core.buildRequest({ transcription, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries,
@@ -799,17 +869,18 @@
     return gate.send(id ?? targetId(r, shownTarget(r)), () => send(r, chosen, bound));
   }
 
-  // The blocks' request: the note writer's one composer in the reply's words, the whole turn as the subject, his instruction as the
-  // existing text, short or full (mode; full is the reply's request as it always was), for the turn's kind (Dan's own message, or a
-  // tool call: REPLY_WRITER_KINDS; an assistant's reply, or none, as always).
+  // The note writer's one request composer, with Reply's source-backed system and existing-text wrapper rather than note
+  // classification. Short changes only summaries. Kinds identify his own earlier message or a tool call; unrelated words stay separate.
   function blocksRequest(key, turn, asked, mode, kind, wholeConversation = false) {
     const request = engine().writerRequest({ context: { item: key } }, turn, asked,
-      { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK,
+      { system: REPLY_WRITER_SYSTEM_ADDITION, existing: REPLY_WRITER_EXISTING_PREAMBLE, callReminder: REPLY_WRITER_CALL_REMINDER,
+        item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK,
         rules: REPLY_WRITER_RULES, mode, kind, kinds: REPLY_WRITER_KINDS, wholeConversation });
     if (wholeConversation) request.system += '\n\nThis reply goes to a different Manager session that has not seen the source conversation. ' +
-      'Give each block a full, self-contained summary of its topic from the entire source conversation, before and after the replied-to turn, not just the nearby turns. ' +
+      'Give each related summary block a full, self-contained summary of its topic from the entire source conversation, before and after the replied-to turn, not just the nearby turns. ' +
       'Use relevant facts in the <after> section too; it contains the later conversation in this mode. Attribute the old Manager’s words to the source, not to the recipient. ' +
-      'Keep Short concise without omitting relevant facts, use the conversation around a tool call as context for its one block, and then draft Dan’s words as usual.';
+      'Keep only summaries concise in Short mode. Words-only blocks have no summary. Use the conversation around a tool call as context for its one summary block. ' +
+      'Keep Dan’s exact source passages, their order and the removed-directions list unchanged; never summarize, expand or rewrite his message.';
     return request;
   }
   // A known reasoning envelope in the writer's visible text, not a literal inline code reference to the tag.
@@ -824,7 +895,7 @@
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one Short or Full writer for both direct buttons and RA&B. Reject a reasoning envelope before the shared block splitter can treat it as prose. Failure keeps the instruction and holding words. The handoff choice still reads the whole source conversation and asks for full topic summaries; ordinary requests keep their bytes and a tool call keeps one block.,
+  //   comment=The one Short or Full writer for direct buttons and RA&B. Account for the captured instruction through writerBlocks before it can leave its owner: exact source drafts plus explicit removed directions and words-only blocks for everything unassigned. A reasoning envelope is never prose; source still survives it. Failure keeps instruction and holding words. Handoffs retain whole-conversation summaries and calls combine only related blocks.,
   // ]
   async function writeBlocks(r, mode = 'short', through = false, wholeConversation = replyDestination(r).toCurrent) {
     const already = writers.get(r.key);
@@ -856,12 +927,8 @@
       let reply = null;
       try { reply = await response.json(); } catch (_) { reply = null; }
       if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
-      if (writerReasoning(reply.text)) throw new Error(reasoningFailure);
-      let blocks = E.parseBlocks(reply.text).map(splitDraft).filter(b => b.summary.trim());
-      if (blocks.some(reasoningBlock)) throw new Error(reasoningFailure);
-      if (!blocks.length) throw new Error('Claude answered with no text');
-      // A tool call is one block, whatever came back: the summaries in order, and any drafts of his words in order (never a summary in a draft).
-      if (call && blocks.length > 1) blocks = [{ summary: blocks.map(b => b.summary).join('\n\n'), draft: blocks.map(b => b.draft).filter(Boolean).join('\n\n') }];
+      const blocks = writerBlocks(reply.text, asked, call);
+      if (!blocks.length) throw new Error(writerReasoning(reply.text) ? reasoningFailure : 'Claude answered with no text');
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       if (writers.get(r.key) === mine) writers.delete(r.key);
       written = true; land(r, blocks, asked, mode, through, seconds);
@@ -897,7 +964,7 @@
           ' for them' + (gaps.length < blocks.length ? '; the other drafts are in their pills' : '') + '. Say it (or Drop the pill), then Send.'));
     }
     if (blocks.length === 1) { const added = addPills(r, blocks, asked); return void away(r, added.kept || 'One ' + mode + ' block, in ' + seconds + ' s: ' + (added.said || draftSaid(r, blocks) || 'say what you want about it, then Send.')); }
-    r.sheet = { blocks: blocks.map(({ summary, draft }) => ({ summary, draft })), asked }; put(r);
+    r.sheet = { blocks, asked }; put(r);
     if (view?.reply === r) showPicker(r);
     away(r, 'Claude wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.' + (r.holding ? ' What you say stays in the box below.' : ''));
   }
@@ -908,9 +975,9 @@
   function showPicker(r) {
     const { blocks, asked } = r.sheet, held = !!r.holding, sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
     sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
-    const ticks = blocks.map(({ summary, draft }) => {
+    const ticks = blocks.map(({ summary, draft, kind }) => {
       const row = el('label', 'opc-note-block'), tick = el('input'), column = el('div', 'opc-reply-block'), body = el('div', 'opc-note-block-text opc-note-md');
-      tick.type = 'checkbox'; engine().drawBlock(body, summary); column.append(body); if (draft) column.append(el('p', 'opc-reply-block-draft', '✎ ' + draft));
+      tick.type = 'checkbox'; tick.checked = kind === 'words'; engine().drawBlock(body, summary); column.append(body); if (draft) column.append(el('p', 'opc-reply-block-draft', '✎ ' + draft));
       row.append(tick, column); list.append(row);
       return tick;
     });
@@ -940,7 +1007,8 @@
   }
   // Chosen blocks become pills, each in the first colour no pill of this reply holds. The instruction that went has done its work, so it
   // empties and the first new pill takes the box; words said meanwhile (asked: what went) stay where they are, and it answers what to say.
-  // A draft is the pill's text, already clean (refined: RA&S has nothing to do until he edits it), unread until the box shows it, and it
+  // A draft is the pill's text, already clean (refined: RA&S has nothing to do until he edits it), unread until the box shows it. A
+  // words-only block already contains his exact source, not a newly written reply: its checked sheet choice counts without another tap. It
   // opens at its head with the caret at its end, ready to add to. Words in the holding box go into the one new pill at once (pour), the
   // box staying on them; with several new pills and words to place, those pills pulse (holding.pick) until he taps the one they go to.
   // accept (RA&B → Send, about to send them): the drafts are his as written, so none waits unread. at: the new block that takes the box
@@ -949,9 +1017,9 @@
   function addPills(r, blocks, asked, accept = false, at = 0) {
     settle(r);
     const added = [];
-    for (const { summary, draft } of blocks) {
+    for (const { summary, draft, kind } of blocks) {
       const used = new Set(r.pills.map(p => p.color)), color = palette().findIndex((_, i) => !used.has(i));
-      const pill = { id: 'p' + Math.random().toString(36).slice(2, 10), summary, color: color < 0 ? 0 : color, ...blank(), ...(draft ? { text: draft, refined: draft, ...(accept ? {} : { unread: true }) } : {}) };
+      const pill = { id: 'p' + Math.random().toString(36).slice(2, 10), summary, ...(kind === 'words' ? { kind } : {}), color: color < 0 ? 0 : color, ...blank(), ...(draft ? { text: draft, refined: draft, ...(accept || kind === 'words' ? {} : { unread: true }) } : {}) };
       if (draft) carets.set(pill, { start: draft.length, end: draft.length, top: 0 });
       r.pills.push(pill); added.push(pill);
     }
@@ -1000,9 +1068,10 @@
   //   id=opc-pane@replySection,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One pill as the Manager reads it: a header names the earlier turn, speaker, conversation and permanent item key, then quotes the topic summary above Dan's words. A tool call is named with its tool and Dan's own turn is a follow-up. The actual captured destination, not the composer, decides whether the source is this conversation or another one.,
+  //   comment=One pill as the Manager reads it: words-only kind sends just Dan's text with no summary or earlier-turn wrapper. A related block names the earlier turn and item key then quotes its topic summary above his words; calls name the tool and his own turn is a follow-up. The captured destination decides this versus another conversation.,
   // ]
   function section(r, pill, target) {
+    if (pill.kind === 'words') return pill.text.trim();
     const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time), call = t.who === 'call', mine = t.who === 'user';
     const tool = toolOf(t) ? '`' + toolOf(t) + '` ' : '', from = t.speaker || 'the assistant';
     const who = mine ? 'my message' : call ? (own ? 'your ' + tool + 'tool call' : 'the ' + tool + 'tool call from ' + from) : own ? 'your reply' : 'the reply from ' + from;
@@ -1016,7 +1085,7 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble the chosen pills as one draft through ordinary Send and retain the captured Reply authority checks. Once staged, only that draft owns the submitted words. Report an ordinary Send stop or uncertain outcome on this Reply, with that draft's chip and the next step; do not restage or retry. Unchosen pills stay here.,
+  //   comment=Assemble chosen pills through ordinary Send with captured Reply authority. Words-only source text may literally discuss reasoning tags; the writer reasoning guard still applies to generated related blocks. Once staged only that draft owns submitted words. Report stops or uncertainty with its chip and next step; no restage or retry. Unchosen pills stay here.,
   // ]
   async function send(r, only = null, bound = null) {
     if (submitting.has(r)) return 'pending';
@@ -1025,7 +1094,7 @@
     const chosen = only || r.pills.filter(goes), host = config.host;
     if (!chosen.length) { away(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
     if (chosen.some(p => jobs.has(p.id))) { away(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
-    if (chosen.some(p => writerReasoning(p.summary) || p.text === p.refined && writerReasoning(p.text))) {
+    if (chosen.some(p => p.kind !== 'words' && (writerReasoning(p.summary) || p.text === p.refined && writerReasoning(p.text)))) {
       away(r, 'Not sent: a pill contains the writer’s reasoning. Copy any of your words you want to keep, then Drop that pill and try Short or Full again.', true);
       return 'refused';
     }
@@ -1193,23 +1262,23 @@
   const TIPS = {
     instruction: {
       title: 'Asking for summary blocks',
-      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets exactly one. If you also say what you want to ask, Claude drafts your words for the block they belong to. With ElevenLabs, pause and tap 📤 to continue to Short blocks; ✍️ Full chooses Full blocks. The chunks and final structure finish first. Hold 📤 for Finish only, without advancing.',
+      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets at most one related summary. If you also say what you want to ask, Claude drafts your words for the block they belong to. New, unrelated topics are welcome: they get checked words-only blocks, with no summary above your words when sent. Your words stay verbatim; only directions to the refinement agent or writer are lifted out. With ElevenLabs, pause and tap 📤 to continue to Short blocks; ✍️ Full chooses Full blocks. The chunks and final structure finish first. Hold 📤 for Finish only, without advancing.',
       refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
       after: 'Clean up only the part of your instruction after the last break line (---, ... or …) or the selection; the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Short or ✍️ Full.',
       chain: 'Refine and Blocks in one tap: choose Refine → Short blocks, Refine → Full blocks, After --- → Short blocks or After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else only after the last break line (---, ... or …) outside code fences, else the whole instruction. An exact completed Refine of the whole instruction is reused; later edits or unprocessed words still take the chosen cleanup. Then Claude writes blocks exactly as ✍️ Short or ✍️ Full does, from the complete instruction with only that passage replaced. Your words asking for a full summary still win. → Send beside a choice goes on to Send: once the blocks come, if every block has a draft of your words and you said nothing meanwhile, they go to the Manager as one reply, as written, with no further tap; otherwise it stops at the pills and says why. While it runs, the box is free for what you want to say about a block (the instruction waits above it as one line, with Cancel): one block takes those words at once; with several, tap the pill they go to. You can also close this and go on: it carries on, and the reply\'s ↩ chip shows it working, then sent, or waiting for you. With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
       rabRefine: 'Selection, else the whole instruction',
       rabBreak: 'Selection, else after the last break line (---, ... or …), else the whole instruction',
       send: 'the same, then Send with no further tap, and this view closes at once: it all runs in the background. If every block comes back with a draft of your words, the drafts go to the Manager as written, as one reply. A block with no draft stops it at the pills: nothing is sent, the ↩ chip says so, and the reply opens on what still needs you.',
-      go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn (exactly one for a tool call), for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription. From the tap, the holding box is free for what you want to say about a block; the instruction waits above with Stop Claude. One block takes your words at once; with several, choose where they go.',
+      go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn (exactly one for a tool call you are answering, none if all your words are unrelated), for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. New topics get words-only blocks, with no summary. Claude reads the turn and writes the blocks, on your subscription. From the tap, the holding box is free for what you want to say about a block; the instruction waits above with Stop Claude. One block takes your words at once; with several, choose where they go.',
       full: 'The same as ✍️ Short, with FULL summary blocks: each one keeps the detail, names, numbers and next steps, as long as its topic needs. Leave the box empty for one block per topic, or give a hint or other instructions; your words are drafted as ✍️ Short drafts them. On your subscription. The same holding box takes what you say while Claude writes, with Stop Claude on the instruction above it.',
     },
     pill: {
       title: 'Replying to this block',
       lead: 'One pill per block. Tap a pill, say what you want about its block in the box, then Send. ✎ on a pill is a draft of your words, written from your instruction: it goes with Send once you have opened it here. With ElevenLabs, pause and tap 📤 to finish the chunks and structure, then use this same Reply Send. Hold 📤 for Finish only.',
-      refine: 'Clean up what you are saying about this block, the words the Manager will read under its summary. Nothing is sent yet. It cleans up the selection, or the whole text, with your Refine settings; the turn, its conversation and this block’s summary go as context.',
+      refine: 'Clean up what you are saying about this block, the words the Manager will read. Nothing is sent yet. It cleans up the selection, or the whole text, with your Refine settings; the turn, its conversation and any related block summary go as context. A words-only block has no summary.',
       after: 'Clean up only the part after the last break line (---, ... or …) or the selection; the text above it stays as it is. Nothing is sent yet.',
       chain: 'Choose Refine, then Send (the selection, else the whole response) or After ---, then Send (the selection, else the text after the last break line: ---, ... or …; else the whole response). That rule cleans up EVERY checked pill not yet refined, in parallel; a selection narrows only the pill in the box. Then it sends exactly those pills. An unchanged draft is already clean. If any Refine fails, or a chosen pill changes meanwhile, nothing is sent.',
-      go: manager => 'Once you have said what you want about each block (one pill above per block), send your reply: every pill with a check mark goes to ' + manager + ' as one message, your actual next message, each block’s summary above your words. Sent pills disappear; the others stay for later.',
+      go: manager => 'Once you have said what you want about each block (one pill above per block), send your reply: every pill with a check mark goes to ' + manager + ' as one message, your actual next message. Related blocks quote their summaries above your words; words-only blocks send just your words, as an ordinary chat turn. Sent pills disappear; the others stay for later.',
     },
     picker: {
       title: 'Choosing your blocks',
@@ -1690,6 +1759,6 @@
     reply: key => replies.get(key) || null, keys: () => [...replies.keys()], request: () => view?.lastRequest ?? null, writeRequest: () => lastWrite, blocksRequest,
     structureRequest: () => view?.lastStructureRequest ?? null,
     writing: key => writers.has(key),
-    text: () => view?.box.value ?? null, section, collect, GC_AGE, GC_COUNT,
+    text: () => view?.box.value ?? null, section, writerBlocks, collect, GC_AGE, GC_COUNT,
   });
 })();

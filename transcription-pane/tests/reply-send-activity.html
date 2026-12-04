@@ -93,7 +93,7 @@
       const select=async i=>{if(isPhone)await w.page.selectManager(fx.managers[i].executionId);else await w.page.select(fx.managers[i].targetRef);};
       const start=async(key=KEY)=>{const n=fx.providers.length;w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});edit($('textarea'),'My answer is yes.');$('.opc-note-ras').click();$('.opc-reply-rab-whole-short-send').click();await until(()=>fx.providers.length===n+1,'instruction Refine');};
       const writer=async n=>{fx.providers[n].resolve('My answer is yes.');await until(()=>fx.writers.length>n,'block writer');};
-      const land=async(n=0,{gap=false,during=null}={})=>{fx.writers[n].resolve(`${M}\n### First\nFirst summary.\n`+(gap?'':`${DM}\nYes, reply ${n+1}.`));during?.();await until(()=>!w.opcReply.writing(n?KEY2:KEY),'writer finish');await sleep(20);};
+      const land=async(n=0,{gap=false,during=null}={})=>{fx.writers[n].resolve(`${M}\n### First\nFirst summary.\n`+(gap?'':`${DM}\n["My answer is yes."]`));during?.();await until(()=>!w.opcReply.writing(n?KEY2:KEY),'writer finish');await sleep(20);};
       const viewOnly=async()=>{
         if(isPhone){await w.page.openSession({schemaVersion:1,type:'open-session',session:{...fx.managers[1],label:'Manager'}},{readOnly:true});return w.page.state.viewing?.executionId;}
         // The real sessions viewer's browse(readOnly) as well as the editor host; no synthetic target assignment.
@@ -300,7 +300,7 @@
         w.opcReply.open({star:{key:KEY2,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});
         e.edit(e.$('textarea'),'Say yes to the first topic.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short').click();
         await until(()=>fx.providers.length===1,'instruction Refine');fx.providers[0].resolve('Say yes to the first topic.');
-        await until(()=>fx.writers.length===1,'block writer');fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\nYes to the first topic.`);
+        await until(()=>fx.writers.length===1,'block writer');fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n["Say yes to the first topic."]`);
         await until(()=>!w.opcReply.writing(KEY2),'writer finish');await sleep(20);
         e.$('.opc-reply-close')?.click();await sleep(20);
         const drafted=()=>chips().filter(c=>c.textContent.startsWith('↩ 1 · '));
@@ -418,14 +418,14 @@
           if(activity==='plus-new-draft'){
             const replyPost=fx.posts[1];
             check(name+' · the reply sends once, from its own staged chip and with its whole text',after.sent.length===1&&fx.posts.length===2&&fx.stages.length===1&&
-              replyPost?.body.original===fx.stages[0].text&&replyPost.body.submitted.includes('**User says:**\n\nYes, reply 1.'),after);
+              replyPost?.body.original===fx.stages[0].text&&replyPost.body.submitted.includes('**User says:**\n\nMy answer is yes.'),after);
             check(name+' · the new draft keeps exactly the typed words and is not sent',store.activeId()===plus.id&&box.value==='NEW DRAFT WORDS'&&store.get(plus.id)?.text==='NEW DRAFT WORDS'&&plus.openedWith===''&&
               !String(fx.posts[1]?.body.submitted||'').includes('NEW DRAFT WORDS')&&!String(fx.posts[0]?.body.submitted||'').includes('NEW DRAFT WORDS'),after);
             check(name+' · the draft that was in the box before ＋ is untouched',plus.beforeUnchanged&&store.get(plus.beforeId)?.text===plus.beforeText,after);
             check(name+' · staging says the reply sends by itself from its own chip',plus.seen.some(t=>t.includes('↩ Reply sending by itself from its')),{seen:plus.seen,after});
           }
           if(!activity.startsWith('queued-')&&after.sent.length===(activity==='second-chain'?1:0)){
-            const staged=fx.stages.find(s=>s.text.includes('Yes, reply 1.')),n=fx.posts.length;
+            const staged=fx.stages.find(s=>s.text.includes('My answer is yes.')),n=fx.posts.length;
             d.querySelector('.dr-chip[data-id="'+staged.id+'"]')?.click();const loaded=box.value===staged.text,note=store.get(staged.id)?.note;
             e.send();await until(()=>fx.posts.length===n+1,'manual recovery');scenarios.at(-1).manual={loaded,note,sent:e.snapshot().sent.length,status:e.status()};
           }

@@ -29,6 +29,7 @@ function element(tag, owner) {
     append(...nodes) { for (const c of nodes) { if (typeof c !== 'object') continue; c.parentNode = this; this.children.push(c); } },
     prepend(...nodes) { for (const c of nodes.reverse()) { c.parentNode = this; this.children.unshift(c); } },
     insertBefore(c, ref) { c.parentNode = this; const i = this.children.indexOf(ref); if (i < 0) this.children.push(c); else this.children.splice(i, 0, c); return c; },
+    before(c) { this.parentNode?.insertBefore(c, this); },
     replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); },
     remove() { this.isConnected = false; if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); },
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }, blur() {},
@@ -123,7 +124,7 @@ function page(options = {}) {
   const fetch = async (url, init = {}) => {
     const u = String(url), text = String(init.body || '');
     state.fetches.push({ url: u, body: text });
-    if (u.startsWith('/api/item-stars/note-context')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1,
+    if (u.startsWith('/api/item-stars/note-context')) return { ok: true, status: 200, json: async () => ({ schemaVersion: 1, ...(options.kind ? { kind: options.kind } : {}),
       history: state.history, item: state.item, after: state.after, historyBytes: state.history.length, afterBytes: state.after.length }) };
     if (u.startsWith('/api/note-writer')) {
       const body = JSON.parse(text); state.writers.push(body); state.events.push('writer');

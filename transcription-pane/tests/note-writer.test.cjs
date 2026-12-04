@@ -26,7 +26,7 @@ vm.createContext(ctx);
 vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-settings.js') + '\n' + read('context-service.js') + '\n' + read('edit-records.js') + '\n' + read('note-editor.js') + '\n' + read('reply.js') + '\n;globalThis.__texts = { addition: NOTE_WRITER_SHORT_ADDITION, ' +
   'reminder: NOTE_WRITER_SHORT_REMINDER, system: NOTE_WRITER_SYSTEM_PROMPT, reply: REPLY_WRITER_SYSTEM_ADDITION, mark: NOTE_WRITER_BLOCK_MARK, draft: REPLY_DRAFT_MARK, ' +
   'userNote: NOTE_WRITER_USER_ADDITION, userReply: REPLY_WRITER_USER_ADDITION, callNote: NOTE_WRITER_CALL_ADDITION, callReply: REPLY_WRITER_CALL_ADDITION, ' +
-  'callReminder: NOTE_WRITER_CALL_REMINDER, itemPreamble: NOTE_WRITER_ITEM_PREAMBLE, replyItemPreamble: REPLY_WRITER_ITEM_PREAMBLE };', ctx);
+  'callReminder: NOTE_WRITER_CALL_REMINDER, replyCallReminder: REPLY_WRITER_CALL_REMINDER, itemPreamble: NOTE_WRITER_ITEM_PREAMBLE, replyItemPreamble: REPLY_WRITER_ITEM_PREAMBLE };', ctx);
 const E = ctx.opcNoteEditor.engine, R = ctx.opcReply, T = ctx.__texts;
 // Each case as its own writer sends it: the note by writeNote's call, the reply by writeBlocks's (no mode: the call before short mode).
 const request = (c, mode) => c.kind === 'reply' ? R.blocksRequest(c.key, c.data, c.existing, mode)
@@ -69,23 +69,26 @@ test('any mode but short is full', () => {
   assert.deepEqual(R.blocksRequest(CASES['reply-blank'].key, CASES['reply-blank'].data, '', 'tiny'), request(CASES['reply-blank'], 'full'));
 });
 
-test('a reply\'s short request keeps its own rules: the note prompt, the reply addition, then the short addition', () => {
+test('a reply\'s short request keeps its source-backed rules without inheriting note classification, then the short addition', () => {
   const short = request(CASES['reply-instruction'], 'short'), at = text => short.system.indexOf(text);
-  assert.equal(at(T.system.replaceAll('{{block_mark}}', T.mark)), 0);
-  assert.ok(at('THIS TIME THE BLOCKS ARE FOR A REPLY') > 0 && at('THIS TIME THE BLOCKS ARE FOR A REPLY') < at('THIS TIME: SHORT SUMMARIES'));
-  assert.ok(short.system.endsWith(T.addition) && short.system.includes('EVERY block opens with its own heading') && short.system.includes(T.draft));
+  assert.equal(at(T.system.replaceAll('{{block_mark}}', T.mark)), -1);
+  assert.equal(at('THIS TIME THE BLOCKS ARE FOR A REPLY'), 0);
+  assert.ok(at('THIS TIME THE BLOCKS ARE FOR A REPLY') < at('THIS TIME: SHORT SUMMARIES'));
+  assert.ok(short.system.endsWith(T.addition) && short.system.includes('EVERY content block opens with its own heading') && short.system.includes(T.draft));
   assert.ok(short.user.includes(T.mark + '\n### A few words naming the first topic') && short.user.endsWith(T.reminder));
   // The shared short text is conditional: a note keeps its labels, a reply its heading and draft marker instead.
   const words = short.system.replace(/\s+/g, ' ');
   assert.ok(words.includes('A NOTE keeps its three fixed label lines exactly as given') &&
-    words.includes('A REPLY keeps its own shape instead: its one ### heading as the block\'s first line and its draft line') &&
+    words.includes('A REPLY keeps its own shape instead: its ### heading, words-only marker when present') &&
     words.includes('no note label lines at all') && words.includes('A reply\'s blocks are not notes: they carry no label lines'));
 });
 
 test('a reply\'s call reminder names its own first line, never a note\'s label', () => {
   const data = { kind: 'call', item: 'A tool call: Bash\n\nOutput:\n12 passed', history: '', after: '' }, reminder = T.callReminder.replaceAll('{{block_mark}}', T.mark);
   const replyCall = R.blocksRequest(REPLY_KEY, data, 'does it hurt us?', 'short', 'call'), noteCall = sent({ open: NOTE_OPEN, data, existing: '' }, 'short', 'call');
-  for (const r of [replyCall, noteCall]) assert.ok(r.user.includes(reminder) && r.user.indexOf(reminder) > r.user.indexOf('===== YOUR TASK'), 'the same shared reminder, after the task');
+  const replyReminder = T.replyCallReminder.replaceAll('{{block_mark}}', T.mark);
+  for (const [r, tail] of [[replyCall, replyReminder], [noteCall, reminder]]) assert.ok(r.user.includes(tail) && r.user.indexOf(tail) > r.user.indexOf('===== YOUR TASK'), 'the subject-specific reminder, after the task');
+  assert.match(replyReminder, /If his entire message is on new\ntopics, write only words-only blocks, with no call summary/);
   assert.ok(reminder.includes('a note\'s label line, or a reply\'s ### heading') && !reminder.includes('beginning with its label line'), reminder);
   assert.ok(replyCall.system.includes('A reply\'s blocks are not notes: they carry no label lines'));
 });
@@ -143,7 +146,7 @@ test('Dan\'s own message is the same request plus its one section, in the note a
   assert.deepEqual(plain(shortNote), { system: note.system + T.userNote + T.addition, user: note.user + '\n\n' + T.reminder }, 'short: its addition last');
   const reply = R.blocksRequest(REPLY_KEY, USER, 'Friday, too soon?', 'full'), replyUser = R.blocksRequest(REPLY_KEY, USER, 'Friday, too soon?', 'full', 'user');
   assert.deepEqual(plain(replyUser), { system: reply.system + T.userReply, user: reply.user });
-  assert.ok(replyUser.system.indexOf(T.reply) > 0 && replyUser.system.endsWith(T.userReply));
+  assert.ok(replyUser.system.indexOf(T.reply) === 0 && replyUser.system.endsWith(T.userReply));
   const words = s => s.replace(/\s+/g, ' ');
   for (const asked of ['DAN\'S OWN MESSAGE', 'what DAN said', '"Dan asked whether …"', 'Never word it as something the assistant or the Manager said', 'never answer or carry out'])
     assert.ok(words(T.userNote).includes(asked), 'note: ' + asked);
@@ -171,11 +174,12 @@ test('a tool call: its input where the conversation before goes, its output wher
   const reply = R.blocksRequest(REPLY_KEY, CALL, 'does it hurt us?', 'full', 'call'), message = R.blocksRequest(REPLY_KEY, CALL, 'does it hurt us?', 'full');
   assert.equal(reply.system, message.system + T.callReply);
   assert.ok(reply.user.indexOf(input) >= 0 && reply.user.indexOf(input) < reply.user.indexOf('===== THE SUBJECT: the tool call Dan is replying to') && reply.user.indexOf(output) > reply.user.indexOf(subject) &&
-    reply.user.includes('<existing-note>\ndoes it hurt us?\n</existing-note>') && reply.user.includes('### A few words naming the first topic') && reply.user.endsWith(reminder) &&
+    reply.user.includes('<existing-note>\ndoes it hurt us?\n</existing-note>') && reply.user.includes('### A few words naming the first topic') && reply.user.endsWith(T.replyCallReminder.replaceAll('{{block_mark}}', T.mark)) &&
     !reply.user.includes(T.replyItemPreamble.split('\n')[0]) && !reply.user.includes('Run the tests now.'), 'the reply\'s call request');
   const words = s => s.replace(/\s+/g, ' ');
-  for (const asked of ['Write EXACTLY ONE block', 'Never split a tool call into blocks', 'INPUT', 'OUTPUT', 'no conversation is sent', 'They are not background', 'never for you'])
+  for (const asked of ['Never split a tool call into blocks', 'INPUT', 'OUTPUT', 'no conversation is sent', 'They are not background', 'never for you'])
     for (const [name, text] of [['note', T.callNote], ['reply', T.callReply]]) assert.ok(words(text).includes(asked), name + ': ' + asked);
+  assert.ok(words(T.callNote).includes('Write EXACTLY ONE block') && words(T.callReply).includes('Write EXACTLY ONE summary block'));
   assert.ok(words(T.callNote).includes('his own words come first in it') && words(T.callReply).includes('its ### heading first, and a draft of Dan\'s words'));
   // Neither section copies the prompt it adds to.
   for (const line of [...T.system.split('\n'), ...T.reply.split('\n')].filter(l => l.length > 40))

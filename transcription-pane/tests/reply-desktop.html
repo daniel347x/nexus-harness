@@ -95,8 +95,9 @@
     check('the main draft, its selection and its active chip stay as they were',e.main.value==='MAIN DRAFT MUST STAY'&&e.main.selectionStart===5&&e.main.selectionEnd===10&&e.w.page.drafts().active().text==='MAIN DRAFT MUST STAY');
     check('the sent pill vanished, the other stays, the view with it, and nothing went wrong',e.$$('.opc-reply-pill').length===1&&e.probe.errors.length===0);
     // ---- a draft of his words on the real page: one journalled POST with the draft under the quote, and only what he has seen
-    e=await editor();e.draft('MAIN DRAFT STAYS');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst drafted words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond drafted words.`;
-    await pills(e);
+    e=await editor();e.draft('MAIN DRAFT STAYS');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['First drafted words.'])}\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['Second drafted words.'])}`;
+    e.w.openTurn();e.w.typeReply('First drafted words. Second drafted words.');e.$('.opc-note-save').click();await sleep(20);
+    for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
     check('two drafted pills: Send counts the one in the box, the other waits under ✎',e.$('.opc-note-save').textContent==='Send · 1'&&e.$$('.opc-reply-pill')[1].querySelector('.dr-mark').textContent==='✎');
     e.key({key:'F4'});await e.settle();
     post=e.probe.posts[0];
@@ -144,7 +145,7 @@
     await sleep(20);
     check('desktop holding box: F4, Shift+F11, Ctrl+Enter, the long chord and Alt+R all wait; nothing reaches the hidden draft, a model or the writer',e.probe.models.length===1&&e.probe.writes.length===0&&e.probe.posts.length===0&&
       e.main.value==='HIDDEN MAIN DRAFT'&&e.w.opcReply.reply(KEY).holding.text==='Said while it runs.'&&!!e.$('.opc-reply-hold-stop')&&e.d.activeElement===e.$('textarea'));
-    e.probe.writer=`${M}\n### Only\nOne block.`;e.probe.models[0].resolve('Instruction words.');await sleep(40);
+    e.probe.writer=`${M}\n### Only\nOne block.\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Instruction words."]`;e.probe.models[0].resolve('Instruction words.');await sleep(40);
     check('desktop: one block takes the words, the box on its pill keeping the focus, the main draft untouched',e.w.opcReply.text()==='Said while it runs.'&&e.w.opcReply.reply(KEY).pills[0].text==='Said while it runs.'&&
       !e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0&&e.d.activeElement===e.$('textarea'));
     e.key({key:'F4'});await e.settle();
@@ -162,20 +163,20 @@
       for(const key of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}])e.key(key);
       await sleep(5);
       check('direct '+name+': all shortcuts wait during the hold; Stop Claude remains on the stub',!!e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.probe.models.length===0&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
-      e.probe.finishWriter(M+'\n### One\nThe block.');await sleep(20);
+      e.probe.finishWriter(M+'\n### One\nThe block.\n'+M+'\n<<<REPLY-INSTRUCTIONS>>>\n["Instruction words"]');await sleep(20);
       check('direct '+name+': one block takes the same box and caret, next words go there',!e.w.opcReply.reply(KEY).holding&&e.$('textarea')===heldBox&&heldBox.selectionStart===4&&heldBox.value==='Said while writing'&&
         e.d.activeElement===heldBox&&(e.d.execCommand('insertText',false,'X'),e.w.opcReply.reply(KEY).pills[0].text==='SaidX while writing')&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0);
     }
     // ---- RA&B → Send on the actual page: one tap, the view closed mid-Refine, and the drafted blocks go as ONE journalled POST through the
     // page's ordinary Send, with no view; the hidden main draft stays.
-    e=await editor();e.draft('HIDDEN MAIN DRAFT');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst drafted words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond drafted words.`;
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['First drafted words.'])}\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['Second drafted words.'])}\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Both topics:"]`;
     e.w.openTurn();e.w.typeReply('Both topics, with my answers.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(20);
     const closedAtOnce=!e.w.opcReply.isOpen();
     e.w.openTurn();await sleep(5);
     check('desktop RA&B → Send closes the view at once, one Refine still running',closedAtOnce&&e.probe.models.length===1&&e.probe.writes.length===0);
     check('desktop RA&B → Send: reopened, the stub says it will send',e.$('.opc-reply-hold-state').textContent==='Refining… → Send');
     e.$('.opc-reply-close').click();await sleep(5);
-    e.probe.models[0].resolve('Both topics, with my answers.');await sleep(40);await e.settle();
+    e.probe.models[0].resolve('Both topics: First drafted words. Second drafted words.');await sleep(40);await e.settle();
     post=e.probe.posts[0];
     check('desktop RA&B → Send with the view closed: one journalled POST carrying both drafted sections; the hidden main draft untouched; no reply left',e.probe.posts.length===1&&e.probe.writes.length===1&&
       post.submitted.includes('**User says:**\n\nFirst drafted words.')&&post.submitted.includes('**User says:**\n\nSecond drafted words.')&&!!e.w.localStorage.getItem('pane_claude_send_v1')&&
@@ -192,8 +193,8 @@
       toggle().getAttribute('aria-checked')==='true'&&destination().includes(older.original.title)&&!e.$('.opc-note-save').disabled);
     toggle().click();
     check('off names the Programs-top Manager without opening its row',toggle().getAttribute('aria-checked')==='false'&&destination().includes(older.current.title)&&older.opens()===0);
-    e.probe.writer=`${M}\n### The topic\nA self-contained summary.\n<<<REPLY-DRAFT>>>\nMy draft response.`;
-    e.$('.opc-note-save').click();await sleep(25);
+    e.probe.writer=`${M}\n### The topic\nA self-contained summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My draft response.'])}`;
+    e.w.typeReply('My draft response.');e.$('.opc-note-save').click();await sleep(25);
     const handoff=e.probe.writes[0],readHandoff=e.probe.contexts.at(-1);
     check('Short handoff has both distant ends, the usual draft markers, and one extra writer instruction',readHandoff.key===older.key&&readHandoff.subject==='whole'&&
       readHandoff.historyMode==='whole'&&readHandoff.surroundings==='whole'&&handoff.system.includes(e.shortAddition)&&handoff.system.includes('a different Manager session')&&
@@ -205,18 +206,18 @@
       e.probe.posts[0].submitted.includes(older.key)&&e.probe.posts[0].submitted.includes('My draft response.')&&
       e.w.page.state.claudeTarget.executionId===older.original.executionId&&e.main.value==='KEEP THE MAIN DRAFT'&&older.opens()===0&&e.probe.errors.length===0);
     e=await editor();older=olderReply(e);older.open();e.w.typeReply('Cover both topics and ask my question.');toggle().click();
-    e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond words.`;
+    e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['First words.'])}\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['Second words.'])}\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Please cover both topics:"]`;
     e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-full-send').click();await sleep(25);
     older.advance();e.w.page.state.claudeTarget=older.side;
-    e.probe.models[0].resolve('Please cover both topics.');await sleep(40);await e.settle();
+    e.probe.models[0].resolve('Please cover both topics: First words. Second words.');await sleep(40);await e.settle();
     check('RA&B → Send captures the Programs-top Manager at activation: a new top and a new composer do not redirect its one POST',e.probe.posts.length===1&&
       e.probe.posts[0].executionId===older.current.executionId&&e.probe.posts[0].submitted.includes('First words.')&&e.probe.posts[0].submitted.includes('Second words.')&&
       e.probe.writes[0].system.includes('different Manager session')&&!e.probe.writes[0].system.includes(e.shortAddition)&&
       e.w.page.state.claudeTarget.executionId===older.side.executionId&&older.opens()===0&&e.probe.errors.length===0);
     e=await editor();older=olderReply(e);older.open();e.w.typeReply('My instruction.');toggle().click();
-    e.probe.writer=`${M}\n### One topic\nSummary for the other conversation.\n<<<REPLY-DRAFT>>>\nMy retained answer.`;
+    e.probe.writer=`${M}\n### One topic\nSummary for the other conversation.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My retained answer.'])}`;
     e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(25);older.open();
-    toggle().click();toggle().click();e.probe.models[0].resolve('My instruction.');await sleep(40);await e.settle();
+    toggle().click();toggle().click();e.probe.models[0].resolve('My retained answer.');await sleep(40);await e.settle();
     check('changing the Reply choice away and back while RA&B runs stops the chain with the complete pill ready',e.probe.posts.length===0&&
       e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('destination changed'));
     e.probe.drift=1;e.$('.opc-note-save').click();await e.settle();
@@ -230,8 +231,8 @@
     const currentRow={session:currentSession,names:[current.title],row:current};
     e.d.getElementById('claude-sessions-frame').contentWindow.opcCurrentManager={read:()=>({here:currentRow,current:currentRow})};
     e.w.opcReply.open({star:{key:currentKey,ref:'inert'},speaker:current.title,text:'A settled turn.'});
-    e.probe.writer=`${M}\n### One topic\nSummary.\n<<<REPLY-DRAFT>>>\nMy approved reply.`;
-    e.$('.opc-note-save').click();await sleep(25);
+    e.probe.writer=`${M}\n### One topic\nSummary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My approved reply.'])}`;
+    e.w.typeReply('My approved reply.');e.$('.opc-note-save').click();await sleep(25);
     e.w.page.state.sending=true;
     e.$('.opc-note-save').click();await sleep(25);
     e.w.page.state.sending=false;

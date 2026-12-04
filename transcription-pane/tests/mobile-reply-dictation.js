@@ -230,9 +230,12 @@ async function mobileReplyDictationFixture() {
         box=document.querySelector('.opc-reply textarea'), words=[1,2,3].map(n=>'raw flow '+name+' part '+n),
         clean=words.map(text=>text.replace(/^raw /,'Clean ')+'.');
       audioReplies.push(...words);
-      const block=(heading,draft)=>'<<<NOTE-BLOCK>>>\n### '+heading+'\nThe earlier fixture topic.\n<<<REPLY-DRAFT>>>\n'+draft;
-      writerReplies.push(action==='rab-full' ? block('First topic','First drafted reply.')+'\n'+block('Second topic','Second drafted reply.')
-        : block('Chosen topic','My drafted reply for '+name+'.'));
+      // The writer's drafts are exact, contiguous quotations of the captured instruction (the three cleaned chunks), never invented
+      // wording: the app builds each pill from that source, so a fictional draft would (correctly) be refused as unattributable.
+      const spoken=clean.join('\n\n');
+      const block=(heading,draft)=>'<<<NOTE-BLOCK>>>\n### '+heading+'\nThe earlier fixture topic.\n<<<REPLY-DRAFT>>>\n'+JSON.stringify([draft]);
+      writerReplies.push(action==='rab-full' ? block('First topic',clean[0]+'\n\n'+clean[1])+'\n'+block('Second topic',clean[2])
+        : block('Chosen topic',spoken));
       await tap(mic); await until(()=>mic.dataset.state==='recording',name+' records');
       const speak=()=>{const pcm=new Int16Array(16000);pcm.fill(7);worklet.port.onmessage({data:pcm});};
       for (let n=0;n<2;n++) { speak(); await tap(side); await until(()=>box.value.includes(clean[n]),name+' chunk '+(n+1)); }
@@ -291,7 +294,7 @@ async function mobileReplyDictationFixture() {
       check(name+' sends the replied-to block and drafted words to the witnessed Manager, never plain chat',
         sent.executionId===source.descriptor.executionId && sent.targetRef===source.descriptor.targetRef &&
         sent.submitted.includes('REPLY TO AN EARLIER MESSAGE') && sent.submitted.includes(source.events.at(-1).star.key) &&
-        sent.submitted.includes('Summary of what I am replying to') && sent.submitted.includes('drafted reply'));
+        sent.submitted.includes('Summary of what I am replying to') && clean.every(text=>sent.submitted.includes(text)));
       await until(()=>!document.querySelector('.opc-reply'),name+' completes the existing Reply stage');
     }
     for (const width of [428,375]) {

@@ -94,12 +94,12 @@
         await until(()=>fx.writers.length===1,'block writer');
         if(closedAt==='writer')e.$('.opc-reply-close').click();
         check(name+' · the writer gets my instruction, the holding box stays empty',fx.writers[0].body.user.includes('my answer is yes')&&w.opcReply.reply(KEY)?.holding?.text==='');
-        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\nYes, the first.`+(blocks===2?`\n${M}\n### Second\nSecond summary.\n${DM}\nNo, the second.`:''));
+        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\n${JSON.stringify([blocks===2?'my answer is yes to the first':'my answer is yes to the first and no to the second.'])}`+(blocks===2?`\n${M}\n### Second\nSecond summary.\n${DM}\n${JSON.stringify(['and no to the second.'])}`:'')+`\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Both topics:"]`);
         await until(()=>!w.opcReply.writing(KEY)&&!w.page.state.sending,'chain finish');await sleep(25);
         const p=fx.posts[0],diagnostic={posts:fx.posts,stages:fx.stages,status:d.getElementById(device==='phone'?'m-status':'status')?.textContent,
           reply:w.opcReply.reply(KEY),drafts:store.list(),errors:fx.errors,unknown:fx.unknown};
         check(name+' · one real journalled Send of the staged reply, not the composer',fx.posts.length===1&&fx.stages.length===1&&p.body.original===fx.stages[0].text&&
-          p.body.submitted.includes('**User says:**\n\nYes, the first.')&&(blocks===1||p.body.submitted.includes('**User says:**\n\nNo, the second.'))&&
+          p.body.submitted.includes('**User says:**\n\nmy answer is yes to the first')&&(blocks===1||p.body.submitted.includes('**User says:**\n\nand no to the second.'))&&
           p.journals.length>0&&fx.stages[0].persisted&&fx.stages[0].id!==mainId,diagnostic);
         check(name+' · no re-Refine after blocks, no extra tap, active main draft kept',fx.providers.length===1&&fx.writers.length===1&&
           !w.opcReply.waiting(KEY)&&!w.opcReply.isOpen()&&store.activeId()===mainId&&box.value===main&&fx.errors.length===0&&fx.unknown.length===0,diagnostic);

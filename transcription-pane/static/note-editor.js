@@ -841,7 +841,7 @@
   //   id=opc-pane@noteEditorWriterRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Composes notes and Reply requests from the shared base and subject-specific additions; note parts retain fixed authorship labels while Reply keeps its heading and draft marker and Short changes only summary length.,
+  //   comment=The one note and Reply request composer: notes retain their base and fixed authorship labels; Reply supplies its own source-backed system and existing-text wrapper without inheriting note classification. Subject-specific additions and Short affect summaries only.,
   // ]
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
@@ -864,11 +864,11 @@
       } else parts.push(fill(words.item || NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
       if (includeConversation && data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
     }
-    if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
+    if (own) parts.push(fill(words.existing || NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
     parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));
-    if (call) parts.push(fill(NOTE_WRITER_CALL_REMINDER, values({})));
+    if (call) parts.push(fill(words.callReminder || NOTE_WRITER_CALL_REMINDER, values({})));
     if (short) parts.push(NOTE_WRITER_SHORT_REMINDER);
-    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (kind?.addition || '') + (view ? NOTE_WRITER_VIEW_ADDITION : '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
+    return { system: fill((words.system ?? NOTE_WRITER_SYSTEM_PROMPT) + (words.addition || '') + (kind?.addition || '') + (view ? NOTE_WRITER_VIEW_ADDITION : '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
   }
   // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
   // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one

@@ -154,7 +154,7 @@ test('reply: a dictated chunk lands in its pill with the doubt block, plain Fini
 
 test('reply: explicit recorder continuation waits for the last chunk and structure, then enters Short blocks without a whole-text cleanup', async () => {
   let release;
-  const f = page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT,beforeStructure:()=>new Promise(done=>{release=done;})});
+  const f = page({refineText:raw=>transcriptionOf(raw),writerText:WITH_DRAFT.replace('My drafted reply.', '["First chunk.\\n\\nSecond chunk."]'),beforeStructure:()=>new Promise(done=>{release=done;})});
   openInstruction(f);
   f.replyDictation('First chunk.'); f.replyDictation('Second chunk.');
   await f.tap('.opc-dictation-mic'); f.talk(); await f.tap('.opc-dictation-chunk'); await settle();
@@ -179,7 +179,7 @@ test('reply: explicit recorder continuation waits for the last chunk and structu
   assert.equal(f.state.sends.length,1);
   assert.match(f.state.sends[0],/REPLY TO AN EARLIER MESSAGE/);
   assert.match(f.state.sends[0],/Summary of what I am replying to/);
-  assert.match(f.state.sends[0],/My drafted reply\./);
+  assert.match(f.state.sends[0],/First chunk\.\n\nSecond chunk\./);
 });
 
 for (const mode of ['short','full']) test('reply: '+mode+' writer action flushes recording and structure without cleaning the instruction again', async () => {

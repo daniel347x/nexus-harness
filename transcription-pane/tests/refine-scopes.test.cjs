@@ -20,8 +20,8 @@ test('the emoji line is granted in NOTE MODE and in both REPLY MODE forms, word 
   for (const name of ['REFINE_NOTE_MODE_PREAMBLE', 'REPLY_MODE_INSTRUCTION', 'REPLY_MODE_MESSAGE'])
     assert.ok(get(name).includes(grant), name);
   assert.match(get('REPLY_MODE_MESSAGE'), /with the same two narrow exceptions \(the\nemoji line, and a directive to you about how to format this text\)/);
-  // The note writer and the reply writer still leave the cleanup step's emoji line out of what they write.
-  assert.match(get('REPLY_WRITER_SYSTEM_ADDITION'), /Leave out a last line of nothing but emojis/);
+  // The source-assignment writer cannot discard an unaccounted line, even a cleanup sign-off.
+  assert.match(get('REPLY_WRITER_SYSTEM_ADDITION'), /Account for all source text/);
 });
 
 test('a note\'s NOTE BEFORE carries the heading guidance; NOTE AFTER does not', () => {
@@ -47,9 +47,19 @@ test('the note writer and the reply writer keep Dan\'s own words verbatim', () =
   assert.match(note, /Never summarize,\n {3}condense, shorten, paraphrase or reorder them, even where a stretch rambles/);
   assert.match(note, /Keep the\n {3}commentary verbatim, as in 3, however long it is/);
   assert.doesNotMatch(note, /A light touch where a stretch rambles/);
-  assert.match(call, /his own words come first in it \(verbatim, as in 3\)/);
-  assert.match(reply, /His words go in VERBATIM: his own words, in his order, however long or rambling/);
-  assert.match(reply, /Never summarize, condense, shorten, paraphrase or reorder them/);
-  assert.match(reply, /The one exception is a tiny stub/);
-  assert.doesNotMatch(reply, /reads thin|fill it in a little/);
+  assert.match(call, /his own words come first in it under \*\*Dan's words:\*\* \(verbatim, as in 3\)/);
+  assert.match(reply, /His words stay VERBATIM: his own words, in his order, however long or rambling/);
+  assert.match(reply, /Never summarize,\n {2}condense, shorten, paraphrase, reorder or expand his words/);
+  assert.match(reply, /A tiny stub stays a tiny stub/);
+  assert.match(reply, /New topics are fully supported, even when NONE/);
+  assert.doesNotMatch(reply, /The one exception is a tiny stub|reads thin|fill it in a little|worded for that block/);
+});
+
+test('a words-only pill selects message Refine mode without borrowing the old topic as a summary', () => {
+  const core = get('globalThis.opcRefineCore');
+  const mode = core.replyContext({ turn: 'An earlier topic.', message: true }).between.at(-1).text;
+  assert.match(mode, /when empty, this is his own message on a new topic, with no summary/);
+  assert.match(mode, /<replying-to>\n\n<\/replying-to>/);
+  assert.doesNotMatch(mode, /a second agent/);
+  assert.equal(core.replyContext({ turn: 'An earlier topic.' }).between.at(-1).text, get('REPLY_MODE_INSTRUCTION'));
 });

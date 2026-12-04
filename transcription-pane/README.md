@@ -3784,7 +3784,7 @@ desktop page and `/m`.
 
 1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
-    (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** opens four choices:
+     (directions to the block writer mixed with his own message, including unrelated brainstorming; Refine keeps those words). **RA&B** opens four choices:
     **Refine → Short blocks · Refine → Full blocks · After --- → Short blocks · After --- → Full blocks**. Refine cleans the selection,
     else the whole instruction; After --- cleans the selection, else only after the last `---`, `...` or `…` line outside code fences, else the whole instruction.
     Once that Refine applies, the complete instruction goes straight to the existing Short or Full writer. Each choice's row ends in
@@ -3793,14 +3793,16 @@ desktop page and `/m`.
     with no menu. The hover text and the phone's **?** explain the choices.
    Blank is allowed.
 2. **Phase 2, the blocks:** two buttons start the note writer's sealed call (`POST /api/note-writer`), built by `blocksRequest` (`writerRequest` with
-   `REPLY_WRITER_*`); his instruction goes as the existing text. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
+    `REPLY_WRITER_*`); his instruction and message go as the source text. Reply supplies its own system and source wrapper to the shared
+    request composer, without inheriting the note writer's classification of earlier notes. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
     Ctrl/⌘+Enter and the other desktop Send shortcuts start it too; RA&B chooses either mode), asks for short summaries: the reply's prompt plus the same short addition as the notes'
    (`NOTE_WRITER_SHORT_*`), the topic and the one fact that places it, about a quarter of what it summarizes; his words asking for a *full summary*
-   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). The
+    still win. **✍️ Full**, outlined beside it, sends the same reply prompt without the Short addition (`tests/note-writer.test.cjs` pins its golden). The
    turn's kind adds its `REPLY_WRITER_KINDS` form: on **Dan's own message** each block says what Dan said there, as a follow-up of his; a
-   **tool call** is exactly one block (its ### heading, its draft where his instruction makes one clear), written from its input and output in
-   the places of the conversation before and after (the shared `NOTE_WRITER_CALL_*` wrappers; no conversation), several coming back joined
-   into one pill (summaries, then drafts, in order); the phase 1 and 3 Refine read a call's turn as a call (`REPLY_TURN_CALL_PREAMBLE`). While
+    **tool call** gets one related summary when he answers it (or gives no source text), written from its input and output in
+    the places of the conversation before and after (the shared `NOTE_WRITER_CALL_*` wrappers; no conversation). Several call summaries
+    coming back join into one related pill; unrelated words-only blocks stay separate. If all his words concern new topics, there is no call summary.
+    Phase 1 and 3 Refine read a call's turn as a call (`REPLY_TURN_CALL_PREAMBLE`). While
    either writes from the instruction, the holding box takes the box immediately, with **Stop Claude** on the instruction's stub above it
    and no action row below it; Ctrl/⌘+Enter and the other shortcuts wait. The status line names the mode (*short blocks*, *full blocks*).
    ✍️ Full gives way on a pill too, where the go button is Send. On a 390 px
@@ -3810,19 +3812,18 @@ desktop page and `/m`.
    pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. From ✍️ Short, ✍️ Full or RA&B the box is the same holding box, below: words said meanwhile belong to a block, never extend the instruction.
    Several blocks come on a checkbox sheet above that box, whose controls leave the box its focus while the phone's keyboard is up and
    whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
-   **His instruction does double duty.** Block by block, where it makes clear what he wants to ask or say about that topic, the writer also writes
-   a draft of his words after a line that is exactly `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) inside the block; where it isn't clear the block has no
-   such line and that box stays empty, which is a correct answer. The mapping is many to many and says so: each block gets a draft of exactly
-   the words that answer it (three blocks, words for two: two drafts, one empty box), and words that answer several blocks give each of them its
-   own draft, never one for the first alone. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
-   verbatim, however long (only the dictation cleanup, formatting, and a joining word where his instruction to the writer is lifted out), and only a
-   tiny stub filled in to a sentence or two; never an invented question or opinion; first
-   person to the Manager; never repeating the summary or answering the question. Words that only steer the summary stay blank; a wish for more than
-   the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
-   unchanged: the text before the first bare marker is the summary and the text after it the draft, so nothing after a marker can reach the quote,
-   wherever on a line the marker sits. A marker merely mentioned in backticks or quotes is text; no marker, or nothing after it, is a blank box; a
-   block left with no summary drops out. Reply treats a writer's `<thinking_mode>` reasoning wrapper as a failed answer, not as a summary
-   or a draft. It keeps the instruction and returns any words from the holding box so you can try Short or Full again.
+    **His instruction does double duty, without replacing his words with model prose.** The writer assigns exact source passages to each topic:
+    after `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) it returns a JSON array of source quotations, not a rewritten draft. `writerBlocks` builds
+    the pill's text from the captured source in source order. A requested topic with no words still has a blank box. Only directions to the
+    refinement agent or writer may be lifted out; a machine-only `<<<REPLY-INSTRUCTIONS>>>` block lists their exact source quotations.
+    Classification is best effort: a request to the Manager is his message, not a direction to remove. Uncertainty means keep it.
+    **New topics are welcome, even with zero relevance to the turn.** A `<<<REPLY-WORDS>>>` block has a heading for its checkbox and pill,
+    his source passages, and no summary. Its stored `kind` is `words`; its checkbox starts checked. Any source passage the writer fails to
+    account for becomes a checked words-only block too, so a missing, malformed or paraphrased draft cannot erase it. A reasoning wrapper is
+    never sent: with source words they survive as words-only text; without source words the writer fails and keeps the instruction.
+    His wording remains verbatim, however long or repetitive. Ordinary dictation cleanup belongs to Refine; formatting, section headers and
+    lifting directions are allowed, but no summarizing, shortening, paraphrasing, reordering or expansion, even for a tiny stub.
+    `splitDraft` still separates summary from source references at the first bare marker; quoted or backticked mentions are ordinary text.
    The sheet shows each draft quietly under its block, after a ✎.
 3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
    on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
@@ -3832,7 +3833,8 @@ desktop page and `/m`.
    he can edit, Refine or clear; it opens at its head with the caret at its end. **A draft counts only once the box has shown it,** because he may
    send from a phone without reading: it stays `unread`, with ✎ on its chip and outside `goes`, until `paint` puts it in the box, and then it ticks like his
    own words. A lone block is shown at once, so Send stays one tap; with several he opens each, one tap each, and **Send · N** counts what he has
-   seen. `unread` is stored, so a close or a reload keeps a draft waiting, and opening it in another tab counts here too. A draft arrives already
+    seen. A checked words-only block is already his exact source, not a newly written reply, so it counts without another pill-opening tap.
+    `unread` is stored, so a close or a reload keeps a related draft waiting, and opening it in another tab counts here too. A draft arrives already
    clean (`refined` is its text), so RA&S sends it without a pointless Refine; any edit of his brings Refine back, and after a Refine, Undo returns to the
    draft.
 
@@ -3882,7 +3884,8 @@ Each **→ Send** closes the view itself (2026-11-12), the moment its Refine has
 carry on exactly as after ✕, and the ↩ chip and the page's status line say how it ended (no note over the page: Dan, 2026-11-21). A refusal before the Refine (nothing
 to refine, no key) leaves the view open with its reason; the plain RA&B choices keep the view open as before.
 
-**Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
+**Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them. A **words-only** section is just his text:
+no earlier-turn wrapper, generated heading, quote or summary above it. Each **related** section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
 block and heads his words *User says:*. On Dan's own message it *follows up on my message* and quotes *what I am following up on*; a
 tool call's is a **↩ REPLY TO AN EARLIER TOOL CALL** naming its tool (*your `Bash` tool call*, or *the `Bash` tool call from …* in
@@ -6482,6 +6485,10 @@ request engines. This adapter has no Send or loader; it is not a claim of live p
 
 The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-scopes.test.cjs`,
 `desktop-dictation.test.cjs` and the added-region/structure cases in `session-start-refine.test.cjs`.
+`reply-source.test.cjs` exercises source-backed block assembly, malformed or missing attribution, exact repeats and order,
+words-only persistence, manual Send and RA&B auto-send with synthetic data in `fixtures/reply-brain-dump.cjs`.
+`REPLY_SOURCE_FIXTURE` can name an external evidence fixture with the same fields; real incident text stays outside Git.
+These checks prove the writer boundary with inert responses, not a live model's semantic instruction classification.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
 production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
 recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,

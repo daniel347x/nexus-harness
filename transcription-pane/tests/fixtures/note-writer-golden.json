@@ -1,5 +1,5 @@
 {
-  "recorded": "deliberate re-record for the writer's three fixed label lines (THE LABELS: **Dan's words:**, **Topic summary:**, **Opening overview:**; every block begins with one, a heading comes after Topic summary, and the memory ingest splits a generated note on exactly these), the task's label shape, the reworded existing-text rule, the conditional shared short addition (a note keeps its labels; a reply keeps its heading and draft marker) and the conditional call reminder, and the reply addition's one clarifying sentence (a reply's blocks carry no labels): every case's system hash moved, and the user hash of every case whose task carries existing text moved with it (reply and note alike). Earlier records: NOTE_WRITER_SYSTEM_PROMPT's OPENING SUMMARY section (note-super-summary, from main d32e6ecb; its one-block exception narrowed, from main 1157951b); the EXISTING NOTE TEXT section rewrite (from main c92920f1); main 8a8267d before short mode, reply system re-recorded once for the many-to-many drafts paragraph",
+  "recorded": "Deliberate Reply-only re-record on 2026-12-04 for source-backed drafts, words-only new topics and explicit removed agent directions. Reply now supplies its own system and existing-text wrapper rather than inheriting note classification. All note full-mode hashes remain unchanged. Earlier records: fixed note authorship labels and their task shape; the opening overview and existing-text rules; Reply many-to-many drafts, now replaced by source-order assignment.",
   "cases": {
     "note-item-empty": {
       "system": {
@@ -53,22 +53,22 @@
     },
     "reply-blank": {
       "system": {
-        "sha256": "7b08b81b5ea64cc88e6582258a85f23c267d7ba7fb78ad035fc81e0b04e0690a",
-        "bytes": 16323
+        "sha256": "0533be73708d5afd781d0bab052e299c4297a349ba002ebfd4810b09e84a9603",
+        "bytes": 6624
       },
       "user": {
-        "sha256": "b13b72d2f29150b2365f4784b6a3d16a5b219bc4234c47aad9fc0bb4bc9238c4",
-        "bytes": 1746
+        "sha256": "b18fc121aaf06c2759c177c6b73dc76838081a62e09c318e5e38fe34aefd89c0",
+        "bytes": 2188
       }
     },
     "reply-instruction": {
       "system": {
-        "sha256": "7b08b81b5ea64cc88e6582258a85f23c267d7ba7fb78ad035fc81e0b04e0690a",
-        "bytes": 16323
+        "sha256": "0533be73708d5afd781d0bab052e299c4297a349ba002ebfd4810b09e84a9603",
+        "bytes": 6624
       },
       "user": {
-        "sha256": "4937b986d933a9b968b26a695d6695e4d382831f32de1dd799c929f48c6b1f95",
-        "bytes": 1618
+        "sha256": "60799b42fac7a0fe67e248090c0652e6441d32cabff4acdef1a219331d77b353",
+        "bytes": 2025
       }
     }
   }
