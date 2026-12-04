@@ -62,9 +62,12 @@ def test_no_two_query_workers_ever_share_a_process(tmp_path):
         # door's selector: DECISION [ap:QEPPTB]) and
         # every query process answers its share.
         end = _asking(sock, {'method': 'replay', 'params': {'limit': 100}}, 12)
-        samples, deadline = [], time.monotonic() + 3
+        # At least 3 s and more than 20 samples, all taken under the storm. The pace of this loop is the test
+        # process's own (a loaded or long-running pytest process samples slowly), so the window stretches to its
+        # sample count, up to a 60 s ceiling, rather than judging the Reader on whatever 3 s happened to collect.
+        samples, started = [], time.monotonic()
         try:
-            while time.monotonic() < deadline:
+            while (time.monotonic() - started < 3 or len(samples) <= 20) and time.monotonic() - started < 60:
                 samples.append({pid: _threads(pid) for pid in pids})
                 time.sleep(.05)
         finally:
