@@ -315,7 +315,7 @@ POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (i
 ANSWER_WAIT = 3.0             # seconds a part with no systemd unit has to answer (start_after_reboot.sh gives 3 s)
 # Manager-Session-357's reading under Dan's approval, [ap:D21SGS]; not Dan's own numbers.
 REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a connection or response headers
-CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's live sessions
+CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's busy/active sessions ([ap:O1GL9M])
 CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
 WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host")
 PROC = Path("/proc")
@@ -382,13 +382,15 @@ def export_positions() -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its complete live-session count against native processes from proc. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
+#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the three watchdog rows, including full-body latency and count facts.
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
     only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
+    Claude's denominator is the existing busy_sessions reader and host-owned predicate, not ask_live's idle owners;
+    both populations and gaps remain observations in the answer ([ap:O1GL9M]).
     """
     where = job.answers
     started = time.monotonic()
@@ -402,15 +404,18 @@ def answer(job: Job) -> dict:
             except FileNotFoundError:
                 return {"written": None, "said": str(path)}
         if where == "claude-host":
-            from oc_backend import connect, question_pages
+            from oc_backend import busy_sessions, connect, question_pages
             from claude_headless.client import ask_live
             host = connect(require_seats=False, wait=False)
             live = len(question_pages(ask_live, host.call, fields="card"))
+            busy = len(busy_sessions(host, wait=False))
             count = claude_processes()
             elapsed = time.monotonic() - started
             return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "processes": count, "live": live,
-                    "said": f"its health and live sessions answered in {elapsed:.3f} s; "
-                            f"{count} Claude processes against {live} live sessions"}
+                    "busy": busy, "gap_against_live": count - live, "gap_against_busy": count - busy,
+                    "said": f"its health and session counts answered in {elapsed:.3f} s; "
+                            f"{count} Claude processes against {busy} busy/active sessions (gap {count - busy}); "
+                            f"{live} host-live sessions (gap {count - live})"}
         if where == "opencode":
             from oc_client import oc_get
             info = oc_get("/api/info", timeout=REAL_ANSWER_WAIT)
@@ -697,11 +702,11 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
             carry["cpu_percent"] = percent
             fact += f"; CPU: {cpu}"
         if job.answers == "claude-host":
-            count, live = heard.get("processes"), heard.get("live")
+            count, live, busy = heard.get("processes"), heard.get("live"), heard.get("busy")
             previous = memory.get("claude_count") or {}
             carry["claude_count"] = None
-            if type(count) is int and type(live) is int and count >= 0 and live >= 0:
-                above = count - live >= CLAUDE_PROCESS_EXCESS
+            if all(type(value) is int and value >= 0 for value in (count, live, busy)):
+                above = count - busy >= CLAUDE_PROCESS_EXCESS
                 minute = int(now // MINUTE)
                 consecutive = previous.get("minute") == minute - 1
                 rises = (previous.get("rising_looks", 0) + 1 if consecutive and previous.get("above") and
@@ -710,12 +715,13 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                     rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
                 carry["claude_count"] = {"minute": minute, "count": count, "above": above, "rising_looks": rises}
                 fresh = fresh and not above
-                fact += f"; excess {count - live} (alarm line {CLAUDE_PROCESS_EXCESS})"
+                fact += (f"; busy excess {count - busy}; live excess {count - live} "
+                         f"(alarm line {CLAUDE_PROCESS_EXCESS} against busy/active)")
                 if rises >= CLAUDE_CLIMB_LOOKS:
                     fact += f"; count rising across {rises} consecutive minute looks above that line"
             elif fresh:
                 fresh = False
-                fact += "; the process or live-session count is unreadable"
+                fact += "; the process, live-session or busy-session count is unreadable"
         if fresh:
             if watchdog and carry["probe_bad_at"] is not None:
                 carry["probe_good_since"] = memory.get("probe_good_since") or now

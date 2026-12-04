@@ -1051,30 +1051,55 @@ def test_claude_census_counts_native_processes_not_context_children_or_shell_men
     assert oc_engine.claude_processes() == 2
 
 
-def test_claude_answer_reads_health_then_every_live_page_not_busy_or_recent_only(tmp_path, monkeypatch):
+def test_claude_answer_reads_health_then_every_live_page_and_existing_busy_population(tmp_path, monkeypatch):
     import oc_backend
     import claude_headless.client as client
-    calls, connection = [], []
+    calls, connection, selections = [], [], []
 
     def call(method, **params):
         calls.append((method, params))
         assert method == "live"
-        return {"rows": [{"id": "cc-first"}], "has_more": True, "cursor": "page two"} if not params.get("cursor") else {
-            "rows": [{"id": "cc-second"}, {"id": "cc-third"}], "has_more": False, "cursor": None}
+        return {"rows": [{"id": f"cc-{i}"} for i in range(12)], "has_more": True,
+                "cursor": "page two"} if not params.get("cursor") else {
+            "rows": [{"id": f"cc-{i}"} for i in range(12, 25)], "has_more": False, "cursor": None}
+
+    def listing(call, **params):
+        selections.append(params)
+        return [{"execution_id": "cc-running", "owner": "host", "native_session_state": "running"},
+                {"execution_id": "cc-idle", "owner": "host", "native_session_state": "idle"},
+                {"execution_id": "cc-unknown", "owner": "unknown"}]
 
     # ask_live uses the host's question capability; the transport is the only fake edge here.
     monkeypatch.setattr(oc_backend, "connect", lambda **kw: connection.append(kw) or SimpleNamespace(call=call))
     monkeypatch.setattr(client, "_ask", lambda call, question, **params: call(question, **params))
+    monkeypatch.setattr(client, "list_all", listing)  # real busy_sessions and host is_busy predicate, fake transport
     monkeypatch.setattr(oc_engine, "PROC", tmp_path)
     for pid in range(23):
         put_proc(tmp_path, pid)
     heard = oc_engine.answer(watchdog("claude-host"))
-    assert heard["ok"] is True and (heard["processes"], heard["live"]) == (23, 3)
+    assert heard["ok"] is True and (heard["processes"], heard["live"], heard["busy"]) == (23, 25, 2)
+    assert (heard["gap_against_live"], heard["gap_against_busy"]) == (-2, 21)
     assert connection == [{"require_seats": False, "wait": False}]
     assert [params.get("cursor") for _, params in calls] == [None, "page two"]
     assert all(params["fields"] == "card" and not params.get("role") for _, params in calls)
+    assert selections == [{"live": True, "summary": True}]
     judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
-    assert judged["state"] == "watching" and "excess 20" in judged["reason"]
+    assert judged["state"] == "watching" and "busy excess 21; live excess -2" in judged["reason"]
+    assert "against busy/active" in judged["reason"]  # idle owners cannot hide the returning process pile-up
+
+
+def test_an_unreadable_busy_population_is_not_a_zero_denominator(monkeypatch):
+    import oc_backend
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(call=lambda *a, **kw: None))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [{"id": "cc-idle"}])
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("the fake busy count cannot be read")
+    monkeypatch.setattr(oc_backend, "busy_sessions", unavailable)
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is False and "busy" not in heard and "gap_against_busy" not in heard
+    judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
+    assert judged["state"] == "watching" and judged["kind"] is None
 
 
 def test_a_failed_host_or_unreadable_count_is_not_zero_live_or_a_healthy_gap(monkeypatch):
@@ -1094,7 +1119,7 @@ def test_a_failed_host_or_unreadable_count_is_not_zero_live_or_a_healthy_gap(mon
 def test_claude_excess_boundary_is_inclusive_and_not_an_immediate_ring(gap, state, monkeypatch):
     job = watchdog("claude-host")
     monkeypatch.setattr(oc_engine, "JOBS", (job,))
-    heard = {"ok": True, "said": "the fake host answers", "processes": 8 + gap, "live": 8}
+    heard = {"ok": True, "said": "the fake host answers", "processes": 8 + gap, "live": 1000, "busy": 8}
     verdict = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
     assert verdict["state"] == state and verdict["kind"] is None
 
@@ -1104,7 +1129,7 @@ def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monke
     monkeypatch.setattr(oc_engine, "JOBS", (job,))
 
     def count(minute, native, *, live=8, ok=True):
-        heard = {"ok": ok, "said": "fake count", "processes": native, "live": live}
+        heard = {"ok": ok, "said": "fake count", "processes": native, "live": 1000, "busy": live}
         verdict = oc_engine.judge_jobs(T + minute * M, {job.unit: {"answer": heard}}, None, memory)[job.unit]
         memory[job.unit] = verdict["carry"]
         return verdict
@@ -1115,7 +1140,7 @@ def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monke
     assert "rising across 3 consecutive minute looks" in count(2, 31)["reason"]
     assert "count rising" not in count(3, 31)["reason"]  # plateau resets the rising sequence, not the excess fault
     assert "count rising" not in count(5, 32)["reason"]  # a missed minute breaks consecutive looks
-    assert "count rising" not in count(6, 27)["reason"]  # below 20 above live resets it
+    assert "count rising" not in count(6, 27)["reason"]  # below 20 above busy/active resets it
     assert "count rising" not in count(7, 28)["reason"]
     assert "count rising" not in count(8, 29)["reason"]
     assert "rising across 3 consecutive minute looks" in count(9, 30)["reason"]
@@ -1170,7 +1195,7 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
         return {"opencode": part(good, "fake API answer" if good else "no real answer within 5 s"),
                 "nexus-daemon": part(good, "fake control answer" if good else "no real answer within 5 s"),
                 "claude-host": {"answer": {"ok": True, "said": "fake host answers",
-                                             "processes": 8 if good else 28, "live": 8}}}
+                                             "processes": 8 if good else 28, "live": 1000, "busy": 8}}}
 
     world.jobs = readings(False)
     for minute in range(15):
@@ -1194,7 +1219,7 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
     engine.main(["status"])
     shown = capsys.readouterr().out
     assert "opencode: ok · fake API answer; CPU:" in shown
-    assert "claude-host: ok · fake host answers; excess 0" in shown
+    assert "claude-host: ok · fake host answers; busy excess 0; live excess -992" in shown
     assert "nexus-daemon: ok · fake control answer" in shown
 
 
