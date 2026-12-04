@@ -117,6 +117,13 @@ test('typing during chunk Refine keeps every word and drops the result rather th
   g.answers.push({ text: 'Chunk.', hold: true }); const later = g.cut('chunk'); await until(() => g.held.length);
   assert.deepEqual([g.box.selectionStart, g.box.selectionEnd], [4, 4]);
   g.held.shift()(); await later;
+  const h = fixture(); h.fill('Above.');
+  h.answers.push({ text: 'Below, refined.', hold: true });
+  const quiet = h.cut('below um'); await until(() => h.held.length);
+  assert.deepEqual([h.box.selectionStart, h.box.selectionEnd], [8, h.box.value.length],
+    'with the keyboard down the appended chunk is selected for its Refine');
+  h.held.shift()(); await quiet;
+  assert.equal(h.box.value, 'Above.\n\nBelow, refined.');
 });
 
 test('doubted words use the actual phone provider request and never leave marker characters in the box', async () => {
