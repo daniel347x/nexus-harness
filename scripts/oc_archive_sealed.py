@@ -47,6 +47,15 @@ class AgeHold(Hold):
     """The quick program is done but has not been quiet for two days yet."""
 
 
+class PauseHold(Hold):
+    """Dan's pause holds the done quick program (U03 [ap:2UPBBM] §6.5: in force, or Program Core could not answer):
+    never sealed by age; an ordinary, quiet hold like AgeHold (the receipt's hold_kind paused)."""
+
+    def __init__(self, message: str, since=None):
+        super().__init__(message)
+        self.since = since
+
+
 def program_handle(core):
     return f"[ap:{core}]"
 
@@ -242,8 +251,9 @@ def quiet_clock(changed, moves):
 
 
 async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
-    """Recheck the shared done-quick reading live, then the clock and cached follow-ups.
-    Only a known young clock is an ordinary age hold.
+    """Recheck the shared done-quick reading live, then Dan's pause, the clock and cached follow-ups.
+    Only a known young clock is an ordinary age hold; Dan's pause (Program Core's answer, asked fresh only for a root
+    holding a pause block: oc_seal_status.pause_hold) is an ordinary pause hold, never sealed by age.
     moves (carry_moves) take a carry_forward move off the clock: the root keeps the quiet time it had before."""
     live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
     if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
@@ -252,6 +262,10 @@ async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
     parsed = status.parse_root(live.get("note"))
     if not parsed["done_quick"]:
         raise Hold(parsed["quick_error"])
+    if parsed["pause"] is not None:
+        paused = await status.pause_hold(core, live.get("note"))
+        if paused:
+            raise PauseHold(f"{paused['why']}: not sealed by age", paused["since"])
     changed = unix_time(live.get("modifiedAt") or live.get("createdAt"))
     changed = quiet_clock(changed, (carry_moves() if moves is None else moves).get(root_id))
     line = ledger.latest().get(core)
@@ -289,6 +303,9 @@ async def self_seal(wf, core, root, row, *, apply, seals_dock, now, card, moves=
         with redirect_stdout(io.StringIO()):
             try:
                 await seal.run_seal(args, reply, workflowy=wf, check_root=recheck)
+            except seal.Paused as error:     # its own lock recheck: Dan's pause holds it, a quiet hold like the age's
+                reply.refuse(error)
+                raise PauseHold(error.message, error.hold.get("since")) from error
             except seal.Refusal as error:
                 reply.refuse(error)
                 raise
@@ -467,7 +484,7 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Use parse_root's one done-quick reading for discovery and admission; broken candidates report the specific record problem before any seal. Self-seal quiet roots without touching stars and distinguish Keep from ordinary age holds; carry_forward moves retain quiet_clock. Preserve exact seal refusals and the existing locked verified-export refresh freeze verification and delete path. Dry runs write no Workflowy pages.,
+#   comment=Use parse_root's one done-quick reading for discovery and admission; broken candidates report the specific record problem before any seal. Self-seal quiet roots without touching stars and distinguish Keep from ordinary age holds and from Dan's pause (quick_evidence's or run_seal's lock recheck: a quiet hold_kind paused row, paused since …: not sealed by age, counted in the summary); carry_forward moves retain quiet_clock. Preserve exact seal refusals and the existing locked verified-export refresh freeze verification and delete path. Dry runs write no Workflowy pages.,
 # ]
 async def archive_batch(wf, args, export_pending):
     """Report seals and archives using the shared root reader, with specific record, Keep and quiet-age holds."""
@@ -521,6 +538,8 @@ async def archive_batch(wf, args, export_pending):
             row.update(outcome="held" if isinstance(error, Hold) else "seal_failed", why=error_line(error))
             if isinstance(error, AgeHold):
                 row["hold_kind"] = "age"
+            elif isinstance(error, PauseHold):   # Dan's pause: quiet, like the age hold (oc_archive_alerts.notice_class)
+                row.update(hold_kind="paused", paused={"since": error.since})
             failed_seals.add(core)
             if isinstance(error, seal.Refusal) and error.cls == "account":
                 account_refusal = True
@@ -576,8 +595,10 @@ async def archive_batch(wf, args, export_pending):
     print_rows(heads, states=states)
     targets = [r for r in heads if r["outcome"] == ("archived" if args.apply else "would_archive")]
     sealed = sum(r["outcome"] == ("sealed" if args.apply else "would_seal") for r in seals)
+    paused = sum(r.get("hold_kind") == "paused" for r in seals)
     summary = (f"{'sealed' if args.apply else 'would seal'} {sealed} done quick programs · "
-               f"{'archived' if args.apply else 'would archive'} {len(targets)} sealed programs "
+               + (f"{paused} paused by Dan, not sealed by age · " if paused else "")
+               + f"{'archived' if args.apply else 'would archive'} {len(targets)} sealed programs "
                f"({sum(r['bytes'] for r in targets) / 1e6:.3f} MB) · ")
     return {"archives": cuts, "archive_states": states, "quick_seals": seals, "sealed_programs": heads,
             "sealed_summary": summary}

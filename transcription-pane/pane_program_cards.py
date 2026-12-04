@@ -6,9 +6,11 @@ import time
 from program_cards import GROUPS, core_of, group
 
 
-def snapshot(cards, pins, evidence, core=None):
+def snapshot(cards, pins, evidence, core=None, *, pauses=None):
     """Join active stars in timestamp/key order with local cards/evidence, never Workflowy; each program carries
-    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by Program Core's lifecycle."""
+    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by Program Core's lifecycle and its
+    pause: ``pauses`` is {core: Program Core's pause} for the programs it reads paused (program_cards.pauses, the
+    caller's one read; None: none known), passed to the card rule as ``pause``."""
     from engine.meta import rules
     stored = cards.all()
     stars = pins.all()
@@ -27,7 +29,8 @@ def snapshot(cards, pins, evidence, core=None):
         life = rules.lifecycle(seal, request=card.get('seal_request'))
         outcome = life['sealed']
         mark = (entry or {}).get('mark')
-        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark)
+        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
+                            pause=(pauses or {}).get(identity))
         return {'core': identity, 'title': card.get('title') or identity,
                 'kind': card.get('kind'), 'group': key, 'reason': reason, 'live': live,
                 'sealed': outcome is not None, 'seal_outcome': outcome,

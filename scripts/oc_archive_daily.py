@@ -54,6 +54,7 @@ from oc_archive_inventory import InventoryIncomplete
 from oc_common import quick_policy
 from oc_archive_sealed import archive_batch
 from oc_seal import SealClient as Workflowy
+import oc_seal_status
 
 MIB = 1024 * 1024
 
@@ -140,10 +141,11 @@ async def discover(wf, failures):
 #   id=oc-archive-daily@one_program,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One full program's sweep facts and cut plan; retain the plan's structured work days release and live-session facts for notice classification rather than guessing from logs. Cut only clean ripe material above the existing floor. Quick records never become a full cut; held and failed rows keep their size and exact reason.,
+#   comment=One full program's sweep facts and cut plan; retain the plan's structured work days release and live-session facts for notice classification rather than guessing from logs. A full program Dan's pause holds (oc_seal_status.pause_hold: Program Core asked fresh only for a root holding a pause block, no answer counting as in force) carries paused {since, why} on its row, so the notice holds it on purpose and never offers a Seal; its cut still follows the release's and the work days' own rules. Cut only clean ripe material above the existing floor. Quick records never become a full cut; held and failed rows keep their size and exact reason.,
 # ]
 async def one_program(wf, program, args):
-    """Sweep, plan and cut; retain structured freeze facts for the notice and report a failed recheck as held."""
+    """Sweep, plan and cut; retain structured freeze facts (and Dan's pause) for the notice and report a failed
+    recheck as held."""
     log, row = io.StringIO(), {"program": program}
     try:
         with redirect_stdout(log):
@@ -156,6 +158,10 @@ async def one_program(wf, program, args):
         if quick_policy(html.unescape(root.get("note") or "")):
             row.update(outcome="quick", eligible=0, kept=0, holds=[], moves=0)  # sealed and archived whole, never cut
             raise _Held
+        found = re.search(r"\[ap:([A-Z0-9]{6})\]", f"{program} {root.get('name') or ''}")
+        paused = await oc_seal_status.pause_hold(found.group(1), root.get("note")) if found else None
+        if paused:    # Dan's pause (§5.4, A4): the notice's fact; the cut below follows its own rules unchanged
+            row["paused"] = paused
         row["sweep"] = await run_sweep(wf, program, root, rows, args, log)
         facts = await cut.read_facts(wf, program, root, rows, interface)
         with redirect_stdout(log):
@@ -386,7 +392,7 @@ def mib(n):
 #   id=oc-archive-daily@line_for,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One program's daily line (G7): what moved or would move (ripe frozen roots), a hold with the named fact it could not read, the frozen roots still waiting by reason, and the sweep's summary (what is quiet and not frozen); the owner when held.,
+#   comment=One program's daily line (G7): what moved or would move (ripe frozen roots), a hold with the named fact it could not read, the frozen roots still waiting by reason, and the sweep's summary (what is quiet and not frozen); the owner when held; Dan's pause when it holds the program (⏸ paused since …, no seal offered).,
 # ]
 def line_for(row):
     name = f"{short(row.get('title') or '')} {row['program']}".strip()
@@ -420,6 +426,8 @@ def line_for(row):
                  + (", held " + ", ".join(f"{k} ×{v}" for k, v in sorted(sweep["held"].items())) if sweep.get("held") else ""))
     if row.get("owner"):
         text += f" · {alerts.owner_short(row['owner'])}"
+    if row.get("paused"):
+        text += f" · ⏸ {row['paused']['why']} (Dan's: no seal is offered)"
     return f"📦 {name} · {text}"
 
 

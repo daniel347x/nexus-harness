@@ -74,7 +74,7 @@ WAIT_DEFAULT = 540
 CROP = {"title": 160, "purpose": 240, "result": 160, "owed": 100, "reason": 300, "human": 240, "programs": 200}
 EASTERN = ZoneInfo("America/New_York")
 TERMINAL = ("ready", "failed")
-GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
+GLYPH = {"running": "▶", "needs_you": "✋", "paused": "⏸", "finished": "✓"}   # ⏸ is paused only (U03 §5.5)
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{6})\]")
 _CONDUCTOR_PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*[·:\-–—]\s*")
 _HEADING = re.compile(r"^(#+) \[[0-9a-f]+\] (.*)$")
@@ -419,6 +419,8 @@ def _state(card, sealed, sealed_at, live, group_reason) -> str:
         parts.append("unsealed")
     if group_reason and group_reason[0] == "needs_you" and not group_reason[1].startswith("owed"):
         parts.append("needs you: " + crop(group_reason[1], 60))
+    elif group_reason and group_reason[0] == "paused":
+        parts.append("⏸ " + crop(group_reason[1], 60))
     return " · ".join(parts)
 
 
@@ -441,17 +443,19 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind is the card's recorded kind, else unknown (shown UNKNOWN; never a title's words, never a fresh Meta read per program); seals and stars refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
+#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind is the card's recorded kind, else unknown (shown UNKNOWN; never a title's words, never a fresh Meta read per program); seals, stars and Program Core's pause (program_cards.pauses, one index read: a paused program's group is paused ⏸, Needs you ✋) refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
     """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
     from engine.meta.rules import lifecycle
-    from program_cards import group
+    from program_cards import group, pauses
     from oc_view_now import program_kind
     seals, pins = seals or {}, pins or {}
     roots_known = bool(roots) if roots_known is None else roots_known
     entries = []
-    for core in set(history) | set(cards) | set(live) | set(roots):
+    everyone = set(history) | set(cards) | set(live) | set(roots)
+    paused = pauses(sorted(everyone - set(live)))       # Program Core's pause, one read (live rows carry NOW's group)
+    for core in everyone:
         h, c, l, w = history.get(core), cards.get(core), live.get(core), roots.get(core)
         card = c or {}
         purpose_at = ((card.get("purpose") or {}).get("at") or 0) * 1000 or None
@@ -469,10 +473,13 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
         sealed_at = (seal or {}).get("sealed_at") or (h or {}).get("sealedAt")
         mark = (pins.get("program:" + core) or {}).get("mark")
         if l:
-            display, verdict = l["group"], (("needs_you", l.get("reason") or "") if l["group"] == "needs_you" else None)
+            display, verdict = l["group"], ((l["group"], l.get("reason") or "") if l["group"] in ("needs_you", "paused")
+                                            else None)
         else:
-            verdict = group(c, live=False, quiet_since=(last / 1000) if last else None, sealed=life, mark=mark)
-            display = "needs_you" if verdict[0] == "needs_you" and not verdict[1].startswith("owed") else "finished"
+            verdict = group(c, live=False, quiet_since=(last / 1000) if last else None, sealed=life, mark=mark,
+                            pause=paused.get(core))
+            display = ("paused" if verdict[0] == "paused" else
+                       "needs_you" if verdict[0] == "needs_you" and not verdict[1].startswith("owed") else "finished")
         owed = list(((card.get("owed") or {}).get("items")) or [])
         entries.append({
             "core": core, "handle": f"[ap:{core}]",

@@ -21,9 +21,8 @@ U03, a program's paused state (spec [ap:2UPBBM] §9 P1, §11 DoD 21–22), adds 
 9. ``pause.changed`` recorded by any module but Meta (refused at run time, and no ``event(…, "pause.changed")`` call
    outside ``engine/meta/``);
 10. ``rules.pause_now`` reading a clock (its own source, and every module function it calls);
-11. a call of ``program_cards.group`` outside tests without ``pause=``: staged, since P3 gives ``group`` its ``pause``
-    keyword and its callers pass it; until then the repository's half is an expected failure (strict), and from then
-    it must pass.
+11. a call of ``program_cards.group`` outside tests without ``pause=``: since P3 ``group`` takes its ``pause`` keyword
+    and every caller passes it (staged as a strict expected failure from P1 until then; an ordinary test now).
 """
 from __future__ import annotations
 
@@ -539,12 +538,6 @@ def group_calls_without_pause(repo: Path) -> list[str]:
     return sorted(found)
 
 
-def _group_takes_pause() -> bool:
-    import inspect
-    import program_cards
-    return "pause" in inspect.signature(program_cards.group).parameters
-
-
 def test_u03_a_card_rule_call_without_pause_is_found(planted):
     scripts = planted / "scripts"
     assert group_calls_without_pause(planted) == []
@@ -559,8 +552,9 @@ def test_u03_a_card_rule_call_without_pause_is_found(planted):
     assert group_calls_without_pause(planted) == ["scripts/oc_planted.py:6", "scripts/oc_planted.py:8"]
 
 
-@pytest.mark.xfail(not _group_takes_pause(), strict=True,
-                   reason="staged (U03 P1 → P3): program_cards.group gains its pause keyword, and every caller passes "
-                          "it, in P3; this guard must pass from then on")
 def test_u03_every_card_rule_call_outside_tests_passes_pause():
+    """DoD 22: the card rule takes Program Core's pause, and no call of it outside tests omits ``pause=``."""
+    import inspect
+    import program_cards
+    assert "pause" in inspect.signature(program_cards.group).parameters
     assert group_calls_without_pause(REPO) == []

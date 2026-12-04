@@ -237,6 +237,15 @@ class Refusal(Exception):
         self.cls, self.message = cls, message
 
 
+class Paused(Refusal):
+    """The automatic seal's refusal of a program Dan's pause holds (U03 [ap:2UPBBM] §6.5; oc_seal_status.pause_hold: in
+    force, or Program Core could not answer): a conflict, nothing written; the daily run keeps it as a quiet hold."""
+
+    def __init__(self, message: str, hold: dict):
+        super().__init__("conflict", message)
+        self.hold = hold
+
+
 class Reply:
     """The JSON reply of the locked contract, plus the human transcript (stderr with --json)."""
 
@@ -829,10 +838,11 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. Read the whole registry and verify live quiescence before sealing; live child notes travel out of band and archived reads keep their daemon-supported route. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
+#   comment=With the caller's program lock held, parse_root supplies root identity and the daily route's same done-quick verdict as discovery and admission. An automatic (daily) seal of a program Dan's pause holds, or one whose pause Program Core cannot answer for, is refused there, under that lock (Paused, from oc_seal_status.pause_hold: asked fresh only for a root holding a pause block), so a pause that lands after discovery wins; Dan's own seal (the App, the CLI) is admitted paused and ends the pause. Read the whole registry and verify live quiescence before sealing; live child notes travel out of band and archived reads keep their daemon-supported route. Daily seals stay under live roots and never touch stars. CLI routes retain retries and the shared finalizer.,
 # ]
 async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> int:
-    """Seal using the shared root reading, caller's lock and optional open client and live eligibility check."""
+    """Seal using the shared root reading, caller's lock and optional open client and live eligibility check. An
+    automatic (daily) seal is refused while Dan's pause holds the program (U03 §6.5); Dan's own seal never is."""
     core, program = args.core, f"[ap:{args.core}]"
     daily = args.via == "daily"
     async with (contextlib.nullcontext(workflowy) if workflowy is not None else connected()) as wf:
@@ -856,6 +866,11 @@ async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> in
             raise Refusal("conflict", f"{program}: {parsed['identity_error']}. Ask a Manager.")
         if daily and not parsed["done_quick"]:
             raise Refusal("conflict", f"{program}: {parsed['quick_error']}.")
+        if daily:   # never sealed by age while Dan's pause holds it: asked here, under the program's lock (§6.5)
+            hold = await oc_seal_status.pause_hold(core, root["note"])
+            if hold:
+                raise Paused(f"{program}: {hold['why']}: not sealed by age; Dan's own seal still works. Nothing "
+                             "written.", hold)
         # Every row the program ever had, archived ones included: quiescence and the seal's own counts never check
         # only what is still in the root. One read through this run's open client, before outcome or quiescence.
         parsed["rows"] = await registry_history(wf, root["note"])

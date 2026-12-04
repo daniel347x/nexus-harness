@@ -1379,3 +1379,93 @@ def test_report_add_repairs_a_damaged_reports_stamp_and_other_doors_name_the_rep
     repaired = run(cards.write(wf, ROOT, by='oc.sh html', report_add=landed('RPT002')))
     assert [i['id'] for i in repaired['reports']['items']] == ['RPT002']   # nothing local to recover the old line from
     assert repaired['result']['text'] == 'Landed' and repaired['purpose']['text'] == 'A clear purpose.'
+
+
+# ---------------------------------------------------------------------------- U03: Dan's pause ([ap:2UPBBM] §6.8)
+
+PAUSED_AT = AT + 3600
+IN_FORCE = {'in_force': True, 'since': PAUSED_AT, 'by': 'Dan', 'via': 'app:desktop', 'why': None, 'ref': None,
+            'ended': None, 'underlying': 'done'}
+
+
+def test_u03_the_card_rule_has_five_groups_paused_after_running():
+    """DoD 13: GROUPS and their titles gain Paused, after Running."""
+    assert pc.GROUPS == ('needs_you', 'running', 'paused', 'forgettable', 'unjudged')
+    assert len(pc.GROUP_TITLES) == len(pc.GROUPS) and pc.GROUP_TITLES[pc.GROUPS.index('paused')] == 'Paused'
+    assert pc.since_day(PAUSED_AT) == 'Oct 28' + ('' if pc.datetime.now(pc.EASTERN).year == 2026 else ', 2026')
+    assert pc.since_day(None) == '?'
+
+
+@pytest.mark.parametrize('live', [True, False, None])
+def test_u03_a_pause_in_force_groups_done_halted_owed_and_kept_cards_paused(live):
+    """§6.8, §9 P3: Program Core's pause in force is the group Paused for a done, halted (its question kept on the
+    reason), owed or kept card, a running one and none, whatever the liveness."""
+    day = pc.since_day(PAUSED_AT)
+    kwargs = {'live': live, 'quiet_since': 0, 'sealed': None, 'mark': None, 'pause': IN_FORCE}
+    assert pc.group(card_for_group(), **kwargs) == ('paused', f'paused since {day}')                       # done
+    halt = card_for_group(**parts(result='Ask', state='halted'),
+                          state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
+    assert pc.group(halt, **kwargs) == ('paused', f'paused since {day} · halted · Which?')                 # parked
+    assert pc.group(card_for_group(**parts(result='Ask', state='halted')), **kwargs)[1].endswith(' · halted')
+    assert pc.group(card_for_group(**parts(result='Done', owed='Dan: review')), **kwargs)[0] == 'paused'   # owed
+    assert pc.group(card_for_group(), **{**kwargs, 'mark': 'keep'})[0] == 'paused'                           # kept
+    assert pc.group(card_for_group(**parts(result='Go on.', state='running')), **kwargs)[0] == 'paused'
+    assert pc.group(card_for_group(result=None), **kwargs)[0] == 'paused'                                    # no Result
+    assert pc.group(None, **kwargs) == ('paused', f'paused since {day}')                                     # no card
+    # the same halted card unpaused: Needs you, as before
+    assert pc.group(halt, **{**kwargs, 'pause': None}) == ('needs_you', 'halted · Which?')
+
+
+def test_u03_a_stopped_or_completed_seal_outranks_a_pause_and_an_unreadable_pause_is_never_read_either_way():
+    """§6.8: a stopped or completed seal still outranks the pause; a pause Program Core cannot read is neither paused
+    nor unpaused: Not yet judged (never Finished and forgettable)."""
+    kwargs = {'live': None, 'quiet_since': None, 'mark': None, 'pause': IN_FORCE}
+    assert pc.group(card_for_group(), **kwargs, sealed='stopped') == ('forgettable', 'sealed · stopped')
+    assert pc.group(card_for_group(), **kwargs, sealed='completed') == ('forgettable', 'done; nothing owed')
+    assert pc.group(None, **kwargs, sealed={'sealed': 'completed'}) == ('forgettable', 'sealed completed')
+    assert pc.group(card_for_group(), **{**kwargs, 'mark': 'keep'}, sealed='stopped') == ('needs_you', 'kept')
+    unknown = {'unknown': 'its pause block is doubled (2 blocks)'}
+    assert pc.group(card_for_group(), live=None, quiet_since=None, mark=None, sealed=None, pause=unknown) == (
+        'unjudged', 'its pause cannot be read: its pause block is doubled (2 blocks)')
+    assert pc.group(card_for_group(), live=None, quiet_since=None, mark=None, sealed='completed',
+                    pause=unknown) == ('forgettable', 'done; nothing owed')
+
+
+def test_u03_without_a_pause_in_force_every_group_is_exactly_as_before():
+    """§10: pause=None, or a pause that has ended, reproduces the rule's answer before U03 on every combination."""
+    import itertools
+    ended = {key: value for key, value in IN_FORCE.items() if key != 'underlying'}
+    ended.update(in_force=False, ended={'by': 'unpause', 'at': PAUSED_AT + 60})
+    cards = [None, card_for_group(), card_for_group(**parts(result='Ask', state='halted')),
+             card_for_group(**parts(result='Go on.', state='running')),
+             card_for_group(**parts(result='Done', owed='Dan: review')), card_for_group(result=None),
+             card_for_group(resumed_at=AT + 61)]
+    for card, live, quiet, sealed, mark in itertools.product(cards, (True, False, None), (None, 0),
+                                                             (None, 'completed', 'stopped'), (None, 'keep')):
+        facts = dict(live=live, quiet_since=quiet, sealed=sealed, mark=mark)
+        before = pc.group(card, **facts)
+        assert pc.group(card, **facts, pause=None) == before == pc.group(card, **facts, pause=ended), facts
+
+
+def test_u03_pauses_asks_program_cores_index_once_and_only_the_paused_programs_views():
+    """§5.4 through the real Program Core on in-memory adapters (test_engine_meta.meta_indexed): one overview() for
+    the statuses, then program(p) for the paused only; the answer is Program Core's pause (since, by, via, underlying);
+    no cores, no read; Program Core unreadable (the live opener, refused in tests) → {}."""
+    from test_engine_meta import C1, C2, PAUSED, QUICK_NOTE, card as host_card, meta_indexed, pause_block
+    one, two = '[ap:PROG01]', '[ap:PROG02]'
+    registry = lambda sid: [{'number': 1, 'execution': {'backend': 'claude', 'id': sid}}]   # noqa: E731
+    meta = meta_indexed(roots={one: {'name': f'{one} Paused one #prog', 'note': QUICK_NOTE + pause_block(),
+                                     'registry': registry(C1)},
+                               two: {'name': f'{two} Running one #prog', 'note': QUICK_NOTE, 'registry': registry(C2)}},
+                        claude=[host_card(C1, program=one, title=f'{one}-001 · Demo', created=PAUSED - 3600),
+                                host_card(C2, program=two, title=f'{two}-001 · Demo', created=PAUSED - 3600)])
+    asked = []
+    real = meta.program
+    meta.program = lambda handle, **kw: asked.append(handle) or real(handle, **kw)
+    found = pc.pauses(['PROG01', two, 'NOPE99', 'not a core'], meta=meta)
+    assert list(found) == ['PROG01'] and asked == [one]
+    assert found['PROG01']['in_force'] is True and found['PROG01']['since'] == PAUSED
+    assert (found['PROG01']['by'], found['PROG01']['via'], found['PROG01']['underlying']) == ('Dan', 'app:desktop',
+                                                                                               'running')
+    assert pc.pauses([], meta=meta) == {} and asked == [one]
+    assert pc.pauses(['PROG01']) == {}                          # the live opener refused: no pause shown, never a guess

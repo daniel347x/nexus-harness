@@ -114,7 +114,7 @@ def test_rows_group_running_halted_and_finished_with_owed(stores):
     assert lines[0].startswith("NOW · active in the last 48h · 1 running · 1 need you · 1 finished")
     alpha, beta, gamma = (next(l for l in lines if h in l) for h in ("AAAAAA", "BBBBBB", "CCCCCC"))
     assert alpha.startswith("▶") and "C-003 idle" in alpha and "+1 busy" in alpha
-    assert beta.startswith("⏸") and "halted" in beta and "C-007 idle 10h" in beta and "Dan: rule on X" in beta
+    assert beta.startswith("✋") and "halted" in beta and "C-007 idle 10h" in beta and "Dan: rule on X" in beta   # U03
     assert gamma.startswith("✓") and "done" in gamma and "owed: Dan: reload and try Y" in gamma
     assert all("\n" not in line for line in lines)
 

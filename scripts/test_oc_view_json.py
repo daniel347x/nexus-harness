@@ -226,7 +226,7 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
     expected = [
         "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 ET",
         "", "═" * 96,
-        "⏸ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · full program · 2 agents · 2027-01-14 21:00 → 01-15 02:00 ET · Dan: choose",
+        "✋ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · full program · 2 agents · 2027-01-14 21:00 → 01-15 02:00 ET · Dan: choose",
         "📇 Purpose · 12-31 19:00 · M", "   Purpose text.",
         "📇 Result · 12-31 19:00 · C · halted", "   Result text.",
         "📇 Owed · 12-31 19:00 · C", "   - Dan: choose",
@@ -309,7 +309,7 @@ def test_missing_status_is_not_reported_as_idle(world, capsys):
     world.status_ok = False
     code = asyncio.run(N.run_now(args(json=False, summary=False)))
     output = capsys.readouterr().out
-    row = next(line for line in output.splitlines() if line.startswith("⏸"))
+    row = next(line for line in output.splitlines() if line.startswith("✋"))   # Needs you (U03: ⏸ is paused only)
     assert "UNKNOWN" in row and " idle " not in row, "Unavailable status was falsely printed as known idle"
     assert code == 2
 
