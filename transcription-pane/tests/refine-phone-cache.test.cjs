@@ -137,6 +137,26 @@ test('phone defaults to whole history and shows the API cache counts on its comp
   assert.match(contentText(f.bodies[0].messages[0].content),/<chat-history>[\s\S]*Question 😀[\s\S]*<transcription>/);
 });
 
+test('phone snapshot failure leaves Refine usable and keeps Undo until storage recovers',async()=>{
+  const f=phoneFixture(),raw='Words whose Undo must survive the failed save.',key='pane_composer_v1';
+  f.composer.type(f.id,raw);
+  const durable=f.store.get(key),write=f.ctx.localStorage.setItem;
+  f.ctx.localStorage.setItem=(name,value)=>{
+    if(name===key)throw new DOMException('Inert snapshot storage failure','QuotaExceededError');
+    return write(name,value);
+  };
+  await f.refine(raw);
+  assert.equal(f.pill().undo,raw);
+  assert.equal(f.store.get(key),durable,'every snapshot write failed, including the completed Refine save');
+  assert.match(f.el('m-status').textContent,/could not be saved for reload/);
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/send')||u.startsWith('/api/opencode/send')),false);
+  assert.equal(f.store.has('pane_m_v1:original'),false,'no alternate original-words store');
+  f.ctx.localStorage.setItem=write;
+  f.composer.type(f.id,f.pill().text); // The ordinary unchanged input saves the existing Undo, not another copy.
+  assert.equal(f.words().saved,'clean');
+  assert.equal(f.words().savedUndo,raw);
+});
+
 test('phone budgeted choice is explicit and malformed cache hints cannot block unchanged prose', async()=>{
   const f=phoneFixture();f.store.set('refine_history_mode','budgeted');
   const history='[USER]\nHistory 🦊';f.setHistory(history,[{id:'bad',end:1.5}]);
