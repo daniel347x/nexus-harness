@@ -101,7 +101,7 @@
           addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason?.stack||e.reason)));
           const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),get length(){return store.size;},key:i=>[...store.keys()][i]??null}});
           window.fetch=async(...a)=>new Response(JSON.stringify(await fixture.transport(...a)),{headers:{'Content-Type':'application/json'}});`;
-        const script=phone?files['conversation-reader.js']+'\n'+files['conversation-selection.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':
+        const script=phone?files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+files['m.js']+'\nfixture.api=phoneManager;':
           files['conversation-reader.js']+'\n'+files['conversation.js']+'\n'+files['conversation-selection.js']+'\n'+'document.currentScript.conversationDependencies={observe:api=>fixture.api=api};\n'+files['sessions.js'];
         const markup=files[phone?'m.html':'sessions.html'].replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
           .replace('</head>',()=>'<style>'+files[phone?'m.css':'sessions.css']+files['note-editor.css']+files['glare.css']+'</style></head>')

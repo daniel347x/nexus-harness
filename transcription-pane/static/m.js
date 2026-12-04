@@ -16,7 +16,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     clearInterval=timers ? timers.clearInterval?.bind(timers) : (...args)=>globalThis.clearInterval(...args);
   const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
     cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
-  const TAIL_PROSE=limits.tailProse ?? 80;
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
   const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
@@ -104,18 +103,22 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
+    refineAbort:null, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
-    viewing:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
+    viewing:null, viewerChat:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
     tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
     // slower state cadence (the fast activity read carries busy).
     ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map()};
+  // Following (state.follow) is the shown model's own: on while its run reaches the newest row, off while Dan reads above it.
+  Object.defineProperty(state,'follow',{enumerable:true,configurable:true,
+    get:()=>shown()?.model ? shown().model.snapshot().follow.on : true,
+    set:v=>{ shown()?.model?.setFollow(!!v,!v); }});
   const selection=globalThis.opcConversationSelection.createConversationSelection({
     resolveBinding:(identity,scope)=>conversationReader().resolveBinding(identity,scope),
     present:phonePresent,targetOwner:{choose:phoneChoose}});
@@ -652,6 +655,76 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return new URLSearchParams({...fields,...extra}).toString();
   }
   function conversationReader() { const api=globalThis.opcConversationReader; if (!api) throw new Error('conversation-reader.js is not loaded'); return api; }
+  // The shared C3 model and reader, beside the phone's reader loader: the page transport, the one reader and the
+  // binding adapters the chat constructors attach with. The model owns rows, coverage, follow and renewal.
+  function conversationApi() { const api=globalThis.opcConversation; if (!api) throw new Error('conversation.js is not loaded'); return api; }
+  // The page transport of the shared reader: the factory's own fetch/setTimeout (C13-injectable) and request()'s existing 12 s page budget.
+  async function phonePageTransport(url, options={}) {
+    const controller=new AbortController(), cancel=()=>controller.abort();
+    options.signal?.addEventListener('abort',cancel,{once:true}); if (options.signal?.aborted) cancel();
+    const timer=setTimeout(cancel,12000);
+    try { const response=await fetch(url,{...options,signal:controller.signal,cache:'no-store'}); const text=await response.text(); return {status:response.status,text:async()=>text}; }
+    finally { clearTimeout(timer); }
+  }
+  let pageReaderMemo=null;
+  function pageReader() { return pageReaderMemo ||= conversationReader().createConversationReader({fetch:phonePageTransport,includeEnvelope:true}); }
+  // The shared reader's address for one source: a Manager row (state.target) or a viewed session (state.viewing).
+  function chatBinding(s) {
+    const id=phoneIdentity(s), base={projection:id.projection,sessionKey:id.sessionKey,scope:'main'};
+    if (s.backend === 'history') return {...base,backend:'history',source:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef};
+    if (backendOf(s) === 'opencode') return {...base,backend:'opencode',source:'opencode',sessionRef:s.sessionRef || s.sessionId || s.id || mid(s),scopeRef:'main'};
+    return {...base,backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef || mainScope(s),...(s.executionId ? {executionId:s.executionId} : {})};
+  }
+  // The model's renewal resolver. Transitional: it keeps today's acquisition (the Manager inventory, the same id, findClaudeSession's walk); U42 replaces it with the exact binding read.
+  async function renewBinding(chat) {
+    const v=state.viewing;
+    if (chat.viewer) {
+      if (!v || v.chat !== chat) return {outcome:'unavailable',error:'conversation left'};
+      if (v.backend !== 'claude') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:chat.binding.scopeRef}};
+      if (Date.now() < (v.retryAt || 0)) return {outcome:'unavailable',error:v.title+' is not listed right now'};
+      try {
+        const row=await findClaudeSession(v);
+        if (!row) { v.retryAt=Date.now()+10000; notice(v.title+' is not listed right now; trying again · ✕ returns to your Manager.',true,'read-status'); return {outcome:'unavailable',error:'not listed'}; }
+        Object.assign(v,{sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:typeof row.executionId === 'string' ? row.executionId : null,retryAt:0});
+        return {outcome:'ok',binding:{sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId}};
+      } catch (e) { v.retryAt=Date.now()+5000; return {outcome:'unavailable',error:e.message}; }
+    }
+    if (state.chat !== chat) return {outcome:'unavailable',error:'conversation left'};
+    if (backendOf(state.target) === 'opencode') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:'main'}};
+    await phoneLoadManagers();
+    const t=state.target;
+    if (state.chat !== chat || !t || backendOf(t) !== 'claude') return {outcome:'unavailable',error:'conversation left'};
+    return {outcome:'ok',binding:{sessionRef:t.sessionRef,scopeRef:mainScope(t),executionId:t.executionId,generation:t.generation}};
+  }
+  // One shared C3 model per chat. The selection path keeps creating chats as today (U42 makes it attach).
+  // @beacon[
+  //   id=opc-pane@phoneAttachModel,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Attaches one shared C3 conversation model to a fresh phone chat: its reader binding, view identity, the C13-injected limits, the clock and schedule, and the phone's semantic reading-place capture. The selection path keeps creating chats as today; U42 makes it attach.,
+  // ]
+  function attachModel(chat, source) {
+    chat.binding=chatBinding(source);
+    chat.viewId=globalThis.opcConversationSelection.viewIdOf(phoneIdentity(source));
+    chat.model=conversationApi().createConversation({reader:{read:(...a)=>pageReader().read(...a),resolveBinding:()=>renewBinding(chat)},
+      limits,clock:{now:()=>Date.now()},schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
+      anchorHost:{capture:()=>shown() === chat ? heldPlace(chat) : null}});
+    chat.model.subscribe(patch=>presentPatch(chat,patch));
+    // The window's facts are the model's, read-only: its coverage edges, whether it stops short of the newest row,
+    // whether rows are resident (or an empty conversation read to its end), its epoch and last error, and its one
+    // publishing job. Enumerable and configurable, so a chat's shape and any copy of it keep these fields.
+    for (const [name,get] of Object.entries({
+      top:()=>chat.model.snapshot().coverage.lo,
+      hi:()=>chat.model.snapshot().coverage.hi,
+      start:()=>{ const c=chat.model.snapshot().coverage; return c.hi !== null && c.atEnd === false; },
+      loaded:()=>{ const s=chat.model.snapshot(); return s.order.length > 0 || (s.coverage.atEnd === true && !s.loading); },
+      fileEpoch:()=>chat.model.snapshot().epoch ?? null,
+      readError:()=>chat.model.snapshot().lastError?.message ?? null,
+      busy:()=>chat.model.snapshot().loading === true,
+    })) Object.defineProperty(chat,name,{enumerable:true,configurable:true,get});
+    return chat;
+  }
+  function dropViewerModel() { state.viewerChat?.model?.close(); state.viewerChat=null; }
   function envelope(data, t=null, backend='claude') {
     try { conversationReader().normalizePage(data, {backend, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
     catch (e) { throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: e.outcome}); }
@@ -700,14 +773,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     history:{backend:'history',events:(chat,q)=>'/api/history/events?'+new URLSearchParams({key:chat.key,...q}),tool:null,
       same:(chat,data)=>data.source === 'history' && data.sessionRef === chat.sessionRef}};
   const HISTORY_KEY=/^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
-  // A chat's resident window, by row position (seq): every position from top to hi that was read is on screen
-  // (or invisible: a tool result, a reminder); keep holds the live tail's trim back to that position (phonePage).
-  const WINDOW={top:null,hi:null,keep:null,paging:false};
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
   // Catching up, one episode per conversation: silent until it has lasted CATCHING_UP_SHOW_MS, then the quiet line;
-  // a good page of the shown conversation ends it (caughtUp). A resync's episode (chat null) passes to the chat
-  // that replaces the kept one; another conversation starts its own.
+  // a good page of the shown conversation ends it (caughtUp). A renewal's episode stays with the same chat; another
+  // conversation starts its own.
   let catchingUpEpisode=null;
   function catchingUp(chat, since=Date.now()) {
     if (catchingUpEpisode && chat && catchingUpEpisode.chat && catchingUpEpisode.chat !== chat) caughtUp();
@@ -1055,20 +1125,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneBindManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Binds the selected Claude Manager and, when its targetRef/generation/sessionRef changed (or forced), a fresh chat for it. A resync, or the same Manager's own new generation or handles unforced (a sleeping Manager reconnected by a Send), keeps the messages on screen and swaps them only at the fresh chat's first page, keeping Dan's reading place (phoneReadChat); a deliberate rebind (a chip, ⤒ First, ↓ Latest, back from a viewed session) starts at the newest.,
+  //   comment=Binds the selected Claude Manager. A deliberate rebind, another execution or the first bind makes a fresh chat at the newest; the same execution's own new generation or handles unforced renews in place through the shared model, keeping the same chat, every loaded row and Dan's reading place (or the end while Following) and creating no fresh chat.,
   // ]
   function bindManager(row, force=false) {
     const old=state.target, prior=state.chat;
     state.target={...row,backend:'claude',scope:'main'};
-    if (force || !old || backendOf(old) !== 'claude' || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
-      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
+    const changed=['targetRef','generation','sessionRef'].some(k=>old?.[k] !== row[k]);
+    const same=!force && !!old && !!prior?.model && backendOf(old) === 'claude' && old.executionId === row.executionId;
+    if (same) {
+      if (changed) {
+        Object.assign(prior,{sessionRef:row.sessionRef,scopeRef:mainScope(row),generation:row.generation});
+        void prior.model.resync('generation');
+      }
+    } else if (force || !old || backendOf(old) !== 'claude' || changed) {
+      prior?.model?.close();
+      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
-        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+        executionId:row.executionId,generation:row.generation,paging:false},row);
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
-      // A resync, or this same Manager's new generation unforced, keeps the messages on screen until the fresh chat's
-      // first page arrives (phoneReadChat swaps, keeping Dan's reading place).
-      const same=!force && !!old && !!prior && backendOf(old) === 'claude' && old.executionId === row.executionId && $('messages').childElementCount > 0;
-      if (!state.viewing) { if (state.keepRows || same) keepShown(state.keepRows ? state.keptChat : prior); else clearConversation(); }
+      if (!state.viewing) clearConversation();
     }
     renderState();
   }
@@ -1082,18 +1157,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     state.target={...row,backend:'opencode',sessionId,scope:'main',witness:deliberate ? null : row.witness || saved?.witness || null,
       capabilities:{send:true,control:true,context:true,...(row.capabilities || {})}};
     if (force || changed || !state.chat || state.chat.reader !== READERS.opencode) {
-      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
-        sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
-      if (!state.viewing) { if (state.keepRows) keepShown(state.keptChat); else clearConversation(); }
+      state.chat?.model?.close();
+      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
+        sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,paging:false},state.target);
+      if (!state.viewing) clearConversation();
     }
     renderState();
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
-  // The fresh chat swaps the rows on screen only at its first page; `prior` is the chat that painted them (a swap still
-  // pending hands on its own), so the swap can find the row Dan reads among them.
-  function keepShown(prior) { state.chat.swap=true; state.chat.prior=prior?.swap ? prior.prior : prior || null; }
   function clearConversation() {
-    if (shown()) thinkingMemory(shown()); // same-conversation paging/resync keeps choices; another conversation starts fresh
+    if (shown()) thinkingMemory(shown()); // same-conversation paging keeps choices; another conversation starts fresh
     stripLog?.record('conversation-clear');
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
@@ -1123,6 +1196,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       forgetNativeLaunch(state.launch); state.launch=null; renderNewManager();
     }
     state.viewing=null;
+    dropViewerModel();
     state.selected=executionId; state.selectionRevision=selectionRevision;
     state.selectionEpoch=(state.selectionEpoch || 0)+1;
     state.selectionMarker=crypto.randomUUID();
@@ -1247,22 +1321,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneResync,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): reads the Manager list again and rebinds the same Manager, keeping the messages on screen (and the chat that painted them) until its fresh first page arrives; phoneReadChat's swap then keeps Dan's reading place, or the end while Following. Recorded in ⋯ → Strip diagnostics.,
+  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): the shared model renews the same chat in place from its held run's low edge upward through the reader's exact binding route, keeping every loaded row, the same chat and Dan's reading place (or the end while Following); no fresh chat and no clear-before-read. Recorded in ⋯ → Strip diagnostics.,
   // ]
-  async function resync(reason) {
-    // The messages on screen stay until the same conversation's fresh first page has arrived: a slow or failed
-    // read (or the server's replay retry answering stale-epoch) never blanks them.
-    const kept=!state.viewing && $('messages')?.childElementCount > 0;
-    if (!state.viewing) { if (kept) catchingUp(null); else notice('Reconnecting to the same conversation: '+reason,false,'read-status'); }
-    stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept});
-    state.keptChat=kept ? state.chat : null; state.chat=null; state.keepRows=kept;
-    try {
-      await phoneLoadManagers();
-      if (state.target && !state.chat) {
-        if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
-        else bindManager(state.target,true);
-      }
-    } finally { state.keepRows=false; state.keptChat=null; }
+  function resync(reason) {
+    stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept:!!state.chat?.rows?.size});
+    return state.chat?.model ? state.chat.model.resync(String(reason)) : phoneLoadManagers();
   }
   // The Programs view's open-session message, checked field by field before it addresses anything.
   function viewerSession(d) {
@@ -1403,7 +1466,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Every View or rounds Show is read-only under one press intent, shared with the starred-item resolver when supplied. Reject an older cross-frame press before changing the view, and check after every page or viewer return before scrolling or flashing. Exact keyed and positional jumps keep their existing reader and tool behavior without selecting a Manager or changing drafts or Send.,
+  //   comment=Every View or rounds Show begins a model navigation even for a resident hit with zero reads. A miss opens the chat if needed and ensureRow bridges the exact row or item under that same navigation. Only the current selection and model navigation may centre or flash; superseded does nothing, unavailable keeps the reading place and says so, and only the model's missing outcome reports removal. Reading never selects a Manager or changes drafts or Send.,
   // ]
   async function phoneShowTurn(turn,intent=null) {
     if (intent) { if (!selection.current(intent)) return false; }
@@ -1427,21 +1490,23 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor},{readOnly:true,intent});
       if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
     }
-    let chat=shown();
+    const chat=shown(), active=()=>shown() === chat && selection.current(intent);
+    // open installs its binding synchronously, invalidating older model navigation witnesses.
+    const opening=!find(chat) && !chat.model.snapshot().order.length ?
+      chat.model.open({binding:chat.binding,viewId:chat.viewId,at:Math.max(0,turn.seq-20)}) : null;
+    const nav=chat.model.beginNavigation(), current=()=>active() && chat.model.isCurrentNavigation(nav);
+    if (opening) { await opening; if (!current()) return false; }
     if (!find(chat)) {
-      if (!rebindShown()) return false;
-      chat=shown(); chat.start=true; chat.from=Math.max(0,turn.seq-20); chat.seek=false; state.follow=false;
-      await phoneReadChat();
-      if (!selection.current(intent)) return false;
-      // A byte-bounded page can end before the freshly located row; continue rendering until it is reached.
-      while (key && !find(shown()) && shown() === chat && chat.start) {
-        const paged=await phonePage(1);
-        if (!selection.current(intent)) return false;
-        if (!paged) break;
+      const result=await chat.model.ensureRow({itemKey:key,rowId:key ? null : (turn.uuid || {seq:turn.seq}),seqHint:turn.seq},nav,{active});
+      if (!current() || result.outcome === 'superseded') return false;
+      if (result.outcome === 'missing') {
+        notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false;
       }
+      if (result.outcome !== 'landed') { notice('That turn could not be reached just now; try Show again.',true,'read-status'); return false; }
     }
-    const row=find(shown());
-    if (!row) { notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false; }
+    if (!current()) return false;
+    const row=find(chat);
+    if (!row) { notice('That turn could not be reached just now; try Show again.',true,'read-status'); return false; }
     const call=key ? [...row.calls.values()].find(c=>c.data?.star?.key === key) || null : turn.call ? row.calls.get(turn.call) : null;
     if (call && !call.node.open && (!key || shown()?.reader.tool)) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
     const target=call ? (turn.part ? call.node.querySelector('pre.m-io[aria-label="Tool '+turn.part+'"]') || call.node : call.node) : row.node;
@@ -1594,8 +1659,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function bindViewer() {
     const v=state.viewing;
-    v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
-      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+    dropViewerModel(); v.chat=attachModel({revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
+      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,paging:false},v);
+    state.viewerChat=v.chat;
     clearConversation();
   }
   // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
@@ -1603,6 +1669,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function leaveViewer() {
     if (!state.viewing) return;
     state.viewing=null;
+    dropViewerModel();
     if (state.target) { if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true); else bindManager(state.target,true); }
     else { clearConversation(); notice('',false,'read-status'); }
     renderList(); renderState();
@@ -1612,22 +1679,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneResyncViewer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A viewed session whose handles went void (pane restart, rebuilt index): OpenCode rereads the same ses_ tail and 📦 History the same archived key (a re-archived conversation's new epoch); Claude scans the whole session list once (no role filter) for the same host execution, else source + UUID, a subagent under its parent by agent id, then reads it fresh; not listed retries every 10 s, never another session.,
+  //   comment=A viewed session whose handles went void (pane restart, rebuilt index, a re-archived History epoch, a newer generation): the shared model renews the same chat in place from its held run's low edge upward, keeping every loaded row, the same chat and Dan's reading place; the transitional resolver acquires a Claude viewer through the session list (not listed retries every 10 s, never another session). OpenCode and History keep their ses_ id and archived key. Notices and the owner call only.,
   // ]
-  async function phoneResyncViewer(reason='') {
-    const v=state.viewing; if (!v || v.finding || Date.now() < (v.retryAt || 0)) return;
+  function phoneResyncViewer(reason='') {
+    const chat=state.viewing?.chat; if (!chat?.model) return;
     notice('Reconnecting to the same conversation'+(reason ? ': '+reason : '')+' …',false,'read-status');
-    if (v.backend === 'opencode' || v.backend === 'history') { bindViewer(); return; }  // same ses_ id / archived key: no list
-    v.chat=null; v.finding=true;
-    try {
-      const row=await findClaudeSession(v);
-      if (state.viewing !== v) return;
-      if (!row) { v.retryAt=Date.now()+10000; notice(v.title+' is not listed right now; trying again · ✕ returns to your Manager.',true,'read-status'); return; }
-      Object.assign(v,{sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:typeof row.executionId === 'string' ? row.executionId : null,retryAt:0});
-      bindViewer();
-    } catch (e) {
-      if (state.viewing === v) { v.retryAt=Date.now()+5000; notice('Reconnecting failed: '+e.message+' · retrying',true,'read-status'); }
-    } finally { v.finding=false; }
+    return chat.model.resync(String(reason || 'viewer'));
   }
   async function findClaudeSession(v) {
     const rows=[]; let cursor=null, pages=0;
@@ -2200,7 +2257,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud with its rewrite thinking warning, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the ↩ after it has its own twin there too, an assistant message's ↩ at the end of the reply, just left of the ● or alone where that round has no circle (row.replyEnd, the head's own phoneReply, gold while a reply waits: paintReply); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud with its rewrite thinking warning, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the ↩ after it has its own twin there too, an assistant message's ↩ at the end of the reply, just left of the ● or alone where that round has no circle (row.replyEnd, the head's own phoneReply, gold while a reply waits: paintReply); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (the model painter repaints all three with the row),
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -2303,7 +2360,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const readEntry=row=>{ const key=row.event?.star?.key; return typeof key === 'string' ? state.readKeys?.get(key) || null : null; };
   // A head paintRead shows for the first time (its circle just came: the read store's first answer, a batch read in above)
   // grows the conversation above the line Dan reads after that line was kept, and iOS WebKit has no scroll anchoring:
-  // the line is held across it (Following: the end), as applyEvents' own height changes are (keepAnchor).
+  // the line is held across it (Following: the end), as the model painter's own height changes are (keepAnchor).
   function paintReads(chat) {
     const rows=[...chat?.rows?.values() || []], shows=chat === shown() && rows.some(row=>row.read && row.head.hidden && readEntry(row));
     const follow=state.follow, anchor=shows && !follow ? readingAnchor() : null;
@@ -2385,7 +2442,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ]
   function phoneReadAloudNext(chat, event) {
     const conversation=thinkingMemory(chat).conversation, uuid=event.uuid;
-    const here=()=>{ const c=shown(); return c && thinkingMemory(c).conversation === conversation ? c : null; };  // a resync's fresh chat too
+    const here=()=>{ const c=shown(); return c && thinkingMemory(c).conversation === conversation ? c : null; };  // the same conversation's chat, renewal included
     const openable=entry=>/^[A-Za-z0-9_.:-]{1,200}$/.test(entry.info.reply?.uuid || '');
     // found's reply as its reading opens: the text whole (its row, else wholeText by position) and its own spec.next.
     const reading=async(at,found)=>{
@@ -2466,19 +2523,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:event.runId || null});
   // A row the conversation shows: your prose, or the assistant's prose, tool calls or stored thinking.
   const visibleRow=event=>event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
-  // A row's key in its chat: its native uuid where it has one (the same across a resync), else its record.
-  const eventKey=(chat, event)=>event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
   // Answers the rows it created or repainted, for the seen tracker (trackRows).
-  function applyEvents(chat, events, summaries=[]) {
-    const touched=new Set();
-    for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
+  function paintFromModel(chat) {
+    const s=chat.model.snapshot(), touched=[];
+    for (const [key,row] of [...chat.rows]) if (!s.rowsById.has(key)) { row.node.remove(); chat.rows.delete(key); }
+    for (const key of [...(chat.marks?.keys() || [])]) if (!s.rowsById.has(key)) chat.marks.delete(key);
+    for (const key of s.order) {
+      const event=s.rowsById.get(key).rendered; let row=chat.rows.get(key);
+      if (row && row.event === event) continue;
       // The end-of-turn receipt barrier: a call before the newest result row is not running, whatever
       // its stored status says. The row itself stays out of the conversation (as on the desktop), kept as a mark.
       if (event.kind === 'result' && Number.isInteger(event.seq)) chat.receiptSeq=Math.max(chat.receiptSeq ?? -1,event.seq);
-      const key=eventKey(chat,event);
-      let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
       if (!visibleRow(event)) {
-        if (row) { row.node.remove(); chat.rows.delete(row.key); }
+        if (row) { row.node.remove(); chat.rows.delete(key); }
         if ((MARKS.has(event.kind) || typeof event.turnEnd === 'string') && Number.isSafeInteger(event.seq) && (!event.scope || event.scope === 'main')) (chat.marks ||= new Map()).set(key,markItem(event));
         continue;
       }
@@ -2500,172 +2557,143 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       text(row.time,clockTime(event.time));
       toolViews(chat,row,event); thinkingViews(chat,row,event);
       place(row.node,[row.head,...(row.note ? [row.note] : []),...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
-      touched.add(row);
+      touched.push(row);
     }
-    // The desktop reader can finish an older call through metadata alone; never
-    // fetch a collapsed body just to update its status or size.
-    const changed=new Set();
-    for (const update of summaries) {
-      if (Array.isArray(update.calls)) continue;
-      const row=[...chat.rows.values()].find(row=>row.event.recordRef === update.recordRef);
-      if (!row) continue;
-      row.event={...row.event,calls:(row.event.calls || []).map(call=>call.id === update.id && call.block === update.block ? {...call,...update} : call)};
-      changed.add(row);
-    }
-    for (const row of changed) { toolViews(chat,row,row.event); touched.add(row); }
-    const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
-    // The live tail keeps its recent-prose window (80 by default), including the tools between its turns; a tool-only
-    // tail must not evict the latest readable exchange. Nothing at or after keep goes (earlier pages Dan
-    // loaded, or the window he is reading above the newest), and ⤒ First's pages keep everything read:
-    // what he loaded stays while this conversation is open (only a fresh chat starts the trim again).
-    const proseRows=ordered.filter(row=>prose(row.event));
-    let cutoff=chat.start ? undefined : proseRows.at(-TAIL_PROSE)?.event.seq;
-    if (cutoff !== undefined && chat.keep !== null) cutoff=Math.min(cutoff,chat.keep);
-    for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
-    for (const [key,mark] of chat.marks || []) if (cutoff !== undefined && mark.seq < cutoff) chat.marks.delete(key);
-    if (cutoff !== undefined) chat.top=Math.max(chat.top ?? cutoff,cutoff);
-    const kept=ordered.filter(row=>chat.rows.has(row.key));
-    classify(kept,chat);
-    place($('messages'),kept.map(row=>row.node));
-    sweepDiffs();
-    refreshToolRunning();
+    const kept=s.order.map(key=>chat.rows.get(key)).filter(Boolean);
+    classify(kept,chat); place($('messages'),kept.map(row=>row.node)); sweepDiffs(); refreshToolRunning();
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
-    return [...touched].filter(row=>chat.rows.has(row.key));
+    return touched;
+  }
+  // The page's own facts from the one read that carried it: the damage witness and the viewer's live state, the
+  // Manager context readout, OpenCode's running calls and the handles a page names. A patch without an envelope
+  // (a repaint) leaves the last read's facts as they are; the epoch is the model's own (the fileEpoch getter).
+  function pageFacts(chat,data) {
+    chat.damaged=data.rowsUnreadable===true; paintDamaged();
+    if (chat.viewer) {
+      state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
+      state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
+      if (chat.reader.backend !== 'opencode') { state.viewing.liveState=data.liveState || null; if (Number.isSafeInteger(data.generation)) state.viewing.generation=data.generation; }
+      renderViewerState();
+    } else if (chat.reader.backend === 'claude') rememberContext(chat.executionId,data.contextReadout);
+    if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
+    chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
+    if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
+  }
+  // @beacon[
+  //   id=opc-pane@phonePresentPatch,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=The phone's one model subscriber: paints the shown chat from the model's snapshot (paintFromModel, keyed by the model's row key), keeps Following at the end or holds the reading anchor otherwise, and places Dan's own Earlier only once his scroll is still (chat.paintDue, one page per fling). A renewal keeps the same chat: it adopts the binding's fresh handles, places its rows only once the scroll is still (or at the end while Following), restores the model's anchor when the row Dan read left, and its short paused tail shows no ⤒ (chat.renewedTail). A page's envelope supplies its own facts (pageFacts); the slow/failed line keeps the messages and stays quiet until 30 s; a changed binding renews through the same model. Host geometry only: the model owns rows, coverage and follow.,
+  // ]
+  function presentPatch(chat, patch) {
+    if (shown() !== chat) return;
+    if (patch.phase === 'loading') { clearTimeout(chat.slowTimer); const since=Date.now();
+      chat.slowTimer=setTimeout(()=>{ if (shown() === chat && chat.model.snapshot().loading && $('messages')?.childElementCount) catchingUp(chat,since); },SLOW_READ_MS); return; }
+    if (patch.phase === 'idle') { clearTimeout(chat.slowTimer); return; }
+    if (patch.phase === 'error') { clearTimeout(chat.slowTimer); const e=patch.error || {};
+      if (e.outcome === 'changedBinding') { void chat.model.resync(e.message); return; }
+      if ($('messages')?.childElementCount && ((Number.isInteger(e.code) && e.code >= 500) || ['AbortError','TypeError'].includes(e.name))) catchingUp(chat,patch.startedAt);
+      else notice(chat.paging ? (chat.paging < 0 ? 'Earlier' : 'Later')+' messages unavailable: '+e.message+' · scroll again to retry' : 'Conversation unavailable: '+e.message+' · retrying',true,'read-status');
+      refreshToolRunning(); return; }
+    if (patch.phase === 'renewal') {  // the same chat's renewal: rows stay, and the wait is the quiet catching-up line
+      chat.renewedTail=!chat.start;
+      if ($('messages')?.childElementCount) catchingUp(chat); else notice('Reconnecting to the same conversation…',false,'read-status');
+      return; }
+    if (patch.phase !== 'rows' && patch.phase !== 'repaint') return;
+    clearTimeout(chat.slowTimer);
+    const data=patch.result?.envelope; if (data) pageFacts(chat,data);
+    if (patch.mode === 'renewal') {  // the renewed binding's fresh handles, adopted onto the host chat (its rows stay)
+      const b=patch.binding || chat.model.snapshot().binding;
+      if (b) { chat.sessionRef=b.sessionRef; chat.scopeRef=b.scopeRef; if (typeof b.executionId === 'string') chat.executionId=b.executionId; }
+    }
+    if (chat.renewedTail) { const n=chat.model.snapshot(); if (!n.next || n.delta) chat.renewedTail=false; }
+    if (patch.mode === 'renewal' && patch.anchorAction?.type === 'restore' && !state.follow) chat.restoreTo=patch.anchorAction.anchor;  // consumed by the still-scroll paint below, one already pending from Dan's own Earlier included
+    if (patch.phase === 'rows' && !state.follow && (patch.mode === 'renewal' || (patch.prepend?.length && !patch.navIntent))) {  // placed once Dan's own scroll is still
+      chat.paintDue ||= scrollStill(chat).then(still=>{ chat.paintDue=null; if (!still || shown() !== chat) return;
+        const restore=chat.restoreTo; chat.restoreTo=null;
+        const a=readingAnchor(!!restore), t=paintFromModel(chat);
+        keepAnchor(a && a.row.isConnected ? a : restore && placedAnchor(chat,restore));
+        trackRows(t,false); offerLatest(chat); });
+      return;
+    }
+    if (chat.paintDue) return;  // the pending still-scroll paint draws this from the snapshot too
+    const n=$('conversation'), top=n.scrollTop, anchor=state.follow ? null : readingAnchor(true);
+    const touched=paintFromModel(chat);
+    // The page's own following write is not Dan's scroll: marking it keeps followCheck on his next real scroll (a
+    // chronological open's first page would otherwise judge Following at atEnd false and stop its own drain).
+    if (state.follow) { n.scrollTop=n.scrollHeight; state.stripConvAt=n.scrollTop; } else { if (n.scrollTop !== top) n.scrollTop=top; keepAnchor(anchor); }
+    const arrived=trackRows(touched,patch.mode === 'delta');
+    offerLatest(chat);
+    for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
+    caughtUp();
+    $('first').setAttribute('aria-pressed',String(chat.start && !chat.renewedTail));
+    notice(windowCaption(chat) || (data?.status === 'indexing' ? 'Loading conversation…' : chat.rows.size ? '' : 'No prose messages in this conversation yet.'),false,'read-status');
+  }
+  // The caption of a window that stops short of the newest row and is not a paused renewal's short drain ('' otherwise).
+  function windowCaption(chat) {
+    return chat.start && !chat.renewedTail && chat.rows.size ? (chat.model.snapshot().coverage.atStart ? 'First messages · ↓ Latest returns to the newest.' : 'The turn you came from · ↓ Latest returns to the newest.') : '';
   }
   // @beacon[
   //   id=opc-pane@phoneFirst,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤒ First: the desktop's toFirst on the phone. With the conversation's first row already loaded (⤒ First read down to the newest, or paged up to it) it scrolls to the top in place: nothing read, every loaded row kept. Otherwise it rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page) and holds still, scrolled to the top, so the opening prompt can be copied; scrolling down past its end loads the next pages (phonePage) until the newest, where it becomes the live tail with everything loaded kept; ↓ Latest (phoneLatest) from inside that window rebinds the ordinary live tail at once.,
+  //   comment=⤒ First delegates to the shared model and lands at the top only when its own navigation is still current and First landed. An unopened chat uses open's successful atStart coverage under its new binding witness. A superseded completion changes no host state; unavailable keeps the rows and reading place, rechecks Following there and reports that First could not be read. Row zero resident reads nothing; every loaded row stays subject to the model's window bound.,
   // ]
   async function phoneFirst() {
-    const loaded=shown();
-    if (loaded?.top === 0) { $('conversation').scrollTop=0; followCheck(); thumbStrip?.reading(); return; }  // in place: a re-read would drop it all
-    if (!rebindShown()) return;
-    const chat=shown(); chat.start=true; chat.seek=false; state.follow=false;
-    $('first').setAttribute('aria-pressed','true');
+    const chat=shown(); if (!chat?.model) return;
+    const active=()=>shown() === chat;
+    $('first').setAttribute('aria-pressed','true'); state.follow=false;
     notice('Opening the conversation’s first message…',false,'read-status');
-    await phoneReadChat();
+    // open replaces the binding before returning its promise; take that binding's witness afterwards.
+    const opening=!chat.model.snapshot().binding ? chat.model.open({binding:chat.binding,viewId:chat.viewId,at:'first'}) : null;
+    const nav=chat.model.beginNavigation(), result=await (opening || chat.model.first(nav,{active}));
+    if (!active() || !chat.model.isCurrentNavigation(nav) || result?.outcome === 'superseded') return;
+    // open returns a row count, not a navigation outcome: only its successful start coverage proves arrival.
+    const snapshot=chat.model.snapshot(), landed=opening ?
+      typeof result === 'number' && !snapshot.lastError && snapshot.coverage.atStart : result.outcome === 'landed';
+    $('first').setAttribute('aria-pressed',String(chat.start));  // a First with row 0 resident publishes no patch
+    if (!landed) {
+      followCheck();
+      notice('The first messages could not be read just now; try First again.',true,'read-status'); return;
+    }
+    $('conversation').scrollTop=0; followCheck(); thumbStrip?.reading();
+    notice(chat.start ? 'First messages · ↓ Latest returns to the newest.' : '',false,'read-status');
   }
-  function rebindShown() {
-    if (state.viewing) bindViewer();
-    else if (state.target) {
-      if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
-      else bindManager(state.target,true);
-    } else return false;
-    return true;
-  }
-  // The newest message, Following (the rounds pop-up's ↓ Latest). No round's read state changes: rounds passed over
-  // stay as Dan marked them (seen-latest.js).
-  function phoneLatest() {
-    const chat=shown();
-    // A conversation read to its end has no live tail. Stay on what is loaded; do not rebind or re-read.
-    if (chat?.terminal) { const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck(); return; }
-    if (chat?.start && rebindShown()) { void phoneReadChat(); return; }
-    const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
+  // Both ↓ Latest controls extend the shared model's run to the actual newest row, keeping every loaded row. Only the
+  // current navigation lands and rechecks Following; a superseded completion changes no host state. An unavailable read
+  // keeps the reading place, rechecks Following there and reports the failure. No round's read state changes.
+  async function phoneLatest() {
+    const chat=shown(); if (!chat?.model) return;
+    const active=()=>shown() === chat, nav=chat.model.beginNavigation(), result=await chat.model.latest(nav,{active});
+    if (!active() || !chat.model.isCurrentNavigation(nav) || result.outcome === 'superseded') return;
+    if (result.outcome === 'landed') { const n=$('conversation'); n.scrollTop=n.scrollHeight; }
+    followCheck();
+    if (result.outcome !== 'landed') notice('The newest messages could not be read just now; try Latest again.',true,'read-status');
   }
   function followCheck() {
     // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
     // does (within the pixel a scroller may snap), so the poll's follow never pulls a drag back as it leaves the newest message.
-    // Following again releases nothing: what Dan loaded stays while this conversation is open (applyEvents' keep).
-    const n=$('conversation'), chat=shown(); state.follow=!chat?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
+    // Following again releases nothing: what Dan loaded stays while the conversation is open (the model's own window).
+    const n=$('conversation'), chat=shown(), c=chat?.model?.snapshot().coverage;
+    if (c && c.hi !== null) state.follow=c.atEnd && n.scrollHeight-n.clientHeight-n.scrollTop < (state.stripDriving ? 2 : 32);
     offerLatest(chat);
   }
   // @beacon[
   //   id=opc-pane@phonePage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), read at once but placed above only when Dan's own scroll is still (scrollStill: mid-drag or mid-fling iOS owns the position and the anchoring write was lost, throwing him up the conversation), with the reading position anchored; the live tail then keeps them (chat.keep) while the conversation stays open, Following again included. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
+  //   comment=One Earlier or Later through the shared model: one model call, never a loop. Earlier extends the run by the model's own continuation (a byte-short page joins to the seam, as on the desktop); Later follows the model's forward continuation. Nothing starts while the last page's rows wait for a still scroll (chat.paintDue), so one fling reads one page; a failed read says so and the next scroll retries.,
   // ]
   async function phonePage(direction) {
-    const chat=shown();
-    if (!chat || chat.paging || !chat.loaded || chat.readError || !chat.sessionRef || !chat.scopeRef) return 0;
-    if (direction < 0 ? !(chat.top > 0) : !(chat.start && Number.isSafeInteger(chat.hi))) return 0;
-    chat.paging=true;
+    const chat=shown(); if (!chat?.model || chat.paging || chat.paintDue) return 0;  // one page per fling: nothing new while the last page waits for a still scroll
+    chat.paging=direction;
     try {
-      for (let i=0; chat.busy && i<400; i++) await delay(25);  // the poll's read in flight finishes first
-      if (shown() !== chat || chat.busy) return 0;
-      chat.busy=true;
-      try {
-        notice(direction < 0 ? 'Loading earlier messages…' : 'Loading later messages…',false,'read-status');
-        const added=direction < 0 ? await pageEarlier(chat) : await pageLater(chat);
-        if (shown() === chat) notice(chat.start ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : '',false,'read-status');
-        return added;
-      } finally { chat.busy=false; }
-    } catch (e) {
-      if (shown() !== chat) return 0;
-      if (e.outcome === 'changedBinding') await resyncChat(chat,e.message);
-      else notice((direction < 0 ? 'Earlier' : 'Later')+' messages unavailable: '+e.message+' · scroll again to retry',true,'read-status');
-      return 0;
+      notice(direction < 0 ? 'Loading earlier messages…' : 'Loading later messages…',false,'read-status');
+      const added=await (direction < 0 ? chat.model.pageEarlier({active:()=>shown() === chat}) : chat.model.pageLater({active:()=>shown() === chat}));
+      if (shown() === chat && !chat.model.snapshot().lastError) notice(windowCaption(chat),false,'read-status');
+      return added || 0;
     } finally { chat.paging=false; }
-  }
-  // One page by position, checked like the poll's pages (against `epoch`: the chat's, or a fresh first page's before the
-  // swap takes it); null once the conversation on screen changed.
-  async function pageAt(chat, fromSeq, epoch=chat.fileEpoch) {
-    const data=await request(chat.reader.events(chat,{fromSeq,...(epoch ? {fileEpoch:epoch} : {})}),undefined,{backend:chat.reader.backend});
-    if (shown() !== chat) return null;
-    if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
-    if (epoch && data.fileEpoch !== epoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; e.outcome='changedBinding'; throw e; }
-    if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
-    chat.damaged=data.rowsUnreadable===true; paintDamaged(); // the same per-read witness, on a paging read
-    return data;
-  }
-  const PAGE_ROWS=limits.pageRows ?? 100;  // C13 can inject a smaller page; the shipped readers' bound stays 100.
-  // The rows just above position `end`, read whole (a page can stop short of its bound), so the window never has a gap:
-  // {from, events}; null once the conversation on screen changed. Rows that do not come back whole throw (the history
-  // changed under it: no gap, never spin).
-  async function batchAbove(chat, end, epoch=chat.fileEpoch) {
-    const from=Math.max(0,end-PAGE_ROWS), events=[];
-    let at=from;
-    while (at < end) {
-      const data=await pageAt(chat,at,epoch); if (!data) return null;
-      const rows=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= at && e.seq < end);
-      if (!rows.length) break;
-      events.push(...rows); at=rows.at(-1).seq+1;
-    }
-    if (at < end) throw new Error('the rows above did not come back whole');
-    return {from,events};
-  }
-  // The batch just above the oldest row on screen, read whole before any of it is shown; a batch of rows that show
-  // nothing (tool results) reads on to the next one. It is placed when the conversation is still (scrollStill), so the
-  // anchoring write is never made mid-fling.
-  async function pageEarlier(chat) {
-    for (let batch=0; batch<20 && chat.top > 0; batch++) {
-      const above=await batchAbove(chat,chat.top); if (!above) return 0;
-      const {from,events}=above;
-      if (!await scrollStill(chat)) return 0;  // placed once Dan's own scroll is still (scrollStill)
-      const anchor=readingAnchor();
-      if (!chat.start) chat.keep=from;  // the live tail keeps them while Dan reads up here
-      chat.top=from;
-      const touched=applyEvents(chat,events);
-      keepAnchor(anchor); trackRows(touched,false); offerLatest(chat);
-      if (touched.length) return touched.length;
-    }
-    return 0;
-  }
-  // The page after the newest row loaded (⤒ First's window); at the conversation's end the view joins the live tail.
-  async function pageLater(chat) {
-    const from=chat.hi+1, data=await pageAt(chat,from); if (!data) return 0;
-    const events=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= from);
-    const anchor=readingAnchor();
-    if (events.length) chat.hi=Math.max(...events.map(e=>e.seq));
-    const touched=applyEvents(chat,events);
-    keepAnchor(anchor); trackRows(touched,false);
-    const normalized=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,epoch:chat.fileEpoch||undefined,page:true,fromSeq:from});
-    if (conversationReader().isTerminalHistory(normalized)) {
-      Object.assign(chat,{start:false,from:undefined,delta:null,next:null,seek:false,terminal:true,keep:chat.top});
-      $('first').setAttribute('aria-pressed','false');
-      followCheck();
-    } else if (data.status !== 'indexing' && normalized.deltaCursor && (!events.length || normalized.coverage.newerKnown === false)) {
-      // The newest-row fact comes from rows ahead (the reader's newerKnown, the server's rowsAhead), never from a
-      // metadata-only continuation, so the page that brings the newest row joins the live tail.
-      Object.assign(chat,{start:false,from:undefined,delta:normalized.deltaCursor,next:null,seek:false,keep:chat.top});
-      $('first').setAttribute('aria-pressed','false');
-      followCheck();
-    }
-    offerLatest(chat);
-    return touched.length;
   }
   // @beacon[
   //   id=opc-pane@phoneReadingAnchor,
@@ -2691,11 +2719,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     return first;
   }
-  // Where Dan reads the conversation on screen, by its row's own key (the native uuid, the same in a resync's fresh rows):
-  // readingAnchor's row and part, where they sit. Null while Following, in ⤒ First's window or with nothing on screen,
-  // so such a resync starts at the newest, as before.
+  // Where Dan reads the conversation on screen, by its row's own key (the model's row key, the same in a renewal's rows):
+  // readingAnchor's row and part, where they sit. Null while Following or with nothing on screen; a reading place in a
+  // window that stops short of the newest row (a First or Show bridge) is held too, so a renewal there keeps it.
   function heldPlace(chat) {
-    if (!chat || state.follow || chat.start) return null;
+    if (!chat || state.follow) return null;
     const anchor=readingAnchor(true), row=anchor && [...chat.rows.values()].find(r=>r.node === anchor.row);
     if (!row) return null;
     return {key:row.key,seq:row.event.seq,part:anchor.node === anchor.row ? -1 : [...anchor.row.children].indexOf(anchor.node),
@@ -2708,23 +2736,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!row) return null;
     const part=row.key === place.key && place.part >= 0 ? row.node.children[place.part] : null;
     return part?.className === place.kind ? {node:part,y:place.y,row:row.node,rowY:place.rowY} : {node:row.node,y:place.rowY,row:row.node,rowY:place.rowY};
-  }
-  // A fresh first page can stop below the row Dan reads (a long Manager turn is many rows): the rows between are read by
-  // position before the swap, the kept messages still on screen, so his row is there when they give way. Bounded; [] when
-  // it is not found (or the read fails short of a resync), null once another conversation took the screen.
-  const PLACE_BATCHES=5;
-  async function rowsToPlace(chat, data, place) {
-    const has=events=>events.some(e=>eventKey(chat,e) === place.key), seqs=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
-    if (!seqs.length || has(data.events)) return [];
-    const rows=[];
-    try {
-      for (let batch=0, end=Math.min(...seqs); batch<PLACE_BATCHES && end > 0; batch++) {
-        const above=await batchAbove(chat,end,data.fileEpoch); if (!above) return null;
-        rows.unshift(...above.events); end=above.from;
-        if (has(above.events)) return rows;
-      }
-    } catch (e) { if (e.outcome === 'changedBinding') throw e; }
-    return [];
   }
   // Writes only when the row actually moved: on iOS even a same-place write is computed from the page's late copy of the
   // position, so mid-scroll it would pull the view back. A part gone from its row falls back to the row.
@@ -2757,8 +2768,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function edgePage() {
     const chat=shown(), n=$('conversation');
     if (!chat || chat.paging || state.view !== 'chat' || (!state.stripDriving && performance.now()-state.scrollIntent > INTENT_MS)) return;
-    if (n.scrollTop < EDGE_PX && chat.top > 0) void phonePage(-1);
-    else if (chat.start && n.scrollHeight-n.clientHeight-n.scrollTop < EDGE_PX) void phonePage(1);
+    const c=chat.model?.snapshot().coverage; if (!c || c.hi === null) return;
+    if (n.scrollTop < EDGE_PX && !c.atStart) void phonePage(-1);
+    else if (!c.atEnd && n.scrollHeight-n.clientHeight-n.scrollTop < EDGE_PX) void phonePage(1);
   }
   // The rows' and rounds' seen-ness (seen-latest.js), one tracker for the conversation scroller whatever it shows; nothing
   // becomes seen while the conversation is not on the screen (the maximized text box, another view, a hidden page, the
@@ -3029,107 +3041,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end; that anchor is taken at the top of what is on screen and past an open thinking block there, so the round fold Dan's own message brings never moves the reply he reads. Slow/failed reads keep the messages and stay silent, the quiet catching-up line showing only once the conversation has not caught up for 30 s; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
+  //   comment=The phone's tick, the desktop poll's branch: the shown chat's shared model does the work. A pending renewal renews; an unopened chat opens at its newest page; one publishing job at a time; Following lands the newest row through the model's own continuation (a metadata-only continuation included); a delta is read only when no forward continuation is due; a paused renewal's short tail (chat.renewedTail) drains one page a tick below Dan's place; an indexing continuation drains. No read, page or paint state of its own.,
   // ]
-  async function phoneReadChat() {
-    if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
-    const chat=shown(); if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
-    // An archived conversation never changes: once its newest page is read, only Dan's own paging reads it again.
-    if (chat.reader.backend === 'history' && chat.loaded && !chat.next && !(chat.seek && chat.lo > 0)) return;
-    chat.busy=true;
-    const readStart=Date.now();
-    const slow=setTimeout(()=>{ if (shown() === chat && chat.busy && $('messages')?.childElementCount) catchingUp(chat,readStart); },SLOW_READ_MS);
-    try {
-      const params={};
-      if (chat.start) params.fromSeq=chat.from ?? 0;  // ⤒ First, or a turn View jumps back to (phoneShowTurn)
-      else if (chat.next) params.cursor=chat.next;
-      else if (chat.loaded && chat.seek && chat.lo > 0) {
-        params.fromSeq=Math.max(0,chat.lo-100); chat.earlierEnd=chat.lo;
-      }
-      else if (chat.delta) params.cursor=chat.delta;
-      if (chat.fileEpoch) params.fileEpoch=chat.fileEpoch;
-      // The live tail: the delta, and the continuation pages of a delta that had more.
-      const fromTail=!chat.start && params.fromSeq === undefined && params.cursor !== undefined &&
-        (params.cursor === chat.delta || (chat.tailChain && params.cursor === chat.next));
-      const data=await request(chat.reader.events(chat,params),undefined,{backend:chat.reader.backend});
-      if (shown() !== chat) return;
-      if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
-      if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
-      if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
-      chat.readError=null;
-      // A resync's kept messages give way only now, and Dan's reading place with them: the row he reads (read in above this
-      // page first if it stops short of it), once his own scroll is still, goes back where it was, not Following.
-      let place=null, earlier=[];
-      if (chat.swap) {
-        if (heldPlace(chat.prior)) {
-          earlier=await rowsToPlace(chat,data,heldPlace(chat.prior));
-          if (!earlier || !await scrollStill(chat)) return;
-          place=heldPlace(chat.prior);  // where he is now: he may have scrolled meanwhile
-        }
-        stripLog?.record('resync-swap',undefined,{held:!!place,earlier:earlier.length});
-        chat.swap=false; chat.prior=null; clearConversation();
-        if (place) state.follow=false;
-      }
-      // This read's own damage witness: an ordinary page or an old host clears the note, a failed read leaves it.
-      chat.damaged=data.rowsUnreadable===true; paintDamaged();
-      if (chat.viewer) {
-        state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
-        state.viewing.busyAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();
-        if (chat.reader.backend !== 'opencode') { state.viewing.liveState=data.liveState || null; if (Number.isSafeInteger(data.generation)) state.viewing.generation=data.generation; }
-        renderViewerState();
-      } else if (chat.reader.backend === 'claude') rememberContext(chat.executionId,data.contextReadout);
-      if(chat.reader.backend==='opencode')chat.runningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
-      chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
-      if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
-      const pageFacts=conversationReader().normalizePage(data,{backend:chat.reader.backend,sessionRef:data.sessionRef,scopeRef:data.scopeRef,epoch:data.fileEpoch,page:true});
-      if (conversationReader().isTerminalHistory(pageFacts)) { chat.terminal=true; chat.start=false; chat.delta=null; chat.next=null; }
-      else { chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null; }
-      chat.tailChain=fromTail && !!chat.next;
-      const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor(true) : null;
-      const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);
-      if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
-      // Read above the newest, the window holds still, and what it holds stays while the conversation is open.
-      if (!state.follow && !chat.start && chat.keep === null && chat.top !== null) chat.keep=chat.top;
-      const touched=applyEvents(chat,[...events,...(data.eventUpdates || [])],data.summaryUpdates || []);
-      const previousLo=chat.lo;
-      if (positions.length) chat.lo=Math.min(chat.lo ?? Infinity,...positions);
-      // An earlier read need only reach the tail already seen, not scan it again.
-      if (chat.earlierEnd !== null && positions.length && Math.max(...positions) >= chat.earlierEnd-1) {
-        chat.next=null; chat.earlierEnd=null;
-      }
-      const kinds=new Set([...chat.rows.values()].filter(r=>prose(r.event)).map(r=>r.event.kind));
-      chat.seek=!chat.start && !(kinds.has('user') && kinds.has('assistant')) && (chat.lo === null || chat.lo > 0) &&
-        !(chat.lo === null && !data.hasMore && data.status === 'complete');
-      // The opening page is read once; an index still being built is read again on the next poll.
-      chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
-      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight;
-      else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor || place && placedAnchor(chat,place)); }  // no write mid-fling unless something moved
-      if (place) stripLog?.record('resync-place',undefined,{found:chat.rows.has(place.key)});
-      const arrived=trackRows(touched,fromTail);
-      offerLatest(chat);
-      for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
-      caughtUp();
-      notice(chat.start && chat.rows.size ? (chat.from ? 'The turn you came from · ↓ Latest returns to the newest.' : 'First messages · ↓ Latest returns to the newest.') : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
-        chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
-      // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
-      const progressed=chat.lo !== previousLo || (chat.next && chat.next !== params.cursor) ||
-        (params.fromSeq === undefined && (data.events.length || data.eventUpdates?.length));
-      if (progressed && (chat.next || (chat.seek && chat.lo > 0))) setTimeout(()=>phoneReadChat(),0);
-    } catch (e) {
-      if (shown() !== chat) return;
-      chat.readError=e.message;refreshToolRunning();
-      if (e.outcome === 'changedBinding') await resyncChat(chat,e.message);
-      // Slow or unanswered (a 5xx, a timed-out request, the network): the messages on screen stay, silently until
-      // the conversation has not caught up for CATCHING_UP_SHOW_MS. A refusal or a page that failed its checks
-      // (another execution, missing rows) says why, as before.
-      else if ($('messages')?.childElementCount && ((Number.isInteger(e.status) && e.status >= 500) || ['AbortError','TypeError'].includes(e.name)))
-        catchingUp(chat,readStart);
-      else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
-    } finally { clearTimeout(slow); chat.busy=false; }
+  function phoneReadChat() {
+    const chat=shown(); if (!chat?.model) return;
+    const m=chat.model, s=m.snapshot(), active=()=>shown() === chat;
+    if (s.renewal) return m.resync('poll');
+    if (!s.binding) return m.open({binding:chat.binding,viewId:chat.viewId});
+    if (s.loading) return;
+    if (state.follow && s.next && !s.indexingContinuation) return m.latest(undefined,{automatic:true,active});
+    if (!state.follow && chat.renewedTail && s.next && !s.delta && !s.indexingContinuation) return m.pageLater({active});
+    if (!s.indexingContinuation && s.delta && !s.next) return m.readPage(s.delta,'delta');
+    if (s.indexingContinuation) return m.pageLater({drain:true,indexing:true,active});
   }
-  function resyncChat(chat, reason) { return chat.viewer ? phoneResyncViewer(reason) : resync(reason); }
 
   function journalValid(op, key) {
     return op?.schemaVersion === 1 && registered(op.target) && UUID.test(op.messageUuid) &&
@@ -7405,7 +7331,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,READERS}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,chatBinding,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

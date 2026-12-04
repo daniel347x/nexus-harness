@@ -33,7 +33,7 @@
     const files=await Promise.all(['m.html','m.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','marks.js','seen-latest.js','vendor/highlight.min.js','diff-view.js',
-      'quota-halt.js','manager-order.js','status-toast.js','conversation-reader.js','m.js','rounds-timing.js'].map(read));
+      'quota-halt.js','manager-order.js','status-toast.js','conversation.js','conversation-reader.js','m.js','rounds-timing.js'].map(read));
     const [html,css,glareCss,toastCss,...scripts]=files,timing=scripts.pop(),app=scripts.pop();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuid='29129129-1291-4291-8291-291291291291',T0=1794779800,SINCE=T0+1500;

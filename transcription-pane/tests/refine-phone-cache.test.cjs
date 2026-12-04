@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
@@ -80,7 +81,7 @@ function phoneFixture({hold=false,drafts=false,opencode=false}={}) {
       return new Promise(resolve=>{ releaseProvider=()=>resolve(provider()); });
     }};
   vm.createContext(ctx);
-  vm.runInContext(__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+contextSource+
+  vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+contextSource+
     (drafts?'\n'+read('edit-records.js')+'\n'+read('drafts.js'):'')+(opencode?'\n'+read('opencode-manager.js'):'')+
     '\n'+__u23Selection+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
   const realCore=ctx.opcRefineCore;
