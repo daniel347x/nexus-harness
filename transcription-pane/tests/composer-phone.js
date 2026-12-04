@@ -208,6 +208,17 @@
         ctx.dictations.push({n, text, audio: init.audio || 0});
         return {status: 200, body: JSON.stringify({text, seconds: 1})};
       }
+      if (method === 'GET' && path === '/api/item-stars/note-context') {
+        const event = source.events.find(row => row.star?.key === q.get('key')) || source.events.at(-1);
+        return {status: 200, body: JSON.stringify({schemaVersion: 1, kind: 'message', key: event.star.key,
+          item: 'ASSISTANT\n' + event.text, history: '[USER]\nEarlier fixture context.', after: '',
+          historyBytes: 32, historyBoundaries: []})};
+      }
+      if (method === 'POST' && path === '/api/note-writer') {
+        ctx.writerBodies.push(JSON.parse(init.body || '{}'));
+        if (!ctx.writerReplies.length) throw Error('No inert Reply writer answer was supplied.');
+        return {status: 200, body: JSON.stringify({schemaVersion: 1, text: ctx.writerReplies.shift()})};
+      }
       if (method === 'POST' && path === '/api/claude/send') {
         const body = JSON.parse(init.body || '{}');
         ctx.sendBodies.push(body);
@@ -514,7 +525,7 @@
       const ctx = {bootId: ++bootSeq, storeId, asks: [], answer: true, dictationCount: 0, dictationTexts: [],
         dictations: [], dictationWaiters: [], structureWaiters: [], refineWaiters: [], sendWaiters: [], sendBodies: [],
         holdDictation: false, holdStructure: false, holdRefine: false, holdSends: 0, corruptNext: null,
-        structureReply: null, refineReply: null, errors: [],
+        structureReply: null, refineReply: null, errors: [], writerBodies: [], writerReplies: [],
         // The added Managers each scenario installs before its boot (invented rows, closed models).
         claude: new Map(), openCode: new Map(), reconnects: [],
         holdReconnect: 0, reconnectWaiters: [],
@@ -1364,6 +1375,87 @@
       teardown();
     };
 
+    // ---- 12 · The current Reply surface owns its pending marker and recoverable words. No old Reply record
+    // is imported and no main-strip chip is fabricated. Reopen through the real turn, write blocks, refuse an
+    // acknowledgement, reload, then explicitly retry through the actual Claude adapter with the retained id.
+    const replyCoreRecovery = async width => {
+      const prefix = width + ' px · Reply core recovery', storeId = 'reply-recovery-' + width;
+      let api = await spawn({width, height: 748, storeId});
+      await choose(api);
+      const opener = surface => [...surface.d.querySelectorAll('.m-head .m-reply:not([hidden])')].at(-1);
+      await until(() => opener(api), 'the actual turn Reply control');
+      control(api, prefix + ' · turn Reply', opener(api), {minW: 24, minH: 24});
+      await tap(api, opener(api));
+      const box = () => api.d.querySelector('.opc-reply textarea');
+      const button = selector => api.d.querySelector('.opc-reply ' + selector);
+      await until(() => box(), 'the current Reply instruction');
+      const replyBox = api.c.state().stack.at(-1), instructionId = api.c.state().shown[replyBox];
+      const request = 'Reply agent, give one emoji.', words = 'Keep these Reply words. ' + request;
+      box().value = words;
+      box().dispatchEvent(new api.w.Event('input', {bubbles: true}));
+      await until(() => api.c.state().pills[instructionId]?.text === words, 'the real Reply input event');
+      await tap(api, button('.opc-reply-close'));
+      check(prefix + ' · the turn has its real pending marker, without a main-strip Reply chip',
+        opener(api).dataset.waiting === 'true' && !api.d.querySelector('#m-drafts [data-reply]'));
+      check(prefix + ' · closed Reply words live in their own pill and the one snapshot',
+        api.c.state().pills[instructionId]?.text === words &&
+        JSON.parse(api.store.get(KEY)).snapshot.pills.find(p => p.id === instructionId)?.text === words &&
+        api.el('draft').value === '');
+      api = await spawn({width, height: 748, storeId});
+      await choose(api);
+      await until(() => opener(api)?.dataset.waiting === 'true', 'the restored turn pending marker');
+      await tap(api, opener(api));
+      await until(() => box()?.value === words, 'Reply reopening its own words after reload');
+      check(prefix + ' · reload starts no writer or Send and reopens the exact current-surface words',
+        api.ctx.writerBodies.length === 0 && api.ctx.sendBodies.length === 0 &&
+        api.c.state().shown[replyBox] === instructionId && box().value === words);
+      api.ctx.writerReplies.push('<<<NOTE-BLOCK>>>\n<<<REPLY-WORDS>>>\n### Your words\n<<<REPLY-DRAFT>>>\n' +
+        JSON.stringify([words]) + '\n<<<REPLY-FEEDBACK>>>\n' + JSON.stringify({request, answer: '👍'}));
+      control(api, prefix + ' · Short writer', button('.opc-note-save'), {minW: 40, minH: 30});
+      await tap(api, button('.opc-note-save'));
+      await until(() => button('.opc-note-picker-ok'), 'the real Reply block picker');
+      check(prefix + ' · writer completion keeps the instruction owner and checks both words-only blocks',
+        api.c.state().pills[instructionId]?.text === words &&
+        [...api.d.querySelectorAll('.opc-reply .opc-note-picker-list input')].length === 2 &&
+        [...api.d.querySelectorAll('.opc-reply .opc-note-picker-list input')].every(tick => tick.checked) &&
+        api.ctx.sendBodies.length === 0);
+      await tap(api, button('.opc-note-picker-ok'));
+      await until(() => !button('.opc-note-picker'), 'the chosen words-only blocks');
+      check(prefix + ' · feedback is an ordinary core words block, not a new Send field',
+        Object.values(api.c.state().pills).some(p => p.box === replyBox && p.meta?.kind === 'words' && p.text === '👍'));
+      api.ctx.corruptNext = {durable: false};
+      control(api, prefix + ' · joined Reply Send', button('.opc-note-save'), {minW: 40, minH: 30});
+      await tap(api, button('.opc-note-save'));
+      await until(() => api.ctx.sendBodies.length === 1 &&
+        Object.values(api.c.state().pills).some(p => p.box === replyBox && p.phase === 'failed'), 'the refused Reply acknowledgement');
+      const body = api.ctx.sendBodies[0], failedPill = Object.values(api.c.state().pills).find(p => p.box === replyBox && p.sendId === body.messageUuid);
+      checkClaudeBody(prefix + ' · actual adapter request', body);
+      check(prefix + ' · exact source and supplied emoji join once, with no carrier or generated summary',
+        body.submitted === words + '\n\n---\n\n👍' && !body.submitted.includes('<<<'));
+      check(prefix + ' · a mismatched acknowledgement keeps Reply words, id and captured destination',
+        failedPill?.phase === 'failed' && failedPill.text === body.original && failedPill.sendId === body.messageUuid &&
+        failedPill.to.target.session === 'claude:' + body.executionId);
+      api = await spawn({width, height: 748, storeId});
+      await choose(api);
+      await until(() => opener(api)?.dataset.waiting === 'true', 'the failed Reply marker after reload');
+      await tap(api, opener(api));
+      await until(() => box(), 'the failed Reply view');
+      const kept = api.c.state().pills[failedPill.id], failedChip = button('.dr-chip[data-id="' + failedPill.id + '"]');
+      control(api, prefix + ' · failed Reply pill', failedChip, {minW: 24, minH: 24});
+      await tap(api, failedChip);
+      check(prefix + ' · failed Reply reload keeps its own recoverable words and starts nothing',
+        box().value === body.original && kept.sendId === body.messageUuid && api.ctx.sendBodies.length === 0);
+      await tap(api, button('.opc-note-save'));
+      await until(() => !api.c.state().pills[failedPill.id], 'the explicit retained-id Reply acknowledgement');
+      check(prefix + ' · explicit Reply retry reuses its exact id, words and destination',
+        api.ctx.sendBodies.length === 1 &&
+        JSON.stringify(claudeFields(api.ctx.sendBodies[0])) === JSON.stringify(claudeFields(body)));
+      check(prefix + ' · exact ACK removes its accounted source and records one semantic delivery',
+        !api.c.state().pills[instructionId] && ledger.get(body.messageUuid).deliveries === 1);
+      check(prefix + ' · no page error in current Reply recovery', api.ctx.errors.length === 0, api.ctx.errors);
+      teardown();
+    };
+
     try {
       await coreFlow(428);
       await coreFlow(375);
@@ -1380,15 +1472,17 @@
       await destinationMatrix(true);
       check('all twelve destination cells completed through the actual page adapters',
         matrix.length === 12 && new Set(matrix.map(row => [row.surface, row.backend, row.event].join(' / '))).size === 12, matrix);
+      await replyCoreRecovery(428);
+      await replyCoreRecovery(375);
     } finally {
       teardown();
     }
 
     check('only the declared inert routes were used (no live provider, host or process)',
       requests.every(row => row.external || row.method !== 'POST' || ['/api/dictation', '/api/claude/send', '/api/claude/reconnect',
-        '/api/opencode/intent', '/api/opencode/send'].includes(row.path)),
+        '/api/opencode/intent', '/api/opencode/send', '/api/note-writer'].includes(row.path)),
       requests.filter(row => !(row.external || row.method !== 'POST' || ['/api/dictation', '/api/claude/send', '/api/claude/reconnect',
-        '/api/opencode/intent', '/api/opencode/send'].includes(row.path))));
+        '/api/opencode/intent', '/api/opencode/send', '/api/note-writer'].includes(row.path))));
     check('no page script threw an uncaught error', errors.length === 0, errors);
     deliveries = [...ledger.values()].map(entry => ({id: entry.record.message_uuid, deliveries: entry.deliveries,
       posts: entry.posts, words: entry.record.submitted}));
