@@ -110,7 +110,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
-    viewing:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
+    viewing:null, viewerChat:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
     tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
@@ -639,6 +639,63 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return new URLSearchParams({...fields,...extra}).toString();
   }
   function conversationReader() { const api=globalThis.opcConversationReader; if (!api) throw new Error('conversation-reader.js is not loaded'); return api; }
+  // The shared C3 model and reader, beside the phone's reader loader: the page transport, the one reader and the
+  // binding adapters the chat constructors attach with. The model owns rows, coverage, follow and renewal.
+  function conversationApi() { const api=globalThis.opcConversation; if (!api) throw new Error('conversation.js is not loaded'); return api; }
+  // The page transport of the shared reader: the factory's own fetch/setTimeout (C13-injectable) and request()'s existing 12 s page budget.
+  async function phonePageTransport(url, options={}) {
+    const controller=new AbortController(), cancel=()=>controller.abort();
+    options.signal?.addEventListener('abort',cancel,{once:true}); if (options.signal?.aborted) cancel();
+    const timer=setTimeout(cancel,12000);
+    try { const response=await fetch(url,{...options,signal:controller.signal,cache:'no-store'}); const text=await response.text(); return {status:response.status,text:async()=>text}; }
+    finally { clearTimeout(timer); }
+  }
+  let pageReaderMemo=null;
+  function pageReader() { return pageReaderMemo ||= conversationReader().createConversationReader({fetch:phonePageTransport,includeEnvelope:true}); }
+  // The shared reader's address for one source: a Manager row (state.target) or a viewed session (state.viewing).
+  function chatBinding(s) {
+    const id=phoneIdentity(s), base={projection:id.projection,sessionKey:id.sessionKey,scope:'main'};
+    if (s.backend === 'history') return {...base,backend:'history',source:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef};
+    if (backendOf(s) === 'opencode') return {...base,backend:'opencode',source:'opencode',sessionRef:s.sessionRef || s.sessionId || s.id || mid(s),scopeRef:'main'};
+    return {...base,backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef || mainScope(s),...(s.executionId ? {executionId:s.executionId} : {})};
+  }
+  // The model's renewal resolver. Transitional: it keeps today's acquisition (the Manager inventory, the same id, findClaudeSession's walk); U42 replaces it with the exact binding read.
+  async function renewBinding(chat) {
+    const v=state.viewing;
+    if (chat.viewer) {
+      if (!v || v.chat !== chat) return {outcome:'unavailable',error:'conversation left'};
+      if (v.backend !== 'claude') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:chat.binding.scopeRef}};
+      if (Date.now() < (v.retryAt || 0)) return {outcome:'unavailable',error:v.title+' is not listed right now'};
+      try {
+        const row=await findClaudeSession(v);
+        if (!row) { v.retryAt=Date.now()+10000; notice(v.title+' is not listed right now; trying again · ✕ returns to your Manager.',true,'read-status'); return {outcome:'unavailable',error:'not listed'}; }
+        Object.assign(v,{sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:typeof row.executionId === 'string' ? row.executionId : null,retryAt:0});
+        return {outcome:'ok',binding:{sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId}};
+      } catch (e) { v.retryAt=Date.now()+5000; return {outcome:'unavailable',error:e.message}; }
+    }
+    if (state.chat !== chat) return {outcome:'unavailable',error:'conversation left'};
+    if (backendOf(state.target) === 'opencode') return {outcome:'ok',binding:{sessionRef:chat.binding.sessionRef,scopeRef:'main'}};
+    await phoneLoadManagers();
+    const t=state.target;
+    if (state.chat !== chat || !t || backendOf(t) !== 'claude') return {outcome:'unavailable',error:'conversation left'};
+    return {outcome:'ok',binding:{sessionRef:t.sessionRef,scopeRef:mainScope(t),executionId:t.executionId,generation:t.generation}};
+  }
+  // One shared C3 model per chat. The selection path keeps creating chats as today (U42 makes it attach).
+  // @beacon[
+  //   id=opc-pane@phoneAttachModel,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Attaches one shared C3 conversation model to a fresh phone chat: its reader binding, view identity, the C13-injected limits, the clock and schedule, and the phone's semantic reading-place capture. The selection path keeps creating chats as today; U42 makes it attach.,
+  // ]
+  function attachModel(chat, source) {
+    chat.binding=chatBinding(source);
+    chat.viewId=globalThis.opcConversationSelection.viewIdOf(phoneIdentity(source));
+    chat.model=conversationApi().createConversation({reader:{read:(...a)=>pageReader().read(...a),resolveBinding:()=>renewBinding(chat)},
+      limits,clock:{now:()=>Date.now()},schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
+      anchorHost:{capture:()=>shown() === chat ? heldPlace(chat) : null}});
+    return chat;
+  }
+  function dropViewerModel() { state.viewerChat?.model?.close(); state.viewerChat=null; }
   function envelope(data, t=null, backend='claude') {
     try { conversationReader().normalizePage(data, {backend, ...(t ? {targetRef: t.targetRef, executionId: t.executionId, generation: t.generation} : {})}); }
     catch (e) { throw Object.assign(new Error('Manager response identity/schema mismatch; draft retained'), {outcome: e.outcome}); }
@@ -1048,9 +1105,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const old=state.target, prior=state.chat;
     state.target={...row,backend:'claude',scope:'main'};
     if (force || !old || backendOf(old) !== 'claude' || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
-      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
+      prior?.model?.close();
+      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
-        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW},row);
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
       // A resync, or this same Manager's new generation unforced, keeps the messages on screen until the fresh chat's
       // first page arrives (phoneReadChat swaps, keeping Dan's reading place).
@@ -1069,8 +1127,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     state.target={...row,backend:'opencode',sessionId,scope:'main',witness:deliberate ? null : row.witness || saved?.witness || null,
       capabilities:{send:true,control:true,context:true,...(row.capabilities || {})}};
     if (force || changed || !state.chat || state.chat.reader !== READERS.opencode) {
-      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
-        sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+      state.chat?.model?.close();
+      state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
+        sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW},state.target);
       if (!state.viewing) { if (state.keepRows) keepShown(state.keptChat); else clearConversation(); }
     }
     renderState();
@@ -1110,6 +1169,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       forgetNativeLaunch(state.launch); state.launch=null; renderNewManager();
     }
     state.viewing=null;
+    dropViewerModel();
     state.selected=executionId; state.selectionRevision=selectionRevision;
     state.selectionEpoch=(state.selectionEpoch || 0)+1;
     state.selectionMarker=crypto.randomUUID();
@@ -1581,8 +1641,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function bindViewer() {
     const v=state.viewing;
-    v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
-      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
+    dropViewerModel(); v.chat=attachModel({revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
+      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW},v);
+    state.viewerChat=v.chat;
     clearConversation();
   }
   // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
@@ -1590,6 +1651,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   async function leaveViewer() {
     if (!state.viewing) return;
     state.viewing=null;
+    dropViewerModel();
     if (state.target) { if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true); else bindManager(state.target,true); }
     else { clearConversation(); notice('',false,'read-status'); }
     renderList(); renderState();
@@ -7253,7 +7315,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,deliverDictated,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
-    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,READERS}};
+    rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,roundItem,phoneDiagnosticReport,phoneJournalReport,chatBinding,READERS}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame

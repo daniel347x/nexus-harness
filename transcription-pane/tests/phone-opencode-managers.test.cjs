@@ -7,6 +7,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
+const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 const {createHash, webcrypto}=require('node:crypto');
 
@@ -294,7 +295,7 @@ function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,draf
   // Boot/exposure only: return references to the existing private owners without changing any handler body.
   let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
   if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
-  vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
+  vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
   return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
 }
 
