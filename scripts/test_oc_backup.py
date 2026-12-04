@@ -463,7 +463,7 @@ def test_the_real_config_loads_and_names_both_roots():
     cfg = ob.load_config()
     assert cfg["local_root"] == "/mnt/e/WSL-Backup" and cfg["library_credentials"] == "none"
     assert cfg["library_root"].endswith("ManagerLibrary/system-backup")
-    assert list(cfg["groups"]) == list("ABCDEFGHIJKL")
+    assert list(cfg["groups"]) == list("ABCDEFGHIJKLM")
     assert cfg["groups"]["L"] == {"title": cfg["groups"]["L"]["title"], "kind": "tree", "root_key": "library_dir",
                                   "sources": ["engine"], "level": 6, "tiers": ["daily"]}   # no path written for it
     assert [ob.group_tiers(cfg["groups"][g]) for g in "AEF"] == [["15m", "daily"], ["6h"], ["6h"]]
@@ -473,6 +473,10 @@ def test_the_real_config_loads_and_names_both_roots():
     assert cfg["groups"]["K"]["tiers"] == ["daily"]
     assert cfg["groups"]["K"]["retention"] == {"newest": 1, "daily": 14, "weekly": 4}
     assert cfg["groups"]["K"]["allow_ignored"] == {} and cfg["groups"]["K"]["second_root"] is None
+    assert cfg["groups"]["M"]["source"] == ".cache/opencode-companion/memory/index.sqlite3"
+    assert ob.group_tiers(cfg["groups"]["M"]) == ["daily"]
+    assert cfg["groups"]["M"]["retention"] == {"newest": 1}
+    assert cfg["groups"]["M"]["library"] == {"daily": "memory", "newest": 3}
     assert {Path(path).name for path in cfg["groups"]["I"]["windows_startup_links"]} == {
         "AHK - MoveAllWindowsToCurrentMonitor.lnk",
         "AHK - NotesDirQuickOpen.lnk",
@@ -824,6 +828,123 @@ def library_run(env, minutes, expect=0, **kwargs):
     code, entry = ob.run_library(env.cfg, now=T0 + timedelta(minutes=minutes), **kwargs)
     assert code == expect, entry
     return entry
+
+
+@pytest.fixture
+def menv(lenv):
+    """The Library fixture plus M's real daily-only configuration and a live WAL index."""
+    lenv.cfg["groups"]["M"] = json.loads(json.dumps(REAL_CONFIG["groups"]["M"]))
+    db = make_db(lenv.home / lenv.cfg["groups"]["M"]["source"], rows=200)
+    lenv.dbs.append(db)
+    return lenv
+
+
+def test_memory_index_is_daily_only_wal_complete_and_restores(menv):
+    prepare(menv)
+    run(menv, "15m", 7)
+    snaps = ob.list_snapshots(menv.root)
+    holders = [s for s in snaps if "M" in s["receipt"]["groups"]]
+    assert [s["name"] for s in holders] == ["20261124T1015Z-daily-memory"]
+    item = holders[0]["receipt"]["groups"]["M"]
+    assert item["quick_check"] == "ok" and item["bytes"] > 0
+    assert item["packed"][0]["file"] == "M.sqlite3.gz"
+    side = menv.tmp / "restore-memory"
+    restored = ob.restore_group(menv.cfg, "M", holders[0]["name"], str(side))
+    assert restored["quick_check"] == "ok"
+    with sqlite3.connect(restored["path"]) as db:
+        assert db.execute("SELECT count(*) FROM t").fetchone()[0] == 200
+    assert not Path(restored["path"] + "-wal").exists()
+    assert sorted(p.name for p in (menv.state / "stage").iterdir()) == [ob.MARKER]
+
+
+def test_memory_library_dry_run_builds_checks_and_moves_nothing(menv):
+    prepare(menv)
+    entry = library_run(menv, 10, dry_run=True)
+    memory = entry["items"]["20261124T1025Z-daily-memory"]["M"]
+    assert memory["status"] == "ok" and memory["clean"] and memory["bytes"] > 0
+    assert entry["moved"] == []
+    assert not list((menv.lib / "memory").glob("*"))
+    assert not list((menv.root / ob.LIBRARY_STAGE).iterdir())
+    assert sorted(p.name for p in (menv.state / "stage").iterdir()) == [ob.MARKER]
+
+
+def test_memory_library_keeps_three_good_copies_and_one_local_through_guard(menv, monkeypatch):
+    prepare(menv)
+    deletes, real_delete = [], ob.guarded_delete
+
+    def tracked(path, zone, cfg):
+        deletes.append((Path(path).name, zone.name))
+        return real_delete(path, zone, cfg)
+
+    monkeypatch.setattr(ob, "guarded_delete", tracked)
+    for day in range(5):
+        if day:
+            run(menv, "daily", day * 1440)
+        library_run(menv, day * 1440 + 10)
+    memory = ob._library_sets(menv.lib / "memory", ob.LIBRARY_MEMORY_RE)
+    assert [s["name"] for s in memory] == [f"202611{d}T1025Z-daily-memory" for d in (26, 27, 28)]
+    local = [s for s in ob.list_snapshots(menv.root) if s["label"] == "memory"]
+    assert [s["name"] for s in local] == ["20261128T1015Z-daily-memory"]
+    assert ("20261124T1025Z-daily-memory", "library-memory") in deletes
+    assert ("20261124T1015Z-daily-memory", "snapshots") in deletes
+    assert len(list((menv.lib / "daily").iterdir())) == 5, "the other daily sets keep their existing rotation"
+    assert all("M" not in s["receipt"]["items"] for s in ob._library_sets(menv.lib / "daily", ob.LIBRARY_DAILY_RE))
+    report = ob.library_status(menv.cfg, T0)
+    assert report["memory"]["count"] == 3 and report["memory"]["newest"] == memory[-1]["name"]
+    assert report["bytes"] >= sum(p.stat().st_size for s in memory for p in s["path"].iterdir())
+    checked = verify(menv)
+    assert checked["checks"]["M"]["quick_check"] == "ok"
+    assert checked["checks"]["Library daily memory"]["quick_check"] == "ok"
+    (memory[-1]["path"] / "M.sqlite3.gz").write_bytes(b"broken gzip")
+    checked = verify(menv, 31, expect=ob.EXIT_FAILED)
+    assert checked["checks"]["Library daily memory"]["status"] == "failed"
+
+
+def test_memory_retention_preserves_good_copies_after_failures_and_unreadable_receipts():
+    memory = [{"name": f"202611{d:02d}T1025Z-daily-memory", "at": T0 + timedelta(days=d), "label": "memory",
+               "receipt": {"items": {"M": {"status": "ok" if d < 6 else "failed"}}}} for d in range(1, 8)]
+    memory.append(dict(memory[-1], name="20261201T1025Z-daily-memory", receipt=None))
+    cfg = {"groups": REAL_CONFIG["groups"], "max_removals_per_run": 100}
+    plan = ob.plan_library_thinning([], [], cfg, memory=memory)
+    assert set(plan["keep"]) == {memory[i]["name"] for i in (2, 3, 4, 7)}
+    assert all(i["zone"] == "library-memory" for i in plan["remove"])
+
+
+def test_memory_shrink_alarm_preserves_local_and_library_copies_until_ack(menv):
+    prepare(menv)
+    library_run(menv, 10)
+    menv.cfg["shrink"]["db_min_bytes"] = 1
+    # Start with a large database, then simulate a pruned or rebuilt index.
+    db = menv.dbs[-1]
+    db.execute("INSERT INTO t(body) VALUES (?)", ("x" * 2_000_000,))
+    db.commit()
+    run(menv, "daily", 1440)
+    library_run(menv, 1450)
+    db.execute("DELETE FROM t")
+    db.commit()
+    db.execute("VACUUM")
+    entry = run(menv, "daily", 2880, expect=ob.EXIT_ALARM)
+    assert any(a["group"] == "M" and a["kind"] == "shrink" for a in entry["alarms"])
+    entry = library_run(menv, 2890)
+    assert entry["thinning"]["skipped"] == "an alarm is latched"
+    assert len([s for s in ob.list_snapshots(menv.root) if s["label"] == "memory"]) == 2
+    assert ob.ack_alarm(menv.cfg) == 0
+
+
+def test_memory_status_and_verify_notice_a_missing_library_copy(menv):
+    prepare(menv)
+    report = ob.library_status(menv.cfg, T0)
+    assert report["memory"]["newest"] is None
+    assert any("no daily memory index" in p for p in report["problems"])
+    library_run(menv, 10)
+    report = ob.library_status(menv.cfg, T0)
+    assert report["memory"]["count"] == 1
+    assert not any("memory index" in p for p in report["problems"])
+    assert any("memory index" in p for p in ob.library_status(menv.cfg, T0 + timedelta(hours=27))["problems"])
+    folder = next((menv.lib / "memory").iterdir())
+    ob.guarded_delete(folder, ob.zones(menv.cfg, library=True)["library-memory"], menv.cfg)
+    entry = verify(menv, expect=ob.EXIT_FAILED)
+    assert entry["checks"]["Library daily memory"]["status"] == "failed"
 
 
 def every_library_byte(lib):

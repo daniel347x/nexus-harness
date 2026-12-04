@@ -29,10 +29,16 @@ copied in the daily base. Its root is the Library's one setting, `library_dir` i
 named by the group's `root_key`, so no path is written for it. L never enters the Library's own daily set: it comes
 from the Library.
 
-Manager memory's search index (`~/.cache/opencode-companion/memory/index.sqlite3`, a few GB) is in no group: A copies
-`~/.local/state/opencode-companion`, the memory's small state included, but not `~/.cache`. Its sources are covered
-(History in D, nexus-data in K, the Workflowy pages in Workflowy), so after a loss `oc.sh mem ingest` rebuilds it,
-embedding every document again through the hosted embedder ([memory](memory.md#where-things-live)).
+Manager memory's search index (`~/.cache/opencode-companion/memory/index.sqlite3`, about 4.7 GB including paid
+embeddings) is group **M**, copied **daily only**, at 05:15, by SQLite's online backup and `quick_check`. One local
+copy stays in `E:\WSL-Backup\snapshots\…-daily-memory\M.sqlite3.gz`; the Library job carries it into
+`‹library_dir›\system-backup\memory\…-daily-memory\M.sqlite3.gz`, keeping the newest **three good copies**, not
+the daily set's 14-day/monthly rotation. A shrink over 30 % latches the usual alarm and suspends thinning until
+`oc.sh backup ack` after checking. Restore the local copy with `restore M --from …-daily-memory --to NEW_FOLDER`,
+or decompress the Library's `M.sqlite3.gz` to a side file and run `PRAGMA quick_check`. Stop the memory ingest timer
+and any running `mem` writer before replacing `index.sqlite3`; move the old database and its `-wal`/`-shm` aside
+together, then install the checked copy without old sidecars and restart the timer. Other derived caches rebuild.
+Without a copy, `oc.sh mem ingest` then `oc.sh mem embed` recreates the index, paying to embed its documents again.
 
 Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
 daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
@@ -83,7 +89,7 @@ daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failur
 `ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
 and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7 days, F the
 same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its
-newest 2, and K the first copy of each of 14 days and 4 weeks, plus the newest if different. A partial K copy
+newest 2, M its newest 1, and K the first copy of each of 14 days and 4 weeks, plus the newest if different. A partial K copy
 keeps every successful archive and holds each missed repository's last good snapshot outside that schedule if
 needed (`oc.sh backup prune --dry-run` shows why).
 
@@ -107,6 +113,8 @@ days and of every month, 4 of each weekly item; deletes only through the guard, 
 retried next run. Each folder is built in `E:\WSL-Backup\.staging-library\`, checked, then moved in by one rename under
 a new name: never an overwrite, never between 08:45 and 09:15 (checked at the start and before each move). A refusal
 there is recorded, not a failure; the hourly unit catches up after 09:15 when today's set is missing.
+The separate `memory\…-daily-memory\` folder carries M from the newest good daily local copy and keeps three good
+copies, with no monthly copies. It uses the same lock, staging, credential check, guarded delete and SyncBack window.
 `--dry-run` builds and checks everything and moves nothing; `--weekly` / `--no-weekly` override the day.
 
 **Credentials (`library_credentials` in `config/backup.json`, the one switch; `none` now).** With `none`: each group's
@@ -130,7 +138,7 @@ into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_
 guard; G parsed; and the newest archive of each K repository, including any held copy, unpacked one at a time for
 offline `git fsck --full`. K's working files are checked as bytes, not parsed. A named snapshot checks only the
 archives present on that date. If the second disk is enabled, its retained checksums are checked too.
-The Library's newest daily set, weekly transcripts and host copy and every export get the same (a
+The Library's newest daily set, daily memory index, weekly transcripts and host copy and every export get the same (a
 secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
 thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
 and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
@@ -152,7 +160,7 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 - **Git backup:** a repository missed once is a warning in `oc.sh backup status`, not an alert. The same repository
   missing on two consecutive K runs turns status red until it gets a good copy. The warning or error names its
   last good snapshot, if there is one. Other repositories still get their new copies.
-- **Library:** `status` turns red when the Library has no daily set within 26 hours, a weekly item is over 8 days
+- **Library:** `status` turns red when the Library has no daily set or good memory index within 26 hours, a weekly item is over 8 days
   old, or the last Library run failed.
 - **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
   shows a Windows notification when the newest good run is over 45 minutes old, an alarm is latched, or WSL is down.
@@ -163,7 +171,7 @@ run is marked in `receipts\current-run.json` neither `status` nor the watchdog c
 
 ## Restore
 
-Into a new side folder (every group, A–L):
+Into a new side folder (every group, A–M):
 
 ```bash
 bash …/oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b   # unpacks and quick_checks
@@ -222,7 +230,7 @@ it as `/etc/sudoers.d/91-wsl-backup` (no dot in the name, or sudo ignores it), `
 ## The guards
 
 The tool deletes only through `guarded_delete`: inside a root holding its marker (`.oc-backup-root.json`), the
-resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\` and
-`weekly\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only disposable
+resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\`,
+`weekly\` and `memory\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only disposable
 Git workspaces under the marked Linux stage are removed as trees. It never deletes symlinks, a root, `/`, the
 home, a drive or Library exports. Nothing it reads from a source is written.

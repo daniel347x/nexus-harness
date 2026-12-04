@@ -125,9 +125,10 @@ all programs); set `desk_feed` in the settings overlay to change them.
 
 ## Where things live
 
-- Index and derived cache: `~/.cache/opencode-companion/memory/` (the index is `index.sqlite3`). No backup group
-  copies it ([backup](backup.md#what-is-copied-and-how-often)): after a loss `oc.sh mem ingest` rebuilds it from its
-  sources, embedding every document again through the hosted embedder, and `oc.sh mem embed` finishes any pending chunks.
+- Index and derived cache: `~/.cache/opencode-companion/memory/` (the index is `index.sqlite3`). Backup group M copies
+  the index daily only at 05:15 by SQLite online backup and `quick_check`: one local copy and the newest three in
+  `‹library_dir›/system-backup/memory/`. Restore steps: [backup](backup.md#what-is-copied-and-how-often). Other derived
+  caches rebuild. Without an index copy, `oc.sh mem ingest` then `oc.sh mem embed` rebuilds it and pays for embeddings again.
 - Small state, run folders, intents and logs: `~/.local/state/opencode-companion/memory/`.
 - Claims, compiled `horizon.md`, rulings and `desk-modes.yaml`: `nexus-data/memory/`.
 - Settings: `config/memory.json`, overlaid by `~/.config/opencode-companion/memory.json`.

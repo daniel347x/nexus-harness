@@ -18,7 +18,8 @@ transcripts and the host's run folders, whole in the daily base and only the fil
 database; hourly G the Workflowy nodes cache; daily H the daemon's settings and pre-delete exports and I the
 rebuild facts (manifests, /etc pieces, repo-local files, uncommitted worktree patches); J the Claude Code binaries
 when their version changes; K daily Git stores and working changes, with an optional second disk, never in the
-Library; L daily the engine's own Library folder (its root the Library's one setting, through root_key). A group with
+Library; L daily the engine's own Library folder (its root the Library's one setting, through root_key);
+M daily the Manager memory index, keeping one local copy and three in the Library. A group with
 a "folder" gets its own folder and retention. A SQLite database is copied
 only by a one-step online backup into the staging folder on the Linux disk, checked with quick_check, then
 compressed into the snapshot.
@@ -90,12 +91,13 @@ TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|expor
 GIT_PACK_RE = re.compile(r"K-\d+\.tar\.gz")
 GIT_STAGE_RE = re.compile(r"K-\d+-[0-9a-f]{8}\.git-check")
 GIT_RETRY_DELAYS = (0, 2, 5)  # retry missed repositories in later passes, not back to back
-# The groups' own file names: A-J and L as below, K only as its numbered Git packs.
-SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-JL](-\d{1,2})?\.tar\.gz|[A-JL]\.sqlite3\.gz|[A-JL]-manifest\.json\.gz"
+# The groups' own file names: A-J and L as below, M only as a database, K only as its numbered Git packs.
+SNAPSHOT_FILE_RE = re.compile(r"receipt\.json|[A-JL](-\d{1,2})?\.tar\.gz|[A-JLM]\.sqlite3\.gz|[A-JL]-manifest\.json\.gz"
                               rf"|[A-JL]\.json\.gz|{GIT_PACK_RE.pattern}")
-STAGE_FILE_RE = re.compile(r"[A-JL]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
+STAGE_FILE_RE = re.compile(r"[A-JLM]-\d+-[0-9a-f]{8}\.sqlite3(-journal|-wal|-shm)?")
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
+LIBRARY_MEMORY_RE = re.compile(r"(\d{8}T\d{4}Z)-daily-memory")
 EXPORT_FILE_RE = re.compile(r"\d{8}-\d{6}-[^/\x00]*\.json\.gz")  # a pre-delete export keeps the daemon's own name
 LIBRARY_STAGE_FILE_RE = re.compile(f"(?:{SNAPSHOT_FILE_RE.pattern})|(?:{EXPORT_FILE_RE.pattern})")
 LIBRARY_STAGE = ".staging-library"
@@ -236,7 +238,7 @@ def _snapshot_zones(root, marker_id):
 
 def zones(cfg, library=False):
     """Where the tool deletes: thinned snapshots, crashed runs' temporary folders, staging copies, the Library's
-    staging folders and private Git workspaces; with library=True also the Library's daily and weekly sets
+    staging folders and private Git workspaces; with library=True also its daily, weekly and memory sets
     (never its exports)."""
     root = check_root(cfg["local_root"], LOCAL_ID, cfg)
     stage = check_root(stage_dir(cfg), STAGE_ID, cfg)
@@ -252,7 +254,9 @@ def zones(cfg, library=False):
         out["library-daily"] = Zone("library-daily", lib, LIBRARY_ID, Path(os.path.realpath(lib / "daily")),
                                     LIBRARY_DAILY_RE, "dir", SNAPSHOT_FILE_RE)
         out["library-weekly"] = Zone("library-weekly", lib, LIBRARY_ID, Path(os.path.realpath(lib / "weekly")),
-                                     LIBRARY_WEEKLY_RE, "dir", SNAPSHOT_FILE_RE)
+                                      LIBRARY_WEEKLY_RE, "dir", SNAPSHOT_FILE_RE)
+        out["library-memory"] = Zone("library-memory", lib, LIBRARY_ID, Path(os.path.realpath(lib / "memory")),
+                                      LIBRARY_MEMORY_RE, "dir", SNAPSHOT_FILE_RE)
     return out
 
 
@@ -920,7 +924,7 @@ def _load_manifest(snapshot_path, name):
 #   id=backup@pack_sqlite_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one database group (B every run; D only when it changed): an unchanged size and mtime of the database and its WAL, or an identical checksum of a fresh online copy, records where the last copy lives instead of packing it again; a daily base always packs.,
+#   comment=Packs one database group at its configured tier (M daily only): an unchanged size and mtime of the database and its WAL, or an identical checksum of a fresh online copy, can reuse its last copy when only_when_changed is set; a daily base always packs.,
 # ]
 def pack_sqlite_group(cfg, name, gcfg, tmpdir, zones_, prev, tier, snapshot, snapshots_dir):
     """Online-backup one database group into tmpdir (or point at the snapshot already holding it)."""
@@ -2572,7 +2576,7 @@ def _drop_staged(paths, cfg, zone):
 #   id=backup@library_scrub_sqlite,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=B (and F when its check finds a value) for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, OpenCode's four credential tables emptied (schema kept, so a restored database opens and asks for logins again), every known value found by the SQLite-level search masked by UPDATE in exactly the rows that hold it, then VACUUM INTO a fresh file (no free pages, no residue; the disk must hold it), quick_check, and both checks again (every value read through SQLite, every raw byte), their counts recorded; best effort: a value left is noted, never a failure, and a scrub that cannot run leaves the caller to carry the copy as it is; with library_credentials clear the packed copy goes in as it is.,
+#   comment=B (and F or M when its check finds a value) for the Library: on the staged copy (Linux disk), PRAGMA secure_delete=ON, configured credential tables emptied (schema kept), known values masked in their rows, then VACUUM INTO a fresh file, quick_check and both SQLite and raw-byte checks. Best effort: a remaining value or a scrub that cannot run never blocks the copy; library_credentials clear carries it unchanged.,
 # ]
 def library_scrub_sqlite(cfg, group, staged, secrets, out_dir, zl, workers):
     """Scrub the staged copy of a database into out_dir/GROUP.sqlite3.gz; return the item record."""
@@ -2645,7 +2649,7 @@ def _check_item(item, out_dir, needles, workers):
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library folder in E:\WSL-Backup\.staging-library from the newest good local snapshots: the daily set (A whole, B scrubbed, C the files changed since the Library's newest C state, G, H's settings, I), the new pre-delete exports (each once, never rotated), or a weekly item (the full transcripts re-packed shard by shard; the host database copied as it is when every value and every byte of it is clean, else scrubbed like B and re-checked). Under library_credentials none each file leaves out its group's credential files and masks every known value, then is searched again whole; the scrub is best effort: a value found, or a scrub that cannot run, is noted and the item still goes in (never a failure).,
+#   comment=Builds one Library folder from good local snapshots: the daily set (A, B, changed C, G, H settings, I), separate daily memory index M, new exports, or weekly transcripts and host. M stays outside the daily set's long rotation. Credential checks and scrubbing are best effort and never block a copy.,
 # ]
 def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
     """Fill tmpdir for one Library folder; returns its items and failures (each item records what it carries)."""
@@ -2726,7 +2730,9 @@ def library_build_set(cfg, kind, tmpdir, sources, secrets, zl, ctx):
     elif kind == "transcripts":
         run_item("C", lambda: _library_c_full(cfg, sources["C"], tmpdir, secrets, ctx, workers))
     elif kind == "host":
-        run_item("F", lambda: _library_host(cfg, sources["F"], tmpdir, secrets, zl, workers))
+        run_item("F", lambda: _library_sqlite(cfg, "F", sources["F"], tmpdir, secrets, zl, workers))
+    elif kind == "memory":
+        run_item("M", lambda: _library_sqlite(cfg, "M", sources["M"], tmpdir, secrets, zl, workers))
     return items, failures
 
 
@@ -2858,17 +2864,21 @@ def _library_exports(cfg, source, tmpdir, secrets, ctx):
             "packed": packed}
 
 
-def _library_host(cfg, source, tmpdir, secrets, zl, workers):
-    """F weekly: the newest 6-hourly host copy, unpacked and searched (every value read through SQLite, every raw
-    byte). Clean: the packed copy goes in as it is. Not clean (launch snapshots carry the daemon's bearer token):
-    the staged copy is scrubbed like B and re-checked, and that goes in."""
+# @beacon[
+#   id=backup@library_sqlite,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=F weekly and M daily: searches a staged database through SQLite and as raw bytes; a clean packed copy is carried unchanged, otherwise scrubbed and checked by the existing SQLite scrubber. A scrub failure is noted and the copy still goes in.,
+# ]
+def _library_sqlite(cfg, group, source, tmpdir, secrets, zl, workers):
+    """Carry a checked database into its own Library set, using the shared best-effort credential scrub."""
     snap, result = source
     packed = result["packed"][0]
     none = cfg.get("library_credentials", "none") == "none"
     item = {"status": "ok", "from": snap["name"]}
     if none:
         try:  # best effort: a check or scrub that cannot run never stops the copy, which goes in as it is
-            staged = _stage_packed_db(cfg, snap, "F", zl["stage"])
+            staged = _stage_packed_db(cfg, snap, group, zl["stage"])
             try:
                 started = time.monotonic()
                 found_raw = scan_files([staged], secrets.needles(), workers, gz=False)[staged.name]
@@ -2877,7 +2887,7 @@ def _library_host(cfg, source, tmpdir, secrets, zl, workers):
                 dirty = sum(found_raw.values()) + sum(sum(c.values()) for c in found_sql.values())
                 if dirty:
                     item.update(found_before_scrub={"raw": found_raw, "sql": found_sql}, scrubbed=True)
-                    item.update(library_scrub_sqlite(cfg, "F", staged, secrets, tmpdir, zl, workers))
+                    item.update(library_scrub_sqlite(cfg, group, staged, secrets, tmpdir, zl, workers))
                     return item
             finally:
                 _drop_staged([staged], cfg, zl["stage"])
@@ -2911,9 +2921,11 @@ def _move_in(tmpdir, final):
 #   id=backup@plan_library_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=The Library's rotation: keeps the first set of each of the newest 14 days plus the first set of every month (the usage backup's rule) and the newest 4 of each weekly item; never removes while 14 or fewer daily sets (4 weekly) exist, never a set whose receipt is unreadable, never more than a set number per run; the exports folders are never rotated.,
+#   comment=The Library's rotation: daily sets keep 14 days and monthly firsts, weekly items keep 4, and the separate memory index keeps its newest 3 good copies. Unreadable receipts stay, exports never rotate, and the shared per-run removal cap still applies.,
 # ]
-def plan_library_thinning(daily, weekly, cfg, tz=None):
+def plan_library_thinning(daily, weekly, cfg, tz=None, memory=None):
+    """Plan the existing daily and weekly rotation plus M's independent newest-copy retention."""
+    memory = memory or []
     tz = tz or datetime.now().astimezone().tzinfo
     rules = cfg.get("library_retention", {})
     keep_days, keep_weeks = int(rules.get("daily", 14)), int(rules.get("weekly", 4))
@@ -2924,7 +2936,7 @@ def plan_library_thinning(daily, weekly, cfg, tz=None):
 
     local = lambda s: s["at"].astimezone(tz)
     good = [s for s in daily if s["receipt"]]
-    for snap in daily + weekly:
+    for snap in daily + weekly + memory:
         if not snap["receipt"]:
             mark(snap, "its receipt is unreadable: kept")
     for snap in _bucket_firsts(good, lambda s: local(s).date())[-keep_days:]:
@@ -2940,9 +2952,15 @@ def plan_library_thinning(daily, weekly, cfg, tz=None):
         own = [s for s in weekly if s["label"] == label and s["receipt"]]
         for snap in own[-keep_weeks:]:
             mark(snap, f"weekly {label}: among the newest {keep_weeks}")
-    candidates = sorted((s for s in daily + weekly if s["name"] not in keep), key=lambda s: (s["at"], s["name"]))
+    newest = int(((cfg.get("groups") or {}).get("M", {}).get("library") or {}).get("newest", 3))
+    good_memory = [s for s in memory if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
+    for snap in good_memory[-newest:]:
+        mark(snap, f"daily memory: among the newest {newest} good copies")
+    candidates = sorted((s for s in daily + weekly + memory if s["name"] not in keep),
+                        key=lambda s: (s["at"], s["name"]))
     cap = int(cfg.get("max_removals_per_run", 4))
-    return {"keep": keep, "remove": [{"name": s["name"], "zone": "library-daily" if s in daily else "library-weekly"}
+    return {"keep": keep, "remove": [{"name": s["name"], "zone": "library-memory" if s in memory else
+                                     "library-daily" if s in daily else "library-weekly"}
                                      for s in candidates[:cap]], "deferred": [s["name"] for s in candidates[cap:]]}
 
 
@@ -3006,10 +3024,10 @@ def _library_guarded(cfg, root, now=None, weekly=None, dry_run=False, catch_up=F
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup library (and run --library after the daily base, under the same lock): refuses at once inside SyncBack's 08:45-09:15 window (an expected, recorded refusal) and without the Library marker; gathers the known secrets; builds each folder in .staging-library (the weekly transcripts first when due, then the daily set, the new exports, the weekly host copy) and checks it; moves each in under a new dated name, never overwriting and checking the window again before each move; then the Library rotation (skipped while an alarm is latched or after an unclean run). --dry-run builds and checks everything and moves nothing.,
+#   comment=The Library job under the existing run lock: builds the daily set, separate daily memory index, exports and due weekly items in staging, checks them and moves each into a new dated folder outside SyncBack's window. Rotates only after a clean run with no latched alarm. A dry run builds and checks but moves nothing.,
 # ]
 def run_library(cfg, now=None, weekly=None, dry_run=False):
-    """oc.sh backup library on its own: takes the run lock itself."""
+    """Build the daily Library set, memory index and due weekly items under the existing run lock."""
     try:
         zones_ = zones(cfg)
     except GuardError as error:
@@ -3073,6 +3091,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
     plan = [p for p in plan if p[0] == "transcripts"] + [("daily", f"{stamp}-library", "library-daily", None),
                                                          ("exports", f"{stamp}-exports", None, "H")] + \
         [p for p in plan if p[0] == "host"]
+    if "M" in cfg["groups"]:
+        plan.append(("memory", f"{stamp}-daily-memory", "library-memory", "M"))
     ctx = {"lib": lib, "b_staged": None}
     entry.update(sets={}, items={}, failures=[], problems=[], moved=[], notes=[])
     refused = None
@@ -3098,7 +3118,7 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
             write_json_new(tmpdir / "receipt.json", receipt)
             entry["sets"][name] = {g: _library_line(i) for g, i in items.items()}
             entry["items"][name] = items  # counts and names only; printed with --json, kept in the set's receipt
-            final = (lib / LIBRARY_FOLDERS[0] if kind == "daily" else
+            final = (zl[zone_key].container if zone_key else
                      lib / "exports" if kind == "exports" else lib / "weekly") / name
             entry["notes"] += [f"{name} {g}: {i['note']}" for g, i in items.items() if i.get("note")]
             if dry_run or not any(i.get("status") == "ok" for i in items.values()):
@@ -3124,7 +3144,8 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
         entry["thinning"]["skipped"] = "this run was not clean"
     else:
         tplan = plan_library_thinning(_library_sets(lib / "daily", LIBRARY_DAILY_RE),
-                                      _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE), cfg, tz)
+                                      _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE), cfg, tz,
+                                      memory=_library_sets(lib / "memory", LIBRARY_MEMORY_RE))
         entry["thinning"]["removed"], problems = apply_library_thinning(cfg, tplan, zl)
         entry["problems"] += problems
     outcome = "failed" if entry["failures"] else "refused" if refused else "ok"
@@ -3170,7 +3191,7 @@ def _library_line(item):
 
 
 def library_status(cfg, now):
-    """The Library's part of status: its newest daily and weekly sets and their ages, exports, size, last run."""
+    """Report freshness and disk use for the Library's daily, memory and weekly sets, exports and last run."""
     out = {"root": cfg.get("library_root"), "credentials": cfg.get("library_credentials", "none"), "problems": []}
     stale = cfg.get("stale_minutes", {})
     try:
@@ -3181,6 +3202,7 @@ def library_status(cfg, now):
     daily = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
     weekly = [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE) if s["receipt"]]
     exports = _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))
+    memory = _library_sets(lib / "memory", LIBRARY_MEMORY_RE) if "M" in cfg["groups"] else []
     age = lambda s: _age_minutes(s["receipt"].get("finished_at"), now) if s.get("receipt") else None
     out["daily"] = {"count": len(daily), "newest": daily[-1]["name"] if daily else None,
                     "age_minutes": age(daily[-1]) if daily else None}
@@ -3189,6 +3211,12 @@ def library_status(cfg, now):
     if not daily or (newest_age or 0) > limit:
         since = "ever" if not daily else f"{(newest_age or 0) / 60:.0f} h"
         out["problems"].append(f"Library: no daily set for {since} (limit {limit / 60:.0f} h)")
+    if "M" in cfg["groups"]:
+        good = [s for s in memory if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
+        out["memory"] = {"count": len(good), "newest": good[-1]["name"] if good else None,
+                         "age_minutes": age(good[-1]) if good else None}
+        if not good or out["memory"]["age_minutes"] is None or out["memory"]["age_minutes"] > limit:
+            out["problems"].append(f"Library: no daily memory index within {limit / 60:.0f} h")
     out["weekly"] = {}
     for label in ("host", "transcripts"):
         own = [s for s in weekly if s["label"] == label]
@@ -3200,7 +3228,7 @@ def library_status(cfg, now):
     out["exports"] = {"folders": len(exports), "files": sum(len(((e["receipt"] or {}).get("items") or {})
                                                                 .get("H", {}).get("exports") or {}) for e in exports)}
     total = 0
-    for snap in daily + weekly + exports:
+    for snap in daily + weekly + exports + memory:
         with contextlib.suppress(OSError):
             total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
     out["bytes"] = total
@@ -4063,6 +4091,8 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
             lib_sets = {"daily": _library_sets(lib / "daily", LIBRARY_DAILY_RE),
                         "weekly": _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE),
                         "exports": _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))}
+            if "M" in cfg["groups"]:
+                lib_sets["memory"] = _library_sets(lib / "memory", LIBRARY_MEMORY_RE)
         except GuardError as error:
             checks["library"] = {"status": "failed", "error": str(error)}
     # 1. Every packed file's checksum: every local snapshot (or the one) and every Library set.
@@ -4169,6 +4199,16 @@ def _verify_locked(cfg, root, zones_, entry, snapshot, prefix):
                 else:
                     tars(key, s["path"], item.get("packed") or [], "C")
                     post.append((key, "C", item, s))
+        if lib and "M" in cfg["groups"]:
+            good = [s for s in newest.get("memory", [])
+                    if (s["receipt"].get("items") or {}).get("M", {}).get("status") == "ok"]
+            key = "Library daily memory"
+            if not good:
+                checks[key] = {"status": "failed", "error": "the Library holds no good memory index"}
+            else:
+                snap = good[-1]
+                checks[key] = {"status": "ok", "snapshot": snap["name"]}
+                db_jobs.append((key, snap["path"], "M", snap["receipt"]["items"]["M"], ()))
         for g, folder, group, gentry, empty in db_jobs:
             try:
                 checks[g].update(_verify_db(cfg, folder, group, gentry, stage, empty))

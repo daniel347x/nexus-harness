@@ -458,6 +458,17 @@
       "tiers": [
         "daily"
       ]
+    },
+    "M": {
+      "title": "Manager memory search index (including paid embeddings)",
+      "kind": "sqlite",
+      "source": ".cache/opencode-companion/memory/index.sqlite3",
+      "tiers": ["daily"],
+      "folder": "memory",
+      "level": 1,
+      "required": true,
+      "retention": {"newest": 1},
+      "library": {"daily": "memory", "newest": 3}
     }
   },
   "gzip_workers": 8,
