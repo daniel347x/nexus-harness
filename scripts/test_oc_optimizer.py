@@ -442,42 +442,91 @@ def test_once_over_waits_six_hours_and_needs_two_active_programs(sweep_env, stat
     assert "1 active program" in O.sweep(NOW + 60, **stubs(sweep_env))["fleet"]["why"]
 
 
-def test_fleet_starts_one_seat_with_its_run_folder(state, monkeypatch):
+ROWS = [{"program": "[ap:ROOTAA]", "name": "PROGRAM · The composer", "kind": "full",
+         "timing": {"state": "due", "due_at": NOW - HOUR, "last": None}}]
+
+
+@pytest.fixture
+def fleet_env(state, agents, monkeypatch):
+    import oc_seat_posture as P
     monkeypatch.setattr(O, "halted", lambda: None)
-    seen = {}
+    monkeypatch.setattr(P, "AGENTS", agents)
+    monkeypatch.setattr(P, "call_families", lambda: dict(FAMILIES))
+    seen = {"sockets": [], "starts": []}
 
-    def start_seat(kind, folder, message, **kw):
-        seen.update(kind=kind, folder=folder, kw=kw, text=message("cc-fleet"))
-        return {"execution_id": "cc-fleet"}
-    rows = [{"program": "[ap:ROOTAA]", "name": "PROGRAM · The composer", "kind": "full",
-             "timing": {"state": "due", "due_at": NOW - HOUR, "last": None}}]
-    result = O.fleet(NOW, start_seat=start_seat, rows=rows, bands={"claude": "hot"})
-    assert result["state"] == "started" and result["session"] == "cc-fleet" and seen["kind"] == "fleet-optimizer"
-    assert seen["kw"]["model"] == "anthropic/claude-opus-5-5" and seen["kw"]["effort"] == "xhigh"
+    def write(parent, name, content, tags):
+        seen["sockets"].append((parent, name, content, tags))
+        return "[ap:FLEETS]"
+
+    def start(agent, socket, program):
+        seen["starts"].append((agent, socket, program))
+        return "ses_fleetfleetfleet01", "🚀 …", 0
+    seen["kw"] = dict(rows=ROWS, ladders=LADDERS, home=lambda: "dock-uuid", write=write, start=start)
+    return seen
+
+
+def test_fleet_starts_its_seat_by_room_through_oc_seat_quick(fleet_env, state):
+    result = O.fleet(NOW, bands={"chatgpt": "cold", "claude": "cold"}, **fleet_env["kw"])   # a tie: Sol
+    assert result["state"] == "started" and result["session"] == "ses_fleetfleetfleet01"
+    assert fleet_env["starts"] == [("quick-sol61-xhigh", "[ap:FLEETS]", None)]               # no program
+    parent, name, content, tags = fleet_env["sockets"][0]
+    assert parent == "dock-uuid" and name.startswith("🌐 WALL-CLOCK ONCE-OVER · FO-") and tags == ()
+    assert content.startswith("session_role: WALLCLOCK_OPTIMIZER\n\n# The wall-clock once-over across programs")
+    assert "[ap:ROOTAA] · The composer · full · pass due" in content and "This is the first once-over." in content
     record = json.loads((Path(result["folder"]) / "run.json").read_text())
-    assert record["state"] == "running" and record["session"] == "cc-fleet"
-    brief = (Path(result["folder"]) / "brief.md").read_text()
-    assert "[ap:ROOTAA] · The composer · full · pass due" in brief and "This is the first once-over." in brief
-    # the previous one still works: nothing started; Claude at its wall: the once-over waits
-    assert O.fleet(NOW + HOUR, start_seat=start_seat, rows=rows, busy=lambda s: True, bands={})["state"] == "skipped"
-    assert O.fleet(NOW + HOUR, start_seat=start_seat, rows=rows, bands={"claude": "wall"})["state"] == "waiting"
+    assert (record["state"], record["session"], record["socket"], record["agent"], record["family"]) == (
+        "running", "ses_fleetfleetfleet01", "[ap:FLEETS]", "quick-sol61-xhigh", "chatgpt")
+    assert (Path(result["folder"]) / "brief.md").read_text().startswith("Once-over FO-")
+    assert O.seat_command("quick-sol61-xhigh", "[ap:FLEETS]", None)[2:] == [
+        "quick", "--agent", "quick-sol61-xhigh", "--socket", "[ap:FLEETS]", "--row", "ANALYST.wallclock", "--no-wait"]
 
 
-def test_fleet_dry_run_and_halt_start_nothing(state, monkeypatch):
+@pytest.mark.parametrize("bands, agent", [
+    ({"chatgpt": "hot", "claude": "cold"}, "quick-opus55-xhigh"),       # room decides
+    ({"chatgpt": "wall", "claude": "hot"}, "quick-opus55-xhigh"),       # ChatGPT at its wall
+    ({"chatgpt": "on line", "claude": "wall"}, "quick-sol61-xhigh"),    # Claude at its wall
+])
+def test_fleet_seat_follows_the_room(fleet_env, bands, agent):
+    assert O.fleet(NOW, bands=bands, **fleet_env["kw"])["state"] == "started"
+    assert fleet_env["starts"][0][0] == agent
+
+
+def test_fleet_waits_with_nothing_open_or_no_certain_home(fleet_env, state):
+    result = O.fleet(NOW, bands={"chatgpt": "wall", "claude": "wall"}, **fleet_env["kw"])
+    assert result["state"] == "waiting" and "nothing below frontier" in result["reason"]
+    kw = {**fleet_env["kw"], "home": lambda: None}
+    result = O.fleet(NOW, bands={"chatgpt": "cold"}, **kw)
+    assert result["state"] == "waiting" and "Manager-Session Dock" in result["reason"]
+    assert fleet_env["starts"] == [] and not any((state / "fleet").glob("FO-*"))
+
+
+def test_fleet_skips_a_busy_previous_and_records_a_failed_start(fleet_env, state):
+    assert O.fleet(NOW, bands={"chatgpt": "cold"}, **fleet_env["kw"])["state"] == "started"
+    busy = O.fleet(NOW + HOUR, bands={"chatgpt": "cold"}, busy=lambda s: True, **fleet_env["kw"])
+    assert busy["state"] == "skipped" and len(fleet_env["starts"]) == 1
+    kw = {**fleet_env["kw"], "start": lambda a, s, p: (None, "❌ refused", 3)}
+    failed = O.fleet(NOW + 7 * HOUR, bands={"chatgpt": "cold"}, busy=lambda s: False, **kw)
+    assert failed["state"] == "failed" and failed["code"] == 3
+    assert json.loads((Path(failed["folder"]) / "run.json").read_text())["state"] == "failed"
+
+
+def test_fleet_dry_run_and_halt_start_nothing(fleet_env, state, monkeypatch):
+    dry = O.fleet(NOW, dry_run=True, bands={"chatgpt": "hot", "claude": "cold"}, **fleet_env["kw"])
+    assert dry["state"] == "dry run" and dry["seat"].startswith("quick-opus55-xhigh (preferred, claude cold")
+    assert "Once-over FO-… (dry run)" in dry["brief"] and fleet_env["starts"] == [] and not (state / "fleet").exists()
     monkeypatch.setattr(O, "halted", lambda: "sentinel tripwire halt X")
-    assert O.fleet(NOW, rows=[])["state"] == "halted"
-    dry = O.fleet(NOW, dry_run=True, rows=[])
-    assert dry["state"] == "dry run" and "Once-over FO-… (dry run)" in dry["brief"] and not (state / "fleet").exists()
+    assert O.fleet(NOW, bands={"chatgpt": "cold"}, **fleet_env["kw"])["state"] == "halted"
+    assert fleet_env["starts"] == []
 
 
-def test_the_doctrine_is_the_desks_launcher_kind():
-    doctrine = (O.HERE.parent / "agents" / "memory" / f"{O.FLEET_KIND}.md").read_text(encoding="utf-8")
+def test_the_doctrine_opens_the_once_overs_prompt():
+    doctrine = O.FLEET_DOCTRINE.read_text(encoding="utf-8")
     assert doctrine.startswith("# The wall-clock once-over across programs") and "report.md" in doctrine
 
 
 def test_install_writes_both_units_then_enables_the_timer(capsys):
     service = O.unit_text("oc-optimizer.service", user="dan", home="/home/dan")
-    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep --no-fleet' in service and "User=dan" in service
+    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep\n' in service and "User=dan" in service
     assert "Environment=HOME=/home/dan" in service and "@" not in service.replace("@beacon", "")
     timer = O.unit_text("oc-optimizer.timer")
     assert "OnCalendar=*:07/30" in timer and "WantedBy=timers.target" in timer

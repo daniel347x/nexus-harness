@@ -665,11 +665,11 @@ def compose_prompt(*, program: str, records: dict, since: float | None, until: f
     ]) + "\n"
 
 
-async def _capture(parent: str, name: str, content: str) -> str:
+async def _capture(parent: str, name: str, content: str, tags=("prog-recon",)) -> str:
     from oc_common import WorkflowyHTTP, note_json
     async with WorkflowyHTTP() as wf:
         reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name, "content": content,
-                                                          "ap_id": "auto", "tags": ["prog-recon"]})
+                                                          "ap_id": "auto", "tags": list(tags)})
     j = note_json(reply) or {}
     ap = (j.get("detail") or {}).get("ap_id") or j.get("ap_id")
     if j.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
@@ -677,17 +677,19 @@ async def _capture(parent: str, name: str, content: str) -> str:
     return ap
 
 
-def write_socket(parent: str, name: str, content: str) -> str:
+def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> str:
     from oc_common import run_bounded
-    return run_bounded(lambda: _capture(parent, name, content), WORKFLOWY_READ_S)
+    return run_bounded(lambda: _capture(parent, name, content, tags), WORKFLOWY_READ_S)
 
 
-def seat_command(agent: str, socket: str, program: str) -> list[str]:
-    return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket, "--program", program,
-            "--row", ROW, "--no-wait"]
+def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
+    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait, with --program for a
+    program's pass and without it for the once-over, which belongs to no program."""
+    return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
+            *(["--program", program] if program else []), "--row", ROW, "--no-wait"]
 
 
-def start_seat(agent: str, socket: str, program: str) -> tuple[str | None, str, int]:
+def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
     """oc_seat.sh quick … --row ANALYST.wallclock --no-wait → (its session id, its output, its exit code)."""
     done = subprocess.run(seat_command(agent, socket, program), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
@@ -1169,8 +1171,8 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
 
 # ------------------------------------------------------------------------------- the once-over across programs
 
-FLEET_KIND = "fleet-optimizer"       # memory.seats.start_seat reads its doctrine, agents/memory/fleet-optimizer.md
-FLEET_SEAT = {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6}   # as the daily pass's
+FLEET_KIND = "fleet-optimizer"       # its doctrine, agents/memory/fleet-optimizer.md, opens the socket's prompt
+FLEET_DOCTRINE = HERE.parent / "agents" / "memory" / f"{FLEET_KIND}.md"
 FLEET_EVERY_S = 6 * 3600
 
 
@@ -1194,8 +1196,8 @@ def fleet_newest() -> dict | None:
 
 
 def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: dict | None) -> str:
-    """The once-over's first message: its run, the running programs (each one's last pass, hot list and next due, from
-    status), where to look, and what the previous once-over reported. Its doctrine is agents/memory/fleet-optimizer.md."""
+    """The once-over's brief: its run, the running programs (each one's last pass, hot list and next due, from status),
+    where to look, and what the previous once-over reported. fleet_prompt puts its doctrine above it in the socket."""
     oc = f"bash {HERE / 'oc.sh'}"
     before = ("This is the first once-over." if not previous else
               f"The previous once-over: {previous.get('run')}, started {_iso(previous.get('started_at'))}; "
@@ -1219,26 +1221,67 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
               f"4. The passes themselves: {oc} optimizer status (doorbells sent, passes skipped, items unanswered).",
               f"5. Stalled decisions and owed acts are the Docket's: if `{oc} docket list --stalled` exists, read it and "
               "never repeat what it owns.", "",
-              f"Write {folder / 'report.md'}, then end your turn. Your system prompt says when to tell the inbox."]
+              f"Write {folder / 'report.md'}; then a short `## Result` in this socket naming it, and end your turn. "
+              "Your doctrine, above, says when to tell the inbox."]
     return "\n".join(lines)
 
 
 def _fleet_busy(session: str) -> bool:
-    import oc_claude
-    return bool(oc_claude.status(session)["busy"])
+    """Whether the previous once-over's seat still runs: Program Core's reading of it now, either backend."""
+    def ask() -> bool:
+        import oc_meta
+        view = oc_meta.open_meta().sessions([session], fresh=True).get(session)
+        return bool(view and view.state.value in RUNNING_STATES)
+    return _bounded(ask, META_READ_S)
+
+
+def fleet_home() -> str | None:
+    """Where the once-over's socket goes: the current primary Manager Session Dock, the home of every Manager-direct
+    quick job (oc_seat.receipt_dock: certain only when the config's primary stamp is the newest session Dock), so no
+    standing container is created and the socket is archived with its session. None when it is not certain."""
+    import oc_seat
+    from oc_common import WorkflowyHTTP, run_bounded
+
+    async def find() -> str | None:
+        async with WorkflowyHTTP() as wf:
+            return await oc_seat.receipt_dock(wf, oc_seat.manager_session(), deliberate=False)
+    try:
+        return run_bounded(find, WORKFLOWY_READ_S)
+    except Exception:  # noqa: BLE001 — not certain: the once-over waits for the next sweep
+        return None
+
+
+def fleet_prompt(brief: str) -> str:
+    """The once-over seat's socket note: its doctrine (agents/memory/fleet-optimizer.md), then its brief."""
+    return ("session_role: WALLCLOCK_OPTIMIZER\n\n" + FLEET_DOCTRINE.read_text(encoding="utf-8").rstrip()
+            + "\n\n---\n\n" + brief.rstrip() + "\n")
+
+
+def fleet_seat(ladders=None, bands=None) -> tuple[dict | None, list[str], str]:
+    """The once-over's seat, chosen as a program's pass chooses its own (choose_seat over the wallclock_optimizers
+    ladder by the posture's room; no program, so no allocator line closes a family) → (seat or None, passed, posture)."""
+    from oc_seat_posture import call_families, read_bands, read_ladders
+    if ladders is None:
+        ladders = read_ladders()[0]
+    at = None
+    if bands is None:
+        bands, at, _error = read_bands()
+    seat, passed = choose_seat(ladders, bands, set(), call_families())
+    return seat, passed, at or "now"
 
 
 # @beacon[
 #   id=oc-optimizer@fleet,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer fleet [--dry-run], also started by the sweep every six hours while two or more programs are active: the once-over across programs (design §7), a copy of oc_engine.daily's start. Writes a run folder FO-‹UTC stamp› (run.json, brief.md) under the optimizer's state folder and starts ONE fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher memory.seats.start_seat, kind fleet-optimizer (its doctrine agents/memory/fleet-optimizer.md: it changes nothing and tells the inbox only when something is worth acting on), its first message fleet_brief (the running programs' passes and hot lists, where to look, the previous report). Starts nothing while the tripwire's halt stands, another start holds the lock, the previous once-over's seat is busy, or Claude reads at its wall; a seat that cannot start is its record's failure (exit 3). --dry-run prints the brief.,
+#   comment=oc.sh optimizer fleet [--dry-run], also started by the sweep every six hours while two or more programs are active (unless sweep --no-fleet): the once-over across programs (design §7). Picks its seat as a program's pass does (fleet_seat → choose_seat over the wallclock_optimizers ladder by room: Sol on a tie, a family at its wall skipped, nothing below frontier: it waits), writes a run folder FO-‹UTC stamp› (run.json, brief.md; the seat writes report.md) under the optimizer's state folder, writes its socket (its doctrine agents/memory/fleet-optimizer.md, then fleet_brief) in the current primary Manager Session Dock (fleet_home; not certain: it waits), and starts the seat through oc_seat.sh quick --row ANALYST.wallclock --no-wait with no program (seat_command / start_seat). Starts nothing while the tripwire's halt stands, another start holds the lock or the previous once-over still runs; a seat that cannot start is its record's failure. --dry-run prints the seat it would choose and the brief.,
 # ]
-def fleet(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None, rows=None,
-          bands=None) -> dict:
+def fleet(now: float | None = None, *, dry_run: bool = False, busy=None, rows=None, ladders=None, bands=None,
+          home=None, write=None, start=None) -> dict:
     """One once-over → {state (started · dry run · halted · busy · skipped · waiting · failed), code, reason, run,
-    folder, session, brief (a dry run's)}. `start_seat`, `busy`, `rows` and `bands` (tests) stand in for
-    memory.seats.start_seat, the previous seat's busy reading, the programs' status rows and the posture's bands."""
+    folder, session, seat, brief (a dry run's)}. `busy`, `rows`, `ladders`, `bands`, `home`, `write` and `start`
+    (tests) stand in for the previous seat's reading, the programs' status rows, the ladder, the posture, fleet_home,
+    write_socket and start_seat."""
     from datetime import datetime, timezone
     now = _now() if now is None else now
     previous = fleet_newest()
@@ -1248,21 +1291,21 @@ def fleet(now: float | None = None, *, dry_run: bool = False, start_seat=None, b
 
     def stamp(at: float) -> str:
         return datetime.fromtimestamp(at, timezone.utc).strftime("FO-%Y%m%d-%H%M%S")
+    seat, passed, posture = fleet_seat(ladders, bands)
+    chosen = (f"{seat['agent']} ({seat['tier']}, {seat['family']} {seat['band']}; posture {posture})" if seat else None)
     if dry_run:
         folder = FLEET_DIR / stamp(now)
         halt = halted()
-        return {"state": "dry run", "code": 0, "run": None, "folder": str(folder), "session": None,
+        return {"state": "dry run", "code": 0, "run": None, "folder": str(folder), "session": None, "seat": chosen,
                 "brief": fleet_brief("FO-… (dry run)", folder, now, rows, previous),
-                "reason": "nothing started, nothing written" + (f"; a real run starts nothing now: {halt}"
-                                                               if halt else "")}
+                "reason": (f"would start {chosen}" if seat else f"no rung open ({'; '.join(passed)}): it would wait")
+                + (f" · passed over: {'; '.join(passed)}" if seat and passed else "")
+                + "; nothing started, nothing written" + (f"; a real run starts nothing now: {halt}" if halt else "")}
     if halt := halted():
         return {"state": "halted", "code": 0, "reason": f"{halt}: no once-over while it stands"}
-    if bands is None:
-        from oc_seat_posture import read_bands
-        bands = read_bands()[0] or {}
-    if bands.get("claude") == "wall":
-        return {"state": "waiting", "code": 0, "reason": "Claude reads at its wall: the once-over waits (nothing below "
-                                                         "frontier)"}
+    if not seat:
+        return {"state": "waiting", "code": 0, "reason": f"no rung of {LADDER} is open ({'; '.join(passed)}): the "
+                                                         "once-over waits (nothing below frontier)"}
     with _Lock(FLEET_DIR / ".lock") as lock:
         if not lock.held:
             return {"state": "busy", "code": 0, "reason": "another once-over is being started now: nothing started"}
@@ -1275,42 +1318,42 @@ def fleet(now: float | None = None, *, dry_run: bool = False, start_seat=None, b
                 return {"state": "skipped", "code": 0, "run": previous["run"], "session": previous["session"],
                         "reason": f"the previous once-over {previous['run']} ({previous['session']}) is still "
                                   "working: nothing started"}
+        parent = (home or fleet_home)()
+        if not parent:
+            return {"state": "waiting", "code": 0, "reason": "no certain Manager-Session Dock for its socket (the "
+                                                             "config's primary stamp is not the newest session Dock): "
+                                                             "the once-over waits for the next sweep"}
         at = now
         while (FLEET_DIR / stamp(at)).exists():
             at += 1
         run = stamp(at)
         folder = FLEET_DIR / run
         folder.mkdir(parents=True, mode=0o700)
-        record = {"format": "fleet-optimizer/1", "run": run, "state": "starting", "session": None, "started_at": now,
-                  "model": FLEET_SEAT["model"], "effort": FLEET_SEAT["effort"]}
+        record = {"format": "fleet-optimizer/2", "run": run, "state": "starting", "session": None, "socket": None,
+                  "started_at": now, "agent": seat["agent"], "family": seat["family"], "band": seat["band"]}
 
         def remember() -> None:
             (folder / "run.json").write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         remember()
-
-        def message(eid: str) -> str:
-            record["session"] = eid
-            remember()
-            text = fleet_brief(run, folder, now, rows, previous)
-            (folder / "brief.md").write_text(text + "\n", encoding="utf-8")
-            return text
-
-        start = start_seat
-        if start is None:
-            from memory import seats
-            start = seats.start_seat
+        brief = fleet_brief(run, folder, now, rows, previous)
+        (folder / "brief.md").write_text(brief + "\n", encoding="utf-8")
         try:
-            receipt = start(FLEET_KIND, folder, message, **FLEET_SEAT, extra_labels={"run": run})
-        except Exception as error:  # noqa: BLE001 — said in its record and its exit code, never retried
-            from oc_backend import SeatError
-            record.update(state="failed", why=f"{type(error).__name__}: {' '.join(str(error).split())[:300]}")
+            record["socket"] = (write or write_socket)(
+                parent, f"🌐 WALL-CLOCK ONCE-OVER · {run} · {seat['agent']}", fleet_prompt(brief), ())
             remember()
-            return {"state": "failed", "code": 3 if isinstance(error, SeatError) else 1, "run": run,
-                    "folder": str(folder), "session": record["session"], "reason": record["why"]}
-        record.update(state="running", session=receipt["execution_id"])
+            sid, out, code = (start or start_seat)(seat["agent"], record["socket"], None)
+        except Exception as error:  # noqa: BLE001 — said in its record and its exit code, never retried
+            sid, out, code = None, f"{type(error).__name__}: {' '.join(str(error).split())[:300]}", 1
+        if not sid:
+            tail = " ".join(" ".join(out.strip().splitlines()[-3:]).split())[:300]
+            record.update(state="failed", why=f"the seat did not start (exit {code}): {tail}")
+            remember()
+            return {"state": "failed", "code": code or 1, "run": run, "folder": str(folder), "session": None,
+                    "seat": chosen, "reason": record["why"]}
+        record.update(state="running", session=sid)
         remember()
-    return {"state": "started", "code": 0, "run": run, "folder": str(folder), "session": record["session"],
-            "reason": f"a fresh {FLEET_SEAT['model']} · {FLEET_SEAT['effort']} seat"}
+    return {"state": "started", "code": 0, "run": run, "folder": str(folder), "session": sid, "seat": chosen,
+            "reason": f"a fresh {seat['agent']} seat, socket {record['socket']}"}
 
 
 # ------------------------------------------------------------------------------------------------ install
