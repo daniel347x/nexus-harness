@@ -1605,7 +1605,7 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 
 HISTORY_LOCK_NAME = 'history-run.lock'   # in lock_dir, on the WSL disk: flock is unreliable on /mnt/* (drvfs)
 HISTORY_CAPTURE_LOCK_NAME = 'history-capture.lock'
-HISTORY_LOCK_WAIT_SECONDS = 900          # a sweep or prune waits out a capture (seconds; its unit stops it at 14 min)
+HISTORY_LOCK_WAIT_SECONDS = 900          # maintenance admission and per-key publication waits; capture never waits
 _history_lock_held = threading.local()   # re-entry in one thread: the sweep's own prune runs inside its lock
 
 
@@ -1670,6 +1670,12 @@ def history_lock(settings, verb, *, wait_seconds=0, lock_name=HISTORY_LOCK_NAME)
         os.close(fd)
 
 
+# @beacon[
+#   id=opc-history@history_capture_lock,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Capture-only admission, independent of new maintenance runs. Briefly probe the legacy run lock: an already-running holder without publication_locks still excludes capture until it exits; a protocol-aware sweep or prune does not. Never release another process's lock, unlink its file, or wait for maintenance.,
+# ]
 @contextmanager
 def history_capture_lock(settings):
     """Separate capture admission; honor an already-running legacy whole-run lock."""

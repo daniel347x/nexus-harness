@@ -227,6 +227,48 @@ def test_capture_landing_after_export_is_held_until_its_backup_is_current(trim_e
     assert image['turns'][-1]['text'] == 'captured after the sweep export'
 
 
+def test_capture_commits_while_a_sweep_export_holds_its_read_snapshot(archive_env, monkeypatch, capsys):
+    e = archive_env
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    h.export_archive(e.con)
+    append_turn(e, 'claude', 'the export snapshot')
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    entered, release = threading.Event(), threading.Event()
+    header, outcome = h.export_header, {}
+
+    def paused(path):
+        entered.set()
+        assert release.wait(20)
+        return header(path)
+    monkeypatch.setattr(h, 'export_header', paused)
+
+    def run_export():
+        con = h.open_archive(settings().archive_path)
+        try:
+            with h.history_lock(settings(), 'sweep'):
+                outcome['result'] = h.export_archive(con)
+        except BaseException as error:
+            outcome['error'] = error
+        finally:
+            con.close()
+    thread = threading.Thread(target=run_export)
+    thread.start()
+    try:
+        assert entered.wait(20)
+        append_turn(e, 'claude', 'newer capture while the export is paused')
+        code, summary = capture(e, monkeypatch, capsys)
+        assert code == 0 and summary['archived'] == 1
+        assert body(e.con, CC)[-1]['text'] == 'newer capture while the export is paused'
+        assert thread.is_alive() and not release.is_set()
+    finally:
+        release.set()
+        thread.join(20)
+    assert not thread.is_alive() and 'error' not in outcome and not outcome['result']['failures']
+    assert h.verified(CC, con=e.con, sources=e.sources) == (False, 'export-stale')
+    assert h.export_archive(e.con)['exported']
+    assert h.verified(CC, con=e.con, sources=e.sources) == (True, 'ok')
+
+
 def test_a_capture_skips_only_another_capture_or_a_legacy_maintenance_run(archive_env, monkeypatch, capsys):
     e = archive_env
     for name, holder in [(h.HISTORY_CAPTURE_LOCK_NAME, {'verb': 'capture', 'pid': 123}),
