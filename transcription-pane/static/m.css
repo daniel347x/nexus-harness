@@ -479,6 +479,20 @@ body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-dr
 body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-slot) - (var(--m-shell-right) - var(--m-page-right))); }
 #m-composer.m-maximized-panel #m-draft { padding-right: 10px; }
 #m-draft:focus { outline: none; border-color: #91baff; }
+/* With a phone keyboard open, the always-mounted core toolbar shares one row:
+   pills still scroll, Delete/Restore keep their labels and the microphone stays
+   a thumb target. Its text column keeps the same reserved width as before. */
+@media (max-width: 499px), (max-height: 499px) {
+  body[data-thumb="on"]:not(.m-maximized) #m-pills-block { display: flex; flex-wrap: wrap; gap: 6px; }
+  body[data-thumb="on"]:not(.m-maximized) #m-chips-row { flex: 1 1 100px; }
+  body[data-thumb="on"]:not(.m-maximized) #m-mic { flex: none; width: 44px; height: 44px; font-size: 26px; }
+}
+/* A landscape phone has the same shortage of vertical room without a keyboard. */
+@media (max-height: 499px) {
+  body:not(.m-maximized) #m-pills-block { display: flex; flex-wrap: wrap; gap: 6px; }
+  body:not(.m-maximized) #m-chips-row { flex: 1 1 100px; }
+  body:not(.m-maximized) #m-mic { flex: none; width: 44px; height: 44px; font-size: 26px; }
+}
 /* Phone, portrait or landscape: three lines, with the full draft scrolling INSIDE. Never key this off visualViewport
    height: opening an iPad keyboard must not turn its growing editor into a phone editor. Maximize remains unrestricted. */
 @media (max-width: 499px), (max-height: 499px) {
@@ -685,6 +699,17 @@ body[data-maximized="draft"] #m-composer::after { content: ''; flex: none; heigh
   border: 1px solid var(--line); border-right: 0; border-radius: 10px 0 0 10px;
   background: linear-gradient(var(--faint), var(--faint)) 20px 50% / 4px 56px no-repeat, rgba(145,186,255,.07); }
 #m-composer.m-maximized-panel #m-draft-margin:active { background-color: rgba(145,186,255,.16); }
+/* Maximize is the editor, not another copy of its toolbar. Keep its mounted
+   microphone and labelled Delete/Restore in the reserved thumb margin. Restoring
+   the normal view returns the pill picker. No control covers text. */
+#m-composer.m-maximized-panel #m-pills-block { display: contents; }
+#m-composer.m-maximized-panel #m-chips-row { display: none; }
+#m-composer.m-maximized-panel #m-mic { position: absolute; z-index: 2; top: 8px; right: max(0px, env(safe-area-inset-right));
+  width: 44px; height: 44px; font-size: 26px; }
+#m-composer.m-maximized-panel #m-mic-pause, #m-composer.m-maximized-panel #m-send-cancel { top: 50px; height: 44px; }
+#m-composer.m-maximized-panel #m-pills-block > .dr-actions { position: absolute; z-index: 2; top: 108px;
+  right: max(0px, env(safe-area-inset-right)); width: 44px; flex-direction: column; align-items: stretch; }
+#m-composer.m-maximized-panel #m-pills-block > .dr-actions button { width: 44px; padding: 4px 1px; font-size: 11px; line-height: 1.15; }
 #m-composer.m-maximized-panel #m-actions button { height: 38px; font-size: 14px; }
 #m-composer.m-maximized-panel .m-max { height: 38px; }
 

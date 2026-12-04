@@ -17,10 +17,10 @@
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'sr'};await until(()=>window.deviceApplied==='sr','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const appPath=new URLSearchParams(location.search).get('app');
-    const [html,css,draftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
+    const [html,css,draftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','dictation-flow.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','dictation-flow.css'].map(read));
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js'].map(read));
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     if (contextService) scripts[5] += '\n' + contextService;
@@ -159,7 +159,7 @@
     const readAt=async seq=>{const row=[...chat().rows.values()].find(r=>r.event.seq===seq);
       await scrollTo(Math.round(conv.scrollTop+row.node.getBoundingClientRect().top-conv.getBoundingClientRect().top+30));return topRow();};
     const resynced=async(was,what)=>{await until(()=>chat()&&chat()!==was&&settled()&&chat().fileEpoch===fx.epoch,what);await sleep(400);};
-    record('the actual /m markup, m.js and drafts.js at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!api.drafts?.());
+    record('the actual /m markup, m.js and drafts.js at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!w.opcComposer.get().state().boxes.main);
 
     await until(()=>el('managers').children.length===3,'three Manager chips');
     chip(fx.A().executionId).click();
@@ -168,16 +168,16 @@
 
     await section('the Send lands',async()=>{
       // RA&S on the yellow draft; while it refines, a second draft takes the box and Dan dictates into it, reading above.
-      const yellow=api.drafts().activeId();await edit('First draft, dictated raw');const n=fx.calls.length;
+      const yellow=w.opcComposer.get().state().shown.main;await edit('First draft, dictated raw');const n=fx.calls.length;
       el('refine-menu').click();await until(()=>!el('refine-choices').hidden,'the Refine… choices');el('ras-refine').click();const c=await held(n+1);
-      api.switchDraft(null);await until(()=>api.drafts().activeId()!==yellow,'the second draft');
+      w.opcComposer.get().plus('main');await until(()=>w.opcComposer.get().state().shown.main!==yellow,'the second draft');
       await edit('Second draft, Dan dictating meanwhile');
       const mark=await readAt(251),posts=fx.posts.length,rows=fx.total;
       record('Dan reads four or five turns up, not Following ['+JSON.stringify(mark)+']',!api.state.follow&&/^ROW 251 /.test(mark.text)&&Math.abs(mark.y+30)<=1);
       answer(c,'First draft, refined.');
       await until(()=>fx.posts.length===posts+1,'the RA&S Send');
       await until(()=>settled()&&has(rows),'his sent message in the conversation');
-      await until(()=>!api.drafts().get(yellow),'the receipt clearing the sent draft and its ✓ chip going',200);await sleep(400);
+      await until(()=>!w.opcComposer.get().state().pills[yellow],'the receipt clearing the sent draft and its ✓ chip going',200);await sleep(400);
       const h=at(mark);
       record('the yellow draft’s RA&S lands (his message below, the receipt clearing the yellow draft, its ✓ chip gone, the box still on the second draft): '+
         'his place holds, not Following, ↓ Latest on screen ['+JSON.stringify(h)+']',fx.posts.at(-1).original==='First draft, refined.'&&

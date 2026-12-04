@@ -165,7 +165,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountMainComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list even after the box advances; the labelled Delete remains direct while a pill's cross asks once. No old word store mirror lane or journal is loaded.,
+  //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list after the box advances; idle state lives on the pill while work failure and Undo use the status line. The labelled Delete stays direct and a pill's cross asks once. No old word store mirror lane or journal is loaded.,
   // ]
   function mountMainComposer() {
     const actions=element('div',undefined,'dr-actions'), del=element('button','Delete draft','dr-active-delete'),
@@ -183,7 +183,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     del.addEventListener('click',()=>composer.dispatch({type:'delete',pill:mainPill(),confirmed:true}));
     let acknowledged=null;
     composer.subscribe(s=>{
-      const p=s.pills[s.shown.main];$('original').value=p?.undo || '';
+      const p=s.pills[s.shown.main], waiting=(s.order.main || []).some(id=>s.pills[id]?.phase==='waiting');
+      $('original').value=p?.undo || '';
+      // Idle is already visible on its pill. Keep the work/failure/Undo line, not
+      // an extra blank toolbar between the conversation and the words.
+      $('structure').hidden=!waiting && !p?.work.length && p?.phase!=='failed' && p?.undo==null;
       $('structure-undo').hidden=p?.undo == null;
       del.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);
       const latest=s.recent.find(row=>row.box==='main');
@@ -291,10 +295,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSaveDraft,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Write phone main words through the one composer only. No mirror or old draft key is read or written; selection and target resolution stay with their existing owner.,
+  //   comment=Save changed main words through the one composer only. An exact match to the shown pill needs no type event or snapshot write on Manager selection. Changed words still reach the core; no mirror or old draft key is read or written and selection keeps its existing owner.,
   // ]
   function saveDraft(text=$('draft').value) {
-    return composer.type(mainPill(),text);
+    const id=mainPill();
+    if (composer.state().pills[id]?.text === text) return;
+    return composer.type(id,text);
   }
   // @beacon[
   //   id=opc-pane@phoneComposerProblem,
@@ -336,7 +342,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ]
   function changedDraft() {
     state.draftRevision++;
-    composer.type(mainPill(),$('draft').value);
+    saveDraft();
     fitDraft(); renderOlder();
   }
   async function structureRequest(id, text, signal, binding=null) {
