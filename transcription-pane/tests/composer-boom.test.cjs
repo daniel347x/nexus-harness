@@ -109,3 +109,40 @@ test('Boom Refine reads only its program context and applies selection and Undo 
   assert.equal(f.bodies('structure').length, 0);
   f.q('.boom-question-undo').click(); assert.equal(f.q('textarea').value, 'Before.\nRaw question.\nAfter.');
 });
+
+for (const reload of [false, true]) {
+  test('Boom no-gesture ' + (reload ? 'reload' : 'reopen') + ' keeps both captured agents and the retained operation id', async () => {
+    const storage = new Map(), calls = [];
+    const cast = { entries: [{ model: 'Fixture', level: 'low', agent: 'answer-a' }, { model: 'Fixture', level: 'high', agent: 'research-a' }] };
+    const submit = async (text, id, choices) => { calls.push({ text, id, choices }); throw new Error('inert refused answer'); };
+    let f = setup({ storage }); f.open(submit, cast); input(f, 'Exact failed question.');
+    let selects = f.document.body.querySelectorAll('.boom-question-cast-select');
+    selects[0].value = 'answer-a'; selects[1].value = 'research-a';
+    f.q('.boom-question-send').click(); await f.c.settled();
+    if (reload) { await f.c.destroy(); f = setup({ storage }); }
+    f.open(submit, cast);
+    selects = f.document.body.querySelectorAll('.boom-question-cast-select');
+    assert.equal(selects[0].value, 'answer-a'); assert.equal(selects[1].value, 'research-a');
+    f.q('.boom-question-send').click(); await f.c.settled();
+    assert.equal(calls[1].choices.answerAgent, calls[0].choices.answerAgent);
+    assert.equal(calls[1].choices.researchAgent, calls[0].choices.researchAgent);
+    assert.deepEqual(Object.keys(calls[1].choices).sort(), ['answerAgent', 'researchAgent']);
+    assert.equal(calls[1].id, calls[0].id);
+    assert.equal(calls[1].text, calls[0].text);
+  });
+}
+
+test('selecting a retained Boom pill restores its captured cast without erasing another pill’s later words', async () => {
+  let refuse;
+  const f = setup(), cast = { entries: [{ model: 'Fixture', level: 'low', agent: 'answer-a' }] };
+  f.open(() => new Promise((resolve, reject) => { refuse = reject; }), cast);
+  input(f, 'Earlier question.'); const original = shown(f).id;
+  f.q('.boom-question-cast-select').value = 'answer-a';
+  f.q('.boom-question-send').click(); await settle();
+  f.open(async () => true, cast); input(f, 'Later question.'); const later = shown(f).id;
+  refuse(new Error('inert refusal')); await f.c.settled();
+  f.q('.opc-note-retained').children.find(b => b.dataset.pill === original).click();
+  assert.equal(f.q('.boom-question-cast-select').value, 'answer-a');
+  assert.equal(f.q('textarea').value, 'Earlier question.');
+  assert.equal(f.c.state().pills[later].text, 'Later question.');
+});
