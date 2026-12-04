@@ -380,5 +380,11 @@ def main():
     return 0 if len(results) == len(suites) and all(r['passed'] for r in results) else 1
 
 
+# U28 actual desktop entry points and four-source traces. Additive beside U29.
+SUITES += ('u28-desktop-routes', 'u28-desktop-traces')
+CDP_DRIVERS.update(dict.fromkeys(('u28-desktop-routes',), 'run_sidebar_click_browser.cjs'))
+CDP_SUITES += ('u28-desktop-traces',)
+CDP_OBSERVER_MS.update(dict.fromkeys(('u28-desktop-routes', 'u28-desktop-traces'), 240000))
+
 if __name__ == '__main__':
     raise SystemExit(main())

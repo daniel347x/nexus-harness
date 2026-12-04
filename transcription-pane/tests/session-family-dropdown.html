@@ -8,6 +8,7 @@
   const until=async(test,what)=>{for(const end=Date.now()+4000;Date.now()<end;await sleep(15))if(test())return;throw Error(what+' did not settle');};
   let serial=0;
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
+  const check=async(name,fn)=>{try{const [ok,detail]=await fn();record(name,!!ok,detail);}catch(e){record(name,false,{error:String(e.stack||e)});}};
   try{
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
       (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
@@ -95,6 +96,9 @@
     const point=node=>{const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),c=node.getBoundingClientRect();return {x:a.left+b.left+c.left+c.width/2,y:a.top+b.top+c.top+c.height/2};};
     const press=async node=>{node.scrollIntoView({block:'nearest'});await frames(1);const at=point(node);for(const action of ['move','press','release'])await ask('mouse',{action,...at});};
     const name=he('history-session-name'),menu=()=>he('history-manager-family'),entries=()=>[...(menu()?.children||[])],labels=()=>entries().map(n=>n.textContent).join('|');
+    const settles=async(test,ms=2500)=>{for(const end=Date.now()+ms;Date.now()<end;await sleep(15))if(test())return true;return false;};
+    const mouseAt=async(action,at)=>ask('mouse',{action,...at});
+    const familyEntry=identity=>entries().find((node,index)=>hw.fixture.familyIdentities?.[index]===identity)||null;
     const family='Manager-Session-227|Manager-Session-227-a|Manager-Session-227-b',hasControl=()=>name.getAttribute('role')==='button'&&!!menu();
     await until(()=>state.inventory.some(r=>r.uuid===b.uuid)&&state.managerFamilyRows?.opencode.length&&inert.familyRelease,'the existing inventories');
     await api.browse(state.inventory.find(r=>r.uuid===b.uuid));await frames();
@@ -140,6 +144,31 @@
     // The unwindowed family read was held since page load. The older primary is not in the ordinary window at all.
     await api.openOpenCode(older);await frames();
     record('older family initially uses only summaries already known, after the current family',hasControl()&&labels()===family+'|Manager-Session-225-a',labels());
+    // U28 P1: the held first family read arrives between a real button-down and button-up on an unchanged entry.
+    try{
+      if(!hasControl())throw Error('the current family was not offered');
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      await press(name);await frames();
+      if(!menu().matches(':popover-open'))throw Error('the family menu did not open');
+      const pressed=familyEntry('host:'+a.executionId);
+      if(!pressed)throw Error('the pressed current-family entry is absent');
+      pressed.scrollIntoView({block:'nearest'});await frames(1);
+      const at=point(pressed),opens=inert.opens.length,count=entries().length;
+      await mouseAt('move',at);await mouseAt('press',at);
+      inert.familyRelease();
+      const filled=await settles(()=>state.managerFamilyRows?.claude.some(r=>r.uuid===old.uuid),4000);
+      await frames();
+      const kept=menu().matches(':popover-open')&&pressed.isConnected&&entries()[0]===pressed;
+      await mouseAt('release',at);
+      const opened=await settles(()=>!!state.session&&(state.session.id||state.session.uuid)===(a.id||a.uuid),2000);
+      await frames();
+      record('U28 P1 first family reply during a held press opens the pressed row',
+        filled&&kept&&opened&&pressed.isConnected&&inert.opens.length===opens+1&&inert.opens.at(-1)===a.uuid,
+        {filled,kept,opened,opens:inert.opens.length-opens,lastOpen:inert.opens.at(-1),count,entries:entries().length,connected:pressed.isConnected});
+    }catch(e){record('U28 P1 first family reply during a held press opens the pressed row',false,{error:String(e.stack||e)});}
+    try{if(!(state.session?.id===older.id))await api.openOpenCode(older);await frames();}catch(_){}
+    if(menu().matches(':popover-open'))menu().hidePopover();
+    await frames();
     inert.familyRelease();await until(()=>state.managerFamilyRows?.claude.some(r=>r.uuid===old.uuid),'the existing older-family read');await sleep(1100);await frames();
     record('late unwindowed summaries fill the viewed older family after the current family',hasControl()&&labels()===family+'|Manager-Session-225|Manager-Session-225-a',labels());
     const divider=entries().filter(n=>n.classList.contains('manager-family-start'));
@@ -195,6 +224,17 @@
     // U23 reads the recorded history role, not displayRole manager. Its name now offers the current family, not the native twin.
     observations.nativeView={source:state.session.source,managerControl:hasControl(),menuOpen:!!menu()?.matches(':popover-open'),
       checked:hasControl()?entries().filter(n=>n.getAttribute('aria-checked')==='true').length:0,entries:hasControl()?menuFamily():[]};
+    // U28 P1: keyboard opening on a view-only native twin has no checked member, so the first entry takes focus.
+    try{
+      name.focus();
+      name.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+      await frames();
+      const focusedFirst=menu().matches(':popover-open')&&entries().length>0&&hd.activeElement===entries()[0]&&!menu().querySelector('[aria-checked="true"]');
+      record('U28 P1 keyboard open without a checked member focuses the first entry',
+        observations.nativeView.checked===0&&observations.nativeView.managerControl&&focusedFirst,
+        {checked:observations.nativeView.checked,focused:hd.activeElement===entries()[0],entries:entries().length});
+      menu().hidePopover();await frames();
+    }catch(e){record('U28 P1 keyboard open without a checked member focuses the first entry',false,{error:String(e.stack||e)});}
     await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
     observations.loadedTwin={menu:menuFamily(),programs:programsFamily(),nativeLinks:hd.querySelectorAll('#sessions-pinned .session-twin').length,nativeView:observations.nativeView};
     record('loaded native twin: menu identities, labels and order equal Programs; native transcript is only a link',
@@ -290,6 +330,95 @@
         editor.state.targetRevision === revision && inert.requests.length === reads);
     }
     inert.transport = ordinaryTransport;
+    // U28 P1/P2: additive checks over the same actual page, after every inherited record.
+    await check('U28 P1 name updates keep unchanged entry nodes',async()=>{
+      if(!hasControl())throw Error('the current family was not offered');
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      const target=state.inventory.find(r=>r.executionId===b.executionId)||(state.managerFamilyRows?.claude||[]).find(r=>r.executionId===b.executionId);
+      if(!target)throw Error('the renamed row is not in the painted family');
+      const ids=()=>[...(hw.fixture.familyIdentities||[])],snapshot=()=>new Map(entries().map((node,index)=>[ids()[index],node]));
+      const before=snapshot(),order=ids(),checkedBefore=menu().querySelector('[aria-checked="true"]'),checkedIdBefore=checkedBefore?ids()[entries().indexOf(checkedBefore)]:null;
+      const label=target.sessionLabel,title=target.title;
+      try{
+        target.sessionLabel='Manager-Session-227-b edited';target.title='Manager-Session-227-b edited';
+        api.activity();await frames();
+        const after=snapshot(),otherIds=order.filter(id=>id!=='host:'+b.executionId);
+        const reused=otherIds.every(id=>after.get(id)===before.get(id));
+        const renamedLabel=after.get('host:'+b.executionId)?.textContent==='Manager-Session-227-b edited';
+        const unique=entries().length===order.length&&new Set(ids()).size===ids().length;
+        const orderKept=JSON.stringify(ids())===JSON.stringify(order);
+        const checkedNow=menu().querySelector('[aria-checked="true"]'),checkedIdNow=checkedNow?ids()[entries().indexOf(checkedNow)]:null;
+        return [reused&&renamedLabel&&unique&&orderKept&&checkedIdNow===checkedIdBefore,{reused,renamedLabel,unique,orderKept,checkedIdBefore,checkedIdNow}];
+      }finally{target.sessionLabel=label;target.title=title;api.activity();await frames();}
+    });
+    await check('U28 P1 window resize closes the open family menu',async()=>{
+      if(!hasControl())throw Error('the current family was not offered');
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      await press(name);await frames();
+      if(!menu().matches(':popover-open'))throw Error('the family menu did not open');
+      const session=state.session,claudeTarget=editor.state.claudeTarget,ocTarget=editor.state.ocManagerTarget;
+      const width=frame.style.getPropertyValue('width'),priority=frame.style.getPropertyPriority('width'),before=hw.innerWidth;
+      try{
+        // Resize the actual page's viewport; its grid column then resizes the sessions window.
+        frame.style.width='1180px';
+        const resized=await settles(()=>hw.innerWidth!==before),after=hw.innerWidth;
+        if(!resized)return [false,{stimulus:'no resize',before,after}];
+        const closed=await settles(()=>!menu().matches(':popover-open'),3000);
+        await frames();
+        return [closed&&name.getAttribute('aria-expanded')==='false'&&state.session===session&&editor.state.claudeTarget===claudeTarget&&editor.state.ocManagerTarget===ocTarget,
+          {stimulus:'resized',before,after,closed,expanded:name.getAttribute('aria-expanded'),sameSession:state.session===session,
+            sameClaudeTarget:editor.state.claudeTarget===claudeTarget,sameOpenCodeTarget:editor.state.ocManagerTarget===ocTarget}];
+      }finally{
+        if(width)frame.style.setProperty('width',width,priority);else frame.style.removeProperty('width');
+        await frames();if(menu().matches(':popover-open'))menu().hidePopover();
+      }
+    });
+    const p2={before:null,collision:null,uniqueBefore:null,unique:null,collisionNodes:new Map()};
+    await check('U28 P2 same-name backend members have distinct hints',async()=>{
+      if(!hasControl())throw Error('the current family was not offered');
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      fresh.sessionLabel='Manager-Session-227-a';fresh.title='Manager-Session-227-a';
+      p2.before=inert.requests.length;api.activity();p2.collision=inert.requests.length;await frames();
+      const ids=hw.fixture.familyIdentities||[];
+      p2.collisionNodes=new Map(entries().map((node,index)=>[ids[index],node]));
+      const hint=node=>node?.querySelector('.manager-family-hint')?.textContent??null,freshEntry=familyEntry('host:'+fresh.executionId),oaEntry=familyEntry('opencode:'+oa.id),claude=hint(freshEntry),opencode=hint(oaEntry);
+      const ok=claude===' · Claude'&&opencode===' · OpenCode'&&freshEntry?.getAttribute('aria-checked')==='false'&&oaEntry?.getAttribute('aria-checked')==='true'&&entries().length===3&&new Set(ids).size===ids.length;
+      return [ok,{claude,opencode,entries:ids,checked:{claude:freshEntry?.getAttribute('aria-checked'),opencode:oaEntry?.getAttribute('aria-checked')}}];
+    });
+    await check('U28 P2 unique names have no hint and every title names its backend',async()=>{
+      fresh.sessionLabel='Manager-Session-227';fresh.title='Manager-Session-227';
+      p2.uniqueBefore=inert.requests.length;api.activity();p2.unique=inert.requests.length;await frames();
+      const ids=hw.fixture.familyIdentities||[],names=entries().map(node=>node.textContent);
+      let titles=true,hints=true,reused=true;
+      entries().forEach((node,index)=>{const backend=String(ids[index]).startsWith('opencode:')?'OpenCode':'Claude';
+        if(node.title!==node.textContent+' · '+backend)titles=false;
+        if(node.querySelector('.manager-family-hint'))hints=false;
+        if(p2.collisionNodes.has(ids[index])&&p2.collisionNodes.get(ids[index])!==node)reused=false;});
+      const ok=titles&&hints&&reused&&entries().length===3&&new Set(names).size===names.length&&!names.some(name=>name.includes(' · '));
+      return [ok,{titles,hints,reused,names,entries:ids}];
+    });
+    await check('U28 P2 painting family hints makes no request',async()=>{
+      const painted=typeof p2.before==='number'&&p2.before===p2.collision&&typeof p2.uniqueBefore==='number'&&p2.uniqueBefore===p2.unique,disabled=entries().some(node=>node.disabled||node.getAttribute('aria-disabled')==='true');
+      return [painted&&!disabled,{collisionPaint:p2.before===p2.collision,uniquePaint:p2.uniqueBefore===p2.unique,disabled}];
+    });
+    await check('U28 P1 checked entry only closes and keeps press memory',async()=>{
+      if(!hasControl())throw Error('the current family was not offered');
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      if(state.follow)he('history-follow').click();
+      const viewport=he('history-viewport');viewport.scrollTop=Math.floor((viewport.scrollHeight-viewport.clientHeight)/2);await frames();
+      await press(name);await frames();
+      const session=state.session,top=viewport.scrollTop,claudeTarget=editor.state.claudeTarget,ocTarget=editor.state.ocManagerTarget,opens=inert.opens.length,reads=inert.requests.length;
+      const checked=menu().querySelector('[aria-checked="true"]');
+      if(checked)await press(checked);await frames();
+      const closesOnly=!!checked&&!menu().matches(':popover-open')&&hd.activeElement===name&&inert.opens.length===opens&&inert.requests.length===reads&&
+        state.session===session&&viewport.scrollTop===top&&editor.state.claudeTarget===claudeTarget&&editor.state.ocManagerTarget===ocTarget;
+      await press(name);await frames();
+      const reopened=menu().matches(':popover-open'),at=point(name);
+      await mouseAt('move',at);await mouseAt('press',at);api.activity();await frames();await mouseAt('release',at);await frames();
+      const memory=reopened&&!menu().matches(':popover-open')&&name.getAttribute('aria-expanded')==='false'&&state.session===session;
+      if(menu().matches(':popover-open'))menu().hidePopover();
+      return [closesOnly&&memory,{closesOnly,memory,reopened,checked:checked?.textContent,scroll:{before:top,after:viewport.scrollTop}}];
+    });
     window.fixtureTimings=timings;
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});}
   const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings,observations};

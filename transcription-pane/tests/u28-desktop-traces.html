@@ -1,0 +1,185 @@
+<!doctype html><meta charset="utf-8">
+<title>U28 four-source desktop traces · retained load and raw measurements</title>
+<style>body{margin:0}iframe.fixture-shell{display:block;width:1400px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script src="conversation-harness.cjs"></script>
+<script src="u28-desktop-fixture.js"></script>
+<script>
+(async () => {
+  'use strict';
+  const {H, must, capture, retained, pause, frames} = U28;
+  const checks = [], traces = [], timings = [], fixtureHashes = [];
+  const nodeIds = new WeakMap();
+  let nodeSerial = 0;
+  const nodeId = node => {
+    if (!node) return null;
+    if (!nodeIds.has(node)) nodeIds.set(node, ++nodeSerial);
+    return nodeIds.get(node);
+  };
+  const progress = () => {
+    document.getElementById('results').textContent = JSON.stringify({running:true,
+      passed:checks.filter(check => check.passed).length,
+      failed:Math.max(1, checks.filter(check => !check.passed).length),
+      checks:[...checks, {name:'U28 P6 fixture trace unfinished', passed:false}],
+      traces, timings, fixtureHashes}, null, 2);
+  };
+  const words = {'host-stored':'host stored', 'host-replay':'host replay', opencode:'OpenCode', history:'History'};
+  const snapshot = actor => {
+    const run = actor.api.conversationSnapshot();
+    return {modelId:run.modelId, viewId:run.viewId, coverage:U28.clone(run.coverage),
+      accounting:U28.clone(run.accounting), follow:U28.clone(run.follow),
+      rowIds:Array.from(run.order, key => actor.u28.model.lookupRow(key).event.uuid),
+      nodeIds:Array.from(run.order, key => nodeId(actor.api.state.rows.get(key)?.node)),
+      flash:Array.from(actor.api.state.rows.values()).filter(row => row.node.classList.contains('reveal-flash'))
+        .map(row => row.seq),
+      focus:{id:actor.editor.d.activeElement?.id, tag:actor.editor.d.activeElement?.tagName},
+      target:U28.clone(capture(actor).editor),
+      counts:{...actor.u28.counts}, scroll:actor.d.getElementById('history-viewport').scrollTop};
+  };
+  const worlds = [];
+  try {
+    const world = await U28.create(), actor = await world.mount('u28-trace');
+    worlds.push(world);
+    for (const source of H.SOURCES) {
+      const fixture = world.primary.datasets.get(source);
+      fixtureHashes.push({source, rows:fixture.events.length, accountedBytes:fixture.accountedBytes,
+        sha256:await H.hashFixture(fixture)});
+      for (const cell of ['early', 'middle', 'tail', 'First']) {
+        const name = 'U28 P6 ' + words[source] + ' ' + cell + ' trace retains the loaded conversation';
+        const evidence = {name, source, cell, steps:[], phase:'open'};
+        traces.push(evidence);
+        progress();
+        const timed = async (action, operation, detail = {}) => {
+          evidence.phase = action;
+          const start = performance.now();
+          const result = await operation();
+          timings.push({source, cell, action, ms:performance.now() - start, ...detail});
+          evidence.steps.push({action, snapshot:snapshot(actor)});
+          progress();
+          return result;
+        };
+        try {
+          await timed('open', () => world.open(actor, source), {metric:'MN1 first useful selected screen',
+            coldModel:true, warmPage:true, bootIncluded:false});
+          await timed('First', () => actor.api.toFirst(), {metric:'MN2 First', warm:true});
+          await timed('Latest', () => actor.api.latest(), {metric:'MN2 Latest', warm:true});
+          pause(actor);
+          const data = world.primary.datasets.get(source), last = data.events.length - 1;
+          const seq = cell === 'early' ? 51 : cell === 'middle' ? 645 : cell === 'tail' ? last - 8 : 0;
+          const event = data.events[seq], beforeShow = capture(actor);
+          await timed('Show', () => actor.w.opcShowTurn(U28.showTurn(actor, seq, {uuid:event.uuid})),
+            {metric:'MN2 Show', destination:seq, warm:true});
+          retained(actor, beforeShow);
+          must(!actor.api.state.follow, 'The cell Show is paused');
+          must(actor.api.conversationSnapshot().coverage.lo === 0 &&
+            actor.api.conversationSnapshot().coverage.hi === last, 'First and Latest have retained the full range');
+          const row = [...actor.api.state.rows.values()].find(value => value.seq === seq);
+          must(row?.node.classList.contains('reveal-flash'), 'The exact cell destination flashed');
+          const editor = U28.clone(capture(actor).editor), focus = actor.editor.d.activeElement;
+          const resizeBefore = capture(actor);
+          await timed('resize', async () => {
+            actor.frame.style.width = '1180px';
+            await frames(actor.w, 3);
+          });
+          retained(actor, resizeBefore);
+          const resized = actor.api.conversationSnapshot().reading;
+          must(!actor.api.state.follow && (resizeBefore.reading ?
+            resized?.rowId === resizeBefore.reading.rowId && resized?.part === resizeBefore.reading.part :
+            actor.d.getElementById('history-viewport').scrollTop === 0),
+          'Resize keeps the paused semantic row and innermost part, or the explicit First endpoint');
+          const before = capture(actor);
+          await timed('Reconnect', () => U28.reconnectHeld(world, actor, 'u28-trace-' + source + '-' + cell, {
+            pending:() => {
+              retained(actor, before, {pending:true, reading:true});
+              must(JSON.stringify(actor.api.conversationSnapshot().reading) === JSON.stringify(before.reading),
+              'The paused cell stays the renewal reading destination');
+            },
+            success:() => {
+              retained(actor, before);
+              must(actor.api.state.follow, 'Successful Reconnect follows newest');
+            }}));
+          await timed('hide/show', async () => {
+            const button = actor.editor.d.querySelector('[data-pane-toggle="conversation"]');
+            button.click(); await frames(actor.w); button.click(); await frames(actor.w);
+          });
+          retained(actor, before);
+          await timed('poll', async () => {
+            actor.api.state.nextPoll = 0;
+            await actor.api.poll();
+            await world.settled(actor);
+          });
+          retained(actor, before);
+          must(actor.api.state.follow, 'Hide/show and poll retain successful Following');
+          must(actor.editor.d.activeElement === focus, 'The trace steals no editor focus');
+          must(JSON.stringify(capture(actor).editor) === JSON.stringify(editor), 'Read-only browsing never retargets Send');
+          evidence.phase = 'collected';
+          checks.push({name, passed:true});
+        } catch (error) {
+          evidence.error = String(error.message || error);
+          checks.push({name, passed:false, error:String(error.message || error), detail:error.detail});
+        } finally {
+          actor.frame.style.width = '1400px';
+          pause(actor);
+        }
+        window.conversationFixtureEvidence = {checks, traces, timings, fixtureHashes};
+      }
+    }
+    {
+      const name = 'U28 P6 full-range restart keeps all 1290 resident rows';
+      try {
+        await world.open(actor, 'host-stored', {full:true});
+        const before = capture(actor), fresh = world.renew('host-stored');
+        world.primary.plan({tab:actor.id, lane:'read', path:'/api/claude/events', status:409,
+          reply:{schemaVersion:1, backend:'claude', status:'stale-epoch', error:'The inert binding restarted'}});
+        await actor.api.page(actor.api.state.delta, 'delta');
+        await world.settled(actor);
+        retained(actor, before);
+        must(actor.api.state.rows.size === 1290 && actor.api.conversationSnapshot().epoch === fresh.epoch,
+          'The full-range restart retains every row in the current epoch');
+        checks.push({name, passed:true});
+      } catch (error) { checks.push({name, passed:false, error:String(error.message || error), detail:error.detail}); }
+    }
+    {
+      const name = 'U28 P6 Dan sequence twice keeps First and the docked Rounds jump';
+      try {
+        await world.open(actor, 'host-stored', {full:true});
+        const rounds = actor.editor.d.querySelector('[data-pane-toggle="rounds"]');
+        if (rounds.getAttribute('aria-pressed') !== 'true') rounds.click();
+        for (let cycle = 0; cycle < 2; cycle++) {
+          await actor.api.toFirst();
+          const zero = actor.api.conversationSnapshot().order.map(key => actor.u28.model.lookupRow(key))
+            .find(row => row.seq === 0);
+          const before = capture(actor), list = actor.d.getElementById('history-rounds-list');
+          await actor.u28.loader.until(() => list.querySelectorAll('[data-round]').length ||
+            list.querySelectorAll('button').length || list.children.length > 0, 'the actual docked rounds');
+          const target = [...list.querySelectorAll('.round-jump')]
+            .find(node => node.getBoundingClientRect().height > 0);
+          must(target, 'The actual docked Rounds pane has a jump control');
+          const scroll = list.scrollTop, focus = actor.editor.d.activeElement;
+          target.click();
+          await world.settled(actor);
+          retained(actor, before);
+          must(zero && actor.u28.model.lookupRow(zero.key), 'Row 0 stays resident through the round jump');
+          must(actor.d.documentElement.classList.contains('rounds-on') && list.scrollTop === scroll,
+            'The docked host stays open and keeps its own scroll');
+          must(actor.editor.d.activeElement === focus, 'The docked jump never takes editor focus');
+        }
+        checks.push({name, passed:true});
+      } catch (error) { checks.push({name, passed:false, error:String(error.message || error), detail:error.detail}); }
+    }
+    // MN1/MN2 are observations at both revisions, never a latency verdict.
+    must(world.errors.length === 0, 'The actual trace pages have no unmodelled route or source error', world.errors);
+    const measurements = {name:'U28 P6 MN1 and MN2 observations carry raw timings and fixture hashes',
+      kind:'observation', timings, fixtureHashes, environment:{userAgent:navigator.userAgent,
+        width:innerWidth, height:innerHeight, engine:'headless desktop Chrome', threshold:null,
+        nativeIPhoneEvidence:false, webKitEvidence:false}};
+    must(timings.length && fixtureHashes.length === 4, 'The timing observation is present, not a fabricated empty receipt');
+    const requests = world.requests.map(request => ({host:request.host, tab:request.tab,
+      path:request.path, query:request.query, method:request.method, status:request.status}));
+    U28.report(checks, {traces, timings, fixtureHashes, measurements, requests});
+  } finally {
+    for (const world of worlds) world.dispose();
+  }
+})().catch(error => U28.report([{name:'U28 P6 actual trace fixture setup', passed:false,
+  error:String(error.stack || error)}], {evidence:window.conversationFixtureEvidence}));
+</script>

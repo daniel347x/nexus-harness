@@ -153,7 +153,7 @@ test('FMPZO7 (a) · a pane-server restart mid-reply while Following: the cut-off
   srv.add(3);await f.tick(2);assert.equal(assertContiguous(f,'live tail').at(-1),282);
 });
 
-test('FMPZO7 · Reconnect stays a deliberate full reload with fresh handles, landing at the newest turn',async()=>{
+test('FMPZO7 · Reconnect renews in place with fresh handles and follows to the newest turn',async()=>{
   const srv=server();srv.add(150);
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
   srv.restart();srv.add(10);

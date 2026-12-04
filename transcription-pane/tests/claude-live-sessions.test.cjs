@@ -1867,7 +1867,7 @@ test('Reconnect: with nothing selected it opens the newest live Manager; with a 
     if(url.startsWith('/api/claude/sessions'))return env({sessions:rows(),status:'complete',hasMore:false});
     if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]);reads.push(q.get('sessionRef'));
       if(!q.get('sessionRef').endsWith('g'+gen))return new Response(JSON.stringify(env({status:'stale',error:'host handle expired; reselect'})),{status:409});
-      return page([event(1)],{sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef')});}
+      return page([{...event(1),seq:0}],{sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef')});}
   },{bindingRead:url=>{
     const q=Object.fromEntries(new URLSearchParams(url.split('?')[1]));
     const row=rows().find(row=>'claude:'+row.executionId===q.sessionKey);
