@@ -589,7 +589,15 @@
       await frames(api); await frames(api);
     };
     const type = async (api, text) => {
-      const box = api.el('draft'); box.focus(); api.w.__vv(411); box.value = text;
+      // Match phone-keyboard-reading's p.focus / IPHONE sequence: a fresh
+      // deliberate draft press, then the measured contraction and bottom pan.
+      // A retained activeElement alone is not a fresh keyboard-opening press.
+      const box = api.el('draft');
+      await tap(api, box);
+      api.w.__vv(411, api.w.innerHeight - 411);
+      await until(() => api.d.body.dataset.thumb === 'on' &&
+        api.w.getComputedStyle(api.el('page')).position === 'fixed', 'the measured keyboard shell');
+      box.value = text;
       box.dispatchEvent(new api.w.Event('input', {bubbles: true}));
       await frames(api);
       const id = api.c.state().shown.main;
