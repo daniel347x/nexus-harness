@@ -45,6 +45,15 @@ def test_rows_cover_the_lock_and_the_t3_additions():
         assert row in S.ROWS
 
 
+def test_the_wall_clock_optimizer_has_its_own_analyst_row():
+    """oc.sh optimizer start stamps ANALYST.wallclock; the retired test analyst's row stays for history."""
+    assert S.ROWS["ANALYST.wallclock"] == "wall-clock optimizer"
+    assert S.ROWS["ANALYST.test_analyst"] == "test analyst"
+    assert S.ROLE_ROWS["wall-clock optimizer"] == "ANALYST.wallclock"
+    assert S.row_refusal("ANALYST.wallclock") == ("ANALYST.wallclock", None)
+    assert S.t3_helper_row("ANALYST.wallclock") == "HELPER.Analysts"
+
+
 def test_the_allocator_agent_has_its_own_row_beside_the_watch():
     """`oc.sh allocator_agent start` launches Allocator-NNN on MGR_TOOL.allocator; --row accepts it."""
     assert S.ROWS["MGR_TOOL.allocator"] == "allocator agent (Allocator-NNN)"
@@ -390,13 +399,13 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert all(S.ROLE_ROWS.get(k) == v for k, v in roles.items())
     assert "oc_relay" in S.LAUNCHERS
     # Frozen at fd254255, including dictionary order and every existing description. Later additive rows (the
-    # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch; the return door's launcher) are left out of the
-    # frozen hash the same way.
-    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork"}
+    # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch; the return door's launcher; the wall-clock
+    # optimizer's ANALYST.wallclock and its role word) are left out of the frozen hash the same way.
+    later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork", "ANALYST.wallclock"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
                  "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
-        "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles},
+        "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles and k != "wall-clock optimizer"},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
         "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in
                             ("oc_relay", "oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")),

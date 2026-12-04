@@ -89,7 +89,7 @@ from opencode_parts import has_parts, message_parts, parts_signature, with_parts
 
 HOST_DB =Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 19          # file-tool cwd, named worktrees and shell exit status
+EXTRACT_VERSION = 20          # file-tool cwd, named worktrees, shell exit status and the widened test runners
 CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
 CACHE_SWEEP_SECONDS = 6 * 3600
 CACHE_TOUCH_SECONDS = 3600           # also spares newly published/in-use entries from a sweep
@@ -2692,11 +2692,68 @@ def helper_wait_kind(cmd: str) -> str:
     return "pure" if all(k in ("wait", "pure") for k in kinds) and "$(" not in cmd and "`" not in cmd else "mixed"
 
 
+EXTRA_RUNNERS = {"run_tests.sh", "run_browser_checks.py", "playwright", "jest", "vitest"}
+# Test-side paths: a test/spec/fixture/receipt directory, a test_* or *_test file, *.test.* / *.spec.*, conftest.
+TEST_PATH_RX = re.compile(r"(?:^|[/\\])(?:tests?|__tests__|specs?|fixtures?|receipts?)(?:[/\\]|$)"
+                          r"|(?:^|[/\\])(?:test_[^/\\]*|conftest)\.py$|_test\.(?:py|go)$"
+                          r"|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|[/\\])run_tests\.(?:py|sh)$", re.I)
+PRODUCT_EXT_RX = re.compile(r"\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|css|html|toml|ya?ml|json)$", re.I)
+SHELL_PATH_TOKEN_RX = re.compile(r"[\w.~/\\-]*[\w-]\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|sql|css|html|toml|ya?ml|json)\b"
+                                 r"|[\w.~/\\-]*(?:tests?|__tests__|fixtures?|receipts?)/[\w.~/\\-]*", re.I)
+SCRATCH_PATH_RX = re.compile(r"^(?:/tmp/|/mnt/c/tmp/|~?/?\.cache/)|/oc-scratch/|/\.local/share/opencode/tool-output/")
+TEST_TITLE_RX = re.compile(r"\b(?:tests?|fixtures?|receipts?|assertions?|checks)\b", re.I)
+MESSAGE_SEND_RX = re.compile(r"oc\.sh\s+(?:steer|ask|handoff)\b|oc_seat\.sh\s+(?:quick|resume|dispatch|fork)\b")
+FIXTURE_PROSE_RX = re.compile(r"\b(?:fixtures?|assertions?)\b", re.I)
+HARNESS_SCRIPT_RX = re.compile(r"(?:^|/)(?:oc|oc_seat|oc_map_refresh|oc_self_resume|claude_host)\.sh$")
+
+
+# @beacon[
+#   id=oc-telemetry@test_side_of,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The wall-clock optimizer's blind spot closed: which side of the code one model step worked on, from the paths its tools touched (file tools' paths, shell path tokens except a steer's, ask's or seat start's (whose prose counts only when it negotiates fixtures or assertions) and the harness launchers, a test runner, a Workflowy capture titled as tests/fixtures/receipts) — test, product, mixed, or None. A proxy from tool inputs, not hidden thought; scratch paths are neutral. Summed per session by phase_measure as test_side.,
+# ]
+def test_side_of(calls: list[dict]) -> str | None:
+    """'test' | 'product' | 'mixed' | None for one step's compact calls (the wall-clock study's proxy, generalized)."""
+    test = product = False
+    for c in calls or []:
+        paths = [c.get("path") or ""] + list(c.get("files") or [])
+        if c.get("cname") and TEST_TITLE_RX.search(c["cname"]):
+            test = True   # an evidence page about tests is test work, though Workflowy carries no path
+        if c.get("tool") in SHELL:
+            cmd = c.get("cmd") or ""
+            test = test or bool(c.get("test_work"))
+            if not MESSAGE_SEND_RX.search(cmd):   # a steer, ask or seat start sends prose; it works on no file
+                paths += SHELL_PATH_TOKEN_RX.findall(cmd)
+            elif FIXTURE_PROSE_RX.search(cmd):   # but negotiating fixtures and assertions is test work
+                test = True
+        for p in paths:
+            if not p or HARNESS_SCRIPT_RX.search(p):   # the harness's launchers are run, not worked on
+                continue
+            if TEST_PATH_RX.search(p):
+                test = True
+            elif PRODUCT_EXT_RX.search(p) and not SCRATCH_PATH_RX.search(p):
+                product = True
+    return "mixed" if test and product else "test" if test else "product" if product else None
+
+
+def test_side_totals(steps: list[dict], measured: list[dict]) -> dict:
+    """Each side's summed step wall time and step count over the selected steps (whole steps, never split)."""
+    out = {f"{k}_{u}": 0 for k in ("test", "mixed", "product") for u in ("ms", "steps")}
+    for step, rec in zip(steps, measured):
+        side = test_side_of(step.get("calls") or [])
+        rec["test_side"] = side
+        if side and rec.get("wall_ms") is not None:
+            out[f"{side}_ms"] += rec["wall_ms"]
+            out[f"{side}_steps"] += 1
+    return out
+
+
 # @beacon[
 #   id=oc-telemetry@test_work_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies executed test-runner argv including nohup/disown launch plumbing using the shared lexer and runner vocabulary, never quoted mentions/heredoc text; tests mixed with productive work stay other tools with a flag.,
+#   comment=Classifies executed test-runner argv including nohup/disown launch plumbing using the shared lexer and runner vocabulary (plus EXTRA_RUNNERS: run_tests.sh, the pane's run_browser_checks.py, playwright/jest/vitest, go/cargo test), never quoted mentions/heredoc text; tests mixed with productive work stay other tools with a flag.,
 # ]
 def test_work_kind(cmd: str) -> str:
     """pure | mixed | empty: the test subset of tool elapsed time, without executing shell or Python.
@@ -2734,6 +2791,12 @@ def test_work_kind(cmd: str) -> str:
             if args:
                 name, args = args[0].rsplit("/", 1)[-1], args[1:]
         runner = name == "pytest" or name == "run_tests.py"
+        # Runners the maintained vocabulary misses: the companion's run_tests.sh, the pane's browser wrapper, the
+        # common JS/Go/Rust runners. Recognised only by the argv that actually runs them, never by a mention.
+        extra = name in EXTRA_RUNNERS or (name in ("bash", "sh", "zsh") and args[:1] != ["-c"]
+                                         and bool(args) and args[0].rsplit("/", 1)[-1] in EXTRA_RUNNERS) \
+            or (name == "npx" and args[:1] and args[0] in ("playwright", "jest", "vitest")) \
+            or (name in ("go", "cargo") and args[:1] == ["test"])
         if PYTHON_RX.fullmatch(name):
             rest = list(args)
             while rest and rest[0].startswith("-") and rest[0] not in ("-m", "-c", "-"):
@@ -2743,6 +2806,7 @@ def test_work_kind(cmd: str) -> str:
             runner = bool(rest and (rest[0].rsplit("/", 1)[-1] == "run_tests.py" or
                 rest[:2] in (["-m", "pytest"], ["-m", "py_compile"]) or
                 rest[0].rsplit("/", 1)[-1] == "build_agent_kit.py" and "--check" in rest[1:]))
+            extra = bool(rest and rest[0].rsplit("/", 1)[-1] in EXTRA_RUNNERS)
         elif name == "node":
             runner = "--test" in args and "-e" not in args and "--eval" not in args
         elif name == "npm":
@@ -2753,7 +2817,7 @@ def test_work_kind(cmd: str) -> str:
         # Reuse the maintained runner vocabulary, but only after validating which argv actually runs it.
         vocabulary = "node --test" if runner and name == "node" else "npm test" if runner and name == "npm" \
             else " ".join([name, *args])
-        if runner and SH_TEST_RX.search(vocabulary):
+        if extra or runner and SH_TEST_RX.search(vocabulary):
             kinds.append("pure")
         elif name in ("tail", "cat", "grep", "rg"):
             rest = list(args)
@@ -3188,7 +3252,7 @@ def phase_window(own: list[dict], since: int | None = None, until: int | None = 
 #   id=oc-telemetry@phase_measure,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=CLI/pane funnel: blocking tools split tests/refresh/other, explicit joins and refresh polls split from separate concurrent job clocks, and incomplete/mixed/unmatched runs stay flagged. Existing model/wall/helper accounting is retained; pure successful seat waits still claim only no-step gaps.,
+#   comment=CLI/pane funnel: blocking tools split tests/refresh/other, explicit joins and refresh polls split from separate concurrent job clocks, and incomplete/mixed/unmatched runs stay flagged. Each step's test_side (test_side_of) is stamped and summed per side as total.test_side. Existing model/wall/helper accounting is retained; pure successful seat waits still claim only no-step gaps.,
 # ]
 def phase_measure(own: list[dict], since: int | None = None, until: int | None = None) -> tuple[list[dict], dict]:
     """One CLI/pane funnel: test/refresh lifetimes split blocking joins from separate concurrent clocks.
@@ -3216,6 +3280,7 @@ def phase_measure(own: list[dict], since: int | None = None, until: int | None =
     work = background_work(own, selected, measured, until)
     total = phase_totals(measured, bg, occupied)
     total.update(work)
+    total["test_side"] = test_side_totals(selected, measured)
     return measured, total
 
 
@@ -3365,6 +3430,8 @@ def phase_sum(rows: list[dict]) -> dict:
             "active_ms": active, "active_shares": {k: v / active if active and k not in ("helpers", "idle") else None
                                                     for k, v in ms.items()},
             "helper_wait_ms": {k: sum(r["helper_wait_ms"][k] for r in rows) for k in ("blocking", "background")},
+            "test_side": {k: sum((r.get("test_side") or {}).get(k, 0) for r in rows)
+                          for k in (f"{s}_{u}" for s in ("test", "mixed", "product") for u in ("ms", "steps"))},
             "overlap_ms": sum(r["overlap_ms"] for r in rows), "steps": sum(r["steps"] for r in rows),
             "completed": sum(r["completed"] for r in rows),
             "counts": {key: sum(r["counts"].get(key, 0) for r in rows)
@@ -3393,11 +3460,12 @@ def phase_program_targets(inv: Inventory, prog: str) -> list[dict]:
 #   id=oc-telemetry@phase_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Role-independent CLI phase_measure totals including helpers: blocking tests/refresh/other, separate concurrent test/refresh clocks, and unchanged model/helper/wall accounting, per session and role. Native window caveats persist; transcript-only clocks remain explicitly unavailable.,
+#   comment=Role-independent CLI phase_measure totals including helpers: blocking tests/refresh/other, separate concurrent test/refresh clocks, test-side model time, and unchanged model/helper/wall accounting, per session and role; calls=True (the wall-clock optimizer's digest) also keeps each selected step's compact tool calls. Native window caveats persist; transcript-only clocks remain explicitly unavailable.,
 # ]
 def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since: int | None = None,
-              until: int | None = None, role: str | None = None) -> dict:
-    """Every role, read-only: OpenCode keeps peek indexes; Claude exposes exact host event pins/generations."""
+              until: int | None = None, role: str | None = None, calls: bool = False) -> dict:
+    """Every role, read-only: OpenCode keeps peek indexes; Claude exposes exact host event pins/generations.
+    ``calls`` (the optimizer's digest) keeps each selected step's compact tool calls as ``step_calls``."""
     sessions, unsupported, problems = [], [], []
     for s in targets:
         try:
@@ -3427,7 +3495,8 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
         measured, summary = phase_measure(own, since, until)
         sessions.append({"sid": s["sid"], "title": s["title"], "role": found_role, "role_source": source or None,
                          **({"backend": "claude", "method": CLAUDE_PHASE_NOTE} if s["backend"] == "claude" else {}),
-                          **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured]})
+                          **summary, "step_details": [{k: v for k, v in r.items() if not k.startswith("_")} for r in measured],
+                          **({"step_calls": [step.get("calls") or [] for step in phase_window(own, since, until)]} if calls else {})})
     starts = [r["start"] for r in sessions if r["start"] is not None]
     ends = [r["end"] for r in sessions if r["end"] is not None]
     return {"sessions": sessions, "total": phase_sum(sessions),
@@ -3480,6 +3549,12 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
                 wall_share = f"{100 * v / total['wall_ms']:.1f}%" if total["wall_ms"] else "—"
                 active_share = f"{100 * v / total['active_ms']:.1f}%" if total["active_ms"] else "—"
                 lines.append(f"{label:<25} {minutes(v, 1):>8} {wall_share:>14} {active_share:>16}")
+    side = total.get("test_side") or {}
+    if side:
+        lines.append(f"Test & fixture work (model steps by the paths their tools touched; a proxy): test-side "
+                     f"{minutes(side['test_ms'], 1)} min in {side['test_steps']} steps · mixed product+test "
+                     f"{minutes(side['mixed_ms'], 1)} min in {side['mixed_steps']} · product only "
+                     f"{minutes(side['product_ms'], 1)} min in {side['product_steps']}")
     lines += [counts(total),
               f"Helpers: blocking {minutes(total['helper_wait_ms']['blocking'], 1)} min · "
               f"background idle {minutes(total['helper_wait_ms']['background'], 1)} min (matched successful shellID wakeups only).",
