@@ -903,9 +903,12 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
         ("conductor.seated", {"key": "-002"}), ("conductor.gone", {"cause": "its session is gone"}),
         ("timer.fired", {"rule": "context_watchdog"}), ("commitment.changed", {"key": "C-0041", "state": "armed"}),
         ("action.done", {"action": "start_seat", "outcome": "done", "to": "[ap:SOCK02]"}))}
+    # pause.changed (U03, [ap:2UPBBM] §5.2) is Program Core's own record of a pause, read by meta changes and later the
+    # Docket; the inbox's log does not show it (oc_inbox_agent.render_journal answers None for it)
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",
-                                                                       "seat.stalled", "seat.waiting"}
+                                                                       "seat.stalled", "seat.waiting", "pause.changed"}
+    assert oc_inbox_agent.render_journal({**base, "event": "pause.changed"}) is None
     assert "running → done" in lines["leg.changed"] and "seated Conductor -002" in lines["conductor.seated"]
 
 
@@ -922,3 +925,368 @@ def test_a_cold_start_indexes_every_session_and_announces_only_the_new():
     f["claude"].put(card(W1, socket="[ap:SOCK01]", created=T0 + 1))
     meta.step(T0 + 5)
     assert [(e.kind, e.session) for e in meta.changes().events] == [("seat.started", W1)]
+
+
+# ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §5, §9 P1)
+
+PAUSED = T0 + 100                     # Dan's press, in whole seconds as the writer records it
+ROOT_EDIT = {"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None}
+
+
+def iso(t: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pause_block(at: float = PAUSED, *, lifted: float | None = None, by: str = "Dan", ref: str = "null",
+                extra: str = "") -> str:
+    """A ``program_pause`` block as oc.sh pause writes it (§5.1): Dan's acts, never a state."""
+    unpause = (f'  unpaused_at: "{iso(lifted)}"\n  unpaused_by: Dan\n  unpaused_via: app:phone\n' if lifted is not None
+               else "  unpaused_at: null\n  unpaused_by: null\n  unpaused_via: null\n")
+    return ("```yaml\nprogram_pause:\n  # Dan's acts only. Whether a pause is in force is Program Core's answer.\n"
+            f'  paused_at: "{iso(at)}"\n  by: {by}\n  via: app:desktop\n  why: "coming back to it after the trial"\n'
+            f"  ref: {ref}\n" + unpause + extra + "```\n")
+
+
+def pause_record(at: float = PAUSED, **kw) -> dict:
+    return rules.pause_record(pause_block(at, **kw))
+
+
+def pauses(meta, since=0) -> list:
+    return [e for e in meta.changes(since).events if e.kind == "pause.changed"]
+
+
+def test_u03_the_pause_record_is_read_as_written_and_a_block_that_cannot_be_read_is_a_problem():
+    """§5.1, §5.2 pause_record: the root's block as written, its eight fields as JSON text (an unquoted time or handle
+    YAML reads as a datetime or a list is kept as the writer spells it, so the index's JSON copy compares equal on a
+    re-read); None with no block; a block that cannot be read is a problem worded to follow "its program_pause block",
+    never a pause read in force or lifted."""
+    import json
+    assert rules.pause_record(QUICK_NOTE) is None and rules.pause_record(None) is None and rules.pause_record("") is None
+    record = rules.pause_record(QUICK_NOTE + pause_block(ref='"[ap:VTBBAP]"'))
+    assert record == {"paused_at": iso(PAUSED), "by": "Dan", "via": "app:desktop",
+                      "why": "coming back to it after the trial", "ref": "[ap:VTBBAP]", "unpaused_at": None,
+                      "unpaused_by": None, "unpaused_via": None}
+    assert json.loads(json.dumps(record)) == record
+    assert rules.pause_record(pause_block(ref="[ap:VTBBAP]"))["ref"] == "[ap:VTBBAP]"       # YAML's list of one
+    assert rules.pause_record(pause_block().replace(f'"{iso(PAUSED)}"', iso(PAUSED))) == pause_record()   # a datetime
+    assert pause_record(lifted=PAUSED + 30)["unpaused_at"] == iso(PAUSED + 30)
+    problems = {
+        "is doubled (2 blocks)": pause_block() + pause_block(),
+        "is not in a fenced yaml block": "program_pause:\n  paused_at: x\n",
+        "does not parse as YAML": "```yaml\nprogram_pause:\n  paused_at: [unclosed\n  by: Dan\n```\n",
+        "is not a mapping of its fields": "```yaml\nprogram_pause: yes\n```\n",
+        "has a key the record does not hold: until": pause_block(extra="  until: tomorrow\n"),
+        "has no paused_at as a UTC time": pause_block().replace(f'  paused_at: "{iso(PAUSED)}"\n', ""),
+        "has no paused_at as a UTC time (": pause_block().replace(iso(PAUSED), iso(PAUSED)[:-1]),   # no zone
+        "says by: Manager: a pause is Dan's word only": pause_block(by="Manager"),
+        "holds half an unpause": pause_block().replace("unpaused_by: null", "unpaused_by: Dan"),
+        "has its unpaused_at before its paused_at": pause_block(lifted=PAUSED - 60),
+    }
+    for words, note in problems.items():
+        got = rules.pause_record(QUICK_NOTE + note)
+        assert set(got) == {"problem"} and got["problem"].startswith(words), (words, got)
+
+
+def test_u03_pause_now_is_the_one_rule_over_dans_record_and_three_record_times():
+    """§5.2 and §6.4, row by row: never paused → None; in force; ended by the unpause the record holds (even in its own
+    second); by a seal, a resume or work only in a later whole second than the pause (the same second, a time before
+    it, or an unknown time leaves it in force); several ends: the earliest (a tie in the order unpause, seal, resume,
+    work); a record that cannot be read → unknown, whatever else is known."""
+    record = pause_record()
+    assert rules.pause_now(None) is None
+    assert rules.pause_now(record) == {"in_force": True, "since": PAUSED, "by": "Dan", "via": "app:desktop",
+                                       "why": "coming back to it after the trial", "ref": None, "ended": None}
+    assert rules.pause_now(pause_record(lifted=PAUSED + 30))["ended"] == {"by": "unpause", "at": PAUSED + 30}
+    lifted_at_once = rules.pause_now(pause_record(lifted=PAUSED))
+    assert lifted_at_once["in_force"] is False and lifted_at_once["ended"]["by"] == "unpause"
+    for key, by in (("sealed_at", "seal"), ("resumed_at", "resume"), ("worked_at", "work")):
+        assert rules.pause_now(record, **{key: PAUSED + 1})["ended"] == {"by": by, "at": PAUSED + 1}, key
+        for still in (PAUSED + 0.9, PAUSED, PAUSED - 3600, None):          # the same second, before it, unknown
+            assert rules.pause_now(record, **{key: still})["in_force"] is True, (key, still)
+    both = rules.pause_now(pause_record(lifted=PAUSED + 50), sealed_at=PAUSED + 20, worked_at=PAUSED + 90)
+    assert both["in_force"] is False and both["ended"] == {"by": "seal", "at": PAUSED + 20}
+    assert rules.pause_now(record, resumed_at=PAUSED + 5, worked_at=PAUSED + 5)["ended"]["by"] == "resume"
+    doubled = rules.pause_record(pause_block() + pause_block())
+    assert rules.pause_now(doubled, sealed_at=PAUSED + 9) == {"unknown": doubled["problem"]}
+
+
+def _status_before_u03(lifecycle_, *, open_work, card=None, quick_state=None):
+    """``rules.program_status`` as the base had it (main ``37313858``), verbatim, for the compatibility grid."""
+    if (lifecycle_ or {}).get("sealed"):
+        return "sealed"
+    if open_work:
+        return "running"
+    verdict = rules.card_verdict(card)
+    if verdict:
+        return verdict
+    if quick_state == "seeded":
+        return "running"
+    return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
+
+
+def test_u03_program_status_reads_paused_in_its_order_and_without_a_pause_exactly_as_before():
+    """§5.2's order: sealed → UNKNOWN for a pause record that cannot be read → paused while in force → running →
+    the card's verdict → quick_state → UNKNOWN. Sealed beats paused; paused beats running, halted and done; an ended
+    pause, or none, gives exactly the answer before U03 on every combination of the other facts."""
+    import itertools
+    in_force = rules.pause_now(pause_record())
+    ended = rules.pause_now(pause_record(), worked_at=PAUSED + 60)
+    unknown = rules.pause_now(rules.pause_record(pause_block() * 2))
+    lifecycles = (None, {"sealed": None}, {"sealed": "completed"}, {"sealed": "stopped"})
+    cards = (None, {"state": "done", "at": T0}, {"state": "halted", "at": T0}, {"state": "running", "at": T0},
+             {"state": "done", "at": T0, "resumed_at": T0 + 1})
+    quick = (None, "seeded", "running", "halted", "done", "sealed", "paused")
+    for life, work, card_, q in itertools.product(lifecycles, (False, True), cards, quick):
+        before = _status_before_u03(life, open_work=work, card=card_, quick_state=q)
+        facts = {"open_work": work, "card": card_, "quick_state": q}
+        assert rules.program_status(life, **facts) == before
+        assert rules.program_status(life, pause=None, **facts) == before
+        assert rules.program_status(life, pause=ended, **facts) == before
+        sealed = bool((life or {}).get("sealed"))
+        assert rules.program_status(life, pause=in_force, **facts) == ("sealed" if sealed else "paused")
+        assert rules.program_status(life, pause=unknown, **facts) == ("sealed" if sealed else "UNKNOWN")
+    assert "paused" not in {_status_before_u03(None, open_work=False, quick_state="paused")}   # quick_state never says
+
+
+def test_u03_a_paused_program_reads_paused_with_its_underlying_status_and_its_problems():
+    """§5.2 on the real Meta (index and fresh read alike): a root with the block reads paused, its pause carrying
+    underlying (a halted card keeps its question in view: underlying halted); the overview's card reads paused; a
+    member busy in a paused program is shown (the yet working problem), never treated either way; a doubled block reads
+    UNKNOWN with the block's problem."""
+    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    f["records"].cards[P] = {"result": {"state": "halted", "at": T0, "text": "May I deploy?"}, "owed": {"items": []}}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}))
+    assert meta.step(T0 + 200)["errors"] == []
+    for view in (meta.program(P), meta.program(P, fresh=True)):
+        assert view.status == "paused" and view.pause["in_force"] is True and view.pause["underlying"] == "halted"
+        assert (view.pause["since"], view.pause["by"], view.pause["via"]) == (PAUSED, "Dan", "app:desktop")
+        assert view.records["pause"] == pause_record() and not [p for p in view.problems if "paus" in p]
+        assert view.activity == "resting"                     # its sessions are still read: activity is not status
+    assert [(c.handle, c.status) for c in meta.overview().programs] == [(P, "paused")]
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}, busy=True,
+                         recency=T0 + 205))
+    assert meta.step(T0 + 210)["errors"] == []
+    view = meta.program(P)
+    assert view.status == "paused" and view.pause["underlying"] == "running" and view.activity == "working"
+    assert f"paused since {iso(PAUSED)}, yet working: {C1}" in view.problems
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block() + pause_block()
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 220)["errors"] == []
+    view = meta.program(P)
+    assert view.status == "UNKNOWN" and set(view.pause) == {"unknown"}
+    assert "its program_pause block is doubled (2 blocks): a root holds one (oc.sh records_check names the fix)" \
+        in view.problems
+
+
+def test_u03_a_root_re_read_records_pause_changed_never_at_first_sight_and_a_dropped_block_stays_named(tmp_path):
+    """§5.2's journal kind on the real Meta: a program first seen with the block records nothing; a root re-read that
+    changes the record records one pause.changed with {now, before} (an unpause, a new pause, a malformed block); a
+    re-read that changes nothing records none; a block dropped without an unpause records now None and the answer names
+    the disappearance (§7) while that pause would still be in force, the program reading unpaused; a block that comes
+    back clears it. The diary and the shape export it without error (the fold tolerates it)."""
+    meta, f, _ = build(note=QUICK_NOTE + pause_block(), library=tmp_path / "library")
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert meta.step(T0 + 200)["errors"] == []
+    assert pauses(meta) == [] and meta.program(P).status == "paused"           # first sight: indexed, not announced
+    start = meta.changes().cursor
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(lifted=PAUSED + 300)
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 405)["errors"] == []
+    said = pauses(meta, start)
+    assert [(e.program, e.facts) for e in said] == [(P, {"now": pause_record(lifted=PAUSED + 300),
+                                                          "before": pause_record()})]
+    view = meta.program(P)
+    assert view.status == "running" and view.pause["ended"] == {"by": "unpause", "at": PAUSED + 300}
+    f["journal"].append(dict(ROOT_EDIT))                                        # a re-read that changes nothing
+    assert meta.step(T0 + 410)["errors"] == [] and len(pauses(meta, start)) == 1
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(T0 + 500)         # paused again
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 505)["errors"] == [] and meta.program(P).status == "paused"
+    f["records"].roots[P]["note"] = QUICK_NOTE                                  # a hand edit dropped the block
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 510)["errors"] == []
+    assert pauses(meta, start)[-1].facts == {"now": None, "before": pause_record(T0 + 500)}
+    dropped = (f"its program_pause block disappeared without an unpause (paused since {iso(T0 + 500)}): the program "
+               "reads unpaused")
+    view = meta.program(P)
+    assert view.pause is None and view.status == "running" and dropped in view.problems
+    f["journal"].append(dict(ROOT_EDIT))                                        # still named on the next re-read
+    assert meta.step(T0 + 515)["errors"] == [] and dropped in meta.program(P).problems
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(T0 + 600)         # a block back: nothing lost to name
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 605)["errors"] == []
+    assert not [p for p in meta.program(P).problems if "disappeared" in p] and meta.program(P).status == "paused"
+    assert [e.facts["now"] is None for e in pauses(meta, start)] == [False, False, True, False]
+    shape = meta.program(P, shape=True).shape
+    assert shape["shape_version"] == 1 and shape["lanes"] == []
+    diary = (tmp_path / "library" / "PROG01" / "events.jsonl").read_text(encoding="utf-8")
+    assert diary.count('"k":"pause.changed"') == 4
+
+
+def test_u03_a_pause_ends_by_a_later_seal_and_stays_ended_after_an_unseal():
+    """§6.4 Seal, on the real Meta: a seal recorded in a later whole second than the pause ends it (sealed beats
+    paused while it stands) and keeps ending it after an Unseal (the reopen line keeps its sealed_at); a seal recorded
+    before the pause, or in its own second, ends nothing."""
+    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert meta.step(T0 + 200)["errors"] == []
+    f["records"].seals[P] = line(at=PAUSED + 10)
+    view = meta.program(P)
+    assert view.status == "sealed" and view.pause["ended"] == {"by": "seal", "at": PAUSED + 10}
+    f["records"].seals[P] = line(at=PAUSED + 10, state="reopened")            # Unseal: the seal still ended it
+    view = meta.program(P)
+    assert view.lifecycle["sealed"] is None and view.status == "running" and view.pause["ended"]["by"] == "seal"
+    for at in (PAUSED - 600, PAUSED + 0.4):                                     # before the pause, or its own second
+        f["records"].seals[P] = line(at=at, state="reopened")
+        assert meta.program(P).status == "paused", at
+
+
+def test_u03_a_resume_ends_a_pause_in_every_card_state_and_an_unread_card_keeps_the_last_resume():
+    """§6.4 Resume, on the real Meta: the 📇 card's resumed_at in a later whole second ends the pause, whether or not
+    the card holds a Result (oc.sh launch --resume stamps it in every card state: records' resumed_at); a card that
+    cannot be read keeps the resume last read (named in why), never a pause read back in force from nothing."""
+    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    f["records"].cards[P] = {"purpose": {"text": "the trial"}, "owed": {"items": []}}       # no Result part
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert meta.step(T0 + 200)["errors"] == [] and meta.program(P).status == "paused"
+    assert meta.program(P).records["card"] is None
+    f["records"].cards[P] = {"purpose": {"text": "the trial"}, "owed": {"items": []}, "resumed_at": PAUSED + 30}
+    f["journal"].append(dict(CARD_EDIT))                     # the card read again (a write under the root, a turn end)
+    assert meta.step(T0 + 300)["errors"] == []
+    view = meta.program(P)
+    assert view.records["resumed_at"] == PAUSED + 30 and view.pause["ended"] == {"by": "resume", "at": PAUSED + 30}
+    assert view.status == "running"
+    f["records"].cards[P] = OSError("the Library is not mounted")
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 310)["errors"] == []
+    view = meta.program(P)
+    assert "its card could not be read (OSError" in view.records["why"][0] and view.records["resumed_at"] == PAUSED + 30
+    assert view.pause["ended"]["by"] == "resume" and view.status == "running"
+
+
+def test_u03_worked_at_reads_record_times_never_the_keepers_clock():
+    """§5.2 worked_at (A1 of [ap:INI0Z6]), on the real Meta: (1) a landed leg indexed from its title whose socket
+    receives an accepted write after the pause (a tag, a move to another parent, a child created under it) is re-read,
+    its started_at and landed_at stamped with the pass's clock, and the pause stays in force; (4) a socket created under
+    the root after the pause ends it by work at its node's created time, while one created in the pause's own second, or
+    one whose created time the record does not give, does not."""
+    children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1, "done"), "created": T0}]
+    meta, f, clock = build(note=QUICK_NOTE + pause_block(), children=children)
+    f["records"].sockets["[ap:SOCK01]"] = {"id": "sock-uuid", "name": children[0]["name"], "note": "## Result\nDone."}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert meta.step(T0 + 200)["errors"] == []
+    assert index.leg(meta.store, "[ap:SOCK01]")["landed_at"] is None and meta.program(P).status == "paused"
+    for n, write in enumerate(({"kind": "tag", "outcome": "accepted", "target": "sock-uuid", "parent": None},
+                               {"kind": "move", "outcome": "accepted", "target": "sock-uuid", "parent": "elsewhere"},
+                               {"kind": "create", "outcome": "accepted", "target": "kid-uuid", "parent": "sock-uuid"})):
+        f["journal"].append(write)
+        assert meta.step(T0 + 300 + n)["errors"] == []
+        leg = index.leg(meta.store, "[ap:SOCK01]")
+        assert leg["landed_at"] is not None and leg["landed_at"] > PAUSED and leg["started_at"] > PAUSED, write
+        view = meta.program(P)
+        assert view.status == "paused" and view.pause["ended"] is None, write          # the pass's clock ends nothing
+    f["records"].roots[P]["children"] = [*children,
+                                         {"id": "s2", "name": socket_name("SOCK02", "build", 2), "created": PAUSED + 0.5},
+                                         {"id": "s3", "name": socket_name("SOCK03", "build", 3)}]   # no created time
+    f["journal"].append({"kind": "create", "outcome": "accepted", "target": "s3", "parent": "root-uuid"})
+    assert meta.step(T0 + 400)["errors"] == []
+    assert index.leg(meta.store, "[ap:SOCK03]")["dispatched_at"] is None               # never the pass's clock
+    assert meta.program(P).status == "paused"
+    f["records"].roots[P]["children"].append({"id": "s4", "name": socket_name("SOCK04", "build", 4),
+                                              "created": PAUSED + 30})
+    f["journal"].append({"kind": "create", "outcome": "accepted", "target": "s4", "parent": "root-uuid"})
+    assert meta.step(T0 + 500)["errors"] == []
+    view = meta.program(P)
+    assert view.pause["ended"] == {"by": "work", "at": PAUSED + 30} and view.status == "running"
+
+
+def test_u03_worked_at_counts_a_program_session_started_never_one_that_only_reads_the_program():
+    """§5.2 worked_at (b), on the real Meta: (3) a boom or a Manager's fork or forklift naming the program (by its
+    launch stamp, or by a title), started after the pause, leaves it in force, though each is a member; (2) a program
+    with no root-level leg whose worker session (the program's own stamp) starts after the pause reads ended by work,
+    at that session's created time; a Conductor launched or a Conductor's fork counts alike."""
+    B1, F2 = "cc-66666666-0000-0000-0000-000000000006", "cc-77777777-0000-0000-0000-000000000007"
+    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}))
+    assert meta.step(T0 + 200)["errors"] == [] and meta.program(P).status == "paused"
+    readers = [
+        {"id": "ses_boom", "title": f"Boom answer · {P} what is it doing",
+         "time": {"created": (PAUSED + 60) * 1000, "updated": (PAUSED + 60) * 1000},
+         "metadata": {"program": P, "kind": "seat", "quick": True,
+                      "stamp": {"row": "MGR_TOOL.boom", "launcher": "oc_view.answer"}}},
+        {"id": "ses_mfork", "title": "⚡ quick fork worker · a look at the trial",
+         "time": {"created": (PAUSED + 70) * 1000, "updated": (PAUSED + 70) * 1000},
+         "metadata": {"program": P, "kind": "fork", "quick": True, "fork_source": "manager",
+                      "forked_from": "ses_manager00000000000001", "manager_session": "359"}}]
+    for s in readers:
+        f["opencode"].write(s)
+    f["claude"].put(card(B1, program=None, title=f"{P} ▸ boom · what now", created=PAUSED + 80,
+                         labels={"kind": "seat"}))                                      # names it by its title only
+    f["claude"].put(card(F2, program=P, title="🚜 forklift · seeding", created=PAUSED + 90,
+                         labels={"kind": "fork", "row": "FORKLIFT.seed_launch"}))
+    assert meta.step(T0 + 300)["errors"] == []
+    view = meta.program(P)
+    assert {"ses_boom", "ses_mfork", B1, F2} <= set(view.members)                    # each names the program
+    assert view.status == "paused" and view.pause["ended"] is None
+    assert rules.worked_at([], [index.session(meta.store, s) for s in ("ses_boom", "ses_mfork", B1, F2)], P) is None
+    f["claude"].put(card(W1, created=PAUSED + 120, labels={"kind": "seat", "row": "IMPL.primary"}))
+    assert meta.step(T0 + 400)["errors"] == []
+    view = meta.program(P)
+    assert view.pause["ended"] == {"by": "work", "at": PAUSED + 120} and view.status == "running"
+    worker = index.session(meta.store, W1)
+    for kind, row in (("conductor", "CONDUCTOR"), ("fork", "CONDUCTOR.fork"), ("helper", "HELPER.seat")):
+        assert rules.program_work({**worker, "kind": kind, "role": row,
+                                   "facts": {**worker["facts"], "metadata": {**worker["facts"]["metadata"],
+                                                                             "kind": kind}}}, P), kind
+    assert not rules.program_work(worker, "[ap:OTHER1]") and not rules.program_work({**worker, "place": "INBOX"}, P)
+
+
+def test_u03_the_fold_tolerates_pause_changed_without_changing_the_shape():
+    """§5.2: fold.step accepts pause.changed and leaves the shape exactly as it was (its time included); a journal
+    event or a diary line of the kind gives no fact, so the folded shape is the shape without it (MA draws paused
+    intervals later, §4)."""
+    import copy
+    from engine.meta import fold
+    shape = fold.empty()
+    fold.step(shape, {"t": T0, "k": "program.opened", "program": P, "name": "Demo", "kind": "quick"})
+    before = copy.deepcopy(shape)
+    assert fold.step(shape, {"t": T0 + 50, "k": "pause.changed", "now": None, "before": {}}) is shape
+    assert shape == before
+    events = [{"id": 1, "kind": "leg.changed", "at": T0 + 1, "program": P, "subject": "[ap:SOCK01]",
+               "status": "dispatched", "line": "build", "leg": 1},
+              {"id": 2, "kind": "seat.started", "at": T0 + 2, "program": P, "session": W1, "subject": "SOCK01"}]
+    paused = {"id": 3, "kind": "pause.changed", "at": T0 + 3, "program": P, "now": pause_record(), "before": None}
+    assert fold.facts_of(paused) == [] and fold.facts_of({"t": T0 + 3, "k": "pause.changed"}) == []
+    assert fold.fold([*events, paused], as_of=T0 + 9) == fold.fold(events, as_of=T0 + 9)
+
+
+def test_u03_oc_meta_program_prints_the_paused_line(monkeypatch, capsys):
+    """DoD 5: oc.sh meta program prints one ⏸ paused line for a paused program (Program Core's answer: since, by, via,
+    underlying, why) and, once the pause has ended, what ended it; --json carries the pause."""
+    import json
+    import oc_meta
+    meta, f, _ = build(note=QUICK_NOTE + pause_block(ref='"[ap:VTBBAP]"'))
+    f["records"].cards[P] = {"result": {"state": "halted", "at": T0, "text": "May I deploy?"}, "owed": {"items": []}}
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert meta.step(T0 + 200)["errors"] == []
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: meta)
+    assert oc_meta.main(["program", P]) in (0, 3)
+    out = capsys.readouterr().out
+    assert out.startswith(f"Program {P} · ") and " · quick · paused" in out.splitlines()[0]
+    assert (f"  ⏸ paused since {oc_meta._at(PAUSED)} by Dan (via app:desktop) · underlying halted · why: coming back "
+            "to it after the trial · ref [ap:VTBBAP]") in out
+    assert oc_meta.main(["program", P, "--json"]) in (0, 3)
+    said = json.loads(capsys.readouterr().out)
+    assert said["status"] == "paused" and said["pause"]["underlying"] == "halted" and said["pause"]["since"] == PAUSED
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(lifted=PAUSED + 60)
+    f["journal"].append(dict(ROOT_EDIT))
+    assert meta.step(T0 + 300)["errors"] == []
+    assert oc_meta.main(["program", P]) in (0, 3)
+    out = capsys.readouterr().out
+    assert f"  Pause: ended by unpause {oc_meta._at(PAUSED + 60)} (paused since {oc_meta._at(PAUSED)} by Dan (via " \
+           "app:desktop))" in out and "⏸" not in out
+    calm, g, _ = build()                                         # never paused: no pause line, no pause in the answer
+    g["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
+    assert calm.step(T0 + 200)["errors"] == []
+    assert calm.program(P).pause is None and "paus" not in oc_meta.show_program(calm.program(P)).lower()

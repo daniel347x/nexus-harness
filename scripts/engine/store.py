@@ -77,8 +77,10 @@ ENGINE_SCHEMA: tuple = (
 )
 # The journal's closed list of event kinds (P7; unit 2's spec [ap:VXED27] §7): one writer and one meaning per kind.
 # An unknown kind is refused, and so is a kind recorded by a module that is not its writer (the guard §9).
-# Meta's observations: what a feed showed it.
-META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone")
+# Meta's observations: what a feed showed it. pause.changed (U03, [ap:2UPBBM] §5.2): a root re-read found its pause
+# record changed ({now, before}), never at a program's first sight.
+META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
+                     "pause.changed")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
 # an action's outcome.

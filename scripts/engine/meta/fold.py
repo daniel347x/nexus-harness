@@ -9,7 +9,9 @@ leg.landed · support.started · support.ended``. A journal event (spec §7) is 
 ``leg.changed`` into a leg's dispatch, start or landing; ``seat.started`` into a leg's session when its socket is a
 leg (its stamped ``line``, when the start stamped one, moves the leg to that line's lane: §4, the stamp before the
 socket's title), else a support session; ``seat.ended`` (gone or done) into a support session's end;
-``conductor.seated`` as it is. Every other kind shapes nothing.
+``conductor.seated`` as it is. Every other kind shapes nothing: ``pause.changed`` (U03, [ap:2UPBBM] §5.2) is named in
+``UNSHAPED``, a kind the shape does not draw yet (MA's shape view takes paused intervals up later), so ``facts_of``
+gives it no fact and ``step`` handed one leaves the shape as it was.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ SHAPE_VERSION = 1
 FACTS = ("program.opened", "program.promoted", "decision.recorded", "conductor.seated", "leg.dispatched",
          "leg.started", "leg.landed", "support.started", "support.ended")
 LANDED = ("done", "continues", "partial", "failed", "superseded")
+UNSHAPED = ("pause.changed",)    # journal kinds the shape tolerates and does not draw (U03 §4: paused intervals: MA)
 
 
 def empty() -> dict:
@@ -34,6 +37,8 @@ def facts_of(event: dict) -> list[dict]:
             return [dict(event)]
     else:                                              # a journal event as the store reads it back
         k, t = event.get("kind"), event.get("at")
+    if k in UNSHAPED:                                  # tolerated, not drawn (a pause: U03)
+        return []
     if k == "conductor.seated":
         return [{"t": t, "k": k, "n": event.get("number"), "sid": event.get("session"), "model": event.get("model")}]
     if k == "leg.changed":
@@ -80,8 +85,11 @@ def fold(events, *, as_of: float | None = None, unplaced=None) -> dict:
 
 
 def step(shape: dict, f: dict) -> dict:
-    """One fact folded into the shape (the reducer: deterministic, no I/O; it updates and returns ``shape``)."""
+    """One fact folded into the shape (the reducer: deterministic, no I/O; it updates and returns ``shape``). A kind
+    in ``UNSHAPED`` (``pause.changed``) is accepted and leaves the shape exactly as it was, its time included."""
     k, t = f["k"], f.get("t")
+    if k in UNSHAPED:
+        return shape
     lanes = shape.setdefault("_lanes", {})
     legs = shape.setdefault("_legs", {})
     if k == "program.opened":

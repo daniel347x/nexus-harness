@@ -13,6 +13,17 @@ Unit 2's Meta (spec [ap:VXED27] §9) adds four more, each planted and shown to b
 5. Meta writing Workflowy (a write verb called, or a writer named, from ``engine/meta/``);
 6. Meta writing anything but ``meta_*`` tables and Meta's journal kinds (refused at run time, and the code scan of 1);
 7. a file outside ``engine/meta/`` naming a ``meta_*`` table (the index is read only through the five questions).
+
+U03, a program's paused state (spec [ap:2UPBBM] §9 P1, §11 DoD 21–22), adds four, each planted and shown to bite:
+
+8. the pause record's words (``program_pause``, ``paused_at``) in any Python or JavaScript but ``engine/meta/rules.py``,
+   ``oc_pause.py``, ``oc_records_check.py`` and tests: one reader, one writer, one checker;
+9. ``pause.changed`` recorded by any module but Meta (refused at run time, and no ``event(…, "pause.changed")`` call
+   outside ``engine/meta/``);
+10. ``rules.pause_now`` reading a clock (its own source, and every module function it calls);
+11. a call of ``program_cards.group`` outside tests without ``pause=``: staged, since P3 gives ``group`` its ``pause``
+    keyword and its callers pass it; until then the repository's half is an expected failure (strict), and from then
+    it must pass.
 """
 from __future__ import annotations
 
@@ -365,3 +376,191 @@ def test_r1_the_door_never_imports_the_switchboard_or_meta(planted, line):
     door.write_text(door.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")   # the planted violation
     assert door_imports_switchboard_or_meta(engine) and door_imports_switchboard_or_meta(engine)[0].startswith(
         "door.py:")
+
+
+# ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §9 P1)
+
+PAUSE_WORDS = ("program_pause", "paused_at")
+PAUSE_HOMES = ("scripts/engine/meta/rules.py", "scripts/oc_pause.py", "scripts/oc_records_check.py")   # §6.11
+
+
+def _is_test(rel: str) -> bool:
+    """DoD 21's filter (``grep -v "/test_\\|tests/"``): a test file or anything under a tests folder."""
+    return "/test_" in f"/{rel}" or "tests/" in rel
+
+
+def pause_words_outside(repo: Path) -> list[str]:
+    """Python or JavaScript under ``scripts/`` and ``transcription-pane/`` (tests aside) naming the pause record's words
+    anywhere but its one reader, its one writer and its one checker (DoD 21, as a guard)."""
+    found = []
+    for top in ("scripts", "transcription-pane"):
+        for folder, dirs, files in os.walk(repo / top):
+            dirs[:] = [d for d in dirs if d not in PRUNE and not d.startswith(".venv")]
+            for name in files:
+                if not name.endswith((".py", ".js")):
+                    continue
+                path = Path(folder) / name
+                rel = path.relative_to(repo).as_posix()
+                if _is_test(rel) or rel in PAUSE_HOMES:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                words = [w for w in PAUSE_WORDS if w in text]
+                if words:
+                    found.append(f"{rel} names {', '.join(words)}")
+    return sorted(found)
+
+
+def test_u03_the_pause_records_words_live_only_in_its_reader_writer_and_checker(planted):
+    scripts = planted / "scripts"
+    assert pause_words_outside(planted) == []              # the engine's copy: rules.py is the reader's home
+    (scripts / "oc_planted.py").write_text("def paused(note):\n    return 'paused_at' in note\n", encoding="utf-8")
+    (planted / "transcription-pane" / "static").mkdir(parents=True)
+    (planted / "transcription-pane" / "static" / "planted.js").write_text(
+        "const paused = note => note.includes('program_pause:');\n", encoding="utf-8")
+    (scripts / "test_planted.py").write_text("NOTE = 'program_pause:\\n  paused_at: x'\n", encoding="utf-8")
+    (scripts / "oc_pause.py").write_text("BLOCK = 'program_pause'\n", encoding="utf-8")   # the writer's home
+    assert pause_words_outside(planted) == ["scripts/oc_planted.py names paused_at",
+                                            "transcription-pane/static/planted.js names program_pause"]
+    assert pause_words_outside(REPO) == []                  # the repository as it is
+
+
+def pause_changed_writers(root: Path, engine: Path) -> list[str]:
+    """Python outside ``engine/meta/`` (tests aside) calling ``….event(…)`` with the kind ``pause.changed``."""
+    found = []
+    for path in python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if (engine / "meta") in path.parents or _is_test(rel):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "event"
+                    and any(isinstance(a, ast.Constant) and a.value == "pause.changed"
+                            for a in [*node.args, *(k.value for k in node.keywords)])):
+                found.append(f"{rel}:{node.lineno} records pause.changed")
+    return sorted(found)
+
+
+def test_u03_pause_changed_is_recorded_by_meta_alone(planted):
+    store = Store.memory()
+    with pytest.raises(WriteRefused, match="pause.changed is recorded by meta, never by sb"):
+        store.event("sb", "pause.changed", program="[ap:PROG01]")
+    with pytest.raises(WriteRefused, match="pause.changed is recorded by meta, never by seats"):
+        with store.write("seats") as tx:
+            tx.event("pause.changed", program="[ap:PROG01]")
+    assert store.event("meta", "pause.changed", program="[ap:PROG01]", now=None, before={"by": "Dan"}) > 0
+    scripts, engine = planted / "scripts", planted / "scripts" / "engine"
+    assert pause_changed_writers(planted, engine) == []
+    (engine / "switchboard" / "planted.py").write_text(
+        "def note(tx):\n    tx.event('pause.changed', program='[ap:PROG01]')\n", encoding="utf-8")
+    (scripts / "oc_planted.py").write_text("def note(store):\n    store.event('sb', 'pause.changed')\n", encoding="utf-8")
+    assert pause_changed_writers(planted, engine) == ["scripts/engine/switchboard/planted.py:2 records pause.changed",
+                                                      "scripts/oc_planted.py:2 records pause.changed"]
+    assert pause_changed_writers(REPO, ENGINE) == []        # the repository as it is
+
+
+CLOCK_WORDS = ("time.", "datetime.now", "clock")           # §9's check on pause_now's own source (inspect.getsource)
+CLOCK_ATTRS = {"now", "utcnow", "today", "monotonic", "perf_counter", "time_ns", "process_time", "monotonic_ns"}
+
+
+def function_source(path: Path, name: str) -> str:
+    text = path.read_text(encoding="utf-8")
+    node = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == name)
+    return ast.get_source_segment(text, node)
+
+
+def clock_reads(path: Path, name: str) -> list[str]:
+    """The clock reads of a module function and of every module function it calls, transitively: the ``time``
+    module, ``….now()``/``utcnow``/``today``/``monotonic`` and the like, or any name or attribute naming a clock."""
+    functions = {n.name: n for n in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef)}
+    found, todo, seen = [], [name], set()
+    while todo:
+        fn = todo.pop()
+        if fn in seen or fn not in functions:
+            continue
+        seen.add(fn)
+        for node in ast.walk(functions[fn]):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions:
+                todo.append(node.func.id)
+            if isinstance(node, ast.Attribute) and ((isinstance(node.value, ast.Name) and node.value.id == "time")
+                                                    or node.attr in CLOCK_ATTRS or "clock" in node.attr.lower()):
+                found.append(f"{fn}:{node.lineno} reads {ast.unparse(node)}")
+            elif isinstance(node, ast.Name) and "clock" in node.id.lower():
+                found.append(f"{fn}:{node.lineno} names {node.id}")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)) and any(a.name == "time" for a in node.names):
+                found.append(f"{fn}:{node.lineno} imports time")
+    return sorted(set(found))
+
+
+def test_u03_pause_now_reads_no_clock(planted):
+    import inspect
+    from engine.meta import rules
+    assert [w for w in CLOCK_WORDS if w in inspect.getsource(rules.pause_now)] == []
+    real = ENGINE / "meta" / "rules.py"
+    assert clock_reads(real, "pause_now") == []             # the repository as it is: nor any function it calls
+    copy = planted / "scripts" / "engine" / "meta" / "rules.py"
+    text = copy.read_text(encoding="utf-8")
+    assert "    if record is None:\n        return None\n" in text and "def _utc_seconds(value) -> float | None:\n" in text
+    copy.write_text(text.replace("    if record is None:\n        return None\n",
+                                 "    if record is None:\n        return time.time()\n", 1), encoding="utf-8")
+    assert [w for w in CLOCK_WORDS if w in function_source(copy, "pause_now")] == ["time."]
+    assert [v.split(":")[0] for v in clock_reads(copy, "pause_now")] == ["pause_now"]
+    copy.write_text(text.replace("def _utc_seconds(value) -> float | None:\n",          # a callee that reads the clock
+                                 "def _utc_seconds(value) -> float | None:\n    value = value or datetime.now()\n", 1),
+                    encoding="utf-8")
+    assert [w for w in CLOCK_WORDS if w in function_source(copy, "pause_now")] == []   # its own source looks clean …
+    assert [v.split(":")[0] for v in clock_reads(copy, "pause_now")] == ["_utc_seconds"]   # … its callee does not
+
+
+def group_calls_without_pause(repo: Path) -> list[str]:
+    """Calls of ``program_cards.group`` outside tests (``scripts/``, ``transcription-pane/``) that pass no ``pause=``:
+    a name imported from program_cards (``from program_cards import group [as g]``) called, or
+    ``program_cards.group(…)`` through the module."""
+    found = []
+    for top in ("scripts", "transcription-pane"):
+        for path in python_files(repo / top):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or rel == "scripts/program_cards.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            names, modules = set(), set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "program_cards":
+                    names |= {a.asname or a.name for a in node.names if a.name == "group"}
+                elif isinstance(node, ast.Import):
+                    modules |= {a.asname or a.name for a in node.names if a.name == "program_cards"}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                f = node.func
+                if ((isinstance(f, ast.Name) and f.id in names) or (isinstance(f, ast.Attribute) and f.attr == "group"
+                                                                    and isinstance(f.value, ast.Name)
+                                                                    and f.value.id in modules)):
+                    if not any(k.arg == "pause" for k in node.keywords):
+                        found.append(f"{rel}:{node.lineno}")
+    return sorted(found)
+
+
+def _group_takes_pause() -> bool:
+    import inspect
+    import program_cards
+    return "pause" in inspect.signature(program_cards.group).parameters
+
+
+def test_u03_a_card_rule_call_without_pause_is_found(planted):
+    scripts = planted / "scripts"
+    assert group_calls_without_pause(planted) == []
+    (scripts / "oc_planted.py").write_text(
+        "from program_cards import group\nimport program_cards as cards\n\n\ndef rows(card, life, pause):\n"
+        "    a = group(card, live=None, quiet_since=None, sealed=life, mark=None)\n"
+        "    b = group(card, live=None, quiet_since=None, sealed=life, mark=None, pause=pause)\n"
+        "    c = cards.group(card, live=None, quiet_since=None, sealed=life, mark=None)\n"
+        "    return a, b, c, life.group(1)\n", encoding="utf-8")
+    (scripts / "test_planted.py").write_text("from program_cards import group\ngroup(None, live=None, quiet_since=None,"
+                                             " sealed=None, mark=None)\n", encoding="utf-8")
+    assert group_calls_without_pause(planted) == ["scripts/oc_planted.py:6", "scripts/oc_planted.py:8"]
+
+
+@pytest.mark.xfail(not _group_takes_pause(), strict=True,
+                   reason="staged (U03 P1 → P3): program_cards.group gains its pause keyword, and every caller passes "
+                          "it, in P3; this guard must pass from then on")
+def test_u03_every_card_rule_call_outside_tests_passes_pause():
+    assert group_calls_without_pause(REPO) == []
