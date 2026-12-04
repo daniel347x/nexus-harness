@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc.sh html: the one door of an HTML report. A report is one Anchor Point with one folder and one address.
 
-    oc.sh html open --about "[ap:X]" --name-file N --trigger stop|wave|discretion|request
+    oc.sh html open --about "[ap:X]" --name-file N --trigger stop|wave|discretion|request|desk
                     [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                     [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
     oc.sh html land "[ap:‹ID›]" [--name-file N] [--human "[ap:…]" …] [--also "[ap:…]" …]
@@ -14,11 +14,13 @@ open finds the home (the program X sits in: live, sealed, archived or none), min
 brief and the writer's briefing into it, makes its folder in nexus-data (Exporter.folder_for), puts its line on the
 card as being written, and prints the writer's start command and the land command. --reuse takes an existing report
 up again (a dead writer's, or one to update) and mints nothing. The brief is what only the taker holds: at a stop or
-a wave's end it may be left out, and one standing line takes its place; at discretion and on request it is required.
+a wave's end it may be left out, and one standing line takes its place; at discretion, on request and for desk it is
+required.
 Between the head and the brief, open lists Dan's recorded words (his follow-ups, rulings and steers) since the
 program's last report landed, dated, with handles, the writer's first read (gather_words; leg 6, DECISION [ap:F7LAUA]).
 
-land checks index.html, commits the folder (Exporter.commit_artifact, under the export's lock), marks the page landed,
+land checks index.html, copies its marked lead to lead.json (missing or empty: warn; desk: refuse), commits the folder
+(Exporter.commit_artifact, under the export's lock), marks the page landed,
 puts the landed line on the card(s) and on each For-the-human page that can still be written (looked at first, never
 tried), checks the address answers, and prints the report's line first. Run again, it repeats nothing already done.
 
@@ -31,6 +33,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -47,7 +51,7 @@ from program_cards import ProgramCards
 
 HERE = Path(__file__).resolve().parent
 NAME_CHARS = 60
-TRIGGERS = ('stop', 'wave', 'discretion', 'request')
+TRIGGERS = ('stop', 'wave', 'discretion', 'request', 'desk')
 TAG = 'prog-html'
 TITLE = '🖼️ HTML report · '
 WRITER_AGENT = 'quick-opus55-xhigh'   # the default writer of a report page; CAST [ap:DDXU5A] owns this choice
@@ -475,7 +479,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion or on request, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time) -> list[str]:
@@ -487,7 +491,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
         raise Refused(f'--trigger is one of {", ".join(TRIGGERS)}')
     if not (brief or '').strip() and trigger not in ('stop', 'wave'):
         raise Refused('the brief is empty: a report at your discretion names its DECISION, and one on request carries '
-                      'his words')
+                      'his words; a Desk report carries its card')
     home = await find_home(wf, about)
     if home['state'] != 'live' and not under:
         raise Refused(f'no report page can sit under its home: {home["why"]}. Add --under "[ap:‹a page that takes a '
@@ -595,6 +599,227 @@ def check_page(folder: Path, ident: str) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+# ----------------------------------------------------------------------------- the report's marked lead
+
+class _LeadParser(HTMLParser):
+    """Retain the first exact id="lead", tolerating unmatched and unclosed tags."""
+
+    VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = None
+        self.stack = []
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        node = (tag, dict(attrs), [])
+        if self.root is None:
+            if node[1].get('id') != 'lead':
+                return
+            self.root = node
+            if tag not in self.VOID:
+                self.stack = [node]
+                self.depth = 1
+        elif self.depth:
+            self.stack[-1][2].append(node)
+            if tag not in self.VOID:
+                self.stack.append(node)
+                if tag == self.root[0]:
+                    self.depth += 1
+
+    def handle_endtag(self, tag):
+        if not self.depth:
+            return
+        if tag == self.root[0]:
+            self.depth -= 1
+            if not self.depth:
+                self.stack = []
+                return
+        # Formatting follows the nearest open match; the lead's own boundary is
+        # counted separately, by its tag name only, even in malformed nesting.
+        for at in range(len(self.stack) - 1, 0, -1):
+            if self.stack[at][0] == tag:
+                del self.stack[at:]
+                break
+
+    def handle_data(self, data):
+        if self.depth:
+            self.stack[-1][2].append(data)
+
+
+_LEAD_DROP = {'script', 'style', 'svg', 'img', 'figure'}
+_LEAD_BLOCKS = {'p', 'div', 'section', 'article', 'header', 'footer', 'aside', 'main', 'nav', 'details', 'summary',
+                'table', 'tr', 'dl', 'dt', 'dd', 'figcaption', 'hr', 'li'}
+
+
+def _lead_dropped(node) -> bool:
+    return node[0] in _LEAD_DROP or 'mermaid' in (node[1].get('class') or '').split()
+
+
+def _lead_usable(nodes) -> bool:
+    return any(bool(node.strip()) if isinstance(node, str) else
+               not _lead_dropped(node) and _lead_usable(node[2]) for node in nodes)
+
+
+def _lead_plain(nodes) -> str:
+    """Text for inline code or an ordinary pre paragraph, without diagram contents."""
+    parts = []
+    for node in nodes:
+        if isinstance(node, str):
+            parts.append(node)
+        elif not _lead_dropped(node):
+            text = _lead_plain(node[2])
+            parts.append(f' {text} ' if node[0] in _LEAD_BLOCKS | {'br', 'pre', 'ul', 'ol', 'td', 'th'} else text)
+    return ''.join(parts)
+
+
+def _lead_escape(text: str) -> str:
+    return re.sub(r'([\\*_`\[\]<])', r'\\\1', re.sub(r'\s+', ' ', text))
+
+
+def _lead_join(parts) -> str:
+    """Collapse prose whitespace at tag seams without inserting absent spaces."""
+    out = ''
+    for part in parts:
+        if out.endswith('\n'):
+            part = part.lstrip(' ')
+        if part.startswith('\n'):
+            out = out.rstrip(' ')
+        if out.endswith(' ') and part.startswith(' '):
+            part = part.lstrip(' ')
+        out += part
+    return out
+
+
+def _lead_wrap(text: str, before: str, after: str) -> str:
+    # Whitespace belongs outside emphasis/link delimiters so Markdown renders it.
+    body = text.strip()
+    if not body:
+        return text
+    left = text[:len(text) - len(text.lstrip())]
+    right = text[len(text.rstrip()):]
+    return left + before + body + after + right
+
+
+def _lead_list(node, in_link: bool) -> str:
+    tag, attrs, children = node
+    start = (attrs.get('start') or '').strip()
+    number = int(start) if re.fullmatch(r'[+-]?\d+', start) else 1
+    parts = []
+    for child in children:
+        if not isinstance(child, str) and child[0] == 'li' and not _lead_dropped(child):
+            marker = f'{number}.' if tag == 'ol' else '-'
+            parts.append(_lead_render(child[2], in_link=in_link, marker=marker))
+            number += 1
+        else:
+            content = _lead_render([child], in_link=in_link)
+            if content:
+                parts.append(content)
+    return '\n'.join(parts)
+
+
+def _lead_render(nodes, *, in_link=False, inline=False, marker=None) -> str:
+    """Render blocks once, keeping inline edge spaces and a list item's child-list indentation."""
+    blocks, buf = [], []
+
+    def flush():
+        text = _lead_join(buf)
+        buf.clear()
+        if not inline:
+            text = re.sub(r'(?m)^( *)([#>+-]|\d+\.)',
+                          lambda m: m[1] + (m[2][:-1] + r'\.' if m[2].endswith('.') else '\\' + m[2]), text)
+        if text.strip():
+            blocks.append((text, False))
+        elif inline and text:
+            blocks.append((text, False))
+
+    def walk(items):
+        for node in items:
+            if isinstance(node, str):
+                buf.append(_lead_escape(node))
+                continue
+            tag, attrs, children = node
+            if _lead_dropped(node):
+                continue
+            if tag == 'br':
+                buf.append('\n')
+            elif tag in ('td', 'th'):
+                buf.append(' ')
+                walk(children)
+                buf.append(' ')
+            elif tag == 'code':
+                text = ' '.join(_lead_plain(children).split())
+                if text:
+                    fence = '`' * (1 + max((len(m[0]) for m in re.finditer(r'`+', text)), default=0))
+                    pad = ' ' if text.startswith('`') or text.endswith('`') else ''
+                    buf.append(f'{fence}{pad}{text}{pad}{fence}')
+            elif tag in ('strong', 'b', 'em', 'i', 'a'):
+                text = _lead_render(children, in_link=in_link or tag == 'a', inline=True)
+                if tag in ('strong', 'b', 'em', 'i'):
+                    mark = '**' if tag in ('strong', 'b') else '*'
+                    buf.append(_lead_wrap(text, mark, mark) if text.strip() else text)
+                else:
+                    url = (attrs.get('href') or '').strip()
+                    if not in_link and re.match(r'^(?:https?|mailto):', url, re.I):
+                        dest = f'<{url}>' if any(c in url for c in ' ()') else url
+                        buf.append(_lead_wrap(text if text.strip() else _lead_escape(url), '[', f']({dest})'))
+                    else:
+                        buf.append(text)
+            elif tag in ('ul', 'ol', 'blockquote', 'pre') or re.fullmatch(r'h[1-6]', tag):
+                flush()
+                if tag in ('ul', 'ol'):
+                    text = _lead_list(node, in_link)
+                elif tag == 'pre':
+                    text = _lead_render([_lead_plain(children)], in_link=in_link)
+                else:
+                    text = _lead_render(children, in_link=in_link)
+                    if text:
+                        text = ('\n'.join('> ' + line for line in text.split('\n')) if tag == 'blockquote'
+                                else '#### ' + text)
+                if text:
+                    blocks.append((text, tag in ('ul', 'ol')))
+            elif tag in _LEAD_BLOCKS:
+                flush()
+                walk(children)
+                flush()
+            else:
+                walk(children)
+
+    walk(nodes)
+    flush()
+    if marker is not None:
+        out = marker
+        for i, (text, is_list) in enumerate(blocks):
+            lines = [line for line in text.strip(' \n').splitlines() if line.strip()]
+            if i == 0 and not is_list and lines:
+                out += ' ' + lines.pop(0)
+            out += ''.join(f'\n    {line}' for line in lines)
+        return out
+    texts = [text for text, _ in blocks]
+    if inline:
+        if len(texts) < 2:
+            return ''.join(texts)
+        return '\n\n'.join([texts[0].rstrip(), *(text.strip() for text in texts[1:-1]), texts[-1].lstrip()])
+    return '\n\n'.join(text.strip(' \n') for text in texts if text.strip())
+
+
+# @beacon[
+#   id=oc-html@lead_markdown,
+#   slice_labels=opc-html-report,
+#   kind=ast,
+#   comment=Lift the first exact id="lead" into readable Markdown with lists and inline formatting; tolerate broken markup, omit diagrams and scripts, and distinguish no element (None) from no retained text ("").,
+# ]
+def lead_markdown(html: str) -> str | None:
+    """The first marked lead: None when absent, "" when empty, otherwise Markdown."""
+    parser = _LeadParser()
+    parser.feed(html)
+    parser.close()
+    if parser.root is None:
+        return None
+    return _lead_render([parser.root]) if _lead_usable([parser.root]) else ''
+
+
 # ----------------------------------------------------------------------------- the For-the-human line
 
 async def link_human(wf, page: str, line: str, ident: str) -> str:
@@ -623,11 +848,11 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html land: reads the report page's head, checks index.html (there, not empty, nothing over 5 MB, its identifier and a <title>; Mermaid without deterministicIds warns) and publishes nothing when a check fails; then commits the folder under the export's lock (busy, or #git--none: a line), marks the head landed or updated and adds a one-line Result when there is none (a frozen or archived page is left as it is), puts the landed line first on each live card, adds it above Full record on each For-the-human page that can still be written, and checks the address answers. Run again, it repeats nothing already done.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (no usable lead or a converter error: warn, but desk refuses); writes or removes lead.json before the existing folder commit, leaving an identical page hash and Markdown untouched. Commits under the export's lock (busy, or #git--none: a line), marks the head landed or updated and adds a missing Result (frozen or archived pages stay untouched), updates live cards and writable For-the-human pages, and checks the address. Run again, it repeats nothing already done.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0) -> list[str]:
-    """Land (or publish again) one report; returns the printed lines. Raises Refused when nothing was published."""
+    """Land one report and its lead.json; check and desk-lead refusals precede every write."""
     match = AP.fullmatch(_ap(ident))
     if not match:
         raise Refused('land takes the report\'s [ap:ID]')
@@ -648,12 +873,39 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     errors, warnings = check_page(folder, ident)
     if errors:
         raise Refused('\n'.join(['the page did not pass its checks; nothing was published:', *errors]))
+    raw = (folder / 'index.html').read_bytes()
+    try:
+        md = lead_markdown(raw.decode('utf-8', errors='replace'))
+        lead_reason = 'no element with id="lead"' if md is None else 'it has no usable text' if not md else None
+    except Exception as error:  # noqa: BLE001 — a lead must never stop an ordinary landing
+        md, lead_reason = None, f'it could not be read ({error})'
+    if lead_reason:
+        if head.get('trigger') == 'desk':
+            raise Refused(f'the page has no usable lead ({lead_reason}): put a short standalone summary in one '
+                          '<section id="lead"> right under the head line (HTML REPORT [ap:JMH50D] §3 item 2); '
+                          'nothing was published')
+        warnings.append(f'lead     none: {lead_reason}; the card will show no explanation '
+                        '(HTML REPORT [ap:JMH50D] §3 item 2)')
     address = head.get('address') or phone_links_server.address(ident)
     line = report_line(title, ident, address)
     home = await find_home(wf, head['home']) if head.get('home') else {'core': None, 'state': 'none',
                                                                       'git_none': False}
     programs, also_cores = await _programs(wf, home, _merge(head.get('also') or [], [_ap(a) for a in also]))
     out = [line, *(f'⚠️ {w}' for w in warnings)]
+    sidecar = folder / 'lead.json'
+    if lead_reason:
+        sidecar.unlink(missing_ok=True)
+    else:
+        sha = hashlib.sha256(raw).hexdigest()
+        try:
+            old_lead = json.loads(sidecar.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            old_lead = None
+        if not isinstance(old_lead, dict) or old_lead.get('sha256') != sha or old_lead.get('markdown') != md:
+            data = {'schema': 1, 'markdown': md, 'chars': len(md), 'sha256': sha,
+                    'at': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+            exporter.repo.write(sidecar.relative_to(exporter.repo.path).as_posix(),
+                                (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     # The commit: the folder's file as Dan reads it, in Git at once.
     commit = None
     if home.get('git_none'):
@@ -704,6 +956,8 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
 
 
 def _next(trigger, home, ident, line) -> str:
+    if trigger == 'desk':
+        return 'nothing more: the Desk card shows it'
     root = f"[ap:{home['core']}]" if home.get('core') else '[ap:‹ROOT›]'
     if trigger == 'stop':
         return f'oc.sh card "{root}" --result-file R --report "[ap:{ident}]"   (R holds the result; the done call names it)'
@@ -726,7 +980,7 @@ def parser() -> argparse.ArgumentParser:
     prose_flag(o, '--name', required=True, help=f'the report\'s name, {NAME_CHARS} characters at most')
     o.add_argument('--trigger', required=True, choices=TRIGGERS)
     o.add_argument('--brief-file', help="what only the taker holds, a UTF-8 file; '-' = standard input. Optional at "
-                   'stop and wave (none: one standing line); required at discretion and request')
+                   'stop and wave (none: one standing line); required at discretion, request and desk')
     o.add_argument('--under', help='[ap:page]: where the report page sits when its home takes no write')
     o.add_argument('--reuse', help='[ap:ID]: take an existing report up again (nothing minted)')
     land = sub.add_parser('land', help='check the page and publish it: page, cards, For-the-human pages, Git')

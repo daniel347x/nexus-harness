@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
 import json
+from pathlib import Path
 import re
 
 import pytest
@@ -425,7 +428,9 @@ def test_a_landing_end_to_end(world):
     lines = landed(world)
     line = f"HTML report → The design · [ap:RPT001] · {ADDRESS.format('RPT001')}"
     sha = world['repo'].head()
-    assert lines == [line, f'commit   {sha[:12]}', 'page     [ap:RPT001] · landed', f'card     [ap:PROGAA] · The design · '
+    assert lines == [line, '⚠️ lead     none: no element with id="lead"; the card will show no explanation '
+                     '(HTML REPORT [ap:JMH50D] §3 item 2)',
+                     f'commit   {sha[:12]}', 'page     [ap:RPT001] · landed', f'card     [ap:PROGAA] · The design · '
                      f"[ap:RPT001] · {ADDRESS.format('RPT001')}", 'linked   For the human [ap:HUMAN1]',
                      'next     oc.sh card "[ap:PROGAA]" --result-file R --report "[ap:RPT001]"   (R holds the result; the done call names it)']
     assert int(world['repo'].git('rev-list', '--count', 'HEAD')) == before + 1
@@ -583,3 +588,386 @@ def test_the_cli_refuses_with_exit_1_and_bad_use_is_2(world, monkeypatch, capsys
     assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The design', '--trigger', 'stop']) == 0   # no brief
     assert capsys.readouterr().out.split('\n', 1)[0] == '🖼️ report [ap:RPT001] · The design · being written'
     assert "## Brief\n\nNone was written. This is the program's own report (trigger: stop)" in note(world, '[ap:RPT001]')
+
+
+# ----------------------------------------------------------------------------- the marked lead
+
+@pytest.mark.parametrize('html,expected', [
+    pytest.param('<p> One \n short paragraph. </p><p>Two.</p>', 'One short paragraph.\n\nTwo.', id='paragraphs'),
+    pytest.param('<div>One</div><div>two</div>', 'One\n\ntwo', id='adjacent_blocks'),
+    pytest.param('One <br> two<br/>three', 'One\ntwo\nthree', id='line_breaks'),
+    pytest.param('<strong>bold</strong> <b>also bold</b> <em>italic</em> <i>also italic</i>',
+                 '**bold** **also bold** *italic* *also italic*', id='emphasis'),
+    pytest.param('<b></b><i> </i>word<strong> </strong>after', 'word after', id='empty_emphasis'),
+    pytest.param('one <b> two </b> <i> three</i> four', 'one **two** *three* four', id='inline_spaces'),
+    pytest.param('<span>one</span><span>two</span>', 'onetwo', id='touching_inline'),
+    pytest.param('one<span> </span><span> two</span>', 'one two', id='boundary_space'),
+    pytest.param('<code>a ` b</code>', '``a ` b``', id='code_with_backtick'),
+    pytest.param('<code>`a``</code>', '``` `a`` ```', id='code_padding'),
+    pytest.param('<code> a \n *b* &lt;x&gt; </code>', '`a *b* <x>`', id='code_whitespace'),
+    pytest.param(r'* _ [ ] \ &lt;x&gt; `', r'\* \_ \[ \] \\ \<x> \`', id='prose_escaping'),
+    pytest.param('# literal<br>&gt; quote<br>- dash<br>+ plus<br>1. number',
+                 '\\# literal\n\\> quote\n\\- dash\n\\+ plus\n1\\. number', id='line_start_escaping'),
+    pytest.param('<span>1</span><span>. number</span>', r'1\. number', id='split_line_start'),
+    pytest.param('<ul><li>One<ul><li>Two<ol start="3"><li>Three</li><li>Four</li></ol></li></ul></li>'
+                 '<li>Five</li></ul>', '- One\n    - Two\n        3. Three\n        4. Four\n- Five', id='nested_lists'),
+    pytest.param('<ol start="-2"><li value="99">One</li><li>Two</li></ol>', '-2. One\n-1. Two', id='negative_start'),
+    pytest.param('<ol start="0"><li>One</li><li>Two</li></ol>', '0. One\n1. Two', id='zero_start'),
+    pytest.param('<ol start=""><li>One</li></ol><ol start="oops"><li>Two</li></ol>',
+                 '1. One\n\n1. Two', id='invalid_start'),
+    pytest.param('<ul><li><p>One</p><p>Two<br>three</p></li></ul>',
+                 '- One\n    Two\n    three', id='item_blocks'),
+    pytest.param('<ul><li><ul><li>Nested</li></ul></li></ul>', '-\n    - Nested', id='item_starts_with_list'),
+    pytest.param('<ul><li><div><ol><li>Nested</li></ol></div></li></ul>',
+                 '-\n    1. Nested', id='wrapped_child_list'),
+    pytest.param('<blockquote><p>One</p><blockquote><p>Two</p><p>Three</p></blockquote></blockquote>',
+                 '> One\n> \n> > Two\n> > \n> > Three', id='nested_quotes'),
+    pytest.param('<h2>A heading</h2><p>Body.</p>', '#### A heading\n\nBody.', id='heading'),
+    pytest.param('<a href="http://example.org">One</a> <a href="https://example.org">Two</a> '
+                 '<a href="mailto:dan@example.org">Mail</a>', '[One](http://example.org) [Two](https://example.org) '
+                 '[Mail](mailto:dan@example.org)', id='links'),
+    pytest.param('<a href=" HTTPS://example.org/a(b) ">upper</a> <a href="https://example.org/a b">space</a>',
+                 '[upper](<HTTPS://example.org/a(b)>) [space](<https://example.org/a b>)', id='link_destinations'),
+    pytest.param('<a href="https://example.org"></a> and <a href="https://example.org"> </a>',
+                 '[https://example.org](https://example.org) and [https://example.org](https://example.org)',
+                 id='empty_link_labels'),
+    pytest.param('<a href="javascript:alert(1)">Unsafe</a> <a href="/relative">Relative</a> '
+                 '<a href="#here">Fragment</a>', 'Unsafe Relative Fragment', id='unwrapped_links'),
+    pytest.param('<a href="https://outer.org">Outer <a href="https://inner.org">inner</a> tail</a>',
+                 '[Outer inner tail](https://outer.org)', id='nested_links'),
+    pytest.param('<table><tr><th>Name</th><td>Value</td></tr><tr><td>Other</td><td>row</td></tr></table>',
+                 'Name Value\n\nOther row', id='table_cells'),
+    pytest.param('Before<aside>Aside</aside><dl><dt>Term</dt><dd>Meaning</dd></dl>After',
+                 'Before\n\nAside\n\nTerm\n\nMeaning\n\nAfter', id='other_wrappers'),
+    pytest.param('<pre> One \n two * literal </pre>', r'One two \* literal', id='ordinary_pre'),
+    pytest.param('<span>One <small>two</small> <mark>three</mark>.</span>', 'One two three.', id='unknown_inline'),
+    pytest.param('<p hidden>Still here.</p><p style="display:none">Also here.</p>',
+                 'Still here.\n\nAlso here.', id='no_css_interpretation'),
+    pytest.param('<p>Retained.</p><script>bad()</script><style>p { color: red }</style><svg><text>Diagram</text></svg>'
+                 '<img alt="Not prose"><figure><p>Caption</p></figure><pre class="mermaid">graph TD</pre>'
+                 '<div class="other mermaid diagram">Another diagram</div>', 'Retained.', id='dropped_contents'),
+    pytest.param('!', '!', id='punctuation'),
+    pytest.param('💡', '💡', id='emoji'),
+    pytest.param(' \n <b></b><i> </i><img alt="Only alt"><script>text</script>', '', id='empty'),
+    pytest.param('<a href="https://example.org"></a>', '', id='url_alone_is_not_a_text_node'),
+])
+def test_lead_markdown_conversion(html, expected):
+    assert H.lead_markdown(f'<section id="lead">{html}</section>') == expected
+
+
+@pytest.mark.parametrize('html,expected', [
+    pytest.param('<p>No marked element.</p>', None, id='absent'),
+    pytest.param('<section id="Lead">Wrong case.</section>', None, id='exact_id'),
+    pytest.param('<div id="lead">A div.</div><p>Outside.</p>', 'A div.', id='any_tag'),
+    pytest.param('<section id="lead">First.</section><section id="lead">Second.</section>', 'First.', id='first'),
+    pytest.param('<section id="lead">Outer.<section id="lead">Inner.</section>Tail.</section>Outside.',
+                 'Outer.\n\nInner.\n\nTail.', id='nested_lead'),
+    pytest.param('<section id="lead">Unclosed.<p>Through the end.', 'Unclosed.\n\nThrough the end.', id='unclosed'),
+    pytest.param('<div id="lead"><p><b>One</p>Two</wrong></div>Outside.', '**One**\n\nTwo', id='malformed'),
+    pytest.param('<div id="lead">One</missing>two</div>', 'Onetwo', id='unmatched_end'),
+    pytest.param('<div id="lead"><section><div>One</section>Two</div>Three</div>Outside.',
+                 'One\n\nTwoThree', id='own_tag_balance'),
+    pytest.param('<img id="lead" alt="No text"><section id="lead">Later.</section>', '', id='void_image'),
+    pytest.param('<br id="lead">Outside.', '', id='void_break'),
+    pytest.param('<div id="lead"/>Outside.', '', id='self_closing'),
+    pytest.param('<figure id="lead"><p>Not retained.</p></figure>', '', id='dropped_root'),
+])
+def test_lead_markdown_element_boundaries(html, expected):
+    assert H.lead_markdown(html) == expected
+
+
+def prepare_lead(world, body='<p>A <b>plain</b> explanation 💡.</p>'):
+    opened(world)
+    write_page(world, text=PAGE.format('RPT001') + f'<section id="lead">{body}</section>')
+    return folder(world) / 'lead.json'
+
+
+def warning(reason):
+    return (f'⚠️ lead     none: {reason}; the card will show no explanation '
+            '(HTML REPORT [ap:JMH50D] §3 item 2)')
+
+
+def folder_bytes(path):
+    return {file.relative_to(path).as_posix(): file.read_bytes() for file in path.rglob('*') if file.is_file()}
+
+
+def test_lead_landing_writes_all_fields_in_the_page_commit_and_is_idempotent(world, monkeypatch):
+    sidecar = prepare_lead(world)
+    repo, tree = world['repo'], world['tree']
+    before = int(repo.git('rev-list', '--count', 'HEAD'))
+    writes = []
+    write = Repo.write
+
+    def writing(self, rel, data):
+        writes.append(rel)
+        return write(self, rel, data)
+
+    monkeypatch.setattr(Repo, 'write', writing)
+    lines = landed(world)
+    md = 'A **plain** explanation 💡.'
+    raw = (sidecar.parent / 'index.html').read_bytes()
+    data = {'schema': 1, 'markdown': md, 'chars': len(md), 'sha256': hashlib.sha256(raw).hexdigest(),
+            'at': datetime.fromtimestamp(world['clock']['now'], timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+    assert sidecar.read_bytes() == (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', data['at'])
+    rel = sidecar.relative_to(repo.path).as_posix()
+    assert rel in writes
+    assert sorted(repo.git('show', '--format=', '--name-only', 'HEAD').split()) == [
+        rel.replace('lead.json', 'index.html'), rel]
+    assert int(repo.git('rev-list', '--count', 'HEAD')) == before + 1
+    assert not any('lead     none:' in line for line in lines)
+    snapshot, head, payload = deepcopy(tree.nodes), repo.head(), sidecar.read_bytes()
+    tree.calls.clear()
+    writes.clear()
+    world['clock']['now'] += 3600
+    assert 'commit   none: nothing changed since the last one' in landed(world)
+    assert repo.head() == head and sidecar.read_bytes() == payload and rel not in writes
+    assert not tree.writes() and tree.nodes == snapshot
+
+
+@pytest.mark.parametrize('change_lead', [True, False], ids=['changed_lead', 'same_lead_new_page_bytes'])
+def test_changed_page_bytes_regenerate_the_sidecar(world, change_lead):
+    sidecar = prepare_lead(world)
+    landed(world)
+    old, head = json.loads(sidecar.read_text(encoding='utf-8')), world['repo'].head()
+    world['clock']['now'] += 60
+    raw = (sidecar.parent / 'index.html').read_bytes()
+    raw = raw.replace(b'plain', b'changed') if change_lead else raw + b'\n<!-- A page change outside the lead. -->'
+    (sidecar.parent / 'index.html').write_bytes(raw)
+    landed(world)
+    new = json.loads(sidecar.read_text(encoding='utf-8'))
+    assert new['sha256'] == hashlib.sha256(raw).hexdigest() != old['sha256']
+    assert (new['markdown'] != old['markdown']) is change_lead
+    assert new['at'] != old['at'] and world['repo'].head() != head
+    assert new['chars'] == len(new['markdown'])
+    rel = sidecar.relative_to(world['repo'].path).as_posix()
+    assert world['repo'].show(rel) == sidecar.read_text(encoding='utf-8')
+
+
+def test_a_leadless_relanding_removes_the_sidecar_from_disk_and_head(world):
+    sidecar = prepare_lead(world)
+    sidecar.write_text('{"old": true}\n', encoding='utf-8')
+    landed(world)
+    rel = sidecar.relative_to(world['repo'].path).as_posix()
+    assert rel in world['repo'].ls_files(rel)
+    write_page(world)
+    assert warning('no element with id="lead"') in landed(world)
+    assert not sidecar.exists() and rel not in world['repo'].ls_files(rel)
+    assert f'D\t{rel}' in world['repo'].git('show', '--format=', '--name-status', 'HEAD')
+
+
+@pytest.mark.parametrize('trigger', ['stop', 'wave', 'discretion', 'request'])
+@pytest.mark.parametrize('body,reason', [
+    ('', 'no element with id="lead"'),
+    ('<section id="lead"><img alt="Not text"></section>', 'it has no usable text'),
+], ids=['missing', 'empty'])
+def test_ordinary_triggers_warn_and_remove_stale_leads(world, trigger, body, reason):
+    opened(world, trigger=trigger)
+    write_page(world, text=PAGE.format('RPT001') + body)
+    sidecar = folder(world) / 'lead.json'
+    sidecar.write_text('stale', encoding='utf-8')
+    lines = landed(world)
+    assert lines.count(warning(reason)) == 1 and not sidecar.exists()
+    assert 'page     [ap:RPT001] · landed' in lines
+
+
+def test_a_converter_exception_is_a_warning_and_removes_a_stale_lead(world, monkeypatch):
+    sidecar = prepare_lead(world)
+    sidecar.write_text('stale', encoding='utf-8')
+    message = 'The parser failed: ' + 'é' * 450
+
+    def unreadable(html):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(H, 'lead_markdown', unreadable, raising=False)
+    lines = landed(world)
+    assert lines.count(warning(f'it could not be read ({message})')) == 1
+    assert not sidecar.exists() and 'page     [ap:RPT001] · landed' in lines
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('missing', 'no element with id="lead"'),
+    ('empty', 'it has no usable text'),
+    ('unreadable', 'it could not be read (The entire parser error.)'),
+])
+def test_desk_without_a_usable_lead_refuses_before_every_write(world, monkeypatch, case, reason):
+    opened(world, human=['[ap:HUMAN1]'])
+    tree, repo = world['tree'], world['repo']
+    page = tree.nodes[tree.resolve('[ap:RPT001]')]
+    page['note'] = page['note'].replace('trigger: stop', 'trigger: desk')
+    write_page(world, text=PAGE.format('RPT001') + (
+        '<section id="lead"><b></b><script>Not usable</script></section>' if case == 'empty' else ''))
+    sidecar = folder(world) / 'lead.json'
+    sidecar.write_bytes(b'An existing lead must stay byte-identical.\n')
+    (sidecar.parent / 'picture.svg').write_text('<svg/>', encoding='utf-8')
+    snapshot, nodes, card, head = folder_bytes(sidecar.parent), deepcopy(tree.nodes), ProgramCards().load('PROGAA'), repo.head()
+
+    def unreadable(html):
+        raise RuntimeError('The entire parser error.')
+
+    if case == 'unreadable':
+        monkeypatch.setattr(H, 'lead_markdown', unreadable, raising=False)
+    tree.calls.clear()
+    expected = (f'the page has no usable lead ({reason}): put a short standalone summary in one '
+                '<section id="lead"> right under the head line (HTML REPORT [ap:JMH50D] §3 item 2); '
+                'nothing was published')
+    with pytest.raises(H.Refused) as refused:
+        landed(world)
+    assert str(refused.value) == expected
+    assert folder_bytes(sidecar.parent) == snapshot and repo.head() == head and not repo.staged()
+    assert not tree.writes() and tree.nodes == nodes and ProgramCards().load('PROGAA') == card
+
+
+def test_a_desk_lead_lands_with_the_desk_next_line(world):
+    opened(world)
+    tree = world['tree']
+    page = tree.nodes[tree.resolve('[ap:RPT001]')]
+    page['note'] = page['note'].replace('trigger: stop', 'trigger: desk')
+    write_page(world, text=PAGE.format('RPT001') + '<section id="lead">!</section>')
+    lines = landed(world)
+    assert lines[-1] == 'next     nothing more: the Desk card shows it'
+    assert json.loads((folder(world) / 'lead.json').read_text(encoding='utf-8'))['markdown'] == '!'
+
+
+def test_busy_landing_writes_a_lead_without_committing(world):
+    sidecar = prepare_lead(world)
+    repo, head = world['repo'], world['repo'].head()
+    with Repo(repo.path).lock():
+        lines = landed(world, lock_wait=0)
+    assert json.loads(sidecar.read_text(encoding='utf-8'))['markdown'] == 'A **plain** explanation 💡.'
+    assert repo.head() == head
+    assert "⚠️ commit   nexus-data is busy: run land again to commit it (the program's next export also takes it)" in lines
+
+
+def test_busy_lead_removal_is_committed_on_the_next_successful_land(world):
+    opened(world)
+    write_page(world)
+    repo = world['repo']
+    sidecar = folder(world) / 'lead.json'
+    # Seed a committed sidecar independently of extraction, so the original
+    # product reaches the removal assertion in the red-before run.
+    sidecar.write_text('{"schema": 1, "markdown": "The former lead."}\n', encoding='utf-8')
+    ex = H._exporter()
+    with Repo(repo.path).lock():
+        ex.commit_artifact(sidecar.parent, title='The design', reason='A previously landed lead.')
+    rel, head = sidecar.relative_to(repo.path).as_posix(), repo.head()
+    write_page(world, text=PAGE.format('RPT001') + '<p>The page no longer has a marked lead.</p>')
+    with Repo(repo.path).lock():
+        lines = landed(world, lock_wait=0)
+    assert not sidecar.exists() and rel in repo.ls_files(rel) and repo.head() == head
+    assert "⚠️ commit   nexus-data is busy: run land again to commit it (the program's next export also takes it)" in lines
+    assert warning('no element with id="lead"') in lines
+    landed(world)
+    assert repo.head() != head and rel not in repo.ls_files(rel)
+    changes = repo.git('show', '--format=', '--name-status', 'HEAD').splitlines()
+    assert sorted(changes) == sorted([f'M\t{rel.replace("lead.json", "index.html")}', f'D\t{rel}'])
+
+
+def test_git_none_maintains_and_removes_the_lead_without_committing(world):
+    sidecar = prepare_lead(world)
+    world['tree'].nodes['root']['name'] += ' #git--none'
+    repo, head = world['repo'], world['repo'].head()
+    lines = landed(world)
+    assert sidecar.is_file() and repo.head() == head
+    assert 'commit   none: [ap:PROGAA] carries #git--none' in lines
+    write_page(world)
+    landed(world)
+    assert not sidecar.exists() and repo.head() == head
+
+
+@pytest.mark.parametrize('operation', ['write', 'remove'])
+def test_sidecar_file_errors_propagate_before_publication(world, monkeypatch, operation):
+    sidecar = prepare_lead(world)
+    tree, repo, head = world['tree'], world['repo'], world['repo'].head()
+    if operation == 'remove':
+        sidecar.write_bytes(b'A stale lead.\n')
+        write_page(world)
+        unlink = Path.unlink
+
+        def cannot_remove(self, *args, **kwargs):
+            if self == sidecar:
+                raise OSError('The sidecar cannot be removed.')
+            return unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'unlink', cannot_remove)
+    else:
+        write = Repo.write
+
+        def cannot_write(self, rel, data):
+            if rel.endswith('/lead.json'):
+                raise OSError('The sidecar cannot be written.')
+            return write(self, rel, data)
+
+        monkeypatch.setattr(Repo, 'write', cannot_write)
+    tree.calls.clear()
+    with pytest.raises(OSError, match='The sidecar cannot be'):
+        landed(world)
+    assert repo.head() == head and not repo.staged() and not tree.writes()
+
+
+@pytest.mark.parametrize('old', ['not JSON', '[]', 'null', '{}', '{"sha256": "old", "markdown": "old"}', b'\xff'],
+                         ids=['invalid_json', 'array', 'null', 'missing_keys', 'different_values', 'invalid_utf8'])
+def test_an_unreadable_or_nonmatching_sidecar_is_replaced(world, old):
+    sidecar = prepare_lead(world)
+    sidecar.write_bytes(old if isinstance(old, bytes) else old.encode('utf-8'))
+    landed(world)
+    data = json.loads(sidecar.read_text(encoding='utf-8'))
+    assert data['schema'] == 1 and data['markdown'] == 'A **plain** explanation 💡.'
+
+
+def test_an_oserror_reading_the_old_sidecar_does_not_block_its_replacement(world, monkeypatch):
+    sidecar = prepare_lead(world)
+    sidecar.write_text('old', encoding='utf-8')
+    read = Path.read_text
+
+    def cannot_read(self, *args, **kwargs):
+        if self == sidecar:
+            raise OSError('The former sidecar cannot be read.')
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', cannot_read)
+    landed(world)
+    assert json.loads(sidecar.read_bytes())['markdown'] == 'A **plain** explanation 💡.'
+
+
+def test_page_conversion_decodes_invalid_utf8_but_hashes_raw_bytes(world):
+    sidecar = prepare_lead(world)
+    raw = (PAGE.format('RPT001') + '<section id="lead">A replacement: ').encode('utf-8') + b'\xff</section>'
+    (sidecar.parent / 'index.html').write_bytes(raw)
+    landed(world)
+    data = json.loads(sidecar.read_text(encoding='utf-8'))
+    assert data['sha256'] == hashlib.sha256(raw).hexdigest() and data['markdown'] == 'A replacement: �'
+
+
+def test_desk_open_requires_a_brief_and_accepts_one(world):
+    world['tree'].calls.clear()
+    with pytest.raises(H.Refused, match='the brief is empty'):
+        opened(world, trigger='desk', brief='')
+    assert not world['tree'].writes()
+    opened(world, trigger='desk', brief='Explain the question on this Desk card.')
+    assert H.read_head(note(world, '[ap:RPT001]'))['trigger'] == 'desk'
+    assert H._next('desk', {}, 'RPT001', '') == 'nothing more: the Desk card shows it'
+
+
+def test_the_cli_accepts_desk_and_documents_its_required_brief(world, monkeypatch, capsys):
+    class Context:
+        async def __aenter__(self):
+            return world['tree']
+
+        async def __aexit__(self, *args):
+            pass
+
+    import oc_common
+    monkeypatch.setattr(oc_common, 'WorkflowyHTTP', Context)
+    assert 'request|desk' in H.__doc__
+    with pytest.raises(SystemExit) as help_exit:
+        H.parser().parse_args(['open', '--help'])
+    assert help_exit.value.code == 0
+    help_text = ' '.join(capsys.readouterr().out.split())
+    assert 'required at discretion, request and desk' in help_text
+    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The question', '--trigger', 'desk']) == 1
+    assert 'the brief is empty' in capsys.readouterr().err
+    monkeypatch.setattr('sys.stdin', __import__('io').StringIO('Explain the question on this Desk card.'))
+    assert H.main(['open', '--about', '[ap:SUBJ01]', '--name', 'The question',
+                   '--trigger', 'desk', '--brief-file', '-']) == 0
+    assert '🖼️ report [ap:RPT001] · The question · being written' in capsys.readouterr().out

@@ -616,6 +616,33 @@ def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkey
     assert ex.commit_artifact(path, title="The design", reason="again") is None and commits(repo) == before + 1
 
 
+def test_commit_artifact_records_removals_only_inside_its_own_folder(world):
+    repo, ex = world["repo"], world["ex"]
+    own = repo.path / "reports/2026/11/RPT001"
+    other = repo.path / "reports/2026/11/RPT002"
+    for folder in (own, other):
+        folder.mkdir(parents=True)
+        (folder / "index.html").write_text("<title>A report</title>", encoding="utf-8")
+        (folder / "lead.json").write_text('{"markdown": "A former lead."}\n', encoding="utf-8")
+        with repo.lock():
+            ex.commit_artifact(folder, title="A report", reason="The original folder.")
+    own_rel, other_rel = (folder.relative_to(repo.path).as_posix() for folder in (own, other))
+    (own / "lead.json").unlink()
+    (other / "lead.json").unlink()
+    # An already staged unrelated deletion is also reset by the existing seam.
+    repo.remove([f"{other_rel}/lead.json"])
+    before = commits(repo)
+    with repo.lock():
+        sha = ex.commit_artifact(own, title="A report", reason="The lead was removed.")
+    assert sha and commits(repo) == before + 1
+    assert repo.git("show", "--format=", "--name-status", sha).splitlines() == [f"D\t{own_rel}/lead.json"]
+    assert f"{own_rel}/lead.json" not in repo.ls_files(own_rel + "/")
+    assert f"{other_rel}/lead.json" in repo.ls_files(other_rel + "/")
+    assert not (other / "lead.json").exists() and not repo.staged()
+    with repo.lock():
+        assert ex.commit_artifact(own, title="A report", reason="Unchanged.") is None
+
+
 def test_commit_artifact_for_a_page_in_no_program_and_a_program_gone_from_workflowy(world, monkeypatch):
     src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)

@@ -951,11 +951,11 @@ class Exporter:
     #   id=oc-export@commit_artifact,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Commit one artifact folder now, in a commit of its own: ‹ID› · HTML report · ‹name›, its paths, Reason, and the current Journal-Through so the tick's cursor is carried forward unchanged. The caller holds the repository's lock. Every file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). For a live program it only brings the commit forward; for a page in no program, or a program gone from Workflowy, it is how the file reaches Git.,
+    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own: ‹ID› · HTML report · ‹name›, its paths, Reason, and the current Journal-Through so the tick's cursor is carried forward unchanged. The caller holds the repository's lock. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged. For a live program it brings existing artifacts forward; a removed artifact reaches Git on the next successful land, not an ordinary export.,
     # ]
     def commit_artifact(self, folder: Path, *, title: str, reason: str) -> str | None:
         """One artifact folder (a report's, named by its identifier), committed now; the commit, or None when nothing
-        changed. The caller holds the repository's lock (acquire)."""
+        changed, including tracked removals inside this folder only. The caller holds the repository's lock (acquire)."""
         folder = Path(folder)
         try:
             rel = folder.resolve().relative_to(self.repo.path.resolve())
@@ -977,6 +977,8 @@ class Exporter:
             self.repo.reset_index()  # this commit holds this folder's paths only
         try:
             self.repo.add(sorted(paths))
+            self.repo.remove([path for path in self.repo.ls_files(rel.as_posix() + "/")
+                              if not (self.repo.path / path).exists()])
             if not self.repo.staged():
                 return None
             through = self.cursor()
