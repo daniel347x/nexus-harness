@@ -5646,6 +5646,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const action of ['paste','refine-menu','refine','refine-break','ras-refine','ras-break','structure-pass','structure-send','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes','older-move'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read, .m-reply')) keepKeyboard(event); });
+    // A Manager pick while typing keeps the same live keyboard and range;
+    // selection still belongs to the chip's existing click and hold handlers.
+    $('managers').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-manager')) keepKeyboard(event); });
     // Draft controls keep the keyboard up, on the same box.
     $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu, .dr-actions')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
