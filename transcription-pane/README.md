@@ -2136,15 +2136,20 @@ current behavior only.
   ACK clears, copies and records nothing. An OpenCode first message uses the same checked local
   release as ordinary Send: it opens Send/RA&S and wakes a waiting Reply before the old HTTP
   response settles, without clearing an unrelated main draft. If the launch never appears, ends or fails, or another
-  Manager is chosen first, its unsent text returns to the empty editor or a separate draft chip
-  when the editor already holds words; the status says where to select it and Send. Waiting native
+  Manager is chosen first, its unsent text returns to the desktop's empty editor or a separate draft chip
+  when that editor already holds words. On `/m` it becomes a core pill without replacing the box in front;
+  the status names that pill for recovery. Waiting native
   launches keep their UUID and edited first message across desktop and phone reloads, through
-  readiness until the Send journal owns it. Nothing is resent automatically. Untick *send its first message* in the form to
+  readiness until the desktop Send journal or phone core pill owns it. A failed phone Send never
+  retries itself. Untick *send its first message* in the form to
   launch without one. **Your own paragraphs** (the box under that checkbox, with the same Refine, After ---, ⋯ and
   RA&S as ↳'s reason box below; RA&S's choices end *then Launch*, *then Start* on the phone) go after the default first
   message, a blank line between ("What I'd like to do in this session is …"); unticked, they go alone; an empty box
   sends exactly today's first message. An accepted launch empties the box; a refusal reopens the form with it kept.
-  On `/m`, the reason, paragraphs and Undo alternate survive reloads through C8's existing per-tab draft records until an accepted launch holds the opening; failed or uncertain launches keep them.
+  On `/m`, the reason, paragraphs and their single Undo survive reloads in `pane_composer_v1`.
+  Only a launch acknowledgement that holds the exact opening removes its input pill; a failed or
+  uncertain launch keeps the words and retained id. The closed view clears on that acknowledgement,
+  never by clearing a later pill shown in the same box.
   **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
@@ -2159,17 +2164,18 @@ current behavior only.
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
   `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`, still
   editable, and under it **the reason's own box** (focused on open) with the main box's **Refine**,
-  **After ---**, **⋯** (📄 Paste MD on the desktop, Paste on the phone; ↶ Undo Refine or ✨ Use Refine
-  result once there is one) and **RA&S** (*Refine, then Send* / *After ---, then Send*: it refines, and
+  **After ---**, **⋯** (📄 Paste MD on the desktop, Paste on the phone; ↶ Undo Refine, with the desktop's
+  ✨ Use Refine result where applicable) and **RA&S** (*Refine, then Send* / *After ---, then Send*: it refines, and
   only once that Refine applied starts the sub-session; any stop starts nothing). Desktop keys there:
   Alt+R Refine, Ctrl+Alt+Shift+R RA&S's Refine, then Send, the main box's Send keys Send. It is one
-  more ordinary Refine host (`app.js` `refineAdded` / `refineAddedAndSend`, `m.js` `phoneRefineAdded` /
-  `phoneRefineAddedAndSend`): the shared passage rule, the selected Manager's conversation as context
+  more ordinary Refine host (desktop `app.js` `refineAdded` / `refineAddedAndSend`; phone core views
+  and `phoneComposerPorts`): the shared passage rule, the selected Manager's conversation as context
   (or the explicit no-context choice; the phone box re-checks that read's frozen pin at both
   checkpoints, the same rule as the main phone box) and the same request and provider settings as the main box;
   the first message itself never goes to Refine, and the main draft, its chips and Send are untouched.
   A result applies only to an unchanged box (the words before it stay as Undo Refine and, on the
-  desktop, in ↩ Originals); an edit meanwhile keeps the edit and parks the result in ⋯. Send's first
+  desktop, in ↩ Originals); an edit meanwhile keeps the edit and drops the phone result, while the
+  deferred desktop still parks it in ⋯. Send's first
   message is the opening box, then the reason (`manager-order.js` `firstMessage`): a one-line reason
   right after the colon, anything longer (paragraphs, a heading, a list) after a blank line; an empty
   reason box sends the opening exactly as before. Under the boxes sit **New Manager's own runtime, model and thinking controls** (one set of controls that

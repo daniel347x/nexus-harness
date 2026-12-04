@@ -468,9 +468,45 @@ function phone({storage=new Map(),oc=null}={}) {
   const source=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8').replace(/\nphoneManager\.start\(\);\s*$/,'\n')
     .replace('rules:{backendOf','test:{adoptLaunched,adoptOpenCodeLaunch,restoreOpenCodeLaunch,openingNotSent,launch:phoneLaunchManager,restore:()=>{if(typeof restoreNativeLaunch === "function")restoreNativeLaunch();}},rules:{backendOf');
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+REFINE_CORE+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+source+'\nglobalThis.api=phoneManager;',ctx);
-  const api=ctx.api;api.drafts().load();api.state.selected='cc-'+OLD;
+  const api=ctx.api,composer=ctx.opcComposer.get();
+  // The page's own boxes on this file's inert DOM, mounted as the page mounts them: m-draft is the main
+  // words Dan sees, and each session-start box shows its own pill. The phone page keeps no draft store.
+  for(const box of ['main','sub','new']) ctx.opcComposerView.mount({composer,box,document:ctx.document,
+    textarea:el(box === 'main' ? 'm-draft' : 'm-'+box+'-added')});
+  api.state.selected='cc-'+OLD;
   el('m-new-runtime').value='claude'; el('m-new-model').value='claude-opus-5-5';el('m-new-effort').value='high';
-  return {ctx,api,el,storage,server,row};
+  // The real public composer state and its saved snapshot, read by box: the words Dan can still send.
+  const boxPills=box=>(composer.state().order[box] || []).map(id=>composer.state().pills[id]);
+  const saved=()=>{try{return JSON.parse(storage.get('pane_composer_v1')).snapshot;}catch(_){return null;}};
+  const kept=text=>boxPills('main').some(p=>p.text === text);
+  const savedKept=text=>!!saved()?.pills?.some(p=>p.box === 'main' && p.text === text);
+  const typeMain=text=>{composer.type(composer.state().shown.main,text);return el('m-draft').value;};
+  return {ctx,api,composer,el,storage,server,row,boxPills,saved,kept,savedKept,typeMain};
+}
+// What the main box in front shows right now, so an exit's observation can prove it did not move.
+function mainBefore(p) {
+  const id=p.composer.state().shown.main;
+  return {id,text:p.composer.state().pills[id].text,box:p.el('m-draft').value};
+}
+// The phone's openingNotSent exits, observed on the real core pill and the real mounted box (never a draft store):
+// the opening is kept in one main pill and in the one saved snapshot, the visible status names that pill's actual
+// colour and says the box in front is untouched, the pill that box shows and its words did not move, and nothing
+// was sent. Returns the kept pill's id. Retires the old /text box|draft chip/ and /draft chip/ location nouns.
+function keptOpening(p, before, outcome='') {
+  const kept=p.boxPills('main').filter(pill=>pill.text === OPENING);
+  assert.equal(kept.length,1,outcome+': one real main pill holds the exact opening');
+  const pill=kept[0];
+  assert.ok(p.savedKept(OPENING),outcome+': the saved snapshot holds the same exact words');
+  const saved=p.saved().pills.find(row=>row.id===pill.id);
+  assert.equal(saved?.box,'main',outcome+': the saved entry belongs to that actual main pill');
+  assert.equal(saved?.text,OPENING,outcome+': that same saved pill holds the exact opening');
+  const shown=new RegExp('^First message not sent: .+ · its words are on the '+pill.color+' pill\\. Your box is untouched\\.$');
+  assert.match(p.el('m-status').textContent,shown,outcome+': the status names the kept pill’s actual colour and the untouched box');
+  assert.equal(p.composer.state().shown.main,before.id,outcome+': the box in front still shows its own pill');
+  assert.equal(p.composer.state().pills[before.id].text,before.text,outcome+': that pill’s words are unchanged');
+  assert.equal(p.el('m-draft').value,before.box,outcome+': the mounted main box shows the same words');
+  assert.equal(p.server.sends.length,0,outcome+': no Send happened at the exit');
+  return pill.id;
 }
 async function phoneSub(p) {
   p.el('m-sub-form').dataset.name='Manager-Session-219-a';p.el('m-sub-text').value=OPENING;
@@ -479,22 +515,21 @@ async function phoneSub(p) {
 for(const outcome of ['502-expiry','ended','launch_failed','launch_blocked','exited','other-manager']) {
   test('phone retains an unsent sub-session opening after '+outcome,async()=>{
     const p=phone();p.server.noReply=outcome === '502-expiry';await phoneSub(p);
+    const before=mainBefore(p);
     if(outcome === '502-expiry')p.api.state.launch.started=Date.now()-601000;
     else if(outcome === 'other-manager')p.api.state.selectionRevision++;
     else {p.server.rowState=outcome;if(outcome === 'ended')p.server.lifecycle='ended';}
     await p.api.test.adoptLaunched(new Map(p.server.launched ? [['cc-'+p.server.launched,p.row()]] : []));
     assert.equal(p.api.state.launch,null);
-    assert.ok(p.el('m-draft').value === OPENING || p.api.drafts().list().some(d=>d.text === OPENING));
-    assert.match(p.el('m-status').textContent,/text box|draft chip/);
-    assert.equal(p.server.sends.length,0);
+    keptOpening(p,before,outcome);
   });
 }
 test('phone openingNotSent retains a chip and does not overwrite a nonempty main draft',()=>{
-  const p=phone();p.el('m-draft').value='Dan’s other draft';
+  const p=phone();p.typeMain('Dan’s other draft');
+  const before=mainBefore(p);
   p.api.test.openingNotSent(p.api.state.selected,OPENING,'it was not free');
   assert.equal(p.el('m-draft').value,'Dan’s other draft');
-  assert.ok(p.api.drafts().list().some(d=>d.text === OPENING));
-  assert.match(p.el('m-status').textContent,/draft chip/);
+  keptOpening(p,before,'nonempty main');
 });
 test('phone reload while waiting retains the opening and a successful launch sends it once',async()=>{
   const p=phone();await phoneSub(p);
@@ -521,16 +556,46 @@ test('phone reload before the launch reply and after adoption but before readine
   release();await pending;await settle();
 });
 test('phone OpenCode launch exits also hand back the opening on failure or another Manager choice, including reload',async()=>{
+  const real=OLD;  // the fixture's listed Manager; recovery uses the actual Send adapter
   for(const outcome of ['failed','other-manager']) {
     let record={kind:'launch',opening:OPENING,nativeId:'ses_0123456789abABCDEFGHIJKLMN',intent:{name:'Manager-Session-219-a'},
       receipt:{state:outcome === 'failed'?'failed':'created',target:{sessionId:'ses_0123456789abABCDEFGHIJKLMN'}},
       selected:'older-selection',selectionEpoch:5};
     const oc={entries:kind=>kind === 'launch'?[record]:[],save:r=>(record=r),valid:()=>true};
     const p=phone({oc}); p.api.state.launch={runtime:'opencode',record,opening:OPENING,selectionEpoch:5};
+    const before=mainBefore(p);
     if(outcome === 'other-manager')await p.api.test.adoptOpenCodeLaunch(record);
     else {p.api.state.launch=null;p.api.test.restoreOpenCodeLaunch();}
-    assert.equal(p.el('m-draft').value,OPENING,outcome);
+    // Handed back as a real main pill (its words and the saved snapshot), never Dan's own box.
+    const keptPill=keptOpening(p,before,outcome);
     assert.equal(record.handledLaunch,true);
-    assert.match(p.el('m-status').textContent,/text box.*Send/);
+    // Recovery works by Send: the listed Manager is the target, tapping the kept pill shows the exact opening in the
+    // main box, and an explicit Send captures exactly those words for the Manager selected at the tap through the
+    // real adapter. This file's inert receipt predates the six exact fields, so acknowledgement is unreached here:
+    // prove the captured Send job, its retained id and destination, and that the words stay until an acknowledgement.
+    p.server.launched=real; p.server.ready=true; p.server.visible=true;
+    await p.api.loadManagers(); await settle();
+    assert.equal(p.api.state.target?.executionId,'cc-'+real,outcome+': the listed Manager is the Send target');
+    p.composer.tapPill(keptPill);
+    assert.equal(p.el('m-draft').value,OPENING,outcome+': tapping the kept pill shows its exact words in the main box');
+    await p.api.send(); await settle();
+    const posted=p.server.sends;
+    assert.equal(posted.length,1,outcome+': exactly one Send went out');
+    assert.equal(posted[0].original,OPENING,outcome+': the adapter carries the exact opening words');
+    assert.equal(posted[0].submitted,OPENING.trim(),outcome+': submitted is the same words as sent');
+    assert.equal(posted[0].executionId,'cc-'+real,outcome+': to the Manager selected at the tap');
+    assert.match(posted[0].messageUuid,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,outcome+': the real adapter allocated the retained id');
+    const sending=p.composer.state().pills[keptPill];
+    assert.equal(sending.sendId,posted[0].messageUuid,outcome+': the pill keeps that retained id');
+    assert.deepEqual([sending.to.executionId,sending.to.generation],['cc-'+real,1],outcome+': its captured destination is the tapped Manager');
+    // Actual delivery is unreached: the untouched inert receipt has no exact execution/generation/words, so the
+    // real Send job stops at the mismatch and the pill keeps its words and retained id instead of claiming success.
+    assert.equal(sending.phase,'failed',outcome+': the Send is not acknowledged');
+    assert.match(sending.note,/Exact receipt mismatch; never clear or resend/,outcome+': a mismatched receipt refuses, never clears');
+    assert.equal(p.kept(OPENING),true,outcome+': the words stay until an acknowledgement');
+    const saved=p.saved().pills.find(row=>row.id===keptPill);
+    assert.equal(saved.text,OPENING,outcome+': the failed opening remains in its exact snapshot entry');
+    assert.equal(saved.sendId,sending.sendId,outcome+': the same entry retains the attempted Send id');
+    assert.deepEqual([saved.to.executionId,saved.to.generation],['cc-'+real,1],outcome+': the saved destination stays captured');
   }
 });
