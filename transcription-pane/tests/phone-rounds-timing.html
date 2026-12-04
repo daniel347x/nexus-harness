@@ -33,8 +33,8 @@
     const files=await Promise.all(['m.html','m.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
       'refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','marks.js','seen-latest.js','vendor/highlight.min.js','diff-view.js',
-      'quota-halt.js','manager-order.js','status-toast.js','conversation.js','conversation-reader.js','m.js','rounds-timing.js'].map(read));
-    const [html,css,glareCss,toastCss,...scripts]=files,timing=scripts.pop(),app=scripts.pop();
+      'quota-halt.js','manager-order.js','status-toast.js','conversation.js','conversation-reader.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css','m.js','rounds-timing.js'].map(read));
+    const [html,css,glareCss,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=files,timing=scripts.pop(),app=scripts.pop();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuid='29129129-1291-4291-8291-291291291291',T0=1794779800,SINCE=T0+1500;
     const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -88,7 +88,7 @@
     async function boot(dims,on){
       await size(dims);await sleep(150);
       fixture.api=null;fixture.errors.length=0;
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,glareCss,toastCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,opcLoaderDraftsCss,opcLoaderFlowCss,glareCss,toastCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock(on),...scripts,app+'\nfixture.api=phoneManager;',timing].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       await until(()=>fixture.api,'the actual page start');

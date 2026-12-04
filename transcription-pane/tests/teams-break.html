@@ -11,7 +11,7 @@
   try {
     const base = new URL('../static/', location.href), read = async name => (await fetch(new URL(name, base))).text();
     const contextService = await read('context-service.js');
-    const [html, conversationModel, conversationReader, conversationSelection, app, defaults, refineCore, refineSettings, teams, mHtml, mCss, mJs, tbCss, marked, purify, markdown, reading, refineView, previews, records] = await Promise.all(['index.html', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'teams-break.js', 'm.html', 'm.css', 'm.js', 'teams-break.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
+    const [html, conversationModel, conversationReader, conversationSelection, app, defaults, refineCore, refineSettings, teams, mHtml, mCss, mJs, tbCss, marked, purify, markdown, reading, refineView, previews, records, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss] = await Promise.all(['index.html', 'conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'teams-break.js', 'm.html', 'm.css', 'm.js', 'teams-break.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const seed = JSON.stringify([['teams_message_known_speakers', '["Dan","Pat"]'],
       ['teams_message_speakers', JSON.stringify(['Dan', 'Pat', '', '', '', '', '', '', '', ''])],
@@ -130,9 +130,9 @@
 
     // The phone page: ⋯ → Teams message break keeps the box's range, closes the menu, opens the same popover.
     const phone = document.getElementById('phone');
-    phone.srcdoc = mHtml.replace(/<link[^>]+>/g, '').replace('</head>', () => '<style>' + mCss + '</style><style>' + tbCss + '</style></head>')
+    phone.srcdoc = mHtml.replace(/<link[^>]+>/g, '').replace('</head>', () => '<style>' + mCss + '</style><style>' + tbCss + '</style><style>' + opcLoaderDraftsCss + '</style><style>' + opcLoaderFlowCss + '</style></head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g, '')
-      .replace('</body>', () => [mock, marked, purify, markdown, records, previews, reading, defaults, refineCore, refineSettings + '\n' + contextService, refineView, conversationModel, conversationReader, conversationSelection, mJs, teams]
+      .replace('</body>', () => [mock, marked, purify, markdown, records, previews, reading, defaults, refineCore, refineSettings + '\n' + contextService, refineView, conversationModel, conversationReader, conversationSelection, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery, mJs, teams]
         .map(x => '<script>' + safe(x) + '<\/script>').join('') + '</body>');
     await new Promise(resolve => { phone.onload = resolve; });
     const pw = phone.contentWindow, pd = pw.document, pel = id => pd.getElementById(id), pbox = pel('m-draft');

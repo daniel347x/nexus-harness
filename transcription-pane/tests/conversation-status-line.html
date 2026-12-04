@@ -67,8 +67,8 @@
     return marker;
   };
   try {
-    const frame=await load('m',['m.css','glare.css'],390,844,
-      ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','conversation-reader.js','conversation.js','conversation-selection.js','m.js']);
+    const frame=await load('m',['m.css','drafts.css','dictation-flow.css','glare.css'],390,844,
+      ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','conversation-reader.js','conversation.js','conversation-selection.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js']);
     const phone=frame.contentDocument, p=id=>phone.getElementById('m-'+id);
     const row=phone.querySelector('.m-lines'), line=p('lines-text'), toggle=p('lines-toggle');
     const state=p('state'), notice=p('read-status'), chat=p('conversation');

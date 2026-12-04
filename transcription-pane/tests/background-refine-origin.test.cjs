@@ -250,7 +250,7 @@ function phone() {
     } };
   vm.createContext(ctx);
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
-    read('refine-settings.js') + '\n' + read('dictation-flow.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + __u23Selection + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
+    read('refine-settings.js') + '\n' + read('dictation-flow.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + __u23Selection + '\n' + read('structure-pass.js') + '\n' + read('dictation.js') + '\n' + read('composer-core.js') + '\n' + read('composer.js') + '\n' + read('composer-view.js') + '\n' + read('phone-composer.js') + '\n' + read('composer-delivery.js') + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
   const p = ctx.phone, drafts = p.drafts();
   drafts.load('');
   p.state.managers = managers.map(m => ({...m}));

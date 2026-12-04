@@ -19,10 +19,10 @@
     }
     const Q=new URLSearchParams(location.search),base=new URL('../static/',location.href);
     const read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
+    const [html,css,toastCss,opcLoaderDraftsCss,opcLoaderFlowCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','conversation.js','conversation-reader.js','conversation-selection.js',Q.get('app')||'m.js'].map(read));
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','conversation.js','conversation-reader.js','conversation-selection.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','drafts.css','dictation-flow.css',Q.get('app')||'m.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     record('actual phone modules at 428×751, scroll anchoring disabled',innerWidth===428&&innerHeight===751&&html.includes('m-view-programs')&&app.length>1000);
     const fixture=window.wispr={errors:[],requests:[],clipboard:[],api:null};
@@ -72,7 +72,7 @@
     const copyLog=async el=>{const at=fixture.clipboard.length;el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostics copy');return fixture.clipboard.at(-1);};
     async function boot(){
       fixture.api=null;
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+opcLoaderDraftsCss+'\n'+opcLoaderFlowCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);await until(()=>fixture.api,'phone start');
       const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api,box=el('draft');

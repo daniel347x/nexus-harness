@@ -17,7 +17,15 @@ const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
 const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
 const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
-const CONTEXT_SERVICE=fs.readFileSync(path.join(__dirname,'../static/context-service.js'),'utf8');
+const CONTEXT_SERVICE = fs.readFileSync(path.join(__dirname, '../static/context-service.js'), 'utf8');
+const REFINE_CORE = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const STRUCTURE_PASS = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
+const DICTATION = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf8');
+const COMPOSER_CORE = fs.readFileSync(path.join(__dirname, '../static/composer-core.js'), 'utf8');
+const COMPOSER = fs.readFileSync(path.join(__dirname, '../static/composer.js'), 'utf8');
+const COMPOSER_VIEW = fs.readFileSync(path.join(__dirname, '../static/composer-view.js'), 'utf8');
+const PHONE_COMPOSER = fs.readFileSync(path.join(__dirname, '../static/phone-composer.js'), 'utf8');
+const COMPOSER_DELIVERY = fs.readFileSync(path.join(__dirname, '../static/composer-delivery.js'), 'utf8');
 const DAMAGED='stored rows for this conversation are damaged; showing what the raw log allows';
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 

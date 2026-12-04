@@ -1,6 +1,6 @@
 /* The phone main box's Refine/structure adapter. The page supplies its existing
  * settings/context/pin/request owners; the composer alone owns words and work.
- * Deliberately no Send adapter or loader: live Send wiring awaits [ap:FDRTH6].
+ * Delivery is a separate retained-id adapter; these ports never own words.
  */
 (function (root) {
   'use strict';
@@ -10,12 +10,12 @@
   //   id=opc-pane@createPhoneComposerAdapter,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The phone main composer's Refine and final-structure job adapter. Refine uses the existing settings context pin and request owners with the shared provider and doubt engine; structure delegates to the existing structureRequest owner before parsing operations. Takes a captured Send destination when present otherwise reads the selected target once. Returns results without writing words storage DOM selection or Send.,
+  //   comment=The phone composer's Refine and final-structure ports use existing settings context pin and provider owners. The core job's signal carries Cancel through context pins and inference; launch jobs carry their captured context Manager separately from launch settings. Structure delegates before parsing operations. No words store DOM write selection or Send owner.,
   // ]
   function createPhoneComposerAdapter(host, { refine = root.opcRefineCore, structure = root.opcStructure } = {}) {
     const call = host.call || (options => refine.callWithRetry(options));
     async function request(context) {
-      const settings = host.resolve(), target = clone(context.to || host.target());
+      const settings = host.resolve(), target = clone(host.refineTarget ? host.refineTarget(context) : context.to || host.target());
       const omit = host.noContext(), key = host.key(settings.provider);
       // These are the same page owners phoneRefine already uses. They are ports,
       // not replacement context readers or a second target/selection mechanism.
@@ -29,16 +29,17 @@
         thinking: settings.thinking, outputTokens: settings.outputTokens, system: payload.system,
         user: payload.user, anthropicUser: payload.anthropicUser, routerCache: true,
         cacheKey: omit ? 'no-context' : target?.backend === 'opencode'
-          ? 'opencode:' + target.sessionId : 'claude:' + (target?.executionId || target?.uuid) });
+          ? 'opencode:' + target.sessionId : 'claude:' + (target?.executionId || target?.uuid), signal: context.signal });
+      if (context.signal?.aborted) throw new Error('Refine cancelled');
       if (!omit && native) await host.validatePin(target, history, context);
       host.completed?.(result, settings, 'refine');
       return refine.unmarkDoubted(result.text.replace(/\s+$/, ''), doubt, context.job.passage);
     }
     async function finalStructure(context) {
-      const target = clone(context.to || host.target());
+      const target = clone(host.refineTarget ? host.refineTarget(context) : context.to || host.target());
       // Preserve structureRequest's existing context policy rather than introducing
       // a second reader or adding the ordinary Refine's pin gates to structure.
-      const result = await host.structureRequest(context.pill, context.text, undefined, { target });
+      const result = await host.structureRequest(context.pill, context.text, context.signal, { target });
       const ops = structure.parseOps(result.text);
       if (!ops) throw new Error('The structure answer was not a list of edits; words stay.');
       return ops;

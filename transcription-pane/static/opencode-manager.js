@@ -35,7 +35,7 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deferred desktop and control/launch intent journal with unchanged write retention execute and polling behavior. Exact receipt verification and acknowledgement are shared pure exports for the composer adapter; this journal is not the phone composer's word owner. Unhandled or uncertain evidence and uncleared legacy sends still do not collect.,
+  //   comment=Deferred desktop and control/launch intent journal with the existing retention execute and polling rules. begin optionally accepts the composer's retained operation id for a launch; omitted calls still mint their own id. Exact verification and acknowledgement remain shared pure exports. This journal is not the phone composer's unsent-word owner.,
   // ]
   function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root),reclaim=null}={}) {
     const base=prefix+':opencode:', req=(path,body,signal,onTransport)=>request(path,body,signal,fetcher,onTransport);
@@ -110,8 +110,7 @@
       verify(record,data);
       return save({...record,nativeId:data.nativeId,receipt:compact(data),phase:'observed',error:null});
     }
-    async function begin(kind,fields,witness={}) {
-      const operationId=root.crypto.randomUUID();
+    async function begin(kind,fields,witness={},operationId=root.crypto.randomUUID()) {
       const intent={schemaVersion:1,backend:'opencode',operationId,kind,...fields};
       let record={operationId,kind,intent,...witness,createdAt:Date.now(),phase:'preparing'};
       try {

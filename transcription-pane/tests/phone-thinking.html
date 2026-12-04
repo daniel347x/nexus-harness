@@ -9,7 +9,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+await (await fetch(new URL(name,base))).text();
     const contextService = await read('context-service.js');
-    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationModel, conversationReader, app, reading, refineView, previews, records, seenLatest]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js'].map(read));
+    const [html, css, marked, purify, markdown, defaults, core, refineSettings, conversationModel, conversationReader, app, reading, refineView, previews, records, seenLatest, opcLoaderStructurePass, opcLoaderDictation, opcLoaderComposerCore, opcLoaderComposer, opcLoaderComposerView, opcLoaderPhoneComposer, opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all(['m.html', 'm.css', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'conversation.js', 'conversation-reader.js', 'm.js', 'tool-reading.js', 'refine-view.js', '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js', '../../chrome-extension/codenomad-session-watcher/tool-record-text.js', 'seen-latest.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'phone-composer.js', 'composer-delivery.js','drafts.css','dictation-flow.css'].map(read));
     const uuid='33333333-3333-4333-8333-333333333333',worker='44444444-4444-4444-8444-444444444444';
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-a',sessionRef:'session-a',
       scopes:[{label:'main',scopeRef:'scope-a'}],title:'Manager-Session-228',lifecycle:'live',createdAt:1793100000,capabilities:{nativeInput:true,controls:true,reconnect:true}};
@@ -48,9 +48,9 @@
         throw Error('No real transport permitted: '+url);
       };`;
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const page=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
+    const page=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+opcLoaderDraftsCss+opcLoaderFlowCss+'</style></head>')
       .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,
-        conversationModel,conversationReader,app+'\nparent.thinkingFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        conversationModel,conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,app+'\nparent.thinkingFixture.api=phoneManager;'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     const frame=document.getElementById('phone');let w,d,api;
     const el=id=>d.getElementById('m-'+id),chat=()=>api.state.viewing?.chat||api.state.chat,settled=()=>chat()?.loaded&&!chat().busy&&!chat().paging;
     const row=n=>[...chat().rows.values()].find(r=>r.event.seq===n),block=(n,index=0)=>row(n)?.thinking.get(index)?.node;

@@ -13,10 +13,10 @@
   const read=async(name,from=base)=>((name==='sessions.js'||name==='m.js')?await (await fetch(new URL('conversation-selection.js',from))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',from)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,from))).text()+
     (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',from)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
     (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');
-  const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs,seenLatest,highlighter,diffView,diffCss]=await Promise.all([
+  const [html,css,marked,purify,markdown,defaults,core,refineSettings,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs,seenLatest,highlighter,diffView,diffCss,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
     read('refine-core.js'),read('refine-settings.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
-    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('refine-view.js'),read('glare.css'),read('glare.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css')]);
+    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('refine-view.js'),read('glare.css'),read('glare.js'),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('structure-pass.js'),read('dictation.js'),read('composer-core.js'),read('composer.js'),read('composer-view.js'),read('phone-composer.js'),read('composer-delivery.js'),read('drafts.css'),read('dictation-flow.css')]);
   const reader=await read('conversation-reader.js'),model=await read('conversation.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
   // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
   const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
@@ -240,7 +240,7 @@
   // &w=744&h=1133: another device's CSS viewport (an iPad Mini held upright) instead of the iPhone's 390x844.
   const sized=new URLSearchParams(location.search);
   if(sized.get('w'))frame.style.width=Number(sized.get('w'))+'px';if(sized.get('h'))frame.style.height=Number(sized.get('h'))+'px';
-  frame.srcdoc=inline(html,[css,diffCss,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,reader,model,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css,opcLoaderDraftsCss,diffCss,opcLoaderFlowCss,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,reader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,model,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};

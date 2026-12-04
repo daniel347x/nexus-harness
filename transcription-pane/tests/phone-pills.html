@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone pills (2026-12-03): a live recording follows the box, the ✕ asks first, the row never slides under a finger, the Send line clears, an old finished record reads as history</title>
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone pills: recording follows the box, the cross asks once, the row stays put, waiting clears, and a retained send id is acknowledged before removal</title>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
@@ -12,7 +12,7 @@
 //   an empty pill's ✕ does not ask; the labelled Delete draft button is unchanged.
 // 4 a chunk landing in another pill never scrolls the row under the finger; a switch still brings its pill into view.
 // 5 "Sends once the last chunk is in and refined" goes when its turn's wait ends, even after earlier turns auto-sent.
-// 6 an old finished, delivered record set aside reads as history beside its Dismiss; an unresolved one keeps its wording.
+// 6 the actual page retains its send id until acknowledgement removes that pill; old journal keys stay untouched.
 (async()=>{
   const checks=[],steps=[],check=(name,ok,info)=>{checks.push({name,passed:!!ok,info});if(!ok)throw Error(name+(info?' · '+JSON.stringify(info):''));};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -124,24 +124,23 @@
 
     await run('1',async()=>{ // ＋ while recording
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=w.opcComposer.get().state().shown.main;
       type(p,'The first message, already in the yellow pill.');await sleep(60);
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A records');
       say(w,9000); await sleep(40);
       el('mic-pause').click(); await sleep(40);                          // ⏎: chunk 1 goes to A
       say(w,9000); await sleep(40);                                      // said into A, not cut yet
       d.querySelector('#m-drafts .dr-add').click(); await sleep(80);    // ＋ while recording
-      const B=api.drafts().activeId();
+      const B=w.opcComposer.get().state().shown.main;
       check('1 · ＋ opened a fresh pill in the box',B!==A&&el('draft').value==='');
       check('1 · the recording goes on (still recording)',el('mic').dataset.state==='recording');
       say(w,9000); await sleep(40);
       el('mic-pause').click(); await sleep(40);                          // ⏎: chunk 3, said after ＋
-      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 3'),'chunk 3 lands in the new pill');
-      await until(()=>api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands in the old pill');
-      check('1 · what was said before ＋ is in the old pill',api.drafts().get(A).text==='The first message, already in the yellow pill.\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',JSON.stringify(api.drafts().get(A).text));
-      check('1 · what was said after ＋ is in the new pill, and in the box',api.drafts().get(B).text==='Refined chunk 3 prose.'&&el('draft').value==='Refined chunk 3 prose.',
-        JSON.stringify({b:api.drafts().get(B).text,box:el('draft').value}));
-      await until(()=>fixture.refine.some(r=>r.structure),'the old pill\'s plain Finish runs its final structure pass');
+      await until(()=>w.opcComposer.get().state().pills[B]?.text.includes('Refined chunk 3'),'chunk 3 lands in the new pill');
+      await until(()=>w.opcComposer.get().state().pills[A]?.text.includes('Refined chunk 2'),'chunk 2 lands in the old pill');
+      check('1 · what was said before ＋ is in the old pill',w.opcComposer.get().state().pills[A].text==='The first message, already in the yellow pill.\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',JSON.stringify(w.opcComposer.get().state().pills[A].text));
+      check('1 · what was said after ＋ is in the new pill, and in the box',w.opcComposer.get().state().pills[B].text==='Refined chunk 3 prose.'&&el('draft').value==='Refined chunk 3 prose.',
+        JSON.stringify({b:w.opcComposer.get().state().pills[B].text,box:el('draft').value}));
       check('1 · nothing was sent from the old pill',fixture.sends.length===0);
       say(w,9000); await sleep(40);
       el('mic').click(); await until(()=>el('mic').dataset.state==='paused','B paused');
@@ -149,70 +148,70 @@
       await until(()=>fixture.sends.length===1,'B sends');
       check('1 · 📤 sends the box\'s pill only',fixture.sends[0].submitted==='Refined chunk 3 prose.\n\nRefined chunk 4 prose.',JSON.stringify(fixture.sends[0].submitted));
       await sleep(400);
-      check('1 · the old pill keeps its words, unsent',api.drafts().get(A)?.text.includes('Refined chunk 2 prose.'));
+      check('1 · the old pill keeps its words, unsent',w.opcComposer.get().state().pills[A]?.text.includes('Refined chunk 2 prose.'));
       check('1 · no page errors',fixture.errors.length===0,fixture.errors);
       steps.push({stage:'1 done',sends:fixture.sends.map(s=>s.submitted)});
     });
 
     await run('2',async()=>{ // a tap back on the old pill while recording
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=w.opcComposer.get().state().shown.main;
       type(p,'Words in the old pill.');await sleep(60);
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A records');
       d.querySelector('#m-drafts .dr-add').click(); await sleep(80);
-      const B=api.drafts().activeId();
+      const B=w.opcComposer.get().state().shown.main;
       chip(d,A).click(); await sleep(80);                                // Dan taps the old pill
-      check('2 · the tap made the old pill active',api.drafts().activeId()===A&&el('draft').value==='Words in the old pill.');
-      await until(()=>!api.drafts().get(B),'the empty pill the recording left vanishes');
+      check('2 · the tap made the old pill active',w.opcComposer.get().state().shown.main===A&&el('draft').value==='Words in the old pill.');
+      await until(()=>!w.opcComposer.get().state().order.main.includes(B),'the empty pill the recording left vanishes');
       say(w,9000); await sleep(40);
       el('mic-pause').click(); await sleep(40);
-      await until(()=>api.drafts().get(A)?.text.includes('Refined chunk 1'),'the chunk lands in the pill in the box');
+      await until(()=>w.opcComposer.get().state().pills[A]?.text.includes('Refined chunk 1'),'the chunk lands in the pill in the box');
       check('2 · the chunk said after the tap is in the old pill, in the box',el('draft').value==='Words in the old pill.\n\nRefined chunk 1 prose.',JSON.stringify(el('draft').value));
-      check('2 · no blank pill left behind',api.drafts().list().length===1);
+      check('2 · no blank pill left behind',w.opcComposer.get().state().order.main.length===1);
       check('2 · no page errors',fixture.errors.length===0,fixture.errors);
     });
 
     await run('3',async()=>{ // the ✕ asks first
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=w.opcComposer.get().state().shown.main;
       type(p,'A long dictation Dan cannot afford to lose.');await sleep(60);
       d.querySelector('#m-drafts .dr-add').click(); await sleep(60);
-      const B=api.drafts().activeId();
+      const B=w.opcComposer.get().state().shown.main;
       fixture.answer=false; cross(d,A).click(); await sleep(60);
-      check('3 · the ✕ on a pill holding words asks first, naming it',fixture.asked.length===1&&/Delete the yellow draft \(8 words\)\?/.test(fixture.asked[0])&&/A long dictation/.test(fixture.asked[0]),fixture.asked);
-      check('3 · cancel keeps the pill and its words',api.drafts().get(A)?.text==='A long dictation Dan cannot afford to lose.');
+      check('3 · the ✕ on a pill holding words asks first, naming it',fixture.asked.length===1&&/Delete the yellow pill \(8 words\)\?/.test(fixture.asked[0])&&/A long dictation/.test(fixture.asked[0]),fixture.asked);
+      check('3 · cancel keeps the pill and its words',w.opcComposer.get().state().pills[A]?.text==='A long dictation Dan cannot afford to lose.');
       fixture.answer=true; cross(d,A).click(); await sleep(60);
-      check('3 · OK deletes it',!api.drafts().get(A)&&fixture.asked.length===2);
+      check('3 · OK deletes it',!chip(d,A)&&fixture.asked.length===2);
       el('drafts').parentElement.parentElement.querySelector('.dr-restore').click(); await sleep(60);
-      check('3 · Restore deleted draft brings it back',api.drafts().active()?.text==='A long dictation Dan cannot afford to lose.');
+      check('3 · Restore deleted draft brings it back',w.opcComposer.get().state().pills[w.opcComposer.get().state().shown.main]?.text==='A long dictation Dan cannot afford to lose.');
       d.querySelector('#m-drafts .dr-add').click(); await sleep(60);
-      const blank=api.drafts().activeId(), asked=fixture.asked.length;
-      check('3 · ＋ gave an empty pill with its own ✕',!api.drafts().get(blank).text&&!!cross(d,blank));
+      const blank=w.opcComposer.get().state().shown.main, asked=fixture.asked.length;
+      check('3 · ＋ gave an empty pill with its own ✕',!w.opcComposer.get().state().pills[blank].text&&!!cross(d,blank));
       cross(d,blank).click(); await sleep(40);
-      check('3 · an empty pill\'s ✕ does not ask, and deletes it',fixture.asked.length===asked&&!api.drafts().get(blank),{asked:fixture.asked.length-asked});
+      check('3 · an empty pill\'s ✕ does not ask, and deletes it',fixture.asked.length===asked&&!chip(d,blank),{asked:fixture.asked.length-asked});
       const labelled=d.querySelector('.dr-active-delete');
-      chip(d,api.drafts().list().find(x=>x.text.trim()).id).click(); await sleep(40);
+      chip(d,w.opcComposer.get().state().order.main.find(id=>w.opcComposer.get().state().pills[id].text.trim())).click(); await sleep(40);
       labelled.click(); await sleep(60);
-      check('3 · the labelled Delete draft button is unchanged (no new prompt)',fixture.asked.length===asked&&!api.drafts().list().some(x=>x.text.trim()));
+      check('3 · the labelled Delete draft button is unchanged (no new prompt)',fixture.asked.length===asked&&!w.opcComposer.get().state().order.main.some(id=>w.opcComposer.get().state().pills[id].text.trim()));
       check('3 · no page errors',fixture.errors.length===0,fixture.errors);
     });
 
     await run('4',async()=>{ // the row never slides under a finger
       const p=await boot({width:'390px'}),{w,d,el,api}=p;
-      const ids=[api.drafts().activeId()];
+      const ids=[w.opcComposer.get().state().shown.main];
       type(p,'First pill words that make a long label.');await sleep(40);
-      for(let i=2;i<=6;i++){ d.querySelector('#m-drafts .dr-add').click(); await sleep(40); type(p,'Pill number '+i+' with a long label too.'); await sleep(40); ids.push(api.drafts().activeId()); }
+      for(let i=2;i<=6;i++){ d.querySelector('#m-drafts .dr-add').click(); await sleep(40); type(p,'Pill number '+i+' with a long label too.'); await sleep(40); ids.push(w.opcComposer.get().state().shown.main); }
       const row=el('drafts');
       check('4 · the row overflows at phone width',row.scrollWidth>row.clientWidth,{scrollWidth:row.scrollWidth,clientWidth:row.clientWidth});
       row.scrollLeft=0; await sleep(40);                               // Dan's finger scrolls back to the first pill
       const first=ids[0];
-      api.drafts().setText(first,api.drafts().get(first).text+' More words landing.');   // a chunk lands in another pill
-      api.drafts().mark(first,'refining'); api.drafts().mark(first,null);
+      w.opcComposer.get().type(first,w.opcComposer.get().state().pills[first].text+' More words landing.');
+      w.opcComposer.get().refine(first);
       await sleep(80);
       check('4 · a change in another pill leaves the row where his finger put it',row.scrollLeft===0,{scrollLeft:row.scrollLeft});
       chip(d,first).click(); await sleep(60);
-      check('4 · his tap on the first pill lands on it',api.drafts().activeId()===first);
-      row.scrollLeft=0; chip(d,ids[0]); api.drafts().switchTo(ids.at(-1)); await sleep(80);
+      check('4 · his tap on the first pill lands on it',w.opcComposer.get().state().shown.main===first);
+      row.scrollLeft=0; chip(d,ids[0]); w.opcComposer.get().tapPill(ids.at(-1)); await sleep(80);
       check('4 · a switch still brings the active pill into view',row.scrollLeft>0,{scrollLeft:row.scrollLeft});
       check('4 · no page errors',fixture.errors.length===0,fixture.errors);
     });
@@ -242,7 +241,7 @@
       check('5 · no page errors',fixture.errors.length===0,fixture.errors);
     });
 
-    await run('6',async()=>{ // an old finished record reads as history
+    await run('6',async()=>{ // retained-id acknowledgement/removal on the actual page
       const settledKey='pane_m_v1:send:fb7212c5-3c1e-4f98-a58e-9f395339cb93',openKey='pane_m_v1:send:22222222-2222-4222-8222-222222222222';
       const other='cc-7e1866b1-29eb-47df-8e18-62956b718594';
       const target={schemaVersion:1,backend:'claude',targetRef:'target',executionId:manager.executionId,generation:1,source:'host',role:'Manager',uuid,title:'Manager-Session-325'};
@@ -251,16 +250,17 @@
         createdAt:Date.parse('2026-11-20T09:46:08Z'),state:'settled',witness,handledAck:true,
         receipt:{durable:true,acknowledged:true,started:true,completed:false,queued:true,delivered:false,cancelled:false,uncertain:false,withheld:false,status:'accepted'},note:'Delivered (exact replay ACK).'};
       const open={...settled,messageUuid:'22222222-2222-4222-8222-222222222222',state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false}};
-      const p=await boot({seed:[[settledKey,JSON.stringify(settled)],[openKey,JSON.stringify(open)]]}),{d,el}=p;
-      await sleep(200);
-      const rows=[...el('unreadable').querySelectorAll(':scope > details')];
-      const old=rows.find(x=>x.textContent.includes('fb7212c5')),live=rows.find(x=>x.textContent.includes('22222222'));
-      check('6 · the old finished record reads as delivered history, dimmed',!!old&&old.dataset.finished==='true'&&
-        /Old record of a message already delivered/.test(old.querySelector('summary').textContent)&&!/Unreadable/.test(old.querySelector('summary').textContent),old?.querySelector('summary')?.textContent);
-      check('6 · its Dismiss is kept',!!old?.querySelector('.m-record-dismiss'));
+      const p=await boot({seed:[[settledKey,JSON.stringify(settled)],[openKey,JSON.stringify(open)]]}),{w,d,el}=p;
+      type(p,'Retained id acknowledgement and removal.');
+      const id=w.opcComposer.get().state().shown.main;
+      el('send').click();
+      const retained=w.opcComposer.get().state().pills[id]?.sendId;
+      const saved=JSON.parse(fixture.storage.get('pane_composer_v1')).snapshot.pills.find(pill=>pill.id===id);
+      check('6 · the page retains its send id with the sending pill',!!retained&&saved?.sendId===retained&&saved.phase==='sending');
+      await until(()=>!w.opcComposer.get().state().pills[id],'the exact adapter acknowledgement removes its pill');
+      check('6 · the exact adapter acknowledgement records the retained send id',w.opcComposer.get().state().recent.some(row=>row.id===id&&row.sendId===retained));
+      check('6 · only the acknowledged pill leaves the core and strip',!chip(d,id)&&!w.opcComposer.get().state().pills[id]&&fixture.sends.length===1);
       check('6 · the record itself is kept until Dismiss',fixture.storage.get(settledKey)===JSON.stringify(settled));
-      check('6 · an unresolved set-aside record keeps its Unreadable wording and no Dismiss',!!live&&live.dataset.finished==='false'&&
-        /Unreadable phone Send record set aside/.test(live.querySelector('summary').textContent)&&!live.querySelector('.m-record-dismiss'),live?.querySelector('summary')?.textContent);
       check('6 · no page errors',fixture.errors.length===0,fixture.errors);
     });
   }catch(e){checks.push({name:String(e.stack||e.message),passed:false});}

@@ -4,11 +4,25 @@
   const COLOR = { yellow: '#f5c518', blue: '#63a7ff', green: '#6acb80', pink: '#ee86b1',
     orange: '#efa451', violet: '#b499ed', teal: '#5fc5c4', red: '#ed7b78' };
   const label = text => text.trim().replace(/\s+/g, ' ').slice(0, 32) || 'Empty';
+  function controls(doc, { finishSend = false, finishLabel = 'Finish and send' } = {}) {
+    const node = doc.createElement('span'); node.className = 'opc-dictation-controls';
+    if (finishSend) node.dataset.finishAction = 'true';
+    const button = (text, cls) => {
+      const b = doc.createElement('button'); b.type = 'button'; b.className = 'opc-note-button ' + cls; b.textContent = text; return b;
+    };
+    const microphone = button('🎙 Record', 'opc-dictation-mic'), chunkButton = button('⏎', 'opc-dictation-chunk');
+    microphone.dataset.idleLabel = 'Record';
+    const menu = doc.createElement('span'); menu.className = 'opc-dictation-menu'; menu.hidden = true;
+    const send = button(finishLabel, 'opc-dictation-send'), finish = button('Finish', 'opc-dictation-finish'),
+      cancel = button('Cancel', 'opc-dictation-cancel');
+    send.hidden = !finishSend; menu.append(send, finish, cancel); node.append(microphone, chunkButton, menu);
+    return { node, microphone, chunkButton, finishSend, finishMenu: { root: menu, send, finish, cancel } };
+  }
   // @beacon[
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads words only from the core preserves pill DOM nodes and caret on unrelated paints and calls the shared recorder tap owner. Delete has the core's one confirmation; Restore and Finish add none. No surface store queue target resolver or second recorder.,
+  //   comment=One textarea strip recorder controls and derived status view for any composer box. Reads core words and maps the visible caret through appended chunks and completed passage edits without another text store. Cancel send reads this box's waiting pill even after the box advances. Hardware opening shows starting; controls call the shared tap owner. No queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
@@ -17,13 +31,17 @@
       if (el) disposers.push(root.opcDictation.wireButton(el, action, { document: doc, ...options.input, ...extra }));
     };
     const shown = () => c.state().shown[box];
+    const waiting = s => {
+      const here = s.pills[s.shown[box]];
+      return here?.phase === 'waiting' ? here : (s.order[box] || []).map(id => s.pills[id]).find(p => p.phase === 'waiting' && p.work.some(j => j.kind === 'send'));
+    };
     const act = fn => { const out = fn(); if (out?.refused && !out.ask) options.notice?.(out.refused, false); return out; };
     const button = (className, text) => {
       const el = doc.createElement('button'); el.type = 'button'; el.className = className; el.textContent = text; return el;
     };
     const plus = options.strip ? button('dr-add', '＋') : null;
     if (plus) { plus.title = 'New pill'; plus.setAttribute('aria-label', 'New pill'); options.strip.append(plus); wire(plus, () => act(() => c.plus(box))); }
-    let visible = null;
+    let visible = null, previousJob = null;
     const input = () => act(() => c.type(shown(), textarea.value));
     textarea.addEventListener('input', input);
     disposers.push(() => textarea.removeEventListener('input', input));
@@ -45,7 +63,7 @@
     wire(options.finishMenu?.send, () => finish(true));
     wire(options.finishMenu?.finish, () => finish(false));
     wire(options.finishMenu?.cancel, () => { options.finishMenu.root.hidden = true; });
-    wire(options.cancelSend, () => act(() => c.cancelSend(shown())));
+     wire(options.cancelSend, () => act(() => c.cancelSend(waiting(c.state())?.id || shown())));
     wire(options.deleteButton, () => act(() => c.delete(shown())));
     wire(options.restoreButton, () => act(() => c.restore()));
     wire(options.undoButton, () => act(() => c.undo(shown())));
@@ -69,12 +87,24 @@
     }
     function paint(s) {
       const p = s.pills[s.shown[box]], frozen = p && ['waiting', 'sending'].includes(p.phase);
+      let resized = false;
       if (p && (visible !== p.id || textarea.value !== p.text)) {
-        const moved = visible !== p.id, a = textarea.selectionStart, b = textarea.selectionEnd, top = textarea.scrollTop;
+        const moved = visible !== p.id, before = textarea.value, a = textarea.selectionStart, b = textarea.selectionEnd, top = textarea.scrollTop;
+        let from = moved ? p.text.length : Math.min(a, p.text.length), to = moved ? p.text.length : Math.min(b, p.text.length);
+        if (!moved) {
+          const head = p.work[0], chunk = head?.kind === 'chunk' && head.stage === 'cleaning' && head.region;
+          if (doc.activeElement === textarea && a === b && b === before.length) from = to = p.text.length;
+          else if (chunk && p.text.startsWith(before) && doc.activeElement !== textarea) { from = head.region.start; to = head.region.end; }
+          else if (previousJob?.id !== head?.id && previousJob?.region) {
+            const { start, end } = previousJob.region, delta = p.text.length - before.length;
+            const map = pos => pos <= start ? pos : pos >= end ? pos + delta : start + Math.max(0, end - start + delta);
+            from = Math.min(p.text.length, map(a)); to = Math.min(p.text.length, map(b));
+          }
+        }
         textarea.value = p.text;
-        textarea.setSelectionRange(moved ? p.text.length : Math.min(a, p.text.length), moved ? p.text.length : Math.min(b, p.text.length));
+        textarea.setSelectionRange(from, to);
         textarea.scrollTop = moved ? textarea.scrollHeight : top;
-        options.resized?.();
+        resized = true;
       }
       textarea.readOnly = !s.owner || !!frozen;
       if (p) {
@@ -109,14 +139,14 @@
           if (left < options.strip.scrollLeft || right > options.strip.scrollLeft + options.strip.clientWidth) options.strip.scrollLeft = Math.max(0, left - 24);
         }
       }
-      if (options.status) options.status.textContent = p ? c.status(p.id) : '';
+      if (options.status) options.status.textContent = options.statusText ? options.statusText(s, p, waiting(s)) : p ? c.status(p.id) : '';
       if (options.recorderStatus) options.recorderStatus.textContent = c.recorderLine();
       if (options.ownerStatus) {
         options.ownerStatus.hidden = s.owner;
         options.ownerStatus.textContent = s.owner ? '' : 'The pills are open in another tab. Take them back to write here.';
       }
       if (options.takeBack) options.takeBack.hidden = s.owner;
-      if (options.cancelSend) options.cancelSend.hidden = p?.phase !== 'waiting';
+      if (options.cancelSend) options.cancelSend.hidden = !waiting(s);
       if (options.restoreButton) options.restoreButton.hidden = !s.bin;
       if (options.undoButton) options.undoButton.disabled = !s.owner || !!frozen || p?.undo == null;
       if (options.deleteButton) options.deleteButton.disabled = !s.owner || !!frozen;
@@ -124,8 +154,8 @@
       const mode = s.recorder.mode, hasFailure = failed().length > 0;
       if (options.microphone) {
         options.microphone.disabled = !s.owner;
-        options.microphone.textContent = mode === 'recording' ? '⏸' : mode === 'paused' ? '▶' : hasFailure ? '↻' : '🎙';
-        options.microphone.dataset.state = mode === 'off' ? (hasFailure ? 'failed' : 'idle') : mode;
+        options.microphone.textContent = s.recorder.starting ? '🎙' : mode === 'recording' ? '⏸' : mode === 'paused' ? '▶' : hasFailure ? '↻' : '🎙' + (options.microphone.dataset.idleLabel ? ' ' + options.microphone.dataset.idleLabel : '');
+        options.microphone.dataset.state = s.recorder.starting ? 'starting' : mode === 'off' ? (hasFailure ? 'failed' : 'idle') : mode;
         const title = mode === 'off' && hasFailure ? 'A chunk failed. Tap ↻ to retry; hold ↻ to discard it. Its audio stays on the server.' : c.recorderLine();
         options.microphone.title = title;
         options.microphone.setAttribute('aria-label', title);
@@ -138,6 +168,10 @@
       }
       if (options.keyboardButton) options.keyboardButton.hidden = mode !== 'off';
       visible = p?.id || null;
+      const head = p?.work[0];
+      previousJob = head && ['chunk', 'refine'].includes(head.kind) ? { id: head.id, region: head.region } : null;
+      // Geometry callbacks must see the completed strip/status/control paint.
+      if (resized) options.resized?.();
     }
     const unsubscribe = c.subscribe(paint);
     return { paint: () => paint(c.state()), destroy() {
@@ -146,6 +180,6 @@
       chips.clear(); plus?.remove();
     } };
   }
-  root.opcComposerView = Object.freeze({ mount, COLOR });
+  root.opcComposerView = Object.freeze({ mount, controls, COLOR });
   if (typeof module === 'object' && module.exports) module.exports = root.opcComposerView;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

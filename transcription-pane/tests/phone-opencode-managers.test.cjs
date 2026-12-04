@@ -1,6 +1,7 @@
-// Phone OpenCode Managers: the shared server-journal client and the phone's draft-clear evidence rules, offline.
-// Real static/opencode-manager.js and phone static/m.js in a Node VM; a fake pane route family only (no live pane,
-// OpenCode, inference, credentials or browser). The UI scenarios are in phone-opencode-managers.html.
+// Phone OpenCode Managers: the shared server-journal client, and the phone's own Send and launch adapters
+// (the shared composer and its retained ids), offline. Real static/opencode-manager.js, composer-family files
+// and phone static/m.js in a Node VM; a fake pane route family only (no live pane, OpenCode, inference,
+// credentials or browser). The UI scenarios are in phone-opencode-managers.html.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -9,12 +10,19 @@ const vm=require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
 const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
-const {createHash, webcrypto}=require('node:crypto');
+const {createHash, randomUUID, webcrypto}=require('node:crypto');
 
 const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
 const PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
 const REFINE_DEFAULTS=fs.readFileSync(path.join(__dirname,'../static/refine-defaults.js'),'utf8');
 const REFINE_CORE=fs.readFileSync(path.join(__dirname,'../static/refine-core.js'),'utf8');
+const STRUCTURE_PASS = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
+const DICTATION = fs.readFileSync(path.join(__dirname, '../static/dictation.js'), 'utf8');
+const COMPOSER_CORE = fs.readFileSync(path.join(__dirname, '../static/composer-core.js'), 'utf8');
+const COMPOSER = fs.readFileSync(path.join(__dirname, '../static/composer.js'), 'utf8');
+const COMPOSER_VIEW = fs.readFileSync(path.join(__dirname, '../static/composer-view.js'), 'utf8');
+const PHONE_COMPOSER = fs.readFileSync(path.join(__dirname, '../static/phone-composer.js'), 'utf8');
+const COMPOSER_DELIVERY = fs.readFileSync(path.join(__dirname, '../static/composer-delivery.js'), 'utf8');
 const REFINE_SETTINGS=fs.readFileSync(path.join(__dirname,'../static/refine-settings.js'),'utf8');
 const CONTEXT_SERVICE=fs.readFileSync(path.join(__dirname,'../static/context-service.js'),'utf8');
 const ORDER=fs.readFileSync(path.join(__dirname,'../static/manager-order.js'),'utf8');
@@ -271,206 +279,461 @@ test('guarded Refine context carries whole or explicit budgeted history and exac
   await assert.rejects(()=>client.context({...server.targetFor(SID_A),witness:WITNESS_C},'whole',51200));
 });
 
-// ---- the phone's own rules, loaded from the real m.js with a null DOM and its start() never run.
-function phoneRules(server,{storage=new Storage(),dom=false,ownership=false,drafts=false,launching=false}={}){
+// ---- the phone's own adapter rules, loaded from the real m.js with its start() never run. The page's one
+// composer is opcComposer.get(); views are mounted on this file's inert DOM as the page mounts them. Every
+// observation is the public page/composer state, the saved core snapshot, or the fake server's exact intent and
+// POST record. The fixture only strips start() and reads the public phoneManager: no deleted private owner is
+// exposed and no product function body is changed.
+function phoneRules(server,{storage=new Storage(),dom=false}={}){
   const requests=[],elements=new Map(),heldDialogs=[];
   const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET',opts.body ? JSON.parse(opts.body) : null]); return server.handle(url,opts); };
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
-  const element=()=>({value:'',textContent:'',children:[],style:{setProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){}},
-    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},setAttribute(){},toggleAttribute(){},
-    addEventListener(name,fn){this['on'+name]=fn;},querySelector(){return null;},querySelectorAll(){return [];},setSelectionRange(){},blur(){},
-    scrollHeight:100,clientHeight:100,getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
+  const element=()=>({value:'',textContent:'',checked:false,hidden:false,disabled:false,readOnly:false,children:[],parentNode:null,
+    get firstChild(){return this.children[0] || null;},get lastChild(){return this.children[this.children.length-1] || null;},
+    style:{setProperty(){},removeProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){},contains(){return false;}},
+    append(...nodes){this.children.push(...nodes);},appendChild(node){this.children.push(node);return node;},
+    replaceChildren(...nodes){this.children=nodes;},insertBefore(node){this.children.push(node);return node;},remove(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},
+    addEventListener(name,fn){this['on'+name]=fn;},removeEventListener(){},querySelector(){return null;},querySelectorAll(){return [];},
+    setSelectionRange(){},blur(){},focus(){},scrollIntoView(){},closest(){return null;},
+    scrollHeight:100,clientHeight:100,offsetWidth:0,offsetLeft:0,scrollTop:0,scrollLeft:0,scrollWidth:0,
+    getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
   const el=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
-  // Leg 9: the real page always carries refine-core.js beside m.js (paintComposerWarning reaches it through the
-  // draft-clear path), and a document stub with addEventListener needs its removeEventListener counterpart.
-  ctx.document={getElementById:id=>dom?el(id):null,addEventListener(){},removeEventListener(){},createElement:element};
+  ctx.document={hidden:false,getElementById:id=>dom?el(id):null,addEventListener(){},removeEventListener(){},createElement:element};
   ctx.opcStatusToast={confirmHeldSend:async details=>{heldDialogs.push(details);return true;}};
   ctx.navigator={clipboard:{writeText:async()=>{}}};
   ctx.location={href:'http://pane.test/m',search:'',origin:'http://pane.test'};
   ctx.performance={now:()=>Date.now()};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis; window.matchMedia=()=>({matches:false,addEventListener(){},addListener(){}});',ctx);
-  vm.runInContext(SHARED,ctx);
-  vm.runInContext(ORDER,ctx);
-  vm.runInContext(REFINE_CORE,ctx);
-  if(drafts){vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/edit-records.js'),'utf8'),ctx);vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/drafts.js'),'utf8'),ctx);}
-  // Boot/exposure only: return references to the existing private owners without changing any handler body.
-  let source=PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n');
-  if(ownership){assert.equal(source.split('  return {start:phoneStart,').length,2);source=source.replace('  return {start:phoneStart,','  return {fixture:{opening:phoneSendOpeningOpenCode,send:phoneSend,renderJournals},start:phoneStart,');}
-  if(launching)source=source.replace('  return {start:phoneStart,','  return {fixture:{launchNew:phoneLaunchNewBox,launchSub:phoneLaunchNewSub,addedWrite:phoneAddedWrite,ocLaunch},start:phoneStart,');
-  vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+source+'\nglobalThis.__phone=phoneManager;',ctx);
-  return {ctx,api:ctx.__phone,storage,requests,heldDialogs,el:id=>el('m-'+id)};
+  vm.runInContext(SHARED+'\n'+ORDER+'\n'+REFINE_CORE,ctx);
+  vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+
+    PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
+  const composer=ctx.opcComposer.get();
+  // The real box view on this file's inert DOM: its textarea is the box as Dan sees it (a chip strip is
+  // passed only where a case reads it).
+  function mount(box,{textarea,strip,status}={}){
+    const options={composer,box,textarea:el('m-'+textarea),document:ctx.document,notice:()=>{}};
+    if(strip)options.strip=el('m-'+strip);
+    if(status)options.status=el('m-'+status);
+    return ctx.opcComposerView.mount(options);
+  }
+  return {ctx,api:ctx.__phone,composer,storage,requests,heldDialogs,el:id=>el('m-'+id),mount};
 }
-
-for(const which of ['new','sub'])for(const result of ['created','failed','uncertain','edited meanwhile'])
-test('session-start C8 words on OpenCode '+which+' launch: '+result,async()=>{
-  const server=fakePane(),f=phoneRules(server,{dom:true,drafts:true,launching:true});
-  f.api.drafts().load('An independent main draft stays here.');
-  f.el('draft').value='An independent main draft stays here.';
-  f.api.fixture.ocLaunch.models=[{providerID:'openrouter',id:'deepseek/flash'}];
-  f.el('new-runtime').value='opencode';f.el('new-oc-model').value='0';f.el('new-oc-variant').value='medium';
-  f.el('new-name').value='Manager-Session-356';f.el('new-opening').checked=false;
-  f.el('sub-form').dataset.name='Manager-Session-355-a';f.el('sub-text').value='Reason:';
-  const words='The complete '+which+' words before launch. 😀\n\nA second paragraph.';
-  f.api.fixture.addedWrite(which,words);
-  if(result==='failed')server.control.rejectLaunch=true;
-  if(result==='uncertain')server.control.unknownLaunch=true;
-  // Choosing elsewhere stops adoption on the existing selection rule, exercising openingNotSent without Send.
-  server.control.afterLaunch=()=>{
-    f.api.state.selectionEpoch++;
-    if(result==='edited meanwhile')f.api.fixture.addedWrite(which,'Later words typed while launching.');
-  };
-  await (which==='new'?f.api.fixture.launchNew():f.api.fixture.launchSub());
-  const records=[...f.storage.map].filter(([key])=>key.startsWith('pane_m_v1:drafts:'))
-    .map(([,raw])=>JSON.parse(raw)).filter(record=>record.key==='session-start:'+which);
-  const latest=records.sort((a,b)=>b.rev-a.rev)[0];
-  const expected=result==='created'?'':result==='edited meanwhile'?'Later words typed while launching.':words;
-  assert.equal(f.el(which+'-added').value,expected);
-  assert.equal(latest?.text,expected);
-  assert.equal(server.calls.create,1);
-  assert.equal(server.calls.send,0);
-  assert.ok(f.api.drafts().list().some(draft=>draft.text==='An independent main draft stays here.'));
-  const launch=[...f.storage.map].find(([key])=>key.startsWith('pane_m_v1:manager:opencode:launch:'));
-  assert.ok(JSON.parse(launch[1]).opening.includes(words));
-  if(result==='created')assert.ok(f.api.drafts().list().some(draft=>draft.text.includes(words)),
-    'The existing openingNotSent hand-back still owns the opening after choosing elsewhere');
-});
 
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 async function until(fn) { for(let i=0;i<100;i++){if(fn())return;await turn();}throw Error('Named phone ownership event was not reached'); }
-for(const ending of ['ACK','transport error']) test('U53 I2 actual phone adapter release opens Send and RA&S before A HTTP finishes; late '+ending+' cannot retire B',async()=>{
-  const server=fakePane(),f=phoneRules(server,{dom:true}),target=server.targetFor(SID_A),finishers=new Map();
-  f.api.state.target={...target,title:'Offline phone Manager'};f.api.state.selected=SID_A;
+const mainTarget=(server,sid=SID_A)=>({...server.targetFor(sid),title:'Offline phone Manager'});
+// The ordinary phone page: its one composer, the real main box view on the inert DOM, and a validated Manager.
+function phoneSendBox(server,storage){
+  const f=phoneRules(server,{dom:true,...(storage ? {storage} : {})});
+  f.mount('main',{textarea:'draft'});
+  f.api.state.target=mainTarget(server);
+  f.api.state.selected=SID_A;
+  return f;
+}
+// Dan types in the shown main pill through the mounted box, as the page's input event does.
+function typeMain(f,text){ f.el('draft').value=text;f.el('draft').oninput();return f.composer.state().shown.main; }
+const sendPosts=(f)=>f.requests.filter(([url,method])=>url==='/api/opencode/send'&&method==='POST');
+const intentPosts=(f)=>f.requests.filter(([url,method])=>url==='/api/opencode/intent'&&method==='POST');
+const savedSnapshot=f=>JSON.parse(f.storage.getItem('pane_composer_v1')).snapshot;
+
+for(const which of ['new','sub'])for(const result of ['created','failed','uncertain','edited meanwhile'])
+test('session-start words on an OpenCode '+which+' launch: '+result,async()=>{
+  const server=fakePane(),f=phoneRules(server,{dom:true}),core=f.composer;
+  // Dan's own main words stand in the main box the whole time.
+  const mainWords='An independent main draft stays here.';
+  core.type(core.state().shown.main,mainWords);
+  // The real page loads the OpenCode catalog through openNewManager/openNewSub (never a private launch object).
+  f.el('new-runtime').value='opencode';
+  if(which==='new')await f.api.openNewManager();
+  else await f.api.openNewSub();
+  await until(()=>f.el('new-oc-model').children.length>0);
+  f.el('new-oc-model').value='0';
+  if(which==='new'){
+    f.el('new-name').value='Manager-Session-356';
+    f.el('new-opening').checked=false;      // Dan's paragraphs alone are the opening
+  }else{
+    f.el('sub-form').dataset.name='Manager-Session-355-a';
+    f.el('sub-text').value='Reason:';
+  }
+  const words='The complete '+which+' words before launch. 😀\n\nA second paragraph.';
+  core.type(core.state().shown[which],words);
+  f.mount(which,{textarea:which+'-added'});
+  assert.equal(f.el(which+'-added').value,words,'the launch box shows the words it will carry');
+  if(result==='failed')server.control.rejectLaunch=true;
+  if(result==='uncertain')server.control.unknownLaunch=true;
+  let later=null;
+  server.control.afterLaunch=()=>{
+    // Choosing elsewhere stops adoption on the existing selection rule, exercising openingNotSent without Send.
+    f.api.state.selectionEpoch++;
+    if(result==='edited meanwhile'){
+      // Editing a frozen input opens a fresh pill through the ordinary core/open-box rule; the launch pill
+      // keeps its own exact words and the later words are never cleared by the earlier acknowledgement.
+      core.openBox(which,which,null);
+      later=core.state().shown[which];
+      core.type(later,'Later words typed while launching.');
+    }
+  };
+  await (which==='new'?f.api.launchManager():f.api.launchNewSub());
+  const launch=[...f.storage.map].filter(([key])=>key.startsWith('pane_m_v1:composer-operations:opencode:launch:')).map(([,raw])=>JSON.parse(raw))[0];
+  assert.ok(launch,'the accepted launch intent is retained');
+  assert.ok(launch.opening.includes(words),'the launch holds the exact words as its opening');
+  assert.equal(launch.intent.name,which==='new'?'Manager-Session-356':'Manager-Session-355-a');
+  assert.equal(server.calls.intent,1);
+  assert.equal(server.calls.create,1);
+  assert.equal(server.calls.send,0,'a launch never sends its opening as a message here');
+  const pills=core.state().pills,ordered=core.state().order[which].map(id=>pills[id]).filter(Boolean);
+  const kept=ordered.filter(p=>p.text);
+  const snapshot=savedSnapshot(f);
+  if(result==='created'){
+    assert.equal(kept.length,0,'the launch pill clears only once the launch holds its opening');
+    assert.ok(core.state().order.main.map(id=>pills[id]).some(p=>p.text.includes(words)),
+      'the held opening is handed to a main pill, unsent');
+  }else if(result==='edited meanwhile'){
+    assert.equal(kept.length,1);
+    assert.equal(kept[0].text,'Later words typed while launching.');
+    assert.equal(core.state().shown[which],later,'the later words own the box now');
+    assert.equal(f.el(which+'-added').value,'Later words typed while launching.');
+    assert.equal(snapshot.pills.find(p=>p.id===later)?.text,'Later words typed while launching.');
+    assert.ok(core.state().order.main.map(id=>pills[id]).some(p=>p.text.includes(words)),
+      'the held opening still reaches a main pill and the later words are not on the launch pill');
+    assert.equal(ordered.filter(p=>p.text===words).length,0);
+  }else{
+    assert.equal(kept.length,1,'the failed or unconfirmed launch keeps its exact words on the retained pill');
+    assert.equal(kept[0].text,words);
+    assert.equal(kept[0].phase,'failed');
+    assert.equal(snapshot.pills.find(p=>p.id===kept[0].id)?.text,words,'the saved core snapshot keeps the words');
+    if(result==='failed'){
+      assert.equal(f.api.state.launch,null);
+      assert.equal(f.el(which+'-added').value,words,'the reopened form shows the failed pill and its kept words');
+    }else{
+      assert.equal(f.api.state.launch?.phase,'waiting','the uncertain launch watch stays');
+      assert.equal(f.el(which+'-added').value,words);
+      const created=server.calls.create;
+      await (which==='new'?f.api.launchManager():f.api.launchNewSub());
+      assert.equal(server.calls.create,created,'a repeated Start only checks the same retained launch; it never creates again');
+      assert.equal(server.calls.intent,1);
+      assert.equal(server.calls.send,0);
+    }
+  }
+  // Dan's independent main words are untouched in the core and in its saved snapshot; no old draft store exists.
+  assert.equal(core.state().order.main.map(id=>pills[id]).filter(p=>p.text===mainWords).length,1);
+  assert.equal(savedSnapshot(f).pills.filter(p=>p.text===mainWords).length,1);
+  assert.equal([...f.storage.map.keys()].some(key=>key==='pane_m_v1:draft'||key.startsWith('pane_m_v1:drafts:')),false);
+});
+
+for(const ending of ['ACK','transport error'])
+test('U53 I2 one core Send slot: B waits for A and a late first completion cannot retire it; late '+ending,async()=>{
+  const server=fakePane(),f=phoneSendBox(server),core=f.composer,finishers=new Map();
   server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
   const aText='  Released phone A 😀\nparagraph Ω  ',bText='  Phone B exact words 雪\nparagraph β  ';
-  f.el('draft').value=aText;const a=f.api.send();await until(()=>finishers.size===1);
-  const first=[...server.ops.values()][0],key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('release').children.length,1);
-  let finishPoll;server.control.afterReceipt=()=>{server.control.afterReceipt=null;return new Promise(resolve=>{finishPoll=resolve;});};
-  const polling=f.api.pollReceipts();await until(()=>finishPoll);
-  f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
-  assert.equal(f.el('send').disabled,false,'the actual phone adapter must retire A before its HTTP observation returns');
-  assert.equal(f.el('ras-refine').disabled,false);assert.equal(f.el('draft').value,aText);
-  f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
-  const second=[...server.ops.values()][1],owner=f.api.state.sending;
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
-  f.el('status').textContent='B owns current progress';finishPoll();await polling;
-  assert.equal(f.el('status').textContent,'B owns current progress','late released A poll cannot replace B progress');
-  assert.equal(f.api.state.sending,owner);assert.equal(f.el('draft').value,bText);
-  if(ending==='ACK')finishers.get(first.operationId).resolve();else finishers.get(first.operationId).reject(Error('Scheduled old A transport loss'));
+  const aPill=typeMain(f,aText),a=f.api.send();
+  await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0];
+  assert.equal(server.calls.intent,1);
+  assert.equal(server.calls.send,1);
+  assert.deepEqual([first.intent.target.sessionId,first.intent.original,first.intent.submitted],[SID_A,aText,aText.trim()]);
+  assert.match(first.nativeId,/^msg_[a-f0-9]{12}[A-Za-z0-9]{14}$/);
+  assert.equal(core.state().pills[aPill].sendId,first.operationId,'the pill holds the retained operation id');
+  assert.equal(core.state().pills[aPill].to.sessionId,SID_A);
+  assert.equal(core.state().pills[aPill].to.title,'Offline phone Manager');
+  assert.equal(core.state().sendingNow,aPill);
+  // The main box is usable while A is on its way: a fresh pill, never a frozen box (the Release UI is gone).
+  const bPill=core.state().shown.main;
+  assert.notEqual(bPill,aPill);
+  assert.equal(f.el('draft').value,'');
+  assert.equal(f.el('draft').readOnly,false);
+  typeMain(f,bText);
+  const b=f.api.send();
+  await turn();
+  // B is held in the one core Send slot: no intent, no POST, no second native message.
+  assert.equal(core.state().pills[bPill].phase,'waiting');
+  assert.equal(core.state().pills[bPill].text,bText);
+  assert.match(core.status(bPill),/one at a time/);
+  assert.equal(core.state().sendingNow,aPill);
+  assert.equal(server.calls.intent,1);
+  assert.equal(server.calls.send,1);
+  assert.equal(server.ops.size,1);
+  // A's late completion frees the slot and starts B automatically; it can neither retire B nor take B's words.
+  if(ending==='ACK')finishers.get(first.operationId).resolve();
+  else finishers.get(first.operationId).reject(Error('Scheduled old A transport loss'));
   await a;
-  assert.equal(f.api.state.sending,owner,'A finally cannot retire B');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,bText);
-  const saved=JSON.parse(f.storage.getItem(key(first.operationId)));
-  assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.intent.original,aText);assert.equal(saved.intent.submitted,aText.trim());
-  const pending=JSON.parse(f.storage.getItem(key(second.operationId)));assert.equal(pending.intent.original,bText);assert.equal(pending.releasedAt,undefined);
-  const recovered=new Storage();for(const [key,value] of f.storage.map)recovered.setItem(key,value);
-  const reload=phoneRules(server,{dom:true,storage:recovered});reload.api.state.target=target;reload.api.state.selected=SID_A;
-  reload.el('draft').value=bText;await reload.api.send();assert.equal(server.calls.send,2,'recovered B only queries; no duplicate POST');
-  finishers.get(second.operationId).resolve();await b;
-  assert.equal(f.el('draft').value,'');assert.equal(f.el('send').disabled,false);assert.equal(f.el('ras-refine').disabled,false);
-  assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(server.calls.send,2);assert.equal(f.heldDialogs.length,1);
+  await until(()=>finishers.size===2);
+  assert.equal(core.state().sendingNow,bPill,'a late first completion cannot retire the second core Send');
+  assert.equal(core.state().pills[bPill].phase,'sending');
+  if(ending==='ACK')assert.equal(core.state().pills[aPill],undefined);
+  else {
+    const left=core.state().pills[aPill];
+    assert.equal(left.phase,'failed');
+    assert.equal(left.text,aText);
+    assert.equal(left.sendId,first.operationId);
+  }
+  const second=[...server.ops.values()][1];
+  assert.equal(second.intent.original,bText);
+  assert.equal(second.intent.target.sessionId,SID_A);
+  assert.equal(server.calls.send,2);
+  // A reload restores B's exact words and retained id but starts no work at all.
+  const recovered=new Storage();
+  for(const [key,value] of f.storage.map)recovered.setItem(key,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered});
+  assert.equal(reload.requests.length,0,'a reload posts nothing by itself');
+  const restored=reload.composer.state().pills[bPill];
+  assert.equal(restored.text,bText);
+  assert.equal(restored.sendId,second.operationId);
+  assert.equal(restored.to.sessionId,SID_A);
+  assert.equal(restored.phase,'failed');
+  assert.match(restored.note,/may have arrived|same saved id/);
+  // A later explicit retry uses that retained id and the captured destination, never the newly chosen Manager.
+  server.addSession(SID_B,'Manager B');
+  reload.api.state.target=mainTarget(server,SID_B);
+  reload.api.state.selected=SID_B;
+  reload.mount('main',{textarea:'draft'});
+  reload.composer.tapPill(bPill);
+  assert.equal(reload.el('draft').value,bText);
+  await reload.api.send();
+  assert.equal(server.calls.send,2,'the retained-id retry observes the one delivery; it never POSTs a second message');
+  const retry=intentPosts(reload).at(-1)[2];
+  assert.equal(retry.operationId,second.operationId);
+  assert.equal(retry.target.sessionId,SID_A);
+  assert.equal(retry.original,bText);
+  assert.equal(reload.composer.state().pills[bPill],undefined);
+  assert.equal(server.messages.get(SID_A).history.filter(m=>m.payload.text===bText.trim()).length,1);
+  // The original tab's held observation still answers with that same delivery and adds nothing.
+  finishers.get(second.operationId).resolve();
+  await b;
+  assert.equal(server.calls.send,2);
+  assert.equal(server.ops.size,2);
 });
-for(const ending of ['ACK','transport error','journal error']) test('U53 first-message phone release opens both actions before HTTP; late '+ending+' preserves ordinary B owner and progress',async()=>{
-  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true}),target=server.targetFor(SID_A),finishers=new Map();
-  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+
+for(const ending of ['ACK','transport error','snapshot error'])
+test('U53 a launch opening handed to the core owns the one Send slot before its HTTP finishes; late '+ending+' keeps main and B',async()=>{
+  const server=fakePane(),f=phoneSendBox(server),core=f.composer,finishers=new Map();
   server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
-  const opening='  Phone opening A 😀\nexact paragraph Ω  ',main='  Independent phone main 雪\nkeep this β  ',bText='  Ordinary phone B λ\nexact paragraph  ';
-  f.el('draft').value=main;f.storage.setItem('pane_m_v1:draft',JSON.stringify({text:main,target:SID_A}));
-  const a=f.api.fixture.opening(SID_A,opening);await until(()=>finishers.size===1);
-  const first=[...server.ops.values()][0],key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
-  assert.equal(JSON.parse(f.storage.getItem(key(first.operationId))).handledAck,true);
-  await f.api.pollReceipts();assert.equal(server.calls.receipt,0,'the existing phone poll skips handled opening ACKs; execute still owns its observation');
-  f.el('release').children[0].onclick();await until(()=>JSON.parse(f.storage.getItem(key(first.operationId))).releasedAt);
-  const released=JSON.parse(f.storage.getItem(key(first.operationId)));
-  assert.equal(f.el('send').disabled,false,'first-message phone release must open Send before A HTTP settles');
-  assert.equal(f.el('ras-refine').disabled,false,'first-message phone release must open Refine, then Send before A HTTP settles');
-  assert.equal(f.el('release').children.length,0);assert.equal(f.el('draft').value,main);assert.equal(JSON.parse(f.storage.getItem('pane_m_v1:draft')).text,main);
-  f.el('draft').value=bText;f.api.state.draftRevision++;const b=f.api.send();await until(()=>finishers.size===2);
-  const second=[...server.ops.values()][1],owner=f.api.state.sending;assert.equal(owner.operationId,second.operationId);
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);
-  f.el('status').textContent='Ordinary phone B owns current progress';assert.equal(f.api.state.sending,owner);
-  const set=f.storage.setItem.bind(f.storage);let denied=0;
-  if(ending==='journal error')f.storage.setItem=(name,value)=>{if(name===key(first.operationId)&&denied++<2)throw Error('Scheduled A late journal write failure');return set(name,value);};
-  if(ending==='transport error')finishers.get(first.operationId).reject(Error('Scheduled first-message A transport loss'));else finishers.get(first.operationId).resolve();
-  await a;f.storage.setItem=set;
-  assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire ordinary B');
-  assert.equal(f.el('status').textContent,'Ordinary phone B owns current progress','old first-message response/catch cannot replace B progress');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,bText);
-  // A scheduled journal failure prevents the execute result from being stored. Recover that exact
-  // late evidence through the unchanged shared query owner after the real adapter catch has run.
-  if(ending==='journal error')await f.ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:f.storage}).poll(JSON.parse(f.storage.getItem(key(first.operationId))));
-  const saved=JSON.parse(f.storage.getItem(key(first.operationId))),pending=JSON.parse(f.storage.getItem(key(second.operationId)));
-  assert.equal(saved.releasedAt,released.releasedAt);assert.equal(saved.nativeId,first.nativeId);assert.equal(saved.receipt.acknowledged,true);
-  assert.equal(saved.intent.original,opening);assert.equal(saved.intent.submitted,opening.trim());assert.equal(saved.opening,true);assert.equal(saved.handledAck,true);
-  assert.equal(pending.intent.original,bText);assert.equal(pending.intent.submitted,bText.trim());assert.equal(pending.releasedAt,undefined);
-  const recovered=new Storage();for(const [name,value] of f.storage.map)recovered.setItem(name,value);
-  const reload=phoneRules(server,{dom:true,storage:recovered});assert.equal(reload.requests.length,0,'reload does not automatically post either operation');
-  const client=f.ctx.opcOpenCodeManager.create({prefix:'pane_m_v1:manager',storage:f.storage});await client.execute(saved);assert.equal(server.calls.send,2,'released opening cannot execute again');
-  finishers.get(second.operationId).resolve();await b;assert.equal(f.el('draft').value,'');assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(f.heldDialogs.length,1);
-  assert.equal(server.calls.send,2);for(const rec of [first,second])assert.equal(f.requests.filter(([url,method,body])=>url==='/api/opencode/send'&&method==='POST'&&body.operationId===rec.operationId).length,1);
-  if(ending==='journal error')assert.equal(denied,2,'the scheduled IO failure reaches the real opening catch');
+  const main='  Independent phone main 雪\nkeep this β  ',opening='  Opening phone A 😀\nexact words  ',bText='  Ordinary phone B λ\nexact paragraph  ';
+  const mainPill=typeMain(f,main);
+  // The launch opening is handed to the same core, exactly as postOpening does, with its retained Send id.
+  const openingSendId=randomUUID();
+  const staged=core.receive(opening,{box:'main',to:mainTarget(server),send:true,sendId:openingSendId});
+  const aPill=staged.pill;
+  await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0];
+  assert.equal(first.operationId,openingSendId,'the retained opening id is the Send id');
+  assert.deepEqual([first.intent.target.sessionId,first.intent.original,first.intent.submitted],[SID_A,opening,opening.trim()]);
+  assert.equal(core.state().sendingNow,aPill);
+  assert.equal(core.state().pills[mainPill].text,main,'the opening never overwrites Dan’s main words');
+  assert.equal(f.el('draft').value,main,'Dan’s box still shows his own words');
+  // A new pill is the ordinary way to say B; it waits in the one slot.
+  core.plus('main');
+  const bPill=core.state().shown.main;
+  assert.notEqual(bPill,mainPill);
+  typeMain(f,bText);
+  const b=f.api.send();
+  await turn();
+  assert.equal(core.state().sendingNow,aPill);
+  assert.equal(core.state().pills[bPill].phase,'waiting');
+  assert.equal(server.calls.send,1);
+  const aSettled=until(()=>{const p=core.state().pills[aPill];return !p||p.phase==='failed';});
+  const set=f.storage.setItem.bind(f.storage);
+  let denied=0;
+  if(ending==='snapshot error')
+    f.storage.setItem=(key,value)=>{if(key==='pane_composer_v1'&&denied<1){denied++;throw new Error('Scheduled A late snapshot failure');}return set(key,value);};
+  if(ending==='transport error')finishers.get(first.operationId).reject(Error('Scheduled first-message A transport loss'));
+  else finishers.get(first.operationId).resolve();
+  await aSettled;
+  f.storage.setItem=set;
+  // A's late completion starts B; it cannot retire B, and nothing reclassifies A's own outcome.
+  assert.equal(core.state().sendingNow,bPill);
+  assert.equal(core.state().pills[bPill].phase,'sending');
+  assert.equal(core.state().pills[mainPill].text,main);
+  if(ending==='transport error'){
+    const left=core.state().pills[aPill];
+    assert.equal(left.phase,'failed');
+    assert.equal(left.text,opening);
+  }else assert.equal(core.state().pills[aPill],undefined);
+  assert.equal(server.calls.send,2);
+  if(ending==='snapshot error'){
+    assert.equal(denied,1);
+    assert.match(f.el('status').textContent,/could not be saved for reload/);
+  }
+  const second=[...server.ops.values()][1];
+  assert.equal(second.intent.original,bText);
+  assert.equal(second.intent.target.sessionId,SID_A);
+  finishers.get(second.operationId).resolve();
+  await b;
+  assert.equal(core.state().sendingNow,null);
+  assert.equal(core.state().pills[bPill],undefined);
+  assert.equal(core.state().pills[mainPill].text,main,'B’s acknowledgement clears only B’s pill');
+  assert.equal(server.calls.send,2);
+  assert.equal(f.heldDialogs.length,0,'no retry or held-send question is ever asked');
+  for(const record of [first,second])
+    assert.equal(sendPosts(f).filter(([, ,body])=>body.operationId===record.operationId).length,1,'one POST per operation id');
+  // A reload is manual, and Dan's independent main words survive it.
+  const recovered=new Storage();
+  for(const [key,value] of f.storage.map)recovered.setItem(key,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered});
+  assert.equal(reload.requests.length,0,'a reload starts nothing');
+  assert.ok(Object.values(reload.composer.state().pills).some(p=>p.text===main));
 });
-test('U53 first-message phone release wakes staged Reply once; old completion keeps main and staged words; reload is manual',async()=>{
-  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true,drafts:true}),target=server.targetFor(SID_A),finishers=new Map();
-  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
+
+test('one tab owns the core snapshot: a second tab restores the retained id and cannot deliver the same message twice',async()=>{
+  const server=fakePane(),f=phoneSendBox(server),core=f.composer,finishers=new Map();
   server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
-  const main='  Independent main phone words Ω  ',opening='  Opening phone A 😀\nexact words  ',replyText='  Staged phone Reply B 雪\nexact words  ',store=f.api.drafts();
-  f.el('draft').value=main;store.load(main);const mainId=store.activeId(),a=f.api.fixture.opening(SID_A,opening);await until(()=>finishers.size===1);
-  const first=[...server.ops.values()][0],staged=store.stage(replyText),b=f.api.fixture.send(true,staged.id,true);
-  await until(()=>/Reply waiting/.test(store.get(staged.id).note));await f.api.fixture.send(true,staged.id,true);assert.equal(server.calls.send,1);
-  const recovered=new Storage();for(const [name,value] of f.storage.map)recovered.setItem(name,value);
-  const reload=phoneRules(server,{dom:true,storage:recovered,drafts:true});reload.api.drafts().load('');
-  assert.equal(reload.api.drafts().get(staged.id).text,replyText);assert.equal(reload.api.drafts().live(staged.id),null);assert.equal(reload.requests.length,0,'restored Reply is manual, not an automatic Send');
-  f.el('release').children[0].onclick();await until(()=>finishers.size===2);
-  const second=[...server.ops.values()][1],owner=f.api.state.sending;assert.equal(owner.operationId,second.operationId);
-  const key=id=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+id;assert.equal(JSON.parse(f.storage.getItem(key(second.operationId))).draftId,staged.id);
-  f.api.fixture.renderJournals();f.api.fixture.renderJournals();await turn();assert.equal(server.calls.send,2,'release/repaints wake this staged Reply once');
-  f.el('status').textContent='Staged phone Reply B owns current progress';finishers.get(first.operationId).resolve();await a;
-  assert.equal(f.api.state.sending,owner,'old first-message phone finally cannot retire staged Reply B');assert.equal(f.el('status').textContent,'Staged phone Reply B owns current progress');
-  assert.equal(f.el('send').disabled,true);assert.equal(f.el('ras-refine').disabled,true);assert.equal(f.el('draft').value,main);assert.equal(store.get(mainId).text,main);assert.equal(store.get(staged.id).text,replyText);
-  const saved=JSON.parse(f.storage.getItem(key(first.operationId)));assert.ok(saved.releasedAt);assert.equal(saved.receipt.acknowledged,true);assert.equal(saved.nativeId,first.nativeId);assert.equal(saved.intent.original,opening);
-  finishers.get(second.operationId).resolve();await b;assert.equal(store.live(staged.id).mark,'sent');assert.equal(store.get(mainId).text,main);assert.equal(f.el('draft').value,main);assert.equal(server.calls.send,2);
-  assert.equal(f.el('status').dataset.toast,'quiet');assert.equal(f.heldDialogs.length,1);
+  const text='  Same original phone 😀\nparagraph Ω  ';
+  const aPill=typeMain(f,text),sending=f.api.send();
+  await until(()=>finishers.size===1);
+  const first=[...server.ops.values()][0];
+  // The same browser storage sees a second tab open while the first POST is still held.
+  const b=phoneRules(server,{dom:true,storage:f.storage});
+  assert.equal(b.requests.length,0,'opening a second tab posts nothing');
+  const restored=b.composer.state().pills[aPill];
+  assert.equal(restored.phase,'failed');
+  assert.equal(restored.text,text);
+  assert.equal(restored.sendId,first.operationId);
+  assert.equal(restored.to.sessionId,SID_A);
+  // Its explicit Send re-presents the same retained id: one native message, never two.
+  b.mount('main',{textarea:'draft'});
+  b.composer.tapPill(aPill);
+  assert.equal(b.el('draft').value,text);
+  await b.api.send();
+  assert.equal(server.calls.send,1);
+  assert.equal(server.ops.size,1);
+  assert.equal(server.messages.get(SID_A).history.filter(m=>m.payload.text===text.trim()).length,1);
+  assert.equal(b.composer.state().pills[aPill],undefined);
+  const retry=b.requests.filter(([url,method])=>url==='/api/opencode/intent'&&method==='POST').at(-1)[2];
+  assert.equal(retry.operationId,first.operationId);
+  assert.equal(retry.original,text);
+  assert.equal(retry.target.sessionId,SID_A);
+  // The first tab is no longer the owner: its late completion cannot reach the stored snapshot or post again.
+  const storedOwner=JSON.parse(f.storage.getItem('pane_composer_v1')).owner;
+  finishers.get(first.operationId).resolve();
+  await turn();await turn();
+  assert.equal(f.composer.state().owner,false);
+  assert.equal(JSON.parse(f.storage.getItem('pane_composer_v1')).owner,storedOwner,'the non-owner tab never overwrites the stored snapshot');
+  assert.equal(server.calls.send,1);
+  assert.equal(sendPosts(f).length,1);
 });
-test('U53 first-message phone ordinary ACK clears no unrelated main draft',async()=>{
-  const server=fakePane(),f=phoneRules(server,{dom:true,ownership:true}),target=server.targetFor(SID_A),main='  Unrelated phone main 雪  ',opening='  Opening phone Ω  ';
-  f.api.state.target={...target,capabilities:{send:true}};f.api.state.selected=SID_A;f.el('draft').value=main;
-  f.storage.setItem('pane_m_v1:draft',JSON.stringify({text:main,target:SID_A}));await f.api.fixture.opening(SID_A,opening);
-  const record=[...f.storage.map].filter(([key])=>key.includes(':opencode:send:')).map(([,value])=>JSON.parse(value))[0];
-  assert.equal(record.receipt.acknowledged,true);assert.equal(record.handledAck,true);assert.equal(f.el('draft').value,main);assert.equal(JSON.parse(f.storage.getItem('pane_m_v1:draft')).text,main);
-  assert.equal(server.calls.send,1);assert.equal(f.heldDialogs.length,0);
+
+test('an OpenCode acknowledgement removes exactly its own pill, never the words typed after it',async()=>{
+  const server=fakePane(),f=phoneSendBox(server),core=f.composer,finishers=new Map();
+  server.control.afterSend=rec=>new Promise((resolve,reject)=>finishers.set(rec.operationId,{resolve,reject}));
+  const exact='Exact text 雪',later='Later words 雪';
+  const first=typeMain(f,exact),sending=f.api.send();
+  await until(()=>finishers.size===1);
+  const second=core.state().shown.main;
+  assert.notEqual(second,first);
+  assert.match(core.type(first,'Changed while sending').refused,/sending/);
+  assert.equal(core.state().pills[first].text,exact,'a frozen Send keeps its exact words');
+  typeMain(f,later);
+  assert.equal(core.state().pills[second].text,later);
+  assert.equal(core.state().pills[second].sendId,null);
+  finishers.get([...server.ops.values()][0].operationId).resolve();
+  await sending;
+  assert.equal(core.state().pills[first],undefined);
+  assert.equal(core.state().pills[second].text,later);
+  assert.equal(core.state().pills[second].phase,'writing');
+  assert.equal(f.el('draft').value,later);
 });
-for(const ending of ['ACK','transport error']) test('U53 I1 actual native phone owner keeps another tab same-UUID release on late '+ending,async()=>{
-  const uuid='11111111-1111-4111-8111-111111111111',target={schemaVersion:1,backend:'claude',source:'host',role:'Manager',uuid,
-    executionId:'cc-'+uuid,generation:1,targetRef:'T'.repeat(32),title:'Offline native phone Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
-  let finish;const posts=[],receipts=new Map(),env=x=>({schemaVersion:1,backend:'claude',...target,...x});
-  const response=x=>({ok:true,status:200,text:async()=>JSON.stringify(x)});
-  const server={handle:async(url,opts={})=>{
-    const body=opts.body?JSON.parse(opts.body):null;
-    if(url.startsWith('/api/claude/state?'))return response(env({liveState:{native_session_state:'idle',primary_turn_open:false}}));
-    if(url.startsWith('/api/claude/receipt?'))return response(env({receipt:receipts.get(new URLSearchParams(url.split('?')[1]).get('messageUuid'))||null}));
-    if(url==='/api/claude/send'){
-      posts.push(body);const receipt={execution_id:target.executionId,generation:1,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:false,status:'accepted'};
-      receipts.set(body.messageUuid,receipt);await new Promise((resolve,reject)=>{finish={resolve,reject};});return response(env({receipt}));
-    }
-    throw Error('No unmodelled native phone transport: '+url);
-  }};
-  const a=phoneRules(server,{dom:true}),text='  Same UUID phone original 😀\nparagraph Ω  ';
-  a.api.state.target=target;a.api.state.selected=target.executionId;a.el('draft').value=text;
-  const sending=a.api.send();await until(()=>finish);const first=posts[0],key='pane_m_v1:send:'+first.messageUuid;
-  const b=phoneRules(server,{dom:true,storage:a.storage});b.api.state.target=target;b.api.state.selected=target.executionId;b.el('draft').value=text;
-  await b.api.send();assert.equal(posts.length,1,'the second tab restores A and only queries its UUID');
-  await b.api.releaseSend(first.messageUuid);const released=JSON.parse(a.storage.getItem(key));assert.equal(released.state,'released');
-  if(ending==='ACK'){Object.assign(receipts.get(first.messageUuid),{acknowledged:true,status:'acknowledged'});finish.resolve();}else finish.reject(Error('Scheduled originating phone response loss'));
-  await sending;const saved=JSON.parse(a.storage.getItem(key));
-  assert.equal(saved.state,'released','late native evidence/catch cannot forget the durable checked disposition');assert.equal(saved.releasedAt,released.releasedAt);
-  assert.match(saved.note,/released/i);
-  assert.equal(saved.messageUuid,first.messageUuid);assert.equal(saved.original,text);assert.equal(saved.submitted,text.trim());
-  if(ending==='ACK')assert.equal(saved.receipt.acknowledged,true);
-  assert.equal(a.el('draft').value,text);assert.equal(a.api.state.journals.get(first.messageUuid).state,'released');assert.equal(posts.length,1);
+
+test('a different body under the first native id is a visible conflict; the words and the retained id stay, and only one body is ever delivered',async()=>{
+  const server=fakePane(),f=phoneSendBox(server),core=f.composer;
+  server.control.conflictNext=true;
+  const id=typeMain(f,'Mine');
+  await f.api.send();
+  const record=[...server.ops.values()][0];
+  assert.equal(record.state,'conflict');
+  const pill=core.state().pills[id];
+  assert.equal(pill.phase,'failed');
+  assert.equal(pill.text,'Mine');
+  assert.equal(pill.sendId,record.operationId);
+  assert.match(pill.note,/different body/i);
+  assert.equal(server.calls.send,1);
+  const history=server.messages.get(SID_A).history;
+  assert.equal(history.length,1);
+  assert.equal(history[0].payload.text,'A different body','the native id carried a different body, never ours');
+  // The user's next Send of that pill re-presents the same id: one more POST, no second delivery.
+  core.tapPill(id);
+  await f.api.send();
+  assert.equal(server.calls.send,1);
+  assert.equal(server.ops.size,1);
+  assert.equal(sendPosts(f).length,2);
+  const after=core.state().pills[id];
+  assert.equal(after.phase,'failed');
+  assert.equal(after.text,'Mine');
+  assert.equal(after.sendId,record.operationId);
+});
+
+test('the accepted storage-failure limitation: a Send acknowledged while every write fails clears in memory, reload restores the old words without an id, and the next Send is a new message',async()=>{
+  const server=fakePane(),fail={on:false};
+  class FailingStorage extends Storage{
+    setItem(key,value){ if(fail.on&&key==='pane_composer_v1')throw new Error('Fixture composer storage is full'); super.setItem(key,value); }
+  }
+  const f=phoneSendBox(server,new FailingStorage()),core=f.composer;
+  const words='A complete OpenCode delivered message that this phone cannot clear locally.';
+  const id=typeMain(f,words);
+  fail.on=true;   // every write fails from here through the acknowledgement
+  const out=await f.api.send();
+  const first=[...server.ops.values()][0];
+  assert.equal(server.calls.send,1);
+  assert.equal(out.acknowledged,true,'the Send answers delivered');
+  assert.equal(core.state().pills[id],undefined,'the acknowledged pill is cleared in memory');
+  assert.equal(core.state().recent[0].sendId,first.operationId);
+  assert.equal(f.el('draft').value,'');
+  assert.match(f.el('status').textContent,/could not be saved for reload/);
+  // The durable snapshot is still the pre-Send words: the id and the cleared pill never reached it.
+  const kept=savedSnapshot(f).pills.find(p=>p.text===words);
+  assert.ok(kept,'the durable snapshot still holds Dan’s words');
+  assert.equal(kept.sendId,null);
+  assert.equal(kept.phase,'writing');
+  fail.on=false;
+  const recovered=new Storage();
+  for(const [key,value] of f.storage.map)recovered.setItem(key,value);
+  const reload=phoneRules(server,{dom:true,storage:recovered});
+  assert.equal(reload.requests.length,0,'reload starts no work');
+  const restored=reload.composer.state().pills[id];
+  assert.equal(restored.text,words);
+  assert.equal(restored.sendId,null);
+  assert.equal(restored.phase,'writing');
+  // The accepted limitation: the next explicit Send mints a different id and delivers the same words again.
+  reload.api.state.target=mainTarget(server);
+  reload.api.state.selected=SID_A;
+  reload.mount('main',{textarea:'draft'});
+  reload.composer.tapPill(id);
+  reload.el('draft').oninput();
+  await reload.api.send();
+  const replay=[...server.ops.values()][1];
+  assert.notEqual(replay.operationId,first.operationId,'one message per id, so this is a new message');
+  assert.equal(replay.intent.original,words);
+  assert.equal(server.calls.send,2);
+  assert.equal(reload.heldDialogs.length,0,'no retry question is asked');
+  assert.deepEqual([...f.storage.map.keys()],['pane_composer_v1'],'one core words store; no old journal or originals key');
+});
+
+test('an acknowledged Send is delivered, never reclassified uncertain, when its local snapshot save fails after the native acknowledgement',async()=>{
+  const server=fakePane(),fail={on:false};
+  class FailingStorage extends Storage{
+    setItem(key,value){ if(fail.on&&key==='pane_composer_v1')throw new Error('Fixture composer storage is full'); super.setItem(key,value); }
+  }
+  const f=phoneSendBox(server,new FailingStorage()),core=f.composer;
+  const words='An OpenCode delivered message whose local snapshot save then fails.';
+  const id=typeMain(f,words);
+  server.control.afterSend=()=>{fail.on=true;};   // the acknowledgement snapshot is the failing write
+  const out=await f.api.send();
+  const first=[...server.ops.values()][0];
+  assert.equal(out.acknowledged,true,'delivered');
+  assert.equal(out.uncertain,undefined,'never uncertain');
+  assert.equal(out.reason,undefined);
+  assert.equal(core.state().pills[id],undefined);
+  assert.equal(core.state().recent[0].sendId,first.operationId);
+  assert.equal(server.calls.send,1);
+  fail.on=false;
+  const stamp=f.requests.length,receipts=server.calls.receipt;
+  await turn();await turn();
+  assert.equal(f.requests.length,stamp,'nothing re-checks or re-POSTs an acknowledged Send');
+  assert.equal(server.calls.receipt,receipts);
+  assert.equal(server.calls.send,1);
+  assert.match(f.el('status').textContent,/could not be saved for reload/);
 });
 
 test('the phone keys a target by backend + native id and never forges Claude execution/generation fields', ()=>{
@@ -513,42 +776,6 @@ test('the Manager chips: by Manager-Session number, each primary before its sub-
   assert.equal(phoneRules(server).ctx.opcManagerOrder.nextSub(ctxOrder).name,'Manager-Session-218-b');
 });
 
-test('an exact OpenCode ACK clears only the unchanged same target and the exact persisted original', ()=>{
-  const server=fakePane(), {api}=phoneRules(server);
-  const target={backend:'opencode',sessionId:SID_A,witness:WITNESS_A};
-  const intent={schemaVersion:1,backend:'opencode',operationId:'op-1',kind:'send',target,
-    original:'Exact text 雪',submitted:'Exact text 雪',delivery:'steer'};
-  const nativeId='msg_'+'a'.repeat(12)+'B'.repeat(14);
-  const record={operationId:'op-1',kind:'send',phase:'observed',intent,nativeId,page:'p1',selectionRevision:1,draftRevision:1,
-    selectionEpoch:1,selected:SID_A,
-    receipt:{schemaVersion:1,backend:'opencode',operationId:'op-1',kind:'send',intent,nativeId,state:'delivered',acknowledged:true}};
-  const boot={text:'Exact text 雪',owner:SID_A,draftRevision:1,selectionRevision:1,selectionEpoch:1};
-  const snap=extra=>({currentTarget:target,selected:SID_A,page:'p1',selectionRevision:1,draftRevision:1,selectionEpoch:1,
-    draftValue:'Exact text 雪',saved:{target:SID_A,text:'Exact text 雪',draftRevision:1},boot,...extra});
-  assert.equal(api.rules.ocDraftClearable(record,snap()),true);
-  assert.equal(api.rules.ocDraftClearable(record,snap({draftRevision:2,draftValue:'Edited'})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({selected:SID_B,currentTarget:{backend:'opencode',sessionId:SID_B,witness:WITNESS_B}})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({currentTarget:{backend:'opencode',sessionId:SID_A,witness:WITNESS_B}})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({saved:{target:SID_B,text:'Exact text 雪',draftRevision:1}})),false);
-  // Reload: only the exact boot-restored draft, unchanged selection and unchanged since boot may clear.
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2'})),true);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',draftValue:'Edited'})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',selectionEpoch:2})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',selectionRevision:2})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',draftRevision:2,draftValue:'Exact text 雪'})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',saved:{target:SID_A,text:'Exact text 雪',draftRevision:2}})),false);
-  assert.equal(api.rules.ocDraftClearable(record,snap({page:'p2',saved:{target:SID_A,text:'Different'}})),false);
-  assert.equal(api.rules.ocDraftClearable({...record,receipt:{...record.receipt,state:'conflict',acknowledged:false}},snap()),false);
-  assert.equal(api.rules.ocDraftClearable({...record,receipt:{...record.receipt,state:'pending'}},snap()),true);
-  assert.equal(api.rules.ocDraftClearable({...record,releasedAt:1},snap()),false);
-  const bound={...record,savedDraftToken:'draft-write-A',selectionMarker:'selection-A'};
-  const boundSnap=snap({selectionMarker:'selection-A',storedSelectionMarker:'selection-A',saved:{...snap().saved,writer:'p1',revisionToken:'draft-write-A'}});
-  assert.equal(api.rules.ocDraftClearable(bound,boundSnap),true);
-  assert.equal(api.rules.ocDraftClearable(bound,{...boundSnap,storedSelectionMarker:'other-tab-away-and-back'}),false);
-  assert.equal(api.rules.ocDraftClearable(bound,{...boundSnap,saved:{...boundSnap.saved,revisionToken:'other-tab-edit-away-and-back'}}),false);
-  assert.equal(api.rules.ocDraftClearable(bound,{...boundSnap,saved:{...boundSnap.saved,writer:'another-active-page'}}),false);
-});
-
 test('control evidence distinguishes applied, pending and a one-shot interrupt; no-context is an explicit choice', ()=>{
   const server=fakePane(), {api,storage}=phoneRules(server);
   assert.equal(api.rules.ocControlSettled({intent:{operation:'set_model'},receipt:{state:'applied'}}),true);
@@ -561,83 +788,4 @@ test('control evidence distinguishes applied, pending and a one-shot interrupt; 
   assert.equal(api.rules.noContext(),true);
   storage.setItem('pane_m_v1:no_context','false');
   assert.equal(api.rules.noContext(),false);
-});
-
-// Leg 9 (finding 1, the OpenCode sibling): an exact ACK whose local draft cleanup fails is
-// delivered-but-uncleared — never "text retained" — and an ordinary Send of exactly those words asks
-// once before any second POST. Nothing is remembered; every tap asks again.
-test('Leg 9: an OpenCode ACK whose local clear failed asks before any repeat POST',async()=>{
-  const server=fakePane(),fail={originals:false};
-  class FlakyStorage extends Storage{
-    setItem(k,v){ if(fail.originals&&k==='pane_m_v1:original')throw new DOMException('Fixture originals storage is full','QuotaExceededError'); super.setItem(k,v); }
-  }
-  const f=phoneRules(server,{dom:true,ownership:true,drafts:true,storage:new FlakyStorage()});
-  const target=server.targetFor(SID_A);
-  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
-  const store=f.api.drafts(),words='A complete OpenCode delivered message that this phone cannot clear locally.';
-  f.el('draft').value=words;store.load(words);
-  const id=store.activeId();
-  store.setAlt(id,'The original words the cleanup hands to Last original','original');
-  fail.originals=true;
-  await f.api.fixture.send();
-  const key=rec=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+rec.operationId;
-  const saved=()=>[...server.ops.values()].map(rec=>JSON.parse(f.storage.getItem(key(rec)))).filter(Boolean);
-  const first=saved().find(rec=>rec.draftId===id);
-  assert.ok(first,'the Send journalled its draft');
-  assert.equal(first.receipt.acknowledged,true);
-  assert.equal(first.handledAck,true);
-  assert.ok(first.uncleared&&/hand-off/i.test(first.uncleared.reason),'the record carries the uncleared marker and its reason');
-  assert.ok(/could not clear/i.test(first.note)&&!/text retained/i.test(first.note),'never text retained');
-  assert.equal(f.el('draft').value,words,'the delivered words still stand in the box');
-  assert.equal(store.live(id)?.mark,'sent','the chip shows delivered');
-  assert.equal(server.calls.send,1);
-  const second=f.api.fixture.send();
-  await until(()=>!f.el('composer-question').hidden);
-  assert.equal(server.calls.send,1,'no repeat POST while the question is up');
-  f.el('question-no').onclick();
-  const refused=await second;
-  assert.equal(server.calls.send,1,'No sends nothing');
-  assert.ok(refused&&refused.alreadyDelivered);
-  assert.equal(f.el('draft').value,words);
-  const third=f.api.fixture.send();
-  await until(()=>!f.el('composer-question').hidden);
-  f.el('question-yes').onclick();
-  await third;
-  assert.equal(server.calls.send,2,'an explicit Yes re-sends exactly once');
-  const ops=[...server.ops.values()].filter(rec=>rec.kind==='send');
-  assert.notEqual(ops[1].operationId,ops[0].operationId,'as a new operation');
-  assert.ok(saved().every(rec=>rec.handledAck));
-  assert.equal(server.calls.send,2);
-});
-
-// Leg 9 (finding 2, the OpenCode sibling): an execute whose native receipt already acknowledged the
-// delivery is never reclassified as an uncertain reply when the local journal write fails after it.
-// The same operation keeps being checked; nothing is re-POSTed.
-test('Leg 9: an OpenCode ACK followed by a failed local receipt save is delivered, not uncertain',async()=>{
-  const server=fakePane(),fail={journalAck:false};
-  class FlakyStorage extends Storage{
-    setItem(k,v){ if(fail.journalAck&&k.startsWith('pane_m_v1:manager:opencode:send:')&&String(v).includes('"handledAck":true'))throw new DOMException('Fixture OC journal storage is full','QuotaExceededError'); super.setItem(k,v); }
-  }
-  const f=phoneRules(server,{dom:true,ownership:true,drafts:true,storage:new FlakyStorage()});
-  const target=server.targetFor(SID_A);
-  f.api.state.target={...target,title:'Offline phone Manager',capabilities:{send:true}};f.api.state.selected=SID_A;
-  const store=f.api.drafts(),words='An OpenCode delivered message whose local receipt save then fails.';
-  f.el('draft').value=words;store.load(words);
-  const id=store.activeId();
-  fail.journalAck=true;
-  const outcome=await f.api.fixture.send();
-  const key=rec=>'pane_m_v1:manager:opencode:send:'+SID_A+':'+rec.operationId;
-  const records=()=>[...server.ops.values()].map(rec=>JSON.parse(f.storage.getItem(key(rec)))).filter(Boolean);
-  const first=records().find(rec=>rec.draftId===id);
-  assert.ok(first&&first.receipt&&first.receipt.acknowledged===true,'the native receipt stays durable');
-  assert.ok(first.phase!=='uncertain'&&!first.error,'the delivery is never reclassified as uncertain');
-  assert.ok(/delivered/i.test(first.note)&&/could not save the receipt/i.test(first.note),'delivered, with the local save failure');
-  assert.equal(server.calls.send,1);
-  assert.ok(outcome&&outcome.delivered===true,'the Send answers delivered, not uncertain');
-  const receipts=server.calls.receipt;
-  await f.api.pollReceipts();
-  assert.equal(server.calls.send,1,'the follow-up check never re-POSTs');
-  const after=records().find(rec=>rec.draftId===id);
-  assert.ok(after&&/could not save the receipt/i.test(after.note),'the durable delivered note stands through the re-check');
-  assert.ok(server.calls.receipt===receipts||server.calls.receipt>receipts);
 });

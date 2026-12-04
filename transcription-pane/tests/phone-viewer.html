@@ -15,10 +15,10 @@
       (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',from)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const contextService = await read('context-service.js');
     const phoneModel=await (await fetch(new URL('conversation.js',base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,conversationReader,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,refineSettings,conversationReader,app,reading,refineView,previews,records,progHtml,sessionsCss,progCss,sessionsJs,seenLatest,highlighter,diffView,diffCss,handleLinks,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderDraftsCss,opcLoaderFlowCss]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),
       read('conversation-reader.js'),read('m.js'),read('tool-reading.js'),read('refine-view.js'),read('tool-preview-core.js',shared),read('tool-record-text.js',shared),
-      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js')]);
+      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),Promise.all(['conversation.js','sessions.js'].map(name=>read(name))).then(s=>s.join('\n')),read('seen-latest.js'),read('vendor/highlight.min.js'),read('diff-view.js'),read('diff-view.css'),read('handle-links.js'),read('structure-pass.js'),read('dictation.js'),read('composer-core.js'),read('composer.js'),read('composer-view.js'),read('phone-composer.js'),read('composer-delivery.js'),read('drafts.css'),read('dictation-flow.css')]);
     const quotaHalt=await read('quota-halt.js'); // both pages load it before their own script
     const managerOrder=await read('manager-order.js');
     // U23: a query flag runs one piece's checks over this fixture's real phone page instead of the whole suite.
@@ -165,7 +165,7 @@
         throw new Error('No real transport permitted: '+url);
       };`;
     const frame=document.getElementById('phone');
-     frame.srcdoc=inline(html,[css,diffCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),...(piece==='p10'?[marksJs,itemStars]:[]),conversationReader,phoneModel,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
+     frame.srcdoc=inline(html,[css,opcLoaderDraftsCss,diffCss,opcLoaderFlowCss],[transport,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings + '\n' + contextService,refineView,seenLatest,quotaHalt,managerOrder,...(selectionJs?[selectionJs]:[]),...(piece==='p10'?[marksJs,itemStars]:[]),conversationReader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,phoneModel,app+'\nwindow.top.viewerFixture.api=phoneManager;',handleLinks]);
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow;d=w.document;api=fx.api;
     // The View tab's frame is recorded, not loaded (glimpse-view.html covers the page itself).

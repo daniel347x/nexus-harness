@@ -9,12 +9,12 @@
   try {
     const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,root=base)=>(await fetch(new URL(name,root))).text();
-    const [html,css,marked,purify,markdown,defaults,core,refineSettings,refineView,app,manifest,reading,previews,records,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,quotaHalt,accountsJS,accountsCSS,teamsCss,glareCss,managerJs,teamsJs,handleLinks,managerOrder]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,refineSettings,refineView,app,manifest,reading,previews,records,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,quotaHalt,accountsJS,accountsCSS,teamsCss,glareCss,managerJs,teamsJs,handleLinks,managerOrder,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderFlowCss]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),
       read('refine-defaults.js'),read('refine-core.js'),read('refine-settings.js'),read('refine-view.js'),read('m.js'),read('m.webmanifest'),read('tool-reading.js'),
       read('tool-preview-core.js',shared),read('tool-record-text.js',shared),read('seen-latest.js'),read('vendor/highlight.min.js'),
       read('diff-view.js'),read('diff-view.css'),read('status-toast.css'),read('status-toast.js'),read('quota-halt.js'),
-      read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
+      read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js'),read('structure-pass.js'),read('dictation.js'),read('composer-core.js'),read('composer.js'),read('composer-view.js'),read('phone-composer.js'),read('composer-delivery.js'),read('dictation-flow.css')]);
     // The shared context service's real bytes, injected right after the resolver's own; nothing before the asset exists.
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     const model=await read('conversation.js'),reader=await read('conversation-reader.js'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -266,9 +266,9 @@
     let w,d,api,box,withDrafts=false;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+pickerCSS+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+(withDrafts?'':'<style>'+draftsCSS+'</style>')+'<style>'+opcLoaderFlowCss+'</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),model,reader,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineSettings+(contextService?'\n'+contextService:''),refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,marksJS,pickerJS,accountsJS,teamsJs,handleLinks,...(withDrafts?[recordsJS,draftsJS]:[]),...(selectionJs?[selectionJs]:[]),model,reader,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');

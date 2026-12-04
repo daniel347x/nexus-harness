@@ -35,8 +35,8 @@
     const files={};
     for(const name of ['sessions.html','sessions.css','conversation-reader.js','conversation-row.js','conversation.js','conversation-rounds.js',
       'conversation-presenter.js','conversation-presenter.css','conversation-selection.js','sessions.js','vendor/marked.umd.js','vendor/purify.min.js',
-      'message-markdown.js','handle-links.js','m.html','m.css','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','m.js',
-      'tool-reading.js','refine-view.js','seen-latest.js','quota-halt.js','manager-order.js','vendor/highlight.min.js','diff-view.js','diff-view.css'])
+      'message-markdown.js','handle-links.js','m.html','m.css','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js','m.js',
+      'tool-reading.js','refine-view.js','seen-latest.js','quota-halt.js','manager-order.js','vendor/highlight.min.js','diff-view.js','diff-view.css','drafts.css','dictation-flow.css'])
       files[name]=await read(name);
     const records=await read('tool-record-text.js',shared),previews=await read('tool-preview-core.js',shared);
     const transport=`
@@ -153,8 +153,8 @@
     const phoneScripts=[transport,files['vendor/marked.umd.js'],files['vendor/purify.min.js'],files['message-markdown.js'],records,previews,
       files['tool-reading.js'],files['vendor/highlight.min.js'],files['diff-view.js'],files['refine-defaults.js'],files['refine-core.js'],
       files['refine-settings.js'],files['context-service.js'],files['refine-view.js'],files['seen-latest.js'],files['quota-halt.js'],files['manager-order.js'],
-      files['conversation-selection.js'],files['conversation-reader.js'],files['conversation.js'],files['m.js']+'\nwindow.fixtureApi=phoneManager;',files['handle-links.js']];
-    const phoneLoaded=new Promise(resolve=>phone.onload=resolve);phone.srcdoc=inline(files['m.html'],[files['m.css'],files['diff-view.css']],phoneScripts);
+      files['conversation-selection.js'],files['conversation-reader.js'],files['structure-pass.js'],files['dictation.js'],files['composer-core.js'],files['composer.js'],files['composer-view.js'],files['phone-composer.js'],files['composer-delivery.js'],files['conversation.js'],files['m.js']+'\nwindow.fixtureApi=phoneManager;',files['handle-links.js']];
+    const phoneLoaded=new Promise(resolve=>phone.onload=resolve);phone.srcdoc=inline(files['m.html'],[files['m.css'],files['drafts.css'],files['diff-view.css'],files['dictation-flow.css']],phoneScripts);
     await phoneLoaded;pw=phone.contentWindow;await until(()=>pw.fixtureApi,'phone API');phoneApi=pw.fixtureApi;
     await until(()=>phoneApi.state.managers.length,'phone Manager list');await phoneApi.selectManager(pw.fixtureSession.executionId);
     await until(()=>{evidence.phoneState={selected:phoneApi.state.selected,rows:phoneApi.state.chat?.rows.size,error:phoneApi.state.chat?.readError};

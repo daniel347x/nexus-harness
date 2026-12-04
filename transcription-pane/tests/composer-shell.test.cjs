@@ -206,3 +206,59 @@ test('server trace contains state and ownership facts, never words, credentials 
   assert.doesNotMatch(header, /private dictated|Private Manager|credential/);
   assert.doesNotMatch(JSON.stringify(r.c.diagnostics()), /private dictated|Private Manager|credential/);
 });
+
+test('Refine Cancel aborts the adapter signal, drops its late answer and stops RA&S', async () => {
+  const r = shell(), hold = deferred(), id = fill(r.c, 'rough words');
+  let signal, sends = 0;
+  r.c.register('main', { refine: context => { signal = context.signal; return hold.promise; },
+    send: async () => { sends++; return { acknowledged: true }; } });
+  r.c.send(id, { refineFirst: true }); await tick();
+  assert.equal(signal.aborted, false);
+  r.c.cancelRefine(id);
+  assert.equal(signal.aborted, true);
+  hold.resolve('a late answer'); await r.c.settled();
+  assert.equal(r.c.state().pills[id].text, 'rough words');
+  assert.equal(r.c.state().pills[id].phase, 'writing');
+  assert.equal(sends, 0);
+});
+
+test('Recording reports its hardware opening stage until the actual recorder start completes', async () => {
+  const hold = deferred(), r = shell({ recorder: { start: () => hold.promise, stop() {}, hasAudio: () => false } });
+  r.c.record();
+  assert.equal(r.c.state().recorder.mode, 'recording');
+  assert.equal(r.c.state().recorder.starting, true);
+  hold.resolve(); await r.c.settled();
+  assert.equal(r.c.state().recorder.mode, 'recording');
+  assert.equal(r.c.state().recorder.starting, false);
+});
+
+test('a stale stored owner after reload cannot gate typing or Send while snapshot writes still fail', async () => {
+  const env = environment(), a = shell({ idPrefix: 'before-reload' }, env);
+  fill(a.c, 'durable old words');
+  const stale = env.data.get(KEY), tab = env.tab(), sent = [];
+  tab.storage.fail = true;
+  const b = create({ core, window: tab.win, storage: tab.storage, uuid: () => 'reloaded-id',
+    adapters: { main: { send: async context => { sent.push(context); return { acknowledged: true }; } } } });
+  assert.equal(b.state().owner, true);
+  const id = b.state().shown.main;
+  assert.equal(b.type(id, 'words typed while storage is still down').refused, null);
+  assert.equal(b.send(id).refused, null);
+  await b.settled();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, 'words typed while storage is still down');
+  assert.equal(b.state().pills[id], undefined);
+  assert.equal(env.data.get(KEY), stale, 'the accepted stale snapshot remains unchanged');
+});
+
+test('a claim first noticed at callback dispatch invalidates that callback before it can clear memory', async () => {
+  const hold = deferred(), r = shell();
+  const id = fill(r.c, 'words belonging to the old tab');
+  r.c.register('main', { send: () => hold.promise });
+  r.c.send(id); await tick();
+  const saved = JSON.parse(r.env.data.get(KEY)); saved.owner = 'a newly opened tab';
+  const raw = JSON.stringify(saved); r.env.data.set(KEY, raw);
+  hold.resolve({ acknowledged: true }); await r.c.settled();
+  assert.equal(r.c.state().owner, false);
+  assert.equal(r.c.state().pills[id].text, 'words belonging to the old tab');
+  assert.equal(r.env.data.get(KEY), raw);
+});

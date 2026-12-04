@@ -83,7 +83,7 @@ function phoneFixture({hold=false,drafts=false,opencode=false}={}) {
   vm.createContext(ctx);
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('refine-defaults.js')+'\n'+read('refine-core.js')+'\n'+read('refine-settings.js')+'\n'+contextSource+
     (drafts?'\n'+read('edit-records.js')+'\n'+read('drafts.js'):'')+(opencode?'\n'+read('opencode-manager.js'):'')+
-    '\n'+__u23Selection+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
+    '\n'+__u23Selection+'\n'+read('structure-pass.js')+'\n'+read('dictation.js')+'\n'+read('composer-core.js')+'\n'+read('composer.js')+'\n'+read('composer-view.js')+'\n'+read('phone-composer.js')+'\n'+read('composer-delivery.js')+'\n'+read('m.js').replace(/phoneManager\.start\(\);\s*$/,'').replace('rules:{backendOf','test:{readAloudSpec},rules:{backendOf')+'\nthis.phone=phoneManager;',ctx);
   const realCore=ctx.opcRefineCore;
   ctx.opcRefineCore={...realCore,callWithRetry:options=>{coreCalls.push(options);return realCore.callWithRetry(options);}};
   if(drafts) ctx.phone.drafts().load();
