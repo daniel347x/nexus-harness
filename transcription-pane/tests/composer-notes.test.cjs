@@ -154,3 +154,217 @@ test('Close preserves note words in the shared snapshot and old draft keys are n
   assert.equal(f.q('.opc-note-recovery'), null);
   assert.equal(f.q('.opc-note-versions-btn'), null);
 });
+
+test('an empty note Save uses the same captured base and acknowledged saver without a second words owner', async () => {
+  const f = page(), n = note(f);
+  input(f, ''); const id = pill(n.c).id;
+  f.q('.opc-note-save').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  await n.c.settled();
+  assert.deepEqual(n.saved, ['']); assert.equal(n.captures[0].base, 'Original saved base.');
+  assert.equal(n.c.state().pills[id], undefined);
+});
+
+test('the ordinary note writer waits for checked blocks in the core slot and publishes one sealed result with Undo', async () => {
+  const blocks = ["**Topic summary:**\nFirst topic.", "**Dan's words:**\nHis own words."];
+  const f = page({ writerText: blocks.join('\n<<<NOTE-BLOCK>>>\n') }), n = note(f);
+  input(f, 'Existing note instruction.'); const id = pill(n.c).id;
+  f.q('.opc-note-write-full').click(); await settle();
+  assert.equal(f.ctx.opcNoteEditor.isOpen(), true);
+  assert.equal(pill(n.c).id, id); assert.equal(pill(n.c).phase, 'waiting');
+  assert.equal(f.q('textarea').readOnly, true); assert.equal(n.saved.length, 0);
+  const rows = f.q('.opc-note-picker-list').children;
+  rows[1].querySelector('input').checked = true; f.q('.opc-note-picker-ok').click();
+  await n.c.settled();
+  const envelope = f.ctx.opcNoteEditor.noteParts.envelope(pill(n.c).text);
+  assert.equal(envelope.body, blocks[1]); assert.equal(pill(n.c).undo, 'Existing note instruction.');
+  assert.equal(snapshotPill(f, id).text, pill(n.c).text);
+  assert.equal(n.c.state().order['note:' + key].length, 1);
+  f.q('.opc-note-undo').click(); assert.equal(f.q('textarea').value, 'Existing note instruction.');
+});
+
+test('Full then Save closes at admission, keeps every writer block and acknowledges only the existing note saver', async () => {
+  let complete;
+  const blocks = ['**Topic summary:**\nFirst.', '**Topic summary:**\nSecond.'];
+  const f = page({ writerText: blocks.join('\n<<<NOTE-BLOCK>>>\n'), beforeWriter: () => new Promise(resolve => { complete = resolve; }) }), n = note(f);
+  input(f, 'Writer source.'); const id = pill(n.c).id;
+  f.q('.opc-note-ras-write-full').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  await settle(); assert.equal(n.saved.length, 0); assert.equal(f.ctx.opcNoteEditor.status(key), 'pending');
+  complete(); await n.c.settled();
+  assert.equal(f.ctx.opcNoteEditor.noteParts.envelope(n.saved[0]).body, blocks.join('\n\n---\n\n'));
+  assert.equal(n.c.state().pills[id], undefined);
+  assert.equal(n.after.length, 1); assert.equal(f.state.sends.length, 0);
+});
+
+test('note writer Cancel keeps source words with no Save and ignores a late provider result', async () => {
+  let complete;
+  const f = page({ beforeWriter: () => new Promise(resolve => { complete = resolve; }) }), n = note(f);
+  input(f, 'Keep this writer source.'); f.q('.opc-note-write').click(); await settle();
+  f.q('.opc-note-write').click(); complete(); await n.c.settled();
+  assert.equal(pill(n.c).text, 'Keep this writer source.');
+  assert.equal(n.saved.length, 0); assert.equal(f.q('.opc-note-picker'), null);
+});
+
+test('ordinary writer followed by Finish and Save uses live through state, even after its picker is visible', async () => {
+  const f = page(), n = note(f);
+  input(f, 'Writer hint.');
+  f.q('.opc-note-write-full').click(); await settle();
+  assert.ok(f.q('.opc-note-picker'));
+  n.c.record(); await settle(); n.c.finish({ send: true }); await n.c.settled();
+  assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  assert.equal(n.saved.length, 1); assert.ok(n.saved[0].includes('The keyboard'));
+  assert.equal(f.bodies('structure').length, 1);
+});
+
+test('Cancel discards changed note words into the one Restore slot without a question; Close keeps them', () => {
+  const f = page(), n = note(f); let questions = 0;
+  f.ctx.confirm = () => { questions++; return true; };
+  input(f, 'Abandoned note words.'); const id = pill(n.c).id;
+  f.q('.opc-note-cancel').click();
+  assert.equal(questions, 0); assert.equal(n.c.state().bin, id);
+  note(f); assert.equal(f.q('textarea').value, 'Original saved base.');
+  n.c.restore(); assert.equal(f.q('textarea').value, 'Abandoned note words.');
+  f.q('.opc-note-close').click(); note(f);
+  assert.equal(f.q('textarea').value, 'Abandoned note words.');
+});
+
+test('a no-op Cancel never displaces the existing Restore pill', () => {
+  const f = page(), n = note(f);
+  const main = n.c.state().shown.main; n.c.type(main, 'A real deleted main pill.');
+  n.c.dispatch({ type: 'delete', pill: main, confirmed: true });
+  f.q('.opc-note-cancel').click();
+  assert.equal(n.c.state().bin, main);
+  assert.equal(n.c.state().pills[main].text, 'A real deleted main pill.');
+});
+
+test('same-text reopen keeps its own base and window after an earlier acknowledgement, and a later Save forwards the route outcome', async () => {
+  let acknowledge;
+  const calls = [], after = [], f = page(), n = note(f, { save: (text, capture) => {
+    calls.push({ text, capture }); return new Promise(resolve => { acknowledge = resolve; });
+  } });
+  input(f, 'First saved words.'); const first = pill(n.c).id;
+  f.q('.opc-note-save').click(); await settle();
+  note(f, { text: 'Original saved base.', save: async (text, capture) => {
+    calls.push({ text, capture });
+    return { ok: true, outcome: 'keptBoth', current: text, keptVersionId: 'displaced-first', snapshotRevision: 'revision-2' };
+  }, afterSave: result => after.push(result) });
+  input(f, 'First saved words.'); const later = pill(n.c).id, box = f.q('textarea');
+  acknowledge({ ok: true }); await n.c.settled();
+  assert.equal(n.c.state().pills[first], undefined);
+  assert.equal(f.q('textarea'), box); assert.equal(box.value, 'First saved words.');
+  assert.equal(snapshotPill(f, later).meta.base, 'Original saved base.', 'the older ACK never mutates this pill’s own base');
+  input(f, 'A later overlapping edit.'); f.q('.opc-note-save').click(); await n.c.settled();
+  assert.equal(calls[1].capture.base, 'Original saved base.');
+  assert.equal(calls[1].text, 'A later overlapping edit.');
+  assert.equal(after[0].outcome, 'keptBoth');
+  assert.equal(after[0].keptVersionId, 'displaced-first');
+  // The companion real Handler test N2-overlap checks that this exact stale-base
+  // grammar preserves the earlier canonical text as a displaced version.
+});
+
+test('an older note acknowledgement never clears a different-key editor or its new snapshot words', async () => {
+  let acknowledge;
+  const f = page(), n = note(f, { save: () => new Promise(resolve => { acknowledge = resolve; }) });
+  input(f, 'First key.'); f.q('.opc-note-save').click(); await settle();
+  const second = key + '-second'; note(f, { key: second }); input(f, 'Second key words.'); const box = f.q('textarea'), id = pill(n.c, 'note:' + second).id;
+  acknowledge(true); await n.c.settled();
+  assert.equal(f.q('textarea'), box); assert.equal(box.value, 'Second key words.');
+  assert.equal(snapshotPill(f, id).text, 'Second key words.');
+});
+
+test('later note submission waits for the earlier ACK and uses a different id without losing either text', async () => {
+  let acknowledge;
+  const calls = [], f = page(), n = note(f, { save: (text, capture) => {
+    calls.push(capture); return new Promise(resolve => { acknowledge = resolve; });
+  } });
+  input(f, 'First submission.'); const first = pill(n.c).id; f.q('.opc-note-save').click(); await settle();
+  note(f, { save: async (text, capture) => { calls.push(capture); return true; } });
+  input(f, 'Second submission.'); const second = pill(n.c).id; f.q('.opc-note-save').click(); await settle();
+  assert.equal(calls.length, 1); assert.equal(n.c.state().pills[second].phase, 'waiting');
+  acknowledge(true); await n.c.settled();
+  assert.equal(calls.length, 2); assert.notEqual(calls[0].operationId, calls[1].operationId);
+  assert.equal(calls[0].text, 'First submission.'); assert.equal(calls[1].text, 'Second submission.');
+  assert.equal(n.c.state().pills[first], undefined); assert.equal(n.c.state().pills[second], undefined);
+});
+
+test('leaving again after later edits keeps them when an earlier note acknowledgement arrives', async () => {
+  let acknowledge;
+  const f = page(), n = note(f, { save: () => new Promise(resolve => { acknowledge = resolve; }) });
+  input(f, 'Older submission.'); f.q('.opc-note-save').click(); await settle();
+  note(f); input(f, 'Later closed words.'); const id = pill(n.c).id; f.ctx.opcNoteEditor.close();
+  acknowledge(true); await n.c.settled();
+  assert.equal(snapshotPill(f, id).text, 'Later closed words.');
+  note(f); assert.equal(f.q('textarea').value, 'Later closed words.');
+});
+
+test('after an acknowledged Save and reload a note without unsent pills uses the freshly fetched base', async () => {
+  const storage = new Map(), first = page({ storage }), n = note(first);
+  input(first, 'Acknowledged text.'); first.q('.opc-note-save').click(); await n.c.settled(); await n.c.destroy();
+  const next = page({ storage }), m = note(next, { text: 'Fresh fetched note.' });
+  assert.equal(next.q('textarea').value, 'Fresh fetched note.');
+  next.q('.opc-note-save').click(); await m.c.settled();
+  assert.equal(m.captures[0].base, 'Fresh fetched note.');
+});
+
+test('changed words after a failed Save mint a new id but keep the original captured base', async () => {
+  const calls = [], f = page(), n = note(f, { save: async (text, capture) => { calls.push(capture); return false; } });
+  input(f, 'Uncertain original.'); f.q('.opc-note-save').click(); await n.c.settled();
+  note(f, { text: 'Newer server text.', save: async (text, capture) => { calls.push(capture); return true; } });
+  input(f, 'Changed retry text.'); f.q('.opc-note-save').click(); await n.c.settled();
+  assert.notEqual(calls[1].operationId, calls[0].operationId);
+  assert.equal(calls[1].base, 'Original saved base.'); assert.equal(calls[1].retry, false);
+});
+
+test('an earlier failed Save stays selectable without losing the fresh note’s later words', async () => {
+  let rejectSave;
+  const f = page(), n = note(f, { save: () => new Promise((resolve, reject) => { rejectSave = reject; }) });
+  input(f, 'Earlier failed words.'); const first = pill(n.c).id; f.q('.opc-note-save').click(); await settle();
+  note(f); input(f, 'Later note words.'); const later = pill(n.c).id;
+  rejectSave(new Error('save refused')); await n.c.settled();
+  const choices = f.q('.opc-note-retained').children;
+  assert.equal(choices.length, 2); assert.equal(f.q('.opc-note-retained').hidden, false);
+  choices.find(b => b.dataset.pill === first).click();
+  assert.equal(f.q('textarea').value, 'Earlier failed words.');
+  assert.equal(snapshotPill(f, later).text, 'Later note words.');
+  choices.find(b => b.dataset.pill === later).click();
+  assert.equal(f.q('textarea').value, 'Later note words.');
+});
+
+test('one tab owns note words and explicit Take back reads the latest snapshot, never an old merge', () => {
+  const storage = new Map(), first = page({ storage }), n = note(first);
+  input(first, 'First tab words.');
+  const second = page({ storage }), m = note(second); input(second, 'Second tab current words.');
+  input(first, 'A stale edit that must not replace the owner.');
+  assert.equal(n.c.state().owner, false); assert.equal(first.q('textarea').readOnly, true);
+  first.q('.opc-composer-take-back').click();
+  assert.equal(first.q('textarea').value, 'Second tab current words.');
+  assert.equal(n.c.state().owner, true);
+  assert.equal(m.c.state().owner, true, 'the other tab discovers the new claim on its next ordinary action');
+});
+
+test('snapshot failure never gates note RA&S and later recovery persists its one Undo without another store', async () => {
+  const f = page({ refineText: 'Refined in memory.' }), n = note(f);
+  input(f, 'Raw words before storage fails.');
+  const write = f.ctx.localStorage.setItem; f.ctx.localStorage.setItem = () => { throw new Error('fixture quota'); };
+  const raw = f.ctx.localStorage.getItem('pane_composer_v1');
+  f.q('.opc-note-ras-refine').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+  await n.c.settled();
+  assert.deepEqual(n.saved, ['Refined in memory.']); assert.equal(f.ctx.localStorage.getItem('pane_composer_v1'), raw);
+  f.ctx.localStorage.setItem = write;
+  note(f); input(f, 'Later saved in the one snapshot.');
+  assert.equal(snapshotPill(f, pill(n.c).id).text, 'Later saved in the one snapshot.');
+});
+
+for (const sheet of [false, true]) for (const received of [false, true]) {
+  test('Save closes immediately and a failed ' + (sheet ? 'phone' : 'desktop') + ' Save keeps exact words through reload · received ' + received, async () => {
+    const storage = new Map(), f = page({ storage });
+    f.ctx.opcNoteEditor.configure({ sheet });
+    const n = note(f, { save: async () => { throw Object.assign(new Error('not confirmed'), { received }); } });
+    input(f, 'Words kept after immediate close.'); const id = pill(n.c).id;
+    f.q('.opc-note-save').click(); assert.equal(f.ctx.opcNoteEditor.isOpen(), false);
+    await n.c.settled(); assert.equal(snapshotPill(f, id).text, 'Words kept after immediate close.');
+    await n.c.destroy();
+    const next = page({ storage }); next.ctx.opcNoteEditor.configure({ sheet }); const m = note(next);
+    assert.equal(next.q('textarea').value, 'Words kept after immediate close.');
+    next.q('.opc-note-save').click(); await m.c.settled(); assert.equal(m.c.state().pills[id], undefined);
+  });
+}
