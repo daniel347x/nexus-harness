@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo
 import oc_freeze
 import oc_history_settings
 from oc_view import Workflowy
-from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids
+from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids, unix_time
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, inventory_from_scry
 from oc_archive_inventory import WORKING, title
@@ -314,6 +314,19 @@ def program_tree(root, rows):
     return root, {i: program[i] for i in subtree_ids(root_id, children)}, children
 
 
+def order_anchors(children, parent_id, node_id):
+    """(the sibling immediately before node_id, the one immediately after) under parent_id in document
+    order; each is None at an end. One source for the cut receipt's order anchors, live plans and
+    snapshot attestations alike."""
+    siblings = children.get(parent_id) or []
+    try:
+        at = siblings.index(node_id)
+    except ValueError:
+        return None, None
+    return (siblings[at - 1] if at else None,
+            siblings[at + 1] if at + 1 < len(siblings) else None)
+
+
 def mark_tags(facts):
     """(freeze tag, pin tag): the daemon's settings as freeze.status reports them, else its defaults (§4.1)."""
     settings = ((facts or {}).get("status") or {}).get("settings") or {}
@@ -423,7 +436,7 @@ def ripeness(identifier, *, entry, marked, members, facts, pinned, sockets, veri
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons (G7). It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program (A-3).,
+#   comment=The cut's pure planner (§6): candidates are frozen roots with no frozen ancestor beneath the program root; each is ripe by ripeness (§6.2, given its ancestors within the program so a live or unclear socket above it holds it, CF-21) or stays with its reasons (G7); every candidate piece records its original parent and its after/before order anchors from the document-order children, so a moved receipt can be reconstructed. It reads the inventory, the freeze facts (read_facts' bundle, None offline) and the registry only for the Dock's Conductor number; no ConductorState, keep list, scope, title or gate record (A-2). Unreadable facts, an unresolved live socket or a parent cycle hold the whole program (A-3).,
 # ]
 def plan_cut(root, rows, facts, *, interface=None, now=None):
     """Pure row planner over the freeze facts → the plan (moves by lane, frozen roots that stay, holds, summary)."""
@@ -488,9 +501,11 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
         row = program[identifier]
         members = set(subtree_ids(identifier, children))
         entry = entries.get(identifier)
+        after, before = order_anchors(children, row.get("parent_id"), identifier)
         piece = {"row": row, "level": lane(identifier), "nodes": len(members),
                  "bytes": sum(program[i]["self_bytes"] for i in members), "member_ids": sorted(members),
-                 "original_parent": row.get("parent_id"), "marked": freeze_tag in oc_freeze._norm(row.get("tags")),
+                 "original_parent": row.get("parent_id"), "after": after, "before": before,
+                 "marked": freeze_tag in oc_freeze._norm(row.get("tags")),
                  "frozen": {k: entry.get(k) for k in ("frozen_at", "basis", "basis_ref", "by", "status", "contested",
                                                       "fingerprint", "node_count")} if entry else None}
         path, why, reasons = None, None, []
@@ -880,15 +895,65 @@ def ledger_read():
     return events
 
 
+def recorded_placements(events, root_id, program_ap):
+    """Everything the ledger records about one program's moved roots' original placement, plus each
+    Dock's moved-root order.
+
+    Returns ({root: [{"placement": {"original_parent", "after", "before"}, "source": "cut" | "placement",
+                     "dock": <uuid>, "position": <ledger line index>}, ...]},
+             {dock: [moved root, ... in recorded order]}).
+    Items pass through exactly as recorded, well-formed or not; the history reader judges validity. A
+    line with no attributable root (a torn line, an event without `placements`) contributes nothing,
+    as does an older receipt without the field. Cut receipts carry source "cut", attestation events
+    "placement". When one root has several different placements they are all returned: a conflict
+    stays visible here and is never resolved. The moved-root order prefers the Dock's `cut` receipts'
+    `frozen_roots` in ledger order and falls back, for a Dock with no receipt order, to its `placement`
+    events' roots in ledger order."""
+    by_root, cut_order, event_order = {}, {}, {}
+    for position, event in enumerate(events):
+        if not isinstance(event, dict) or event.get("program") not in (program_ap, root_id):
+            continue
+        dock = event.get("dock")
+        items = event.get("placements")
+        if not isinstance(items, list):
+            items = []
+        source = "placement" if event.get("event") == "placement" else "cut"
+        for item in items:
+            if not isinstance(item, dict) or not item.get("root"):
+                continue
+            by_root.setdefault(str(item["root"]), []).append(
+                {"placement": {key: item.get(key) for key in ("original_parent", "after", "before")},
+                 "source": source, "dock": dock, "position": position})
+        if dock is None:
+            continue
+        order = event.get("frozen_roots") or [item.get("root") for item in items
+                                              if isinstance(item, dict) and item.get("root")]
+        target = cut_order if event.get("event") == "cut" else event_order
+        merged = target.setdefault(str(dock), [])
+        merged.extend(str(root) for root in order if str(root) not in merged)
+    dock_order = dict(event_order)
+    for dock, order in cut_order.items():
+        if order:
+            dock_order[dock] = order
+    return by_root, dock_order
+
+
 def record_cut(root, plan, dock, name, path, moved, stopped=False, dock_nodes=None):
-    """The cut's receipt, appended to the ledger as pending export; dock_nodes is the whole Dock's count."""
+    """The cut's receipt, appended to the ledger as pending export; dock_nodes is the whole Dock's count.
+
+    `placements` records each moved entry's original parent and after/before order anchors, in move
+    order, so the history reader can reconstruct where each frozen root stood; an entry without an
+    original parent (an older plan, a test fixture) is left out, never filled in."""
     receipt = {"event": "cut", "program": root.get("ap_id") or root["uuid"], "root": root["uuid"],
                "program_title": title(root), "dock": dock["uuid"], "dock_ap": dock.get("ap_id"), "name": name,
                "file": str(path), "number": plan["number"], "moved": len(moved),
                "nodes": sum(e.get("nodes", 0) for e in moved), "bytes": sum(e.get("bytes", 0) for e in moved),
                "working_lane": sum(1 for e in moved if e.get("level") == "Working notes"),
                "frozen_roots": [e["row"]["uuid"] for e in moved],  # what the archive step verifies (§4.8)
-               "stopped": stopped, "dock_nodes": dock_nodes}
+               "stopped": stopped, "dock_nodes": dock_nodes,
+               "placements": [{"root": e["row"]["uuid"], "original_parent": e.get("original_parent"),
+                               "after": e.get("after"), "before": e.get("before")}
+                              for e in moved if e.get("original_parent")]}
     ledger_append(receipt)
     return receipt
 
@@ -952,6 +1017,8 @@ def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
 
 
 async def run(args):
+    if getattr(args, "attest_snapshot", None):
+        return run_attestation(args)
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
         plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
@@ -1012,11 +1079,109 @@ def plan_manifest(plan):
     return result
 
 
+def attest_placements(snapshot, program, dock, frozen_roots, *, cut_at=None, cut_ats=(),
+                      snapshot_path=None, sha256=None):
+    """One append-only `placement` event for older cuts, attested from a retained pre-cut inventory
+    snapshot (the `--inventory-out` shape, read through inventory_from_snapshot and program_tree).
+
+    Mechanical checks, each refusing by name: the snapshot is marked complete and the adapter raises
+    nothing; it holds no parent-pointer cycle; its root is this program's root; its timestamp is
+    strictly earlier than the `at` of every cut receipt whose roots it attests — a snapshot taken at
+    or after a cut proves nothing; each frozen root present under a parent inside the program gets
+    exactly the placement the planner would have computed from that snapshot (order_anchors); a root
+    absent from the snapshot, or whose snapshot parent lies outside the program, is reported in
+    `unplaced` with its reason. The snapshot proves each node's parent and sibling order at its
+    `snapshot_timestamp`, nothing later: `evidence.placement_as_of` names that moment beside
+    `evidence.cut_at`, and the window up to the cut is unobserved. Nothing is appended here;
+    appending is the caller's explicit act."""
+    if not snapshot.get("inventory_complete"):
+        raise ValueError("attestation refused: the snapshot is not marked inventory_complete")
+    records = (snapshot.get("nodes_export") or {}).get("nodes") or []
+    if parent_cycles(records):
+        raise ValueError("attestation refused: parent-pointer cycle in the snapshot")
+    try:
+        inventory = inventory_from_snapshot(snapshot, program, DOCK_TAGS)
+    except ValueError as error:
+        raise ValueError(f"attestation refused: the snapshot inventory cannot be read: {error}") from error
+    if any(w.startswith("parent_pointer_cycle") for w in inventory["warnings"]):
+        raise ValueError("attestation refused: parent-pointer cycle in the snapshot")
+    root_row = inventory["root"]
+    if program not in (root_row.get("ap_id"), root_row["id"], root_row["uuid"]):
+        raise ValueError(f"attestation refused: the snapshot's root {root_row['id']} is not this "
+                         f"program's root ({program})")
+    stamp = snapshot.get("snapshot_timestamp")
+    moment = unix_time(stamp)
+    if moment is None:
+        raise ValueError("attestation refused: the snapshot has no readable snapshot_timestamp")
+    checked = []
+    for at in cut_ats:
+        cut_moment = unix_time(at)
+        if cut_moment is None:
+            raise ValueError(f"attestation refused: the cut receipt's time is unreadable ({at!r})")
+        if moment >= cut_moment:
+            raise ValueError(f"attestation refused: the snapshot ({stamp}) is not earlier than the cut "
+                             f"receipt at {at}; a snapshot taken after the cut proves nothing")
+        checked.append((cut_moment, at))
+    _proot, program_by_id, children = program_tree(root_row, inventory["rows"])
+    placements, unplaced = [], []
+    for identifier in frozen_roots:
+        row = program_by_id.get(str(identifier))
+        if row is None:
+            unplaced.append({"root": str(identifier), "why": "absent from the snapshot"})
+            continue
+        parent = row.get("parent_id")
+        if parent is None or parent not in program_by_id:
+            unplaced.append({"root": str(identifier), "why": "its snapshot parent lies outside the program"})
+            continue
+        after, before = order_anchors(children, parent, row["id"])
+        placements.append({"root": row["id"], "original_parent": parent, "after": after, "before": before})
+    if cut_at is None and checked:
+        cut_at = max(checked)[1]
+    evidence = {"snapshot": snapshot_path, "sha256": sha256, "snapshot_timestamp": stamp,
+                "placement_as_of": stamp, "cut_at": cut_at}
+    return {"event": "placement", "program": root_row.get("ap_id") or root_row["id"], "root": root_row["id"],
+            "dock": dock, "placements": placements, "unplaced": unplaced, "evidence": evidence}
+
+
+# @beacon[
+#   id=oc-archive-cut@run_attestation,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The older-cut attestation command path: offline (no daemon connection), reads one retained pre-cut inventory snapshot plus the ledger's own cut receipts for the named Dock, refuses a Dock no receipt names, prints the append-only placement event as a dry run by default, and appends it through ledger_append only on --attest-apply; it never plans or moves anything and never edits the original receipt line.,
+# ]
+def run_attestation(args):
+    """Dry-run by default: build and print the placement event; --attest-apply appends it."""
+    receipts = [e for e in ledger_read()
+                if isinstance(e, dict) and e.get("event") == "cut" and e.get("dock") == args.attest_dock
+                and args.program in (e.get("program"), e.get("root"))]
+    if not receipts:
+        raise ValueError(f"attestation refused: no cut receipt names Dock {args.attest_dock} for "
+                         f"{args.program}; its moved-root set is not recorded")
+    source = Path(args.attest_snapshot)
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    snapshot = json.loads(data)
+    roots = list(dict.fromkeys(str(root) for receipt in receipts for root in receipt.get("frozen_roots") or ()))
+    event = attest_placements(snapshot, args.program, args.attest_dock, roots,
+                              cut_ats=[receipt.get("at") for receipt in receipts],
+                              snapshot_path=str(source), sha256=digest)
+    print(json.dumps(event, ensure_ascii=False, indent=2))
+    print(f"Placement is as of the snapshot ({event['evidence']['placement_as_of']}); the window from "
+          "the snapshot up to the cut is unobserved.")
+    if args.attest_apply:
+        ledger_append(event)
+        print(f"APPENDED: one placement event for Dock {args.attest_dock} "
+              f"({len(event['placements'])} placed, {len(event['unplaced'])} unplaced).")
+    else:
+        print("DRY RUN: nothing written. Add --attest-apply to append this event.")
+    return 0
+
+
 # @beacon[
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. Raw reads and exact keystones are cleaned by default with explicit keep-scry retention. SIGTERM/SIGHUP interrupt the cut only while it runs: the caller's handlers come back on return.,
+#   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. --attest-snapshot attests an older cut's placements offline from a retained pre-cut inventory snapshot (dry run by default, --attest-apply appends). Raw reads and exact keystones are cleaned by default with explicit keep-scry retention. SIGTERM/SIGHUP interrupt the cut only while it runs: the caller's handlers come back on return.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1024,6 +1189,13 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
     source.add_argument("--snapshot", metavar="FILE", help="offline dry run from a frozen nodes-export snapshot; no daemon connection")
+    source.add_argument("--attest-snapshot", metavar="FILE",
+                        help="attest an older cut's placements from a retained pre-cut inventory snapshot "
+                             "(offline, no daemon connection; dry run prints the placement event)")
+    parser.add_argument("--attest-dock", metavar="HANDLE",
+                        help="the earlier-record Dock whose cut receipts the snapshot attests (needs --attest-snapshot)")
+    parser.add_argument("--attest-apply", action="store_true",
+                        help="append the attested placement event to the ledger (default: dry run)")
     parser.add_argument("--dock-tags", action="append", help="offline Dock base vocabulary (repeatable); defaults to wfy-ns and mealplan-docks")
     parser.add_argument("--inventory-out",metavar="FILE",help="save the exact complete live inventory as an offline snapshot")
     parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
@@ -1035,6 +1207,9 @@ def main(argv=None):
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
                              "Session Dock), so the session it was born in can be exported whole")
     args = parser.parse_args(argv)
+    if (getattr(args, "attest_dock", None) or getattr(args, "attest_apply", False)) \
+            and not getattr(args, "attest_snapshot", None):
+        parser.error("--attest-dock and --attest-apply need --attest-snapshot")
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt(f"signal {signum}")  # asyncio cancels the cut, which records its confirmed moves
