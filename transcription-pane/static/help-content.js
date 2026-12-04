@@ -6039,7 +6039,7 @@ window.opcHelpContent = {
               ['**Every 6 hours**: 00:20, 06:20, 12:20, 18:20', '`oc.sh backup run --tier 6h`', 'The usage database and the Claude host\'s database.', '`wsl-backup-6h.timer`'],
               ['**Every day**, 04:30', '`oc.sh usage_db backup`', 'The usage database\'s own copy, into the Manager Library.', '`usage-db-backup.timer`, a user timer'],
               ['**Every day**, 05:15', '`oc.sh backup run --tier daily --library`', 'The daily base, then Git, then the Library set.', '`wsl-backup-daily.timer`'],
-              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: sweep, cut, export, delete. It runs `oc.sh archive_daily --apply --sweep-apply`, so the sweep freezes too. It fires only while this timer is enabled.', '`oc-archive-daily.timer`'],
+              ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: cut, sweep, export, delete. It runs `oc.sh archive_daily --apply --sweep-apply`, so the sweep freezes too. It fires only while this timer is enabled.', '`oc-archive-daily.timer`'],
               ['**Every day**, while the App runs', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming.', 'None: the Manager App starts it'],
               ['**Every week**, Sunday 05:45', '`oc.sh backup verify`', 'Proves that every kind of copy reads back.', '`wsl-backup-weekly.timer`'],
               ['**Always on**', 'The tripwire\'s watcher', 'Watches the 17 sentinels in the WSL home.', '`oc-tripwire.service`'],

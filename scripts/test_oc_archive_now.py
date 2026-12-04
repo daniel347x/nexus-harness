@@ -9,6 +9,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 import oc_archive_cut as A
 import oc_archive_daily as D
 from oc_archive_inventory import inventory_row
@@ -165,7 +167,8 @@ class DailyRunner(unittest.TestCase):
         self.assertEqual([(p["dock"], p["nodes"], p["working_lane"]) for p in pending], [("d1", 5, 1)])
 
 
-def test_the_cut_finishes_before_the_sweep_even_when_apply_raises(monkeypatch):
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_cut_finishes_before_the_sweep_even_when_apply_raises(monkeypatch, fails):
     events = []
     root = inventory_row(row(0, "[ap:ROOT] Program"))
     done = inventory_row(row(1, "a finished page #frozen", root["id"]))
@@ -179,7 +182,9 @@ def test_the_cut_finishes_before_the_sweep_even_when_apply_raises(monkeypatch):
 
     async def apply_cut(*args, **kwargs):
         events.append("cut")
-        raise RuntimeError("cut failed")
+        if fails:
+            raise RuntimeError("cut failed")
+        return {"moved": 1, "bytes": 10, "dock_ap": "[ap:EARLY1]", "dock": "earlier"}
 
     async def sweep(*args, **kwargs):
         events.append("sweep")
@@ -193,7 +198,10 @@ def test_the_cut_finishes_before_the_sweep_even_when_apply_raises(monkeypatch):
     args = type("Args", (), {"min_mib": 0, "apply": True})()
     result = asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
     assert events == ["facts", "cut", "sweep"]
-    assert result["outcome"] == "error" and result["error"] == "RuntimeError: cut failed"
+    if fails:
+        assert result["outcome"] == "error" and result["error"] == "RuntimeError: cut failed"
+    else:
+        assert result["outcome"] == "cut" and result["moved"] == 1
     assert result["sweep"]["would_freeze"] == 1
 
 

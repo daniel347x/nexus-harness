@@ -479,7 +479,7 @@ async def daily(args):
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
+#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the post-cut freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
 # ]
 def main(argv=None):
     """Run the archive preview or apply it under the existing cut lock."""
