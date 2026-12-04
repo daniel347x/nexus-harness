@@ -6565,16 +6565,20 @@ run through `run_browser_checks.py --suite NAME`: full-origin reload, X and Rest
 Refine and 📤, independent mirror recovery, inline failures, bounded Copy and confirmed finished-record deletion.
 `phone-long-dictated-flow` covers the healthy 20 KB multi-chunk flow and its failed-Refine downgrade control.
 The historical `u07-exact` fixtures explicitly seed the pre-retention writer to keep old multi-original
-settlement and foreign-tab cases meaningful; the pressure fixtures exercise the current writer unchanged.
+settlement and foreign-tab cases meaningful. The retained pressure fixtures still carry superseded phone
+index/mirror assumptions; their reconciliation is tracked in [ap:M3HAJR], not claimed as new-core acceptance.
 
 Send-storage checks: `node --test transcription-pane/tests/browser-storage.test.cjs` covers size-only
 diagnostics, byte budgets, one quota retry, desktop reference-index races and both OpenCode prefixes.
-The browser runner's `--suite phone-storage` measures the actual phone page with realistic synthetic
-records, fills a 5 MiB origin with finished journals, and proves a long Send saves before POST,
-preserves Last original and explains an unrecoverable failure. `--suite phone-journal` runs the existing
-retention/unresolved-ACK checks independently of account tests. `phone-storage-baseline` is opt-in
-before-fix evidence, not a current regression pass. These are isolated Chrome fixtures, not a reading
-of the iPhone's storage or a claim of native Safari acceptance.
+The browser runner's `--suite phone-storage` proves the actual phone core keeps the complete long body,
+captures its destination, saves its id before the adapter when storage works, and removes only the
+acknowledged pill. Old keys stay untouched; no finished Send history or collector is created.
+`--suite phone-journal` independently checks current snapshot words and Undo, failed words and retained
+ids, reload without automatic work, and explicit retry to the captured destination. Both keep typing and
+Send usable under quota failure. The opt-in `phone-storage-baseline` now proves the accepted limitation:
+writes fail through an acknowledged Send, reload restores old words without their id, and a later explicit
+Send can duplicate under a new id. Earlier before-fix receipts remain history. These are isolated Chrome
+fixtures, not a reading of the iPhone's storage or a claim of native Safari acceptance.
 
 Scratch goes in `__repos/oc-scratch/opencode-companion/`, never inside a repository.
 Delete your own scratch when the job is done, keeping only receipts a record cites; browser runners delete their own Chrome profiles.

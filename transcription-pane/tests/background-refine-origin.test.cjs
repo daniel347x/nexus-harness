@@ -187,7 +187,9 @@ test('desktop · the session-start box’s Refine (↳ / ＋ New Manager) keeps 
   assert.equal(box.value, 'Extra words for the new sub-session.');
 });
 
-// ---- Phone: the actual m.js with drafts, the same two Managers, the provider held until the test releases it.
+// ---- Phone: the actual m.js on the one shared composer and its real view, the same two Managers, the
+// provider held until the test releases it. Words live on core pills only; the box is the view of the
+// shown pill. There is no phone drafts store, journal or second words owner.
 function memoryStorage() {
   const m = new Map();
   return { map: m, get length() { return m.size; }, key: i => [...m.keys()][i] ?? null,
@@ -209,14 +211,19 @@ function phone() {
       getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; } });
     return elements.get(id);
   };
-  const gates = [], posts = [], receipts = new Map();
+  const gates = [], posts = [], receipts = new Map(), timers = new Map();
+  let timerId = 0;
   const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
   const env = (t, body) => ({schemaVersion:1, backend:'claude', targetRef:t.targetRef, executionId:t.executionId, generation:t.generation, uuid:t.uuid, ...body});
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
     document: { getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false, querySelector: () => null,
       querySelectorAll: () => [], createElement: () => el('created-' + elements.size) },
     navigator: {}, window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {} },
-    localStorage: ls, setTimeout: () => 1, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
+    localStorage: ls,
+    // The delivery adapter's exact-ACK wait is the fixture clock: the test observes the real POST, releases the
+    // existing receipt at its existing ACK step, then fires that one wait. No test sleeps and no timer fires itself.
+    setTimeout: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: id => timers.delete(id), setInterval: () => 1, clearInterval() {},
     fetch: async (url, options) => {
       url = String(url);
       const q = new URLSearchParams(url.split('?')[1] || '');
@@ -244,25 +251,54 @@ function phone() {
       if (url.startsWith('/api/claude/receipt?')) return json(env(byRef(q.get('targetRef')), {receipt:receipts.get(q.get('messageUuid')) || null}));
       if (url.startsWith('https://')) {
         const user = JSON.stringify(JSON.parse(options.body).messages);
-        return new Promise(resolve => gates.push({user, release: text => resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] })))}));
+        return new Promise((resolve, reject) => {
+          gates.push({user, release: text => resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] })))});
+          // The real provider transport aborts with Cancel; the inert model rejects the one held call and posts nothing.
+          const abort = () => reject(Object.assign(new DOMException('Aborted', 'AbortError')));
+          if (options.signal?.aborted) abort(); else options.signal?.addEventListener('abort', abort, { once: true });
+        });
       }
       return json({schemaVersion:1, backend:'claude', events:[], sessions:[]});
     } };
   vm.createContext(ctx);
   vm.runInContext(__u29Model+'\n'+__u13Reader+'\n'+read('edit-records.js') + '\n' + read('drafts.js') + '\n' + read('refine-defaults.js') + '\n' + read('refine-core.js') + '\n' +
     read('refine-settings.js') + '\n' + read('dictation-flow.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + __u23Selection + '\n' + read('structure-pass.js') + '\n' + read('dictation.js') + '\n' + read('composer-core.js') + '\n' + read('composer.js') + '\n' + read('composer-view.js') + '\n' + read('phone-composer.js') + '\n' + read('composer-delivery.js') + '\n' + read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone=phoneManager;', ctx);
-  const p = ctx.phone, drafts = p.drafts();
-  drafts.load('');
+  // The real shared composer and its real phone view: the box is a view of the shown pill, never a second words store.
+  const composer = ctx.opcComposer.get();
+  ctx.opcComposerView.mount({composer, box:'main', textarea:el('m-draft'), document:ctx.document});
+  const p = ctx.phone;
   p.state.managers = managers.map(m => ({...m}));
   p.state.target = {...A, backend:'claude', scope:'main'}; p.state.selected = A.executionId;
   const box = el('m-draft');
-  const f = { ctx, p, el, drafts, box, A, B, gates, posts, receipts,
-    // Dictation lands in the box as input does (changedDraft): the active draft's text and its revision.
-    type: text => { box.value = text; drafts.setText(drafts.activeId(), text); },
-    id: () => drafts.activeId(),
-    // A chip tap on 305-a: selectManager's own state change before its reads (they run against the inert host).
-    select: t => { void p.selectManager(t.executionId).catch(() => {}); },
-    provider: n => until(() => gates.length >= n, 'provider call ' + n) };
+  const f = { ctx, p, composer, el, box, A, B, gates, posts, receipts, timers,
+    // Words enter only through the core's ordinary type event; the real view paints the box.
+    type: text => composer.type(composer.state().shown.main, text),
+    id: () => composer.state().shown.main,
+    pill: id => composer.state().pills[id],
+    saved: id => { const raw = ls.getItem('pane_composer_v1'); const saved = raw ? JSON.parse(raw).snapshot : null; return (saved?.pills || []).find(row => row.id === id); },
+    // A chip tap on 305-a, at the composer's own boundary: the global selection and target move with a new revision,
+    // exactly the handoff selectManager publishes (the selection UI itself is exercised by the phone-selection tests).
+    select: t => { p.state.selected = t.executionId; p.state.target = {...t, backend:'claude', scope:'main'}; p.state.selectionRevision = (p.state.selectionRevision || 0) + 1; },
+    provider: n => until(() => gates.length >= n, 'provider call ' + n),
+    until: (fn, what) => until(fn, what),
+    fireTimers: () => { const rows = [...timers.values()]; timers.clear(); for (const row of rows) row.fn(); },
+    // Observe the real POST first, then release the existing receipt at its existing ACK step and fire its one wait.
+    releaseReceipt: async n => {
+      await until(() => posts.length >= n, 'accepted POST ' + n);
+      const uuid = posts[n - 1].messageUuid;
+      receipts.get(uuid).acknowledged = true;
+      const stillSending = () => Object.values(composer.state().pills).some(p => p.sendId === uuid && p.phase === 'sending');
+      await until(() => [...timers.values()].some(t => t.ms === 2000) || !stillSending(), 'the receipt wait');
+      f.fireTimers();
+    },
+    failReceipt: async n => {
+      await until(() => posts.length >= n, 'accepted POST ' + n);
+      const uuid = posts[n - 1].messageUuid;
+      receipts.get(uuid).uncertain = true;
+      const stillSending = () => Object.values(composer.state().pills).some(p => p.sendId === uuid && p.phase === 'sending');
+      await until(() => [...timers.values()].some(t => t.ms === 2000) || !stillSending(), 'the receipt wait');
+      f.fireTimers();
+    } };
   return f;
 }
 
@@ -272,51 +308,86 @@ test('phone · worked case: RA&S on 305, tap 305-a, ＋ and dictate; 305’s Ref
   const first = f.id();
   const chain = f.p.refineSend('refine');
   await f.provider(1);
-  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/);
+  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/, 'Refine reads its origin’s conversation');
   f.select(f.B);
   assert.equal(f.p.state.selected, f.B.executionId, 'the selection moved to 305-a');
-  f.p.switchDraft(null); f.type('A new message for 305-a.');
+  // The accepted Send already advanced the box to a fresh pill; typing lands there, on 305-a.
+  const second = f.id();
+  assert.notEqual(second, first);
+  f.type('A new message for 305-a.');
   f.gates[0].release('The first message for 305.');
+  await f.until(() => f.posts.length === 1, 'the accepted POST');
+  assert.deepEqual([f.posts[0].to, f.posts[0].submitted], ['Manager-Session-305', 'The first message for 305.'],
+    'sent once, to the Manager it began on, never to 305-a');
+  assert.equal(f.pill(first)?.phase, 'sending', 'its pill is on its way; no red !');
+  assert.equal(f.pill(first).sendId, f.posts[0].messageUuid, 'the retained id is its message id');
+  assert.equal(f.pill(first).to.title, 'Manager-Session-305', 'the captured destination is 305');
+  await f.releaseReceipt(1);
   await chain;
-  assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305', 'The first message for 305.']]);
-  assert.notEqual(f.drafts.get(first)?.mark, 'failed', 'no red ! on the first draft');
-  assert.equal(f.box.value, 'A new message for 305-a.');
-  assert.equal(f.p.state.selected, f.B.executionId, 'the selection stays on 305-a');
-  f.receipts.get(f.posts[0].messageUuid).acknowledged = true;
-  await f.p.pollReceipts();
-  assert.equal(f.drafts.live(first)?.mark, 'sent', 'the delivered draft is cleared by id (its key gone, ✓ a moment), though 305-a is selected');
-  assert.equal([...f.ctx.localStorage.map.keys()].some(k => k.endsWith(':' + first)), false);
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.pill(first), undefined, 'the acknowledged pill is removed');
+  assert.equal(f.saved(first), undefined, 'the one snapshot no longer carries it');
+  const sent = f.composer.state().recent[0];
+  assert.equal(sent.id, first); assert.equal(sent.sendId, f.posts[0].messageUuid);
+  assert.equal(sent.to.title, 'Manager-Session-305'); assert.equal(sent.box, 'main');
+  assert.equal(f.pill(second).text, 'A new message for 305-a.');
+  assert.equal(f.box.value, 'A new message for 305-a.', 'the box and the new pill are untouched');
+  assert.equal(f.p.state.selected, f.B.executionId, 'the selection stays where Dan put it');
 });
 
-test('phone · a plain background Refine across a Manager switch lands in its own draft', async () => {
+test('phone · a plain background Refine lands in its own pill with its captured context; a Manager switch does not redirect it', async () => {
   const f = phone();
   f.type('Raw words for 305.');
   const first = f.id();
-  const refining = f.p.refine();
+  f.p.refine();
   await f.provider(1);
+  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/, 'Refine reads its origin’s conversation');
   f.select(f.B);
-  f.p.switchDraft(null); f.type('Other words.');
+  assert.equal(f.p.state.selected, f.B.executionId, 'the selection moved to 305-a');
+  f.composer.plus('main');
+  const second = f.id();
+  assert.notEqual(second, first);
+  f.type('Other words.');
   f.gates[0].release('Clean words for 305.');
-  assert.equal(await refining, 'applied');
-  assert.equal(f.drafts.get(first).text, 'Clean words for 305.');
-  assert.equal(f.drafts.get(first).mark, 'refined');
+  await f.composer.settled();
+  const p = f.pill(first);
+  assert.equal(p.text, 'Clean words for 305.', 'the answer lands on the pill the Refine began on');
+  assert.equal(p.undo, 'Raw words for 305.', 'the core Undo holds that pill’s pre-apply words');
+  assert.equal(f.pill(second).text, 'Other words.', 'the newer pill keeps its own words');
+  assert.equal(f.box.value, 'Other words.');
+  assert.equal(f.posts.length, 0, 'Refine alone sends nothing');
 });
 
-test('phone · two Managers refine at once, the second finishes first; each RA&S reaches its own origin', async () => {
+test('phone · two Managers refine at once; the second finishes first, the one page Send slot waits, and each RA&S reaches its own origin', async () => {
   const f = phone();
   f.type('Message one for 305.');
+  const one = f.id();
   const chainOne = f.p.refineSend('refine');
   await f.provider(1);
   f.select(f.B);
-  f.p.switchDraft(null); f.type('Message two for 305-a.');
+  f.type('Message two for 305-a.');
+  const two = f.id();
   const chainTwo = f.p.refineSend('refine');
   await f.provider(2);
   assert.match(f.gates[1].user, /Conversation of Manager-Session-305-a/);
   f.gates[1].release('Two, clean.');
-  await chainTwo;
+  await f.until(() => f.posts.length === 1, '305-a’s accepted POST');
+  assert.deepEqual([f.posts[0].to, f.posts[0].submitted], ['Manager-Session-305-a', 'Two, clean.']);
+  // 305’s Refine finishes behind 305-a’s Send, but its own Send waits for the one page slot.
   f.gates[0].release('One, clean.');
+  await f.until(() => f.pill(one)?.undo === 'Message one for 305.', '305’s Refine applied');
+  assert.equal(f.pill(one).phase, 'waiting');
+  assert.equal(f.pill(one).work[0]?.kind, 'send');
+  assert.equal(f.pill(one).work[0]?.stage, 'queued');
+  assert.equal(f.posts.length, 1, 'no second POST while the page Send slot is held');
+  await f.releaseReceipt(1);
+  await chainTwo;
+  await f.until(() => f.posts.length === 2, '305’s accepted POST');
+  assert.deepEqual([f.posts[1].to, f.posts[1].submitted], ['Manager-Session-305', 'One, clean.']);
+  await f.releaseReceipt(2);
   await chainOne;
-  assert.deepEqual(f.posts.map(p => [p.to, p.submitted]), [['Manager-Session-305-a', 'Two, clean.'], ['Manager-Session-305', 'One, clean.']]);
+  assert.deepEqual(f.posts.map(p => [p.to, p.submitted]),
+    [['Manager-Session-305-a', 'Two, clean.'], ['Manager-Session-305', 'One, clean.']]);
 });
 
 // Same-draft editing while Refine runs (Manager-Session-335). The browser fixture checks native textarea behavior;
@@ -362,7 +433,7 @@ function editedFixture(kind) {
   return f;
 }
 
-for (const kind of ['desktop', 'phone']) {
+for (const kind of ['desktop']) {
   test(kind + ' · plain whole-draft Refine lands beside later dictation, saves the exact pre-apply text for Undo and sends nothing', async () => {
     const f = editedFixture(kind);
     f.type(RAW); const id = f.id(), pending = f.start();
@@ -545,15 +616,288 @@ for (const kind of ['desktop', 'phone']) {
   });
 }
 
-for (const detached of [false, true]) test('phone · a long ElevenLabs chunk ' + (detached ? 'off screen' : 'in the box') + ' uses the same exact-span rule beside later typing', async () => {
-  const f = editedFixture('phone'); f.type('Earlier draft.'); const id = f.id();
-  if (detached) { f.switch(null); f.type('Next draft.'); }
-  const pending = f.p.deliverDictated(RAW, id);
+// The accepted phone core owns one pill and one visible box. Unlike the desktop's drafts store, it applies a
+// result only while that pill's text is exactly what the job started with: changed words drop the answer and
+// stay. These checks replace the shared drafts loop's phone half, its parked copies and its exact-span map.
+function phoneEdited() {
+  const f = phone();
+  f.box.selectionDirection = 'none'; f.box.scrollTop = 0; f.box.scrollLeft = 0; f.focuses = 0;
+  f.box.setSelectionRange = function (a, b, direction = 'none') { this.selectionStart = a; this.selectionEnd = b; this.selectionDirection = direction; };
+  f.box.focus = () => { f.focuses++; f.ctx.document.activeElement = f.box; };
+  f.pinMode = 'match';
+  const fetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, options) => {
+    if (String(url).startsWith('/api/claude/events?')) {
+      if (f.holdPin) await f.holdPin();
+      if (f.pinMode === 'outage') return { ok: false, status: 502, text: async () => '{"error":"offline pin outage"}', json: async () => ({ error: 'offline pin outage' }) };
+      if (f.pinMode === 'changed') {
+        const info = { ...f.A, contextIdentity: ref('D') }, data = { ...info, status: 'complete', targetInfo: info };
+        return { ok: true, status: 200, text: async () => JSON.stringify(data), json: async () => data };
+      }
+    }
+    return fetch(url, options);
+  };
+  return f;
+}
+
+test('phone · an unchanged whole-draft Refine lands on its pill, keeps the exact pre-apply words as Undo and sends nothing', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
   await f.provider(1);
-  const before = f.store.get(id).text + '\n\nTyped during the chunk Refine.';
-  if (detached) f.store.setText(id,before); else { f.type(before); f.box.setSelectionRange(before.length,before.length); }
+  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/, 'Refine reads its captured Manager’s conversation');
+  f.box.focus(); f.box.setSelectionRange(RAW.length, RAW.length); f.box.scrollTop = 137; f.box.scrollLeft = 9; f.focuses = 0;
   f.gates[0].release(CLEAN);
-  assert.equal(await pending, 'applied'); assert.equal(f.store.get(id).text, before.replace(RAW,CLEAN));
-  assert.equal(f.store.get(id).alt.text, before);
-  if (detached) assert.equal(f.box.value, 'Next draft.'); else assert.equal(f.box.selectionStart, f.box.value.length);
+  await f.composer.settled();
+  const p = f.pill(id), saved = f.saved(id);
+  assert.equal(p.text, CLEAN, 'the answer lands on the one pill');
+  assert.equal(p.undo, RAW, 'the core Undo holds the words this Refine replaced');
+  assert.equal(f.box.value, CLEAN, 'the real view paints the applied pill');
+  assert.equal(f.box.selectionStart, CLEAN.length); assert.equal(f.box.selectionEnd, CLEAN.length);
+  assert.equal(f.box.scrollTop, 137); assert.equal(f.box.scrollLeft, 9); assert.equal(f.focuses, 0);
+  assert.equal(f.posts.length, 0, 'Refine alone sends nothing');
+  assert.equal(saved.text, CLEAN); assert.equal(saved.undo, RAW); assert.equal(saved.alt, undefined, 'no parked second copy exists');
+});
+
+test('phone · an unchanged selection Refine replaces only that passage and keeps the whole pre-apply pill as Undo', async () => {
+  const f = phone(), prefix = 'Earlier draft.\n\n', tail = '\n\nLater draft.';
+  f.type(prefix + RAW + tail);
+  const id = f.id(), at = prefix.length;
+  f.box.setSelectionRange(at, at + RAW.length);
+  f.p.refine();
+  await f.provider(1);
+  f.box.scrollTop = 91; f.box.scrollLeft = 5;
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  const p = f.pill(id), next = prefix + CLEAN + tail;
+  assert.equal(p.text, next, 'only the selected passage changed');
+  assert.equal(p.undo, prefix + RAW + tail, 'the core Undo holds the whole pre-apply pill');
+  assert.equal(f.box.value, next);
+  assert.deepEqual([f.box.selectionStart, f.box.selectionEnd], [at, at + CLEAN.length], 'the caret maps through the applied passage');
+  assert.equal(f.box.scrollTop, 91); assert.equal(f.box.scrollLeft, 5);
+  assert.equal(f.posts.length, 0);
+});
+
+for (const [what, edit] of [
+  ['appended', text => text + '\n\nWords dictated while the answer was running.'],
+  ['rewritten', text => text.replace('first', 'altered')],
+  ['repeated', text => text + '\n\n' + text],
+]) test('phone · ' + what + ' words drop the Refine answer and keep every current word, with no Send', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  const before = edit(RAW);
+  f.type(before); f.box.setSelectionRange(before.length, before.length);
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  const p = f.pill(id), saved = f.saved(id);
+  assert.equal(p.text, before, 'the one pill keeps the changed words');
+  assert.equal(p.undo, null, 'a dropped answer leaves no Undo');
+  assert.equal(f.box.value, before, 'the real view keeps showing the current words');
+  assert.match(p.note, /did not apply|dropped/i);
+  assert.equal(f.posts.length, 0);
+  assert.equal(saved.text, before); assert.equal(saved.undo, null); assert.equal(saved.alt, undefined, 'the snapshot keeps no parked answer');
+  assert.equal(p.sendId, null); assert.equal(p.to, null);
+});
+
+for (const mode of ['changed', 'outage', 'generation']) test('phone · a ' + mode + ' final pin check keeps the words and sends nothing', async () => {
+  const f = phoneEdited();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  if (mode === 'generation') f.p.state.target = {...f.p.state.target, generation: f.p.state.target.generation + 1};
+  else f.pinMode = mode;
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  const p = f.pill(id);
+  assert.equal(p.text, RAW, 'the words are kept');
+  assert.equal(p.undo, null, 'no answer was applied');
+  assert.match(p.note, /failed|did not apply/i);
+  assert.equal(f.box.value, RAW);
+  assert.equal(f.posts.length, 0);
+  assert.equal(f.saved(id).text, RAW, 'the one snapshot keeps the words');
+});
+
+test('phone · words changed while the final pin read is in flight drop the answer and stay in the pill', async () => {
+  const f = phoneEdited();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  let release; f.holdPin = () => new Promise(resolve => { release = resolve; });
+  f.gates[0].release(CLEAN);
+  await f.until(() => release, 'held final pin read');
+  const before = RAW + '\n\nWispr pasted these words during revalidation.';
+  f.type(before); f.box.setSelectionRange(before.length, before.length);
+  release(); f.holdPin = null;
+  await f.composer.settled();
+  const p = f.pill(id);
+  assert.equal(p.text, before); assert.equal(p.undo, null);
+  assert.match(p.note, /did not apply/i);
+  assert.equal(f.box.value, before); assert.equal(f.posts.length, 0);
+});
+
+test('phone · words added during the initial context read still send the original passage; the answer then drops', async () => {
+  const f = phone(), fetch = f.ctx.fetch;
+  let release;
+  f.ctx.fetch = async (url, options) => {
+    if (String(url).startsWith('/api/claude/context?')) await new Promise(resolve => { release = resolve; });
+    return fetch(url, options);
+  };
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.until(() => release, 'initial context read');
+  const before = RAW + '\n\nWords added while reading context.';
+  f.type(before); release();
+  await f.provider(1);
+  assert.ok(f.gates[0].user.includes(RAW), 'the submitted passage did not change');
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  const p = f.pill(id);
+  assert.equal(p.text, before); assert.equal(p.undo, null);
+  assert.match(p.note, /did not apply/i);
+  assert.equal(f.box.value, before); assert.equal(f.posts.length, 0);
+});
+
+test('phone · Cancel keeps every word, drops the answer and sends nothing', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  const before = RAW + '\n\nUncommitted words.';
+  f.type(before);
+  f.p.refine();
+  await f.composer.settled();
+  const p = f.pill(id);
+  assert.equal(p.text, before); assert.equal(p.undo, null);
+  assert.match(p.note, /cancelled/i);
+  assert.equal(p.work.length, 0);
+  assert.equal(f.box.value, before);
+  assert.equal(f.posts.length, 0);
+});
+
+test('phone · an off-screen pill keeps its own changed words and drops its answer; the shown pill is untouched', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  f.composer.plus('main');
+  f.type('Unrelated draft on screen.');
+  const shown = f.id();
+  const before = RAW + '\n\nLater words on the first pill.';
+  f.composer.type(id, before);
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  assert.equal(f.pill(id).text, before); assert.equal(f.pill(id).undo, null);
+  assert.match(f.pill(id).note, /did not apply/i);
+  assert.equal(f.pill(shown).text, 'Unrelated draft on screen.');
+  assert.equal(f.box.value, 'Unrelated draft on screen.');
+  assert.equal(f.posts.length, 0);
+});
+
+test('phone · a failed Send keeps the words, its retained id and its captured destination on its own pill', async () => {
+  const f = phone();
+  f.type('Words to send.');
+  const id = f.id();
+  const sending = f.p.send();
+  const shown = f.id();
+  assert.notEqual(shown, id, 'the accepted box advances on Send');
+  assert.equal(f.box.value, '');
+  await f.until(() => f.posts.length === 1, 'the accepted POST');
+  assert.deepEqual([f.posts[0].to, f.posts[0].submitted], ['Manager-Session-305', 'Words to send.']);
+  assert.equal(f.pill(id).phase, 'sending');
+  assert.equal(f.pill(id).sendId, f.posts[0].messageUuid);
+  assert.equal(f.pill(id).to.title, 'Manager-Session-305');
+  await f.failReceipt(1);
+  const outcome = await sending;
+  assert.equal(f.pill(id).phase, 'failed');
+  assert.equal(f.pill(id).text, 'Words to send.', 'the words stay on the failed pill');
+  assert.equal(f.pill(id).sendId, f.posts[0].messageUuid, 'the retained id stays');
+  assert.equal(f.pill(id).to.title, 'Manager-Session-305', 'the captured destination stays');
+  assert.equal(f.pill(id).work.length, 0);
+  assert.match(f.pill(id).note, /did not acknowledge|uncertain/i);
+  assert.equal(outcome.retainedId, f.posts[0].messageUuid);
+  assert.equal(outcome.uncertain, true);
+  assert.equal(f.posts.length, 1, 'no automatic retry POST');
+  assert.equal(f.box.value, '');
+  assert.match(f.el('m-status').textContent, /Send failed or uncertain/);
+  const saved = f.saved(id);
+  assert.equal(saved.text, 'Words to send.'); assert.equal(saved.sendId, f.posts[0].messageUuid);
+  assert.equal(saved.to.title, 'Manager-Session-305');
+});
+
+// [ap:ZUEMFQ]: a frozen RA&S pill is not privately editable. Later typing
+// belongs to the fresh pill; the original continuation still owns its words.
+test('phone · later words stay on the fresh pill while the captured RA&S clears only on its exact acknowledgement', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id();
+  const chain = f.p.refineSend('refine');
+  await f.provider(1);
+  const before = RAW + '\n\nNew words.';
+  const fresh = f.id();
+  assert.notEqual(fresh, id);
+  f.type(before);
+  f.gates[0].release(CLEAN);
+  await f.until(() => f.posts.length === 1, 'the original RA&S POST');
+  assert.match(f.gates[0].user, /Conversation of Manager-Session-305\b/);
+  assert.equal(f.posts[0].to, 'Manager-Session-305');
+  assert.equal(f.posts[0].submitted, CLEAN);
+  assert.equal(f.pill(id).phase, 'sending');
+  assert.equal(f.pill(id).sendId, f.posts[0].messageUuid);
+  assert.equal(f.saved(id).sendId, f.posts[0].messageUuid);
+  assert.equal(f.pill(fresh).text, before);
+  await f.releaseReceipt(1);
+  await chain;
+  await f.composer.settled();
+  assert.equal(f.pill(id), undefined);
+  assert.equal(f.saved(id), undefined);
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.pill(fresh).text, before);
+  assert.equal(f.box.value, before);
+  assert.equal(f.p.state.selected, f.A.executionId);
+});
+
+test('phone · the public Refine Cancel stops its queued RA&S Send and keeps both pills with no POST', async () => {
+  const f = phone();
+  f.type(RAW);
+  const id = f.id(), chain = f.p.refineSend('refine');
+  await f.provider(1);
+  const fresh = f.id();
+  f.type('A new unsent message.');
+  f.select(f.B);
+  await f.p.refine(); // The same public page action reads Cancel for this running job.
+  const outcome = await chain;
+  await f.composer.settled();
+  assert.equal(f.pill(id).text, RAW);
+  assert.equal(f.pill(id).undo, null);
+  assert.equal(f.pill(id).sendId, null);
+  assert.equal(f.pill(id).work.length, 0);
+  assert.equal(f.pill(fresh).text, 'A new unsent message.');
+  assert.equal(f.box.value, 'A new unsent message.');
+  assert.equal(f.p.state.selected, f.B.executionId);
+  assert.equal(f.posts.length, 0);
+  assert.match(f.el('m-status').textContent, /Nothing sent/);
+  assert.match(outcome.reason, /cancelled/i);
+});
+
+for (const length of [79,80]) test('phone · an unchanged ' + length + '-character whole draft refines (no phone passage-length gate)', async () => {
+  const f = phone(), words = Array(12).fill('word').join(' '), orig = words + 'x'.repeat(length-words.length);
+  assert.equal(orig.length,length); assert.equal(orig.split(/\s+/).length,12);
+  f.type(orig);
+  const id = f.id();
+  f.p.refine();
+  await f.provider(1);
+  f.gates[0].release(CLEAN);
+  await f.composer.settled();
+  assert.equal(f.pill(id).text, CLEAN);
+  assert.equal(f.pill(id).undo, orig);
+  assert.equal(f.posts.length, 0);
 });
