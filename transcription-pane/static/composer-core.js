@@ -232,7 +232,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Failed or unapplied Refine and chunk cleanup keep words and stop their queued continuation including a joined Reply Send; an explicit later Send stays usable. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Each successful manual or chunk Refine saves its complete preceding text in the same single Undo slot. Failed or unapplied cleanup keeps words and stops its queued continuation including a joined Reply Send; an explicit later Send stays usable. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -450,7 +450,7 @@
         const ok = e.type === 'jobDone'; p.work.shift();
         if (job.kind === 'chunk' || job.kind === 'refine') {
           if (ok && p.text === job.base) {
-            if (job.kind === 'refine') p.undo = p.text;
+            p.undo = p.text;
             const { start, end } = job.region;
             setText(p, p.text.slice(0, start) + e.result + p.text.slice(end));
           } else {
