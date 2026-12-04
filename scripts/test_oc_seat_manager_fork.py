@@ -315,8 +315,9 @@ def test_overlap_routing_reads_its_routing_group_and_keeps_the_recorded_request_
 def test_the_launch_doctrine_lives_in_the_launch_group_for_each_program_launched(forklift, bell):
     doctrine = oc_seat.launch_doctrine(sid=NEW, session="219", title="X", forklift=forklift, bell=bell)
     first = note(forklift=forklift, bell=bell)
-    for words in ("**Launch doctrine: for each program you launch.**", "You are the Manager for each program you launch",
-                  "the Program Interface's Manager obligations", "which you launch only when Dan's words ask for one",
+    for words in ("**Launch doctrine: for each program you launch.**", "You launch for the Manager, one program at a time",
+                   "a full one only when Dan's words ask for one", "you write its job and run `oc.sh quick --full`",
+                   "You write no StageConfiguration, SkyView or seed of your own and read no seeding page",
                   "Before each launch, do the allocator's seed step", "*Allocator seed advice* block",
                   "status page [ap:153CP4]", "a full launch with no note only warns",
                   "A real blocker means do not launch that program",
@@ -324,11 +325,16 @@ def test_the_launch_doctrine_lives_in_the_launch_group_for_each_program_launched
                   "slightly discouraged but encouraged when of clear value",
                   "Edit no other existing Anchor Point", "Launch each program once, in the foreground",
                   "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/jobs/quick-‹slug›.md",
-                  '--row ‹CODE› --purpose "…" [--queue-note "…"]` (Bash `timeout` 300000',
-                  '`oc.sh launch … --seeded --purpose "…" [--queue-note "…"]`',
+                   "--title-file T --authority-file A --purpose-file P [--queue-note-file Q]",
+                   "`oc.sh quick --full …` with `[--brief-file B]`, no `--route` and no worker flags",
+                   "## Dan's words on the shape (verbatim)", "## Readings (the fork's, not Dan's)",
+                   "The shape never goes into the job: workers read the job, only the Conductor reads the Brief",
+                   "No shape words: no Brief", "add no support piece he did not name",
                   "repeat it in your report immediately after its `Worker:` line, one per program you launched",
-                  "Skip QUICK PROGRAM's background launch and its doorbell step", "writes its own card, not a Board row",
-                  "one `node.edit` search/replace into `## Programs` of the Board ([ap:QHUADA])",
+                   "Skip QUICK PROGRAM's background launch and its doorbell step", "writes each program's card and no Board row",
+                   "the Manager adds a full program's Board row from your report", "Write nothing to the Board",
+                   "**Stay available to a full program's Conductor:**", "Q1 · the fork's reading:",
+                   "Q1 · not settled: Dan's", "Never answer for what was said after your copy ends",
                   "never run it again", "its `- created` line",
                   "`## Readings (the Manager's or the fork's, not Dan's)` block",
                   "so none of them reaches the program as his"):
@@ -339,7 +345,8 @@ def test_the_launch_doctrine_lives_in_the_launch_group_for_each_program_launched
     assert ("RING:" in doctrine) is (bell == "auto")
     native = oc_seat.launch_doctrine(sid=NEW, session="219", title="X", forklift=forklift, bell=bell, runtime="opencode")
     assert "in one `shell` call" in native and "the `shell` tool, `timeout: 300000`" in native
-    assert "`workflowy_node` (`verb: edit`) search/replace" in native and "Use the tools you actually have" not in native
+    assert "Write nothing to the Board" in native and "Use the tools you actually have" not in native
+    assert "oc.sh launch … --seeded" not in doctrine and "its one Board-row insert" not in doctrine
 
 
 def test_the_first_message_is_the_text_then_the_always_group_then_the_held_back_menu(tmp_path, monkeypatch):

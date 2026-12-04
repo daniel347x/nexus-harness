@@ -1972,9 +1972,13 @@ metadata `kind: seat` (OpenCode's `context_status` then gives it the worker's la
 on what it starts; the socket guard counts it on both backends; `wait` makes no cache claim for it.
 A fresh lead seat's helpers fork from an OpenCode helper base or start quick, `--parent-seat` its id.
 
-**The Claude Conductor (`oc_launch`, callers unchanged).** `oc.sh launch "[ap:PROG]" --seeded|--resume
---model anthropic/claude-opus-5-5 --variant ‹level› --authority-file A` (and `oc.sh quick --model
-anthropic/… --variant …`) seats the Conductor on Claude Code: the same reservation, title, fixed
+**The Claude Conductor (`oc_launch`).** A full program starts with `oc.sh quick --full --parent "[ap:SESS]"
+--title-file T --job FILE --row CODE --authority-file A --purpose-file P [--brief-file B] --model
+anthropic/claude-opus-5-5 --variant ‹level›`: it writes the root, card, job and optional shape Brief, then starts
+only the INIT Conductor, which writes its StageConfiguration. `oc.sh launch "[ap:PROG]" --seeded|--resume
+--model anthropic/claude-opus-5-5 --variant ‹level› --authority-file A` seats an existing program; `--seeded`
+accepts only roots `oc.sh quick` created (`seed.kind: quick | job`), and `launch` takes no `--purpose` / `--owed`.
+Both routes seat the Conductor on Claude Code: the same reservation, title, fixed
 ignition and one-active rule as OpenCode; before any write the level (required), the composed
 prompt, the host and the quota guard are checked; then role `conductor` (prompt **replaces** Claude
 Code's: `seat_prompt.compose_conductor_prompt` = preamble, the `conductor` agent body, `agents/AGENTS.md`
@@ -2016,7 +2020,8 @@ started before the steer keeps the between-turns rule until its guarded restart.
 program label, or started by one of its sessions): running, background waits, a scheduled recovery,
 unknown ownership or a silent host block the seal. `oc_preflight` checks the host and the quota guard
 when the Conductor (`--model`, else a Claude newest row) or a cast/seats row runs on Claude, requires
-a Claude row's level, and refuses while a Conductor of either backend still runs. The boom (`oc_view`),
+a Claude row's level, and refuses while another Conductor of either backend still runs; the caller's own live
+Conductor row is noted and not counted. The boom (`oc_view`),
 `oc_peek` and `oc_search` read Claude sessions as they read OpenCode ones (`scripts/oc_claude_view.py`): one
 `list` gives every record as a session with its launch-label links and the host's live status (`busy`, `bg-wait`
 for background tasks only, `starting`, `recovering`, `unknown`), and each session's native Claude Code transcript

@@ -256,6 +256,28 @@ test('real production refine calls exported core assembly and provider path with
   }
 });
 
+test('an answer that writes out its own instructions is refused on every provider, never applied and never retried', async () => {
+  const f = standalone(), system = f.parts.system;
+  const longLine = system.split('\n').find(line => line.trim().length >= 80);
+  for (const provider of ['anthropic', 'openrouter']) {
+    const model = provider === 'anthropic' ? 'claude-opus-5-5' : 'offline-model';
+    const answer = text => settings({ provider, model, system, fetch: async () => provider === 'anthropic'
+      ? streamResponse(messageEvents(goodAnthropic(text))) : { ok: true, json: async () => goodJSON(text) } });
+    for (const text of ['<thinking_mode>auto</thinking_mode>\n\n' + system + '\n\nthe cleaned words', 'Dan words.\n\n' + system,
+      '<thinking_mode>\nreasoning\n</thinking_mode>\nthe cleaned words']) {
+      let calls = 0;
+      const opts = answer(text), fetch = opts.fetch;
+      await assert.rejects(f.core.callWithRetry({ ...opts, fetch: async (...args) => { calls++; return fetch(...args); } }),
+        e => /wrote out its own instructions/.test(e.message) && e.noRetry === true, provider + ': ' + text.slice(0, 30));
+      assert.equal(calls, 1);
+    }
+    // One quoted line of the prompt, or words about thinking modes, is still a cleaned message.
+    for (const text of ['the cleaned words, quoting: ' + longLine.trim(), 'We discussed the thinking_mode setting.']) {
+      assert.equal((await f.core.callOnce(answer(text))).text, text);
+    }
+  }
+});
+
 test('a moved caller deadline extends the same pending request and still aborts at its new time', async () => {
   const f = standalone(), ctrl = new AbortController();
   let now = 1000, end = 121000, tick, calls = 0, clears = 0;

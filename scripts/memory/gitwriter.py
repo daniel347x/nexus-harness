@@ -63,10 +63,10 @@ def recover(repo: Repo, state_dir: Path) -> str | None:
 #   id=memory-gitwriter@MemoryWriter,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Writes exact memory paths under the export's polled lock with intent recovery isolated staging and memory-authored commits; never pushes.,
+#   comment=Writes exact memory paths under the export's polled lock; deferred batches prepare from recovered HEAD under that same lock before isolated staging and memory-authored commits; never pushes.,
 # ]
 class MemoryWriter:
-    """One local Git writer; clock and sleep are injectable for lock tests."""
+    """One intent-backed writer, with locked post-recovery batch preparation."""
 
     def __init__(self, nexus_path: Path, state_dir: Path, *,
                  sleep: Callable[[float], None] = time.sleep,
@@ -88,17 +88,25 @@ class MemoryWriter:
                     raise Busy(f"nexus-data busy: {wait_s:g} s") from None
                 self.sleep(min(2, remaining))
 
-    def commit(self, files: dict[str, bytes], message: str, *,
+    def commit(self, files: dict[str, bytes] | Callable[[Repo], tuple[dict[str, bytes], str]],
+               message: str = "", *,
                lock_wait_s: float = 900) -> str | None:
-        """Return the committed SHA, or None for unchanged bytes; never push."""
+        """Commit exact bytes, or prepare (files, message) from recovered HEAD.
+
+        A callable receives the locked Repo once, after intent recovery and
+        staging cleanup. Return the SHA, or None for unchanged bytes; never push.
+        """
         repo = Repo(self.nexus_path)
-        paths = _paths(repo, files)
+        paths = None if callable(files) else _paths(repo, files)
         self._lock(repo, lock_wait_s)
         intent = self.state_dir / "git-intent.json"
         try:
             recover(repo, self.state_dir)
             if repo.staged():
                 repo.reset_index()
+            if callable(files):
+                files, message = files(repo)
+                paths = _paths(repo, files)
             try:
                 self.state_dir.mkdir(parents=True, exist_ok=True)
                 side = intent.with_name(".git-intent.json.tmp")

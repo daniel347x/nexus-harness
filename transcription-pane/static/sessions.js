@@ -154,6 +154,38 @@
     state.outlines=roundsOwner?.outlines || new Map();
     const snapshot=model.snapshot, rowView=key=>views.get(model.lookupRow(key)?.key);
     // Compatibility queries, not a separately synchronized run. The view map stores painter state.
+    // Direct state kept on the desktop (MasterSpec §4.15), each family by name:
+    // Read through the model (C3): the loop's keys order, identities, pages, pageAt, delta, next,
+    // rowsAhead, indexingContinuation, epoch, loading, loadingMode, dropped and tailEvicted, and the
+    // read-only getters defined beside it: used (accounting.residentBytes), readError (lastError),
+    // reading (readingGeometry by snapshot().reading), follow (follow.on), followPaused
+    // (follow.paused) and selectionPause (follow.selection). They are queries, not state of their own.
+    // Cadence adapter: nextPoll, failures, pollBusy, generation (the shell's own fence for its side
+    // reads), blocked and blockedReason (a refused read pauses this source's cadence until a renewal
+    // or Reconnect). Their only writers: the state initializer, reset, presentView, pageStatus,
+    // pageFailure, adoptRenewal, the model.subscribe callback and poll (with the callbacks inside it,
+    // such as its onStalled).
+    // Status-line presentation of model observations: catchingUp, renewalSince, resyncWarn,
+    // rowsUnreadable and observationError, written only by the state initializer, reset, pageStatus,
+    // pageFailure, pageDisclosures, adoptRenewal and the model.subscribe callback. reconnect writes
+    // none of these fields, nor a cadence field: a renewal's commit clears them through adoptRenewal.
+    // Adapter bodies under C3's Replaces names: latest awaits only model.resync (when a renewal is
+    // pending) and model.latest, then writes reading and presentation state only (pendingReadingWrite,
+    // newCount, rememberReading, ribbon, the status text); toFirst awaits only model.first, then
+    // writes reading geometry only (the viewport's scrollTop, lastJump, rememberReading, ribbon);
+    // reset is the new-view presentation adapter, called only by presentView, with model.close() its
+    // one owner call, then adapter and presentation fields and the DOM clear, clearing a timer and
+    // starting none. The mechanical rule each one meets: no loop that reads; no fetch, json or reader
+    // call; no setTimeout or setInterval; every await is of a model.* call; no assignment to a
+    // read-through key, a mark or a draft.
+    // Reading adapter: readingPoint and readingResized (middle, innermost block on a width change),
+    // rememberReading/restoreReading and restoreAnchor.
+    // Rounds host adapter: roundsHost and roundsPanel, with the U44 adapters kept: pane_rounds_pane_v1
+    // (app.js), rounds-on (app.js, sessions.css), the second #history-rounds host (sessions.html),
+    // roundsHost and opcDesktopView.changed → roundsHost.
+    // Thin delegates to their one owner, each defined exactly once in this file: page, reconcile,
+    // loadOlder, loadNewer, resync and historyRounds. Absent, with no second implementation:
+    // placeNew, trim, olderBySeq, fromStart, adopt, rekey and first-cursor.
     for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
       Object.defineProperty(state,key,{get:()=>snapshot()[key]});
     Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
@@ -1964,7 +1996,7 @@
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover changes entries only when identities or names change; the checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
+    //   comment=Desktop name drop-down offers the newest Manager's family from any live conversation, followed by the viewed older Manager's family across a divider; the current family's own menu stays unchanged. Uses Programs' sameManagerFamily, inventory-first identity precedence over summaries and the viewed fallback, shared host-UUID native-twin exclusion in inventory order and opcManagerOrder within each family. A mounted popover keeps its entry nodes keyed by identity, so a family read or name update during a press never replaces the pressed entry, and a window resize closes an open menu; same-name members show their backend hint. The checked entry only closes it, other choices call openManagerRow. No reads, pane changes or phone control; archived names stay plain.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
@@ -1983,7 +2015,20 @@
       const rows=groups.flat(),divider=groups.length>1?groups[0].length:-1;
       const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
       if(menu.dataset.signature!==signature) {
-        menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
+        const byIdentity=new Map([...menu.children].map(button=>[button.dataset.identity,button]));
+        const wanted=new Set(rows.map(identityOf));
+        for(const button of [...menu.children])if(!button.dataset.identity || !wanted.has(button.dataset.identity))button.remove();
+        rows.forEach((r,i)=>{
+          const backend=isOpenCode(r)?'OpenCode':'Claude',shared=rows.filter(x=>sessionName(x)===sessionName(r)).length>1,label=sessionName(r)+'|'+(shared?backend:'');
+          let button=byIdentity.get(identityOf(r));
+          if(!button){button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');button.dataset.identity=identityOf(r);}
+          if(button.dataset.label!==label){
+            button.textContent=sessionName(r);
+            if(shared)button.append(element('span',' · '+backend,'manager-family-hint'));
+            button.title=sessionName(r)+' · '+backend;button.dataset.label=label;
+          }
+          if(menu.children[i]!==button)menu.insertBefore(button,menu.children[i] || null);
+        });
         menu.dataset.signature=signature;
       }
       for(const [i,button] of [...menu.children].entries()) {
@@ -5682,58 +5727,106 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect allocates its selection intent before acquisition, renews the selected Claude conversation's exact binding and named scope, then reloads newest Following with fresh handles and same-key recorded facts. Only an auto-targeting Manager reads inventory once for its targetRef; neither renewal nor reconnect walks lists for identity. No selection opens the newest Manager; OpenCode and History reopen their same identity directly. Every continuation stops under a newer press; binding failures keep the current view and say why.,
+    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one Claude inventory read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer view choice; a navigation press made while the renewal is pending (⤒ First, a ribbon move, Load older or newer, Following off) is not fenced yet, so success still turns Following on (Ledger CV-316). Only ⟳ Reload reopens a loaded view fresh.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;
       const intent=selection.begin('reconnect');
       state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
+      const shownScope=was?.scopes?.find(s=>s.label===scopeLabel) || null;
       try {
-        if(isOpenCode(was) || archived(was)) {
-          const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
+        if(!was) {
+          const before=state.inventoryAt;await list();
+          if(!selection.current(intent))return;
+          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
+          const row=newestManager();
+          if(!selection.current(intent))return;
+          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
           state.failed=null;state.pending=null;mark();
           message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
           model.setFollow(true);state.newCount=0;
-          await browse(row,null,null,{intent,reload:true});
+          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent});
           if(!selection.current(intent))return;
-          notice('Reconnected: '+sessionName(row)+' · its newest turn');
+          notice('Opened the newest Manager: '+sessionName(row)+' · its newest turn');
           return;
         }
-        let row;
-        if(was) {
+        if(!snapshot().binding || !snapshot().order.length){
+          if(isOpenCode(was) || archived(was)) {
+            const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
+            state.failed=null;state.pending=null;mark();
+            message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+            model.setFollow(true);state.newCount=0;
+            await browse(row,null,null,{intent,reload:true});
+            if(!selection.current(intent))return;
+            notice('Reconnected: '+sessionName(row)+' · its newest turn');
+            return;
+          }
           const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
             {scope:scopeLabel || 'main'},{intent});
+          if(!selection.current(intent))return;
           if(r.superseded)return;
           if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
           if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
           // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
-          if(autoTargets(was,was.scopes?.find(s=>s.label===scopeLabel) || null)) {
+          if(autoTargets(was,shownScope)) {
             try{await list();}catch(_){/* retain the resident or previous target handle */}
             if(!selection.current(intent))return;
           }
           const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
           const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
-          row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+          const row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
             generation:r.binding.generation ?? was.generation,
             scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
             targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
-        } else {
-          const before=state.inventoryAt;await list();
+          // The fold's lines from the old handles start again from neutral; the orange subagent line
+          // refreshes by itself once its discovery succeeds.
+          state.failed=null;state.pending=null;mark();
+          message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+          model.setFollow(true);state.newCount=0;
+          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
           if(!selection.current(intent))return;
-          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
-          row=newestManager();
-          if(!selection.current(intent))return;
-          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
+          notice('Reconnected: '+sessionName(row)+' · its newest turn');
+          return;
         }
-        // The fold's lines from the old handles start again from neutral; the orange subagent line
-        // refreshes by itself once its discovery succeeds.
-        state.failed=null;state.pending=null;mark();
-        message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-        model.setFollow(true);state.newCount=0;
-        await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
+        let r=null;
+        if(!isOpenCode(was) && !archived(was)) {
+          r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
+            {scope:scopeLabel || 'main'},{intent});
+          if(!selection.current(intent))return;
+          if(r.superseded)return;
+          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
+          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
+        }
         if(!selection.current(intent))return;
-        notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
+        await model.resync('reconnect');
+        if(!selection.current(intent))return;
+        if(snapshot().renewal)return;
+        let row=was;
+        if(autoTargets(was,shownScope)) {
+          let scope=null;
+          if(isOpenCode(was))row=openCodeSession(was);
+          else {
+            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            if(!selection.current(intent))return;
+            const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+            const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
+            row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
+              generation:r.binding.generation ?? was.generation,
+              scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
+              targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
+            scope=row.scopes.find(s=>s.label===scopeLabel) || null;
+          }
+          if(selection.attached(viewIdOfSession(row,scope,null))) {
+            await browse(row,scope,null,{intent});
+            if(!selection.current(intent))return;
+          }
+        }
+        if(!state.accepted && !state.pending)message('inspect-status','Inspect selects one held call in the existing editor.');
+        if(!selection.current(intent))return;
+        model.setFollow(true);
+        notice('Reconnected: '+sessionName(row)+' · its newest turn');
+        return;
       } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
       finally {state.reconnecting=false;ribbon();}
     }
@@ -6304,7 +6397,7 @@
       const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
       text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
         (state.selectionPause?'Paused · text selected':'Paused')+(state.roundsNote?' · '+state.roundsNote:'')+(behind?' · newer below':''));
-      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
+      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) renews it in place and follows its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
@@ -7379,7 +7472,7 @@
         setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming && !state.actionMenu)inventory(true);},0);},true);
       doc.addEventListener?.('pointerdown',event=>{const menu=state.actionMenu;if(menu && !menu.panel.contains?.(event.target) && !menu.home.contains?.(event.target))closeActionMenu();},true);
       doc.addEventListener?.('keydown',event=>{if(!state.actionMenu)return;if(event.key==='Escape'){event.preventDefault?.();event.stopPropagation?.();closeActionMenu(true);}else if(event.key==='Tab')closeActionMenu();},true);
-      view?.addEventListener?.('resize',()=>closeActionMenu());
+      view?.addEventListener?.('resize',()=>{closeActionMenu();const family=$('history-manager-family');if(family?.matches?.(':popover-open'))family.hidePopover();});
       if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
       if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.

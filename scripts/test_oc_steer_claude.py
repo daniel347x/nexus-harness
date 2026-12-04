@@ -10,6 +10,7 @@ import functools
 import io
 from contextlib import redirect_stdout
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -736,13 +737,50 @@ def run_report(fn, *a, **k) -> tuple[oc_preflight.Report, str]:
     return r, out.getvalue()
 
 
-def prior(env, sessions=(), *, status_ok=True, status=None) -> tuple[oc_preflight.Report, str]:
+def prior(env, sessions=(), *, status_ok=True, status=None, who=None) -> tuple[oc_preflight.Report, str]:
     rows = oc_common.registry_rows(env.wf.note)
     r, out = oc_preflight.Report(), io.StringIO()
-    with redirect_stdout(out):
+    with redirect_stdout(out), patch.object(oc_managers, "caller_identity", return_value=who or UNKNOWN):
         asyncio.run(oc_preflight.prior_session(r, PROG, rows, model=None, oc_up=True, by_id={s["id"]: s for s in sessions},
                                                sessions=list(sessions), status_ok=status_ok, status=status or {}))
     return r, out.getvalue()
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_preflight_own_live_conductor_is_a_note_and_is_not_counted(env, backend):
+    if backend == "claude":
+        sid, rec = conductor(env)
+        rec.update(native_session_state="running", primary_turn_open=True)
+        number, sessions, status = 2, [], {}
+    else:
+        sid, number = "ses_old1", 1
+        env.wf.note = env.wf.note.replace("state: stopped", "state: running")
+        sessions = [{"id": sid, "metadata": {"kind": "conductor", "program": PROG, "conductor_n": 1}}]
+        env.sessions, status = sessions, {sid: "busy"}
+    who = {"kind": "conductor", "program": PROG.lower(), "conversation": sid}
+    r, out = prior(env, sessions, status=status, who=who)
+    assert r.fail == 0, out
+    assert out.count(f"prior conductor -{number:03d} is the caller (this program's own Conductor): not counted") == 1
+    assert "❌" not in out
+
+
+@pytest.mark.parametrize("change", [{"kind": "worker"}, {"program": "[ap:OTHER1]"}, {"conversation": "ses_someone"}])
+def test_preflight_does_not_exempt_anyone_else_from_the_busy_prior_check(env, change):
+    sid, rec = conductor(env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    who = {"kind": "conductor", "program": PROG, "conversation": sid, **change}
+    r, out = prior(env, who=who)
+    assert r.fail == 1 and "not counted" not in out and "❌ prior conductor -002" in out
+
+
+def test_preflight_own_row_still_counts_an_older_busy_conductor(env):
+    sid, rec = conductor(env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    old = {"id": "ses_old1", "metadata": {"kind": "conductor", "program": PROG, "conductor_n": 1}}
+    env.sessions = [old]
+    r, out = prior(env, [old], status={"ses_old1": "busy"},
+                   who={"kind": "conductor", "program": PROG, "conversation": sid})
+    assert r.fail == 1 and "not counted" in out and "older conductor registry -001 ses_old1 still running" in out
 
 
 def test_the_preflights_prior_conductor_is_metas_answer_and_unknown_past_an_unreadable_newer_row(steer_env, monkeypatch):

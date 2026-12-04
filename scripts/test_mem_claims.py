@@ -180,6 +180,50 @@ def test_superseding_and_id_allocation_share_one_commit(env):
         "memory/claims/audits-and-findings.md", "memory/claims/fixing.md"]
 
 
+def test_claim_ids_follow_recovered_intent_without_reusing_or_losing_claims(env, monkeypatch, capsys):
+    assert add(env, draft()) == 0
+    before = env.repo.head()
+    original_add = Repo.add
+
+    def crash(repo, paths):
+        original_add(repo, paths)
+        raise RuntimeError("simulated crash after staging claims")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Repo, "add", crash)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            add(env, draft(heading="Interrupted claim in the existing topic"),
+                draft(topic="recovered-topic", heading="Interrupted claim in a new topic"))
+    intent = Path(env.cfg["state_dir"]) / "git-intent.json"
+    assert json.loads(intent.read_text())["paths"] == [
+        "memory/claims/audits-and-findings.md", "memory/claims/recovered-topic.md"]
+    assert env.repo.head() == before
+    assert [item["id"] for item in contents(env)] == ["CLM-20261202-001"]
+    capsys.readouterr()
+
+    assert add(env, draft(heading="Next claim in the existing topic"),
+               draft(topic="next-topic", heading="Next claim in a new topic")) == 0
+    data = json.loads(capsys.readouterr().out)
+    recovered = env.repo.git("rev-parse", "HEAD^").strip()
+    assert env.repo.git("rev-parse", f"{recovered}^").strip() == before
+    assert env.repo.git("show", "-s", "--format=%s", recovered).strip() == "memory · recovered · 2 files"
+    recovered_claims = [
+        item
+        for rel in ("memory/claims/audits-and-findings.md", "memory/claims/recovered-topic.md")
+        for item in formats.parse_topic_file(env.repo.git("show", f"{recovered}:{rel}"))["claims"]
+    ]
+    recovered_ids = {item["id"] for item in recovered_claims}
+    new_ids = [item["id"] for item in data["written"]]
+    assert not recovered_ids.intersection(new_ids)
+    assert new_ids == ["CLM-20261202-004", "CLM-20261202-005"]
+    final = contents(env)
+    assert sorted(item["id"] for item in final) == [
+        f"CLM-20261202-{n:03d}" for n in range(1, 6)]
+    assert {item["id"]: item for item in final if item["id"] in recovered_ids} == {
+        item["id"]: item for item in recovered_claims}
+    assert not intent.exists()
+
+
 def test_inventory_and_ids_ignore_uncommitted_files(env):
     env.repo.write("memory/claims/fake.md", "# Fake\n\n## CLM-20261202-999 · Not committed\n".encode())
     assert add(env, draft()) == 0

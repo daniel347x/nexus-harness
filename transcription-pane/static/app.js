@@ -1356,16 +1356,22 @@ async function buildContext(sid, signal) {
   if (sid && typeof sid === 'object' && sid.backend === 'claude') {
     const frozen = sid, t = frozen.target;
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
-    const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),12000);
+    // A whole long Manager conversation can take longer than 12 s to read; past the budget the read says so,
+    // never a raw browser abort ("signal is aborted without reason" / "Fetch is aborted").
+    const READ_MS = 60000, timedOut = () => new Error('Claude context read timed out after ' + READ_MS / 1000 + ' s (a very long conversation or a busy host); original retained');
+    const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),READ_MS);
     const cancel = () => ctrl.abort();
     signal?.addEventListener('abort', cancel, {once:true});
     if (signal?.aborted) ctrl.abort();
     try {
       const ctx = await contextService().readConversation({backend:'claude', target:t, targetRevision:frozen.targetRevision}, choice, {signal:ctrl.signal});
-      if (ctrl.signal.aborted) throw new Error('Claude context read timed out');
+      if (ctrl.signal.aborted) throw timedOut();
       const historyBoundaries = readHistoryBoundaries(ctx.historyBoundaries);
       if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed; original retained');
       return {...ctx, historyMode:mode, historyBoundaries, at:new Date(ctx.readAt)};
+    } catch (e) {
+      if (ctrl.signal.aborted && !signal?.aborted && e?.name === 'AbortError') throw timedOut();
+      throw e;
     } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
   }
   // The legacy OpenCode-mode target: a plain-session form of the same server history loop.
