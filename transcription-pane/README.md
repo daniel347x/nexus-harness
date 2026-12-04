@@ -2312,6 +2312,12 @@ and size checks run as for typing. Ctrl+V still pastes plain text. A copy that p
 
 ### Several drafts, each refining in the background (desktop and phone)
 
+The `/m` main composer is being moved to `composer-core.js`, `composer.js` and
+`composer-view.js`: one current text per pill, one ordered work list, one snapshot under
+`pane_composer_v1`, and no import of old drafts. The versioned-store description below remains
+the deferred desktop path. The phone migration is not yet integration-ready; its exact stop,
+remaining legacy glue and failed page proof are recorded in [ap:M3HAJR].
+
 A row of colour chips above the text box, one per draft, each showing its first words (`static/drafts.js` /
 `drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
 ---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
@@ -3241,6 +3247,10 @@ or the entire box if no selection.
 
 ### Recovery (not just the clipboard)
 
+The new phone core keeps one Undo and one Restore slot in its single snapshot, with no old-draft
+or Last-original-history import. One tab owns it; the other can take it back, never merge.
+The bounded originals/version behavior below remains the deferred desktop and unmigrated surfaces.
+
 **↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
 request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. **With
 drafts** (*Several drafts* above) a Refine's original stays with its own draft as that draft's Undo Refine until that
@@ -3271,6 +3281,13 @@ current/original/parked tuples, without an age, word or original-count cap. Its 
 recovery, not a reason to refuse Save. It does not migrate main drafts or Reply's existing durable alternate.
 
 ### Send integrity and evidence boundaries
+
+The phone core's delivery adapters use the pill's retained send id: Claude `messageUuid`, or
+OpenCode `operationId` through its existing intent/execute/native-id routes. The guarantee is per
+retained id. Typing and Send remain usable when snapshot writes fail: if all writes fail through
+delivery, reload can restore old words without their id, and a later explicit Send can mint a new
+id and duplicate them. This is an accepted named limitation, not a persistence gate or another store.
+The live phone binding and its page proof remain unfinished in [ap:M3HAJR].
 
 The textarea has no `maxlength`. Send intentionally trims **boundary whitespace only**; internal newlines,
 Unicode and the entire body/tail pass via `JSON.stringify` to `/api/send`, server `Content-Length` read, and the
