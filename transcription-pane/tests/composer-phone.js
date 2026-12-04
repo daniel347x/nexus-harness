@@ -1263,6 +1263,8 @@
         await frames(oc);
       };
       await until(() => chipOf(oc, sidA) && chipOf(oc, sidB), 'the OpenCode Manager chips', 3000);
+      await captureFailure(oc, 'Diagnostic trace armed before the OpenCode destination cells');
+      await tap(oc, oc.el('strip-log-close'));
       if (sub) check(prefix + ' · OpenCode sub-session has a distinct root id and follows its primary in the real strip',
         sidA !== primarySidA && chipOf(oc, primarySidA)?.nextElementSibling === chipOf(oc, sidA));
       await ocSelect(sidA, ocTitleA, 'the first OpenCode Manager chip');
@@ -1287,6 +1289,15 @@
       matrix.push({surface: sub ? 'sub-session' : 'primary Manager', backend: 'opencode', event: 'held Send',
         sessionId: sidA, passed: true});
       // 5 · OpenCode, structure wait: capture sidA, then move to sidB while the pass runs.
+      // The keyboard-up inter-cell pick also misses on main (the identical
+      // diagnostic probe is retained). Under [ap:74MM8C], use Dan's ordinary
+      // keyboard dismissal before choosing this cell's Manager and typing.
+      if (oc.w.visualViewport.height < oc.w.innerHeight) {
+        control(oc, prefix + ' · Hide keyboard before the next destination cell', oc.el('thumb'), {minW: 24, minH: 24});
+        await tap(oc, oc.el('thumb'));
+        await until(() => oc.w.visualViewport.height === oc.w.innerHeight && oc.d.body.dataset.thumb !== 'on',
+          'the page keyboard dismissal and measured return');
+      }
       await ocSelect(sidA, ocTitleA, 'the first OpenCode Manager chip again');
       const ocStruct = await type(oc, 'OpenCode structured words.');
       oc.ctx.holdStructure = true;
