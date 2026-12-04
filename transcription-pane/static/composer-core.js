@@ -271,7 +271,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -389,8 +389,9 @@
         beforeFrontChange(ctx, 'a box opening');
         s.stack = s.stack.filter(x => x !== id).concat(id);
         const pid = ensureShown(ctx, id), b = s.boxes[id];
-        // A background save/start does not stop Dan opening a new text in that box.
-        if (!KINDS[b.kind].multi && FROZEN.has(s.pills[pid].phase) && !noteWriting(s, s.pills[pid])) showFresh(ctx, id);
+        // A background save/start or Reply writer does not stop later words on reopen.
+        const replyWriter = b.kind === 'reply' && s.pills[pid].role === 'instruction' && s.pills[pid].work.some(j => j.kind === 'write');
+        if ((!KINDS[b.kind].multi || replyWriter) && FROZEN.has(s.pills[pid].phase) && !noteWriting(s, s.pills[pid])) showFresh(ctx, id);
         if (b.kind === 'reply' && !s.order[id].some(x => s.pills[x].role === 'instruction')) {
           const current = s.pills[s.shown[id]];
           const source = current.text || current.work.length || current.role || current.sendId || current.meta?.summary ? newPill(ctx, id) : current.id;

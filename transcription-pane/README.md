@@ -3835,6 +3835,8 @@ their own words. Cancel removes the waiting writer or Send continuation; its sou
 later words stay. A late cancelled result cannot create blocks.
 
 **Closing cuts and preserves work.** The turn's gold ↩ reopens its current core pills.
+While its writer is still waiting, reopening shows a fresh pill for later words; the
+captured instruction stays frozen and selectable in the same strip.
 After a reload words and metadata return, but no job or Send restarts. Main-strip Reply
 chips remain LATER. The shared recorder's paused 📤 waits for chunks and final structure,
 then writes Short blocks from an instruction or Sends from a block; hold 📤 → Finish does
