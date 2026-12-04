@@ -1407,13 +1407,20 @@ table|workflowy|step|recovered` composes that message as of now and routes it th
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the parts with no systemd unit,
-watched only by whether each answers, within 3 s: OpenCode (127.0.0.1:4096), the payload proxy (4097) and the Manager
-App (9911) take a connection, the Claude host answers its health call, the NEXUS daemon's port takes a connection, and
-the two Windows tasks' files are fresh (`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every
-5 minutes; `wsl-backup-watchdog`'s `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods
-and a minute). One that has not answered for five minutes is down, told once. Answering is not health: their own
-status commands are the daily pass's to read. `oc.sh engine status` lists every job not ok.
+and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the six parts with no systemd
+unit. Three must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
+OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
+daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); and the Claude
+host's health with its session counts, set against the native `claude` processes counted in `/proc`: 20 or more
+processes above the host's busy/active sessions (`CLAUDE_PROCESS_EXCESS`) is trouble, and a count rising across three
+consecutive looks above that line is named; the host-live count and both gaps are shown beside it ([ap:O1GL9M]). One of
+these three that stays bad for fifteen minutes (`FAILING_AFTER`) is down, told once; once good again it reads `watching`
+until fifteen quiet minutes have passed (`CALM_AFTER`). The other three are watched only by whether each answers, within
+3 s: the payload proxy (4097) and the Manager App (9911) take a connection, and the two Windows tasks' files are fresh
+(`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every 5 minutes; `wsl-backup-watchdog`'s
+`E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
+answered for five minutes is down, told once. Answering is not health: their own status commands are the daily pass's to
+read. `oc.sh engine status` lists every job not ok.
 
 **The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
 persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
@@ -1423,7 +1430,8 @@ system up and documented, the documentation against the scripts, the scripts aga
 against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status commands, the runs, Git, the archives and the sizes, with the minute
 check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
 committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
-the inbox once (`oc.sh steer --manager`), else nobody; it writes `report.md` in its run folder,
+the inbox once (`oc.sh steer --manager --asks --file ‹file›`, refused over 1,500 characters, so the evidence stays in
+its report), else nobody; it writes `report.md` in its run folder,
 `engine/daily/DP-‹UTC stamp›/` beside the store (with `run.json` and `brief.md`, what it was told). It starts nothing
 while the previous pass's seat still works or the tripwire's halt stands; a seat that cannot start fails the unit (exit
 3), and the minute check, which watches `oc-engine-daily` among its jobs, tells the primary. `--dry-run` prints what it
