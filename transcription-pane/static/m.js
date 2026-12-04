@@ -763,8 +763,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // The conversation on screen: the viewed session's while one is open, else the Manager's.
   function shown() { return state.viewing ? state.viewing.chat : state.chat; }
   // Catching up, one episode per conversation: silent until it has lasted CATCHING_UP_SHOW_MS, then the quiet line;
-  // a good page of the shown conversation ends it (caughtUp). A resync's episode (chat null) passes to the chat
-  // that replaces the kept one; another conversation starts its own.
+  // a good page of the shown conversation ends it (caughtUp). A renewal's episode stays with the same chat; another
+  // conversation starts its own.
   let catchingUpEpisode=null;
   function catchingUp(chat, since=Date.now()) {
     if (catchingUpEpisode && chat && catchingUpEpisode.chat && catchingUpEpisode.chat !== chat) caughtUp();
@@ -1112,21 +1112,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneBindManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Binds the selected Claude Manager and, when its targetRef/generation/sessionRef changed (or forced), a fresh chat for it. A resync, or the same Manager's own new generation or handles unforced (a sleeping Manager reconnected by a Send), keeps the messages on screen and swaps them only at the fresh chat's first page, keeping Dan's reading place (phoneReadChat); a deliberate rebind (a chip, ⤒ First, ↓ Latest, back from a viewed session) starts at the newest.,
+  //   comment=Binds the selected Claude Manager. A deliberate rebind, another execution or the first bind makes a fresh chat at the newest; the same execution's own new generation or handles unforced renews in place through the shared model, keeping the same chat, every loaded row and Dan's reading place (or the end while Following) and creating no fresh chat.,
   // ]
   function bindManager(row, force=false) {
     const old=state.target, prior=state.chat;
     state.target={...row,backend:'claude',scope:'main'};
-    if (force || !old || backendOf(old) !== 'claude' || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
+    const changed=['targetRef','generation','sessionRef'].some(k=>old?.[k] !== row[k]);
+    const same=!force && !!old && !!prior?.model && backendOf(old) === 'claude' && old.executionId === row.executionId;
+    if (same) {
+      if (changed) {
+        Object.assign(prior,{sessionRef:row.sessionRef,scopeRef:mainScope(row),generation:row.generation});
+        void prior.model.resync('generation');
+      }
+    } else if (force || !old || backendOf(old) !== 'claude' || changed) {
       prior?.model?.close();
       state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
         executionId:row.executionId,generation:row.generation,paging:false},row);
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
-      // A resync, or this same Manager's new generation unforced, keeps the messages on screen until the fresh chat's
-      // first page arrives (phoneReadChat swaps, keeping Dan's reading place).
-      const same=!force && !!old && !!prior && backendOf(old) === 'claude' && old.executionId === row.executionId && $('messages').childElementCount > 0;
-      if (!state.viewing) { if (state.keepRows || same) keepShown(state.keepRows ? state.keptChat : prior); else clearConversation(); }
+      if (!state.viewing) clearConversation();
     }
     renderState();
   }
@@ -1143,16 +1147,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       state.chat?.model?.close();
       state.chat=attachModel({revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
         sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,paging:false},state.target);
-      if (!state.viewing) { if (state.keepRows) keepShown(state.keptChat); else clearConversation(); }
+      if (!state.viewing) clearConversation();
     }
     renderState();
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
-  // The fresh chat swaps the rows on screen only at its first page; `prior` is the chat that painted them (a swap still
-  // pending hands on its own), so the swap can find the row Dan reads among them.
-  function keepShown(prior) { state.chat.swap=true; state.chat.prior=prior?.swap ? prior.prior : prior || null; }
   function clearConversation() {
-    if (shown()) thinkingMemory(shown()); // same-conversation paging/resync keeps choices; another conversation starts fresh
+    if (shown()) thinkingMemory(shown()); // same-conversation paging keeps choices; another conversation starts fresh
     stripLog?.record('conversation-clear');
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
@@ -1307,22 +1308,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneResync,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): reads the Manager list again and rebinds the same Manager, keeping the messages on screen (and the chat that painted them) until its fresh first page arrives; phoneReadChat's swap then keeps Dan's reading place, or the end while Following. Recorded in ⋯ → Strip diagnostics.,
+  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): the shared model renews the same chat in place from its held run's low edge upward through the reader's exact binding route, keeping every loaded row, the same chat and Dan's reading place (or the end while Following); no fresh chat and no clear-before-read. Recorded in ⋯ → Strip diagnostics.,
   // ]
-  async function resync(reason) {
-    // The messages on screen stay until the same conversation's fresh first page has arrived: a slow or failed
-    // read (or the server's replay retry answering stale-epoch) never blanks them.
-    const kept=!state.viewing && $('messages')?.childElementCount > 0;
-    if (!state.viewing) { if (kept) catchingUp(null); else notice('Reconnecting to the same conversation: '+reason,false,'read-status'); }
-    stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept});
-    state.keptChat=kept ? state.chat : null; state.chat=null; state.keepRows=kept;
-    try {
-      await phoneLoadManagers();
-      if (state.target && !state.chat) {
-        if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
-        else bindManager(state.target,true);
-      }
-    } finally { state.keepRows=false; state.keptChat=null; }
+  function resync(reason) {
+    stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept:!!state.chat?.rows?.size});
+    return state.chat?.model ? state.chat.model.resync(String(reason)) : phoneLoadManagers();
   }
   // The Programs view's open-session message, checked field by field before it addresses anything.
   function viewerSession(d) {
@@ -2449,7 +2439,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // ]
   function phoneReadAloudNext(chat, event) {
     const conversation=thinkingMemory(chat).conversation, uuid=event.uuid;
-    const here=()=>{ const c=shown(); return c && thinkingMemory(c).conversation === conversation ? c : null; };  // a resync's fresh chat too
+    const here=()=>{ const c=shown(); return c && thinkingMemory(c).conversation === conversation ? c : null; };  // the same conversation's chat, renewal included
     const openable=entry=>/^[A-Za-z0-9_.:-]{1,200}$/.test(entry.info.reply?.uuid || '');
     // found's reply as its reading opens: the text whole (its row, else wholeText by position) and its own spec.next.
     const reading=async(at,found)=>{
@@ -2591,7 +2581,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phonePresentPatch,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=The phone's one model subscriber: paints the shown chat from the model's snapshot (paintFromModel, keyed by the model's row key), keeps Following at the end or holds the reading anchor otherwise, and places Dan's own Earlier only once his scroll is still (chat.paintDue, one page per fling). A page's envelope supplies its own facts (pageFacts); the slow/failed line keeps the messages and stays quiet until 30 s; a changed binding renews through the same model. Host geometry only: the model owns rows, coverage and follow.,
+  //   comment=The phone's one model subscriber: paints the shown chat from the model's snapshot (paintFromModel, keyed by the model's row key), keeps Following at the end or holds the reading anchor otherwise, and places Dan's own Earlier only once his scroll is still (chat.paintDue, one page per fling). A renewal keeps the same chat: it adopts the binding's fresh handles, places its rows only once the scroll is still (or at the end while Following), restores the model's anchor when the row Dan read left, and its short paused tail shows no ⤒ (chat.renewedTail). A page's envelope supplies its own facts (pageFacts); the slow/failed line keeps the messages and stays quiet until 30 s; a changed binding renews through the same model. Host geometry only: the model owns rows, coverage and follow.,
   // ]
   function presentPatch(chat, patch) {
     if (shown() !== chat) return;
@@ -2603,13 +2593,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if ($('messages')?.childElementCount && ((Number.isInteger(e.code) && e.code >= 500) || ['AbortError','TypeError'].includes(e.name))) catchingUp(chat,patch.startedAt);
       else notice(chat.paging ? (chat.paging < 0 ? 'Earlier' : 'Later')+' messages unavailable: '+e.message+' · scroll again to retry' : 'Conversation unavailable: '+e.message+' · retrying',true,'read-status');
       refreshToolRunning(); return; }
+    if (patch.phase === 'renewal') {  // the same chat's renewal: rows stay, and the wait is the quiet catching-up line
+      chat.renewedTail=!chat.start;
+      if ($('messages')?.childElementCount) catchingUp(chat); else notice('Reconnecting to the same conversation…',false,'read-status');
+      return; }
     if (patch.phase !== 'rows' && patch.phase !== 'repaint') return;
     clearTimeout(chat.slowTimer);
-    if (chat.swap) { chat.swap=false; chat.prior=null; clearConversation(); }  // interim until P3: a resync's old rows give way at the fresh chat's first page
     const data=patch.result?.envelope; if (data) pageFacts(chat,data);
-    if (patch.phase === 'rows' && patch.prepend?.length && !patch.navIntent && !state.follow) {  // Dan's own Earlier: placed once his scroll is still
+    if (patch.mode === 'renewal') {  // the renewed binding's fresh handles, adopted onto the host chat (its rows stay)
+      const b=patch.binding || chat.model.snapshot().binding;
+      if (b) { chat.sessionRef=b.sessionRef; chat.scopeRef=b.scopeRef; if (typeof b.executionId === 'string') chat.executionId=b.executionId; }
+    }
+    if (chat.renewedTail) { const n=chat.model.snapshot(); if (!n.next || n.delta) chat.renewedTail=false; }
+    if (patch.mode === 'renewal' && patch.anchorAction?.type === 'restore' && !state.follow) chat.restoreTo=patch.anchorAction.anchor;  // consumed by the still-scroll paint below, one already pending from Dan's own Earlier included
+    if (patch.phase === 'rows' && !state.follow && (patch.mode === 'renewal' || (patch.prepend?.length && !patch.navIntent))) {  // placed once Dan's own scroll is still
       chat.paintDue ||= scrollStill(chat).then(still=>{ chat.paintDue=null; if (!still || shown() !== chat) return;
-        const a=readingAnchor(); const t=paintFromModel(chat); keepAnchor(a); trackRows(t,false); offerLatest(chat); });
+        const restore=chat.restoreTo; chat.restoreTo=null;
+        const a=readingAnchor(!!restore), t=paintFromModel(chat);
+        keepAnchor(a && a.row.isConnected ? a : restore && placedAnchor(chat,restore));
+        trackRows(t,false); offerLatest(chat); });
       return;
     }
     if (chat.paintDue) return;  // the pending still-scroll paint draws this from the snapshot too
@@ -2620,12 +2622,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     offerLatest(chat);
     for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
     caughtUp();
-    $('first').setAttribute('aria-pressed',String(chat.start));
+    $('first').setAttribute('aria-pressed',String(chat.start && !chat.renewedTail));
     notice(windowCaption(chat) || (data?.status === 'indexing' ? 'Loading conversation…' : chat.rows.size ? '' : 'No prose messages in this conversation yet.'),false,'read-status');
   }
-  // The caption of a window that stops short of the newest row ('' otherwise): only such a window shows ⤒.
+  // The caption of a window that stops short of the newest row and is not a paused renewal's short drain ('' otherwise).
   function windowCaption(chat) {
-    return chat.start && chat.rows.size ? (chat.model.snapshot().coverage.atStart ? 'First messages · ↓ Latest returns to the newest.' : 'The turn you came from · ↓ Latest returns to the newest.') : '';
+    return chat.start && !chat.renewedTail && chat.rows.size ? (chat.model.snapshot().coverage.atStart ? 'First messages · ↓ Latest returns to the newest.' : 'The turn you came from · ↓ Latest returns to the newest.') : '';
   }
   // @beacon[
   //   id=opc-pane@phoneFirst,
@@ -3027,7 +3029,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=The phone's tick, the desktop poll's branch: the shown chat's shared model does the work. A pending renewal renews; an unopened chat opens at its newest page; one publishing job at a time; Following lands the newest row through the model's own continuation (a metadata-only continuation included); a delta is read only when no forward continuation is due; an indexing continuation drains. No read, page or paint state of its own.,
+  //   comment=The phone's tick, the desktop poll's branch: the shown chat's shared model does the work. A pending renewal renews; an unopened chat opens at its newest page; one publishing job at a time; Following lands the newest row through the model's own continuation (a metadata-only continuation included); a delta is read only when no forward continuation is due; a paused renewal's short tail (chat.renewedTail) drains one page a tick below Dan's place; an indexing continuation drains. No read, page or paint state of its own.,
   // ]
   function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -3037,6 +3039,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (!s.binding) return m.open({binding:chat.binding,viewId:chat.viewId});
     if (s.loading) return;
     if (state.follow && s.next && !s.indexingContinuation) return m.latest(undefined,{automatic:true,active});
+    if (!state.follow && chat.renewedTail && s.next && !s.delta && !s.indexingContinuation) return m.pageLater({active});
     if (!s.indexingContinuation && s.delta && !s.next) return m.readPage(s.delta,'delta');
     if (s.indexingContinuation) return m.pageLater({drain:true,indexing:true,active});
   }
