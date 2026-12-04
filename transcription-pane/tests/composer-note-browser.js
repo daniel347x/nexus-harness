@@ -79,6 +79,38 @@
       observer.observe(doc.body, { subtree: true, childList: true });
     });
   }
+  async function originActor(hostname) {
+    // The neutral parent keeps the same-origin actor from borrowing the page
+    // composer. Both actors use native origin-local storage, not makeStorage.
+    const outer = await loadedFrame(document.body);
+    outer.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px';
+    const frame = outer.contentDocument.createElement('iframe');
+    const url = new URL('composer-note-origin.html', location.href); url.hostname = hostname;
+    const pending = new Map(); let sequence = 0, ready;
+    const started = new Promise(resolve => { ready = resolve; });
+    const message = event => {
+      if (event.source !== frame.contentWindow || event.origin !== url.origin) return;
+      if (event.data?.type === 'composer note origin ready') { ready(event.origin); return; }
+      if (event.data?.type !== 'composer note origin reply') return;
+      const request = pending.get(event.data.id); if (!request) return;
+      pending.delete(event.data.id);
+      if (event.data.error) request.reject(new Error(event.data.error)); else request.resolve(event.data.value);
+    };
+    outer.contentWindow.addEventListener('message', message);
+    frame.src = url.href; outer.contentDocument.body.append(frame);
+    const origin = await started;
+    return {
+      origin,
+      request(action, fields = {}) {
+        const id = ++sequence;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          frame.contentWindow.postMessage({ type: 'composer note origin request', id, action, ...fields }, url.origin);
+        });
+      },
+      remove() { outer.contentWindow.removeEventListener('message', message); outer.remove(); },
+    };
+  }
   async function runComposerNoteRecovery(record, { writerOnly = false } = {}) {
     const H = globalThis.ConversationHarness, prefix = writerOnly ? 'Composer writer page · ' : 'Composer note page · ';
     const actors = new Set();
@@ -206,6 +238,37 @@
       assert(b.box().value === 'Accepted writer words' && b.pill(key).undo === 'Exact writer source words.', 'The core restores writer text and original');
       b.tap('.opc-note-undo'); assert(b.box().value === 'Exact writer source words.', 'Undo restores the exact original');
       assert(!Object.keys(storage.snapshot().entries).some(k => k.startsWith('opc_note_draft_v1:')), 'No old note store was written');
+    });
+    await scenario('desktop and phone keep independent words through Close, reload and Save on distinct browser origins', async () => {
+      const key = 'session:composer-distinct-origin';
+      const mount = async (hostname, sheet) => {
+        const made = await originActor(hostname); actors.add(made);
+        await made.request('open', { key, sheet }); return made;
+      };
+      let desktop = await mount('127.0.0.1', false), phone = await mount('localhost', true);
+      assert(desktop.origin !== phone.origin, 'The browser reports two distinct HTTP origins');
+      const desktopWords = 'Desktop origin only.\nExact trailing space. ', phoneWords = 'Phone origin only.\nDifferent trailing space. ';
+      await desktop.request('type', { text: desktopWords }); await phone.request('type', { text: phoneWords });
+      for (const [made, words] of [[desktop, desktopWords], [phone, phoneWords]]) {
+        await made.request('close'); const reopened = await made.request('open', { key, sheet: made === phone });
+        assert(reopened.text === words && reopened.stored.text === words && reopened.base === 'original base',
+          'Close and reopen keep only this origin’s exact words and captured base');
+        made.remove(); actors.delete(made);
+      }
+      desktop = await mount('127.0.0.1', false); phone = await mount('localhost', true);
+      const beforeDesktop = await desktop.request('read'), beforePhone = await phone.request('read');
+      assert(beforeDesktop.text === desktopWords && beforePhone.text === phoneWords && beforeDesktop.owner && beforePhone.owner,
+        'Reload restores separate native snapshots and each origin still owns its own composer');
+      assert(beforeDesktop.saves.length === 0 && beforePhone.saves.length === 0, 'Reload starts no Save on either origin');
+      const landed = await desktop.request('save'), unaffected = await phone.request('read');
+      assert(!landed.open && !landed.stored && landed.saves.length === 1 && landed.saves[0].text === desktopWords
+        && landed.saves[0].capture.base === 'original base', 'Desktop acknowledgement removes only its own exact submission');
+      assert(unaffected.open && unaffected.owner && unaffected.text === phoneWords && unaffected.stored.text === phoneWords
+        && unaffected.saves.length === 0, 'Desktop Save neither acknowledges nor changes the phone’s unsent words');
+      const phoneLanded = await phone.request('save');
+      assert(!phoneLanded.open && !phoneLanded.stored && phoneLanded.saves.length === 1 && phoneLanded.saves[0].text === phoneWords
+        && phoneLanded.saves[0].capture.base === 'original base', 'Phone still Saves its own exact words and base');
+      await desktop.request('destroy'); await phone.request('destroy');
     });
   }
   globalThis.runComposerNoteRecovery = runComposerNoteRecovery;
