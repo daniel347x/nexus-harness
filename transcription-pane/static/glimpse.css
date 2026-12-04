@@ -304,6 +304,15 @@ html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]), > #g-not
 .g-pos-more, .g-pos-hint { color: var(--faint); font-size: 12.5px; }
 .g-hroot[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
 #g-pos-turn { width: 100%; font-weight: 600; }
+/* Writer choices keep the same sheet and conversation-card treatment as View's root pop-up. Only the list scrolls. */
+#g-writer-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+#g-writer .g-sheet-head, #g-writer-status, #g-writer-foot { flex-shrink: 0; }
+#g-writer-status, #g-writer-foot { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; white-space: pre-line; }
+#g-writer-foot { max-height: 24%; overflow-y: auto; }
+.g-writer-open { display: flex; flex-direction: column; align-items: stretch; text-align: left; white-space: normal; overflow-wrap: anywhere; gap: 4px; }
+.g-writer-call { margin-left: 12px; font-size: 14px; }
+#g-writer .g-sheet-head { flex-wrap: wrap; }
+#g-writer .g-sheet-head h2 { flex-basis: 180px; }
 /* A picker full screen: the whole frame (the whole phone screen), big rows that wrap to two lines, the list scrolling. */
 .g-sheet-full { padding: 0; }
 .g-sheet-full .g-sheet-panel { width: min(760px, 100%); border-width: 0 1px; border-radius: 0;

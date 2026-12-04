@@ -4753,10 +4753,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the old include_rows fallback. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured reads write guards and replies stay unchanged.,
+    #   comment=Guarded finite NEXUS reads preserve Markdown rows specs notices archives and the old include_rows fallback. The writer route lists candidates or accepts one candidate id and optional writing-call key through the existing resolver and History reader. One scalar timing identity covers the real route and request-local MCP handshake/header/body waits through the off-thread diagnostic sink; configured read and write guards stay unchanged.,
     # ]
     def _glimpse_route(self, path, query):
-        """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
+        """Read-only browser boundary, including writer selection; no tab-health prerequisite or local row builder."""
         from glimpse_client import view_timing
 
         timing = view_timing(path)
@@ -4826,14 +4826,18 @@ class Handler(BaseHTTPRequestHandler):
                 response["readAt"] = now()
                 return self._glimpse_json(200, response)
             if path.endswith("/writer"):
-                if not isinstance(data, dict) or set(data) != {"handle"} or not isinstance(data.get("handle"), str):
-                    raise ToolError(400, "writer takes one handle")
+                if (not isinstance(data, dict) or set(data) - {"handle", "candidate", "call"} or
+                        not isinstance(data.get("handle"), str) or
+                        any(not isinstance(data[k], str) or not data[k].strip() or len(data[k]) > 512 for k in ("candidate", "call") if k in data) or
+                        ("call" in data and "candidate" not in data)):
+                    raise ToolError(400, "writer takes a handle, optional candidate id and optional call key for that candidate")
                 handle = data['handle'].strip()
                 if not handle or len(handle) > 200 or '\n' in handle or '\r' in handle:
                     raise ToolError(400, "writer needs one handle")
                 sources = getattr(self.server, 'view_writer_sources', None)
-                sources = sources() if sources else WriterSources(getattr(self.server, 'claude_reader', _claude_reader))
-                return self._glimpse_json(200, resolve_writer(handle, factory(), sources))
+                sources = sources() if sources else WriterSources(getattr(self.server, 'claude_reader', _claude_reader),
+                                                                  getattr(self.server, 'history_archive', _history_archive))
+                return self._glimpse_json(200, resolve_writer(handle, factory(), sources, data.get('candidate'), data.get('call')))
             if path.endswith("ancestors"):
                 # Where one node lives: the daemon's own F3 ancestor chain (H1 = root, ⚓ ⭐ Ⓛ 🗺️ 📄 markers), as Markdown.
                 if not isinstance(data, dict) or set(data) - {"handle", "uuids"} or not isinstance(data.get("handle"), str):

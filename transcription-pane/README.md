@@ -5117,16 +5117,20 @@ never a multi-parcel estate, slice group, tags, symbols or lens selection. One r
 (`view_writer.py`) follows the AP's ancestors to the nearest recorded seat socket, then a program's Conductor registry,
 then a ⚓ Dock whose title begins with `Manager-Session-NNN` (optional `-x` sub-session suffix). Only a leading
 `[ap:…]` is a node's own AP-ID; AP or Manager tokens merely mentioned in a title never decide ownership.
-It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
-the Send target, drafts, View history, Recent roots and saved views alone. It stamps its press before the writer
-read, so a conversation chosen while it waits is never covered by its slower answer. Several seats prefer the newest proved write
-to this AP, else the newest seat; several Conductors prefer the latest created by the AP's creation time, else the newest.
-An ambiguous match says so; no match or an unavailable reader says so on View's quiet line, including in Maximized, never
-a dialog. OpenCode can flash the exact successful writing tool call when its recorded target or created identity proves
-it (not a read, quoted mention or inherited fork call); otherwise it opens at the newest visible row. Claude opens at its
-newest row: its host/native writing-result association is not assumed. Phone and desktop use the same View item and
-their existing opening bridges. No cache store, setting, confirmation or new conversation engine. Browser files arrive
-at the next page reload; this route needs the pane's next restart (until then the line quietly says so).
+Several matches open a **Writing conversations** sheet, never an automatically chosen conversation: name, backend,
+id and creation time, with successful direct writing calls grouped newest first where OpenCode history was already read.
+Calls show their verb, time and the conversation reader's input/output byte counts. Tap a conversation or a call to open
+it read-only through the unchanged `opcShowTurn` bridge; exactly one conversation still opens directly. **Close** keeps
+the list for this document in memory; the same menu item returns to it, and **Find again** reads the sources again.
+About 50 conversation and call rows are shown, with omitted counts. Seat order prefers the newest proved write, else
+the newest seat; Conductors prefer the latest created by the AP's creation time, else the newest.
+The Send target, drafts, View history, Recent roots and saved views stay untouched. Each opening stamps its press before
+the request, so a later conversation choice wins over a slow answer. Reads, quoted mentions, failed and inherited fork
+calls are not writing evidence. Claude rows say that writing calls are not attributed; History rows are marked 📦 and
+open through its existing reader (tool previews do not prove writes). Exact recorded session ids can find their History
+copies; no archive-wide ownership or transcript search is added. Archived nodes work when the daemon supplies their
+ancestry. The sheet's footer names the sources and gaps. No new store, setting, background job or conversation engine.
+Reload the desktop App and `/m` after the guarded pane restart to activate.
 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row;
 ★ (or ⋯ → Saved views, or the empty View's Saved views) opens the same panel already on Saved. In a
 short frame (the phone's keyboard up) the row folds away, as the strip did.

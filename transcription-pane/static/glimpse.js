@@ -136,9 +136,10 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's one render request: newest reply wins, preserves daemon Markdown/rows/spec/notices and archives and computes its own-node date caption once from those same rows. Reuses its root name and first note line in both histories (never a focused descendant's name), detects named estates and opens galleries in the lightbox. Refresh/options repeat the scope without a cache refresh; failures retain the last document and its size/dates. Picker metadata stays authoritative; missing old-card metadata loads independently through the cache-only roots route.,
+  //   comment=View's one render request: closes the writer sheet and invalidates its pending open; newest reply wins, preserving daemon Markdown/rows/spec/notices and archives with own-node date captions. Reuses root metadata in both histories, detects named estates and opens galleries. Refresh/options repeat the scope without cache refresh; failures retain the last document and its size/dates. Picker metadata stays authoritative; missing old-card metadata loads through the cache-only roots route.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
+    closeWriter();
     const seq = ++state.seq;
     state.selection = selection; state.current = {selection, request}; state.busy = true;
     $('doc').dataset.busy = 'true'; $('rows').dataset.busy = 'true'; note('Rendering ' + selection.label + '…'); showStatus();
@@ -1297,30 +1298,85 @@ const glimpseView = (() => {
   }
 
   let writerSeq = 0;
+  const writer = {handle: null, documentSeq: null, data: null};
+  function closeWriter() { $('writer').hidden = true; ++writerSeq; }
+  function paintWriters(data) {
+    const list = $('writer-list');
+    list.replaceChildren();
+    const stamp = value => value ? new Date(value * 1000).toLocaleString() : 'time unavailable';
+    const size = value => Number.isFinite(value) ? fmt(value) + ' bytes' : 'size unavailable';
+    for (const candidate of data.candidates || []) {
+      const card = document.createElement('div');
+      card.className = 'g-pos-card';
+      const button = (label, detail, call = null) => {
+        const b = document.createElement('button'), name = document.createElement('span'), meta = document.createElement('small');
+        b.type = 'button'; b.className = 'g-writer-open' + (call ? ' g-writer-call' : '');
+        name.textContent = label; meta.textContent = detail; b.append(name, meta);
+        b.addEventListener('click', () => void findWriter({candidate: candidate.id, ...(call ? {call: call.key} : {})}));
+        card.append(b);
+      };
+      button(candidate.title || candidate.id, [candidate.backend, candidate.id, 'Created ' + stamp(candidate.created),
+        candidate.archived ? '📦 History' : ''].filter(Boolean).join(' · '));
+      for (const call of candidate.calls || []) {
+        button(call.verb || 'Writing call', stamp(call.time || call.writtenAt) + ' · Input ' + size(call.inputBytes) +
+          ' · Output ' + size(call.outputBytes), call);
+      }
+      const detail = [candidate.callsNote, candidate.callCount > (candidate.calls || []).length ?
+        fmt(candidate.callCount - (candidate.calls || []).length) + ' more writing calls not shown.' : ''].filter(Boolean).join(' ');
+      if (detail) { const hint = document.createElement('small'); hint.textContent = detail; card.append(hint); }
+      list.append(card);
+    }
+    $('writer-foot').textContent = [
+      data.omittedCandidates ? fmt(data.omittedCandidates) + ' more candidate conversations not shown.' : '',
+      data.omittedCalls ? fmt(data.omittedCalls) + ' more writing calls not shown (about 50 total matches).' : '',
+      data.sources ? 'Searched: ' + data.sources : '',
+      ...(data.warnings || [])
+    ].filter(Boolean).join('\n');
+  }
   // @beacon[
   //   id=opc-pane@glimpseFindWriter,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's Find the conversation that wrote this: capture pressedAt before the writer request and pass it through the existing read-only opcShowTurn bridge, so a later page choice wins over a slow reply. Newest click and unchanged document still win within View; failures use only its quiet line. No history, saved-view, target or draft changes.,
+  //   comment=View's writer lookup keeps conversation choices and their cheap writing-call facts in an ordinary View sheet until Find again or a new document. Ambiguous results never auto-open; a row requests that candidate and optional call key, then uses the unchanged read-only opcShowTurn bridge. A sole candidate still opens directly. Each press is stamped before its request; newer presses, Close and document changes beat late replies. No history, saved-view, target or draft writes.,
   // ]
-  async function findWriter() {
+  async function findWriter(choice = {}) {
     const pressedAt = Date.now();
     const handle = nodeHandle(), held = state.held, seq = ++writerSeq;
     if (!handle) return false;
-    const say = text => note(String(text).replace(/\s+/g, ' ').trim(), false, true);
+    toggleMenu(false); closePanels(); history?.closeAll(); closeSheet(); closeAncestors(); closeBoom(); closeDesk();
+    $('writer').hidden = false;
+    $('writer-title').textContent = 'Writing conversations for ' + opcViewHistory.shortHandle(handle);
+    const say = text => {
+      const line = String(text).replace(/\s+/g, ' ').trim();
+      $('writer-status').textContent = line; note(line, false, true);
+    };
     const current = () => seq === writerSeq && held === state.held && handle === nodeHandle() && !state.busy;
+    if (!choice.refresh && !choice.candidate && writer.documentSeq === state.seq && writer.handle === handle && writer.data?.candidates?.length) {
+      say('Choose a conversation or a writing call. Find again reads the sources again.');
+      return true;
+    }
+    if (!choice.candidate) {
+      writer.handle = handle; writer.documentSeq = state.seq; writer.data = null;
+      $('writer-list').replaceChildren(); $('writer-foot').textContent = '';
+    }
     say('Finding the writing conversation for ' + handle + '…');
     try {
-      const response = await fetch('/api/glimpse/writer', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({handle})});
+      const response = await fetch('/api/glimpse/writer', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({handle, ...(choice.candidate ? {candidate: choice.candidate} : {}), ...(choice.call ? {call: choice.call} : {})})});
       const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
       if (!current()) return false;
       if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
+      if (!choice.candidate) { writer.data = data; paintWriters(data); }
+      if (data.found && data.ambiguous && !choice.candidate) {
+        say(data.message || 'Several candidate conversations; choose one from the list.'); return true;
+      }
       if (!data.found || !data.turn) { say(data.message || 'No writing conversation found for ' + handle + '.'); return false; }
       const show = aroundFn('opcShowTurn');
       if (!show) { say('This page cannot open the writing conversation for ' + handle + '; open View in the Manager App.'); return false; }
       const opened = await show({...data.turn, readOnly: true, pressedAt});
       if (!current()) return false;
       say(opened ? data.message || 'Opened the writing conversation for ' + handle + '.' : 'Could not open the writing conversation for ' + handle + '.');
+      if (opened) closeWriter();
       return !!opened;
     } catch (error) {
       if (current()) say('Could not find the writing conversation for ' + handle + ': ' + error.message);
@@ -1402,7 +1458,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: Boom's full-frame sheet (openBoom, its component mounted on first open), the Desk decisions' sheet (openDesk, the same way), the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. The surrounding host's one report-return point restores the held document and reading place first; otherwise a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL renders a fresh root, or the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
+    //   comment=Starts the View page: names shared renderer failures, reads the Dock/slice-group catalog once and creates view-history.js with the surrounding page's position/reveal/Show adapters. Recent roots and saved views use marks.js's shared cadence and note editor; changes flush on leaving. Wires the header and maximize, Boom and Desk sheets, picker sheets and switches, Paste and Options, ancestors, the kept writer-choice sheet with Find again and Close, Find/Source/Copy/Refresh, the empty View, outline and remembered divider, archive controls, Full/Show all, images and lightbox, and named estates. Escape closes the topmost sheet. Restores the host's report-return point first, else a URL handle or the stored entry. No polling of its own, extra automatic render or cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1459,12 +1515,15 @@ const glimpseView = (() => {
     // A named estate: one tap to the node itself, or back
     $('estate-toggle').addEventListener('click', () => void toggleEstate());
     $('anc-close').addEventListener('click', closeAncestors);
+    $('writer-close').addEventListener('click', closeWriter);
+    $('writer-refresh').addEventListener('click', () => void findWriter({refresh: true}));
+    $('writer').addEventListener('click', event => { if (event.target === $('writer')) closeWriter(); });
     $('anc-copy').addEventListener('click', copyAncestors);
     $('anc').addEventListener('click', event => { if (event.target === $('anc')) closeAncestors(); });
     $('anc').querySelector('.g-seg').addEventListener('click', event => { const uuids = event.target.closest?.('[data-uuids]')?.dataset.uuids; if (uuids) void showAncestors(uuids); });
     document.addEventListener?.('keydown', event => {
       if (event.key !== 'Escape') return;
-      if (menuOpen()) toggleMenu(false, {focus: true}); else if (boomOpen()) closeBoom(); else if (deskOpen()) closeDesk(); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet();
+      if (menuOpen()) toggleMenu(false, {focus: true}); else if (!$('writer').hidden) closeWriter(); else if (boomOpen()) closeBoom(); else if (deskOpen()) closeDesk(); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet();
       else if (panelOpen()) closePanels(); else if (!$('findbar').hidden && !event.defaultPrevented) openFind(false);
     });
     showFind(); showStatus(); applySplits();
@@ -1482,7 +1541,7 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, returnPoint, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, findWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND,
+    nodeHandle, findWriter, closeWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, openBoom, closeBoom, boomOpen, boom: () => boom, history: () => history, BOUND, BATCH, ROW_BOUND,
     openDesk, closeDesk, deskOpen, desk: () => desk};
 })();
 globalThis.opcGlimpseView = glimpseView;

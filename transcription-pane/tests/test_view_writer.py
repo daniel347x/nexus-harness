@@ -60,7 +60,7 @@ class Sources:
         return seat(sid, 10 if sid == SID else 20)
 
     def writing(self, candidate, node):
-        return self.writes.get(candidate['id'])
+        return self.writes.get(candidate['id'], [])
 
     def turn(self, candidate, write):
         return {'session': {'descriptor': {'identity': candidate['id']}}, 'seq': 1, 'readOnly': True}, 'writing-call' if write else 'newest-row'
@@ -122,7 +122,7 @@ def test_acceptance_chain_uses_parent_socket():
 
 def test_multiple_seats_prefer_newest_proved_write_else_newest_and_disclose_ambiguity():
     older, newer = seat(SID, 10), seat('ses_newer123', 20)
-    sources = Sources({'[ap:G47T06]': [newer, older]}, {SID: {'key': 'k', 'call': 'c', 'writtenAt': 30}})
+    sources = Sources({'[ap:G47T06]': [newer, older]}, {SID: [{'key': 'k', 'call': 'c', 'writtenAt': 30}]})
     result = resolve_writer('[ap:3OXL1Q]', Client(), sources)
     assert result['chosen'] == older and result['ambiguous'] and 'Several candidate' in result['message']
     sources.writes = {}
@@ -171,7 +171,7 @@ program_interface:
     assert sources.visited == [handle, '[ap:PROG01]', '00000001-1111-4111-8111-111111111111']
     target = ancestor_nodes(client.markdown)[0]
     assert target['handle'] == handle
-    assert writing_call([message(tool(handle='[ap:SOCKET1]'))], target) is None
+    assert writing_call([message(tool(handle='[ap:SOCKET1]'))], target) == []
     with patch('oc_client.oc_sessions', return_value=[{'metadata': {'socket': '[ap:SOCKET1]'}}]), \
             patch('oc_seat.socket_rows', return_value=[]) as rows:
         WriterSources().seats(target)
@@ -238,7 +238,7 @@ def test_writing_call_accepts_exact_target_spellings_and_skips_reads_failures_me
              message(tool(handle='[ap:OTHER1]', content=[{'type': 'text', 'text': '[ap:G47T06]'}]), at=33),
              message(tool(), at=1)]
     got = writing_call(calls, NODES[1], created=10)
-    assert got == {'key': f'item:opencode:{SID}@msg_write/call_1', 'call': 'call_1', 'writtenAt': 30}
+    assert got == [{'key': f'item:opencode:{SID}@msg_write/call_1', 'call': 'call_1', 'writtenAt': 30, 'verb': 'node.append_note'}]
 
 
 def test_capture_matches_created_identity_never_parent_or_quoted_text():
@@ -246,7 +246,7 @@ def test_capture_matches_created_identity_never_parent_or_quoted_text():
     made['state']['input']['params'] = {'parent_handle': '[ap:G47T06]', 'name': 'Report', 'content': 'mentions [ap:G47T06]'}
     made['state']['content'] = [{'type': 'text', 'text': json.dumps({'nodes': [{'ap_id': '[ap:3OXL1Q]', 'uuid': NODES[0]['uuid']}]})}]
     assert writing_call([message(made)], NODES[0])
-    assert writing_call([message(made)], NODES[1]) is None
+    assert writing_call([message(made)], NODES[1]) == []
 
 
 def test_opencode_turn_uses_reader_projection_and_locate_item_for_exact_call_else_newest():
@@ -256,10 +256,10 @@ def test_opencode_turn_uses_reader_projection_and_locate_item_for_exact_call_els
     sources = WriterSources()
     sources._indexes[SID] = index
     write = sources.writing(seat(), NODES[1])
-    turn, position = sources.turn(seat(), write)
+    turn, position = sources.turn(seat(), write[0])
     assert position == 'writing-call' and turn['seq'] == 1 and turn['call'] == 'call_1'
     assert turn['session']['kind'] == 'viewer' and turn['session']['descriptor'] == {'backend': 'opencode', 'id': SID, 'identity': 'opencode:' + SID}
-    assert turn['readOnly'] and turn['key'] == write['key']
+    assert turn['readOnly'] and turn['key'] == write[0]['key']
     turn, position = sources.turn(seat(), None)
     assert position == 'newest-row' and turn['seq'] == 2 and 'key' not in turn
 
@@ -369,7 +369,8 @@ class WholeInventorySources(WriterSources):
             return super().candidate(backend, sid)
         record = next((s for s in self.host() if s.get('execution_id') == sid), {})
         return {'backend': backend, 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
-                'created': _seconds(record.get('first_launched_at') or record.get('created_at'))}
+                'created': _seconds(record.get('first_launched_at') or record.get('created_at')),
+                **({'archived': True} if record.get('archived') else {})}
 
     def managers(self, name):
         token = MANAGER.search(name)
@@ -431,7 +432,10 @@ program_interface:
     assert by_program['found'] and by_program['via'] == 'program' and by_program['chosen']['id'] == 'cc-' + native(7)
     assert by_program['chosen']['title'] == '⚖️ Conductor · a program'
     assert by_manager['found'] and by_manager['via'] == 'manager' and by_manager['chosen']['id'] == 'cc-' + native(1)
-    assert by_manager['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'
+    assert by_program['turn'] is None and by_manager['turn'] is None
+    selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
+                              narrow_sources(host), candidate_id='cc-' + native(1))
+    assert selected['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'
     assert host.calls and not host.whole
     assert all('execution_ids' in params or 'role' in params for _, params in host.calls)
     # The guard itself bites: a whole-inventory read fails the request rather than passing quietly.
@@ -480,3 +484,128 @@ def test_real_page_bridge_fixtures_are_exact_resolver_turn_outputs():
     sources._indexes[sid] = SimpleNamespace(rows=[{'seq': 1, 'calls': [{'star': {'key': key}}]}], epoch='e')
     actual, _ = sources.turn(seat(sid) | {'title': 'OpenCode writer'}, {'key': key, 'call': 'prt_1'})
     assert fixtures['phone'] == actual
+
+
+def test_multiple_candidates_wait_for_a_pick_and_any_listed_conversation_or_call_can_open():
+    calls = [{'key': 'new', 'call': 'c2', 'writtenAt': 40}, {'key': 'old', 'call': 'c1', 'writtenAt': 30}]
+    sources = Sources({'[ap:G47T06]': [seat('ses_newer123', 20), seat()]}, {SID: calls})
+    sources.turn = Mock(wraps=sources.turn)
+    result = resolve_writer('[ap:3OXL1Q]', Client(), sources)
+    assert result['found'] and result['ambiguous'] and result['turn'] is None
+    sources.turn.assert_not_called()
+    assert [c['id'] for c in result['candidates']] == [SID, 'ses_newer123']
+    assert result['candidates'][0]['calls'] == calls
+    picked = resolve_writer('[ap:3OXL1Q]', Client(), sources, candidate_id='ses_newer123')
+    assert picked['turn'] and picked['chosen']['id'] == 'ses_newer123'
+    sources.turn.assert_called_with(picked['chosen'], None)
+    picked = resolve_writer('[ap:3OXL1Q]', Client(), sources, candidate_id=SID, call_key='old')
+    assert picked['position'] == 'writing-call'
+    sources.turn.assert_called_with(picked['chosen'], calls[1])
+    sources.turn.reset_mock()
+    for candidate, key in [('not-a-candidate', None), (SID, 'not-a-writing-call')]:
+        absent = resolve_writer('[ap:3OXL1Q]', Client(), sources, candidate_id=candidate, call_key=key)
+        assert absent['turn'] is None and 'no longer' in absent['message']
+    sources.turn.assert_not_called()
+
+
+def test_candidate_and_call_cap_discloses_every_omission_and_deduplicates_bindings():
+    rows = [seat('ses_candidate%03d' % i, 100 - i) for i in range(55)]
+    sources = Sources({'[ap:G47T06]': rows + [rows[0]]})
+    result = resolve_writer('[ap:3OXL1Q]', Client(), sources)
+    assert len(result['candidates']) == 50 and result['omittedCandidates'] == 5
+    assert [c['id'] for c in result['candidates']] == [r['id'] for r in rows[:50]]
+    assert result['turn'] is None
+    calls = [{'key': 'key-' + str(i), 'call': 'call-' + str(i), 'writtenAt': 100 - i} for i in range(80)]
+    sources = Sources({'[ap:G47T06]': [seat()]}, {SID: calls})
+    result = resolve_writer('[ap:3OXL1Q]', Client(), sources)
+    assert result['turn'] and len(result['candidates'][0]['calls']) == 49
+    assert result['candidates'][0]['callCount'] == 80 and result['omittedCalls'] == 31
+
+
+def test_writing_call_lists_every_proved_write_newest_first_and_excludes_structured_failures():
+    first, second = tool('edit'), tool('prepend_note')
+    first['id'], second['id'] = 'c1', 'c2'
+    failed = tool(content=[{'type': 'text', 'text': '{"success":false,"error":"frozen_target"}'}])
+    got = writing_call([message(tool(), at=50, mid='latest'),
+                        message(first, second, at=30, mid='earlier'),
+                        message(failed, at=60), message(tool(), at=1)], NODES[1], created=10)
+    assert [(c['writtenAt'], c['call'], c['verb']) for c in got] == [
+        (50, 'call_1', 'node.append_note'), (30, 'c2', 'node.prepend_note'), (30, 'c1', 'node.edit')]
+
+
+def test_every_writing_call_uses_existing_row_sizes_times_and_exact_locator():
+    parts = [tool('edit'), tool('append_note')]
+    parts[0]['id'], parts[1]['id'] = 'old', 'new'
+    for i, part in enumerate(parts):
+        part['time'] = {'created': (35 + i) * 1000}
+        part['state']['input']['params']['text'] = '雪 · café'
+        part['state']['content'] = [{'type': 'text', 'text': '✓ Done'}]
+    m = message(*parts)
+    source = Message(m, json.dumps(m, ensure_ascii=False))
+    rows = build_rows(SID, [source])
+    sources = WriterSources()
+    sources._indexes[SID] = SimpleNamespace(session={'time': {'created': 10000}}, messages=[source], rows=rows, epoch='e')
+    calls = sources.writing(seat(), NODES[1])
+    assert [c['call'] for c in calls] == ['new', 'old']
+    for write in calls:
+        fact = next(c for row in rows for c in row.get('calls', []) if c['id'] == write['call'])
+        assert {k: write[k] for k in ('inputBytes', 'outputBytes', 'time')} == {
+            k: fact[k] for k in ('inputBytes', 'outputBytes', 'time')}
+        turn, position = sources.turn(seat(), write)
+        assert position == 'writing-call' and turn['call'] == write['call'] and turn['key'] == write['key']
+
+
+@pytest.mark.parametrize('backend,sid', [('opencode', SID), ('claude', CC)])
+def test_recorded_trimmed_conversation_uses_existing_history_reader(tmp_path, monkeypatch, backend, sid):
+    from history_archive import HistoryArchive
+    from history_fixture import Archive, assistant, host_record, opencode_info
+    path = tmp_path / 'archive.sqlite3'
+    config = tmp_path / 'history.json'
+    config.write_text(json.dumps({'archive_path': str(path), 'library_dir': str(tmp_path / 'library'),
+                                  'export_dir': str(tmp_path / 'exports'), 'lock_dir': str(tmp_path / 'locks')}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    fixture = Archive(path)
+    key = backend + ':' + sid
+    source = opencode_info(sid, title='Archived writer') if backend == 'opencode' else host_record(
+        sid[3:], labels={'title': 'Archived writer'})
+    fixture.add(key, source=source, title='Archived writer', turns=[assistant(0, 10000, 'Archived result')], pruned_at=20000)
+    archive = HistoryArchive()
+    facade = Mock()
+    facade._inventory_call.return_value = []
+    sources = WriterSources(facade, archive)
+    sources._sessions = []
+    try:
+        candidate = sources.candidate(backend, sid)
+        assert candidate['archived'] and candidate['title'] == 'Archived writer'
+        assert sources.writing(candidate, NODES[0]) == []
+        turn, position = sources.turn(candidate, None)
+        descriptor = turn['session']['descriptor']
+        assert descriptor['backend'] == 'history' and descriptor['identity'] == 'history:' + key
+        assert descriptor['key'] == key and descriptor['sessionRef'].startswith('h_') and descriptor['scopeRef'].startswith('h_')
+        assert turn['readOnly'] and turn['seq'] == 0 and turn['uuid'] and position == 'newest-row'
+        assert 'No archive-wide transcript search' in resolve_writer('[ap:3OXL1Q]', Client(), Sources())['sources']
+    finally:
+        archive._close()
+        fixture.db.close()
+
+
+def test_writer_route_accepts_only_its_candidate_and_call_selection_and_keeps_origin_guard():
+    # Reuse the existing ephemeral Handler fixture, without changing its test file.
+    from test_glimpse_routes import RouteTests
+    routes = RouteTests()
+    routes.setUp()
+    routes.httpd.glimpse_client_factory = Client
+    routes.httpd.view_writer_sources = lambda: Sources({'[ap:G47T06]': [seat(), seat(CC)]},
+                                                       {SID: [{'key': 'k', 'call': 'c', 'writtenAt': 30}]})
+    try:
+        request = lambda data, **kwargs: routes.request('/api/glimpse/writer', data=data, **kwargs)
+        code, _, result = request({'handle': '[ap:3OXL1Q]'})
+        assert code == 200 and result['ambiguous'] and result['turn'] is None
+        code, _, result = request({'handle': '[ap:3OXL1Q]', 'candidate': SID, 'call': 'k'})
+        assert code == 200 and result['chosen']['id'] == SID and result['turn']['readOnly']
+        for data in [{'handle': '[ap:3OXL1Q]', 'call': 'k'}, {'handle': '[ap:3OXL1Q]', 'candidate': None},
+                     {'handle': '[ap:3OXL1Q]', 'candidate': ''}, {'handle': '[ap:3OXL1Q]', 'extra': True}]:
+            assert request(data)[0] == 400
+        assert request({'handle': '[ap:3OXL1Q]'}, headers={'Origin': 'https://not-the-app.example'})[0] == 403
+    finally:
+        routes.tearDown()

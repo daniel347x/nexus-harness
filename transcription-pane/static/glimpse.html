@@ -146,7 +146,7 @@
         <!-- This view's own items, ★ Save this view (saved views: view-history.js shows and wires it) first. -->
         <button id="g-menu-save" type="button" role="menuitem" hidden><span id="g-menu-save-icon" class="g-menu-icon" aria-hidden="true">★</span><span id="g-menu-save-label" class="g-menu-label">Save this view</span><small id="g-menu-save-note">a frozen copy of this inner history, in Recent roots → ★ Saved</small></button>
         <button id="g-menu-where" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h7M8.5 10.5h7M12 16.5h7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M5.5 4.5v6h3M9 10.5v6h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity=".7"/><circle cx="19.5" cy="16.5" r="2.3" fill="currentColor"/></svg></span><span class="g-menu-label">Where it lives</span><small>this node's ancestors in Workflowy</small></button>
-        <button id="g-menu-writer" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">💬</span><span class="g-menu-label">Find the conversation that wrote this</span><small>open its writer, best effort; nothing is written</small></button>
+        <button id="g-menu-writer" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">💬</span><span class="g-menu-label">Find the conversation that wrote this</span><small>list its possible writers, then choose; nothing is written</small></button>
         <button id="g-menu-find" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🔍</span><span class="g-menu-label">Find</span><small>in the Markdown source, match by match</small></button>
         <button id="g-menu-source" type="button" role="menuitemcheckbox" aria-checked="false"><span class="g-menu-icon" aria-hidden="true">&lt;/&gt;</span><span id="g-menu-source-label" class="g-menu-label">Source</span><small id="g-menu-source-note">the Markdown itself</small></button>
         <button id="g-menu-copy" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⧉</span><span class="g-menu-label">Copy MD</span><small id="g-menu-copy-note">the whole Markdown</small></button>
@@ -237,6 +237,16 @@
          Read-only: nothing in it changes a ruling. -->
     <section id="g-desk" class="g-sheet g-sheet-full" role="dialog" aria-modal="true" aria-label="The Desk's decisions: every ruling, newest first" hidden>
       <div class="g-sheet-panel"><div id="g-desk-host"></div></div>
+    </section>
+    <!-- The writer lookup uses View's ordinary sheet and cards. Close keeps this request's list in memory; the menu
+         opens it again for the same document. No saved view, transcript cache or background lookup. -->
+    <section id="g-writer" class="g-sheet" role="dialog" aria-modal="true" aria-labelledby="g-writer-title" data-opc-no-handles hidden>
+      <div class="g-sheet-panel">
+        <div class="g-sheet-head"><h2 id="g-writer-title">Writing conversations</h2><button id="g-writer-refresh" type="button">Find again</button><button id="g-writer-close" type="button">Close</button></div>
+        <div id="g-writer-status" role="status" aria-live="polite"></div>
+        <div id="g-writer-list"></div>
+        <div id="g-writer-foot"></div>
+      </div>
     </section>
     <!-- Where the node on screen lives: the daemon's node.ancestors chain (H1 = root, ⚓ ⭐ Ⓛ 🗺️ 📄), by the shared renderer.
          A handle in it opens in View (and closes this). -->

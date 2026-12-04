@@ -1,7 +1,7 @@
 """Request-local, read-only attribution for View's 'Find the conversation that wrote this'.
 
 Seat records, not socket names, decide ownership. No store, background work or
-conversation-engine state is introduced; the result is one existing showTurn input.
+conversation-engine state is introduced; a selection returns an existing showTurn input.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from oc_binding import row_binding
 UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 AP = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
 MANAGER = re.compile(r'(?<![\w-])Manager-Session-(\d+)(?:-([a-z]))?(?![\w-])')
+MATCH_LIMIT = 50
 
 
 def ancestor_nodes(markdown):
@@ -66,13 +67,13 @@ def _object(value):
 
 
 def writing_call(messages, node, created=0):
-    """Newest successful direct Workflowy note/name write to this node, excluding copied fork history.
+    """Successful direct Workflowy writes to this node, newest first, excluding copied fork history.
 
     Mentions in prose, read calls, failed calls and a child's creation under this
     node are not writes to it. Capture/etch can prove a new node by returned identity.
     """
     from oc_client import msg_tools
-    aliases, found = _aliases(node), None
+    aliases, found = _aliases(node), []
 
     def created_identity(value):
         if isinstance(value, list):
@@ -92,18 +93,20 @@ def writing_call(messages, node, created=0):
             family = re.search(r'(?:^|[_\.])(?:workflowy_)?(node|anchor)$', call['name'])
             args = _object(call['input'])
             params, verb = _object(args.get('params')), args.get('verb')
-            if not family:
+            result = _object(call['output'])
+            if not family or result.get('success') is False or result.get('isError') is True:
                 continue
             direct = ((family[1] == 'node' and verb in ('edit', 'append_note', 'prepend_note')) or
                       (family[1] == 'anchor' and verb == 'point.extract')) and params.get('node_handle') in aliases
             made = ((family[1], verb) in (('anchor', 'point.capture'), ('node', 'etch')) and
-                    created_identity(_object(call['output'])))
+                    created_identity(result))
             if direct or made:
                 key = item_keys.call_key(item_keys.opencode_session(message.get('sessionID', '')), message.get('id'), call['id'])
                 # sessionID is supplied by the request-local reader below, not assumed in native messages.
                 if key:
-                    found = {'key': key, 'call': call['id'], 'writtenAt': at}
-    return found
+                    found.append({'key': key, 'call': call['id'], 'writtenAt': at, 'verb': family[1] + '.' + verb})
+    # Reverse before sorting so equally timed calls retain newest transcript position first.
+    return sorted(reversed(found), key=lambda c: c['writtenAt'], reverse=True)
 
 
 class WriterSources:
@@ -112,12 +115,13 @@ class WriterSources:
     The Claude host is asked narrowly, never for its whole inventory: one session by its exact id,
     and the Managers by role (v1 ``list`` selectors, answered from the host's indexes)."""
 
-    def __init__(self, claude=None):
-        self.claude = claude
+    def __init__(self, claude=None, archive=None):
+        self.claude, self.archive = claude, archive
         self._sessions = None
         self._records = {}
         self._managers = None
         self._indexes = {}
+        self._copies = {}
         self.warnings = []
 
     def sessions(self):
@@ -142,9 +146,11 @@ class WriterSources:
             handles = list(dict.fromkeys(handles + [node['uuid'][:8]]))
         rows = {}
         for handle in handles:
-            for created, sid, _, _, title in socket_rows(handle, sessions, False, {}):
+            for created, sid, status, _, title in socket_rows(handle, sessions, False, {}):
                 rows[sid] = {'id': sid, 'backend': 'claude' if sid.startswith('cc-') else 'opencode',
-                             'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
+                              'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
+                if status == 'trimmed into 📦 History':
+                    rows[sid]['archived'] = True
         return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
 
     def host_record(self, sid):
@@ -166,14 +172,36 @@ class WriterSources:
     @staticmethod
     def _claude_candidate(sid, record):
         return {'backend': 'claude', 'id': sid, 'title': (record.get('labels') or {}).get('title') or record.get('label') or sid,
-                'created': _seconds(record.get('first_launched_at') or record.get('created_at'))}
+                'created': _seconds(record.get('first_launched_at') or record.get('created_at')),
+                **({'archived': True} if record.get('archived') else {})}
 
     def candidate(self, backend, sid):
         if backend == 'opencode':
             record = next((s for s in self.sessions() if s.get('id') == sid), {})
-            return {'backend': backend, 'id': sid, 'title': record.get('title') or sid,
-                    'created': _seconds((record.get('time') or {}).get('created'))}
-        return self._claude_candidate(sid, self.host_record(sid))
+            candidate = {'backend': backend, 'id': sid, 'title': record.get('title') or sid,
+                         'created': _seconds((record.get('time') or {}).get('created'))}
+            if not record and (copy := self.history_copy(candidate)):
+                candidate.update(title=copy.get('title') or sid, created=copy.get('createdAt') or copy.get('created') or 0, archived=True)
+            return candidate
+        record = self.host_record(sid)
+        candidate = self._claude_candidate(sid, record)
+        if not record and (copy := self.history_copy(candidate)):
+            candidate.update(title=copy.get('title') or sid, created=copy.get('createdAt') or 0, archived=True)
+        return candidate
+
+    def history_copy(self, candidate):
+        """An exact recorded session's existing History row, not an archive-wide ownership search."""
+        key = candidate['backend'] + ':' + candidate['id']
+        if key not in self._copies:
+            self._copies[key] = None
+            if self.archive:
+                try:
+                    page = self.archive.sessions(keys=[key])
+                    self._copies[key] = next((r for r in page.get('claude', []) + page.get('opencode', [])
+                                              if (r.get('archived') or {}).get('key') == key), None)
+                except (OSError, RuntimeError, ValueError, ReaderError):
+                    self.warnings.append('History copy unavailable for ' + candidate['id'])
+        return self._copies[key]
 
     def managers(self, name):
         from oc_running import is_manager_session
@@ -206,15 +234,33 @@ class WriterSources:
         return self._indexes[sid]
 
     def writing(self, candidate, node):
-        if candidate['backend'] != 'opencode':
-            return None  # host raw/result association is not assumed to be native transcript association
+        if candidate['backend'] != 'opencode' or candidate.get('archived'):
+            return []  # host associations are not assumed; History only stores tool previews
         index = self.index(candidate)
         messages = [dict(m.data, sessionID=candidate['id']) for m in index.messages]
-        return writing_call(messages, node, ((index.session.get('time') or {}).get('created') or 0) / 1000)
+        writes = writing_call(messages, node, ((index.session.get('time') or {}).get('created') or 0) / 1000)
+        # Use the conversation reader's own byte counts and timestamps, never a second size rule.
+        facts = {c['star']['key']: c for r in index.rows for c in r.get('calls', []) if c.get('star')}
+        for write in writes:
+            call = facts.get(write['key'], {})
+            write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
+            if call.get('time') is not None:
+                write['writtenAt'] = call['time']
+        return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
 
     def turn(self, candidate, write):
         sid, backend, title = candidate['id'], candidate['backend'], candidate['title']
-        if backend == 'opencode':
+        if candidate.get('archived'):
+            copy = self.history_copy(candidate)
+            if not copy:
+                raise ValueError('No History copy is available for this recorded conversation')
+            key = copy['archived']['key']
+            descriptor = {'backend': 'history', 'identity': 'history:' + key, 'key': key,
+                          'sessionRef': copy['sessionRef'], 'scopeRef': copy['scopes'][0]['scopeRef'],
+                          'scopeLabel': 'main', 'title': title}
+            page = self.archive.events(key)
+            rows = page.get('events') or []
+        elif backend == 'opencode':
             index = self.index(candidate)
             descriptor = {'backend': backend, 'id': sid, 'identity': 'opencode:' + sid}
             rows, epoch = index.rows, index.epoch
@@ -258,13 +304,17 @@ def _root(client, node):
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only request-local View writer lookup: leading AP identity and structural Manager Dock qualification; nearest recorded socket then program Conductors then a Dock whose title begins with Manager-Session-NNN. Return candidates and one read-only showTurn input with an exact OpenCode writing-call key or newest row. No stores or new conversation bridge.,
+#   comment=Read-only View writer lookup: nearest recorded socket then program Conductors then a structural Manager Dock. List up to about 50 conversation and writing-call matches with existing reader facts; ambiguous results wait for a candidate selection. A selection returns the existing read-only showTurn input at its proved OpenCode call or newest row; recorded trimmed sessions use History. No stores or new conversation bridge.,
 # ]
-def resolve_writer(handle, client, sources=None):
-    """Resolve ownership best-effort from F2 structure and records, never an identity mentioned in a title."""
+def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
+    """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
     sources = sources or WriterSources()
     answer = {'schemaVersion': 1, 'handle': handle, 'found': False, 'via': None, 'owner': None,
-              'candidates': [], 'chosen': None, 'turn': None, 'ambiguous': False, 'warnings': []}
+              'candidates': [], 'chosen': None, 'turn': None, 'ambiguous': False, 'warnings': [],
+              'sources': 'Workflowy ancestry and recorded seats or Conductors or Managers; live OpenCode and Claude host records; '
+                         'History copies of recorded session ids. No archive-wide transcript search. '
+                         'Archived nodes depend on the daemon returning their ancestry.',
+              'omittedCandidates': 0, 'omittedCalls': 0}
     nodes = ancestor_nodes(client.call('node', 'ancestors', {'node_handle': handle, 'uuids': 'every-level'}))
     target, candidates, rule = nodes[0], [], 'newest seat on nearest recorded socket'
     for node in nodes:
@@ -303,26 +353,54 @@ def resolve_writer(handle, client, sources=None):
                     break
     if not candidates:
         return {**answer, 'message': 'No writing conversation found for ' + handle + '.', 'warnings': sources.warnings}
-    # Socket reruns prefer a proved write to this AP, newest write first; no history is read outside this candidate set.
+    # Preserve candidate order and deduplicate registry bindings before the display cap.
+    candidates = list({c['id']: c for c in candidates}.values())
+    total = len(candidates)
+    candidates = candidates[:MATCH_LIMIT]
+    # Socket histories were already read here. Other ownership paths stay cheap:
+    # only the sole candidate or an explicitly selected conversation needs its history.
     writes = {}
-    if answer['via'] == 'socket':
-        for candidate in candidates:
+    for candidate in candidates:
+        candidate['callsNote'] = ('History stores tool previews only; writing calls are not attributed.'
+                                  if candidate.get('archived') else
+                                  'Claude writing calls are not attributed; open the conversation.'
+                                  if candidate['backend'] == 'claude' else 'Writing calls have not been read for this candidate.')
+        if answer['via'] == 'socket' or len(candidates) == 1 or candidate['id'] == candidate_id:
             try:
-                if write := sources.writing(candidate, target):
-                    writes[candidate['id']] = write
-            except (OSError, RuntimeError, ValueError, ReaderError):
-                pass  # optional writing-call evidence; ownership still comes from the seat record
-        if writes:
-            candidates.sort(key=lambda c: (c['id'] in writes, writes.get(c['id'], {}).get('writtenAt', 0), c['created']), reverse=True)
-            rule = 'newest proved write to this AP; otherwise newest seat on nearest recorded socket'
-    chosen = candidates[0]
-    answer.update(candidates=candidates, chosen=chosen, ambiguous=len(candidates) > 1, rule=rule)
+                calls = sources.writing(candidate, target)
+                writes[candidate['id']] = calls or []
+                if candidate['backend'] == 'opencode' and not candidate.get('archived'):
+                    candidate['callsNote'] = '' if calls else 'No successful direct writing call was found in this conversation.'
+            except (OSError, RuntimeError, ValueError, ReaderError) as error:
+                candidate['callsNote'] = 'Writing calls unavailable: ' + str(error).splitlines()[0]
+    if answer['via'] == 'socket' and any(writes.values()):
+        candidates.sort(key=lambda c: (bool(writes.get(c['id'])), (writes.get(c['id']) or [{}])[0].get('writtenAt', 0), c['created']), reverse=True)
+        rule = 'newest proved write to this AP; otherwise newest seat on nearest recorded socket'
+    budget = MATCH_LIMIT - len(candidates)
+    for candidate in candidates:
+        calls = writes.get(candidate['id'], [])
+        candidate['calls'], candidate['callCount'] = calls[:budget], len(calls)
+        budget -= len(candidate['calls'])
+        answer['omittedCalls'] += len(calls) - len(candidate['calls'])
+    chosen = next((c for c in candidates if c['id'] == candidate_id), None) if candidate_id else candidates[0]
+    answer.update(found=True, candidates=candidates, chosen=chosen, ambiguous=total > 1, rule=rule,
+                  omittedCandidates=total - len(candidates), warnings=sources.warnings)
+    if candidate_id and not chosen:
+        return {**answer, 'message': 'That conversation is no longer among the listed candidates. Find the writer again.'}
+    if total > 1 and not candidate_id:
+        return {**answer, 'message': 'Several candidate conversations for ' + handle + '; choose one from the list.'}
+    calls = writes.get(chosen['id'], [])
+    write = next((w for w in calls if w['key'] == call_key), None) if call_key else next(iter(calls), None)
+    if call_key and not write:
+        return {**answer, 'message': 'That writing call is no longer available. Choose the conversation or find the writer again.'}
     try:
-        turn, position = sources.turn(chosen, writes.get(chosen['id']))
+        turn, position = sources.turn(chosen, write)
+        if call_key and position != 'writing-call':
+            raise ValueError('That exact writing call could not be located')
     except (OSError, RuntimeError, ValueError, ReaderError) as error:
         return {**answer, 'message': 'Could not open a writing conversation for ' + handle + ': ' + str(error).splitlines()[0] + '.',
                 'warnings': sources.warnings}
     answer.update(found=True, turn=turn, position=position, warnings=sources.warnings)
-    answer['message'] = (('Several candidate conversations; opened the nearest match for ' if answer['ambiguous'] else 'Opened the writing conversation for ')
-                         + handle + (' at its writing call.' if position == 'writing-call' else ' at its newest row.'))
+    answer['message'] = ('Opened the chosen conversation for ' + handle +
+                         (' at its writing call.' if position == 'writing-call' else ' at its newest row.'))
     return answer

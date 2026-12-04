@@ -381,7 +381,7 @@ def main():
 
 
 # U28 actual desktop entry points and four-source traces. Additive beside U29.
-SUITES += ('u28-desktop-routes', 'u28-desktop-traces')
+SUITES += ('u28-desktop-routes', 'u28-desktop-traces', 'view-writer')
 CDP_DRIVERS.update(dict.fromkeys(('u28-desktop-routes',), 'run_sidebar_click_browser.cjs'))
 CDP_SUITES += ('u28-desktop-traces',)
 CDP_OBSERVER_MS.update(dict.fromkeys(('u28-desktop-routes', 'u28-desktop-traces'), 240000))

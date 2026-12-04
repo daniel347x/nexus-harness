@@ -802,12 +802,12 @@ test('writer item: exactly nodeHandle visibility, including rooted subtree/Dock 
   }
 });
 
-test('writer click: one read-only resolver request opens through opcShowTurn, ambiguity quiet, no history roots saved-view or reveal write',async()=>{
+test('writer click: one candidate opens through opcShowTurn, no history roots saved-view or reveal write',async()=>{
   const turns=[],reveals=[],storage=memory(),around={opcShowTurn:async t=>{turns.push(t);return true;},opcRevealSession:k=>reveals.push(k)};
   const p=page({embedded:true,around,storage});await flush();await p.api.openHandle('[ap:LEAF01]');await p.api.history().settled();
   const before=JSON.stringify(p.api.history().state),sets=storage.sets.length,requests=p.log.fetches.length;
   const turn=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/view-writer-turns.json'),'utf8')).phone;
-  p.setWriter(()=>({status:200,body:{found:true,turn,message:'Several candidate conversations; opened the nearest match for [ap:LEAF01].'}}));
+  p.setWriter(()=>({status:200,body:{found:true,turn,message:'Opened the writing conversation for [ap:LEAF01].'}}));
   p.api.toggleMenu(true);p.api.menuAct('writer');await flush();
   assert.equal(p.el('g-menu').hidden,true);assert.deepEqual(p.log.writers,[{handle:'[ap:LEAF01]'}]);
   const delivered=JSON.parse(JSON.stringify(turns));
@@ -818,7 +818,7 @@ test('writer click: one read-only resolver request opens through opcShowTurn, am
   if(Object.hasOwn(delivered[0],'pressedAt'))assert.ok(Number.isFinite(pressedAt),'a stamped press carries one finite pressedAt');
   assert.deepEqual(rest,turn,'every other turn field is exactly the writer reply');
   assert.deepEqual(reveals,[]);
-  assert.match(p.el('g-note').textContent,/Several candidate/);assert.equal(p.el('g-note').dataset.error,'false');
+  assert.match(p.el('g-note').textContent,/Opened the writing/);assert.equal(p.el('g-note').dataset.error,'false');
   assert.equal(p.el('g-note').dataset.writer,'true');assert.equal(p.el('g-error').hidden,true);
   assert.equal(JSON.stringify(p.api.history().state),before);assert.equal(storage.sets.length,sets);
   assert.deepEqual(p.log.fetches.slice(requests),[['/api/glimpse/writer','POST']]);
@@ -847,6 +847,43 @@ test('writer: every click allowed, latest reply wins and a changed document cann
   assert.deepEqual(turns.map(t=>t.seq),[2]);
   const stale=p.api.findWriter();await p.api.openHandle('[ap:OTHER1]');pending[2](answer(3));await stale;
   assert.deepEqual(turns.map(t=>t.seq),[2]);
+});
+
+test('writer choices: no ambiguous auto-open, kept list, any candidate or call uses the same stamped bridge',async()=>{
+  const turns=[],storage=memory(),p=page({storage,embedded:true,around:{opcShowTurn:async t=>{turns.push(t);return true;}}});
+  await flush();await p.api.openHandle('[ap:LEAF01]');await p.api.history().settled();
+  const history=JSON.stringify(p.api.history().state),sets=storage.sets.length;
+  const candidates=[{id:'ses_first123',title:'First conversation',backend:'opencode',created:10,
+    calls:[{key:'exact-key',verb:'node.edit',writtenAt:20,inputBytes:7,outputBytes:0}],callCount:1},
+    {id:'cc-second',title:'Second conversation',backend:'claude',created:5,archived:true,calls:[],
+      callsNote:'History stores tool previews only.'}];
+  p.setWriter(body=>({status:200,body:body.candidate?{found:true,turn:{session:{descriptor:{identity:body.candidate}},seq:body.call?4:8},
+    message:'Opened the chosen conversation.'}:{found:true,ambiguous:true,candidates,omittedCandidates:3,omittedCalls:7,sources:'Recorded seats and History copies.'}}));
+  assert.equal(await p.api.findWriter(),true);
+  assert.equal(turns.length,0);assert.equal(p.el('g-writer').hidden,false);
+  assert.equal(p.el('g-writer-list').children.length,2);
+  assert.match(p.el('g-writer-list').textContent,/First conversation.*node.edit.*Input 7 bytes.*Output 0 bytes.*Second conversation.*History/s);
+  assert.match(p.el('g-writer-foot').textContent,/3 more candidate.*7 more writing.*Searched: Recorded/s);
+  p.el('g-writer-close').click();assert.equal(p.el('g-writer').hidden,true);
+  await p.api.findWriter();assert.equal(p.el('g-writer').hidden,false);assert.equal(p.log.writers.length,1,'reopening keeps the list without another lookup');
+  p.el('g-writer-list').children[1].children[0].click();await flush();
+  assert.deepEqual(p.log.writers.at(-1),{handle:'[ap:LEAF01]',candidate:'cc-second'});
+  assert.equal(turns[0].session.descriptor.identity,'cc-second');assert.equal(turns[0].readOnly,true);
+  assert.ok(Number.isFinite(turns[0].pressedAt));assert.equal(p.el('g-writer').hidden,true);
+  await p.api.findWriter();
+  p.el('g-writer-list').children[0].children[1].click();await flush();
+  assert.deepEqual(p.log.writers.at(-1),{handle:'[ap:LEAF01]',candidate:'ses_first123',call:'exact-key'});
+  assert.equal(turns.at(-1).seq,4);
+  assert.equal(JSON.stringify(p.api.history().state),history);assert.equal(storage.sets.length,sets);
+});
+
+test('writer choices: Close during a lookup prevents a late direct opening',async()=>{
+  const turns=[],p=page({embedded:true,around:{opcShowTurn:async t=>{turns.push(t);return true;}}});
+  await flush();await p.api.openHandle('[ap:LEAF01]');
+  let reply;p.setWriter(()=>new Promise(resolve=>reply=resolve));
+  const pending=p.api.findWriter();p.api.closeWriter();
+  reply({status:200,body:{found:true,turn:{session:{},seq:1}}});await pending;
+  assert.equal(turns.length,0);assert.equal(p.el('g-writer').hidden,true);
 });
 
 test('the dividers: a drag or the keys set the list\'s max-height, bounded by its content and the document\'s 64 px, remembered per device',async()=>{
