@@ -128,6 +128,91 @@ def test_program_notes_read_the_root_and_its_live_conductor_state_only():
     assert total == 3 and "✗ ConductorState [ap:STATE1]" in text and "· note [ap:EXTRA1]: no YAML block" in text
 
 
+# ----------------------------------------------------------------------------- the program_pause block (U03)
+
+ROOT_NOTE = '```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n```\n\n'
+PAUSE = ('```yaml\nprogram_pause:\n  # Dan\'s acts only. Whether a pause is in force is Program Core\'s answer.\n'
+         '  paused_at: "2026-12-05T14:02:11Z"\n  by: Dan\n  via: app:desktop\n  why: "coming back after the trial"\n'
+         '  ref: "[ap:VTBBAP]"\n  unpaused_at: null\n  unpaused_by: null\n  unpaused_via: null\n```\n')
+LIFTED = PAUSE.replace('  unpaused_at: null\n  unpaused_by: null\n  unpaused_via: null\n',
+                       '  unpaused_at: "2026-12-06T09:15:00Z"\n  unpaused_by: Dan\n  unpaused_via: cli\n')
+
+
+def pause_check(note):
+    results = records.check_note(note, require_interface=True)
+    return results, [e for r in results for e in r["errors"]]
+
+
+def test_a_valid_pause_block_passes_paused_unpaused_or_as_oc_pause_writes_it():
+    """Spec [ap:2UPBBM] §5.1: a block of Dan's acts, as written, parses and passes every rule of the record."""
+    import oc_pause
+    written = "```yaml\n" + oc_pause.render("PROG01", {
+        "paused_at": "2026-12-05T14:02:11Z", "by": "Dan", "via": "cli", "why": None, "ref": None,
+        "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}) + "\n```\n"
+    for block in (PAUSE, LIFTED, written, PAUSE.replace('"2026-12-05T14:02:11Z"', "2026-12-05T14:02:11Z")):
+        results, errors = pause_check(ROOT_NOTE + block)
+        assert errors == [], (block, errors)
+        text, total = records.render("[ap:PROG01]", "Program", [("root note", results)])
+        assert total == 0 and "✓ root note (program_pause): parses" in text and text.endswith("Records parse.")
+
+
+@pytest.mark.parametrize("note, line, problem, fix", [
+    (ROOT_NOTE + PAUSE + "\n" + PAUSE, 21, "a second program_pause block (2 in this note, at note lines 8, 21)",
+     "keep the block of Dan's latest act and delete the other(s) whole"),
+    (ROOT_NOTE + PAUSE.replace("  by: Dan\n", "  by: Manager\n"), 11, "by: Manager",
+     "write by: Dan if Dan paused it; if he did not, delete the block whole"),
+    (ROOT_NOTE + PAUSE.replace("  unpaused_at: null", '  unpaused_at: "2026-12-06T09:15:00Z"'), 15,
+     "half an unpause: unpaused_at set, unpaused_by, unpaused_via null", "if Dan unpaused it, set all three"),
+    (ROOT_NOTE + LIFTED.replace('"2026-12-06T09:15:00Z"', '"2026-12-04T09:15:00Z"'), 15,
+     'unpaused_at "2026-12-04T09:15:00Z" is before paused_at "2026-12-05T14:02:11Z"',
+     "correct unpaused_at (or paused_at) to the time Dan acted"),
+], ids=["doubled", "wrong by", "half an unpause", "unpaused before paused"])
+def test_a_malformed_pause_block_fails_with_its_line_and_its_fix_named(note, line, problem, fix):
+    """§9 P2: a doubled block, a wrong by, a half-set unpause and an unpause before the pause each fail once, at their
+    line, with the fix named; each is a block Program Core reads as unreadable (its status UNKNOWN)."""
+    from engine.meta import rules
+    results, errors = pause_check(note)
+    assert [(e["line"], e["problem"]) for e in errors] == [(line, problem)]
+    assert fix in errors[0]["fix"] and note.split("\n")[line - 1].strip()[:60] in errors[0]["text"]
+    text, total = records.render("[ap:PROG01]", "Program", [("root note", results)])
+    assert total == 1 and f"note line {line}: {problem}" in text and fix in text and "Records parse." not in text
+    assert rules.pause_record(note).get("problem")
+    assert records.summary(results).startswith(f"{problem} at note line {line}")
+
+
+def test_the_record_holds_only_its_fields_each_in_its_form():
+    """The strict rules beyond the four: no other key, a UTC time with Z, a door, one line of why, one quoted handle
+    (an unquoted one gets its exact repair), a line outside every fence."""
+    bad = (PAUSE.replace('  paused_at: "2026-12-05T14:02:11Z"', '  paused_at: "2026-12-05T14:02:11+01:00"')
+           .replace("  via: app:desktop", "  via: email")
+           .replace('  why: "coming back after the trial"', '  why: "line one\\nline two"')
+           .replace('  ref: "[ap:VTBBAP]"', "  ref: [ap:VTBBAP]")
+           .replace("  unpaused_via: null\n", "  unpaused_via: null\n  history: []\n"))
+    note = ROOT_NOTE + bad
+    _, errors = pause_check(note)
+    assert [e["problem"].split(":")[0] for e in errors] == ["history", "paused_at", "via", "why", "ref"]
+    ref = errors[-1]
+    assert (ref["old"], ref["new"]) == ("  ref: [ap:VTBBAP]", '  ref: "[ap:VTBBAP]"') and note.count(ref["old"]) == 1
+    assert "delete that line" in errors[0]["fix"] and "UTC, ISO 8601 with Z" in errors[1]["cause"]
+    _, errors = pause_check(ROOT_NOTE + "program_pause: noted by hand\n\n" + PAUSE)
+    assert [(e["line"], e["problem"]) for e in errors] == [
+        (10, "a second program_pause block (2 in this note, at note lines 7, 10)"),
+        (7, "a program_pause line outside a fenced yaml block")]
+    _, errors = pause_check(ROOT_NOTE + PAUSE.replace("  via: app:desktop\n", ""))
+    assert [e["problem"] for e in errors] == ["via: missing"]
+    keyed = records.check_note(ROOT_NOTE + PAUSE.replace("  by: Dan\n", "  by: Manager\n"), keys=["program_pause"])
+    assert [e["problem"] for e in keyed[0]["errors"]] == ["by: Manager"]
+
+
+def test_a_root_without_a_pause_block_and_the_keyed_root_reads_are_unchanged():
+    """Compatibility: no block, no pause rule; parse_root's keyed checks (program_interface, policy/quick_state) never
+    read the pause block, so a bad one never changes a quick program's identity or done verdict."""
+    assert pause_check(ROOT_NOTE)[1] == []
+    bad = ROOT_NOTE + PAUSE.replace("  by: Dan\n", "  by: Manager\n")
+    assert records.check_note(bad, keys=["program_interface"]) == [{"block": "program_interface", "errors": []}]
+    assert records.check_note(bad, keys=["policy", "quick_state"]) == []
+
+
 @pytest.mark.parametrize("pointer, ok, line", [
     ("[ap:STATE1]", True, "state pointer [ap:STATE1] → resolves to [ap:STATE1] ⚙️ ConductorState · v2333"),
     ("[ap:GONE01]", False, "state pointer [ap:GONE01]: the state pointer [ap:GONE01] resolves to no node of the program"),
