@@ -981,7 +981,13 @@ class _Tree:
         """A dock reviewing a spec-class artifact belongs to the spec's authoring
         lineage and is never execution activity: recognized by its title
         (case-insensitive), by a SPEC_AUDITOR dispatch role, or by a dispatch
-        target that resolves to a spec-class artifact. [ap:VL689Q] §3."""
+        target that resolves to a spec-class artifact. [ap:VL689Q] §3. The last
+        route stops at a build commit: an audit-shaped dock whose dispatch target
+        names a spec-class artifact at a commit (7–40 hexadecimal characters) is
+        a build audit — it reviewed the code built at that commit, not the spec's
+        text — and stays an activity row of its unit (U1-ROWS1, Desk-139
+        DR-20261204-133); a `rev N` or versionless target remains authoring
+        lineage."""
         name = node["title"]
         if re.search(r"📁\s*Spec\s+audit", name, re.I) or re.search(r"\bspec\b", name, re.I) \
                 or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I):
@@ -990,6 +996,8 @@ class _Tree:
         if dispatch.get("role") == "SPEC_AUDITOR":
             return True
         target = dispatch.get("target")
+        if isinstance(target, dict) and re.fullmatch(r"[0-9a-f]{7,40}", str(target.get("version") or ""), re.I):
+            return False  # A spec-class artifact named at a build commit is a build audit: activity.
         target = target.get("ap") if isinstance(target, dict) else target
         if isinstance(target, str):
             match = HANDLE.match(target)

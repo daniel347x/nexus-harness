@@ -555,6 +555,118 @@ def test_execution_audit_titles_stay_rows():
     assert rows == ["[ap:CLOSURE]", "[ap:FOCUSED]"]
 
 
+# --- U1-ROWS1 (Desk-139 DR-20261204-133): a build audit at a build commit is activity. ---
+
+def build_audit_dock(handle, number, *, title=None, role="ADJUDICATOR", version="ce8bdffe"):
+    """One audit-shaped dock at unit level whose dispatch target names the
+    UnitSpec; `version` is the target's version (a commit by default), `title`
+    overrides the build-audit title (a spec-audit title exercises the title
+    branch), `role` the dispatch role."""
+    name = title or f"📁 Audit {number} · U1 build · @{version} · split"
+    return node(handle, name, "[ap:UNIT]",
+                note=block({"dispatch": {"role": role, "target": {"ap": "[ap:SPEC]", "version": version}}}))
+
+
+def u4_build_unit(*, lineage_docks=(), build_commits=("527645fb", "ce8bdffe", "ae1ccd19")):
+    """U4's real layout (Ledger U1-ROWS1): the UnitSpec, its spec-audit signpost
+    and the LOCK flat in the unit; 📁 Implementation holding RESULT rows and a
+    closed chain; the build-opening DECISION and the build audit docks at unit
+    level whose adjudicator dispatch targets the UnitSpec at a build commit; the
+    CERTIFIED DECISION; an accepted SYNTHESIZE FINAL covering them; then the
+    FINAL's fidelity lineage. `lineage_docks` adds audit-shaped docks that stay
+    spec lineage; the FINAL never covers them. `build_commits=()` builds the
+    same unit without build audits (the WO-2 control shape)."""
+    covers = ["[ap:R1]", "[ap:R2]", "[ap:CH1]", "[ap:OPEN]"]
+    build_docks = []
+    for number, version in enumerate(build_commits, start=1):
+        handle = f"[ap:BA{number}]"
+        build_docks.append(build_audit_dock(handle, number, version=version))
+        covers.append(handle)
+    covers.append("[ap:CERT]")
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1 · records", "[ap:PROG]"),
+        node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+        node("[ap:DEFER]", "⚖️ DECISION · defer RS-27 · on [ap:SPEC] · Manager-Session-347", "[ap:UNIT]",
+             {"artifact": "Decision", "on": "[ap:SPEC]"}),
+        node("[ap:SA1]", "📁 Spec audit 1 · fresh-eye @rev 1 · UnitSpec U1 · split", "[ap:UNIT]"),
+        node("[ap:LKD1]", "⚖️ DECISION · LOCK at rev 1 · on [ap:SPEC] · Inbox-050", "[ap:UNIT]"),
+        node("[ap:IMPL]", "📁 Implementation", "[ap:UNIT]"),
+        result("[ap:R1]", "[ap:IMPL]"),
+        result("[ap:R2]", "[ap:IMPL]"),
+        node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+        result("[ap:RC1]", "[ap:CH1]", children=True),
+        node("[ap:AD1]", "📁 Audit 1 · Chain 1 r1 · focused · @ce8bdffe", "[ap:CH1]"),
+        go_node("[ap:GO1]", "[ap:AD1]", "[ap:RC1]"),
+        select_final("[ap:F1]", "[ap:CH1]", ["[ap:RC1]", "[ap:AD1]"], "[ap:RC1]", "[ap:GO1]", leaf_details=True),
+        node("[ap:OPEN]", "⚖️ DECISION · open U1's build · on [ap:LKD1] · conductor", "[ap:UNIT]",
+             {"artifact": "Decision", "on": "[ap:LKD1]"}),
+        *build_docks,
+        *lineage_docks,
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:GO1] · conductor L1", "[ap:UNIT]",
+             {"artifact": "Decision", "on": "[ap:GO1]"}),
+        node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Unit 1 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 2, "status": "accepted",
+              "covers": {"scope": "[ap:UNIT]", "absorbs": [], "rows": covers},
+              "sources": ["[ap:F1]"], "evidence": ["[ap:CERT]"],
+              "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+        accept("[ap:UF]", "[ap:UNIT]", version="rev 2"),
+        node("[ap:FA1]", "📁 Audit · fidelity · U1 FINAL @rev 1", "[ap:UNIT]",
+             note=block({"dispatch": {"role": "CONSOLIDATION_AUDITOR",
+                                      "target": {"ap": "[ap:UF]", "version": "rev 1"}}})),
+        node("[ap:DPX]", "⚖️ DECISION · §9.1 discharged · on [ap:FA1] · Inbox-053", "[ap:UNIT]",
+             {"artifact": "Decision", "on": "[ap:FA1]"}),
+        node("[ap:FA2]", "📁 Audit 2 · fidelity · U1 FINAL @rev 2", "[ap:UNIT]",
+             note=block({"dispatch": {"role": "CONSOLIDATION_AUDITOR",
+                                      "target": {"ap": "[ap:UF]", "version": "rev 2"}}})),
+    ]
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+def test_build_audit_rows_at_build_commits_u4_shape():
+    # U4's build audit docks (e.g. Audit 2 [ap:T9YR5X] and Audit 3 [ap:9ZY2M5],
+    # dispatch `target: {ap: "[ap:FPB305]", version: "ce8bdffe"}`) target the
+    # LOCKED UnitSpec at a build commit: they reviewed built code, so they are
+    # activity rows of the unit and its accepted FINAL covering them is valid.
+    # At base they dropped out of the rows as spec lineage by target and check 4
+    # refused every dispatch: "The covers span names a non-activity row or a row
+    # outside its scope."
+    B = engine()
+    tree = u4_build_unit()
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree(tree)
+    rows = [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    for handle in ("[ap:BA1]", "[ap:BA2]", "[ap:BA3]", "[ap:OPEN]", "[ap:CERT]"):
+        assert handle in rows
+    for handle in ("[ap:SA1]", "[ap:LKD1]", "[ap:DEFER]"):
+        assert handle not in rows
+    for handle in ("[ap:BA1]", "[ap:BA2]", "[ap:BA3]"):
+        assert not t.spec_audit(t.resolve(handle))
+    assert t.spec_audit(t.resolve("[ap:SA1]"))
+
+
+def test_spec_audit_signposts_stay_lineage_at_commits_and_revs():
+    # WO-2 regression control for U1-ROWS1: the same dock shape stays authoring
+    # lineage — not rows — when the target names a rev (no commit), when the dock
+    # is titled as a spec audit, and when the dispatch role is SPEC_AUDITOR,
+    # even at a commit. Green at base and after the fix.
+    B = engine()
+    lineage = (
+        build_audit_dock("[ap:LD1]", 1, version="rev 1"),
+        build_audit_dock("[ap:LD2]", 2, title="📁 Audit 2 · Spec audit · UnitSpec U1 · @ce8bdffe · split"),
+        build_audit_dock("[ap:LD3]", 3, role="SPEC_AUDITOR", version="ae1ccd19"),
+    )
+    tree = u4_build_unit(lineage_docks=lineage, build_commits=())
+    t = B._Tree(tree)
+    rows = [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    for handle in ("[ap:LD1]", "[ap:LD2]", "[ap:LD3]", "[ap:SA1]"):
+        assert handle not in rows
+        assert t.spec_audit(t.resolve(handle))
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+
 def test_focused_go_exit_witnesses():
     B = engine()
 
