@@ -2323,6 +2323,10 @@ instruction and blocks, notes and Boom are still awaiting their surface migratio
 
 The strip keeps the pill's colour and stable position. Its ✕ asks once when words are present;
 the labelled **Delete draft** remains direct. **Restore deleted draft** restores the one bin slot.
+With a phone keyboard open or a short landscape screen, the toolbar shares a compact row so
+the conversation keeps its room. Maximize puts the recorder and Delete/Restore in its thumb
+margin; restoring the normal view brings the picker back. Idle state stays on the pill,
+while work, failure and Undo have a status line.
 There is one Undo, no parked-result menu, no idle structure pass and no old-original history.
 One tab owns the snapshot; another offers one tap to take it back, never a merge.
 The build's complete page proof and remaining surface work are recorded in [ap:M3HAJR].

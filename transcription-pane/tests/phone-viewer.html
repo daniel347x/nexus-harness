@@ -539,7 +539,7 @@
      check('only phone and sidebar reads were made, all GET but the one Send; no inspector, context, control or /oc/ route; no errors ['+fx.errors.join('; ')+']',
       fx.errors.length===0&&[...fx.requests,...fx.programRequests].every(([u,m])=>m==='GET'||u==='/api/claude/send')&&
       ![...fx.requests,...fx.programRequests].some(([u])=>/\/oc\/|inspect|tool-selection|\/api\/tool-record|context|control|reconnect|focus/.test(u))&&
-      fx.writes.every(k=>k.startsWith('pane_m_v1:')||k==='pane_lineage_open'||k==='pane_sidebar_sections'));
+      fx.writes.every(k=>k.startsWith('pane_m_v1:')||k === 'pane_composer_v1'||k==='pane_lineage_open'||k==='pane_sidebar_sections'));
    } catch(e) { checks.push({name:e.message,passed:false,stack:e.stack}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
     status:d?.getElementById('m-read-status')?.textContent,state:d?.getElementById('m-state')?.textContent,errors:window.viewerFixture?.errors,
