@@ -667,6 +667,82 @@ def test_spec_audit_signposts_stay_lineage_at_commits_and_revs():
     assert got["history_status"] == "valid", got["diagnostics"]
 
 
+# --- U1-ROWS2 (Desk-143 DR-20261204-142): every audit-titled dock is audit-shaped. ---
+
+def focused_audit_dock(handle, lead, *, parent="[ap:IMPL]", target="[ap:R1]", version="56bd3dfe",
+                       role="FOCUSED_AUDITOR"):
+    """One `📁 ‹lead› · … · ‹commit›` audit dock whose dispatch targets an
+    artifact at a version, as U1's two focused-audit docks do (c08c6a20
+    dispatches FOCUSED_AUDITOR at [ap:VYLTTN] @56bd3dfe; 77666077 at
+    [ap:SGTE0W] @c116a0f1)."""
+    return node(handle, f"📁 {lead} · U1 maintenance · {version}", parent,
+                note=block({"dispatch": {"role": role, "target": {"ap": target, "version": version}}}))
+
+
+def maintenance_unit(lead_a, lead_b):
+    """U1's real shape (Ledger U1-ROWS2): 📁 Implementation holding a RESULT
+    row, two audit-titled docks outside any chain (each a FOCUSED_AUDITOR
+    dispatch whose target is that RESULT at a commit), a DECISION row, and an
+    accepted SYNTHESIZE running PREFIX whose covers.rows names them, with its
+    acceptance DECISION."""
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1 · U1", "[ap:PROG]"),
+        node("[ap:IMPL]", "📁 Implementation", "[ap:UNIT]"),
+        result("[ap:R1]", "[ap:IMPL]"),
+        focused_audit_dock("[ap:FA1]", lead_a, version="56bd3dfe"),
+        focused_audit_dock("[ap:FA2]", lead_b, version="c116a0f1"),
+        node("[ap:DEC]", "⚖️ DECISION · route the merge · on [ap:R1] · conductor", "[ap:IMPL]",
+             {"artifact": "Decision", "on": "[ap:R1]"}),
+        consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:FA1]", "[ap:FA2]", "[ap:DEC]"], running=True),
+        accept("[ap:P1]", "[ap:UNIT]"),
+    ]
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+@pytest.mark.parametrize("leads", [("Focused audit", "Focused audit"), ("General audit", "Build audit")],
+                         ids=["focused", "general-build"])
+def test_audit_dock_rows_focused_family_are_activity(leads):
+    # U1-ROWS2: an audit-titled 📁 dock is audit-shaped whatever the qualifier,
+    # so U1's two focused-audit docks covered by the accepted running PREFIX
+    # [ap:R53WI6] are activity rows and a full-form step's check 4 no longer
+    # refuses with "The covers span names a non-activity row or a row outside
+    # its scope." An audit of implementation-side work is an activity row; a
+    # build audit (its target at a commit) stays activity through spec_audit.
+    B = engine()
+    tree = maintenance_unit(*leads)
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree(tree)
+    rows = [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    assert rows == ["[ap:R1]", "[ap:FA1]", "[ap:FA2]", "[ap:DEC]", "[ap:P1]", "[ap:AP1]"]
+    for handle in ("[ap:FA1]", "[ap:FA2]"):
+        assert not t.spec_audit(t.resolve(handle))
+
+
+def test_audit_dock_rows_spec_lineage_stays_authoring():
+    # U1-ROWS2 control (green at base and after): a newly audit-shaped focused
+    # dock stays authoring lineage — never a row — when its dispatch role is
+    # SPEC_AUDITOR, its target names a spec-class artifact at a rev, or its
+    # title says spec, exactly as WO-2 and U1-ROWS1 made them.
+    B = engine()
+    nodes = [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit 1 · U1", "[ap:PROG]"),
+        node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
+        focused_audit_dock("[ap:FT1]", "Focused audit", parent="[ap:UNIT]", target="[ap:SPEC]",
+                           version="ce8bdffe", role="SPEC_AUDITOR"),
+        focused_audit_dock("[ap:FT2]", "Focused audit", parent="[ap:UNIT]", target="[ap:SPEC]", version="rev 1"),
+        focused_audit_dock("[ap:FT3]", "Spec audit", parent="[ap:UNIT]", target="[ap:SPEC]", version="rev 2"),
+    ]
+    tree = {"root": "[ap:PROG]", "nodes": nodes}
+    t = B._Tree(tree)
+    rows = [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    for handle in ("[ap:FT1]", "[ap:FT2]", "[ap:FT3]"):
+        assert handle not in rows
+        assert t.spec_audit(t.resolve(handle))
+
+
 def test_focused_go_exit_witnesses():
     B = engine()
 
