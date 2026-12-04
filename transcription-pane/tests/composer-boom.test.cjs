@@ -9,7 +9,7 @@ function setup(options = {}) {
   const f = page(options);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/boom-question.js'), 'utf8'), f.ctx);
   const c = f.ctx.opcComposer.get(), handle = '[ap:BOOMFIX]';
-  const open = submit => f.ctx.opcBoomQuestion.open({ handle, title: 'Fixture program', submit });
+  const open = (submit, cast = null) => f.ctx.opcBoomQuestion.open({ handle, title: 'Fixture program', submit, cast });
   return { ...f, c, handle, open };
 }
 const shown = f => f.c.state().pills[f.c.state().shown['boom:' + f.handle]];
@@ -69,4 +69,43 @@ test('the one page Send slot holds a Boom answer behind a note without staging e
   assert.equal(f.c.state().pills[id].phase, 'waiting'); assert.equal(calls.length, 0);
   finishNote(true); await f.c.settled();
   assert.deepEqual(calls, ['Boom second.']); assert.equal(f.c.state().pills[f.c.state().shown.main].text, '');
+});
+
+test('Boom keeps the id for unchanged cast retry and mints a new id for an explicitly changed agent', async () => {
+  const f = setup(), calls = [], cast = { entries: [{ model: 'Fixture', level: 'low', agent: 'answer-a' }, { model: 'Fixture', level: 'high', agent: 'answer-b' }] };
+  const submit = async (text, id, choices) => { calls.push({ text, id, choices }); throw new Error('inert refusal'); };
+  f.open(submit, cast); input(f, 'The same question.');
+  f.q('.boom-question-cast-select').value = 'answer-a'; f.q('.boom-question-send').click(); await f.c.settled();
+  f.open(submit, cast); f.q('.boom-question-cast-select').value = 'answer-a'; f.q('.boom-question-send').click(); await f.c.settled();
+  assert.equal(calls[1].id, calls[0].id); assert.equal(calls[1].choices.answerAgent, 'answer-a');
+  f.open(submit, cast); f.q('.boom-question-cast-select').value = 'answer-b'; f.q('.boom-question-send').click(); await f.c.settled();
+  assert.notEqual(calls[2].id, calls[1].id); assert.equal(calls[2].choices.answerAgent, 'answer-b');
+  assert.equal(calls[2].text, calls[0].text);
+});
+
+test('an earlier Boom failure remains reachable after reopening and typing later question words', async () => {
+  const f = setup(); let reject;
+  f.open(() => new Promise((resolve, fail) => { reject = fail; })); input(f, 'Earlier question.');
+  const id = shown(f).id; f.q('.boom-question-send').click(); await settle();
+  f.open(async () => true); input(f, 'Later question.'); const later = shown(f).id;
+  reject(new Error('bridge refused')); await f.c.settled();
+  f.q('.opc-note-retained').children.find(b => b.dataset.pill === id).click();
+  assert.equal(f.q('textarea').value, 'Earlier question.');
+  assert.equal(f.c.state().pills[later].text, 'Later question.');
+});
+
+test('Boom Refine reads only its program context and applies selection and Undo on the same pill without an idle pass', async () => {
+  const f = setup({ refineText: 'Clean question.' }), baseFetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, init) => {
+    if (url === '/api/boom') return { ok: true, json: async () => ({ schemaVersion: 1, entries: [{ handle: f.handle,
+      detail: { summary: { status: 'ready', text: 'Only this program context.' } } }] }) };
+    return baseFetch(url, init);
+  };
+  f.open(async () => true); input(f, 'Before.\nRaw question.\nAfter.');
+  f.q('textarea').setSelectionRange(8, 21); f.q('.boom-question-refine').click(); await f.c.settled();
+  assert.equal(f.q('textarea').value, 'Before.\nClean question.\nAfter.');
+  assert.ok(f.ctx.opcBoomQuestion.request().user.includes('Only this program context.'));
+  assert.equal(f.ctx.opcBoomQuestion.request().user.includes('The keyboard button'), false);
+  assert.equal(f.bodies('structure').length, 0);
+  f.q('.boom-question-undo').click(); assert.equal(f.q('textarea').value, 'Before.\nRaw question.\nAfter.');
 });
