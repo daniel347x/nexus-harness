@@ -123,8 +123,8 @@ test('the filters are kept on this device (a damaged store, unknown values and a
   const m=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
   m.set({outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});m.set({since:'7d'});
   const again=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
-  assert.deepEqual(copy(again.filters),{since:'6h',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
-  again.clear();assert.deepEqual(copy(again.filters),{since:'6h',outcomes:[],state:'',program:'',evidence:'any',text:''},'Clear keeps the current window; a new model starts on six hours');
+  assert.deepEqual(copy(again.filters),{since:'6h',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat',sentToYou:false});
+  again.clear();assert.deepEqual(copy(again.filters),{since:'6h',outcomes:[],state:'',program:'',evidence:'any',text:'',sentToYou:false},'Clear keeps the current window; a new model starts on six hours');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"');
   assert.equal(d.createModel({storage}).filters.since,'6h','a damaged store: the defaults');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"}');
@@ -146,7 +146,7 @@ test('a direct ruling link reads only its id, clears incompatible filters and re
   assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-002',refresh:false},'read only the selected ruling');
   t.answer(1,200,payload('all'));
   assert.deepEqual(copy(await first),{id:'DR-20270115-002',good:true,found:true});
-  assert.deepEqual(copy(m.filters),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:''},'every filter that could hide it is cleared; One is selected');
+  assert.deepEqual(copy(m.filters),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:'',sentToYou:false},'every filter that could hide it is cleared; One is selected');
   assert.deepEqual(JSON.parse(mem.get('pane_desk_history_v1')),copy(m.filters),'what this device keeps is the cleared set');
   const again=m.reveal('DR-20270115-004');
   assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-004',refresh:false},'a different ruling has its own read');
@@ -170,8 +170,41 @@ test('a direct ruling link reads only its id, clears incompatible filters and re
   assert.equal(t.asked.length,6);
 });
 
-test('read-only by construction: the file names no write, POST or ruling-changing command',()=>{
-  assert.doesNotMatch(source,/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+test('the history only reads; the one write is the fixed report action',async()=>{
+  const d=load(),calls=[],win={fetch:async(url,init={})=>{
+    calls.push({url,method:init.method||'GET',headers:init.headers,body:init.body===undefined?undefined:JSON.parse(init.body)});
+    return {status:200,json:async()=>url==='/api/desk/explain'
+      ? {schemaVersion:1,results:[{id:'DR-20270115-004',result:'started',reason:null}],reason:null}
+      : payload('all')};
+  }};
+  const m=d.createModel({transport:d.fetchTransport(win),clock:()=>NOW});
+  await m.load();await m.load({refresh:true});await m.set({since:'7d'});await m.set({since:'all'});
+  const before=calls.length;
+  await m.set({outcomes:['settled']});m.clear();
+  assert.equal(calls.length,before,'filter-only changes add no request');
+  await m.reveal('dr-20270115-002');
+  await d.explainTransport(win)({id:' dr-20270115-004 '});
+  const history=calls.filter(call=>call.method==='GET'),writes=calls.filter(call=>call.method!=='GET');
+  assert.equal(history.length,5);
+  for(const call of history){
+    assert.ok(call.url.startsWith('/api/desk/history?'));
+    const url=new URL(call.url,'http://fixture.invalid');
+    assert.ok([...url.searchParams.keys()].every(key=>['since','id','refresh'].includes(key)));
+    assert.equal(call.body,undefined);
+  }
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].method,'POST');assert.equal(writes[0].url,'/api/desk/explain');
+  assert.equal(writes[0].headers['Content-Type'],'application/json');
+  assert.deepEqual(writes[0].body,{schemaVersion:1,id:'DR-20270115-004'});
+  for(const call of calls){
+    assert.ok(['GET','POST'].includes(call.method),'no PUT, PATCH or DELETE');
+    assert.ok(call.method!=='POST'||call.url==='/api/desk/explain','no POST to another endpoint');
+    assert.ok(call.url.startsWith('/api/desk/history?')||call.url==='/api/desk/explain','no other endpoint');
+    assert.doesNotMatch(JSON.stringify({url:call.url,body:call.body}),/\b(close|confirm|wipe|rule|overrule)\b|--again/);
+  }
+  assert.doesNotMatch(source,/method:\s*['"`](PUT|PATCH|DELETE)['"`]/);
+  assert.equal((source.match(/method:\s*['"`]POST['"`]/g)||[]).length,1);
+  assert.equal((source.match(/\.fetch\(/g)||[]).length,2,'fetch is confined to the two exercised transports');
   assert.match(source,/\/api\/desk\/history\?since=/);
   assert.doesNotMatch(source,/desk (close|confirm|wipe|rule)\b/,'it only shows the overrule command, for Dan to run');
 });

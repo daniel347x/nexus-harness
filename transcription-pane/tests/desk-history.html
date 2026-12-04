@@ -56,8 +56,8 @@
     check('the day: five rulings, newest first, every outcome and state ('+ids().join(', ')+')',same(ids(),['DR-20270115-004','DR-20270115-003','DR-20270115-002','DR-20270115-001','DR-20270114-005'])&&
       P('.desk-count').textContent==='5 decisions'&&/^Read .+ · just now$/.test(P('.desk-snap').textContent));
     const settled=cardOf('DR-20270115-004'),rests=settled.querySelector('.desk-rests');
-    check('a settled card at a glance: info (not a raised hand), outcome, id, age, title, program, sender, question, ruling, times ['+settled.querySelector('.desk-times').textContent+']',
-      settled.querySelector('.desk-nature').textContent==='ℹ️'&&settled.querySelector('.desk-outcome').textContent==='Settled'&&settled.querySelector('.desk-id').textContent==='DR-20270115-004'&&settled.querySelector('.desk-age').textContent==='30 min ago'&&
+    check('a settled card at a glance: decided without Manager routing (not a raised hand), outcome, id, age, title, program, sender, question, ruling, times ['+settled.querySelector('.desk-times').textContent+']',
+      settled.querySelector('.desk-nature').textContent==='☑️'&&settled.querySelector('.desk-outcome').textContent==='Settled'&&settled.querySelector('.desk-id').textContent==='DR-20270115-004'&&settled.querySelector('.desk-age').textContent==='30 min ago'&&
       settled.querySelector('.desk-card-title').textContent==='Keep the leg on Sol, no Claude implementer'&&settled.querySelector('.desk-program').textContent==='📄 [ap:ABC123]'&&
       /from Conductor -001 of \[ap:ABC123\]/.test(settled.querySelector('.desk-card-meta').textContent)&&/^Asked: May the rebuild leg/.test(settled.querySelector('.desk-question').textContent)&&
       /keep the rebuild on the program's implementer seat/.test(settled.querySelector('.desk-ruling').textContent)&&
@@ -179,9 +179,9 @@
       /the Desk's own call as the Manager/.test(decidedCard.querySelector('.desk-outcome').title)&&/passed up to the Manager/.test(passedCard.querySelector('.desk-outcome').title)&&
       colour('decided')!==colour('to-manager')&&colour('decided')!==colour('settled')&&colour('to-manager')!==colour('settled')&&
       pw.getComputedStyle(decidedCard).boxShadow!==pw.getComputedStyle(settledCard2).boxShadow);
-    check('nature: ✋ only on the card still waiting on Dan, ℹ️ on what is already decided or passed up',
+    check('nature: ✋ only on the card still waiting on Dan, ☑️ on an unsent decision, ℹ️ on a pass-up',
       waitingCard?.querySelector('.desk-nature').textContent==='✋'&&waitingCard.querySelector('.desk-nature').dataset.nature==='hand'&&
-      decidedCard.querySelector('.desk-nature').textContent==='ℹ️'&&passedCard.querySelector('.desk-nature').textContent==='ℹ️'&&
+      decidedCard.querySelector('.desk-nature').textContent==='☑️'&&passedCard.querySelector('.desk-nature').textContent==='ℹ️'&&
       DA2('.desk-nature[data-nature="hand"]').length===1);
     check('a decided ruling says what it is: the L5 stamp, not sent, and claims no words of Dan\'s',
       /L5 · a proxy ruling · Not Dan/.test(decidedCard.querySelector('.desk-rests')?.textContent||'')&&!decidedCard.querySelector('.desk-level')&&
@@ -209,7 +209,7 @@
     check('the reveal lands and every filter that could hide the ruling is cleared',(await revealed)===true&&desk3.model.filters.since==='one'&&same(desk3.model.filters.outcomes,[])&&
       desk3.model.filters.state===''&&desk3.model.filters.evidence==='any'&&desk3.model.filters.text===''&&!CA3('.desk-chip[aria-pressed="true"]').length&&
       CA3('.desk-card').length===1);
-    check('the device keeps the cleared non-window filters',same(JSON.parse(mem.get('pane_desk_history_v1')),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:''}));
+    check('the device keeps the cleared non-window filters',same(JSON.parse(mem.get('pane_desk_history_v1')),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:'',sentToYou:false}));
     const landed=card3('DR-20270101-001'),otherCard=card3('DR-20270115-004'),listBox=rect(C3('.desk-scroll')),cardRect=rect(landed||C3('.desk-scroll'));
     check('the exact card is marked and drawn apart from its neighbours ['+landed?.dataset.target+' / '+(landed?pw.getComputedStyle(landed).borderColor:'none')+']',
       landed?.dataset.target==='true'&&!otherCard&&CA3('[data-target="true"]').length===1);

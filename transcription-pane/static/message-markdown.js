@@ -98,7 +98,7 @@
   //   id=opc-conversation@deskMessageEntries,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=Reads one compact identity per Desk stamp from the complete message source, using the record parser's numeric id suffix grammar; recognizes older Desk-only batch notices too, never an Inbox message or incidental DR reference. New messages carry Title Program Outcome and State headers; old messages obtain those labels from the existing Desk history read. No stored text or model input changes.,
+  //   comment=Reads one compact identity per Desk stamp using the record parser's numeric id suffix grammar; a numeric Attention header adds its integer without changing older entry shapes. Recognizes older Desk-only notices but not Inbox messages or incidental ids; old labels still come from the existing history read. Stored text and model input stay exact.,
   // ]
   function deskMessageEntries(source) {
     if (typeof source !== 'string') return [];
@@ -107,8 +107,11 @@
       if (seen.has(id)) return;
       seen.add(id);
       const field = name => new RegExp('^' + name + ': ([^\\r\\n]*)', 'm').exec(body)?.[1]?.trim() || '';
-      entries.push({id, title:field('Title'), program:field('Program'), outcome:field('Outcome') || fallback.outcome || '',
-        state:field('State') || fallback.state || '', legacy:!field('Title')});
+      const entry = {id, title:field('Title'), program:field('Program'), outcome:field('Outcome') || fallback.outcome || '',
+        state:field('State') || fallback.state || '', legacy:!field('Title')};
+      const attention = /^(\d+)/.exec(field('Attention'));
+      if (attention) entry.attention = Number(attention[1]);
+      entries.push(entry);
     };
     const stamps = /\[desk:(DR-\d{8}-\d+)\]([\s\S]*?)(?:\[\/desk:\1\]|(?=\[desk:DR-\d{8}-\d+\])|$)/g;
     for (const match of source.matchAll(stamps)) {
@@ -142,7 +145,7 @@
   //   id=opc-conversation@renderDeskMessage,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=The display-only Desk message painter for desktop conversation rows and phone Chat: readable sender then one selectable compact line per ruling with information or a true active to-dan hand, title, program and a one-tap View link. Older messages get labels and to-dan cards get current state from one shared history read, so an answered card is information. Source Copy and Manager input remain exact. Delayed labels wait while selected.,
+  //   comment=The display-only Desk painter for desktop and phone: sender then compact ruling rows with a title clamped to three whole-word lines and its full tooltip. Only high-attention information gets the orange ring; a current integer record overrides the stamp and can clear it. Existing history labels and active to-dan hands remain; delayed labels wait while selected. Copy and model input stay exact.,
   // ]
   function renderDeskMessage(node, source, entries) {
     const doc = node.ownerDocument, win = doc.defaultView || globalThis;
@@ -152,7 +155,8 @@
       style.textContent = `
 .opc-desk-sender{font-size:.85em;opacity:.8;margin-bottom:.3em;white-space:normal}
 .opc-desk-entry{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:baseline;gap:.45em;min-width:0;line-height:1.6}
-.opc-desk-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.opc-desk-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-clamp:3;overflow:hidden;text-overflow:ellipsis;white-space:normal;overflow-wrap:normal;word-break:normal;min-width:0}
+.opc-desk-nature[data-attention="high"]{outline:2px solid #ff9f1a;outline-offset:1px;border-radius:50%}
 .opc-desk-program{font-size:.8em;white-space:nowrap}
 .opc-desk-view{font:inherit;white-space:nowrap;text-decoration:underline;cursor:pointer}
 .opc-desk-cut{font-size:.85em;white-space:normal;margin-top:.4em}`;
@@ -177,6 +181,11 @@
         const hand = outcome === 'to-dan' && state === 'active';
         mark.textContent = hand ? '✋' : 'ℹ️';
         mark.title = hand ? 'For Dan to decide' : 'Information from the Desk';
+        const attention = Number.isInteger(record?.attention) ? record.attention : entry.attention;
+        if (!hand && attention === 3) {
+          mark.dataset.attention = 'high';
+          mark.title = 'Information from the Desk: worth your attention; no decision needed';
+        } else delete mark.dataset.attention;
         title.textContent = record?.title || entry.title || entry.id; title.title = title.textContent;
         program.textContent = record?.item?.program || entry.program || 'no program';
         link.title = 'Open ' + entry.id + ' · ' + title.textContent + ' in View';

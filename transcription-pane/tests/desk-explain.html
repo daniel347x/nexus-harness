@@ -1,0 +1,241 @@
+<!doctype html><meta charset="utf-8"><title>Desk explanations, truthful routing, attention and the fixed report action</title>
+<style>body{margin:0;background:#151922;color:#e4e8ef;font:16px system-ui}iframe{display:block;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="host" title="The real Desk components on desktop and phone" style="width:1100px;height:850px"></iframe>
+<pre id="results">running…</pre>
+<script>
+// The real two renderers and styles over inert fetch. No CLI, writer, Workflowy, live server or confirmation.
+(async () => {
+  const checks = [], requests = [], errors = [];
+  const check = (name, ok, evidence) => {checks.push({name, passed: !!ok, ...(evidence === undefined ? {} : {evidence})}); return !!ok;};
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, label) => {for (let n = 0; n < 500; n++) {if (fn()) return; await sleep(5);} throw new Error(label + ' did not settle');};
+  const part = async (name, work) => {try {await work();} catch (error) {check(name + ': ' + error.message, false);}};
+  const copy = value => JSON.parse(JSON.stringify(value)), same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const fixture = await (await fetch('fixtures/desk/history.json')).json(), NOW = 1800000000000;
+  const frame = document.getElementById('host'), S = '/transcription-pane/static/';
+  await new Promise(resolve => {
+    frame.onload = resolve;
+    frame.srcdoc = '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="' + S + 'desk-history.css">' +
+      '<style>body{margin:0;background:#151922;color:#e4e8ef;font:16px/1.4 system-ui}.shell{height:800px;padding:8px;box-sizing:border-box}.conversation{padding:10px;overflow-wrap:anywhere}</style>' +
+      '<div id="desk" class="shell"></div><div id="conversation" class="conversation m-row"></div>' +
+      '<script src="/nexus-md/marked.min.js"><\/script><script src="' + S + 'vendor/purify.min.js"><\/script>' +
+      '<script src="' + S + 'message-markdown.js"><\/script><script src="' + S + 'desk-history.js"><\/script>';
+  });
+  const w = frame.contentWindow, doc = w.document, host = doc.getElementById('desk');
+  w.addEventListener('error', event => errors.push(event.message));
+  w.addEventListener('unhandledrejection', event => errors.push(String(event.reason)));
+  const $ = selector => host.querySelector(selector), $$ = selector => [...host.querySelectorAll(selector)];
+  const card = id => $$('.desk-card').find(node => node.dataset.id === id);
+  const id = n => 'DR-20270115-' + String(n).padStart(3, '0');
+  const report = (state, change = {}) => ({state, id: 'ABC123', opened_at: '2027-01-15T07:00:00Z',
+    address: 'https://report.invalid/r/ABC123/', error: null, ...change});
+  const row = (n, change = {}) => ({...copy(fixture.rulings[0]), id: id(n), title: 'A question ' + n,
+    question: 'What is being asked here?', written: {at: '2027-01-15T07:30:00Z'}, ...change});
+  const lead = '  Background **in plain words**.\n\n| Component | Question |\n| --- | --- |\n| Everyday words | Which route should be used? |\n\n<img src=x onerror=alert(1)>\n\n[Reference](https://reference.invalid/)  ';
+  const records = [
+    row(101, {report: report('landed', {lead}), show_dan: true, attention: 3}),
+    row(102, {report: report('writing'), outcome: 'to-manager', attention: 3}),
+    row(103, {report: report('not started', {error: 'The stored start failed.'})}),
+    row(104),
+    row(105, {report: report('landed')}),
+    row(106, {report: report('landed', {lead: 'The question without an address.', address: null})}),
+    row(107, {report: report('landed', {lead: ' \n\t '})}),
+    row(108, {report: report('unknown')}),
+    row(109, {title: 'The question is the title', question: 'The question is the title',
+      report: report('landed', {lead: 'After the rests line.'})}),
+    row(110, {title: 'No rests line', question: 'No rests line', level: null, rests_on: [], notes: [],
+      report: report('landed', {lead: 'After the meta line.'})}),
+    ...['settled', 'going-ahead', 'decided', 'to-dan', 'to-manager', 'parked', 'returned'].flatMap((outcome, n) =>
+      ['active', 'answered'].map((state, k) => row(200 + n * 2 + k, {outcome, state, attention: 3, notes: [], rests_on: []}))),
+  ];
+  const payload = (rulings = records, readAt = NOW) => ({...copy(fixture), since: '6h', servedAt: NOW, readAt, rulings: copy(rulings)});
+  let warning = [], desk, current = records, nextReply = null, heldHistory = null, holdNextHistory = false;
+  let confirmCount = 0, pendingExplain = null, scenario = 'presentation';
+  w.console.warn = (...args) => warning.push(args);
+  w.confirm = () => {confirmCount++; return true;};
+  w.fetch = async (url, init = {}) => {
+    const request = {scenario, url: String(url), method: init.method || 'GET',
+      headers: init.headers, ...(init.body === undefined ? {} : {body: JSON.parse(init.body)})};
+    requests.push(request);
+    const parsed = new URL(url, location.href);
+    const response = data => ({status: 200, ok: true, json: async () => copy(data)});
+    if (parsed.pathname === '/api/desk/explain') return new Promise(resolve => {
+      pendingExplain = data => resolve(response(data));
+    });
+    if (parsed.pathname === '/api/desk/history') {
+      if (holdNextHistory) {
+        holdNextHistory = false;
+        return new Promise(resolve => {heldHistory = data => resolve(response(data));});
+      }
+      const data = nextReply || payload(current); nextReply = null; return response(data);
+    }
+    throw new Error('No real transport permitted: ' + url);
+  };
+  const mount = () => w.opcDeskHistory.mount(host, {clock: () => NOW, confirm: w.confirm});
+  await part('presentation', async () => {
+    desk = mount();
+    check('preserved green: mounting asks nothing and the seven outcome chips stay seven', requests.length === 0 && $$('.desk-chip').length === 7);
+    await desk.show(); await sleep(20);
+    const first = card(id(101)), fold = first?.querySelector('.desk-explain');
+    check('behavioral red: a landed lead is collapsed under Asked and immediately before the ruling',
+      fold?.tagName === 'DETAILS' && !fold.open && fold.previousElementSibling?.classList.contains('desk-question') &&
+      fold.nextElementSibling?.classList.contains('desk-ruling') && fold.querySelector('summary')?.textContent === '💡 What is being asked');
+    check('behavioral red: the original untrimmed lead goes through the real safe Markdown renderer',
+      fold?.querySelector('.desk-explain-body')?._messageSource === lead && !!fold?.querySelector('strong') &&
+      !fold?.querySelector('img') && fold?.textContent.includes('<img src=x onerror=alert(1)>'));
+    check('behavioral red: writing is one line with start clock and the existing ticking age',
+      /⏳ An explanation of what is being asked is being written · started .+ · 1 h ago/.test(card(id(102))?.textContent || '') &&
+      !!card(id(102))?.querySelector('.desk-explain-status .desk-age[data-at]'));
+    check('behavioral red: not started is a muted reason and an absent report has no explanation',
+      card(id(103))?.querySelector('.desk-explain-status')?.textContent === 'The stored start failed.' &&
+      !card(id(104))?.querySelector('.desk-explain, .desk-explain-status'));
+    check('behavioral red: unusable leads create no blank fold, while landed reports keep their slot',
+      [105, 107].every(n => !card(id(n))?.querySelector('.desk-explain') && card(id(n))?.querySelector('.desk-report a')));
+    check('behavioral red: null address keeps the lead and a muted Report ready, never a made-up link',
+      !!card(id(106))?.querySelector('.desk-explain') && card(id(106))?.querySelector('.desk-report')?.textContent === 'Report ready' &&
+      !card(id(106))?.querySelector('.desk-report a'));
+    check('behavioral red: an unknown report state makes no row or slot and warns once per card build',
+      !card(id(108))?.querySelector('.desk-explain, .desk-explain-status, .desk-report') &&
+      warning.filter(args => args[0] === 'desk: unknown report state' && args[1] === id(108) && args[2] === 'unknown').length === 1);
+    check('behavioral red: a title-question puts the fold after rests or meta, never between title and meta',
+      card(id(109))?.querySelector('.desk-explain')?.previousElementSibling?.classList.contains('desk-rests') &&
+      card(id(110))?.querySelector('.desk-explain')?.previousElementSibling?.classList.contains('desk-card-meta'));
+    check('behavioral red: top-right report slots link, wait or offer Generate report on sent and unsent cards',
+      first?.querySelector('.desk-report a')?.textContent === 'Report ↗' &&
+      first.querySelector('.desk-report a')?.target === '_blank' && first.querySelector('.desk-report a')?.rel === 'noopener' &&
+      first.querySelector('.desk-report a')?.href === 'https://report.invalid/r/ABC123/' &&
+      card(id(102))?.querySelector('.desk-report')?.textContent === '⏳' &&
+      [103, 104, 200, 206].every(n => card(id(n))?.querySelector('[data-desk-act="explain"]')?.textContent === 'Generate report') &&
+      [...host.querySelectorAll('.desk-report')].every(n => n.hasAttribute('data-opc-no-handles') && n.parentElement.classList.contains('desk-card-top')));
+    check('behavioral red: every outcome uses a hand only for active to-dan, information only when routed, otherwise decided',
+      records.filter(r => Number(r.id.slice(-3)) >= 200).every(r => {
+        const expected = r.outcome === 'to-dan' && r.state === 'active' ? ['✋', 'hand'] :
+          ['to-dan', 'to-manager'].includes(r.outcome) ? ['ℹ️', 'info'] : ['☑️', 'decided'];
+        const node = card(r.id)?.querySelector('.desk-nature');
+        return node?.textContent === expected[0] && node.dataset.nature === expected[1] && node.getAttribute('aria-label') === node.title;
+      }));
+    check('behavioral red: the View ring is exactly the orange outline, on high information only',
+      $$('.desk-nature').every(node => (node.dataset.attention === 'high') ===
+        (node.textContent === 'ℹ️' && records.find(r => r.id === node.closest('.desk-card').dataset.id).attention === 3)) &&
+      w.getComputedStyle(first.querySelector('.desk-nature')).outline === 'rgb(255, 159, 26) solid 2px' &&
+      w.getComputedStyle(first.querySelector('.desk-nature')).outlineOffset === '1px');
+    const toggle = $('.desk-sent');
+    check('behavioral red: Sent to you is its own toggle before More, with the routing count',
+      !!toggle && !toggle.classList.contains('desk-chip') && toggle.nextElementSibling === $('.desk-more') &&
+      toggle.textContent === 'Sent to you' + records.filter(r => ['to-dan', 'to-manager'].includes(r.outcome) || r.show_dan === true).length);
+    if (toggle) {
+      toggle.click(); await sleep(10);
+      check('behavioral red: with More closed the pressed toggle is visible and one tap turns it off',
+        $('.desk-extra').hidden && toggle.getAttribute('aria-pressed') === 'true' && toggle.getClientRects().length > 0);
+      toggle.click(); await sleep(10);
+      check('behavioral red: tapping Sent to you again shows every card without opening More',
+        toggle.getAttribute('aria-pressed') === 'false' && $$('.desk-card').length === records.length && $('.desk-extra').hidden);
+      toggle.click(); $('.desk-more').click(); await sleep(10);
+      const clear = $('[data-desk-act="clear"]');
+      check('behavioral red: More reveals Clear filters for the sent toggle alone', !$('.desk-extra').hidden && !clear.hidden);
+      clear.click(); await sleep(10);
+      check('behavioral red: Clear turns the sent toggle off', toggle.getAttribute('aria-pressed') === 'false' && !desk.model.filters.sentToYou);
+    }
+    if (fold) {
+      fold.open = true; fold.dispatchEvent(new w.Event('toggle')); await desk.refresh(); await sleep(10);
+      check('behavioral red: the explanation stays open through a new reading and filter repaint',
+        !!card(id(101))?.querySelector('.desk-explain')?.open);
+      await desk.model.set({text: 'telescope-only-token'});
+      check('behavioral red: unrelated words hide the card', !card(id(101)));
+      await desk.model.set({text: ''});
+      check('behavioral red: returning through a filter keeps the explanation open', !!card(id(101))?.querySelector('.desk-explain')?.open);
+    }
+    for (const width of [1100, 390, 375]) {
+      frame.style.width = width + 'px'; await sleep(30);
+      const body = card(id(101))?.querySelector('.desk-explain-body'), table = body?.querySelector('table');
+      check('behavioral red: lead tables keep whole words and an 8ch cell floor at ' + width + ' px',
+        !!table && w.getComputedStyle(body).overflowWrap === 'normal' && w.getComputedStyle(body).wordBreak === 'normal' &&
+        w.getComputedStyle(table).overflowX === 'auto' && parseFloat(w.getComputedStyle(table.querySelector('td')).minWidth) > 20);
+      check('preserved green: layout stays contained as report controls join the top row at ' + width + ' px',
+        doc.documentElement.scrollWidth <= doc.documentElement.clientWidth + 1 &&
+        $$('.desk-report button').every(node => node.scrollWidth <= node.clientWidth + 1 &&
+          node.getBoundingClientRect().right <= width + 1 && node.getBoundingClientRect().height >= 32));
+    }
+  });
+  await part('the real report click and held history reply', async () => {
+    desk?.hide(); scenario = 'successful click'; current = [row(104)]; desk = mount(); await desk.show();
+    holdNextHistory = true; const old = desk.model.load(); await until(() => heldHistory, 'the pre-action history request');
+    const startAt = requests.length, button = card(id(104))?.querySelector('[data-desk-act="explain"]');
+    check('behavioral red: Generate report is available without a confirmation', !!button && confirmCount === 0);
+    if (!button) return;
+    button.click(); await until(() => pendingExplain, 'the POST');
+    check('behavioral red: Starting is a repaint of this card only, with the same enabled action',
+      card(id(104)).querySelector('[data-desk-act="explain"]').textContent === 'Starting…' &&
+      !card(id(104)).querySelector('[data-desk-act="explain"]').disabled);
+    current = [row(104, {report: report('writing')})]; nextReply = payload(current, NOW + 1000);
+    pendingExplain({schemaVersion: 1, results: [{id: id(104), result: 'started', reason: null}], reason: null, exitCode: 0});
+    pendingExplain = null;
+    await until(() => card(id(104))?.querySelector('.desk-report')?.textContent === '⏳', 'the action refresh');
+    heldHistory(payload([row(104)], NOW + 2000)); await old; await sleep(10);
+    const trace = requests.slice(startAt);
+    check('behavioral red: a later readAt from the held pre-action reply cannot replace the refreshed writing report',
+      card(id(104))?.querySelector('.desk-report')?.textContent === '⏳' && !!card(id(104))?.querySelector('.desk-explain-status .desk-age'));
+    check('behavioral red: the real click makes exactly one fixed POST and one refresh GET, with no confirmation',
+      same(trace.map(r => [r.method, r.url]), [['POST', '/api/desk/explain'], ['GET', '/api/desk/history?since=6h&refresh=1']]) &&
+      same(trace[0]?.body, {schemaVersion: 1, id: id(104)}) && trace[0]?.headers['Content-Type'] === 'application/json' && confirmCount === 0, trace);
+  });
+  for (const empty of [false, true]) await part('refusal ' + empty, async () => {
+    desk?.hide(); scenario = empty ? 'empty results refusal' : 'per-result refusal';
+    current = [row(104, {report: report('not started', {error: 'An older stored error.'})})];
+    desk = mount(); await desk.show();
+    const button = card(id(104))?.querySelector('[data-desk-act="explain"]');
+    check('behavioral red: retry stays available on a not-started card (' + scenario + ')', !!button);
+    if (!button) return;
+    const startAt = requests.length; button.click(); await until(() => pendingExplain, 'the refusal POST');
+    const reason = empty ? 'This caller cannot start a report.' : 'desk_reports.dock is not set';
+    pendingExplain({schemaVersion: 1, results: empty ? [] : [{id: id(104), result: 'not started', reason}], reason, exitCode: 1});
+    pendingExplain = null;
+    await until(() => card(id(104))?.querySelector('.desk-explain-status')?.textContent === reason, 'the refusal row');
+    await sleep(20); await desk.model.set({text: 'words not present'}); await desk.model.set({text: ''});
+    check('behavioral red: the newer refusal survives its refresh and filter changes (' + scenario + ')',
+      card(id(104))?.querySelector('.desk-explain-status')?.textContent === reason &&
+      card(id(104))?.querySelector('[data-desk-act="explain"]')?.textContent === 'Generate report');
+    const trace = requests.slice(startAt);
+    check('behavioral red: one refusal click still has only the fixed POST and one refresh (' + scenario + ')',
+      trace.filter(r => r.method === 'POST').length === 1 && trace.filter(r => r.url.includes('refresh=1')).length === 1, trace);
+    current = [row(104, {report: report('writing')})]; await desk.refresh();
+    check('behavioral red: a writing record replaces the held refusal (' + scenario + ')',
+      /is being written/.test(card(id(104))?.querySelector('.desk-explain-status')?.textContent || '') &&
+      !card(id(104))?.textContent.includes(reason));
+  });
+  await part('Conversation attention and three lines', async () => {
+    desk?.hide(); host.style.display = 'none';
+    const node = doc.getElementById('conversation');
+    const title = Array(30).fill('A readable title about the question and the background Dan needs').join(' ');
+    const stamp = (n, attention, outcome = 'to-manager') => `[desk:${id(n)}]\nTitle: ${title}\nProgram: [ap:ABC123]\nOutcome: ${outcome}\nState: active\nAttention: ${attention}\n[/desk:${id(n)}]`;
+    const text = 'Desk-001 writes: ' + stamp(301, 3) + '\n' + stamp(302, 2) + '\n' + stamp(303, 3, 'to-dan');
+    current = [{id: id(303), title, outcome: 'to-dan', state: 'active', attention: 3}];
+    w.opcMessageMarkdown.render(node, text, true, {desk: true}); await sleep(20);
+    const marks = [...node.querySelectorAll('.opc-desk-nature')];
+    check('behavioral red: Conversation rings high information, never ordinary info or a hand',
+      marks[0]?.dataset.attention === 'high' && !marks[1]?.dataset.attention && !marks[2]?.dataset.attention &&
+      marks[0]?.title === 'Information from the Desk: worth your attention; no decision needed' &&
+      w.getComputedStyle(marks[0]).outline === 'rgb(255, 159, 26) solid 2px');
+    for (const width of [1100, 390, 375]) {
+      frame.style.width = width + 'px'; await sleep(30);
+      const t = node.querySelector('.opc-desk-title'), style = w.getComputedStyle(t);
+      check('behavioral red: the title genuinely exceeds three unclamped lines at ' + width + ' px',
+        t.scrollHeight > t.clientHeight + 1, {scrollHeight: t.scrollHeight, clientHeight: t.clientHeight});
+      check('behavioral red: three-line ellipsis keeps the full tooltip and compact, whole-word layout at ' + width + ' px',
+        style.webkitLineClamp === '3' && style.overflow === 'hidden' && style.whiteSpace === 'normal' &&
+        style.overflowWrap === 'normal' && style.wordBreak === 'normal' &&
+        t.clientHeight <= parseFloat(style.lineHeight) * 3 + 1 && t.title === title, {lines: t.clientHeight / parseFloat(style.lineHeight)});
+    }
+  });
+  check('preserved green: all recorded requests stay on history GET or the single fixed report POST',
+    requests.every(r => r.method === 'GET' ? r.url.startsWith('/api/desk/history?') && !r.body :
+      r.method === 'POST' && r.url === '/api/desk/explain' && same(r.body, {schemaVersion: 1, id: id(104)})), requests);
+  check('preserved green: no script errors and no confirmation', errors.length === 0 && confirmCount === 0, errors);
+  document.getElementById('results').textContent = JSON.stringify({passed: checks.filter(c => c.passed).length,
+    failed: checks.filter(c => !c.passed).length, checks, requests}, null, 2);
+  document.body.dataset.testPassed = String(checks.length > 0 && checks.every(c => c.passed));
+})().catch(error => {
+  document.getElementById('results').textContent = JSON.stringify({passed: 0, failed: 1, checks: [{name: String(error.stack || error), passed: false}]});
+  document.body.dataset.testPassed = 'false';
+});
+</script>

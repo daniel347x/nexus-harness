@@ -73,6 +73,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
                                   outcome and state (`oc.sh desk history --json`, a child off the request thread,
                                   desk_history.py), newest first, reused 15 s; read-only, nothing stored; same origin as /m
+  POST /api/desk/explain           one fixed explicit-id report request through DeskHistory, same-origin JSON only
   GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
                                   state, read by oc.sh children off the request thread (backup_status.py), reused 45 s
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
@@ -297,6 +298,7 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
                   "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
                   "/api/note-writer")  # a note being written holds start.sh restart until its call ends
 MUTATION_PATHS += ("/api/dictation",)  # 🎙: a recording being transcribed holds it too
+MUTATION_PATHS += ("/api/desk/explain",)  # a report start holds the same quiet-restart boundary
 
 
 # @beacon[
@@ -3494,6 +3496,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._desk_explain_route,
+    #   slice_labels=opc-pane,opc-memory,
+    #   kind=ast,
+    #   comment=POST /api/desk/explain behind the shared origin and same-origin JSON guards. Exactly schemaVersion 1 and one id go to the existing DeskHistory owner and fixed report command; no extra body limit or deadline. CLI exit-1 refusals remain readable 200 replies; a gone page stops waiting without cancelling the start. The route holds the existing quiet-restart boundary.,
+    # ]
+    def _desk_explain_route(self, query):
+        """Ask the Desk for a report, never for an arbitrary command or a ruling change."""
+        try:
+            self._claude_origin()
+            if self.command != 'POST':
+                raise ToolError(405, "the Desk's report action is POST only")
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ToolError(403, "same-origin JSON Desk report request only")
+            body = self._bounded_json(None)
+            if (not isinstance(body, dict) or set(body) != {'schemaVersion', 'id'}
+                    or type(body.get('schemaVersion')) is not int or body['schemaVersion'] != 1
+                    or not isinstance(body.get('id'), str)):
+                raise ToolError(400, "the Desk's report action takes schemaVersion 1 and one ruling id")
+            owner = getattr(self.server, 'desk_history', None) or _desk
+            reply = owner.explain(body['id'], gone=self._client_gone)
+            if reply is None:
+                return None  # the command continues; the page no longer waits for it
+            return self._glimpse_json(*reply)
+        except desk_history.DeskHistoryError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'ok': False, 'error': str(error)})
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {'schemaVersion': 1, 'ok': False, 'error': str(error)})
+
+    # @beacon[
     #   id=opc-pane@Handler._backup_status_route,
     #   slice_labels=opc-pane,opc-backup,
     #   kind=ast,
@@ -5171,6 +5202,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._backup_status_route(parsed.query)
         if parsed.path == "/api/desk/history":
             return self._desk_history_route(parsed.query)
+        if parsed.path == "/api/desk/explain":
+            return self._desk_explain_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -5333,6 +5366,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/desk/history":
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "the Desk's history grants no cross-origin preflight"})
+        if path == "/api/desk/explain":
+            return self._json(403, {"schemaVersion": 1, "ok": False,
+                                    "error": "the Desk's report action grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

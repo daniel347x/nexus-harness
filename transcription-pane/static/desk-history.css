@@ -45,6 +45,9 @@
 .desk-chip[data-outcome="to-manager"] { --desk-chip-edge: #ffa86b; }
 .desk-chip[data-outcome="parked"] { --desk-chip-edge: #b8c2d4; }
 .desk-chip[data-outcome="returned"] { --desk-chip-edge: #c9a7ff; }
+.desk-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 3px 10px; border: 1px solid var(--desk-line); border-radius: 999px;
+  background: var(--desk-card); color: inherit; font: inherit; font-size: 13.5px; cursor: pointer; touch-action: manipulation; }
+.desk-toggle[aria-pressed="true"] { border-color: #91baff; background: #24324a; font-weight: 700; }
 .desk-more { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
 .desk-extra { display: flex; flex-wrap: wrap; align-items: end; gap: 6px 10px; }
 .desk-extra[hidden] { display: none; }
@@ -86,6 +89,10 @@
 .desk-card[data-state="wiped"] { opacity: .6; }
 .desk-card-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .desk-nature { flex: 0 0 auto; font-size: 15px; line-height: 1; }
+.desk-nature[data-attention="high"] { outline: 2px solid #ff9f1a; outline-offset: 1px; border-radius: 50%; }
+.desk-report { flex: 0 0 auto; margin-left: auto; max-width: 100%; }
+.desk-report-link { display: inline-flex; align-items: center; min-height: 44px; padding: 4px 6px; color: var(--desk-link); font-size: 13px; white-space: nowrap; }
+.desk-report-start { padding: 4px 9px; font-size: 13px; white-space: nowrap; }
 .desk-outcome, .desk-state { padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; }
 .desk-outcome[data-outcome="settled"] { color: #7ee2a0; }
 .desk-outcome[data-outcome="going-ahead"] { color: #7fdbe0; }
@@ -162,6 +169,17 @@
 .desk-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
 .desk-md a { color: var(--desk-link); }
 
+/* The question's explanation is its own quiet fold; tables scroll without breaking prose into letters. */
+.desk-explain { border: 1px solid var(--desk-line); border-radius: 10px; }
+.desk-explain > summary { list-style: none; min-height: 36px; padding: 6px 10px; font-size: 13px; font-weight: 600; color: var(--desk-link); cursor: pointer; }
+.desk-explain > summary::-webkit-details-marker { display: none; }
+.desk-explain > summary::before { content: '▸ '; }
+.desk-explain[open] > summary::before { content: '▾ '; }
+.desk-explain-body { margin: 0 10px 8px; font-size: 14px; overflow-wrap: normal; word-break: normal; }
+.desk-explain-body table { display: block; max-width: 100%; overflow-x: auto; }
+.desk-explain-body :is(th, td) { min-width: 8ch; }
+.desk-explain-status { margin: 2px 0; }
+
 /* The desktop: mouse-sized controls and denser reading type. */
 .desk[data-dense] { font-size: 13.5px; }
 .desk[data-dense] .desk-btn { min-width: 32px; min-height: 32px; padding: 3px 10px; font-size: 13.5px; border-radius: 8px; }
@@ -172,3 +190,6 @@
 .desk[data-dense] :is(.desk-select, .desk-search) { min-height: 30px; font-size: 13px; }
 .desk[data-dense] .desk-fold > summary { min-height: 28px; padding: 4px 10px; }
 .desk[data-dense] .desk-card-title { font-size: 14.5px; }
+.desk[data-dense] .desk-toggle { min-height: 28px; }
+.desk[data-dense] .desk-explain > summary { min-height: 28px; padding: 4px 10px; }
+.desk[data-dense] .desk-report-link { min-height: 32px; }
