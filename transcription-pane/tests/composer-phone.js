@@ -21,7 +21,7 @@
  */
 (async () => {
   'use strict';
-  const checks = [], observations = [], errors = [], requests = [], passes = [], matrix = [];
+  const checks = [], observations = [], errors = [], requests = [], passes = [], matrix = [], failureDiagnostics = [];
   let discovered = {scripts: [], styles: []}, deliveries = [];
   const check = (name, passed, info) => {
     checks.push({name, passed: !!passed, ...(info === undefined ? {} : {info})});
@@ -603,6 +603,27 @@
       const id = api.c.state().shown.main;
       await until(() => api.c.state().pills[id]?.text === text, 'the typed words');
       return id;
+    };
+    // Read the existing public diagnostics UI after a failure, without changing
+    // the assertion or exporting private shell state. The pre-UI geometry is
+    // retained because opening the diagnostics is itself an ordinary press.
+    const captureFailure = async (api, error) => {
+      const vv = api.w.visualViewport;
+      const record = {error: String(error), before: {
+        active: api.d.activeElement?.id, thumb: api.d.body.dataset.thumb,
+        viewport: {height: vv.height, top: vv.offsetTop, layoutHeight: api.w.innerHeight},
+        page: api.el('page').getBoundingClientRect().toJSON(), scrollTop: api.el('scroll').scrollTop
+      }};
+      failureDiagnostics.push(record);
+      try {
+        if (api.el('more-menu').hidden) await tap(api, api.el('more'));
+        await until(() => !api.el('more-menu').hidden, 'the existing diagnostics menu');
+        await tap(api, api.el('strip-log'));
+        await until(() => api.el('strip-log-box').open && api.el('strip-log-text').value, 'the existing Strip snapshot');
+        record.snapshot = api.el('strip-log-text').value;
+        await tap(api, api.el('strip-log-full'));
+        record.full = api.el('strip-log-text').value;
+      } catch (diagnosticError) { record.captureError = String(diagnosticError); }
     };
     const say = (api, samples = 16000) => {
       const node = api.w.__dictNode; if (!node) throw Error('the fake audio worklet node is missing.');
@@ -1227,11 +1248,16 @@
           String(row.query || '').includes('id=' + sid)).length;
         const before = seen();
         await tap(oc, chip);
-        await until(() => oc.el('title').textContent.includes(title), () => what + ' selected · ' + JSON.stringify({
-          title: oc.el('title').textContent, pressed: oc.d.querySelector('#m-managers [aria-pressed="true"]')?.dataset.executionId,
-          rect: chip.getBoundingClientRect().toJSON(), frame: oc.frame.getBoundingClientRect().toJSON(),
-          active: oc.d.activeElement?.id, errors: oc.ctx.errors
-        }), 3000);
+        try {
+          await until(() => oc.el('title').textContent.includes(title), () => what + ' selected · ' + JSON.stringify({
+            title: oc.el('title').textContent, pressed: oc.d.querySelector('#m-managers [aria-pressed="true"]')?.dataset.executionId,
+            rect: chip.getBoundingClientRect().toJSON(), frame: oc.frame.getBoundingClientRect().toJSON(),
+            active: oc.d.activeElement?.id, errors: oc.ctx.errors
+          }), 3000);
+        } catch (error) {
+          await captureFailure(oc, error);
+          throw error;
+        }
         // The page's own state read revalidates this Manager's witness before any Send may use it.
         await until(() => seen() > before, what + ' validated by its own state read', 4000);
         await frames(oc);
@@ -1362,7 +1388,7 @@
   const failed = checks.filter(entry => !entry.passed).length;
   const results = document.getElementById('results');
   results.textContent = JSON.stringify({checks, passed: checks.length - failed, failed, observations, errors, requests, passes,
-    deliveries, matrix, scripts: discovered.scripts, styles: discovered.styles,
+    deliveries, matrix, failureDiagnostics, scripts: discovered.scripts, styles: discovered.styles,
     evidence: 'Complete actual m.html in a same-origin frame at CDP device metrics with trusted touches; inert dictation, ' +
       'provider and transport; a fixture-native Claude receipt ledger stands in for the durable native receipt store, ' +
       'and closed models of the Claude reconnect and OpenCode intent/execute/receipt routes stand in for those durable ' +
