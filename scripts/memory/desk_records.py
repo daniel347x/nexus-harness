@@ -65,7 +65,7 @@ def mode_for(modes, program=None) -> dict:
 
 
 def validate_draft(draft) -> list[str]:
-    """Validate the named draft fields, preserving all unknown fields."""
+    """Validate named draft fields, including the optional integer attention signal; preserve unknown fields."""
     if not isinstance(draft, dict):
         return ["draft must be a YAML mapping"]
     reasons = []
@@ -76,6 +76,8 @@ def validate_draft(draft) -> list[str]:
         reasons.append("outcome must be settled, going-ahead, decided, to-dan, to-manager, parked or returned")
     if "show_dan" in draft and type(draft["show_dan"]) is not bool:
         reasons.append("show_dan must be true or false")
+    if "attention" in draft and (type(draft["attention"]) is not int or draft["attention"] not in (1, 2, 3)):
+        reasons.append("attention must be an integer 1, 2 or 3")
     gate = draft.get("gate1") or {}
     if not isinstance(gate, dict):
         reasons.append("gate1 must be a mapping")
@@ -108,6 +110,20 @@ def validate_draft(draft) -> list[str]:
             if type(note.get("load_bearing")) is not bool:
                 reasons.append(f"note {pos}: load_bearing must be true or false")
     return reasons
+
+
+# @beacon[
+#   id=opc-memory@desk_attention,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=The injected attention signal only for information routed to the Manager defaulting to ordinary; a later judge may consult Docket global state for high-attention infos or open questions as a feedback loop to tune with care not built now.,
+# ]
+def desk_attention(draft, item, evaluation) -> int | None:
+    """Rank information, never request a decision; a future Docket-aware feedback loop needs careful tuning."""
+    outcome = draft["outcome"]
+    if outcome == "to-manager" or draft.get("show_dan") is True and outcome not in CARDS:
+        return draft.get("attention", 1)
+    return None
 
 
 @dataclass
@@ -428,11 +444,11 @@ def _note_lines(row, number) -> list[str]:
 #   id=opc-memory@render_ruling_record,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=ONE text renderer of a Desk ruling record for the Manager: every field Dan's View card shows (title program outcome state id ruled asked sent times question ruling recommendation L5 rests on by level bar waiting gate fate grill notes) in stable one-line Title Program Outcome State headers, wrapped whole in its matching [desk:DR-...] stamps; with room, cut only at a named line and never silently.,
+#   comment=ONE stamped text renderer for pass-ups and run notices: stable identity headers with the optional information Attention line immediately after State then the whole ruling and evidence record; with room cut only at a named line and never silently.,
 # ]
 def render_ruling_record(ruling, *, room=None):
     """The shared ruling text for a pass-up and for every ruling in the run's notice: the whole record in its own
-    stamps. ``room`` asks it to fit that many characters; over it the record is cut at a line boundary and one named
+    stamps, with an Attention header only when recorded. ``room`` asks it to fit that many characters; over it the record is cut at a line boundary and one named
     cut line says so (None when not even its identity headers and that line fit)."""
     rid = str(ruling.get("id") or "DR-unknown")
     item = ruling.get("item") if isinstance(ruling.get("item"), dict) else {}
@@ -444,6 +460,10 @@ def render_ruling_record(ruling, *, room=None):
     lines.append(f"Program: {_one_line(item.get('program'), 'none')}")
     lines.append(f"Outcome: {_one_line(outcome, 'none')}")
     lines.append(f"State: {_one_line(state, 'none')}")
+    if "attention" in ruling:
+        value = ruling["attention"]
+        label = {1: "ordinary", 2: "worth a look", 3: "high"}.get(value) if type(value) is int else None
+        lines.append(f"Attention: {value}" + (f" ({label})" if label else ""))
     lines.append(f"ID: {rid}")
     lines.append("L5 · a proxy ruling · Not Dan")
     if item.get("from"):
