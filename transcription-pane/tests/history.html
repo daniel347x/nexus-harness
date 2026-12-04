@@ -450,6 +450,7 @@
     const longReqs=from=>fx.requests.slice(from).map(([u])=>longUrl(u)).filter(Boolean);
     const hasText=t=>new RegExp(t+'(?!\\d)').test(m('messages').textContent);
     const chatNow=()=>papi.state.viewing?.chat;
+    const atEnd=()=>chatNow()?.model?.snapshot().coverage.atEnd===true;
     const atBottom=()=>{const n=m('conversation');return n.scrollHeight-n.clientHeight-n.scrollTop<2;};
     const openLong=async()=>{
       if(papi.state.viewing)await papi.leaveViewer();
@@ -463,18 +464,20 @@
     await soft('T1',async()=>{
       await openLong();
       await papi.first();
-      await until(()=>longReqs(0).some(x=>x.searchParams.get('fromSeq')==='0')&&chatNow()?.start&&!chatNow().busy&&hasText(fx.long.first),'T1 first window');
+      await until(()=>longReqs(0).some(x=>x.searchParams.get('fromSeq')==='0')&&!chatNow().busy&&hasText(fx.long.first),'T1 first window');
       const atLatest=fx.requests.length;
       papi.latest();
       await soon(()=>hasText(fx.long.newest)&&chatNow()&&!chatNow().busy);
-      check('T1: ↓ Latest from a History First window shows the newest, leaves the window, and reads the newest page',
-        hasText(fx.long.newest)&&atBottom()&&chatNow()?.start===false&&longReqs(atLatest).some(x=>!x.searchParams.has('fromSeq')&&!x.searchParams.has('cursor')),false);
+      const after=chatNow(),seqs=new Set([...(after?.rows.values()||[])].map(r=>r.event.seq));
+      const kept=!!after&&Array.from({length:fx.long.n},(_,i)=>i).every(i=>seqs.has(i))&&hasText(fx.long.first)&&hasText(fx.long.newest);
+      check('T1: ↓ Latest from a History First window shows the newest and keeps every loaded row, with no events read',
+        hasText(fx.long.newest)&&atBottom()&&chatNow()?.start===false&&kept&&!fx.requests.slice(atLatest).some(([u])=>u.includes('/api/history/events')),false);
     });
     await soft('T2',async()=>{
       await openLong();
       const v=papi.state.viewing,seq=10;
       await papi.showTurn({seq,session:{kind:'viewer',descriptor:{backend:'history',sessionRef:v.sessionRef,scopeRef:v.scopeRef,key:v.key}}});
-      await until(()=>hasText('LONG_U_'+seq)&&chatNow()?.start&&!chatNow().busy,'T2 early turn');
+      await until(()=>hasText('LONG_U_'+seq)&&!chatNow().busy,'T2 early turn');
       papi.latest();
       await soon(()=>hasText(fx.long.newest)&&chatNow()&&!chatNow().busy);
       check('T2: ↓ Latest from a History turn jump shows the newest and leaves the window',hasText(fx.long.newest)&&chatNow()?.start===false,false);
@@ -482,20 +485,20 @@
     await soft('T3',async()=>{
       await openLong();
       await papi.first();
-      await until(()=>chatNow()?.start&&!chatNow().busy&&hasText(fx.long.first),'T3 first window');
+      await until(()=>!chatNow().busy&&hasText(fx.long.first),'T3 first window');
       const conv=m('conversation');
-      for(let i=0;i<8&&!chatNow().terminal;i++){
+      for(let i=0;i<8&&!atEnd();i++){
         conv.dispatchEvent(new pw.Event('touchstart'));conv.scrollTop=conv.scrollHeight;conv.dispatchEvent(new pw.Event('scroll'));
         await sleep(20);await until(()=>chatNow()&&!chatNow().busy&&!chatNow().paging,'T3 page down');await sleep(20);
       }
-      await until(()=>chatNow()?.terminal&&!chatNow().busy,'T3 terminal');
+      await until(()=>atEnd()&&!chatNow().busy,'T3 terminal');
       const atLatest=fx.requests.length;
       papi.latest();
       await sleep(2500);
       const after=chatNow(),seqs=new Set([...(after?.rows.values()||[])].map(r=>r.event.seq));
       const kept=!!after&&Array.from({length:fx.long.n},(_,i)=>i).every(i=>seqs.has(i))&&hasText(fx.long.first)&&hasText(fx.long.newest);
       check('T3: ↓ Latest at a History end keeps every loaded row and sends no events read',
-        kept&&after.terminal===true&&!fx.requests.slice(atLatest).some(([u])=>u.includes('/api/history/events')),false);
+        kept&&atEnd()&&!fx.requests.slice(atLatest).some(([u])=>u.includes('/api/history/events')),false);
     });
     check('no script error in any frame',fx.errors.length===0);
   } catch(e) {checks.push({name:e.message+(window.historyFixture?.errors?.length?' · errors: '+window.historyFixture.errors.join(' | '):''),passed:false});}
