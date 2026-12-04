@@ -2,9 +2,11 @@
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
-// The real /m page (m.html, m.js, drafts.js, dictation.js …) with inert transport and fake browser audio, one fresh boot
-// per scenario, driven ONLY through the controls Dan touches, each tap as the phone sends it (pointerdown, pointerup,
-// then click, pointerType touch), never by calling recorder functions. Dan's follow-up [ap:5O7NX8] (12-03 ~07:50 EST):
+// The real /m page (m.html, m.js and the one composer, drafts.js, dictation.js …) with inert transport and fake browser audio, one
+// fresh boot per scenario, driven ONLY through the controls Dan touches, each tap as the phone sends it (pointerdown,
+// pointerup, then click, pointerType touch), never by calling recorder functions. Pill identity and words are read from
+// the composer's public state (opcComposer.get().state()), never from a removed drafts store. Dan's follow-up
+// [ap:5O7NX8] (12-03 ~07:50 EST):
 // in pill 1, 🎙, say "testing", tap it again (▶: paused); wait a few seconds; ＋ (a new empty pill 2 in the box); tap ▶,
 // speak, tap ⏸: no text lands in pill 2's box. And ~07:58: "I did a bunch of transcription. Nothing entered the text box."
 (async()=>{
@@ -125,11 +127,15 @@
     const mic=p=>p.el('mic'),beside=p=>p.el('mic-pause'),plus=p=>p.d.querySelector('#m-drafts .dr-add');
     const face=p=>mic(p).dataset.state;
     const box=p=>p.el('draft').value;
-    const diag=p=>{ try { return (p.api.dictationDiagnostics?.()||[]).slice(-12); } catch(_) { return null; } };
+    // The one composer is the only word store: pill identity, words and phases come from its public state.
+    const coreState=p=>p.w.opcComposer.get().state();
+    const shownPill=p=>coreState(p).shown.main;
+    const pillText=(p,id)=>coreState(p).pills[id]?.text;
+    const diag=p=>{ try { return coreState(p).recent.slice(-12); } catch(_) { return null; } };
 
     await run('A',async()=>{ // plain dictation into one pill: record, speak, pause; resume, speak, ⏎; pause, 📤; then record again
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       await tap(p,mic(p)); await until(()=>face(p)==='recording','A records');
       await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','A paused');
       await until(()=>box(p).includes('Refined chunk 1'),'chunk 1 lands in the box');
@@ -144,47 +150,48 @@
       check('A · 📤 sends the box\'s words',/Refined chunk 3 prose\.$/.test(fixture.sends[0].submitted),fixture.sends[0].submitted);
       await until(()=>box(p)==='','the box clears after the receipt',400);
       await sleep(3000);
-      const B=api.drafts().activeId();
+      const B=shownPill(p);
       await tap(p,mic(p)); await until(()=>face(p)==='recording','the next turn records');
       await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','the next turn pauses');
-      await until(()=>box(p).includes('Refined chunk 4'),'the next turn\'s chunk lands in the box',600).catch(e=>{steps.push({A:'after send',box:box(p),active:api.drafts().activeId(),B,diag:diag(p)});throw e;});
+      await until(()=>box(p).includes('Refined chunk 4'),'the next turn\'s chunk lands in the box',600).catch(e=>{steps.push({A:'after send',box:box(p),active:shownPill(p),B,diag:diag(p)});throw e;});
       check('A · after a Send the next recording lands in the box',box(p)==='Refined chunk 4 prose.',box(p));
       check('A · no page errors',fixture.errors.length===0,fixture.errors);
     });
 
     await run('B',async()=>{ // Dan's sequence: pill 1, 🎙, "testing", ⏸ (▶ shows), wait, ＋, ▶, speak, ⏸
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       await tap(p,mic(p)); await until(()=>face(p)==='recording','pill 1 records');
       await speak(p,2); await tap(p,mic(p)); await until(()=>face(p)==='paused','paused: ▶ shows');
       check('B · paused shows ▶',mic(p).textContent==='▶',mic(p).textContent);
       await sleep(4000);                                                // "a few seconds"
       check('B · "testing" landed in pill 1',box(p)==='Refined chunk 1 prose.',box(p));
       await tap(p,plus(p)); await sleep(150);
-      const B=api.drafts().activeId();
+      const B=shownPill(p);
       check('B · ＋ put a new empty pill in the box',B!==A&&box(p)==='',{A,B,box:box(p)});
       check('B · still paused after ＋',face(p)==='paused',face(p));
       await tap(p,mic(p)); await until(()=>face(p)==='recording','▶ resumes');
       await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','⏸ pauses');
-      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 2')||api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands somewhere',600)
-        .catch(e=>{steps.push({B:'nowhere',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p),active:api.drafts().activeId(),diag:diag(p)});throw e;});
-      steps.push({B:'landed',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p)});
-      check('B · what Dan said after ＋ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&api.drafts().get(B)?.text==='Refined chunk 2 prose.',{box:box(p),b:api.drafts().get(B)?.text});
-      check('B · pill 1 keeps "testing" alone',api.drafts().get(A)?.text==='Refined chunk 1 prose.',api.drafts().get(A)?.text);
+      await until(()=>pillText(p,B)?.includes('Refined chunk 2')||pillText(p,A)?.includes('Refined chunk 2'),'chunk 2 lands somewhere',600)
+        .catch(e=>{steps.push({B:'nowhere',a:pillText(p,A),b:pillText(p,B),box:box(p),active:shownPill(p),diag:diag(p)});throw e;});
+      steps.push({B:'landed',a:pillText(p,A),b:pillText(p,B),box:box(p)});
+      check('B · what Dan said after ＋ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&pillText(p,B)==='Refined chunk 2 prose.',{box:box(p),b:pillText(p,B)});
+      check('B · pill 1 keeps "testing" alone',pillText(p,A)==='Refined chunk 1 prose.',pillText(p,A));
       await tap(p,chip(d,A)); await sleep(150);
-      check('B · a tap back on pill 1 shows it',api.drafts().activeId()===A&&box(p)==='Refined chunk 1 prose.',{active:api.drafts().activeId(),box:box(p)});
+      check('B · a tap back on pill 1 shows it',shownPill(p)===A&&box(p)==='Refined chunk 1 prose.',{active:shownPill(p),box:box(p)});
       check('B · no page errors',fixture.errors.length===0,fixture.errors);
     });
 
-    await run('C',async()=>{ // the same sequence when the box's move never reaches the recorder (a painter throws during ＋)
+    await run('C',async()=>{ // the same sequence with a painter throwing while ＋ is handled
       // Dan's phone, 12-03 07:39-07:45: his 📤 at 07:45:24 sent ONE message holding every chunk from "testing" (07:39:48)
-      // through 07:45:12, including the 07:40:45 chunk he spoke after ＋ and ▶: the recording never left pill 1. A fresh
-      // headless page moves it (B), so the move was lost on the phone. Here it is lost the way the page can lose it: a
-      // painter in showActiveDraft's path (renderOlder → opcReply.refreshDestination) throws while ＋ is handled.
+      // through 07:45:12, including the 07:40:45 chunk he spoke after ＋ and ▶: the recording never left pill 1. That
+      // was the old per-draft move painted outside the reducer; the core now stamps each chunk where it is cut, so a
+      // throwing painter (renderOlder → opcReply.refreshDestination, on the ＋ repaint) cannot lose the move. The
+      // scenario keeps the external truth: the words said after ＋ land in pill 2 and only pill 2 is sent.
       const p=await boot(),{w,d,el,api}=p;
       const fault={on:false};
       w.opcReply={refreshDestination(){ if(fault.on) throw new Error('fixture painter fault'); },waiting(){ return false; }};
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       await tap(p,mic(p)); await until(()=>face(p)==='recording','pill 1 records');
       await speak(p,2); await tap(p,mic(p)); await until(()=>face(p)==='paused','paused');
       await sleep(4000);
@@ -196,14 +203,14 @@
         fault.on=true; node.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,detail:1})); fault.on=false;
       }
       await sleep(150);
-      const B=api.drafts().activeId();
+      const B=shownPill(p);
       check('C · ＋ put a new empty pill in the box',B!==A&&box(p)==='',{A,B,box:box(p)});
       await tap(p,mic(p)); await until(()=>face(p)==='recording','▶ resumes');
       await speak(p); await tap(p,mic(p)); await until(()=>face(p)==='paused','⏸ pauses');
-      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 2')||api.drafts().get(A)?.text.includes('Refined chunk 2'),'chunk 2 lands somewhere',600);
-      steps.push({C:'landed',a:api.drafts().get(A)?.text,b:api.drafts().get(B)?.text,box:box(p)});
-      check('C · what Dan said after ＋ and ▶ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&api.drafts().get(B)?.text==='Refined chunk 2 prose.',{box:box(p),b:api.drafts().get(B)?.text,a:api.drafts().get(A)?.text});
-      check('C · pill 1 keeps "testing" alone',api.drafts().get(A)?.text==='Refined chunk 1 prose.',api.drafts().get(A)?.text);
+      await until(()=>pillText(p,B)?.includes('Refined chunk 2')||pillText(p,A)?.includes('Refined chunk 2'),'chunk 2 lands somewhere',600);
+      steps.push({C:'landed',a:pillText(p,A),b:pillText(p,B),box:box(p)});
+      check('C · what Dan said after ＋ and ▶ is in pill 2, in the box',box(p)==='Refined chunk 2 prose.'&&pillText(p,B)==='Refined chunk 2 prose.',{box:box(p),b:pillText(p,B),a:pillText(p,A)});
+      check('C · pill 1 keeps "testing" alone',pillText(p,A)==='Refined chunk 1 prose.',pillText(p,A));
       await tap(p,beside(p));                                           // 📤 Finish and send: the box's pill only
       await until(()=>fixture.sends.length===1,'pill 2 sends',1200);
       check('C · 📤 sends the pill in the box, not pill 1',fixture.sends[0].submitted==='Refined chunk 2 prose.',fixture.sends[0].submitted);
