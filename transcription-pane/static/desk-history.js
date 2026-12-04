@@ -252,7 +252,7 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the host-neutral Desk sheet with truthful routing icons and Sent to you counts plus a collapsed safe-Markdown report lead under Asked or a writing/error line; explanation and evidence folds survive repaints. Keeps Copy and the handle opener; normal show starts on six hours and exact links clear filters. Only Week/All confirm using held counts; highlight placement and latest-tap ownership remain.,
+  //   comment=Mounts the host-neutral Desk sheet with truthful routing icons and Sent to you counts; high-attention information alone gets an orange ring. A collapsed safe-Markdown report lead sits under Asked or a writing/error line; both folds survive repaints. Keeps Copy and the handle opener; normal show starts on six hours and exact links clear filters. Only Week/All confirm using held counts; highlight and latest-tap ownership remain.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -425,6 +425,10 @@ const opcDeskHistory = (() => {
       const kind = cardNature(r), nature = el('span', 'desk-nature', kind.mark);
       nature.dataset.nature = kind.kind;
       nature.title = kind.title;
+      if (kind.kind === 'info' && r.attention === 3) {
+        nature.dataset.attention = 'high';
+        nature.title = 'Information from the Desk: worth your attention; no decision needed';
+      }
       nature.setAttribute('aria-label', nature.title);
       const outcome = el('span', 'desk-outcome', outcomeLabel(r.outcome)); outcome.dataset.outcome = r.outcome || '';
       outcome.title = (OUTCOMES.find(x => x[0] === r.outcome) || [])[2] || '';

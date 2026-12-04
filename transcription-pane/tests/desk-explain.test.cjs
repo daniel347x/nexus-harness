@@ -106,3 +106,10 @@ test('behavioral red: Help explains the truthful icons, sent filter and collapse
   const text = JSON.stringify(entry);
   for (const word of ['☑️', 'ℹ️', '✋', 'Sent to you', 'What is being asked']) assert.ok(text.includes(word), word);
 });
+
+test('behavioral red: Help says the orange information ring still asks for no decision', () => {
+  const text = JSON.stringify(helpEntry());
+  assert.match(text, /orange ring/);
+  assert.match(text, /no decision needed/);
+  assert.match(text, /three lines/);
+});

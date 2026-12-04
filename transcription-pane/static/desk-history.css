@@ -89,6 +89,7 @@
 .desk-card[data-state="wiped"] { opacity: .6; }
 .desk-card-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .desk-nature { flex: 0 0 auto; font-size: 15px; line-height: 1; }
+.desk-nature[data-attention="high"] { outline: 2px solid #ff9f1a; outline-offset: 1px; border-radius: 50%; }
 .desk-outcome, .desk-state { padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; }
 .desk-outcome[data-outcome="settled"] { color: #7ee2a0; }
 .desk-outcome[data-outcome="going-ahead"] { color: #7fdbe0; }
