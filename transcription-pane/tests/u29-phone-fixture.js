@@ -20,6 +20,11 @@
       if (!Object.hasOwn(element, 'childElementCount')) Object.defineProperty(element, 'childElementCount', {
         get: () => element.children.filter(child => child.tagName !== '#TEXT').length,
       });
+      if (!element.after) element.after = (...nodes) => {
+        const parent = element.parentNode, next = element.nextSibling;
+        if (parent) for (const node of nodes) parent.insertBefore(
+          typeof node === 'string' ? document.createTextNode(node) : node, next);
+      };
       return element;
     };
     const getElement = document.getElementById.bind(document), createElement = document.createElement.bind(document);
@@ -67,6 +72,8 @@
       'conversation-reader.js', 'conversation.js', 'refine-defaults.js', 'refine-settings.js',
       'refine-core.js', 'context-service.js', 'opencode-manager.js', 'manager-order.js',
       'message-markdown.js', 'conversation-selection.js',
+      'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js',
+      'phone-composer.js', 'composer-delivery.js',
     ]) vm.runInContext(fs.readFileSync(path.join(__dirname, '../static', name), 'utf8'), context, {filename: name});
     // The automatic start remains in the exact production bytes.
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/m.js'), 'utf8'), context, {filename: 'm.js'});
