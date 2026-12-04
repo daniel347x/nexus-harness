@@ -133,11 +133,14 @@
           const key=q.sessionRef;
           if(fx.stale.has(key)){fx.stale.delete(key);return json(env({status:'stale',error:'host handle expired; reselect'}),409);}
           const t=exec[key],rejected=!!(fx.mismatch&&t===C);if(rejected)fx.mismatch=false;
+          // Positional reads see one ordered source, including its opening rows, after a handle is reissued too.
+          const rows=[...new Map([...(first[key]||first[key.replace('2','')]||[]),...(pages[key.replace('c2','c')]||[])].map(event=>[event.seq,event])).values()].sort((a,b)=>a.seq-b.seq);
           const events=rejected?[ev(0,'assistant','U29_REJECTED_FOREIGN_PAGE',{uuid:'u29_rejected_row',recordRef:'u29_rejected_record'})]:
-            q.fromSeq==='0'?first[key]||first[key.replace('2','')]||[]:q.cursor?[]:pages[key.replace('c2','c')]||[];
+            q.fromSeq!==undefined?rows.filter(event=>event.seq>=Number(q.fromSeq)):q.cursor?[]:pages[key.replace('c2','c')]||[];
+          const hasMore=!rejected&&q.fromSeq!==undefined&&rows.some(event=>event.seq>(events.at(-1)?.seq??Infinity));
           const who=t?{source:'host',role:t.role==='Manager'?'Manager':'conductor',executionId:rejected?'cc-someone-else':t.executionId,generation:1,
             liveState:t===C?{native_session_state:'running',primary_turn_open:true,...(fx.conductorHalt!==undefined?{quota_halt:fx.conductorHalt}:{})}:{native_session_state:'idle',primary_turn_open:false}}:{};
-          return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...who}));
+          return json(env({sessionRef:key,scopeRef:q.scopeRef,fileEpoch:'epoch-'+key,events,eventUpdates:[],deltaCursor:'delta',hasMore,status:'complete',...who}));
         }
         if(u.pathname==='/api/claude/tool-record')return json(env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'{"command":"ls"}',output:'CLAUDE_TOOL_OUTPUT',
           inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true,diff:fx.claudeDiff}));
