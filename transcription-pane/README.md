@@ -3021,8 +3021,8 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 **🎙 in every Refine box, desktop and phone.** The main draft, Reply's instruction and topic pills, the Edit Note
 window (messages, calls, Programs session notes, saved views and Recent roots), New Manager and sub-session extra
 words, and Boom's question box use the shared microphone engine. The phone main and session-start
-boxes now use the composer directly; the still-unmigrated Reply, note and Boom views and the deferred
-desktop main/start paths retain `static/dictation-flow.js` over `opcDictation.create`.
+boxes, shared note windows and Boom now use the composer directly; the deferred desktop main/start
+paths retain `static/dictation-flow.js` over `opcDictation.create`.
 The shared control says **🎙 Record** while idle (the phone main box keeps its large 🎙). In Reply it is the leftmost
 button under the edit box; its **?** help identifies ElevenLabs, separate from Wispr's keyboard. Tap **🎙 Record** to
 start; the second button then appears: **⏎** submits a chunk while recording continues. **⏸** submits and pauses;
@@ -3037,7 +3037,7 @@ The phone core structures only at Finish or an explicit Structure action. The le
 | Desktop main draft | Its existing selected conversation | **■ Finish**, no Send |
 | Phone main draft | Its existing selected conversation and captured Finish-and-send binding | Existing **📤 Finish and send**, or hold for Finish |
 | Reply instruction or topic pill | The replied-to turn and its own conversation; a pill also has its summary | **📤 Continue Reply**: Short blocks from an instruction, the existing Reply Send from a topic pill; hold for Finish only |
-| Edit Note | Its item or session; a View note's Refine reads no context | **■ Finish**, then the note's existing Save |
+| Edit Note | Its item or session; a View note's Refine reads no context | **📤 Save note** finishes and saves; hold for Finish only |
 | New Manager or sub-session extra words | The existing selected conversation; the opening template is not refined | **■ Finish**, then the existing Start or Send |
 | Boom question | The program's standing account or card, never Manager history | **📤 Finish and send** to that program's Boom |
 
@@ -3050,10 +3050,11 @@ An exact completed cleanup is reused rather than refining the whole instruction 
 or an unprocessed typed prefix still take the ordinary cleanup. **Hold 📤 → Finish** only finishes and structures:
 the status line names the next Reply action. Close, page hiding and Read Aloud never advance a Reply stage.
 
-**Close keeps a draft.** Reply's ✕ keeps its existing reply record; the Edit Note window now has **✕ Close** as well
-as its existing Cancel. Close keeps its owned recovery and pending dictated chunks, and reopening while audio arrives
-reattaches that same note buffer. Cancel still drops the edit by its existing rule; Save and Delete retain their
-existing acknowledgement ownership. New Manager and sub-session Close keep their mounted words. Wispr remains available.
+**Close keeps a draft.** The Edit Note window has **✕ Close** as well as Cancel. Close keeps the core's current words,
+one Undo and pending dictated cuts. Reopening a pending Save takes a fresh pill; the earlier acknowledgement never
+clears its later words. Cancel discards changed words into the one Restore slot without a question; a no-op Cancel only
+closes. Save and Delete use the captured operation's acknowledgement. New Manager and sub-session Close keep their
+mounted words. Wispr remains available.
 All recorders share one Read Aloud microphone handoff. No additional unsent-words store or general draft-pill strip is
 added inside Reply or notes; Reply's existing topic pills and the main draft strip are unchanged.
 Browser assets only: reload the desktop App and `/m`, including View. No pane-server restart is needed.
@@ -3307,9 +3308,9 @@ transactional multi-tab archive or synchronized unsent edits. Copy/export import
 brain dumps to a file. Unsaved dictation before any Refine/Send still depends on the ordinary debounced draft save.
 No earlier lost originals can be reconstructed by this update.
 
-The shared **Edit Note** window has its own owned recovery below, independent of these main-box originals: complete
-current/original/parked tuples, without an age, word or original-count cap. Its storage failure is honest memory-only
-recovery, not a reason to refuse Save. It does not migrate main drafts or Reply's existing durable alternate.
+Shared **Edit Note** windows and **Boom questions** use the composer's one snapshot, current words, one Undo and one
+Restore slot, not these main-box originals or an owned recovery store. They import no old drafts. Storage failure
+keeps typing and Save or Send usable in memory; independent browser origins keep independent unsent words.
 
 ### Send integrity and evidence boundaries
 
@@ -4532,8 +4533,9 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
   Boom buffer is imported or written: all current words use the one composer snapshot. The
   answer joins the dropdown when it lands. Leave or reload the page and **Fetch the latest** picks it up later.
   The window also offers, before Send, a **model and thinking level** for the boom's **answering agent** and its
-  **question gatherer**: one select per role, options grouped by model with the agent name as each value, **Default**
-  preselected and labelled with the default the CLI would resolve right now. The offered entries and the defaults come
+   **question gatherer**: one select per role, options grouped by model with the agent name as each value. A new question
+   preselects **Default**, labelled with the default the CLI would resolve right now; reopening or reloading a retained
+   operation restores its captured agents without a picker gesture. The offered entries and the defaults come
   from the server's read-only `cast` mode, built from the CLI's own registry and standing rulings: GPT-6.2 aliases
   (Dan's ruling [ap:TP7NN2]) and retired agent files are neither offered nor accepted on any program, and a
   restricted/company-facing program (rule:no_chinese) is offered no Chinese-provider model. Choosing nothing sends no cast flags, so
