@@ -843,8 +843,9 @@ def qa_home(who: dict | None, target_socket: str | None, program: str | None, *,
     the target's program, default `program`): in that program, the target's socket when it has one, else the
     program's 📁 Working notes (else its root); its own record gets the pointer line (write_pointer). Otherwise, as
     before: the asker's socket (a worker asking its Conductor), else a fork's own 🍴 Result, else the target's socket,
-    else the asked program's 📁 Working notes (else its root), else the asking Manager's session Dock (manager_dock);
-    (None, why) when none of them is known."""
+    else the asked program's 📁 Working notes (else its root), else the asker's own program's 📁 Working notes
+    (else its root, for a Conductor or its fork asking a session outside any program), else the asking Manager's
+    session Dock (manager_dock); (None, why) when none of them is known."""
     asked = asked or program
     if asked_from_outside(who, asked, target_sid):
         if target_socket and program_key(target_socket) != program_key(asked):
@@ -860,6 +861,8 @@ def qa_home(who: dict | None, target_socket: str | None, program: str | None, *,
         return target_socket, target_socket
     if program:
         return asyncio.run(oc_steer.program_record_home(program))
+    if own_program := (who or {}).get("program"):
+        return asyncio.run(oc_steer.program_record_home(own_program))
     return manager_dock(who)
 
 
