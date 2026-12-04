@@ -214,8 +214,10 @@
     const s = ctx.s, p = s.pills[id], kind = kindOf(s, p.box);
     if (FROZEN.has(p.phase)) return 'The ' + name(s, id) + ' is already ' + p.phase + '.';
     if (!kind.allowEmpty && !p.text.trim() && !p.work.some(j => j.kind === 'chunk')) return 'There is nothing to ' + kind.verb + '.';
-    if (['sub', 'new'].includes(s.boxes[p.box].kind) && p.sendId && opts.to !== undefined) {
-      const choices = to => JSON.stringify(['name', 'sub', 'runtime', 'opening', 'defaultOpening', 'agent', 'model', 'effort'].map(key => to?.[key] ?? null));
+    if (['sub', 'new', 'boom'].includes(s.boxes[p.box].kind) && p.sendId && opts.to !== undefined) {
+      const keys = s.boxes[p.box].kind === 'boom' ? ['handle', 'answerAgent', 'researchAgent']
+        : ['name', 'sub', 'runtime', 'opening', 'defaultOpening', 'agent', 'model', 'effort'];
+      const choices = to => JSON.stringify(keys.map(key => to?.[key] ?? null));
       if (choices(p.to) !== choices(opts.to)) { p.sendId = null; p.to = null; }
     }
     // An uncertain retry is the same Send, including its destination, not a new message
@@ -269,7 +271,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers return a whole string with one Undo and unchanged-text apply; ordinary writing keeps the shown frozen pill and queues cuts while through closes and Sends only after success. Empty Save is allowed; confirmed note Delete atomically moves pre-delete words to the same Undo at Send admission. Reply joins acknowledgement isolation captured ids cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
