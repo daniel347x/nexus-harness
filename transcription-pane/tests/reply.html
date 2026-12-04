@@ -64,7 +64,7 @@ globalThis.opcContextBootstrap = (async () => {
     check('it opens at once, empty, the box focused, over the text box',open()&&box().value===''&&document.activeElement===box()&&getComputedStyle(layer()).position==='fixed'&&$('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
     check('Phase 1 reads Refine · After --- · RA&B · ✍️ Full · ✍️ Short, the go button last; the message shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Short'&&
       $('.opc-reply-full').textContent==='✍️ Full'&&!$('.opc-reply-full').hidden&&$('.opc-note-end').lastElementChild===$('.opc-note-save')&&$('.opc-reply-full').nextElementSibling===$('.opc-note-save')&&
-      $('.opc-msg-text').textContent.includes('The retry bug is fixed.')&&$('.opc-reply-pills').hidden&&$('.opc-reply-card').hidden);
+       $('.opc-msg-text').textContent.includes('The retry bug is fixed.')&&(()=>{const s=opcComposer.get().state(),id=s.shown['reply:'+key],chips=$$('.opc-reply-pills .dr-chip');return s.pills[id]?.role==='instruction'&&chips.length===1&&chips[0].dataset.id===id&&chips[0].getAttribute('aria-pressed')==='true';})()&&$('.opc-reply-card').hidden);
     check('nothing typed, nothing stored',R.keys().length===0&&!R.waiting(key));
     const rabChoices=$$('.opc-reply-rab-row button');
     check('Reply first paint: Refine orange, both writers and every Blocks chain red at the higher writer level',
