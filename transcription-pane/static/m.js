@@ -146,6 +146,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
       if (!writable(t) && t.lifecycle === 'pending') t=await awaitReady(t,witness,context.text,'Waiting for '+t.title+' to be ready');
       if (!writable(t)) throw new Error(t.reconnectBlocked || 'Manager native input is not ready; words stay.');
+      if (!composer.storageError()) notice('Sending'+(t.liveState?.settings_unverified ? ' · host settings unverified' : '')+'.',false,'status',true);
       return t;
     },
     claudeRequest:(url,body,context)=>{coreSendHolds(context);return request(url,body,{budget:body ? null : 12000});},
@@ -165,7 +166,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountMainComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list after the box advances; idle state lives on the pill while work failure and Undo use the status line. The labelled Delete stays direct and a pill's cross asks once. No old word store mirror lane or journal is loaded.,
+  //   comment=Mount main words strip controls and derived status on the shared composer. Existing context pin provider and delivery owners are ports. Waiting status and Cancel read the same work list after the box advances; exact acknowledgement paints the existing delivered cue and status history preserving the host settings-unverified disclosure and any active snapshot failure notice. Idle state lives on the pill while work failure and Undo use the status line. The labelled Delete stays direct and a pill's cross asks once. No old word store mirror lane or journal is loaded.,
   // ]
   function mountMainComposer() {
     const actions=element('div',undefined,'dr-actions'), del=element('button','Delete draft','dr-active-delete'),
@@ -181,9 +182,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       finishMenu:{root:$('mic-menu'),finish:$('mic-finish'),send:$('mic-finish-send'),cancel:$('mic-cancel')},
       notice:(message,error)=>notice(message,error)});
     del.addEventListener('click',()=>composer.dispatch({type:'delete',pill:mainPill(),confirmed:true}));
-    let acknowledged=null;
+    let acknowledged=null,painted=null;
     composer.subscribe(s=>{
       const p=s.pills[s.shown.main], waiting=(s.order.main || []).some(id=>s.pills[id]?.phase==='waiting');
+      if (painted!==p?.id) $('draft').classList.remove('m-refined');
+      painted=p?.id;
       $('original').value=p?.undo || '';
       // Idle is already visible on its pill. Keep the work/failure/Undo line, not
       // an extra blank toolbar between the conversation and the words.
@@ -191,11 +194,20 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       $('structure-undo').hidden=p?.undo == null;
       del.disabled=!s.owner || ['waiting','sending'].includes(p?.phase);
       const latest=s.recent.find(row=>row.box==='main');
-      if (latest && latest.sendId !== acknowledged) { acknowledged=latest.sendId;sendCue?.delivered(); }
+      if (latest && latest.sendId !== acknowledged) {
+        acknowledged=latest.sendId;sendCue?.delivered();
+        if (!composer.storageError()) notice('Delivered'+($('status').textContent.includes('settings unverified') ? ' · host settings unverified' : '')+'.');
+      }
       renderComposerSend();syncRefine();composerProblem(null,mainPill(),'paint');
     });
     return view;
   }
+  // @beacon[
+  //   id=opc-pane@phoneComposerPorts,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Bind the shared composer jobs to the existing phone settings context pin provider and structure engines. Each job keeps its captured context and signal; completion records the provider counters and thinking disclosure without hiding an active snapshot failure. This port owns no words work list recorder or Send slot.,
+  // ]
   function phoneComposerPorts() {
     return opcPhoneComposer.create({
       resolve:phoneResolved,target:capturedManager,noContext,
@@ -208,8 +220,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       completed:(result,settings)=>{
         recordLastRefine(cacheLine(result.cache),result);
         const substitution=opcRefineResolver.substitutionNote(settings);
-        if (substitution) notice(substitution);
-        remindThinking(settings.thinking);
+        if (!composer.storageError()) {
+          if (substitution) notice(substitution);
+          remindThinking(settings.thinking);
+        }
       },
     });
   }
@@ -3055,12 +3069,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // Desktop revalidateRefineTarget's host pin, at the phone's existing checkpoints. Not a new owner:
   // the one context service's validateSnapshot, the captured target, and the context read's own witness.
-  // leafUuid is not compared: the frozen path's last row can be the reply still streaming. budget null
-  // adds no deadline.
+  // A later global selection or bindManager generation is not this job's witness. The server must
+  // still validate its captured context and generation. leafUuid is not compared: the frozen path's
+  // last row can be the reply still streaming. budget null adds no deadline.
   async function revalidatePhonePin(t, pin, signal) {
     if (signal?.aborted) throw new Error('Refine cancelled');
-    if (!originHolds(t))
-      throw Object.assign(new Error('Manager process changed; text kept'),{stale:true});
     if (!pin) throw new Error('Claude frozen context pin missing; text kept');
     await contextService().validateSnapshot({sourceWitness:pin},t,{signal});
     // Ledger CV-100: a Cancel that lands while the pin read still answers stops the Refine.
@@ -3148,14 +3161,47 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The phone Refine action queues its actual selection or After-break passage on the core pill. A repeated action cancels the exact core job through its signal without changing words or sending. Existing context pin request and provider owners stay ports; the core owns apply Undo and failure.,
+   //   comment=The phone Refine action queues its actual selection or After-break passage on the core pill preserving the existing empty-passage no-provider outcome. A repeated action cancels the exact core job through its signal without changing words or sending. Completion observes only that job in the core and restores the existing success or failure wording cache counters thinking reminder and passage cue without certifying a dropped answer. Whole and tail results leave the caret at the actual end and scroll there without focus. Existing context pin request and provider owners stay ports; the core owns apply Undo and failure.,
   // ]
   async function phoneRefine(mode='refine') {
+    $('draft').classList.remove('m-refined');
     const running=refiningPill();
     if (running) { const out=composer.cancelRefine(running.id);notice('Refine cancelled; words kept. Nothing sent.',true);return out; }
-    const box=$('draft'), out=composer.refine(mainPill(),{
+    const box=$('draft'),id=mainPill(),passage=opcRefineCore.passage(draftText(id),box.selectionStart,box.selectionEnd,mode==='break');
+    if (!passage.transcription.trim()) {
+      const refused=passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); text kept.' :
+        !passage.original.trim() ? 'Nothing to Refine.' : 'The selection is empty; text kept.';
+      notice(refused,true);return {refused};
+    }
+    const settings=phoneResolved(),out=composer.refine(id,{
       selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
-    if (out.refused) notice(out.refused,true);
+    if (out.refused) { notice(out.refused,true);return out; }
+    let job=composer.state().pills[id]?.work.findLast(j=>j.kind==='refine');
+    if (!job) return out;
+    {
+      let stop=null,done=false;
+      const observe=s=>{
+        const p=s.pills[id];
+        const running=p?.work.find(j=>j.id===job.id);
+        if (s.owner && running) { job=running;return; }
+        done=true;stop?.();
+        if (s.owner && p && !p.note && p.undo===job.base && !composer.storageError()) {
+          const region=job.region;
+          if (s.shown.main===id) {
+            const middle=region?.usingSelection && !region.sinceBreak && region.end<job.base.length;
+            box.classList.toggle('m-refined',!!middle);
+            if (middle) box.setSelectionRange(region.start,region.end+p.text.length-job.base.length);
+            else { box.setSelectionRange(p.text.length,p.text.length);box.scrollTop=box.scrollHeight; }
+          }
+          notice((region?.sinceBreak ? 'Refined the part after the last break line (---, ... or …).' :
+            region?.usingSelection ? 'Refined selection.' : 'Refined.')+' '+
+            [opcRefineResolver.substitutionNote(settings),$('last-refine').textContent].filter(Boolean).join(' · '));
+          remindThinking(settings.thinking);
+        } else if (s.owner && p?.note?.startsWith('Refine failed:') && !composer.storageError())
+          notice(p.note.replace(/ · words kept\.$/,' · text kept.'),true);
+      };
+      stop=composer.subscribe(observe);if(done)stop();
+    }
     return out;
   }
   // While R&S runs the screen stays awake, where the browser offers a Screen Wake Lock (iOS 18.4+ in a browser tab), so the

@@ -195,22 +195,43 @@ test('phone host Refine pins the context read and still applies when only the st
   assert.equal(second.get('contextIdentity'), null);
 });
 
-test('phone Refine does not apply when the same execution generation is replaced through bindManager', async()=>{
+test('a global bindManager generation change leaves Refine on its original pill and captured context', async()=>{
   const f=phoneFixture({hold:true}), raw='raw words';
   await f.run(raw);
   await f.untilProvider();
   const revision=f.ctx.phone.state.selectionRevision;
   const row={...f.target, generation:2};
-  // The shipped page exposes bindManager; a pre-fix tree does not, and the same object replacement is what it does first.
-  if (typeof f.ctx.phone.bindManager === 'function') f.ctx.phone.bindManager(row);
-  else f.ctx.phone.state.target={...row, backend:'claude', scope:'main'};
+  f.ctx.phone.bindManager(row);
   assert.equal(f.ctx.phone.state.selectionRevision, revision);
   assert.equal(f.ctx.phone.state.selected, f.target.executionId);
   assert.equal(f.ctx.phone.state.target.generation, 2);
+  f.composer.plus('main');
+  const fresh=f.composer.state().shown.main;
+  f.composer.type(fresh,'Later words stay in the fresh box.');
   f.release();
   await f.composer.settled();
-  assert.notEqual(f.pill().text, 'clean');
-  assert.match(f.pill().note, /did not apply|failed/i);
+  assert.equal(f.requests[0].get('targetRef'),f.target.targetRef);
+  assert.equal(f.target.generation,1);
+  assert.equal(f.urls.filter(u=>u.startsWith('/api/claude/events?')).every(u=>
+    new URL(u,'http://fixture').searchParams.get('targetRef')===f.target.targetRef),true);
+  assert.match(contentText(f.bodies[0].messages[0].content),/Question 😀/);
+  assert.equal(f.pill().text,'clean');
+  assert.equal(f.pill().undo,raw);
+  assert.equal(f.words().saved,'clean');
+  assert.equal(f.composer.state().pills[fresh].text,'Later words stay in the fresh box.');
+  assert.equal(f.el('m-draft').value,'Later words stay in the fresh box.');
+  assert.equal(f.ctx.phone.state.target.generation,2);
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/send')||u.startsWith('/api/opencode/send')),false);
+});
+
+test('a server-reported captured generation mismatch still rejects the completed phone Refine with words kept and no Send',async()=>{
+  const f=phoneFixture({hold:true}),raw='The server must still validate this captured context.';
+  await f.run(raw);await f.untilProvider();
+  f.setEvents('generation');f.release();await f.composer.settled();
+  assert.equal(f.bodies.length,1);
+  assert.equal(f.urls.filter(u=>u.startsWith('/api/claude/events?')).length,2);
+  assert.notEqual(f.pill().text,'clean');
+  assert.match(f.pill().note,/failed|did not apply/i);
   kept(f, raw);
 });
 
@@ -295,23 +316,41 @@ test('selection away and back leaves Refine on its original unchanged pill and c
   assert.equal(held.urls.some(u=>u.startsWith('/api/claude/send')||u.startsWith('/api/opencode/send')),false);
 });
 
-test('stale phone RA&S never sends and keeps the draft and original', async()=>{
+test('a global generation change leaves RA&S on its captured pill; the existing inert refusal keeps refined words, id, destination and Undo', async()=>{
   const f=phoneFixture({hold:true}), raw='raw words';
   f.composer.type(f.id, raw);
   const pending=f.ctx.phone.refineSend('refine');
   await f.untilProvider();
   const revision=f.ctx.phone.state.selectionRevision;
   const row={...f.target, generation:2};
-  if (typeof f.ctx.phone.bindManager === 'function') f.ctx.phone.bindManager(row);
-  else f.ctx.phone.state.target={...row, backend:'claude', scope:'main'};
+  f.ctx.phone.bindManager(row);
   assert.equal(f.ctx.phone.state.selectionRevision, revision);
   assert.equal(f.ctx.phone.state.selected, f.target.executionId);
+  const fresh=f.composer.state().shown.main;
+  assert.notEqual(fresh,f.id);
+  f.composer.type(fresh,'Later words while the captured RA&S finishes.');
   f.release();
-  await pending;
+  const outcome=await pending;
   await f.composer.settled();
-  kept(f, raw);
+  assert.equal(f.requests[0].get('targetRef'),f.target.targetRef);
+  assert.match(contentText(f.bodies[0].messages[0].content),/Question 😀/);
+  assert.equal(f.pill().phase,'failed');
+  assert.equal(f.pill().text,'clean');
+  assert.equal(f.words().saved,'clean');
+  assert.equal(f.pill().undo,raw);
+  assert.equal(f.words().savedUndo,raw);
+  assert.ok(f.pill().sendId);
+  assert.equal(f.pill().to.executionId,f.target.executionId);
+  assert.equal(f.pill().to.targetRef,f.target.targetRef);
+  assert.equal(f.pill().to.generation,1);
+  assert.equal(outcome.retainedId,f.pill().sendId);
+  assert.equal(outcome.reason,f.pill().note);
+  assert.match(outcome.reason,/Expected values to be strictly equal/);
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/state?')),true);
+  assert.equal(f.urls.some(u=>u.startsWith('/api/claude/send')),false,'the existing inert fixture refuses readiness before delivery');
+  assert.equal(f.composer.state().pills[fresh].text,'Later words while the captured RA&S finishes.');
+  assert.equal(f.el('m-draft').value,'Later words while the captured RA&S finishes.');
   assert.equal(f.pill().work.some(j=>j.kind==='send'), false, 'the joined Send left the work list');
-  assert.match(f.el('m-status').textContent, /Nothing sent/);
 });
 
 test('the real 409 for a handle a restarted facade no longer owns never applies and keeps the words', async()=>{

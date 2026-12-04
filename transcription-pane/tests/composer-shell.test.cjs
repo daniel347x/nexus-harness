@@ -164,7 +164,11 @@ test('storage failure is visible but adds no gate on writing or Send', async () 
   r.c.register('main', { send: async () => { sends++; return { acknowledged: true }; } });
   const id = fill(r.c, 'memory words');
   assert.equal(r.c.state().pills[id].text, 'memory words'); assert.match(r.notes.at(-1).text, /could not be saved/);
+  assert.equal(r.c.storageError(),'quota');
   r.c.send(id); await r.c.settled(); assert.equal(sends, 1);
+  assert.equal(r.c.storageError(),'quota','acknowledgement does not hide an ongoing save failure');
+  r.storage.fail=false;fill(r.c,'Writing stays usable after recovery.');
+  assert.equal(r.c.storageError(),null);
 });
 
 test('the shell stamps the front pill before its synchronous audio cut, then preserves order', async () => {
