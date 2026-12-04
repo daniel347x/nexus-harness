@@ -5727,7 +5727,7 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one Claude inventory read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer press. Only ⟳ Reload reopens a loaded view fresh.,
+    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one Claude inventory read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer view choice; a navigation press made while the renewal is pending (⤒ First, a ribbon move, Load older or newer, Following off) is not fenced yet, so success still turns Following on (Ledger CV-316). Only ⟳ Reload reopens a loaded view fresh.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;
