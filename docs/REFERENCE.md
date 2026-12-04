@@ -1258,7 +1258,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
   (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
   the Desk answers what it takes. An item a standing role answers is never
-  offered. A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  offered, except the allocator's own notices ([ap:F8AWGW]): while someone holds the allocator, each is offered
+  under its current holder's page and left out of an urgent batch's at-once copy (with no other urgent item, the
+  batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
+  does not take it, keep `role:allocator`.
+  A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
@@ -1267,7 +1271,7 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`: a role's to its holder now (an old page of it
   redirects), a program's through `oc_steer`. Only those lines are sent; a reply without one is asked about once,
   never guessed; unanswered items ride the next batch, and an item the inbox never disposed of rides it after 40
-  minutes, marked `not seen by the inbox`. An allocator notice is answered to the allocator role, never a page.
+  minutes, marked `not seen by the inbox`. The primary answers an allocator notice to the allocator role, never a page.
 - **Watches** (the engine's, `engine.switchboard.watches`, spec [ap:D0GOY0] §15; the inbox arms nothing): every
   Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's, a self-resume) registers its program, owned by the
   Manager on duty and resolved when it rings, whether or not the inbox covers; by hand, `watch (SESSION | "[ap:PROG]")
