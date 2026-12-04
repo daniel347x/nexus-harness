@@ -1856,3 +1856,887 @@ def test_step_records_the_ordinary_return(tmp_path, monkeypatch):
     assert handled[-1]["handler"] == "Conductor" and handled[-1]["base_session"] == "cc-conductor"
     assert not any("completion episode for [ap:OLD]" in str(line)
                    for line in result["observations"].get("limitations", []))
+
+
+# --- U1 Chain 2 ([ap:A4LUPW]): a resume is proved only by input newer than its witness;
+# --- one identity rule, not spelling, in the next-assignment path. ---
+
+CHAIN2_LAND_BY_REFUSAL = (
+    "🧮 ses_worker · session · sol61-xhigh|openai/gpt · context 700,000 / 872,000 tokens = 80% (land_by 70%)\n"
+    "⛔ at or past land_by: do NOT resume this seat. Fork a fresh seat with the continuation as its task.\n"
+)
+
+
+def _chain2_replace_state(runtime, handle, key, field, value):
+    name, note = runtime.notes[handle]
+    runtime.notes[handle] = name, B._apply_edit(note, B._field_edit(note, key, field, value))
+
+
+def _chain2_native_reads(monkeypatch, *, input_id="msg_prior_input", mid="prior-input-uuid"):
+    """Controlled native reads: one old stamped OpenCode input, one old Claude input receipt.
+    Like production, the Claude status carries last_input_uuid at both levels."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    old_input = {"id": input_id, "type": "user", "metadata": {"stamp": {"socket": "[ap:PAGE]"}}}
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: [copy.deepcopy(old_input)])
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    status = {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+    monkeypatch.setattr(oc_claude, "status", lambda sid: copy.deepcopy(status))
+    old_receipt = {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: SimpleNamespace(
+        call=lambda *args, **kwargs: copy.deepcopy(old_receipt)))
+
+
+def _chain2_owner(monkeypatch, calls, *, code, text):
+    """The controlled native owner: records its argv, writes text, exits with code."""
+    class Child:
+        pid, returncode = 4242, code
+
+        async def wait(self):
+            return code
+
+    async def create(*words, **kwargs):
+        calls.append(words)
+        if text:
+            kwargs["stdout"].write(text.encode())
+        return Child()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+
+
+def _chain2_native_boundary(runtime):
+    """The production native boundary, not the test double: start, prior-input witness
+    and reconciliation; only the OS process and native reads stay controlled."""
+    runtime.launcher = "/never/executed/oc.sh"
+    runtime.start = B.BookkeepingRuntime.start.__get__(runtime)
+    runtime._latest_input = B.BookkeepingRuntime._latest_input.__get__(runtime)
+    runtime.reconcile_start = B.BookkeepingRuntime.reconcile_start.__get__(runtime)
+    return runtime
+
+
+class Chain2PageRuntime(PageAliasRuntime):
+    """PageAliasRuntime whose write boundary also resolves the page's handle spellings,
+    as the daemon's node.edit does; the plain double matches parents by exact string."""
+
+    async def call(self, family, verb, params, **kwargs):
+        aliases = {self.page_uuid: "[ap:PAGE]", self.page_uuid[:8]: "[ap:PAGE]"}
+        params = copy.deepcopy(params)
+        if isinstance(params.get("node_handle"), str):
+            params["node_handle"] = aliases.get(params["node_handle"], params["node_handle"])
+        return await super().call(family, verb, params, **kwargs)
+
+
+def _chain2_resume_runtime(tmp_path, target):
+    """A full program whose PARTIAL on [ap:PAGE] is resumed in place on its original socket."""
+    runtime = PageAliasRuntime(tmp_path / "journal")
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "in_flight", [{
+        "socket": "[ap:PAGE]", "session_id": target, "status": "partial",
+        "role": "IMPLEMENTER", "agent": "sol61-xhigh",
+    }])
+    run = run_block(
+        returned=[{"socket": "[ap:PAGE]", "version": "rev 1", "disposition": "partial"}],
+        next={"mode": "self", "form": "full"},
+        start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]},
+    )
+    ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+    install(runtime, run, header=fenced({"dispatch": ticket}) + B.REMINDER + "\n")
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_interrupted_resume_is_not_proved_by_older_input(tmp_path, monkeypatch, backend):
+    """WO-1 (1): the intent is persisted, the process stops before the owner runs, and the
+    repeat proves nothing from the input the session already held: not completed, and the
+    owner is never invoked."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    runtime.stop_at = "after native intent", "main"
+    with pytest.raises(Interrupted):
+        asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert calls == [], "The interrupted resume never reached the owner."
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert calls == [], "The repeated operation must not invoke the owner again."
+    assert result["outcome"] != "completed", (
+        "An input older than this operation's intent is not proof its follow-up was sent.")
+    assert receipt["status"] != "running" and receipt["prior_input_read"] is True
+    assert receipt["prior_input"] == ("msg_prior_input" if backend == "opencode" else "prior-input-uuid")
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+
+
+@pytest.mark.parametrize("history", ["dispatch then steer", "dispatch then earlier follow-up"])
+def test_chain2_refused_resume_reports_the_refusal_and_is_not_completed(tmp_path, monkeypatch, history):
+    """WO-1 (2): the owner refuses at land_by (exit 3, nothing sent); an older stamped
+    same-socket instruction must not prove the follow-up, and the refusal text stays visible
+    in the stored receipt, in the pending start message and in the printed step output."""
+    import oc_client
+    dispatch_msg = {"id": "msg_dispatch", "type": "user",
+                    "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}}
+    messages = [dispatch_msg, {"id": "msg_reply", "type": "assistant"}, *{
+        "dispatch then steer": [{"id": "msg_steer", "type": "user",
+                                 "metadata": {"stamp": {"kind": "steer"}}},
+                                {"id": "msg_reply2", "type": "assistant"}],
+        "dispatch then earlier follow-up": [
+            {"id": "msg_follow_up_1", "type": "user",
+             "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}},
+            {"id": "msg_reply2", "type": "assistant"}],
+    }[history]]
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: copy.deepcopy(messages))
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=3, text=CHAIN2_LAND_BY_REFUSAL)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1, "The existing owner was invoked exactly once."
+    assert result["outcome"] != "completed", (
+        "The owner refused before sending (exit 3); an older stamped input is not proof of this follow-up.")
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"]), (
+        "A refused resume never marks its assignment row running.")
+    assert receipt["status"] != "running" and "⛔ at or past land_by" in receipt["output"]
+    assert result["pending"]["start main"]["outcome"] == "unknown"
+    assert "⛔ at or past land_by" in result["pending"]["start main"]["message"]
+    import oc_step
+    printed = oc_step.render(result)
+    assert "Unfinished effect start main:" in printed and "⛔ at or past land_by" in printed
+    assert "⛔ at or past land_by" not in result["next"]
+
+
+def test_chain2_claude_unread_witness_keeps_the_start_unknown_and_agreeing(tmp_path, monkeypatch):
+    """WO-1 (3): the witness read fails while the Claude host is down (recorded unknown, distinct
+    from absent), the owner fails without sending, and the repeat after recovery proves nothing
+    from the old input: no second owner call, the start receipt not running, and outcome,
+    pending list and start receipt in agreement."""
+    import oc_backend
+    import oc_claude
+    import oc_step
+    target = "cc-11111111-1111-4111-8111-111111111111"
+    host = {"up": False}
+
+    def status(sid):
+        if not host["up"]:
+            raise ConnectionRefusedError("The Claude host socket is not accepting connections.")
+        value = {"last_input_uuid": "prior-input-uuid",
+                 "record": {"last_input_uuid": "prior-input-uuid"}, "phase": "done"}
+        return copy.deepcopy(value)
+
+    monkeypatch.setattr(oc_claude, "status", status)
+    old_receipt = {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: SimpleNamespace(
+        call=lambda *args, **kwargs: copy.deepcopy(old_receipt)))
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=1, text="❌ the Claude host is not reachable; nothing sent.\n")
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert len(calls) == 1 and first["outcome"] != "completed"
+    host["up"] = True
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1, "The repeat must not invoke the owner again."
+    assert result["outcome"] == "unknown" and receipt["status"] == "unknown", (
+        "An unread prior input is unknown, not absent: the old input cannot prove the follow-up that failed.")
+    assert receipt["prior_input"] is None and receipt["prior_input_read"] is False
+    assert "not accepting connections" in receipt["prior_input_error"]
+    assert set(result["pending"]) == {"start main"}
+    assert result["pending"]["start main"]["outcome"] == "unknown"
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+    assert "the Claude host is not reachable" in oc_step.render(result)
+
+
+def test_chain2_dispatch_only_refusal_stays_unknown(tmp_path, monkeypatch):
+    """WO-1 control (4): with dispatch as the only history input, the captured witness is that
+    input; the refused resume proves nothing and stays unknown, as before the change."""
+    import oc_client
+    messages = [{"id": "msg_dispatch", "type": "user",
+                 "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                {"id": "msg_reply", "type": "assistant"}]
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: copy.deepcopy(messages))
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=3, text=CHAIN2_LAND_BY_REFUSAL)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1
+    assert result["outcome"] == "unknown" and receipt["status"] == "unknown"
+    assert receipt["prior_input"] == "msg_dispatch"
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_real_send_with_lost_reply_is_recovered_as_running(tmp_path, monkeypatch, backend):
+    """WO-1 control (5): the owner really sent (a new stamped input exists after the witness)
+    but its reply was lost; reconciliation recovers the start as running from the newer input."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    state = {"sent": False}
+    if backend == "opencode":
+
+        def messages(sid):
+            history = [{"id": "msg_dispatch", "type": "user",
+                        "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                       {"id": "msg_reply", "type": "assistant"}]
+            if state["sent"]:
+                history.append({"id": "msg_follow_up", "type": "user",
+                                "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}})
+            return copy.deepcopy(history)
+
+        monkeypatch.setattr(oc_client, "oc_messages", messages)
+        monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+
+        def create(*words, **kwargs):
+            state["sent"] = True  # The send happened; its reply is lost.
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    else:
+
+        def status(sid):
+            mid = "new-input-uuid" if state["sent"] else "prior-input-uuid"
+            return {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+
+        monkeypatch.setattr(oc_claude, "status", status)
+
+        def connect(**kwargs):
+            receipt = ({"status": "accepted", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+                       if state["sent"] else
+                       {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}})
+            return SimpleNamespace(call=lambda *args, **kwargs: copy.deepcopy(receipt))
+
+        monkeypatch.setattr(oc_backend, "connect", connect)
+
+        def create(*words, **kwargs):
+            state["sent"] = True  # The send happened; its reply is lost.
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert receipt["status"] == "running", (
+        "A lost reply after a real send is recovered by its newer stamped input.")
+    assert result["outcome"] == "completed"
+
+
+def _chain2_lost_child():
+    class Child:
+        pid, returncode = 4242, 1
+
+        async def wait(self):
+            return 1
+
+    return Child()
+
+
+def _chain2_spelling(runtime, form):
+    return {"ap": "[ap:PAGE]", "uuid": runtime.page_uuid, "8hex": runtime.page_uuid[:8]}[form]
+
+
+def _chain2_full_alias_runtime(tmp_path, stored_form, target="cc-worker"):
+    runtime = Chain2PageRuntime(tmp_path / "journal")
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "in_flight", [{
+        "socket": _chain2_spelling(runtime, stored_form), "session_id": target, "status": "partial",
+        "role": "IMPLEMENTER", "agent": "sol61-xhigh",
+    }])
+    run = run_block(returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "partial"}],
+                    next={"mode": "self", "form": "full"},
+                    start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]})
+    ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+    install(runtime, run, header=fenced({"dispatch": ticket}) + B.REMINDER + "\n")
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("stored,page", [("uuid", "ap"), ("8hex", "ap"), ("ap", "uuid"), ("ap", "8hex")])
+def test_chain2_full_resume_alias_keeps_one_row(tmp_path, monkeypatch, stored, page):
+    """WO-2 (6): resuming an existing full assignment under any valid spelling of its socket
+    leaves exactly one in_flight row for the node, updated in place in its stored spelling."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_full_alias_runtime(tmp_path, stored)
+    page_handle = _chain2_spelling(runtime, page)
+    result = asyncio.run(B.execute_step(page_handle, runtime=runtime))
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    tree = B._Tree(asyncio.run(runtime.inventory("[ap:PROG]")))
+    node_id = tree.resolve(page_handle)["id"]
+    rows = [r for r in state["in_flight"] if tree.resolve(r["socket"])["id"] == node_id]
+    assert result["outcome"] == "completed"
+    assert len(rows) == 1, "A resumed assignment keeps its one existing logical row under any spelling."
+    assert rows[0]["socket"] == _chain2_spelling(runtime, stored), "The found row keeps its stored spelling."
+    assert rows[0]["session_id"] == "cc-worker" and rows[0]["status"] in ("starting", "running")
+
+
+def _chain2_quick_alias_runtime(tmp_path, stored_form, target="cc-author"):
+    runtime = Chain2PageRuntime(tmp_path / "journal", quick=True)
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:PROG]", "quick_state", "support", [{
+        "role": "PROMPT_AUTHOR", "socket": _chain2_spelling(runtime, stored_form),
+        "session": target, "state": "partial",
+    }])
+    run = run_block(returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "partial"}],
+                    next={"mode": "self", "form": "quick"},
+                    start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]})
+    install(runtime, run)
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("stored,page", [("uuid", "ap"), ("8hex", "ap"), ("ap", "uuid"), ("ap", "8hex")])
+def test_chain2_quick_support_resume_alias_keeps_the_primary(tmp_path, monkeypatch, stored, page):
+    """WO-2 (7): resuming an existing quick support assignment under any valid spelling updates
+    that support row only; the primary's active_socket, worker_sessions and state stay
+    byte-for-byte unchanged."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_quick_alias_runtime(tmp_path, stored)
+    primary_before = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+    page_handle = _chain2_spelling(runtime, page)
+    result = asyncio.run(B.execute_step(page_handle, runtime=runtime))
+    state = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+    assert result["outcome"] == "completed"
+    assert state["active_socket"] == primary_before["active_socket"], (
+        "Resuming a support assignment must not replace a different running primary.")
+    assert state["worker_sessions"] == primary_before["worker_sessions"]
+    assert state["state"] == primary_before["state"]
+    assert len(state["support"]) == 1
+    support = state["support"][0]
+    assert support["socket"] == _chain2_spelling(runtime, stored), "The support row keeps its stored spelling."
+    assert support["session"] == "cc-author" and support["state"] == "running"
+
+
+@pytest.mark.parametrize("form", ["full", "quick"])
+def test_chain2_same_spelling_resume_controls(tmp_path, monkeypatch, form):
+    """WO-2 control (8): the same spelling matched as before the change: the full program keeps
+    its one row and the quick program updates only the support row."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    if form == "full":
+        runtime = _chain2_full_alias_runtime(tmp_path, "ap")
+        result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+        state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+        assert result["outcome"] == "completed"
+        assert len(state["in_flight"]) == 1
+        assert state["in_flight"][0]["socket"] == "[ap:PAGE]" and state["in_flight"][0]["status"] == "running"
+    else:
+        runtime = _chain2_quick_alias_runtime(tmp_path, "ap")
+        primary_before = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+        result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+        state = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+        assert result["outcome"] == "completed"
+        assert state["active_socket"] == primary_before["active_socket"]
+        assert state["worker_sessions"] == primary_before["worker_sessions"]
+        assert state["support"][0]["session"] == "cc-author" and state["support"][0]["state"] == "running"
+
+
+def test_chain2_resolved_disposition_after_alias_resume_has_no_ambiguous_error(tmp_path, monkeypatch):
+    """WO-2 (9): after the alias resume kept its one row, a later resolved disposition on that
+    socket plans cleanly; the duplicated row's ambiguous preflight failure must not exist."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_full_alias_runtime(tmp_path, "uuid")
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert first["outcome"] == "completed"
+    second = run_block(id="return-18",
+                       returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "resolved"}],
+                       next={"mode": "none"}, start=None)
+    header = fenced({"conductor_return": {"schema_version": 1, "program": "[ap:PROG]",
+                                          "operation": "return-18"}})
+    runtime.notes["[ap:PAGE2]"] = "[ap:PAGE2] Conductor return · return-18", page(second, header=header)
+    try:
+        second_result = asyncio.run(B.execute_step("[ap:PAGE2]", runtime=runtime))
+    except B.BookkeepingError as error:
+        raise AssertionError(f"The resolved disposition failed preflight: {error}") from error
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert second_result["outcome"] == "completed", "The resolved disposition must pass preflight unambiguously."
+    assert state["in_flight"] == []
+
+
+# --- Chain 2 r2 · WO-1R · a non-bookkeeping failure during a start is journaled under that
+# --- start's own name, and a successful repeat settles every pending entry for it.
+
+def _chain2_r2_summary(result):
+    receipt = result["starts"]["main"]
+    return {"outcome": result["outcome"],
+            "pending": {key: value["outcome"] for key, value in result.get("pending", {}).items()},
+            "start_status": receipt["status"]}
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_r2_lost_reply_with_failed_first_read_is_journaled_by_its_start_and_settled(tmp_path, monkeypatch, backend):
+    """WO-1R (1, 2, 5): the owner's follow-up really lands but its reply is lost and the first
+    pass's reconciliation read raises: the entry is `start main`, unknown — never the bare step
+    name `start` typed failed; the repeat that proves the start running leaves no pending entry
+    under any name; a third repeat changes nothing."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    state = {"sent": False, "fail_next_read": False}
+    calls = []
+    if backend == "opencode":
+
+        def messages(sid):
+            if state["fail_next_read"]:
+                state["fail_next_read"] = False
+                raise RuntimeError("OpenCode message read timed out (constructed transient failure).")
+            history = [{"id": "msg_dispatch", "type": "user",
+                        "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                       {"id": "msg_reply", "type": "assistant"}]
+            if state["sent"]:
+                history.append({"id": "msg_follow_up", "type": "user",
+                                "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}})
+            return copy.deepcopy(history)
+
+        monkeypatch.setattr(oc_client, "oc_messages", messages)
+        monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+
+        def create(*words, **kwargs):
+            calls.append(words)
+            state["sent"] = True           # the follow-up really reached the session
+            state["fail_next_read"] = True  # the stalled backend loses the reply and fails the next read
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    else:
+
+        def status(sid):
+            if state["fail_next_read"]:
+                state["fail_next_read"] = False
+                raise ConnectionRefusedError("The Claude host socket is not accepting connections.")
+            mid = "new-input-uuid" if state["sent"] else "prior-input-uuid"
+            return {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+
+        monkeypatch.setattr(oc_claude, "status", status)
+
+        def connect(**kwargs):
+            receipt = ({"status": "accepted", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}} if state["sent"]
+                       else {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}})
+            return SimpleNamespace(call=lambda *args, **kwargs: copy.deepcopy(receipt))
+
+        monkeypatch.setattr(oc_backend, "connect", connect)
+
+        def create(*words, **kwargs):
+            calls.append(words)
+            state["sent"] = True           # the input was accepted; the host restart loses the rest
+            state["fail_next_read"] = True
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    # WO-1R (1): the escaped exception belongs to its start and does not overstate.
+    assert set(first["pending"]) == {"start main"}, (
+        f"The failed reconciliation read is journaled under the start's own name, not {set(first['pending'])}.")
+    assert first["pending"]["start main"]["outcome"] == "unknown"
+    assert first["outcome"] == "unknown", "The start is unresolved, not failed: its proof may still arrive."
+    assert first["starts"]["main"]["status"] != "running"
+    second = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    # WO-1R (2)+(5): the establishing repeat settles every entry for this start.
+    assert len(calls) == 1, "The repeat reconciles from the stored evidence; the owner is not invoked again."
+    assert second["starts"]["main"]["status"] == "running"
+    assert all(r["status"] == "running" for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A running start proved by new evidence leaves no pending entry under any name.")
+    third = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert _chain2_r2_summary(third) == _chain2_r2_summary(second) == {
+        "outcome": "completed", "pending": {}, "start_status": "running"}
+    assert len(calls) == 1
+
+
+def test_chain2_r2_refusal_with_failed_first_read_keeps_one_start_main_entry(tmp_path, monkeypatch):
+    """WO-1R (3): the owner refuses (exit 3, the land_by text) while the first pass's
+    reconciliation read also raises; the repeat with the read working keeps exactly one entry
+    for the start, `start main`, unknown, carrying the owner's refusal text."""
+    import oc_client
+    import oc_step
+    state = {"fail_next_read": False}
+
+    def messages(sid):
+        if state["fail_next_read"]:
+            state["fail_next_read"] = False
+            raise RuntimeError("OpenCode message read timed out (constructed transient failure).")
+        return copy.deepcopy([{"id": "msg_dispatch", "type": "user",
+                               "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                              {"id": "msg_reply", "type": "assistant"}])
+
+    monkeypatch.setattr(oc_client, "oc_messages", messages)
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+
+    class Child:
+        pid, returncode = 4242, 3
+
+        async def wait(self):
+            return 3
+
+    async def create(*words, **kwargs):
+        calls.append(words)
+        kwargs["stdout"].write(CHAIN2_LAND_BY_REFUSAL.encode())
+        state["fail_next_read"] = True
+        return Child()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert set(first["pending"]) == {"start main"} and first["pending"]["start main"]["outcome"] == "unknown"
+    second = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert len(calls) == 1, "The refused start is never sent again."
+    assert second["outcome"] != "completed"
+    assert second["starts"]["main"]["status"] == "unknown"
+    assert all(r["status"] != "running" for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert set(second["pending"]) == {"start main"}
+    assert second["pending"]["start main"]["outcome"] == "unknown"
+    assert "⛔ at or past land_by" in second["pending"]["start main"]["message"]
+    printed = oc_step.render(second)
+    assert "Unfinished effect start main:" in printed and "⛔ at or past land_by" in printed
+
+
+# --- U1 Chain 2 round 3 ([ap:SMQ7O3] WO-1R′, [ap:N8WEG9] L1): a completed step settles its own
+# --- entry, `id readback` settles with the start ids, and the start's Workflowy effects stay
+# --- filed under the `start` step row. Every failure is injected at the Workflowy boundary —
+# --- the runtime's own state-note read raises on chosen calls, the way a daemon outage would —
+# --- armed through the production checkpoint hook; no production function is replaced.
+
+CHAIN2_R3_PLAN_STEPS = {"check", "receipt", "socket", "state before start", "record and human",
+                        "start", "card and parse", "wait"}
+
+
+class Chain2R3Runtime(StepRuntime):
+    """StepRuntime whose state-note read raises on chosen calls. The chooser arms at a
+    production checkpoint — the hook the effect machinery already reports through — so the
+    raise lands on exactly the read the test aims at. An optional one-shot state edit
+    supports the human-conflict shape."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.arm_on_checkpoint = None   # (boundary, effect) that arms the failing reads
+        self.fail_reads_after_arm = 0   # how many reads fail once armed
+        self.fail_handles = {"[ap:STATE]"}  # which note reads fail once armed
+        self.state_read_failures = 0    # failing reads still owed
+        self.arms = []
+        self.edit_once = None           # (field, value) applied once at the socket intent
+
+    def checkpoint(self, boundary, effect, journal):
+        if self.arm_on_checkpoint == (boundary, effect):
+            self.arms.append(effect)
+            self.state_read_failures = self.fail_reads_after_arm
+        if self.edit_once and (boundary, effect) == ("before intent", "socket main"):
+            field, value = self.edit_once
+            self.edit_once = None
+            _chain2_replace_state(self, "[ap:STATE]", "conductor_state", field, value)
+        return super().checkpoint(boundary, effect, journal)
+
+    async def read_note(self, handle):
+        if handle in self.fail_handles and self.state_read_failures > 0:
+            self.state_read_failures -= 1
+            raise ConnectionError("Workflowy daemon unreachable (constructed outage).")
+        return await super().read_note(handle)
+
+
+def _chain2_r3_published_steps(runtime, result):
+    receipt = result["produce"]["receipt"]
+    run = B._record(runtime.notes[receipt][1], "conductor_run")
+    return [(s["name"], s["status"], [e["name"] for e in s["effects"]]) for s in run["steps"]]
+
+
+def test_chain2_r3_completed_start_receipt_lists_only_plan_steps(tmp_path):
+    """L1 (N1): a completed step receipt lists only the step plan's own names — no
+    `start <key>` row — with the start's Workflowy effects under the `start` row."""
+    runtime = StepRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    result = execute(runtime)
+    assert result["outcome"] == "completed" and "current_step" not in result
+    steps = _chain2_r3_published_steps(runtime, result)
+    extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
+    assert not extra, f"Completed operation's published receipt lists a step outside the plan: {extra}"
+    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
+    assert any(e.startswith("start id main known") for e in start_effects), (
+        f"The start's Workflowy effects are not filed under the start step row: {start_effects}")
+    row = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"][0]
+    assert row["status"] == "running" and row["session_id"] == "cc-created-1"
+
+
+def test_chain2_r3_completed_fanout_receipt_lists_only_plan_steps(tmp_path):
+    """L1 (N1) in a two-job fan-out: no `start one` / `start two` rows; both jobs' start
+    effects sit under the `start` row."""
+    runtime = StepRuntime(tmp_path)
+    run = run_block(next=[full_job(key="one"), full_job(key="two")],
+                    start=[start_for("one"), start_for("two")])
+    install(runtime, run, briefing="### Job · one\nDo the first job.\n### Job · two\nDo the second job.")
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    steps = _chain2_r3_published_steps(runtime, result)
+    extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
+    assert not extra, f"Completed fan-out's published receipt lists steps outside the plan: {extra}"
+    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
+    assert any(e.startswith("start id one known") for e in start_effects) and \
+        any(e.startswith("start id two known") for e in start_effects), (
+        f"The fan-out's start effects are not filed under the start step row: {start_effects}")
+
+
+@pytest.mark.parametrize("shape,arm", [
+    ("inside_start_job", ("after native acknowledgement", "main")),
+    ("post_settle", ("after completion", "state title start id main known")),
+])
+def test_chain2_r3_recording_outage_settles_with_the_start_ids(tmp_path, shape, arm):
+    """WO-1R′ 2: the state read fails on the start's recording and again on the handler's
+    `id readback` follow-up; the repeat that records the ids leaves no pending entry under
+    any name, the receipt agrees, and a third repeat changes nothing."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = arm, 2
+    first = execute(runtime)
+    assert runtime.arms == [arm[1]], f"the boundary chooser armed at {runtime.arms}, not where the test aims"
+    assert first["starts"]["main"]["status"] == "running" and first["outcome"] != "completed"
+    assert set(first["pending"]) == {"start main", "id readback"}
+    second = execute(runtime)
+    assert len(runtime.started) == 1, "the owner is not invoked again"
+    assert second["starts"]["main"]["status"] == "running"
+    assert all(r["status"] == "running"
+               for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A start established and recorded by the repeat leaves a pending entry for it under another name.")
+    third = execute(runtime)
+    assert _chain2_r2_summary(third) == _chain2_r2_summary(second) == {
+        "outcome": "completed", "pending": {}, "start_status": "running"}
+    assert len(runtime.started) == 1
+
+
+@pytest.mark.parametrize("step_name,arm,handles", [
+    ("socket", ("after acknowledgement", "socket main"), ("[ap:NEW2]",)),
+    ("record and human", ("after completion", "step log freeze"), ("[ap:STATE]",)),
+])
+def test_chain2_r3_earlier_step_outage_settles_on_repeat(tmp_path, step_name, arm, handles):
+    """WO-1R′ 1, 3, 5: a read fails once inside an earlier step (for `socket`, the capture's
+    own created-page readback; for `record and human`, the state note); the repeat completes
+    it, settles its entry, starts exactly once, and the outcome is completed."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = arm, 1
+    runtime.fail_handles = set(handles)
+    first = execute(runtime)
+    assert runtime.arms == [arm[1]], f"the boundary chooser armed at {runtime.arms}, not where the test aims"
+    assert set(first["pending"]) == {step_name} and first["pending"][step_name]["outcome"] == "failed"
+    assert first["outcome"] == "failed" and not runtime.started
+    second = execute(runtime)
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        f"A repeat that completes the {step_name} step keeps its pending entry forever.")
+
+
+def test_chain2_r3_state_conflict_resolved_then_repeat_completes(tmp_path):
+    """WO-1R′ 1: a human edits an owned state field after planning; the phase conflict is
+    journaled under the step's own name as unknown; once the edit is reverted, the repeat
+    completes the step, settles its entry, and the outcome is completed."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    original = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state").get("next_step")
+    runtime.edit_once = ("next_step", "A human edited the next step after planning.")
+    first = execute(runtime)
+    assert set(first["pending"]) == {"state before start"}
+    assert first["pending"]["state before start"]["outcome"] == "unknown"
+    assert first["outcome"] == "unknown" and not runtime.started
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "next_step", original)  # the human reverts
+    second = execute(runtime)
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A repeat that completes the conflicted state before start step keeps its pending entry.")
+
+
+def test_chain2_r3_repeat_that_stops_again_keeps_the_step_entry(tmp_path):
+    """WO-1R′ 4, control: a repeat that stops inside the same step again keeps that step's
+    entry, journaled as today, and starts nothing."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint = ("after completion", "step log freeze")
+    runtime.fail_reads_after_arm = 2
+    first = execute(runtime)
+    second = execute(runtime)
+    assert set(first["pending"]) == {"record and human"} == set(second["pending"])
+    assert second["pending"]["record and human"]["outcome"] == "failed"
+    assert first["outcome"] == second["outcome"] == "failed" and not runtime.started
+
+
+# --- X1 step outcome (U1 maintenance, Desk-134 DR-20261204-127): one rule — a step is
+# --- `completed` only when every step of the plan completed and the pass journaled no
+# --- failure; such a pass settles every pending entry an earlier pass left, under any
+# --- name. F holds the receipt capture's lost or failed reply; S sweeps every Workflowy
+# --- read, write and inventory scry of a step once; the control holds the P3 boundary
+# --- (a native start reconciled with conclusive evidence journals no failure, and its
+# --- pass reports completed).
+
+
+class X1SweepRuntime(StepRuntime):
+    """StepRuntime that counts every Workflowy note read, write call and inventory scry
+    as one position and fails exactly one chosen position once: unreachable (nothing
+    applied) or, for writes, applied with its reply lost. Its start double checks only
+    the starting job's own row, because on a resumed fan-out an earlier job's row is
+    legitimately already running (the maintained StepRuntime asserts every row)."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.position = 0
+        self.fail_at = None
+        self.mode = "unreachable"
+        self.log = []
+
+    def _tick(self, kind, what):
+        self.position += 1
+        self.log.append((self.position, kind, what))
+        return self.position == self.fail_at
+
+    async def read_note(self, handle):
+        if self._tick("read", handle):
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep).")
+        return await super().read_note(handle)
+
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if verb == "resolve":
+            return await super().call(family, verb, params, invocation_id=invocation_id)
+        what = f"{family}.{verb} " + str(params.get("node_handle") or params.get("parent_handle")
+                                         or params.get("handles") or params.get("handle"))
+        if self._tick("write", what):
+            if self.mode == "lost":
+                await super().call(family, verb, params, invocation_id=invocation_id)
+                raise ConnectionError("The applied reply was lost (x1_outcome sweep).")
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep).")
+        return await super().call(family, verb, params, invocation_id=invocation_id)
+
+    async def start(self, compiled, *, journal, job):
+        self.events.append("start " + job["key"])
+        state = B._record(self.notes[journal.plan["state"]["handle"]][1], journal.plan["state"]["key"])
+        socket = journal.data["produce"]["sockets"][job["key"]]
+        assert any(r["socket"] == socket and r["status"] == "starting" for r in state["in_flight"])
+        self.started.append(copy.deepcopy(compiled))
+        target = f"cc-created-{len(self.started)}"
+        result = {"status": "running", "target": target, "kind": compiled["owner"],
+                  "raw_exit": 0, "output": "The existing owner accepted its first send."}
+        self.native[job["key"]] = result
+        return result
+
+    async def inventory(self, program):
+        if self._tick("scry", program):
+            raise ConnectionError("Workflowy daemon unreachable (x1_outcome sweep scry).")
+        return await super().inventory(program)
+
+
+@pytest.mark.parametrize("mode", ["unreachable", "lost"])
+def test_x1_outcome_receipt_capture_outage_first_pass_is_not_completed(tmp_path, mode):
+    """X1: a lost or failed reply on the step's first write (its receipt capture) must
+    not end the first pass `completed` with only {check, receipt} done and no start; the
+    repeat, with Workflowy working, completes every step and reports `completed` with
+    one start."""
+    runtime = X1SweepRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    clean = X1SweepRuntime(tmp_path / "clean")
+    install(clean, run_block(next=full_job(), start=start_for()))
+    execute(clean)
+    position = next(p for p, kind, what in clean.log if what.startswith("anchor.point.capture"))
+    runtime.fail_at, runtime.mode = position, mode
+    first = execute(runtime)
+    runtime.fail_at = None
+    assert first["outcome"] != "completed", (
+        "A step whose first pass ran only its receipt capture is reported completed.")
+    assert not runtime.started, "The first pass started a worker although its capture is the only effect."
+    assert set(first.get("steps", {})) == {"check", "receipt"}
+    second = execute(runtime)
+    assert second["outcome"] == "completed" and not second.get("pending"), (
+        "A repeat with Workflowy working completes every step.")
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+
+
+def _x1_sweep_install(runtime, fanout):
+    if fanout:
+        run = run_block(next=[full_job(key="one"), full_job(key="two")],
+                        start=[start_for("one"), start_for("two")])
+        install(runtime, run, briefing="### Job · one\nDo the first job.\n### Job · two\nDo the second job.")
+    else:
+        install(runtime, run_block(next=full_job(), start=start_for()))
+
+
+@pytest.mark.parametrize("fanout", [False, True])
+@pytest.mark.parametrize("mode", ["unreachable", "lost"])
+def test_x1_outcome_single_fault_sweep_every_position_completes(tmp_path_factory, mode, fanout):
+    """U1-C2-R3-H1: each Workflowy read, write and inventory scry of a step fails once
+    (writes also as an applied write with its reply lost), then the same operation is
+    repeated once. Every judged position must end `completed` with an empty pending list
+    and exactly one start per job — a stale `execution` or `start id <key> known` entry
+    may not outlive the completing repeat. A position whose first pass itself reported
+    `completed` with nothing done is X1's own signature, named apart: the F cases above
+    cover it in both modes."""
+    clean = X1SweepRuntime(tmp_path_factory.mktemp("clean"))
+    _x1_sweep_install(clean, fanout)
+    assert execute(clean)["outcome"] == "completed"
+    jobs = 2 if fanout else 1
+    judged = [(p, k, w) for p, k, w in clean.log if mode == "unreachable" or k == "write"]
+    stale, false_completed, raised = [], [], 0
+    for position, kind, what in judged:
+        runtime = X1SweepRuntime(tmp_path_factory.mktemp("p"))
+        _x1_sweep_install(runtime, fanout)
+        runtime.fail_at, runtime.mode = position, mode
+        seen = {}
+        try:
+            first = execute(runtime)
+            seen["outcome"], seen["starts"] = first["outcome"], len(runtime.started)
+        except Exception:  # noqa: BLE001 - a first pass may end by raising; the repeat is what is judged
+            raised += 1
+        runtime.fail_at = None
+        second = execute(runtime)
+        problems = []
+        if second.get("pending"):
+            problems.append(f"pending {sorted(second['pending'])}")
+        if second["outcome"] != "completed":
+            problems.append(f"outcome {second['outcome']}")
+        if len(runtime.started) != jobs:
+            problems.append(f"{len(runtime.started)} starts, expected {jobs}")
+        statuses = {key: value.get("status") for key, value in second.get("starts", {}).items()}
+        if any(status != "running" for status in statuses.values()):
+            problems.append(f"start statuses {statuses}")
+        if not problems:
+            continue
+        row = {"position": position, "kind": kind, "what": what, "problems": problems,
+               "first_outcome": seen.get("outcome"), "first_starts": seen.get("starts")}
+        if seen.get("outcome") == "completed" and seen.get("starts") == 0:
+            false_completed.append(row)
+        else:
+            stale.append(row)
+    print(f"X1 S mode={mode} fanout={fanout} judged={len(judged)} first-pass-raised={raised} "
+          f"stale={len(stale)} false-completed={len(false_completed)}")
+    for row in stale + false_completed:
+        print("X1 S residual " + json.dumps(row, sort_keys=True))
+    assert not stale, (
+        f"Single-fault sweep ({mode}, fanout={fanout}) leaves {len(stale)} stale positions that a "
+        f"completing repeat does not settle: {stale}")
+    assert not false_completed, (
+        f"Single-fault sweep ({mode}, fanout={fanout}) leaves X1 positions whose first pass reported "
+        f"completed with nothing done: {false_completed}")
+
+
+def test_x1_outcome_control_reconciled_native_start_completes_its_pass(tmp_path):
+    """P3 boundary control: a pass whose native start is reconciled with conclusive
+    evidence — which journals no failure — reports `completed` on that same pass. The
+    first pass is stopped by the recording outage; the repeat reconciles the already
+    running start without invoking the owner again and completes every step."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = ("after native acknowledgement", "main"), 2
+    first = execute(runtime)
+    assert first["outcome"] != "completed" and first["starts"]["main"]["status"] == "running"
+    second = execute(runtime)
+    assert len(runtime.started) == 1, "The reconciling pass must not invoke the owner again."
+    assert second["outcome"] == "completed" and not second.get("pending"), (
+        "A pass whose native start was reconciled with conclusive evidence must report completed.")
