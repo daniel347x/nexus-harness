@@ -2653,15 +2653,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('conversation').scrollTop=0; followCheck(); thumbStrip?.reading();
     notice(chat.start ? 'First messages · ↓ Latest returns to the newest.' : '',false,'read-status');
   }
-  // The newest message, Following (the rounds pop-up's ↓ Latest), through the shared model: it extends the run to the
-  // actual newest row and follows, keeping every loaded row. No round's read state changes: rounds passed over stay as
-  // Dan marked them (seen-latest.js).
+  // Both ↓ Latest controls extend the shared model's run to the actual newest row, keeping every loaded row. Only the
+  // current navigation lands and rechecks Following; a superseded completion changes no host state. An unavailable read
+  // keeps the reading place, rechecks Following there and reports the failure. No round's read state changes.
   async function phoneLatest() {
     const chat=shown(); if (!chat?.model) return;
-    const active=()=>shown() === chat, result=await chat.model.latest(undefined,{active});
-    if (!active()) return;
+    const active=()=>shown() === chat, nav=chat.model.beginNavigation(), result=await chat.model.latest(nav,{active});
+    if (!active() || !chat.model.isCurrentNavigation(nav) || result.outcome === 'superseded') return;
     if (result.outcome === 'landed') { const n=$('conversation'); n.scrollTop=n.scrollHeight; }
     followCheck();
+    if (result.outcome !== 'landed') notice('The newest messages could not be read just now; try Latest again.',true,'read-status');
   }
   function followCheck() {
     // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
