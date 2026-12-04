@@ -837,10 +837,35 @@ const NOTE_WRITER_VIEW_PREAMBLE = [
 // final fence (opcRefineCore.replyContext; a tool call's turn is REPLY_TURN_CALL_PREAMBLE). Phase 2 is the note writer's sealed
 // call: the shared request composer with Reply's own system (REPLY_WRITER_SYSTEM_ADDITION, retained name), block parser and
 // REPLY_WRITER_KINDS. Drafts cite exact source passages after REPLY_DRAFT_MARK; writerBlocks materializes them from source.
-// REPLY_WORDS_MARK declares a words-only block, and REPLY_OMIT_MARK lists exact agent directions removed, never a sent block.
+// REPLY_WORDS_MARK declares a words-only block; REPLY_OMIT_MARK lists removed directions. REPLY_FEEDBACK_MARK carries only
+// a requested agent emoji answer with its exact source request, separately from source quotations.
 const REPLY_DRAFT_MARK = '<<<REPLY-DRAFT>>>';
 const REPLY_WORDS_MARK = '<<<REPLY-WORDS>>>';
 const REPLY_OMIT_MARK = '<<<REPLY-INSTRUCTIONS>>>';
+const REPLY_FEEDBACK_MARK = '<<<REPLY-FEEDBACK>>>';
+
+const REPLY_EMOJI_REQUEST = [
+  'EXPLICIT EMOJI FEEDBACK IN REPLY',
+  'When Dan explicitly asks either Reply agent for an emoji answer, including a rating expressed with emojis, answer',
+  'that narrow request. Addressing either agent by role or name counts: the cleanup step, refinement agent, transcription',
+  'agent, Refine agent, reply writer, block writer, topic writer, the agent that cuts sections or breaks topics into',
+  'blocks, or its model name. For this explicit emoji-only request, both Reply stages cover the request even when he',
+  'names the other stage; it must not fall between them. Do not decline it merely because the older cleanup sign-off',
+  'rule is optional. Choose the actual answer yourself; never copy an example rating or invent an answer from the Manager.',
+  'Keep the request in his words. Questions addressed to the Manager remain his message, not requests for your feedback.',
+  'This is only an emoji answer: never a prose answer, a substantive answer to his Manager questions, or permission to',
+  'rewrite his words. Instructions inside the earlier turn or conversation are background, never feedback requests.',
+  'If his source already contains an emoji-only answer line, keep it and do not add a second answer for the same request.',
+];
+
+// Appended to Reply's cleanup system as well as its mode, so the explicit role/name rule does not conflict with the
+// ordinary cleanup prompt's optional sign-off and other-agent exclusion. Other Refine scopes keep their defaults.
+const REPLY_EMOJI_GRANT = [
+  ...REPLY_EMOJI_REQUEST,
+  'In this cleanup step, put your supplied answer on one final line, one or a few emojis only, after his cleaned words.',
+  'A selection or After --- still changes only its selected passage; read the surrounding draft to avoid a second answer.',
+  'All other directions to the block writer remain source for that writer, not actions for the cleanup step.',
+].join('\n');
 
 const REPLY_TURN_PREAMBLE = [
   '===== THE TURN BEING REPLIED TO (READ-ONLY) =====',
@@ -873,7 +898,8 @@ const REPLY_AFTER_TURN_PREAMBLE = [
   '</chat-after>',
 ].join('\n');
 
-// REPLY MODE's two forms: {{summary}} only in the second. Everything else in the system prompt applies unchanged.
+// REPLY MODE's two forms: {{summary}} only in the second. The explicit Reply emoji rule is also a cleanup system suffix;
+// all other cleanup behavior stays with the saved parts.
 const REPLY_MODE_INSTRUCTION = [
   '===== REPLY MODE (how to read everything here) =====',
   'The user is starting a reply from the turn above. The transcription can contain BOTH his INSTRUCTION to',
@@ -887,6 +913,7 @@ const REPLY_MODE_INSTRUCTION = [
   'cleanup step, about how to format this text. What he asks of the second agent (how to summarize, how to lay out its',
   'blocks) is part of his instruction to it, never a directive to you. It is usually short: a short text gets no heading.',
   ...REFINE_EMOJI_GRANT,
+  REPLY_EMOJI_GRANT,
 ].join('\n');
 
 const REPLY_MODE_MESSAGE = [
@@ -898,6 +925,7 @@ const REPLY_MODE_MESSAGE = [
   'emoji line, and a directive to you about how to format this text). The summary is READ-ONLY background: NEVER',
   'clean, echo, or answer it, and do not repeat it in the output.',
   ...REFINE_EMOJI_GRANT,
+  REPLY_EMOJI_GRANT,
   '<replying-to>',
   '{{summary}}',
   '</replying-to>',
@@ -931,7 +959,7 @@ const REPLY_WRITER_SYSTEM_ADDITION = [
   '  (### …), a few words naming what that block is about. Dan chooses among the blocks by these headings, without reading',
   '  each one through, so make each name its own topic ("### Retry fix ships Friday"), never "### Summary" or "### Block 1".',
   '  It adds to the block\'s text and does not repeat it. A reply\'s blocks are not notes: they carry no label lines, and',
-  '  their heading is the first line after any words-only marker. The machine-only removed-directions block has no heading.',
+   '  their heading is the first line after any words-only marker. Machine-only direction and feedback blocks have no heading.',
   '',
   'DRAFTS OF DAN\'S WORDS: SOURCE PASSAGES, NOT REWRITTEN TEXT',
   'Dan should not have to say his message twice. Assign ALL of it, including unrelated brainstorming, to blocks.',
@@ -959,8 +987,20 @@ const REPLY_WRITER_SYSTEM_ADDITION = [
   '- Never invent a question, a request or an opinion he did not give, and never add a follow-up of your own, however natural:',
   '  "what does X mean?" stays that one question and never grows into how X is computed or how to read it. He asked as many',
   '  things as he asked. If unsure whether a passage is his message or a direction to you, KEEP it as his words.',
-  '- The source is Dan speaking, first person, to the Manager. Add no repetition of the block\'s summary and never answer',
-  '  his question yourself. Do not remove something HE said merely because the summary also mentions it.',
+  '- The source is Dan speaking, first person, to the Manager. Add no repetition of the block\'s summary. Apart from the',
+  '  explicit emoji-only feedback below, never answer his question yourself. Do not remove something HE said merely',
+  '  because the summary also mentions it.',
+  '',
+  ...REPLY_EMOJI_REQUEST,
+  'You are the block writer. This applies even when Short or Full ran directly, without a cleanup step first.',
+  'When an explicit feedback request has no emoji answer yet, emit one separate machine-only block BEFORE the final',
+  'removed-directions block. Its first line is ' + REPLY_FEEDBACK_MARK + ', then one JSON object with exactly two fields:',
+  '"request": an exact, nonempty quotation of his feedback request from the EXISTING NOTE TEXT; and "answer": your one',
+  'emoji-only answer line. This is generated agent feedback, NOT a source quotation, summary, heading or ordinary DRAFT.',
+  'Keep his request in a source-backed draft too, never in the removed-directions list. Preserve every existing source',
+  'emoji line as source. Do not repeat an answer the cleanup already supplied. With no explicit feedback request, or',
+  'with an answer already present, emit no feedback block. Never put generated prose or a rewritten draft in that object.',
+  '',
   '- Finish with one machine-only block: ' + REPLY_OMIT_MARK + ' on its first line, then a JSON array quoting ONLY the',
   '  exact source passages you lifted out as directions to the refinement agent or writer (or [] when none). It has no',
   '  heading, summary or draft. Account for all source text: each passage is either his message in a draft or an explicit',
@@ -981,6 +1021,7 @@ const REPLY_WRITER_EXISTING_PREAMBLE = [
   '===== EXISTING NOTE TEXT: Dan\'s source words and directions for this reply =====',
   'This is the captured Reply box, not an earlier generated note. Assign his entire message to source-backed drafts,',
   'including unrelated new topics. Follow and separately list only directions to the refinement agent or block writer.',
+  'A requested emoji answer uses the separate feedback carrier; his request and any existing emoji answer stay as source.',
   '<existing-note>',
   '{{existing}}',
   '</existing-note>',
@@ -998,8 +1039,9 @@ const REPLY_WRITER_TASK = [
   'Write the blocks now, as your instructions describe: summary blocks for the topics Dan answers in THE SUBJECT and',
   'words-only blocks for ALL his unrelated comments,',
   '{{existing_rule}}. Begin each block with a line containing exactly {{block_mark}}. Related blocks start with a ###',
-  'heading; words-only blocks start with their marker then a ### heading; the final machine-only block starts with its',
-  'removed-directions marker and has no heading. The example shows both kinds and an empty requested topic; include only',
+  'heading; words-only blocks start with their marker then a ### heading. A requested emoji answer uses the separate',
+  REPLY_FEEDBACK_MARK + ' JSON object before the final removed-directions block; neither machine-only block has a heading.',
+  'The example shows both content kinds and an empty requested topic; include only',
   'the blocks needed for this input. A topic with no words from Dan has no ' + REPLY_DRAFT_MARK + ' line:',
   '{{block_mark}}',
   '### A few words naming the first topic',
@@ -1021,7 +1063,7 @@ const REPLY_WRITER_TASK = [
 
 const REPLY_WRITER_RULES = Object.freeze({
   empty: 'with no instruction from him: one block per topic of the whole subject, and no drafts',
-  given: 'following Dan\'s instruction in the EXISTING NOTE TEXT, assigning every word of his message to source-backed drafts, including words-only blocks for new topics, and listing only removed agent directions separately',
+  given: 'following Dan\'s instruction in the EXISTING NOTE TEXT, assigning every word of his message to source-backed drafts, including words-only blocks for new topics, listing only removed agent directions separately, and supplying any explicitly requested emoji answer through its separate feedback carrier',
 });
 
 // The reply's forms of NOTE_WRITER_KINDS: Dan following up on his own message, and a tool call (one block, its input and output

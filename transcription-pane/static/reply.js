@@ -10,6 +10,7 @@
  *      where it makes clear what he wants to ask about a block, that block also carries a draft of his words after a REPLY_DRAFT_MARK line
  *      (splitDraft), never part of the summary. The writer cites exact source passages; writerBlocks accounts for every source word,
  *      with only explicit agent directions removed. Unassigned words and new topics get kind: 'words' blocks, with no sent summary.
+ *      A separately witnessed, emoji-only agent answer becomes its own checked words block; it is never source attribution.
  *   3. One pill per block, in the draft chips' look: its summary, and the box for his own words, each pill refining on its own. A draft
  *      is simply the pill's text, already clean (refined), for him to edit, Refine or clear.
  * RA&B (Refine, then the blocks) and ✍️ Short / Full from the instruction free the box for his reply while they run: the instruction waits above as a one-line stub with the chain's
@@ -75,16 +76,36 @@
   //   id=opc-pane@replyWriterBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Reply writer's source-backed boundary: drafts cite exact captured source passages; only explicitly quoted agent directions may be removed. Build text from source in source order, never model rewrites. Every unassigned passage becomes a words-only block. Malformed attribution or reasoning cannot erase source; a tool call combines only its summary blocks. This changes no composer or Send owner.,
+  //   comment=The Reply writer's source-backed boundary: drafts cite exact source passages and only explicit agent directions may be removed. Unassigned source survives in order. Bare machine marker lines separate a feedback object from source drafts even without a repeated block delimiter. Feedback must witness an exact source request and supply only emojis; it becomes one checked words block. Existing trailing source emoji and the witnessed request cannot be removed; an existing answer suppresses another. No composer or Send owner changes.,
   // ]
   function writerBlocks(text, source, call = false) {
+    // A generated answer has a distinct carrier, never the source-quotation grammar. Keycaps are emoji; bare digits and prose are not.
+    const emojiLine = value => {
+      if (typeof value !== 'string') return '';
+      const line = value.trim(), symbols = line.replace(/[ \t]/g, '');
+      return /^(?:[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D\u{1F3FB}-\u{1F3FF}])+$/u.test(symbols)
+        && /[\p{Extended_Pictographic}\p{Emoji_Presentation}]|[0-9#*]\uFE0F?\u20E3/u.test(symbols) ? line : '';
+    };
     const quotes = value => {
       try { const list = JSON.parse(value); return Array.isArray(list) && list.every(s => typeof s === 'string' && s.trim()) ? list : []; }
       catch (_) { return value.trim() ? [value.trim()] : []; }  // an exact legacy draft is also a source quotation
     };
-    const raw = writerReasoning(text) ? [] : engine().parseBlocks(text), removed = [], blocks = [];
+    // Both machine markers are unambiguous on a bare line. The sealed writer may omit a repeated NOTE-BLOCK before them.
+    const machineBoundary = new RegExp('(?=^(?:' + REPLY_FEEDBACK_MARK + '|' + REPLY_OMIT_MARK + ')[ \\t]*\\r?$)', 'm');
+    const raw = writerReasoning(text) ? [] : engine().parseBlocks(text).flatMap(part => part.split(machineBoundary).map(p => p.trim()).filter(Boolean)),
+      removed = [], blocks = [];
+    const tail = source.trimEnd().split('\n').at(-1), existingAnswer = emojiLine(tail);
+    let feedback = null;
     for (const part of raw) {
-      if (part.split('\n', 1)[0].trim() === REPLY_OMIT_MARK) {
+      const mark = part.split('\n', 1)[0].trim();
+      if (mark === REPLY_FEEDBACK_MARK) {
+        try {
+          const value = JSON.parse(part.slice(part.indexOf('\n') + 1)), answer = emojiLine(value?.answer);
+          if (!feedback && answer && Object.keys(value).sort().join(',') === 'answer,request' &&
+              typeof value.request === 'string' && value.request.trim() && source.includes(value.request))
+            feedback = { request: value.request, answer };
+        } catch (_) { /* unusable feedback adds no answer, never a default rating */ }
+      } else if (mark === REPLY_OMIT_MARK) {
         try {
           const list = JSON.parse(part.slice(part.indexOf('\n') + 1));
           if (Array.isArray(list) && list.every(s => typeof s === 'string' && s.trim())) removed.push(...list);
@@ -114,8 +135,13 @@
       return found;
     };
     for (const block of blocks) claims.push(...locate(block.passages).map(c => ({ ...c, block })));
-    // A draft wins over a conflicting removal. Each removed quotation must identify actual, still-unassigned source.
-    for (const passage of removed) claims.push(...locate([passage]).map(c => ({ ...c, omit: true })));
+    // A draft wins over removal. Neither an existing trailing emoji nor the witnessed feedback request is a removable direction.
+    const protectedSource = [
+      ...(existingAnswer ? [{ start: source.lastIndexOf(existingAnswer), end: source.trimEnd().length }] : []),
+      ...(feedback ? [{ start: source.indexOf(feedback.request), end: source.indexOf(feedback.request) + feedback.request.length }] : []),
+    ];
+    for (const passage of removed)
+      claims.push(...locate([passage]).filter(c => !overlaps(c.start, c.end, protectedSource)).map(c => ({ ...c, omit: true })));
     claims.sort((a, b) => a.start - b.start);
     const result = [], fallback = { summary: '### Your words', kind: 'words' };
     const append = (block, words) => {
@@ -136,7 +162,9 @@
       const next = result.findIndex(b => blocks.indexOf(b._block) > blocks.indexOf(block));
       result.splice(next < 0 ? result.length : next, 0, { summary: block.summary, draft: '', ...(block.kind === 'words' ? { kind: 'words' } : {}), _block: block });
     }
-    return result.map(({ _block, ...block }) => block);
+    const materialized = result.map(({ _block, ...block }) => block);
+    if (feedback && !existingAnswer) materialized.push({ summary: '### Reply agent feedback', kind: 'words', draft: feedback.answer });
+    return materialized;
   }
   // A chain on this page is working on the reply: RA&B's or the instruction's Refine, a pill's, or Claude writing its blocks.
   const running = r => jobs.has('i:' + r.key) || writers.has(r.key) || r.pills.some(p => jobs.has(p.id));
@@ -621,7 +649,7 @@
   //   id=opc-pane@replyRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The existing per-target Reply Refine for instruction, related and words-only pills. Words-only pills explicitly use message mode with no summary. Optional exact dictated regions carry Scribe doubt; results keep the caret and the same unchanged-text apply or parked alternate even when closed. Costs cancellation and region-triggered structure keep their owners; no second job.,
+  //   comment=The per-target Reply Refine for instruction, related and words-only pills. Its system adds the narrow explicit emoji-answer rule for either Reply agent by role or name; source wording and Manager questions stay. Words-only pills use message mode with no summary. Exact dictated regions carry Scribe doubt; caret, unchanged-text apply or parked alternate, costs, cancellation and structure keep their existing owners.,
   // ]
   async function refine(r, target, mode, region = null, doubted = null) {
     const id = targetId(r, target), running = jobs.get(id);
@@ -642,7 +670,8 @@
       const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.kind === 'words' ? '' : target.summary || '', call: turn.kind === 'call', message: target.kind === 'words' });
       say(r, 'Refining… ' + turn.said);
       const doubt = region ? core.doubtedWords(transcription, doubted) : '';
-      const request = core.buildRequest({ transcription, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries,
+      const parts = E.refineParts();
+      const request = core.buildRequest({ transcription, parts: { ...parts, system: parts.system + '\n\n' + REPLY_EMOJI_GRANT }, history: turn.history, historyBoundaries: turn.historyBoundaries,
         draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '',
         between: [...block.between, ...(doubt ? [{ text: doubt }] : [])] });
       if (view) view.lastRequest = request;  // for checks: exactly what went

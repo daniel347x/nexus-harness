@@ -3059,6 +3059,8 @@ history or draft as its model (its formatting, never its words) and may make onl
 genuinely requires: strongly erring toward pure formatting, never a change of substance. A request that the receiving
 agent format something is not one; every other request stays text to clean, and the directive stays in the cleaned text.
 The final fence, the transcription and chat-history preambles, NOTE MODE and REPLY MODE name the same two exceptions.
+Reply additionally routes an **explicit emoji-answer request to either Reply agent**, by role or name, through its fixed
+Reply rule: cleanup and direct block writing both cover it. The source request stays; Manager questions are not answered.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text.
 
@@ -3823,6 +3825,13 @@ desktop page and `/m`.
     never sent: with source words they survive as words-only text; without source words the writer fails and keeps the instruction.
     His wording remains verbatim, however long or repetitive. Ordinary dictation cleanup belongs to Refine; formatting, section headers and
     lifting directions are allowed, but no summarizing, shortening, paraphrasing, reordering or expansion, even for a tiny stub.
+    **An explicit emoji answer is separate agent feedback, not source attribution.** Either Reply agent may be addressed by role or name.
+    Cleanup puts its answer on a final emoji-only line. A direct Short or Full call can answer without cleanup: the writer supplies a
+    `<<<REPLY-FEEDBACK>>>` JSON object with an exact source `request` and an emoji-only `answer`. `writerBlocks` makes one checked
+    words-only block headed **Reply agent feedback**, containing only that supplied line. Bare machine marker lines work even if the
+    writer omits a repeated block delimiter. No answer is invented when the carrier is absent or malformed, and generated prose is
+    never admitted as a source draft. An existing trailing source emoji is preserved and suppresses another generated answer.
+    The source request stays too. Its semantic routing remains model best effort; the rule never authorizes a prose answer to the Manager's questions.
     `splitDraft` still separates summary from source references at the first bare marker; quoted or backticked mentions are ordinary text.
    The sheet shows each draft quietly under its block, after a ✎.
 3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
@@ -3833,7 +3842,8 @@ desktop page and `/m`.
    he can edit, Refine or clear; it opens at its head with the caret at its end. **A draft counts only once the box has shown it,** because he may
    send from a phone without reading: it stays `unread`, with ✎ on its chip and outside `goes`, until `paint` puts it in the box, and then it ticks like his
    own words. A lone block is shown at once, so Send stays one tap; with several he opens each, one tap each, and **Send · N** counts what he has
-    seen. A checked words-only block is already his exact source, not a newly written reply, so it counts without another pill-opening tap.
+     seen. A checked words-only block counts without another pill-opening tap; it contains his exact source, or the separately named
+     emoji-only agent feedback above. He can untick either like any other block.
     `unread` is stored, so a close or a reload keeps a related draft waiting, and opening it in another tab counts here too. A draft arrives already
    clean (`refined` is its text), so RA&S sends it without a pointless Refine; any edit of his brings Refine back, and after a Refine, Undo returns to the
    draft.
@@ -6489,6 +6499,8 @@ The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-
 words-only persistence, manual Send and RA&B auto-send with synthetic data in `fixtures/reply-brain-dump.cjs`.
 `REPLY_SOURCE_FIXTURE` can name an external evidence fixture with the same fields; real incident text stays outside Git.
 These checks prove the writer boundary with inert responses, not a live model's semantic instruction classification.
+`reply-emoji.test.cjs` covers the separate emoji carrier, role/name prompts, source preservation, selection, persisted pills,
+manual Send and RA&B auto-send, including an existing cleanup answer without a second writer answer.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
 production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
 recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,
