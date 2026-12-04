@@ -5,7 +5,15 @@
                                      the engine check's: its timer, its last look, its last alarm and recovery, and the
                                      background jobs it watches
     oc.sh engine pass                one pass by hand (what the service runs every five seconds)
-    oc.sh engine run [--passes N]    the loop itself: the system unit oc-engine.service runs this
+    oc.sh engine run [--passes N]    the loop itself: the system unit oc-engine.service runs this; it arms the keeper's
+                                     capture (engine.capture) before its first pass
+    oc.sh engine capture [--json]    save what the running keeper is doing now (every thread's stack, its pending asyncio
+                                     tasks, its pass and step) in a folder of its own under the engine's captures/
+                                     folder, and say where, or precisely why it could not; it restarts nothing
+    oc.sh engine restart [--json]    the hung keeper's one remedy (Dan, [ap:16HJLP]): the capture first, then sudo -n
+                                     systemctl restart oc-engine. A capture that fails is said first and never holds the
+                                     restart. Exit 0 captured and restarted · 3 restarted, the capture failed · 2 not
+                                     restarted
     oc.sh engine check [--dry-run | --drill KIND] [--json]
                                      one look from outside the keeper (oc-engine-check.timer runs it every minute): when
                                      the keeper has not been seen passing for five minutes (hung, stopped, restarting,
@@ -72,7 +80,9 @@ UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
          f"{DAILY}.service", f"{DAILY}.timer")                      # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
-         "ActiveEnterTimestamp", "ExecMainStartTimestamp")      # unit_state's one systemctl reading
+         "ActiveEnterTimestamp", "ExecMainStartTimestamp", "MainPID")      # unit_state's one systemctl reading
+RESTART_WAIT = 180.0   # seconds `engine restart` gives systemctl (a hung Python ends at SIGTERM; systemd's stop wait)
+CAPTURE_FIRST = ("hung", "unreadable")   # outages whose remedy restarts a live keeper: `engine restart` captures first
 PATIENCE = 5.0     # seconds the check waits for the store: its own look, and every store read on its send path
 MEMORY = "engine-check.json"          # what the check has told, beside the store and never in it
 TABLE = "table"   # the outage of a keeper that passes but cannot read its delivery table (its heartbeat says so)
@@ -149,12 +159,13 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 #   id=oc-engine@unit_state,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began); a failed reading says so in error. Read by engine status and the engine check (the keeper's unit, and each background job's service and timer).,
+#   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began), main_pid (MainPID, None when there is none: for oc-engine the keeper's Python, since oc.sh execs it, which engine capture verifies); a failed reading says so in error. Read by engine status, the engine check (the keeper's unit, and each background job's service and timer) and engine capture/restart.,
 # ]
 def unit_state(name: str = f"{UNIT}.service", *, user: bool = False) -> dict:
     """systemctl's reading of one unit (``user``: of the user's own manager): installed, enabled, active, sub, frozen,
     restarts (systemd's automatic restarts since the unit's last start), result, since (when it last became active),
-    started (when its current or last run began; both epoch seconds); or error."""
+    started (when its current or last run began; both epoch seconds), main_pid (its main process, None when none: a
+    candidate engine.capture verifies from /proc, never trusted alone); or error."""
     try:
         done = subprocess.run(["systemctl", *(["--user"] if user else []), "show", name, "--timestamp=unix",
                                "--property=" + ",".join(SHOWN)], capture_output=True, text=True, timeout=20,
@@ -169,12 +180,13 @@ def unit_state(name: str = f"{UNIT}.service", *, user: bool = False) -> dict:
     def stamp(key):
         value = seen.get(key, "").lstrip("@")
         return float(value) if value.replace(".", "", 1).isdigit() else None
-    restarts = seen.get("NRestarts", "")
+    restarts, main = seen.get("NRestarts", ""), seen.get("MainPID", "")
     return {"installed": seen.get("LoadState") not in (None, "", "not-found"),
             "enabled": seen.get("UnitFileState") or "?", "active": seen.get("ActiveState") or "?",
             "sub": seen.get("SubState") or "?", "frozen": seen.get("FreezerState") in ("frozen", "freezing"),
             "restarts": int(restarts) if restarts.isdigit() else None, "result": seen.get("Result") or None,
-            "since": stamp("ActiveEnterTimestamp"), "started": stamp("ExecMainStartTimestamp")}
+            "since": stamp("ActiveEnterTimestamp"), "started": stamp("ExecMainStartTimestamp"),
+            "main_pid": int(main) if main.isdigit() and int(main) > 0 else None}
 
 
 def _user_env() -> dict:
@@ -943,7 +955,9 @@ def outage_words(kind: str, facts: dict, since: float, now: float) -> str:
 
 
 def alarm_text(outage: dict, now: float, *, drill: bool = False) -> str:
-    """The alarm: what is wrong and since when, what it means, the commands to look and to put it right."""
+    """The alarm: what is wrong and since when, what it means, the commands to look and to put it right. A keeper
+    whose remedy restarts a live process (CAPTURE_FIRST: hung, or its store held) is given the one command that saves
+    what it is stuck on first ([ap:16HJLP]); the folder is named, never the stacks."""
     kind, facts, since = outage["kind"], outage.get("facts") or {}, outage["since"]
     if kind == TABLE:
         return "\n".join([("DRILL, nothing was sent. " if drill else "")
@@ -972,6 +986,12 @@ def alarm_text(outage: dict, now: float, *, drill: bool = False) -> str:
         fix = f"Thaw it: sudo systemctl thaw {UNIT}"
     elif kind == "stopped" and facts.get("installed") is False:
         fix = f"Install and start it: {LAUNCHER} engine install, then sudo systemctl start {UNIT}"
+    elif kind in CAPTURE_FIRST:
+        from engine.capture import default_folder
+        fix = (f"Capture it, then restart it, in one command: {LAUNCHER} engine restart. It saves what the keeper is "
+               f"stuck on (every thread's stacks, its pending asyncio tasks) under {default_folder()}, says where or "
+               f"why the capture failed, then runs sudo systemctl restart {UNIT}; restarted any other way, that is "
+               "lost.")
     else:
         fix = f"Restart it: sudo systemctl restart {UNIT}"
     return "\n".join([("DRILL, nothing was sent. " if drill else "")
@@ -1394,6 +1414,57 @@ def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) ->
     return {"drill": kind, "text": text, "sent": send(text, dry_run=True, patience=patience)}
 
 
+# ---------------------------------------------------------------------------------------------- capture, then restart
+
+def capture_keeper(why: str, *, patience: float = PATIENCE) -> dict:
+    """One capture of the running keeper (engine.capture.take): its candidates are the heartbeat's pid (the process
+    that wrote the last beat: a hung keeper's own) and systemd's MainPID (when the store cannot be read), each verified
+    from /proc, never trusted alone; both readings are kept in the capture's record. → the capture's receipt."""
+    from engine import capture
+    reading, unit = keeper_reading(patience=patience), unit_state()
+    facts = {"heartbeat": {k: reading.get(k) for k in ("pass", "at", "pid", "error") if reading.get(k) is not None},
+             "unit": {k: unit.get(k) for k in ("active", "sub", "main_pid", "since", "error")
+                      if unit.get(k) is not None}}
+    return capture.take([("heartbeat", reading.get("pid")), ("unit", unit.get("main_pid"))], why=why, facts=facts)
+
+
+# @beacon[
+#   id=oc-engine@restart,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=oc.sh engine restart, the hung keeper's one remedy (Dan, [ap:16HJLP]; the hung and unreadable alarms name it): capture_keeper first (engine.capture.take: stacks and pending asyncio tasks saved under captures/), then sudo -n systemctl restart oc-engine; the restart's outcome is added to the capture's capture.json. A failed capture is said first and never holds the restart (a hung keeper serves no standing role while it waits); run= is the restart's runner, faked in tests.,
+# ]
+def restart(*, run=None, patience: float = PATIENCE) -> dict:
+    """`engine restart` → {capture: its receipt, restart: {ok, command, detail}}. The capture always comes first and
+    is always attempted. A capture that fails (no live keeper, one that never armed, no dump) is said and recorded, and
+    the restart still runs: a hung keeper wakes no standing role while it waits, and a second try would find the same
+    process in the same state. ``run`` is subprocess.run's stand-in (tests: nothing reaches systemd)."""
+    from engine import capture
+    captured = capture_keeper("restart", patience=patience)
+    command = ["sudo", "-n", "systemctl", "restart", f"{UNIT}.service"]
+    try:
+        done = (run or subprocess.run)(command, capture_output=True, text=True, timeout=RESTART_WAIT)
+        restarted = {"ok": done.returncode == 0, "command": " ".join(command),
+                     "detail": " ".join(((done.stderr or "") + " " + (done.stdout or "")).split())[:300] or None}
+    except (OSError, subprocess.SubprocessError) as error:
+        restarted = {"ok": False, "command": " ".join(command), "detail": f"{type(error).__name__}: {error}"[:300]}
+    restarted["at"] = time.time()
+    capture.record(captured, restart=restarted)   # the capture's own record says what followed it
+    return {"capture": captured, "restart": restarted}
+
+
+def restart_words(result: dict) -> str:
+    """`engine capture`'s and `engine restart`'s receipt: the capture's line first (its folder, or precisely why it
+    failed), then the restart's; never a stack."""
+    from engine import capture
+    lines = [capture.summary(result["capture"])]
+    done = result.get("restart")
+    if done is not None:
+        lines.append(f"Restarted {UNIT} ({done['command']})." if done["ok"] else
+                     f"⚠️ {UNIT} NOT restarted: {done['command']}: {done.get('detail') or 'failed'}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------------------------- the daily pass
 
 DAILY_KIND = "engine-daily"   # the seat's kind: memory.seats.start_seat reads its doctrine, agents/memory/‹kind›.md
@@ -1673,7 +1744,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh engine status/pass/run/check/daily/install: status reads the keeper heartbeat and unit, check memory and daily pass; includes healthy watchdog latency, Claude counts and OpenCode CPU lines as well as faults. Pass and run own keeper work; check uses the existing primary alarm path and the real-answer watchdogs. Daily starts its frontier-model pass. Install writes and enables the keeper without starting it and starts the two existing timers. Dry-run and drill send nothing.,
+#   comment=oc.sh engine status/pass/run/capture/restart/check/daily/install: status reads the keeper heartbeat and unit, check memory and daily pass; includes healthy watchdog latency, Claude counts and OpenCode CPU lines as well as faults. Pass and run own keeper work; run arms the keeper's capture (engine.capture.arm, its journal line) before the first pass. Capture saves the running keeper's stacks and pending tasks; restart captures first, then restarts (exit 0 · 3 the capture failed · 2 not restarted). Check uses the existing primary alarm path and the real-answer watchdogs. Daily starts its frontier-model pass. Install writes and enables the keeper without starting it and starts the two existing timers. Dry-run and drill send nothing.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1686,8 +1757,16 @@ def main(argv=None) -> int:
     status_ = verbs.add_parser("status", help="the keeper's last pass, its unit, and the engine check")
     status_.add_argument("--json", action="store_true")
     verbs.add_parser("pass", help="one keeper pass by hand")
-    run = verbs.add_parser("run", help="the keeper's loop (the service)")
+    run = verbs.add_parser("run", help="the keeper's loop (the service); it arms its capture first")
     run.add_argument("--passes", type=int, help="stop after this many passes")
+    capture_ = verbs.add_parser("capture", help="save what the running keeper is doing now (every thread's stack, its "
+                                                "pending asyncio tasks) under the engine's captures folder; restart "
+                                                "nothing")
+    capture_.add_argument("--json", action="store_true")
+    restart_ = verbs.add_parser("restart", help="a hung keeper's remedy: the capture first, then sudo -n systemctl "
+                                                "restart oc-engine; a failed capture is said and never holds the "
+                                                "restart")
+    restart_.add_argument("--json", action="store_true")
     check_ = verbs.add_parser("check", help="one look from outside the keeper: tell the primary, once, when it stops "
                                             "passing, cannot read its table, has not reached Workflowy for 15 "
                                             "minutes or a step of it keeps raising, or a background job keeps "
@@ -1773,13 +1852,25 @@ def main(argv=None) -> int:
             return 0 if result["sent"]["outcome"] == "dry run" else 1
         return 1 if result.get("owed") else 0
 
+    if args.verb in ("capture", "restart"):
+        from engine.capture import CAPTURED, PARTIAL
+        result = restart() if args.verb == "restart" else {"capture": capture_keeper("by hand")}
+        print(json.dumps(result, ensure_ascii=False, indent=1, default=str) if args.json else restart_words(result))
+        captured = result["capture"]["outcome"] in (CAPTURED, PARTIAL)
+        if args.verb == "capture":
+            return 0 if captured else 1
+        return 2 if not result["restart"]["ok"] else 0 if captured else 3
+
     if args.verb == "status":
         return status(args.json)
     from engine.keeper import Keeper, line
     from engine.store import Store
     store = Store.open()
     if args.verb == "run":
-        Keeper(store).run(passes=args.passes, out=lambda text: print(text, flush=True))
+        from engine import capture
+        keeper = Keeper(store)
+        print(capture.arm_words(capture.arm(context=keeper.capture_context)), flush=True)   # before its first pass
+        keeper.run(passes=args.passes, out=lambda text: print(text, flush=True))
         return 0
     report = Keeper(store).run_pass()
     print(line(report))

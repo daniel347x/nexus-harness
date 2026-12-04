@@ -52,7 +52,7 @@ import json
 import os
 import time
 
-from workflowy_invocation import PassDeadline, pass_deadline
+from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
 from .meta import Meta
 from .seats import Seats, health, policy
@@ -100,7 +100,7 @@ def _ready() -> str | None:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends, its first beat saying the last pass's errors again (a step that raised, Workflowy unreachable; carried across a restart too) until it ends and says its own, so the engine check never reads them cleared mid-pass; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. One PassDeadline bounds each Workflowy call by WORKFLOWY_DEADLINE and all Workflowy waiting by WORKFLOWY_TOTAL: a miss or spent total trips the same path; the pass runs on without Workflowy and names the cause on its workflowy: unreachable line, on its end beat and on the next passes' first beats until one ends without a miss (the engine check's fifteen-minute outage rule is unchanged); the next pass tries again.,
+#   comment=The engine's one loop (spec D0GOY0 §5): run_pass(now) first asks for the delivery table this process loaded once (an unreadable one is the pass's error under health.TABLE, on both heartbeats, until a restart reads a good one), settles pending intents (Door.settle: released only when the session is proved gone), runs Meta's step first (the one look at the three feeds, spec VXED27 §6), then the Switchboard's step (spec VXED27 §15: journal events matched against watches, conductor_gone and commitments, the Manager on duty's watches, the hang check, the mirror; its starts left by a crash settled in step 1 by their socket's sessions; the digest installed as the Door's message hook, R1), then Seats' step (recovery once a minute after the boot readiness, every duty on the holder now, the coverage notice), hourly housekeeping, and writes the heartbeat (engine_heartbeat) as the pass starts and ends, its first beat saying the last pass's errors again (a step that raised, Workflowy unreachable; carried across a restart too) until it ends and says its own, so the engine check never reads them cleared mid-pass; run() loops passes every 5 s. Each step is idempotent and caught on its own; nothing decided from an unreadable source. One PassDeadline bounds each Workflowy call by WORKFLOWY_DEADLINE and all Workflowy waiting by WORKFLOWY_TOTAL: a miss or spent total trips the same path; the pass runs on without Workflowy and names the cause on its workflowy: unreachable line, on its end beat and on the next passes' first beats until one ends without a miss (the engine check's fifteen-minute outage rule is unchanged); the next pass tries again. capture_context() gives a capture of a hung keeper (engine.capture, [ap:16HJLP]) its pass, the step it is in and that pass's Workflowy deadline, read without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -131,6 +131,7 @@ class Keeper:
         self.carried = {name: said for name, said in (beat["errors"] if beat else {}).items() if name != health.TABLE}
         self.ready, self.waiting = False, None
         self.next_ready = self.next_recovery = self.next_housekeeping = 0.0
+        self.pass_started_at, self.step_now = None, None   # what a capture of this keeper reads (capture_context)
 
     # ------------------------------------------------------------------ the interface
 
@@ -146,6 +147,7 @@ class Keeper:
         now = self.clock() if now is None else now
         start = time.monotonic()
         self.number += 1
+        self.pass_started_at = now
         report: dict = {"pass": self.number, "started_at": now, "steps": {}, "errors": {}}
         self._step(report, health.TABLE, self._table)   # before the first beat: both beats of every pass say it
         self._beat(now, None, {**report, "errors": {**self.carried, **report["errors"]}})   # the last pass's said again
@@ -186,6 +188,22 @@ class Keeper:
             if out is not None and (any(report["steps"].values()) or report["errors"]):
                 out(line(report))
             sleep(max(0.0, PASS_SECONDS - (time.monotonic() - began)))
+
+    def capture_context(self) -> dict:
+        """What a capture of this keeper reads of it (``engine.capture``'s Python view, run by a signal on the main
+        thread, perhaps mid-pass): the pass, when it began, the step it is in (None between steps), and that pass's
+        Workflowy deadline as it stands (None between passes): its bounds, the waiting spent, the calls waiting now and
+        its first miss. Plain attributes only, never a method that takes the deadline's lock: the pass a capture
+        interrupts may hold it."""
+        deadline = current_pass_deadline()
+        reach = None
+        if deadline is not None:
+            since, waiting = deadline._since, deadline._waiting
+            spent = deadline._spent + (deadline.clock() - since if waiting and since is not None else 0.0)
+            reach = {"per_call": deadline.seconds, "total": deadline.total, "spent": round(spent, 3),
+                     "waiting_calls": waiting, "first_miss": deadline.first, "misses": deadline.misses}
+        return {"pass": self.number, "pass_started_at": self.pass_started_at, "step": self.step_now,
+                "workflowy": reach}
 
     def heartbeat(self) -> dict | None:
         rows = self.store.read("SELECT * FROM engine_heartbeat WHERE id=1")
@@ -253,11 +271,14 @@ class Keeper:
     # ------------------------------------------------------------------ hidden
 
     def _step(self, report: dict, name: str, work) -> None:
+        self.step_now = name   # a capture taken while this step runs names it
         try:
             said = work()
         except Exception as error:  # noqa: BLE001 — a step that fails is reported and runs again next pass
             report["errors"].setdefault(name, []).append(f"{type(error).__name__}: {' '.join(str(error).split())[:300]}")
             return
+        finally:
+            self.step_now = None
         if isinstance(said, dict):   # Seats' own report: what it did and its parts' errors
             report["errors"].setdefault(name, []).extend(said.get("errors") or [])
             if not report["errors"][name]:
