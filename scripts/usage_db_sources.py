@@ -135,6 +135,7 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
         ("pre-pass / base", r"pre[ -]pass|\bbase\b"),
         ("adjudicator / verdict", r"adjudicat|\bverdict\b"),
         ("Navigator", r"\bnavigator\b"),
+        ("wall-clock optimizer", r"\bwall-?clock optimizer\b"),
         ("test analyst", r"\btest analyst\b"),
         ("planner", r"\bplanner\b"),
         ("findings auditor", r"\bauditor\b|\bfindings\b"),

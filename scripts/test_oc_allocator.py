@@ -985,3 +985,4 @@ def test_peak_text_comes_from_the_one_clock_table():
 def test_a_conductor_fork_is_counted_as_conductor_demand():
     # The ledger files a Conductor's fork of itself as "Conductor fork" (usage_db_sources.role): the same seat kind.
     assert al.SEAT_KINDS["Conductor fork"] == al.SEAT_KINDS["Conductor"] == "conductor"
+    assert al.SEAT_KINDS["wall-clock optimizer"] == al.SEAT_KINDS["test analyst"] == "test_analyst"

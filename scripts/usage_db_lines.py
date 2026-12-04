@@ -83,7 +83,8 @@ SEAT_KINDS = {
     "adjudicator / verdict": "audit", "piece checker": "audit", "focused auditor": "remediation",
     "spec author": "spec", "series author": "spec", "strictness pass": "spec", "readiness reader": "spec",
     "consolidator": "consolidation", "consolidation auditor": "consolidation", "prompt author": "authoring",
-    "pre-pass / base": "authoring", "pre-pass fork": "authoring", "test analyst": "sidecar", "navigator": "sidecar",
+    "pre-pass / base": "authoring", "pre-pass fork": "authoring", "test analyst": "sidecar",
+    "wall-clock optimizer": "sidecar", "fleet optimizer": "sidecar", "navigator": "sidecar",
     "planner": "sidecar", "RECON": "sidecar", "prose worker": "prose", "helper": "helper", "Manager": "manager",
     "fork / forklift": "manager", "allocator": "manager", "inbox agent": "manager",
 }

@@ -295,3 +295,18 @@ def test_stamped_quick_worker_gets_implementer_phases_in_the_ledger(tmp_path, mo
         ]
         assert ledger.execute("SELECT seat_role FROM sessions").fetchone()[0] == "quick worker"
         assert stamp_phases(ledger, opencode_db=source, host_db=tmp_path / "no-host")["calls_updated"] == 0
+
+
+def test_wall_clock_optimizer_reaches_the_ledger_and_its_row():
+    """The wall-clock optimizer's socket writes session_role: WALLCLOCK_OPTIMIZER; its seat reads as its own ledger
+    role (a sidecar, the test analyst's successor), and that role reads as its stamp row ANALYST.wallclock."""
+    import oc_seat
+    import oc_stamp
+    import usage_db_lines
+    slot = oc_seat.title_role("⚡ QUICK · WALL-CLOCK OPTIMIZER · since 05:00 UTC · quick-opus55-xhigh",
+                              "session_role: WALLCLOCK_OPTIMIZER\n")
+    assert slot == "WALLCLOCK OPTIMIZER"
+    title = f"[ap:PROG]-001 ▸ ⚡ quick worker · [ap:SOCKET] · {slot} · since 05:00 UTC · quick-opus55-xhigh"
+    assert role({"title": title, "metadata": {"quick": True}})[0] == "wall-clock optimizer"
+    assert {oc_stamp.role_row(w) for w in ("wall-clock optimizer", slot, "WALLCLOCK_OPTIMIZER")} == {"ANALYST.wallclock"}
+    assert usage_db_lines.SEAT_KINDS["wall-clock optimizer"] == "sidecar"

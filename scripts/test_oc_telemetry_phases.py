@@ -558,3 +558,30 @@ def test_test_split_is_additive_without_changing_existing_gpt_phase_totals():
         assert measured[key] == baseline[key]
     assert measured["tool_execution"]["tests"] == measured["ms"]["execution"]
     assert measured["tool_execution"]["other"] == 0
+
+
+def test_test_side_of_reads_the_paths_a_step_worked_on():
+    """The wall-clock optimizer's proxy: test/fixture/receipt paths or a runner are test-side; product source is
+    product; both are mixed; a steer's prose and the harness launchers work on no file."""
+    side = T.test_side_of
+    assert side([{"tool": "edit", "path": "/r/transcription-pane/tests/phone-pills.html"}]) == "test"
+    assert side([{"tool": "read", "path": "/r/scripts/test_oc_seat.py"}]) == "test"
+    assert side([{"tool": "read", "path": "/r/src/app.test.ts"}]) == "test"
+    assert side([{"tool": "edit", "path": "/r/transcription-pane/static/m.js"}]) == "product"
+    assert side([{"tool": "read", "path": "/r/static/m.js"}, {"tool": "edit", "path": "/r/tests/fixtures/x.json"}]) == "mixed"
+    assert side([{"tool": "bash", "cmd": "bash scripts/run_tests.sh scripts/test_a.py", "test_work": "pure"}]) == "test"
+    assert side([{"tool": "bash", "cmd": "sed -n 1,9p static/composer.js tests/composer-phone.js"}]) == "mixed"
+    steer = "bash /r/scripts/oc.sh steer '[ap:AAAAAA]' --file - <<'EOF'\nchange static/m.js please\nEOF"
+    assert side([{"tool": "bash", "cmd": steer}]) is None
+    ask = "bash /r/scripts/oc.sh ask '[ap:AAAAAA]' <<'EOF'\nmay I retire the fixture in static/m.js?\nEOF"
+    assert side([{"tool": "bash", "cmd": ask}]) == "test"
+    assert side([{"tool": "wf.anchor", "verb": "point.capture", "cname": "🧪 Phone pills · All 34 checks"}]) == "test"
+    assert side([{"tool": "read", "path": "/tmp/scratch/notes.py"}, {"tool": "wf.node", "verb": "read"}]) is None
+
+
+def test_the_widened_runners_are_test_work():
+    for cmd in ("bash scripts/run_tests.sh scripts/test_a.py", "python3 transcription-pane/tests/run_browser_checks.py --suite x",
+                "npx playwright test", "go test ./...", "cargo test", "cd /r && bash scripts/run_tests.sh scripts/test_b.py"):
+        assert T.test_work_kind(cmd) == "pure", cmd
+    assert T.test_work_kind("bash scripts/run_tests.sh scripts/test_a.py && git commit -m x") == "mixed"
+    assert T.test_work_kind("bash scripts/build.sh") == ""
