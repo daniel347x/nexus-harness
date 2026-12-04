@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-  //   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes choices under the latest press. Final user Desk messages use the shared compact ruling links without changing source Copy or Manager input. Chat status discloses clipping; Send keeps its transport witness and checked release. Running is a lazy view of the shared desktop strip with a separate inventory frame and changes no Manager or draft. Session-start words and their alternate persist through C8 until an accepted launch holds their exact opening.,
+  //   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling remain late and fixtures isolated. One conversation-selection owner routes choices under the latest press while reading, paging, First, Latest, Show and renewal run through one shared conversation model per chat and the shell keeps the phone's geometry adapters. Final user Desk messages use the shared compact ruling links without changing source Copy or Manager input. Chat status discloses clipping; Send keeps its transport witness and checked release. Running is a lazy view of the shared desktop strip with a separate inventory frame and changes no Manager or draft. Session-start words and their alternate persist through C8 until an accepted launch holds their exact opening.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -1321,7 +1321,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneResync,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): the shared model renews the same chat in place from its held run's low edge upward through the reader's exact binding route, keeping every loaded row, the same chat and Dan's reading place (or the end while Following); no fresh chat and no clear-before-read. Recorded in ⋯ → Strip diagnostics.,
+  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): the shared model renews the same chat in place from its held run's low edge upward with its binding re-acquired through the transitional renewBinding (the Manager inventory for a Claude Manager, the same id for OpenCode) until U42's exact route, keeping every loaded row, the same chat and Dan's reading place (or the end while Following); no fresh chat and no clear-before-read. Recorded in ⋯ → Strip diagnostics.,
   // ]
   function resync(reason) {
     stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept:!!state.chat?.rows?.size});
