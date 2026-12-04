@@ -427,6 +427,24 @@
     const MOCK = `(function(){
       const BOOT = "__BOOT__", STORE = "__STORE__";
       const fx = parent.fx, errors = fx.errors(BOOT);
+      // phone-keyboard-reading.html's Chrome-coordinate visualViewport model:
+      // layout height stays fixed while the on-screen keyboard contracts the
+      // measured viewport. No shell state or focus is written by this model.
+      let keyboard = 0;
+      const vv = new EventTarget();
+      vv.offsetTop = 0; vv.offsetLeft = 0; vv.width = innerWidth; vv.height = innerHeight; vv.scale = 1;
+      Object.defineProperty(vv, 'pageTop', {get: () => (document.scrollingElement?.scrollTop || 0) + vv.offsetTop});
+      window.__vv = (height, top = 0) => {
+        const was = window.scrollY; keyboard = height; vv.width = innerWidth; vv.height = height || innerHeight;
+        const moved = vv.offsetTop !== top; vv.offsetTop = top;
+        vv.dispatchEvent(new Event('resize')); if (moved) vv.dispatchEvent(new Event('scroll'));
+        if (window.scrollY !== was) dispatchEvent(new Event('scroll'));
+      };
+      Object.defineProperty(window, 'visualViewport', {configurable: true, value: vv});
+      addEventListener('resize', () => window.__vv(keyboard, vv.offsetTop));
+      document.addEventListener('focusout', event => {
+        if (event.target.id === 'm-draft') window.__vv(0);
+      });
       addEventListener('error', function(event){ errors.push(String(event.message || (event.target && event.target.src) || 'resource error')); });
       addEventListener('unhandledrejection', function(event){ errors.push('rejection: ' + String(event.reason && (event.reason.stack || event.reason.message) || event.reason)); });
       const store = fx.store(STORE);
@@ -571,7 +589,7 @@
       await frames(api); await frames(api);
     };
     const type = async (api, text) => {
-      const box = api.el('draft'); box.focus(); box.value = text;
+      const box = api.el('draft'); box.focus(); api.w.__vv(411); box.value = text;
       box.dispatchEvent(new api.w.Event('input', {bubbles: true}));
       await frames(api);
       const id = api.c.state().shown.main;
