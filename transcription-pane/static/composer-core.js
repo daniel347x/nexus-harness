@@ -195,7 +195,7 @@
     s.stack = s.stack.filter(x => x !== box);
     for (const id of [...s.order[box]]) {
       const p = s.pills[id];
-      if (p.phase === 'writing' && !p.text.trim() && !p.work.length) {
+      if (p.phase === 'writing' && !p.text.trim() && !p.work.length && !p.meta?.summary) {
         s.order[box] = s.order[box].filter(x => x !== id); delete s.pills[id];
       }
     }
@@ -272,7 +272,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Desktop admission keeps Sends Waiting without an id until an earlier legacy main Send settles. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Closing preserves unchosen summary blocks even before Dan adds words. Desktop admission keeps Sends Waiting without an id until an earlier legacy main Send settles. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
   // ]
   function reduce(state, e, { sendId, sendBlocked = false } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;

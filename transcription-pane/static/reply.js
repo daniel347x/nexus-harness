@@ -385,6 +385,7 @@
     view.box.placeholder = isInstruction ? 'What are you replying to? Leave it blank for one block per topic.' : 'Your words for this block, or another topic.';
     const choice = choiceOf(r); view.destination.hidden = !choice.verdict && !choice.toCurrent;
     view.destinationSwitch.textContent = 'Target older Manager: ' + (choice.toCurrent ? 'off' : 'on');
+    view.destinationSwitch.setAttribute('aria-checked', String(!choice.toCurrent));
     view.destinationName.textContent = choice.target ? 'Send to ' + choice.target.name : 'The current Manager is not listed.';
     view.layer.dataset.pending = String(r.pills.some(p => p.phase === 'waiting' || p.phase === 'sending'));
   }
@@ -417,7 +418,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance and the older/current Manager choice. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed whole or After break control. Closing cuts and preserves work. No old Reply import or independent words owner.,
+   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance and the older/current Manager warning and accessible choice; a live reopen replaces only the earlier archived status. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed whole or After break control. Closing cuts and preserves work. No old Reply import or independent words owner.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -425,6 +426,8 @@
     const c = composer(), key = star.key, box = boxOf(key), old = state().boxes[box]?.meta;
     c.openBox(box, 'reply', null, 'Reply', old || { key, ref: star.ref || null,
       turn: { who, speaker, time, title, session: key.slice(5, key.lastIndexOf('@')), excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT), ...(tool ? { tool } : {}), ...(archived ? { archived: true } : {}) } });
+    if (old && (archived !== undefined || text) && !!old.turn.archived !== !!archived)
+      c.boxMeta(box, {turn: {...old.turn, archived: !!archived}});
     if (text) texts.set(key, text);
     const r = descriptor(key); register(r);
     if (!subscribed) { subscribed = true; c.subscribe(() => { paint(); for (const fn of listeners) fn(); }); }
@@ -436,7 +439,8 @@
     help.setAttribute('aria-label','What each button does here');
     top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r)), help, remove, shut);
     const destination = el('div', 'opc-reply-destination'), destinationSwitch = button('', 'opc-reply-destination-switch'), destinationName = el('strong', 'opc-reply-destination-name');
-    destinationSwitch.setAttribute('role', 'switch'); destinationSwitch.setAttribute('aria-label', 'Target older Manager'); destination.append(destinationSwitch, destinationName);
+    destinationSwitch.setAttribute('role', 'switch'); destinationSwitch.setAttribute('aria-label', 'Target older Manager');
+    destination.append(el('div', 'opc-reply-destination-text', 'This is an older Manager session. Do you still want to target it?'), destinationSwitch, destinationName);
     const boxElement = el('textarea', 'opc-note-text'); boxElement.spellcheck = true; boxElement.setAttribute('autocapitalize', 'sentences'); boxElement.setAttribute('aria-label', 'Your words');
     const message = engine().messageView({ key, ref: r.ref, text: texts.get(key), excerpt: r.turn.excerpt, box: boxElement, sheet: config.sheet, onText: text => texts.set(key, text) });
     const strip = el('div', 'dr-row opc-reply-pills'), card = el('div', 'opc-reply-card'), cardHead = el('div','opc-reply-card-head'), summary = el('div', 'opc-reply-summary opc-note-md');

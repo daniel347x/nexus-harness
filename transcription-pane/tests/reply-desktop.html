@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Reply on the desktop: the actual index.html markup, the actual app.js wire, the actual drafts store, reply view and journalled Send, with inert IO</title>
+<!doctype html><meta charset="utf-8"><title>Reply on the desktop: the actual index.html markup, the actual app.js wire, the actual drafts store, reply view and retained-id Send, with inert IO</title>
 <style>body{margin:0}iframe{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
 <pre id="results">running…</pre>
 <script src="startup-focus-browser.js"></script>
@@ -10,7 +10,7 @@
   const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text(),safe=t=>t.replace(/<\/script/gi,'<\\/script');
   const M='<<<NOTE-BLOCK>>>',KEY='item:opencode:ses_desktop001@msg_1';
   const mock=`
-    window.probe={posts:[],writes:[],models:[],contexts:[],errors:[],managers:[],writer:'${M}\\nFirst summary.\\n${M}\\nSecond summary.',busy:false};
+    window.probe={posts:[],admissions:[],writes:[],models:[],contexts:[],errors:[],managers:[],writer:'${M}\\nFirst summary.\\n${M}\\nSecond summary.',busy:false};
     addEventListener('error',e=>probe.errors.push(e.message));addEventListener('unhandledrejection',e=>probe.errors.push(String(e.reason?.stack||e.reason)));
     Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}},configurable:true});
     localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');localStorage.setItem('pane_backend_v1','claude');
@@ -26,19 +26,26 @@
       }
       if(url==='/api/note-writer'){
         probe.writes.push(body);
-        if(probe.holdWriter)return new Promise((resolve,reject)=>{probe.finishWriter=text=>resolve(j({schemaVersion:1,text}));init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
+        if(probe.holdWriter)return new Promise((resolve,reject)=>{probe.finishWriter=text=>resolve(j({schemaVersion:1,text}));probe.writerAdmitted?.();init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
         return j({schemaVersion:1,text:probe.writer});
       }
       if(url.startsWith('https://openrouter.ai/'))return new Promise(resolve=>probe.models.push({body,resolve:(t,usage)=>resolve(j({choices:[{finish_reason:'stop',message:{content:t}}],...(usage?{usage}:{})}))}));
       const ref=new URL(url,document.baseURI).searchParams.get('targetRef')||body?.targetRef;
       const t=probe.managers.find(t=>t.targetRef===ref)||window.desktopTarget;
       const env=x=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...x});
+      const admission=()=>{try{const raw=localStorage.getItem('pane_composer_v1');return {snapshot:raw?JSON.parse(raw).snapshot:null,live:JSON.parse(JSON.stringify(opcComposer.get().state()))};}catch(_){return null;}};
       if(url.startsWith('/api/claude/target?')){
         const targetInfo={...t,status:'authority',leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,generation:t.generation+(probe.drift||0)};
         return j(env({status:'authority',sessionRef:t.sessionRef,scopeRef:t.scopeRef,targetInfo}));
       }
       if(url.startsWith('/api/claude/state'))return j(env({source:'host',role:'Manager',lifecycle:'live',capabilities:t.capabilities,liveState:{native_session_state:probe.busy?'running':'idle',primary_turn_open:probe.busy,owner:'live',pending_message_uuids:[]}}));
-      if(url==='/api/claude/send'){probe.posts.push(body);return j(env({receipt:{execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:!probe.busy,queued:probe.busy,started:false,completed:false,status:probe.busy?'queued':'accepted'}}));}
+      if(url==='/api/claude/send'){
+        probe.posts.push(body);probe.admissions.push(admission());
+        const receipt=env({receipt:{execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:!probe.busy,queued:probe.busy,started:false,completed:false,status:probe.busy?'queued':'accepted'}});
+        const held=probe.holdMain&&probe.holdMain.original===body.original?probe.holdMain:null;
+        if(held)return new Promise((resolve,reject)=>{probe.finishMain=()=>resolve(j(receipt));held.admitted();init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
+        return j(receipt);
+      }
       throw new Error('No live IO: '+url);
     };
     window.openTurn=()=>opcReply.open({star:{key:'${KEY}',ref:'inert'},who:'assistant',speaker:'Manager A',title:'Manager A',text:'First and second topics.'});
@@ -54,12 +61,15 @@
     document.getElementById('pane')?.remove();
     const frame=document.createElement('iframe');frame.id='pane';frame.title='Actual editor page, inert transport';document.body.append(frame);
     frame.srcdoc=html.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`).replace('</body>',()=>[mock,...libs,app].map(code=>'<script>'+safe(code)+'<\/script>').join('')+'</body>');
+    const surface=()=>{const w=frame.contentWindow,d=w.document,main=d.getElementById('transcript');
+      return {w,d,main,probe:w.probe,shortAddition:w.eval('NOTE_WRITER_SHORT_ADDITION'),$:s=>d.querySelector('.opc-reply '+s),$$:s=>[...d.querySelectorAll('.opc-reply '+s)],
+        draft(text){main.value=text;main.dispatchEvent(new w.Event('input',{bubbles:true}));},
+        key(init){(d.activeElement||d.body).dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,...init}));},
+        async settle(){for(let i=0;i<200&&w.page?.state.sending;i++)await sleep(5);await w.opcComposer.get().settled();await sleep(10);}};};
     await new Promise(r=>frame.onload=r);
-    const w=frame.contentWindow,d=w.document,main=d.getElementById('transcript');
-    return {w,d,main,probe:w.probe,shortAddition:w.eval('NOTE_WRITER_SHORT_ADDITION'),$:s=>d.querySelector('.opc-reply '+s),$$:s=>[...d.querySelectorAll('.opc-reply '+s)],
-      draft(text){main.value=text;main.dispatchEvent(new w.Event('input',{bubbles:true}));},
-      key(init){(d.activeElement||d.body).dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,...init}));},
-      async settle(){for(let i=0;i<200&&w.page?.state.sending;i++)await sleep(5);await sleep(10);}};
+    const api=surface();
+    api.reload=async()=>{const loaded=new Promise(r=>frame.onload=r);frame.contentWindow.location.reload();await loaded;return surface();};
+    return api;
   }
   // ✍️ Short, both blocks ticked, OK: the view on its first pill.
   async function pills(e){e.w.openTurn();e.$('.opc-note-save').click();await sleep(20);for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);}
@@ -84,24 +94,29 @@
   }
   try {
     checks.push(...await runStartupFocusChecks('reply'));
-    // ---- the ordinary path: staged, journalled, one POST; the main draft and caret never move
+    // ---- the ordinary path: one retained-id core POST; the main draft and caret never move
     let e=await editor();
     check('wire finishes on the actual markup and the view opens over the page',!!e.w.page&&e.w.openTurn()&&!!e.d.querySelector('.opc-reply'));
     e.w.opcReply.close();
     e.draft('MAIN DRAFT MUST STAY');e.main.focus();e.main.setSelectionRange(5,10);e.probe.busy=true;
-    await pills(e);e.w.typeReply('Reply words.');e.$('.opc-note-save').click();await e.settle();
+    await pills(e);const blankBlock=e.w.opcReply.reply(KEY).pills[1].id;e.w.typeReply('Reply words.');e.$('.opc-note-save').click();await e.settle();
     let post=e.probe.posts[0];
-    check('a reply to a busy Manager: one journalled POST, a steer, the reply\'s whole message',e.probe.posts.length===1&&post.steer===true&&post.submitted.includes('**User says:**\n\nReply words.')&&post.submitted.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.**')&&!!e.w.localStorage.getItem('pane_claude_send_v1'));
+    const admittedAtSend=e.probe.admissions[0]?.snapshot?.pills.find(p=>p.sendId===post.messageUuid),liveAtSend=e.probe.admissions[0]?.live?.pills?.[admittedAtSend?.id];
+    check('a reply to a busy Manager: one retained-id POST, a steer, the reply\'s whole message',e.probe.posts.length===1&&post.steer===true&&post.submitted.includes('**User says:**\n\nReply words.')&&post.submitted.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.**')&&
+      !!admittedAtSend&&admittedAtSend.phase==='sending'&&admittedAtSend.box==='reply:'+KEY&&admittedAtSend.text===post.original&&liveAtSend?.phase==='sending'&&liveAtSend.text===post.original&&!e.w.opcComposer.get().state().pills[admittedAtSend.id]);
     check('the main draft, its selection and its active chip stay as they were',e.main.value==='MAIN DRAFT MUST STAY'&&e.main.selectionStart===5&&e.main.selectionEnd===10&&e.w.page.drafts().active().text==='MAIN DRAFT MUST STAY');
-    check('the sent pill vanished, the other stays, the view with it, and nothing went wrong',e.$$('.opc-reply-pill').length===1&&e.probe.errors.length===0);
-    // ---- a draft of his words on the real page: one journalled POST with the draft under the quote, and only what he has seen
+    check('the sent pill vanished, the other block stays recoverable after the view closes, and nothing went wrong',e.w.opcReply.reply(KEY)?.pills.length===1&&
+      e.w.opcComposer.get().state().pills[blankBlock]?.text===''&&e.w.opcComposer.get().state().pills[blankBlock]?.meta.summary==='Second summary.'&&!e.w.opcReply.isOpen()&&e.probe.errors.length===0);
+    // ---- a draft of his words on the real page: one retained-id POST with the draft under the quote, and only what he has seen
     e=await editor();e.draft('MAIN DRAFT STAYS');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['First drafted words.'])}\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['Second drafted words.'])}`;
     e.w.openTurn();e.w.typeReply('First drafted words. Second drafted words.');e.$('.opc-note-save').click();await sleep(20);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
-    check('two drafted pills: Send counts the one in the box, the other waits under ✎',e.$('.opc-note-save').textContent==='Send · 1'&&e.$$('.opc-reply-pill')[1].querySelector('.dr-mark').textContent==='✎');
+    const drafted=e.w.opcReply.reply(KEY).pills,unreadChip=e.$('.opc-reply-pills [data-id="'+drafted[1]?.id+'"]');
+    check('two drafted pills: Send counts the one in the box, the other waits unread on its named core pill',e.$('.opc-note-save').textContent==='Send · 1'&&drafted.length===2&&drafted[1].meta?.unread===true&&drafted[1].text==='Second drafted words.'&&!!unreadChip&&unreadChip.getAttribute('aria-pressed')==='false');
     e.key({key:'F4'});await e.settle();
     post=e.probe.posts[0];
-    check('F4 sends the draft he has seen, journalled, and the unread one stays',e.probe.posts.length===1&&post.submitted.includes('> ### First\n> First summary.\n\n**User says:**\n\nFirst drafted words.')&&!post.submitted.includes('Second')&&!post.submitted.includes('REPLY-DRAFT')&&e.$$('.opc-reply-pill').length===1&&e.main.value==='MAIN DRAFT STAYS');
+    check('F4 sends the draft he has seen, and the unread one stays',e.probe.posts.length===1&&post.submitted.includes('> ### First\n> First summary.\n\n**User says:**\n\nFirst drafted words.')&&!post.submitted.includes('Second')&&!post.submitted.includes('REPLY-DRAFT')&&e.w.opcReply.reply(KEY).pills.length===1&&e.main.value==='MAIN DRAFT STAYS');
+    e.w.openTurn();
     check('the next draft is in the box now',e.w.opcReply.text()==='Second drafted words.'&&e.$('.opc-note-save').textContent==='Send · 1'&&e.probe.errors.length===0);
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
@@ -110,13 +125,13 @@
     e.key({key:'F4'});await e.settle();
     check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
-    e.w.typeReply('First pill.');e.$$('.opc-reply-pill')[1].click();await sleep(5);e.w.typeReply('Second pill.');e.$('.opc-reply-tick input').click();e.$('.opc-reply-tick input').click();
+    e.w.typeReply('First pill.');const secondId=e.w.opcReply.reply(KEY).pills[1].id;e.$('.opc-reply-pills [data-id="'+secondId+'"]').click();await sleep(5);e.w.typeReply('Second pill.');e.$('.opc-reply-tick input').click();e.$('.opc-reply-tick input').click();
     e.key({key:'F11',shiftKey:true});await e.settle();
     check('Shift+F11 on a pill is its Send: the reply goes, the hidden draft stays',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('First pill.')&&e.probe.posts[0].submitted.includes('Second pill.')&&!e.probe.posts[0].submitted.includes('UNSENT')&&e.main.value==='UNSENT MAIN DRAFT');
     e=await editor();e.draft('UNSENT MAIN DRAFT');await pills(e);e.w.typeReply('By the long chord.');
     e.key({key:'Enter',ctrlKey:true,altKey:true,shiftKey:true});await e.settle();
     check('Ctrl+Alt+Shift+Enter is its Send too, once',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('By the long chord.'));
-    e.w.typeReply('Now Refine.');const asks=e.probe.models.length;
+    e.w.openTurn();e.w.typeReply('Now Refine.');const asks=e.probe.models.length;
     e.key({key:'r',altKey:true});await sleep(60);
     check('Alt+R is the view\'s Refine, on what it shows',e.probe.models.length===asks+1&&JSON.stringify(e.probe.models[asks].body).includes('Now Refine.')&&!JSON.stringify(e.probe.models[asks].body).includes('UNSENT MAIN DRAFT'));
     e.probe.models[asks].resolve('Refined words.');await sleep(20);
@@ -137,51 +152,89 @@
       e.$('.opc-note-picker-cancel').click();const n=e.probe.writes.length;e.key(init);await sleep(20);
       check('after Full RA&B, '+JSON.stringify(init)+' still starts Short and never sends the hidden draft',e.probe.writes.length===n+1&&e.probe.writes.at(-1).system.endsWith(e.shortAddition)&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
     }
-    // ---- RA&B's holding box on the actual page: every shortcut waits, nothing reaches the hidden draft, and the words go to the block.
+    // ---- RA&B's hold on the actual page: the source instruction waits on its Refine, the meanwhile words are their own pill; the frozen source and those words survive close/reopen, and one block lands beside them.
     e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction words');
     e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short').click();await sleep(20);
     e.w.typeReply('Said while it runs.');
-    for(const init of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}])e.key(init);
     await sleep(20);
-    check('desktop holding box: F4, Shift+F11, Ctrl+Enter, the long chord and Alt+R all wait; nothing reaches the hidden draft, a model or the writer',e.probe.models.length===1&&e.probe.writes.length===0&&e.probe.posts.length===0&&
-      e.main.value==='HIDDEN MAIN DRAFT'&&e.w.opcReply.reply(KEY).holding.text==='Said while it runs.'&&!!e.$('.opc-reply-hold-stop')&&e.d.activeElement===e.$('textarea'));
+    const holdBox='reply:'+KEY,holdSource=e.w.opcReply.reply(KEY).instruction.id,holdMeanwhile=e.w.opcComposer.get().state().shown[holdBox];
+    check('desktop RA&B hold: the source instruction waits on its own Refine, the meanwhile words are their own shown pill in the focused box, the core Cancel is there, and the hidden main draft is untouched',
+      e.probe.models.length===1&&e.probe.writes.length===0&&e.probe.posts.length===0&&
+      e.w.opcReply.reply(KEY).instruction.text==='Instruction words'&&e.w.opcReply.reply(KEY).instruction.phase==='waiting'&&e.w.opcReply.reply(KEY).instruction.work[0]?.kind==='refine'&&
+      typeof holdMeanwhile==='string'&&holdMeanwhile!==holdSource&&e.w.opcComposer.get().state().pills[holdMeanwhile].text==='Said while it runs.'&&
+      e.d.activeElement===e.$('textarea')&&e.$('textarea').value==='Said while it runs.'&&!e.$('.opc-structure-cancel').hidden&&e.$('.opc-structure-cancel').textContent==='✕ Cancel send'&&
+      e.main.value==='HIDDEN MAIN DRAFT');
+    e.w.opcReply.close();e.w.openTurn();
+    check('desktop: the frozen source and the meanwhile words survive close and reopen, with nothing new started',
+      e.w.opcReply.reply(KEY).instruction.text==='Instruction words'&&e.w.opcReply.reply(KEY).instruction.phase==='waiting'&&e.w.opcReply.reply(KEY).instruction.work[0]?.kind==='refine'&&
+      e.w.opcComposer.get().state().pills[holdMeanwhile].text==='Said while it runs.'&&e.w.opcReply.text()==='Said while it runs.'&&
+      e.probe.models.length===1&&e.probe.writes.length===0&&e.probe.posts.length===0);
     e.probe.writer=`${M}\n### Only\nOne block.\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Instruction words."]`;e.probe.models[0].resolve('Instruction words.');await sleep(40);
-    check('desktop: one block takes the words, the box on its pill keeping the focus, the main draft untouched',e.w.opcReply.text()==='Said while it runs.'&&e.w.opcReply.reply(KEY).pills[0].text==='Said while it runs.'&&
-      !e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0&&e.d.activeElement===e.$('textarea'));
+    check('desktop: the one block lands in its own pill while the box keeps the meanwhile words, caret and focus; the hidden main draft untouched',
+      e.w.opcComposer.get().state().pills[holdMeanwhile].text==='Said while it runs.'&&e.w.opcReply.text()==='Said while it runs.'&&
+      e.w.opcReply.reply(KEY).pills.some(p=>p.id!==holdMeanwhile&&p.meta?.summary==='### Only\nOne block.'&&p.text==='')&&
+      e.w.opcReply.reply(KEY).instruction.phase==='writing'&&!e.w.opcReply.reply(KEY).instruction.work.length&&e.probe.writes.length===1&&e.probe.posts.length===0&&
+      e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0&&e.d.activeElement===e.$('textarea'));
     e.key({key:'F4'});await e.settle();
-    check('desktop: with the words in place F4 is the pill’s Send again, journalled, the hidden draft staying',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('**User says:**\n\nSaid while it runs.')&&e.main.value==='HIDDEN MAIN DRAFT');
-    // ---- the same writer wait through every real desktop Send shortcut, and the explicit Full button.
+    check('desktop: with the words in place F4 is the meanwhile pill’s Send; the block and the hidden draft are not it',e.probe.posts.length===1&&e.probe.posts[0].submitted==='Said while it runs.'&&e.main.value==='HIDDEN MAIN DRAFT');
+    // ---- the same writer wait through every real desktop Send shortcut, and the explicit Full button: the source keeps its one writer, the meanwhile pill keeps the later words and caret, and the block lands apart.
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true},null]){
       e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply(init?.metaKey?'':'Instruction words');e.probe.holdWriter=true;
       if(init)e.key(init);else e.$('.opc-reply-full').click();
       const heldBox=e.$('textarea'),initial=e.w.opcReply.reply(KEY),name=init?JSON.stringify(init):'✍️ Full';
-      check('direct '+name+': the holding box is immediate, focused, no buttons beneath, no hidden-main action',(initial?.holding?.writeOnly===true||init?.metaKey&&heldBox.dataset.holding==='true')&&heldBox.value===''&&e.d.activeElement===heldBox&&e.$('.opc-note-actions').hidden&&
-        e.$('.opc-reply-hold').dataset.state==='writing'&&e.$('.opc-reply-hold-stop').textContent==='Stop Claude'&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.posts.length===0);
-      e.w.typeReply('Said while writing');heldBox.setSelectionRange(4,4);await sleep(20);
+      const sourceId=initial.instruction.id,shownId=e.w.opcComposer.get().state().shown['reply:'+KEY];
+      check('direct '+name+': the waiting source instruction keeps its exact words and a fresh empty meanwhile pill is the focused box, with the core Cancel and no hidden-main action',
+        initial?.instruction?.text===(init?.metaKey?'':'Instruction words')&&initial?.instruction?.phase==='waiting'&&initial?.instruction?.work[0]?.kind==='write'&&shownId!==sourceId&&
+        e.w.opcComposer.get().state().pills[shownId]?.text===''&&e.w.opcComposer.get().state().pills[shownId]?.phase==='writing'&&heldBox.value===''&&e.d.activeElement===heldBox&&
+        !e.$('.opc-structure-cancel').hidden&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.posts.length===0);
+      await sleep(20);
+      for(const key of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}]){
+        e.key(key);
+        check('direct '+name+': '+JSON.stringify(key)+' targets the shown empty meanwhile pill without duplicating its frozen source writer',
+          e.probe.posts.length===0&&e.probe.writes.length===1&&e.probe.models.length===0&&
+          e.w.opcComposer.get().state().pills[sourceId].phase==='waiting'&&e.w.opcComposer.get().state().pills[sourceId].work[0]?.kind==='write'&&e.main.value==='HIDDEN MAIN DRAFT');
+      }
+      await sleep(5);
+      e.w.typeReply('Said while writing');heldBox.setSelectionRange(4,4);
       check('direct '+name+': exactly one chosen-mode call with only the instruction, no Refine',e.probe.writes.length===1&&e.probe.models.length===0&&e.probe.writes[0].system.endsWith(e.shortAddition)===!!init&&
         !e.probe.writes[0].user.includes('Said while writing')&&e.w.opcReply.reply(KEY).instruction.text===(init?.metaKey?'':'Instruction words'));
-      for(const key of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}])e.key(key);
-      await sleep(5);
-      check('direct '+name+': all shortcuts wait during the hold; Stop Claude remains on the stub',!!e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.probe.models.length===0&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
       e.probe.finishWriter(M+'\n### One\nThe block.\n'+M+'\n<<<REPLY-INSTRUCTIONS>>>\n["Instruction words"]');await sleep(20);
-      check('direct '+name+': one block takes the same box and caret, next words go there',!e.w.opcReply.reply(KEY).holding&&e.$('textarea')===heldBox&&heldBox.selectionStart===4&&heldBox.value==='Said while writing'&&
-        e.d.activeElement===heldBox&&(e.d.execCommand('insertText',false,'X'),e.w.opcReply.reply(KEY).pills[0].text==='SaidX while writing')&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0);
+      check('direct '+name+': the block lands in its own pill; the same box keeps the meanwhile words, caret and focus, and the next words go there',
+        !e.w.opcReply.reply(KEY).instruction.work.length&&e.$('textarea')===heldBox&&heldBox.selectionStart===4&&heldBox.value==='Said while writing'&&
+        e.d.activeElement===heldBox&&e.w.opcReply.reply(KEY).pills.some(p=>p.id!==shownId&&p.meta?.summary==='### One\nThe block.')&&
+        (e.d.execCommand('insertText',false,'X'),e.w.opcComposer.get().state().pills[shownId].text==='SaidX while writing')&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0&&e.probe.posts.length===0);
     }
-    // ---- RA&B → Send on the actual page: one tap, the view closed mid-Refine, and the drafted blocks go as ONE journalled POST through the
+    // ---- the existing core waiting control cancels the held source writer: nothing sends, its words stay, and a late result never lands.
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction words');e.probe.holdWriter=true;
+    let writerAdmitted;const writerAtRoute=new Promise(resolve=>{writerAdmitted=resolve;});e.probe.writerAdmitted=writerAdmitted;
+    e.$('.opc-reply-full').click();await writerAtRoute;
+    const cancelSource=e.w.opcReply.reply(KEY).instruction,cancelMeanwhile=e.w.opcComposer.get().state().shown['reply:'+KEY];
+    e.w.typeReply('Meanwhile words kept after Cancel.');
+    check('desktop: the existing core waiting control cancels the held source writer; its exact words stay and nothing sends',
+      e.probe.writes.length===1&&e.probe.posts.length===0&&cancelSource?.phase==='waiting'&&!e.$('.opc-structure-cancel').hidden&&
+      (e.$('.opc-structure-cancel').click(),e.w.opcComposer.get().state().pills[cancelSource.id].phase==='writing'&&e.w.opcComposer.get().state().pills[cancelSource.id].text==='Instruction words'&&
+      e.w.opcComposer.get().state().pills[cancelMeanwhile].text==='Meanwhile words kept after Cancel.'&&e.main.value==='HIDDEN MAIN DRAFT'));
+    e.probe.finishWriter(M+'\n### Late\nA late block.\n'+M+'\n<<<REPLY-INSTRUCTIONS>>>\n["Instruction words"]');await e.w.opcComposer.get().settled();
+    check('desktop: the late writer result never lands after its Cancel',e.w.opcReply.reply(KEY).pills.every(p=>!p.meta?.summary)&&e.probe.posts.length===0&&
+      e.w.opcComposer.get().state().pills[cancelSource.id].text==='Instruction words'&&e.w.opcComposer.get().state().pills[cancelSource.id].phase==='writing'&&
+      e.w.opcComposer.get().state().pills[cancelMeanwhile].text==='Meanwhile words kept after Cancel.'&&e.w.opcReply.text()==='Meanwhile words kept after Cancel.'&&e.probe.errors.length===0);
+    // ---- RA&B → Send on the actual page: one tap, the view closed mid-Refine, and the drafted blocks go as ONE retained-id POST through the
     // page's ordinary Send, with no view; the hidden main draft stays.
     e=await editor();e.draft('HIDDEN MAIN DRAFT');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['First drafted words.'])}\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['Second drafted words.'])}\n${M}\n<<<REPLY-INSTRUCTIONS>>>\n["Both topics:"]`;
     e.w.openTurn();e.w.typeReply('Both topics, with my answers.');e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(20);
     const closedAtOnce=!e.w.opcReply.isOpen();
     e.w.openTurn();await sleep(5);
     check('desktop RA&B → Send closes the view at once, one Refine still running',closedAtOnce&&e.probe.models.length===1&&e.probe.writes.length===0);
-    check('desktop RA&B → Send: reopened, the stub says it will send',e.$('.opc-reply-hold-state').textContent==='Refining… → Send');
+    check('desktop RA&B → Send: reopened, the source shows its own Refine work and the core waiting status',e.w.opcReply.reply(KEY).instruction.phase==='waiting'&&e.w.opcReply.reply(KEY).instruction.work[0]?.kind==='refine'&&
+      /Waiting to send/.test(e.w.opcComposer.get().status(e.w.opcReply.reply(KEY).instruction.id))&&/✨ Refine running/.test(e.w.opcComposer.get().status(e.w.opcReply.reply(KEY).instruction.id)));
     e.$('.opc-reply-close').click();await sleep(5);
     e.probe.models[0].resolve('Both topics: First drafted words. Second drafted words.');await sleep(40);await e.settle();
     post=e.probe.posts[0];
-    check('desktop RA&B → Send with the view closed: one journalled POST carrying both drafted sections; the hidden main draft untouched; no reply left',e.probe.posts.length===1&&e.probe.writes.length===1&&
-      post.submitted.includes('**User says:**\n\nFirst drafted words.')&&post.submitted.includes('**User says:**\n\nSecond drafted words.')&&!!e.w.localStorage.getItem('pane_claude_send_v1')&&
+    const admittedAfterSend=e.probe.admissions[0]?.snapshot?.pills.find(p=>p.sendId===post.messageUuid);
+    check('desktop RA&B → Send with the view closed: one retained-id POST carrying both drafted sections; the hidden main draft untouched; no reply left',e.probe.posts.length===1&&e.probe.writes.length===1&&
+      post.submitted.includes('**User says:**\n\nFirst drafted words.')&&post.submitted.includes('**User says:**\n\nSecond drafted words.')&&!!admittedAfterSend&&admittedAfterSend.phase==='sending'&&admittedAfterSend.text===post.original&&!e.w.opcComposer.get().state().pills[admittedAfterSend.id]&&
       e.main.value==='HIDDEN MAIN DRAFT'&&!e.w.opcReply.waiting(KEY)&&!e.w.opcReply.isOpen()&&e.probe.errors.length===0);
-    // Older Reply: same view and one journalled Send, even when the composer stays on the older Manager.
+    // Older Reply: same view and one retained-id Send, even when the composer stays on the older Manager.
     e=await editor({refine_history_mode:'budgeted'});e.draft('KEEP THE MAIN DRAFT');
     let older=olderReply(e);
     older.open(true);
@@ -218,37 +271,52 @@
     e.probe.writer=`${M}\n### One topic\nSummary for the other conversation.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My retained answer.'])}`;
     e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();await sleep(25);older.open();
     toggle().click();toggle().click();e.probe.models[0].resolve('My retained answer.');await sleep(40);await e.settle();
-    check('changing the Reply choice away and back while RA&B runs stops the chain with the complete pill ready',e.probe.posts.length===0&&
-      e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('destination changed'));
-    e.probe.drift=1;e.$('.opc-note-save').click();await e.settle();
-    check('an authority read with a different generation never stages or posts the Reply and keeps the pill',e.probe.posts.length===0&&
-      e.w.opcReply.reply(older.key).pills[0]?.text==='My retained answer.'&&e.$('.opc-note-status').textContent.includes('generation changed')&&
-      !e.w.localStorage.getItem('pane_claude_send_v1')&&e.probe.errors.length===0);
-    // A manual Reply on the current Manager can stage even while another Send owns the transport.
-    e=await editor();e.draft('KEEP THE MAIN DRAFT');
+    check('the Reply choice moved away and back while RA&B runs never redirects it: the Manager captured at the tap gets the one complete POST and the other choice gets nothing',e.probe.posts.length===1&&
+      e.probe.posts[0].executionId===older.current.executionId&&e.probe.posts[0].submitted.includes('My retained answer.')&&
+      !e.probe.posts.some(p=>p.executionId!==older.current.executionId)&&e.probe.errors.length===0);
+    e=await editor();older=olderReply(e);older.open();e.w.typeReply('My retained answer.');
+    e.probe.writer=`${M}\n### One topic\nSummary for the other conversation.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My retained answer.'])}`;
+    e.$('.opc-note-save').click();await e.w.opcComposer.get().settled();
+    const failedId=e.w.opcComposer.get().state().shown['reply:'+older.key],failedDraft=e.w.opcReply.reply(older.key).pills.find(p=>p.id===failedId),failedText=failedDraft.meta.prefix+failedDraft.text.trim();
+    e.probe.drift=1;e.$('.opc-note-save').click();await e.w.opcComposer.get().settled();
+    e.w.opcReply.open({star:{key:older.key}});
+    const failed=e.w.opcReply.reply(older.key).pills.find(p=>p.id===failedId);
+    check('an authority read with a different generation never posts the Reply and keeps its exact words, id and captured destination, with the real server reason',
+      e.probe.posts.length===0&&failed?.phase==='failed'&&failed.text===failedText&&!!failed.sendId&&failed.to?.row?.executionId===older.original.executionId&&
+      /host generation changed from 1 to 2/.test(e.$('.opc-structure-text').textContent)&&e.probe.errors.length===0);
+    // ---- a Reply waits for an actual earlier desktop main Send in flight; after that Send settles it posts once to its captured Manager.
+    e=await editor();
     const current={...e.w.desktopTarget,title:'Manager-Session-318'}, currentSession='claude:'+current.executionId, currentKey='item:'+currentSession+'@msg_318';
     e.w.page.state.claudeTarget=current;
     const currentRow={session:currentSession,names:[current.title],row:current};
     e.d.getElementById('claude-sessions-frame').contentWindow.opcCurrentManager={read:()=>({here:currentRow,current:currentRow})};
+    e.draft('EARLIER MAIN SEND');
+    let mainAdmitted;const mainAtRoute=new Promise(r=>{mainAdmitted=r;});
+    e.probe.holdMain={original:'EARLIER MAIN SEND',admitted:mainAdmitted};
+    const mainSend=e.w.page.send();
+    await mainAtRoute;
+    e.draft('KEEP THE MAIN DRAFT');
     e.w.opcReply.open({star:{key:currentKey,ref:'inert'},speaker:current.title,text:'A settled turn.'});
     e.probe.writer=`${M}\n### One topic\nSummary.\n<<<REPLY-DRAFT>>>\n${JSON.stringify(['My approved reply.'])}`;
-    e.w.typeReply('My approved reply.');e.$('.opc-note-save').click();await sleep(25);
-    e.w.page.state.sending=true;
-    e.$('.opc-note-save').click();await sleep(25);
-    e.w.page.state.sending=false;
-    const kept=e.w.page.drafts().list().filter(d=>d.text.includes('My approved reply.'));
-    check('a manual current-Manager Reply stages once and does not reach transport when another Send is in flight',
-      kept.length===1&&e.probe.posts.length===0&&e.main.value==='KEEP THE MAIN DRAFT'&&!e.w.localStorage.getItem('pane_claude_send_v1'));
+    e.w.typeReply('My approved reply.');e.$('.opc-note-save').click();await e.w.opcComposer.get().settled();
+    const replyBox='reply:'+currentKey,blockId=e.w.opcComposer.get().state().shown[replyBox],block=e.w.opcReply.reply(currentKey).pills.find(p=>p.id===blockId),exact=block.meta.prefix+block.text.trim();
+    e.$('.opc-note-save').click();
+    const waitingPill=e.w.opcReply.reply(currentKey)?.pills.find(p=>p.id===blockId);
+    check('a manual current-Manager Reply waits in its one core pill while the actual earlier main Send is in flight: one main POST, no Reply transport, exact words and no minted id',
+      e.probe.posts.length===1&&e.probe.posts[0].original==='EARLIER MAIN SEND'&&!!e.w.page.state.sending&&
+      waitingPill?.phase==='waiting'&&waitingPill?.sendId===null&&waitingPill?.text===exact&&waitingPill?.work[0]?.kind==='send'&&waitingPill?.work[0]?.stage==='admission'&&e.w.opcReply.waiting(currentKey));
     e.w.opcReply.open({star:{key:currentKey}});
-    const stopped=e.$('.opc-note-status').textContent;
-    check('the stopped Reply says why on reopening and identifies its one retained draft, without offering the pills again: '+stopped,
-      /not sent/i.test(stopped)&&/another Send was in flight/.test(stopped)&&stopped.includes(e.w.page.drafts().nameOf(kept[0].id))&&
-      /select .*chip/i.test(stopped)&&e.$$('.opc-reply-pill').length===0);
+    check('the waiting Reply shows its exact words and no id on its own pill, with the core waiting control, never a main chip',
+      e.w.opcComposer.get().state().shown[replyBox]===blockId&&e.w.opcComposer.get().state().pills[blockId].sendId===null&&e.w.opcComposer.get().state().pills[blockId].text===exact&&
+      e.$('textarea').value===exact&&!e.$('.opc-structure-cancel').hidden&&e.$('.opc-structure-cancel').textContent==='✕ Cancel send'&&!e.d.querySelector('.opc-reply-chip'));
     e.w.opcReply.close();
-    e.d.querySelector('#drafts [data-id="'+kept[0].id+'"] button, #drafts button[data-id="'+kept[0].id+'"]').click();
-    await e.w.page.send();await e.settle();
-    check('following the recovery instruction sends the same draft once through the ordinary receipt path',
-      e.probe.posts.length===1&&e.probe.posts[0].original===kept[0].text&&e.probe.posts[0].executionId===current.executionId&&e.probe.errors.length===0);
+    e.probe.finishMain();
+    await mainSend;
+    await e.w.opcComposer.get().settled();
+    const replyPost=e.probe.posts[1],replyAdmitted=e.probe.admissions[1]?.snapshot?.pills.find(p=>p.sendId===replyPost?.messageUuid);
+    check('after the earlier Send settles the Reply posts once to its captured Manager, and its pill clears only on that acknowledgement',
+      e.probe.posts.length===2&&replyPost.original===exact&&replyPost.executionId===current.executionId&&!!replyAdmitted&&replyAdmitted.phase==='sending'&&
+      !e.w.opcComposer.get().state().pills[blockId]&&!e.w.opcReply.waiting(currentKey)&&!e.w.opcReply.isOpen()&&e.main.value==='KEEP THE MAIN DRAFT'&&e.probe.errors.length===0);
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){
@@ -327,9 +395,22 @@
     at=sizes('.opc-reply');
     check('in a narrow window the message goes above the box, still not tiny, the box and actions inside the panel: '+JSON.stringify([at.panel.width,at.view.height,at.box.height].map(Math.round)),at.view.bottom<=at.box.top&&at.view.height>=120&&at.box.height>=90&&at.actions.bottom<=at.panel.bottom);
     e.w.opcReply.close();document.getElementById('pane').style.width='';
-    // ---- a damaged reply in the store never stops the page
+    // ---- a damaged reply in the old store never stops the page, and the current core Reply keeps its own words across a reload.
     e=await editor({['pane_replies_v1:'+KEY]:JSON.stringify({schemaVersion:1,key:KEY,instruction:{text:'Words to keep'},pills:[],active:null,at:Date.now()})});
+    const oldReplyRecord=e.w.localStorage.getItem('pane_replies_v1:'+KEY);
     check('a malformed record: wire finishes, the main box has its Send',!!e.w.page&&typeof e.d.getElementById('send-btn').onclick==='function'&&e.probe.errors.length===0);
+    e.w.openTurn();e.w.typeReply('Current core reply words.');
+    const keptReply='reply:'+KEY,keptId=e.w.opcComposer.get().state().shown[keptReply];
+    e.w.opcReply.close();
+    check('its current core words wait on the turn’s own Reply pill, with the shared waiting signal and no main-strip chip',e.w.opcComposer.get().state().pills[keptId].text==='Current core reply words.'&&
+      JSON.parse(e.w.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p=>p.id===keptId)?.text==='Current core reply words.'&&
+      e.w.opcReply.waiting(KEY)&&!e.d.querySelector('.opc-reply-chip')&&!e.d.querySelector('#drafts [data-reply]')&&e.probe.writes.length===0&&e.probe.posts.length===0);
+    e=await e.reload();
+    check('the waiting signal survives the reload, the old record is untouched, and nothing starts by itself',e.w.opcReply.waiting(KEY)&&
+      e.w.localStorage.getItem('pane_replies_v1:'+KEY)===oldReplyRecord&&!e.d.querySelector('.opc-reply-chip')&&!e.d.querySelector('#drafts [data-reply]')&&e.probe.writes.length===0&&e.probe.posts.length===0&&e.probe.errors.length===0);
+    e.w.openTurn();
+    check('reopening the turn restores the exact current-surface words and starts nothing',e.w.opcReply.text()==='Current core reply words.'&&e.w.opcComposer.get().state().pills[keptId]?.text==='Current core reply words.'&&
+      !e.w.opcComposer.get().state().pills[keptId]?.work.length&&e.probe.writes.length===0&&e.probe.posts.length===0&&e.probe.errors.length===0);
     check('its words wait on a ↩ chip',e.d.querySelector('.opc-reply-chip')&&(e.d.querySelector('.opc-reply-chip').click(),e.$('textarea').value.includes('Words to keep')));
     e.w.opcReply.close();e.draft('STILL WORKS');e.key({key:'F4'});await e.settle();
     check('and Send works beside it',e.probe.posts.at(-1)?.submitted==='STILL WORKS');
