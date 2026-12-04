@@ -1111,12 +1111,13 @@ class _Lock:
 #   id=oc-optimizer@sweep,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old. Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
+#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet (the installed unit passes it until the once-over can start on the ladder's room check). Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
 # ]
 def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=None, start_fleet=None,
-          lines=None) -> dict:
+          lines=None, no_fleet: bool = False) -> dict:
     """→ {state: swept · halted · busy, programs: [{program, action, why, sent}], fleet: {...} | None}. `ring`,
-    `inbox`, `start_fleet` and `lines` (tests) stand in for ring_conductor, tell_inbox, fleet and allocator_line."""
+    `inbox`, `start_fleet` and `lines` (tests) stand in for ring_conductor, tell_inbox, fleet and allocator_line.
+    `no_fleet`: the doorbell only; the once-over is never started (its row says so)."""
     now = _now() if now is None else now
     if halt := halted():
         return {"state": "halted", "why": f"{halt}: the doorbell rings nothing while it stands", "programs": []}
@@ -1151,7 +1152,9 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
         fleet_row = None
         last = fleet_newest()
         last_at = (last or {}).get("started_at") or 0
-        if len(active) >= 2 and now - last_at >= FLEET_EVERY_S:
+        if no_fleet:
+            fleet_row = {"action": "none", "why": "switched off (--no-fleet)", "active": active}
+        elif len(active) >= 2 and now - last_at >= FLEET_EVERY_S:
             fleet_row = {"action": "would start" if dry_run else "start", "active": active}
             if not dry_run:
                 fleet_row["result"] = (start_fleet or fleet)(now)
@@ -1364,8 +1367,8 @@ def install(*, dry_run: bool = False, run=None) -> int:
     return 0
 
 
-def cmd_sweep(*, dry_run: bool = False, as_json: bool = False) -> int:
-    result = sweep(dry_run=dry_run)
+def cmd_sweep(*, dry_run: bool = False, as_json: bool = False, no_fleet: bool = False) -> int:
+    result = sweep(dry_run=dry_run, no_fleet=no_fleet)
     if as_json:
         print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
@@ -1420,6 +1423,8 @@ def main(argv: list[str] | None = None) -> int:
                                       "start the once-over every six hours while two or more programs run")
     sw.add_argument("--dry-run", action="store_true", help="decide and print; send and start nothing")
     sw.add_argument("--json", action="store_true")
+    sw.add_argument("--no-fleet", action="store_true", help="the doorbell only: never start the once-over (the "
+                                                             "installed unit passes it while the once-over is off)")
     fl = sub.add_parser("fleet", help="start the once-over across programs now (one fresh frontier seat)")
     fl.add_argument("--dry-run", action="store_true", help="print its brief; start and write nothing")
     ins = sub.add_parser("install", help="write and enable oc-optimizer.service and .timer (sudo -n): only on the "
@@ -1445,7 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.verb == "status":
         return cmd_status(_handle(args.program) if args.program else None, args.json)
     if args.verb == "sweep":
-        return cmd_sweep(dry_run=args.dry_run, as_json=args.json)
+        return cmd_sweep(dry_run=args.dry_run, as_json=args.json, no_fleet=args.no_fleet)
     if args.verb == "fleet":
         result = fleet(dry_run=args.dry_run)
         if result.get("brief"):

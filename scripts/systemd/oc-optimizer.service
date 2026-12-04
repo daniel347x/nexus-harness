@@ -15,7 +15,9 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/bin/bash "@OC_SH@" optimizer sweep
+# --no-fleet: the once-over stays off until it can start on the ladder's room check (Sol or Opus); take the flag
+# out here and reinstall to switch it on.
+ExecStart=/bin/bash "@OC_SH@" optimizer sweep --no-fleet
 TimeoutStartSec=10min
 Nice=10
 ProtectSystem=full

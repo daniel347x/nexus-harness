@@ -477,7 +477,7 @@ def test_the_doctrine_is_the_desks_launcher_kind():
 
 def test_install_writes_both_units_then_enables_the_timer(capsys):
     service = O.unit_text("oc-optimizer.service", user="dan", home="/home/dan")
-    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep' in service and "User=dan" in service
+    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep --no-fleet' in service and "User=dan" in service
     assert "Environment=HOME=/home/dan" in service and "@" not in service.replace("@beacon", "")
     timer = O.unit_text("oc-optimizer.timer")
     assert "OnCalendar=*:07/30" in timer and "WantedBy=timers.target" in timer
@@ -491,3 +491,10 @@ def test_install_writes_both_units_then_enables_the_timer(capsys):
     assert O.install(run=lambda c, **kw: ran.append((c, kw.get("input"))) or Done()) == 0
     assert [c for c, _ in ran] == commands and ran[0][1].startswith("[Unit]") and ran[1][1] is None
     assert O.main(["install", "--dry-run"]) == 0 and "would run:" in capsys.readouterr().out
+
+
+def test_no_fleet_rings_but_never_starts_the_once_over(sweep_env, state):
+    result = O.sweep(NOW, no_fleet=True, **stubs(sweep_env))
+    assert [r["action"] for r in result["programs"]] == ["ring", "ring"] and len(sweep_env["ring"]) == 2
+    assert result["fleet"] == {"action": "none", "why": "switched off (--no-fleet)",
+                               "active": ["[ap:ROOTAA]", "[ap:ROOTBB]"]} and sweep_env["fleet"] == []
