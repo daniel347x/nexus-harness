@@ -7,11 +7,14 @@
  * textarea input event; every tap is a trusted CDP touch.
  *
  * What is real: the production page bytes, the shared composer and its view, the main textarea/strip/recorder
- * controls, the real public opcComposer.get() state, the real Claude request body and the exact-ACK matcher.
+ * controls, the real public opcComposer.get() state, the real Claude and OpenCode request bodies, the exact-ACK
+ * matchers and the real composer-delivery.js adapters.
  * What stands in: /api/dictation (controlled words), the OpenRouter response (controlled Refine/structure text),
- * browser audio (fake stream/worklet), and a fixture-native Claude receipt ledger. The ledger models the server's
- * durable exact-receipt mechanism — one semantic delivery per messageUuid — but it is a stand-in, NOT a live
- * provider, native host or physical-device proof.
+ * browser audio (fake stream/worklet), a fixture-native Claude receipt ledger, and closed models of the two
+ * destination routes the page already calls — the Claude reconnect (identity/generation hand-off) and the OpenCode
+ * manager/intent/execute/receipt pair. Each models its own durable owner's rules (one semantic delivery per messageUuid
+ * for Claude; one native id and one claim per operationId for OpenCode), and each is a stand-in, NOT a live provider,
+ * native host or physical-device proof. The added Managers are invented rows of the same protocols the harness serves.
  *
  * The fixture never touches phoneManager, the retired drafts API, a product test hook or a substitute core:
  * ordinary actions go through the page's own controls; opcComposer.get() is used only to observe state.
@@ -107,6 +110,56 @@
     const stores = new Map(), boots = new Map(), ledger = new Map();
     let frame = null, active = null, bootSeq = 0, sizeToken = 0;
 
+    // ---- Added Managers of the page's own protocols: invented rows with closed models of the routes the page
+    // already calls. Claude keeps one receipt per messageUuid and reconnects by re-issuing that execution's handle;
+    // OpenCode keeps one prepared intent per operationId, one native id and one committed delivery, and answers
+    // repeated reads from that record. Each models its own durable owner's rule; neither is a live host or provider.
+    const makeClaudeManager = spec => {
+      const host = {uuid: spec.uuid, title: spec.title, index: spec.index, lifecycle: spec.lifecycle || 'live',
+        generation: 1, round: 0, receipts: new Map(), posts: 0, opens: 0};
+      host.targetRef = ('fixture_target_' + spec.index).padEnd(32, 't');
+      host.ready = () => host.lifecycle !== 'sleeping';
+      host.descriptor = () => ({backend: 'claude', source: 'host', sessionRef: 'fixture_session_' + host.index,
+        scopeRef: 'fixture_scope_' + host.index, uuid: host.uuid, title: host.title,
+        sessionLabel: 'Manager-Session-' + host.index, role: 'Manager', displayRole: 'manager', scope: 'main',
+        generation: host.generation, scopes: [{label: 'main', scopeRef: 'fixture_scope_' + host.index}],
+        createdAt: Math.floor(Date.now() / 1000) - 120, cwd: '/fixture/conversation', lifecycle: host.lifecycle,
+        executionId: 'cc-' + host.uuid, targetRef: host.targetRef, storeRef: ('fixture_store_' + host.index).padEnd(32, 's'),
+        capabilities: {history: true, nativeInput: host.ready(), controls: host.ready(), subagents: false, reconnect: true}});
+      return host;
+    };
+    const witnessFor = sid => createHashHex(sid);
+    // A 64-hex witness the page's OpenCode validator accepts (`/^[a-f0-9]{64}$/`), derived from the session id.
+    function createHashHex(text) {
+      let a = 0x811c9dc5, b = 0x01000193;
+      for (const ch of String(text)) { a = (a ^ ch.charCodeAt(0)) >>> 0; a = (a * 16777619) >>> 0; b = (b + ch.charCodeAt(0) * 31) >>> 0; }
+      let out = '';
+      for (let i = 0; i < 8; i++) out += ((a = (a * 1103515245 + 12345) >>> 0) ^ (b = (b * 2654435761) >>> 0)).toString(16).padStart(8, '0');
+      return out.slice(0, 64);
+    }
+    const makeOpenCodeManager = spec => ({
+      row: {id: spec.sessionId, backend: 'opencode', sessionId: spec.sessionId, kind: 'manager', manager: true,
+        role: 'Manager', displayRole: 'manager', title: spec.title, sessionLabel: spec.title, agent: 'manager',
+        model: {providerID: 'openrouter', id: 'deepseek/flash', variant: 'medium'}, witness: spec.witness,
+        location: {directory: '/fixture/managers'}, directory: '/fixture/managers', busy: false,
+        createdAt: Math.floor(Date.now() / 1000) - 200},
+      ops: new Map(), deliveries: [],
+    });
+    // The OpenCode server's own receipt shape: the exact intent echoed back, the one native id minted at
+    // preparation, and a state that only leaves `prepared` when that id's one semantic delivery was committed.
+    const enrichOc = record => ({...record, acknowledged: record.acknowledged === true || record.state === 'delivered'});
+    // One short invented conversation, in the shapes the page's own readers accept (the harness's row shape).
+    const conversationRows = (backend, title) => {
+      const base = 1792400000, native = backend === 'opencode' ? 'msg_' : 'native_';
+      const words = (kind, n) => kind === 'user' ? 'Dan asks about ' + title + ' ' + n + '.'
+        : 'The Manager answers ' + title + ' ' + n + ' with a concrete fact.';
+      return ['user', 'assistant', 'user', 'assistant'].map((kind, seq) => ({
+        uuid: native + 'fixture_' + seq, recordRef: 'record_fixture_' + seq, seq, scope: 'main', kind, status: 'stored',
+        text: words(kind, seq), textBytes: words(kind, seq).length * 2, time: base + seq, partial: false,
+        calls: [], thinking: [], isMeta: false, originKind: kind, model: kind === 'assistant' ? 'claude-opus-5-5' : null,
+        effort: null}));
+    };
+
     const ensureStore = (id, seed) => {
       if (!stores.has(id)) stores.set(id, {map: new Map(Object.entries(seed || {})), fail: false});
       return stores.get(id);
@@ -146,7 +199,7 @@
         return {status: 200, body: await provider(ctx, init.body || '{}')};
       }
       if (url.origin !== location.origin) throw Error('No live transport permitted: ' + href);
-      const path = url.pathname, method = init.method;
+      const path = url.pathname, method = init.method, q = url.searchParams;
       requests.push({boot: bootId, method, path, query: url.search.slice(1)});
       if (method === 'POST' && path === '/api/dictation') {
         const n = ++ctx.dictationCount;
@@ -158,6 +211,25 @@
       if (method === 'POST' && path === '/api/claude/send') {
         const body = JSON.parse(init.body || '{}');
         ctx.sendBodies.push(body);
+        const host = [...ctx.claude.values()].find(h => body.executionId === 'cc-' + h.uuid);
+        if (host) {
+          // The host refuses a handle or generation it does not hold: this is the same refusal the page's
+          // exact acknowledgement path already knows, so a stale capture is proved here, not merely assumed.
+          if (body.generation !== host.generation || body.targetRef !== host.targetRef)
+            return {status: 409, body: JSON.stringify({schemaVersion: 1, backend: 'claude', status: 'target-mismatch',
+              error: 'fixture Send witness mismatch'})};
+          // A held host: the request is received and its answer is late, exactly as holdSends models for the harness row.
+          if (ctx.holdSends > 0) { ctx.holdSends--; await new Promise(resolve => ctx.sendWaiters.push(resolve)); }
+          host.posts++;
+          let entry = host.receipts.get(body.messageUuid);
+          if (!entry) {
+            entry = {execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
+              original: body.original, submitted: body.submitted, durable: true, acknowledged: true, status: 'acknowledged'};
+            host.receipts.set(body.messageUuid, entry);
+          }
+          if (ctx.holdSends > 0) { ctx.holdSends--; await new Promise(resolve => ctx.sendWaiters.push(resolve)); }
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'claude', ...host.descriptor(), receipt: {...entry}})};
+        }
         let entry = ledger.get(body.messageUuid);
         if (!entry) {
           entry = {record: {execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
@@ -175,6 +247,161 @@
         return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'claude', ...clone(descriptor),
           receipt: entry ? entry.record : null})};
       }
+
+      // ---- Added Claude Managers: the page's own inventory, state, reconnect and receipt routes, answered from
+      // this fixture's model of that Manager. An empty ctx.claude list leaves every one of them untouched.
+      if (ctx.claude.size) {
+        const all = [...ctx.claude.values()];
+        const posted = method === 'POST' && init.body ? JSON.parse(init.body) : {};
+        const host = all.find(h => q.get('executionId') === 'cc-' + h.uuid || q.get('uuid') === h.uuid ||
+          q.get('targetRef') === h.targetRef || posted.executionId === 'cc-' + h.uuid || posted.uuid === h.uuid ||
+          posted.targetRef === h.targetRef);
+        if (path === '/api/claude/context' && host) {
+          const text = '[' + host.title + '] the prose this Refine may read.', bytes = new TextEncoder().encode(text).length;
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'claude', targetRef: host.targetRef,
+            targetRevision: Number(q.get('targetRevision')), storeRef: host.descriptor().storeRef,
+            sessionRef: 'fixture_session_' + host.index, scopeRef: 'fixture_scope_' + host.index,
+            leafRef: 'fixture_leaf_' + host.uuid, fileEpoch: 'fixture_epoch_' + host.uuid, leafUuid: null, indexRevision: 1,
+            executionId: 'cc-' + host.uuid, generation: host.generation, source: 'host', rowSource: 'host',
+            authority: 'live', archived: false, contextIdentity: 'fixture_context_' + host.uuid, text, bytes,
+            turns: 1, users: 0, historyMode: q.get('historyMode') || 'whole', historyBoundaries: [],
+            readAt: Math.floor(Date.now() / 1000), exclusions: [], status: 'stored'})};
+        }
+        if (path === '/api/claude/context' && host) {
+          const text = '[' + host.title + '] the prose this Refine may read.';
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'claude', targetRef: host.targetRef,
+            targetRevision: Number(q.get('targetRevision')), storeRef: host.descriptor().storeRef,
+            sessionRef: 'fixture_session_' + host.index, scopeRef: 'fixture_scope_' + host.index,
+            leafRef: 'fixture_leaf_' + host.uuid, fileEpoch: 'fixture_epoch_' + host.uuid, leafUuid: null, indexRevision: 1,
+            executionId: 'cc-' + host.uuid, generation: host.generation, source: 'host', rowSource: 'host',
+            authority: 'live', archived: false, contextIdentity: 'fixture_context_' + host.uuid, text,
+            bytes: new TextEncoder().encode(text).length, turns: 1, users: 0, historyMode: q.get('historyMode') || 'whole',
+            historyBoundaries: [], readAt: Math.floor(Date.now() / 1000), exclusions: [], status: 'stored'})};
+        }
+        if (path === '/api/claude/state' && host) {
+          if (q.get('targetRef') && q.get('targetRef') !== host.targetRef)
+            return {status: 409, body: JSON.stringify({schemaVersion: 1, backend: 'claude', status: 'stale', error: 'fixture target witness missing'})};
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, ...host.descriptor(), status: 'ready',
+            targetInfo: host.descriptor(), liveState: {native_session_state: 'idle', primary_turn_open: false},
+            pendingReceipts: [], incidents: []})};
+        }
+        if (path === '/api/claude/reconnect' && host && method === 'POST') {
+          const body = JSON.parse(init.body || '{}');
+          ctx.reconnects.push({executionId: body.executionId, generation: body.generation, boot: bootId});
+          if (body.executionId !== 'cc-' + host.uuid || body.generation !== host.generation)
+            return {status: 409, body: JSON.stringify({schemaVersion: 1, backend: 'claude', status: 'target-mismatch', error: 'fixture reconnect witness mismatch'})};
+          // A held reconnect is still the page's own reconnect route: only the new generation's answer is late.
+          if (ctx.holdReconnect > 0) {
+            ctx.holdReconnect--;
+            await new Promise(resolve => ctx.reconnectWaiters.push(resolve));
+          }
+          // A restart re-issues the handle (the generation the page holds moves), so the native target's
+          // targetRef changes while the execution identity is retained.
+          const previous = host.generation;
+          host.generation += 1; host.lifecycle = 'live'; host.opens++;
+          host.targetRef = ('fixture_target_' + host.index + '_r' + host.opens).padEnd(32, 'r');
+          const d = host.descriptor();
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, ...d, previousGeneration: previous,
+            capabilities: d.capabilities, liveState: {native_session_state: 'idle', primary_turn_open: false}})};
+        }
+        if (path === '/api/claude/sessions') {
+          const response = await transport.fetch(path + url.search, {method: 'GET'});
+          const data = JSON.parse(await response.text());
+          data.sessions = [...(data.sessions || []), ...[...ctx.claude.values()].map(h => h.descriptor())]
+            .sort((a, b) => b.createdAt - a.createdAt);
+          return {status: response.status, body: JSON.stringify(data)};
+        }
+      }
+
+      // ---- Added OpenCode Managers: inventory, the exact manager read, and the intent/execute/receipt trio the
+      // real adapter and the real page's OpenCode owner already speak. One prepared intent per operationId, one native
+      // id, one semantic delivery; repeated reads answer from the same record and never re-post.
+      if (ctx.openCode.size) {
+        const oc = [...ctx.openCode.values()];
+        if (path === '/api/opencode/programs') {
+          const response = await transport.fetch(path + url.search, {method: 'GET'});
+          const data = JSON.parse(await response.text());
+          data.sessions = [...(data.sessions || []), ...oc.map(m => clone(m.row))];
+          return {status: response.status, body: JSON.stringify(data)};
+        }
+        if (path === '/api/opencode/manager') {
+          const m = oc.find(x => x.row.sessionId === q.get('id'));
+          if (m) return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode',
+            target: {backend: 'opencode', sessionId: m.row.sessionId, witness: m.row.witness}, sessionId: m.row.sessionId,
+            title: m.row.title, agent: m.row.agent, model: m.row.model, directory: m.row.directory,
+            createdAt: m.row.createdAt, busy: false, observedAt: Math.floor(Date.now() / 1000),
+            capabilities: {send: true, control: true, context: true}})};
+        }
+        if (path === '/api/opencode/intent' && method === 'POST') {
+          const body = JSON.parse(init.body || '{}'), prior = ctx.ocOps.get(body.operationId);
+          if (prior) {
+            if (JSON.stringify(prior.intent) !== JSON.stringify(body))
+              return {status: 409, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', error: 'intent conflict'})};
+            return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', ...enrichOc(prior)})};
+          }
+          const record = {operationId: body.operationId, kind: body.kind, intent: body, state: 'prepared',
+            nativeId: 'msg_' + String(ctx.ocNextId++).padStart(12, '0') + 'PINNEDFIXTURE0', acceptedAt: 1, acknowledged: false};
+          ctx.ocOps.set(body.operationId, record);
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', ...enrichOc(record)})};
+        }
+        if (path === '/api/opencode/send' && method === 'POST') {
+          const body = JSON.parse(init.body || '{}'), prior = ctx.ocOps.get(body.operationId);
+          if (!prior) return {status: 404, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', error: 'missing intent'})};
+          if (prior.state !== 'prepared') return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', ...enrichOc(prior)})};
+          if (ctx.holdOcSends > 0) { ctx.holdOcSends--; await new Promise(resolve => ctx.sendWaiters.push(resolve)); }
+          // The durable claim: this operation's one native delivery is committed before the reply goes out.
+          prior.state = 'delivered'; prior.acknowledged = true;
+          ctx.ocDeliveries.push({operationId: prior.operationId, nativeId: prior.nativeId,
+            sessionId: prior.intent.target.sessionId, text: prior.intent.submitted});
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', ...enrichOc(prior)})};
+        }
+        if (path === '/api/opencode/receipt') {
+          const record = ctx.ocOps.get(q.get('operationId'));
+          return record ? {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', ...enrichOc(record)})}
+            : {status: 404, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', error: 'missing'})};
+        }
+        if (path === '/api/opencode/activity') {
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', active: [],
+            sessions: oc.map(m => ({id: m.row.sessionId, runningCalls: []})), status: 'complete',
+            observedAt: Math.floor(Date.now() / 1000)})};
+        }
+        if (path === '/api/opencode/context') {
+          const m = oc.find(x => x.row.sessionId === q.get('id'));
+          if (!m) return {status: 409, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', error: 'not a fixture manager'})};
+          const text = '[' + m.row.title + '] the prose this Refine may read.';
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode',
+            target: {backend: 'opencode', sessionId: m.row.sessionId, witness: m.row.witness}, text,
+            bytes: new TextEncoder().encode(text).length, historyMode: q.get('historyMode') || 'whole',
+            historyBoundaries: [], users: 0, turns: 1, contextHash: 'fixture_' + m.row.sessionId})};
+        }
+        if (path === '/api/opencode/events') {
+          const m = oc.find(x => x.row.sessionId === q.get('id'));
+          if (!m) return {status: 404, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', status: 'missing', error: 'fixture conversation missing'})};
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, backend: 'opencode', source: 'opencode',
+            sessionRef: m.row.sessionId, scopeRef: 'main', fileEpoch: 'fixture_epoch_' + m.row.sessionId,
+            events: conversationRows('opencode', m.row.title), eventUpdates: [], summaryUpdates: [], branches: [], traces: [],
+            diagnostics: [], status: 'complete', change: 'snapshot', hasMore: false, nextCursor: null, deltaCursor: null,
+            rowsAhead: false, busy: false, runningCalls: [], liveState: {native_session_state: 'idle', primary_turn_open: false}})};
+        }
+      }
+
+      // The added Claude Managers' own conversation pages, in the shape the page's reader already expects.
+      if (ctx.claude.size) {
+        const host = [...ctx.claude.values()].find(h => 'fixture_session_' + h.index === q.get('sessionRef') ||
+          q.get('targetRef') === h.targetRef || q.get('executionId') === 'cc-' + h.uuid);
+        if (path === '/api/claude/events' && host) {
+          const d = host.descriptor();
+          const targetInfo = {...d, leafRef: 'fixture_leaf_' + host.uuid, fileEpoch: 'fixture_epoch_' + host.uuid,
+            leafUuid: null, contextIdentity: 'fixture_context_' + host.uuid};
+          return {status: 200, body: JSON.stringify({schemaVersion: 1, ...d, fileEpoch: 'fixture_epoch_' + host.uuid,
+            targetRef: host.targetRef, leafRef: null, targetInfo,
+            events: conversationRows('claude', host.title), eventUpdates: [],
+            summaryUpdates: [], branches: [], traces: [], diagnostics: [], status: 'complete', change: 'snapshot',
+            hasMore: false, nextCursor: null, deltaCursor: null, rowsAhead: false,
+            liveState: {native_session_state: 'idle', primary_turn_open: false}, busy: false})};
+        }
+      }
+
       if (path === '/api/pane-activity') return {status: 200, body: '{}'};
       if (method !== 'GET') throw Error('Unexpected fixture mutation: ' + path);
       const response = await transport.fetch(path + url.search, {method: 'GET'});
@@ -254,14 +481,22 @@
       '</body></html>';
 
     // ---- One complete page boot (a fresh boot on an existing store is the page's reload path).
-    const spawn = async ({width, height, storeId}) => {
+    // `claude` and `openCode` name the added Managers to install for this boot, as invented rows of the page's own
+    // protocols. Their records live in the boot's ctx, so a later boot starts every one of them fresh.
+    const spawn = async ({width, height, storeId, claude = [], openCode = []}) => {
       if (frame) teardown();
       await applySize(width, height);
       ensureStore(storeId, SEED);
       const ctx = {bootId: ++bootSeq, storeId, asks: [], answer: true, dictationCount: 0, dictationTexts: [],
         dictations: [], dictationWaiters: [], structureWaiters: [], refineWaiters: [], sendWaiters: [], sendBodies: [],
         holdDictation: false, holdStructure: false, holdRefine: false, holdSends: 0, corruptNext: null,
-        structureReply: null, refineReply: null, errors: []};
+        structureReply: null, refineReply: null, errors: [],
+        // The added Managers each scenario installs before its boot (invented rows, closed models).
+        claude: new Map(), openCode: new Map(), reconnects: [],
+        holdReconnect: 0, reconnectWaiters: [],
+        ocOps: new Map(), ocDeliveries: [], holdOcSends: 0, ocNextId: 1};
+      for (const spec of claude) ctx.claude.set(spec.uuid, makeClaudeManager(spec));
+      for (const spec of openCode) ctx.openCode.set(spec.sessionId, makeOpenCodeManager(spec));
       boots.set(ctx.bootId, ctx); active = ctx;
       frame = document.createElement('iframe'); frame.id = 'phone'; frame.title = 'Actual phone page at the emulated device';
       document.body.append(frame);
@@ -786,6 +1021,213 @@
       teardown();
     };
 
+    // ---- 10 · Conversation view grant [ap:659ZIP]: the real Manager chip saves changed words that no input event
+    //          announced, while an exactly matching shown pill costs no core type event and no snapshot write.
+    const selectionSavesWords = async () => {
+      const prefix = '375 × 748', storeId = 'selection-saves';
+      const first = {uuid: 'aaaaaaaa-1111-4111-8111-111111111111', title: 'Manager-Session-355', index: 355};
+      const other = {uuid: 'bbbbbbbb-2222-4222-8222-222222222222', title: 'Manager-Session-354', index: 354};
+      const api = await spawn({width: 375, height: 748, storeId, claude: [first, other]});
+      const chipOf = spec => api.d.querySelector('#m-managers button[data-execution-id="cc-' + spec.uuid + '"]');
+      await until(() => chipOf(first) && chipOf(other), 'both invented Manager chips', 3000);
+      const chipFirst = chipOf(first);
+      chipFirst.scrollIntoView({block: 'nearest', inline: 'nearest'}); await frames(api);
+      control(api, prefix + ' · a Manager chip', chipFirst, {minW: 40, minH: 24});
+      await tap(api, chipFirst);
+      await until(() => api.el('title').textContent.includes('Manager-Session-355'), 'the first Manager selected', 3000);
+      // The changed case: the real textarea's value moves with no input event, immediately before the trusted chip tap.
+      const words = 'Words typed where no input event arrives.';
+      const typeEvents = () => api.c.diagnostics().filter(row => row.event === 'type').length;
+      const pill = api.c.state().shown.main, eventsBefore = typeEvents(), snapshotBefore = api.store.get(KEY);
+      check(prefix + ' · the words are on the real textarea with the core pill still empty',
+        api.el('draft').value === '' && api.c.state().pills[pill].text === '');
+      api.el('draft').value = words;
+      check(prefix + ' · the box now shows the words while no event carried them to the core',
+        api.el('draft').value === words && api.c.state().pills[pill].text === '' &&
+        typeEvents() === eventsBefore);
+      const chipOther = chipOf(other);
+      chipOther.scrollIntoView({block: 'nearest', inline: 'nearest'}); await frames(api);
+      control(api, prefix + ' · the other Manager chip', chipOther, {minW: 40, minH: 24});
+      await tap(api, chipOther);
+      await until(() => api.c.state().pills[pill]?.text === words, 'the chip tap saving the changed words', 3000);
+      check(prefix + ' · the chip tap saves the changed words into the shown core pill',
+        api.c.state().pills[pill].text === words && api.el('draft').value === words, api.c.state().pills[pill]);
+      const savedChanged = JSON.parse(api.store.get(KEY)).snapshot.pills.find(row => row.id === pill);
+      check(prefix + ' · the saved pane_composer_v1 snapshot holds those words', savedChanged?.text === words, savedChanged);
+      check(prefix + ' · the changed selection costs exactly one core type event and one snapshot write',
+        typeEvents() === eventsBefore + 1 && api.store.get(KEY) !== snapshotBefore,
+        {before: eventsBefore, after: typeEvents()});
+      // The unchanged case: the shown pill already holds the box's exact words, so a chip tap adds neither.
+      await until(() => api.el('title').textContent.includes('Manager-Session-354'), 'the other Manager selected', 3000);
+      const samePill = api.c.state().shown.main, eventsSame = typeEvents(), snapshotSame = api.store.get(KEY);
+      check(prefix + ' · the shown pill and box already hold exactly those words',
+        api.c.state().pills[samePill].text === words && api.el('draft').value === words);
+      chipFirst.scrollIntoView({block: 'nearest', inline: 'nearest'}); await frames(api);
+      await tap(api, chipFirst);
+      await until(() => api.el('title').textContent.includes('Manager-Session-355'), 'the first Manager selected again', 3000);
+      check(prefix + ' · an exactly matching shown pill emits no core type event',
+        typeEvents() === eventsSame && api.c.state().pills[samePill]?.text === words,
+        {before: eventsSame, after: typeEvents()});
+      check(prefix + ' · and writes no new snapshot for the same words', api.store.get(KEY) === snapshotSame);
+      check(prefix + ' · no page error in the selection-saves-words probe', api.ctx.errors.length === 0, api.ctx.errors);
+      teardown();
+    };
+
+    // ---- 11 · Destination equivalence: the Manager captured at the tap, through a selection change during a held
+    //           Send and during a structure wait, and through a reconnect mid-Send, on the real Claude and OpenCode
+    //           adapters. The added Managers are invented rows; the fixture's models of their routes are stand-ins.
+    const destinationMatrix = async () => {
+      const prefix = '428 × 748';
+      const claudeA = {uuid: 'cccccccc-3333-4333-8333-333333333333', title: 'Manager-Session-353', index: 353};
+      const claudeB = {uuid: 'dddddddd-4444-4444-8444-444444444444', title: 'Manager-Session-352', index: 352, lifecycle: 'sleeping'};
+      const sidA = 'ses_fixtureAAAAAAA1111', sidB = 'ses_fixtureBBBBBBB2222';
+      const api = await spawn({width: 428, height: 748, storeId: 'destination',
+        claude: [claudeA, claudeB], openCode: [
+          {sessionId: sidA, title: 'Manager-Session-351', witness: witnessFor(sidA)},
+          {sessionId: sidB, title: 'Manager-Session-350', witness: witnessFor(sidB)}]});
+      const chipOf = (surface, id) => surface.d.querySelector('#m-managers button[data-execution-id="' + id + '"]');
+      const select = async (surface, spec, title, what) => {
+        const chip = chipOf(surface, 'cc-' + spec.uuid);
+        chip.scrollIntoView({block: 'nearest', inline: 'nearest'}); await frames(surface);
+        control(surface, prefix + ' · ' + what, chip, {minW: 40, minH: 24});
+        await tap(surface, chip);
+        await until(() => surface.el('title').textContent.includes(title), what + ' selected', 3000);
+      };
+      await until(() => api.d.querySelectorAll('#m-managers button').length >= 5, 'the four invented chips', 3000);
+      // 1 · Claude, held Send: the pill freezes with claudeA captured; the strip then moves to claudeB.
+      await select(api, claudeA, 'Manager-Session-353', 'the first Claude Manager chip');
+      check(prefix + ' · the page shows the captured Claude Manager as selected before the Send',
+        chipOf(api, 'cc-' + claudeA.uuid)?.getAttribute('aria-pressed') === 'true' &&
+        api.el('title').textContent.includes('Manager-Session-353'), {title: api.el('title').textContent});
+      const firstPill = await type(api, 'Held Claude words.');
+      api.ctx.holdSends = 1;
+      const send = await sendReady(api);
+      control(api, prefix + ' · Send', send, {minW: 40, minH: 30});
+      await tap(api, send);
+      await until(() => api.ctx.sendBodies.length === 1 && api.c.state().pills[firstPill].phase === 'sending', 'the held Claude Send', 3000);
+      check(prefix + ' · Claude destination · the tap captured the first Manager',
+        api.ctx.sendBodies[0].executionId === 'cc-' + claudeA.uuid && api.ctx.sendBodies[0].generation === 1 &&
+        api.ctx.sendBodies[0].submitted === 'Held Claude words.' &&
+        api.ctx.sendBodies[0].targetRef === api.ctx.claude.get(claudeA.uuid).targetRef, api.ctx.sendBodies[0]);
+      await select(api, claudeB, 'Manager-Session-352', 'the sleeping Claude Manager chip');
+      check(prefix + ' · the sleeping Manager chip names its lifecycle',
+        /Sleeping/.test(api.el('state').textContent), api.el('state').textContent);
+      const heldPill = await type(api, 'Held words after the selection moved.');
+      api.ctx.sendWaiters.shift()?.();
+      await until(() => !api.c.state().pills[firstPill], 'the held Claude Send acknowledged', 3600);
+      check(prefix + ' · Claude destination · the acknowledged Send clears only its own pill and held its Manager',
+        !api.c.state().pills[firstPill] && api.ctx.sendBodies.length === 1 &&
+        api.c.state().pills[heldPill].text === 'Held words after the selection moved.',
+        {sent: api.ctx.sendBodies.map(body => body.executionId), held: api.c.state().pills[heldPill]?.text});
+      // 2 · Claude, reconnect mid-Send: the sleeping Manager's own Send reconnects first, and the page's delivery
+      //     carries the handle the reconnect issued rather than the one captured before it.
+      const reconnectPill = await type(api, 'Words for the sleeping Manager.');
+      const sleepingHandle = api.ctx.claude.get(claudeB.uuid).targetRef;
+      api.ctx.holdReconnect = 1;
+      const reconnectSend = await sendReady(api);
+      control(api, prefix + ' · Send to the sleeping Manager', reconnectSend, {minW: 40, minH: 30});
+      await tap(api, reconnectSend);
+      await until(() => api.ctx.reconnectWaiters.length === 1, 'the reconnect in flight', 3600);
+      const reconnectAt = api.ctx.reconnects.at(-1);
+      check(prefix + ' · Claude destination · a sleeping Manager reconnects before its Send',
+        reconnectAt?.executionId === 'cc-' + claudeB.uuid && reconnectAt.generation === 1, reconnectAt);
+      api.ctx.reconnectWaiters.shift()?.();
+      await until(() => api.ctx.sendBodies.length === 2 && !api.c.state().pills[reconnectPill], 'the reconnected Send acknowledged', 5000);
+      check(prefix + ' · Claude destination · the Send carries the reconnect\'s freshened handle and the same execution',
+        api.ctx.sendBodies[1].executionId === 'cc-' + claudeB.uuid &&
+        api.ctx.sendBodies[1].targetRef === api.ctx.claude.get(claudeB.uuid).targetRef &&
+        api.ctx.sendBodies[1].targetRef !== sleepingHandle &&
+        api.ctx.sendBodies[1].submitted === 'Words for the sleeping Manager.', api.ctx.sendBodies[1]);
+      // 3 · Claude, structure wait: claudeA is captured; the strip moves to claudeB while the pass runs.
+      await select(api, claudeA, 'Manager-Session-353', 'the first Claude Manager chip again');
+      const structured = await type(api, 'Claude structured words.');
+      api.ctx.holdStructure = true;
+      const menu = api.el('refine-menu');
+      control(api, prefix + ' · Refine…', menu, {minW: 40, minH: 30});
+      await tap(api, menu);
+      await until(() => !api.el('refine-choices').hidden, 'the Refine choices', 2400);
+      const structureSend = api.el('structure-send');
+      control(api, prefix + ' · Structure pass, then Send', structureSend, {minW: 40, minH: 30});
+      await tap(api, structureSend);
+      await until(() => api.ctx.structureWaiters.length === 1, 'the structure request', 3600);
+      check(prefix + ' · Claude destination · the structured Send waits as a waiting pill with two posts behind it',
+        api.c.state().pills[structured].phase === 'waiting' && api.ctx.sendBodies.length === 2);
+      await select(api, claudeB, 'Manager-Session-352', 'the second Claude Manager chip during the structure wait');
+      api.ctx.structureReply = [];
+      api.ctx.holdStructure = false;
+      api.ctx.structureWaiters.shift()?.();
+      await until(() => api.ctx.sendBodies.length === 3, 'the structured Send after the selection change', 3600);
+      check(prefix + ' · Claude destination · a selection change during a structure wait never retargets the Send',
+        api.ctx.sendBodies[2].executionId === 'cc-' + claudeA.uuid &&
+        api.ctx.sendBodies[2].submitted === 'Claude structured words.', api.ctx.sendBodies[2]);
+      check(prefix + ' · Claude destination · no page error in the Claude cells', api.ctx.errors.length === 0, api.ctx.errors);
+      teardown();
+
+      // 4 · OpenCode, held Send: sidA captured at the tap, then the strip moves to sidB.
+      const oc = await spawn({width: 428, height: 748, storeId: 'destination-oc', claude: [claudeA], openCode: [
+        {sessionId: sidA, title: 'Manager-Session-351', witness: witnessFor(sidA)},
+        {sessionId: sidB, title: 'Manager-Session-350', witness: witnessFor(sidB)}]});
+      const ocSelect = async (sid, title, what) => {
+        const chip = chipOf(oc, sid);
+        chip.scrollIntoView({block: 'nearest', inline: 'nearest'}); await frames(oc);
+        control(oc, prefix + ' · ' + what, chip, {minW: 40, minH: 24});
+        const seen = () => requests.filter(row => row.boot === oc.bootId && row.path === '/api/opencode/manager' &&
+          String(row.query || '').includes('id=' + sid)).length;
+        const before = seen();
+        await tap(oc, chip);
+        await until(() => oc.el('title').textContent.includes(title), what + ' selected', 3000);
+        // The page's own state read revalidates this Manager's witness before any Send may use it.
+        await until(() => seen() > before, what + ' validated by its own state read', 4000);
+        await frames(oc);
+      };
+      await until(() => chipOf(oc, sidA) && chipOf(oc, sidB), 'the OpenCode Manager chips', 3000);
+      await ocSelect(sidA, 'Manager-Session-351', 'the first OpenCode Manager chip');
+      const ocPill = await type(oc, 'Held OpenCode words.');
+      oc.ctx.holdOcSends = 1;
+      const ocSend = await sendReady(oc);
+      control(oc, prefix + ' · OpenCode Send', ocSend, {minW: 40, minH: 30});
+      await tap(oc, ocSend);
+      await until(() => oc.ctx.ocOps.size === 1 && oc.c.state().pills[ocPill].phase === 'sending', 'the held OpenCode Send', 5000);
+      const prepared = [...oc.ctx.ocOps.values()][0];
+      check(prefix + ' · OpenCode destination · the tap captured the first Manager in its exact intent',
+        prepared.intent.target.sessionId === sidA && prepared.intent.submitted === 'Held OpenCode words.' &&
+        prepared.intent.delivery === 'steer', prepared.intent);
+      await ocSelect(sidB, 'Manager-Session-350', 'the second OpenCode Manager chip');
+      const ocHeld = await type(oc, 'OpenCode words after the selection moved.');
+      oc.ctx.sendWaiters.shift()?.();
+      await until(() => !oc.c.state().pills[ocPill], 'the held OpenCode Send acknowledged', 5000);
+      check(prefix + ' · OpenCode destination · Acknowledgement clears only its own pill; one delivery to the tap\'s session',
+        !oc.c.state().pills[ocPill] && oc.ctx.ocDeliveries.length === 1 &&
+        oc.ctx.ocDeliveries[0].sessionId === sidA && oc.ctx.ocDeliveries[0].text === 'Held OpenCode words.' &&
+        oc.c.state().pills[ocHeld].text === 'OpenCode words after the selection moved.', oc.ctx.ocDeliveries);
+      // 5 · OpenCode, structure wait: capture sidA, then move to sidB while the pass runs.
+      await ocSelect(sidA, 'Manager-Session-351', 'the first OpenCode Manager chip again');
+      const ocStruct = await type(oc, 'OpenCode structured words.');
+      oc.ctx.holdStructure = true;
+      control(oc, prefix + ' · OpenCode Refine…', oc.el('refine-menu'), {minW: 40, minH: 30});
+      await tap(oc, oc.el('refine-menu'));
+      await until(() => !oc.el('refine-choices').hidden, 'the OpenCode Refine choices', 2400);
+      control(oc, prefix + ' · OpenCode Structure pass, then Send', oc.el('structure-send'), {minW: 40, minH: 30});
+      await tap(oc, oc.el('structure-send'));
+      await until(() => oc.ctx.structureWaiters.length === 1, 'the OpenCode structure request', 5000);
+      check(prefix + ' · OpenCode destination · the structured Send waits as a waiting pill with one delivery posted',
+        oc.c.state().pills[ocStruct].phase === 'waiting' && oc.ctx.ocDeliveries.length === 1);
+      await ocSelect(sidB, 'Manager-Session-350', 'the second OpenCode Manager chip again');
+      oc.ctx.structureReply = [];
+      oc.ctx.holdStructure = false;
+      oc.ctx.structureWaiters.shift()?.();
+      await until(() => oc.ctx.ocDeliveries.length === 2, 'the OpenCode structured Send', 6000);
+      check(prefix + ' · OpenCode destination · a selection change during a structure wait never retargets the Send',
+        oc.ctx.ocDeliveries[1].sessionId === sidA && oc.ctx.ocDeliveries[1].text === 'OpenCode structured words.',
+        oc.ctx.ocDeliveries[1]);
+      check(prefix + ' · OpenCode destination · one operation id and one native id per delivery',
+        new Set(oc.ctx.ocDeliveries.map(row => row.operationId)).size === oc.ctx.ocDeliveries.length &&
+        new Set(oc.ctx.ocDeliveries.map(row => row.nativeId)).size === oc.ctx.ocDeliveries.length,
+        oc.ctx.ocDeliveries);
+      check(prefix + ' · OpenCode destination · no page error in the OpenCode cells', oc.ctx.errors.length === 0, oc.ctx.errors);
+      teardown();
+    };
+
     try {
       await coreFlow(428);
       await coreFlow(375);
@@ -797,13 +1239,17 @@
       await reloadWhileSending();
       await storageFailureDuplicate();
       await manualStructure();
+      await selectionSavesWords();
+      await destinationMatrix();
     } finally {
       teardown();
     }
 
     check('only the declared inert routes were used (no live provider, host or process)',
-      requests.every(row => row.external || row.method === 'GET' || row.path === '/api/dictation' || row.path === '/api/claude/send'),
-      requests.filter(row => !(row.external || row.method === 'GET' || row.path === '/api/dictation' || row.path === '/api/claude/send')));
+      requests.every(row => row.external || row.method !== 'POST' || ['/api/dictation', '/api/claude/send', '/api/claude/reconnect',
+        '/api/opencode/intent', '/api/opencode/send'].includes(row.path)),
+      requests.filter(row => !(row.external || row.method !== 'POST' || ['/api/dictation', '/api/claude/send', '/api/claude/reconnect',
+        '/api/opencode/intent', '/api/opencode/send'].includes(row.path))));
     check('no page script threw an uncaught error', errors.length === 0, errors);
     deliveries = [...ledger.values()].map(entry => ({id: entry.record.message_uuid, deliveries: entry.deliveries,
       posts: entry.posts, words: entry.record.submitted}));
@@ -816,7 +1262,8 @@
   results.textContent = JSON.stringify({checks, passed: checks.length - failed, failed, observations, errors, requests, passes,
     deliveries, scripts: discovered.scripts, styles: discovered.styles,
     evidence: 'Complete actual m.html in a same-origin frame at CDP device metrics with trusted touches; inert dictation, ' +
-      'provider and transport; a fixture-native Claude receipt ledger stands in for the durable native receipt store. ' +
-      'Not a live provider, native host, process or physical-device proof.'}, null, 2);
+      'provider and transport; a fixture-native Claude receipt ledger stands in for the durable native receipt store, ' +
+      'and closed models of the Claude reconnect and OpenCode intent/execute/receipt routes stand in for those durable ' +
+      'owners. Not a live provider, native host, process or physical-device proof.'}, null, 2);
   document.body.dataset.testPassed = String(checks.length > 0 && failed === 0);
 })();
