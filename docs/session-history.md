@@ -27,7 +27,7 @@ into a request thread.
 | `dirname(archive_path)/history-operations.log` | Permanent restore/prune/backfill receipts from `history_log`; never rotated or selected by plan retention |
 | `dirname(archive_path)/history-operations-legacy.log.gz` | Original mixed log preserved by `preserve_history_log`; durable evidence, not a cleanup candidate |
 | `dirname(archive_path)/prune-plan-<UTC>.json` | Each real/dry trim run's unchanged plan; its writer keeps newest `trim_plans_keep` only once `retention_rules_enabled` is on, subject to reported errors/overlap; count is not a byte bound |
-| `lock_dir/history-run.lock` | History's one run lock (`flock`, WSL disk only): held by `capture`, `sweep` and a real `prune`; names its holder's verb, pid and start |
+| `lock_dir/history-run.lock` | WSL `flock` compatibility fence: legacy binaries hold it exclusively; new captures, maintenance and session publications hold it shared. Separate admission and publication locks are described below |
 
 The Manager Library (`library_dir`) holds `history/`, `item-favorites/`
 (☆ single messages and tool calls, written by the pane), `app-marks/` (every other
@@ -41,9 +41,10 @@ sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
 the same path as `rebuild`); a bad image stops the writer instead. Republishing a
 month never drops a conversation that is in the old image but has no archive row
 at all: it is carried over verbatim (the header's `carried` count). Two archive runs may overlap: SQLite
-serializes their transactions. The one lock file is `history-run.lock`
-(§ *Background operation*): it keeps the capture out of the sweep and any trim.
-There is no source cache, retry loop or TTL. Conversation history and backups have no retention cap; the trim-plan
+serializes their transactions. Separate admission and per-session publication
+locks (§ *Background operation*) let captures run beside sweeps without changing a
+trim's verified rows. There is no conversation source cache, retry loop or TTL.
+Conversation history and backups have no retention cap; the trim-plan
 count rule below is separate. Telemetry uses `oc_telemetry`'s own existing read-only
 sources and incremental cache.
 
@@ -120,7 +121,7 @@ run takes; the same transcript still torn and unchanged at the next run, or torn
 for an hour, fails the run. A conversation its owner deleted after the run listed
 it (a fresh OpenCode 404, a vanished transcript) is recorded as `gone`. An
 unreachable source (the host, OpenCode, the transcript folder) fails the run; a
-held run lock is an expected skip (exit 0).
+held capture admission lock or legacy exclusive run is an expected skip (exit 0).
 `status` shows `capture_state` (`ok`, `failed`, `stale` past 45 minutes, `never`),
 `capture_age_minutes` and `last_capture`.
 
@@ -418,19 +419,45 @@ from the checkout you want systemd to use, as the user who runs History (it uses
 Check `oc.sh history status` for `capture_timer` and `capture_state`, or
 `journalctl -u oc-history-capture.service` for individual runs.
 
-**One run lock**, `lock_dir/history-run.lock` (`history_lock`), keeps the
-capture apart from the sweep and from every real trim (`history prune`,
-`sessions --prune`, the sweep's own), so no capture lands inside the sweep's
-export-then-trim or between a trim's verification and its deletion. A capture
-that finds it held skips (exit 0; the next run takes it). A sweep or a real prune
-waits up to 15 minutes for a capture, then exits 1 without trimming or writing
-`last_sweep_at`, so the App's next check runs the sweep again. Dry runs and the
-other verbs take no lock.
+**Capture and maintenance have independent admission.**
+`lock_dir/history-maintenance.lock` (`history_lock`) serializes sweeps and real
+trims (`history prune`, `sessions --prune`, the sweep's own); only this admission
+is re-entrant. `history-capture.lock` admits one capture at a time. New captures,
+maintenance and archive-only publications also hold `history-run.lock` shared
+through their protected work. Legacy binaries still need it exclusive, so an
+already-running legacy sweep excludes capture until natural exit, with no
+marker check or compatibility race. Capture never waits on either admission
+lock; another capture or a legacy exclusive holder causes the existing expected
+skip (exit 0). Maintenance waits up to 15 minutes per lock acquisition, then exits
+1; a sweep that cannot start writes no `last_sweep_at`, so the App checks again.
+
+**Publication locks protect only the keys being trimmed**, under
+`lock_dir/history-sessions/`. Every session writer tries its key without waiting;
+a busy key is reported as `deferred`, not unchanged or incomplete, and the
+capture continues other keys. The next capture retries it. Each trim action
+locks its whole planned removal closure before the fresh membership, status,
+star and verification checks, through verified originals, deletion and stamping.
+An enlarged closure stays live for replanning. The same verification gate runs
+again after original creation; changed sources stay live. A deferred key either
+remains live for capture or keeps its verified History copy and full original.
+Atomic row/body/unit commits still reject older snapshots and trimmed-row
+overwrites. Native source writers take no History lock: ended/idle eligibility
+and fresh witnesses retain the existing race boundary at the backend.
+
+A new sweep therefore adds no admission or publication-lock wait to capture;
+SQLite retains its 10-second busy timeout. This is not a wall-clock bound on the
+capture's own source reads or reductions. Exports remain read snapshots: a newer
+capture can make an image stale, in which case verification refuses trimming
+until the existing export writer heals it. Dry-run trims take no admission or
+publication lock.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
 unit seal metadata, publishes every missing/stale export, and records its counts
 and completion time. Only when `trim_enabled` is true does it then call
 the same trim executor; when false it adds no trim plan or host/Workflowy call.
+Within one trim run, relay state files are listed, reread and hashed at every
+recheck. Only decoding and session-id extraction from identical bytes are reused;
+changed bytes and read failures remain fresh, with no cached eligibility.
 The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
 `oc_sessions.seal_created_ms` for sealed roots: two Workflowy reads per sealed
@@ -449,8 +476,10 @@ ships false, with `trim_plans_keep` 3. Errors or overlapping passes can leave
 surplus; the next successful quiescent writer converges, without bounding growing
 plan bytes (later W3-U4/U5 work). No end-of-command rotator or new restart is added.
 
-The CLI and seal trigger activate when these scripts are merged. The daily
-thread activates at the Manager App's next normal restart; its first production
+The CLI and seal trigger activate when these scripts are merged. An existing
+daily thread uses updated scripts for its next child; a running child keeps its
+loaded code until it exits. The thread itself starts at the Manager App's normal
+start or restart; its first production
 backfill waits at least the configured start delay. No service is restarted by
 the archiver. Trimming scripts activate on merge; `forget` activation is the
 Manager's host restart, never something this command performs. Conversation

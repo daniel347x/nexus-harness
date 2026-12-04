@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import tarfile
 import threading
+import time
 
 import pytest
 
 import oc_history as h
 from test_oc_history import (CC, MS, OC, SID, UUID, FakeSources, FakeTelemetry, append_turn,
                              archive_env, body, data_rows, export_lines, fake_oc_delete,
-                             isolated_settings, oc_info, trim_env)
+                             isolated_settings, jsonl, oc_info, record, trim_env)
 from test_oc_history_capture import capture
 
 REAL_RELAY_NAMED = h.relay_named
@@ -126,6 +127,35 @@ def test_capture_cannot_publish_between_original_and_delete_but_other_keys_can(t
         assert result['skipped'][0]['reason'] == 'witness-changed'
         assert capture(e, monkeypatch, capsys)[1]['archived'] == 1
         assert body(e.con, OC)[-1]['text'] == 'later snapshot must not be stamped over the original'
+
+
+def test_final_gate_checks_a_changed_claude_child_not_only_the_main(trim_env, monkeypatch, capsys):
+    e = trim_env
+    path = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
+    jsonl(path, [record('user', 'child before the original')])
+    child = CC + '/agent-child'
+    e.sources._transcripts = None
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    h.export_archive(e.con)
+    e.host.implemented = ['forget']
+    original = h.write_originals
+
+    def child_changes(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[2]['key'] == CC:
+            with path.open('ab') as stream:
+                stream.write((json.dumps(record('user', 'child after the original')) + '\n').encode())
+        return result
+    monkeypatch.setattr(h, 'write_originals', child_changes)
+    fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert result['deleted'] == [OC] and not result['failures']
+    assert result['skipped'][0] == {'key': CC, 'reason': 'witness-changed', 'blocked_by': child}
+    assert not any(method == 'forget' for method, _ in e.host.calls)
+    assert all(e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()[0] is None
+               for key in (CC, child))
+    assert capture(e, monkeypatch, capsys)[1]['archived'] == 1
+    assert body(e.con, child)[-1]['text'] == 'child after the original'
 
 
 @pytest.mark.parametrize('stage', ['recheck', 'original', 'delete', 'stamp'])
@@ -286,6 +316,62 @@ def test_a_capture_skips_only_another_capture_or_a_legacy_maintenance_run(archiv
         finally:
             os.close(fd)
     assert capture(e, monkeypatch, capsys)[1]['state'] == 'ok'
+
+
+@pytest.mark.parametrize('participant', ['capture', 'maintenance', 'publication'])
+def test_legacy_exclusion_is_a_held_kernel_fence_not_a_marker_check(archive_env, participant):
+    s = settings()
+    context = (h.history_capture_lock(s) if participant == 'capture' else h.history_lock(s, 'sweep')
+               if participant == 'maintenance' else h.history_session_locks(s, [OC], 'archive'))
+    path = Path(s.lock_dir) / h.HISTORY_LOCK_NAME
+    with context:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the whole-run shared fence really left
+    finally:
+        os.close(fd)
+
+
+def test_capture_inside_maintenance_does_not_reenter_its_own_admission(archive_env):
+    with h.history_lock(settings(), 'sweep'):
+        with h.history_lock(settings(), 'prune'):  # only maintenance is re-entrant
+            with h.history_capture_lock(settings()):
+                with pytest.raises(h.HistoryBusy):
+                    with h.history_capture_lock(settings()):
+                        pytest.fail('capture admission silently re-entered')
+
+
+def test_archive_only_writer_defers_behind_a_legacy_exclusive_run(archive_env):
+    e = archive_env
+    s = settings()
+    path = Path(s.lock_dir) / h.HISTORY_LOCK_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+        assert set(result['deferred']) == {CC, OC} and result['archived'] == 0 and not result['failures']
+    finally:
+        os.close(fd)
+    assert h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)['archived'] == 2
+
+
+def test_busy_publication_lock_has_a_bounded_prune_wait(trim_env, monkeypatch):
+    e = trim_env
+    monkeypatch.setattr(h, 'HISTORY_LOCK_WAIT_SECONDS', 0.05)
+    calls = fake_oc_delete(e, monkeypatch)
+    with h.history_session_locks(settings(), [OC], 'blocked publisher'):
+        start = time.monotonic()
+        result = e.run()
+        assert time.monotonic() - start < 2
+    assert calls == [] and not result['deleted'] and not result['failures']
+    assert 'blocked publisher' in result['skipped'][0]['reason']
 
 
 def test_relay_extraction_reuses_only_identical_bytes_and_observes_every_change(tmp_path, monkeypatch):

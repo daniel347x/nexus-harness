@@ -1603,7 +1603,8 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
     return result
 
 
-HISTORY_LOCK_NAME = 'history-run.lock'   # in lock_dir, on the WSL disk: flock is unreliable on /mnt/* (drvfs)
+HISTORY_LOCK_NAME = 'history-run.lock'   # legacy exclusive runs; new participants hold this shared for compatibility
+HISTORY_MAINTENANCE_LOCK_NAME = 'history-maintenance.lock'
 HISTORY_CAPTURE_LOCK_NAME = 'history-capture.lock'
 HISTORY_LOCK_WAIT_SECONDS = 900          # maintenance admission and per-key publication waits; capture never waits
 _history_lock_held = threading.local()   # re-entry in one thread: the sweep's own prune runs inside its lock
@@ -1618,18 +1619,12 @@ class HistoryBusy(RuntimeError):
         super().__init__(f"the {what} (pid {holder.get('pid', '?')}, since {holder.get('since', '?')}) holds the History lock")
 
 
-# @beacon[
-#   id=opc-history@history_lock,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=History's WSL flock primitive: maintenance shares history-run.lock, captures have independent admission, and session publication locks protect verified removal closures. Only the maintenance lock is re-entrant, by exact path; a busy lock waits at most wait_seconds then raises HistoryBusy. Maintenance advertises the per-session protocol for legacy capture compatibility.,
-# ]
 @contextmanager
-def history_lock(settings, verb, *, wait_seconds=0, lock_name=HISTORY_LOCK_NAME):
-    """Hold one WSL flock; only maintenance may re-enter its exact lock path."""
+def _history_file_lock(settings, verb, lock_name, *, wait_seconds=0, shared=False, reentrant=False):
+    """One WSL flock; shared holders never rewrite the legacy diagnostic record."""
     path = Path(settings.lock_dir) / lock_name
     held = getattr(_history_lock_held, 'paths', set())
-    if lock_name == HISTORY_LOCK_NAME and path in held:
+    if reentrant and path in held:
         yield
         return
     if str(path.absolute()).startswith('/mnt/'):
@@ -1641,7 +1636,7 @@ def history_lock(settings, verb, *, wait_seconds=0, lock_name=HISTORY_LOCK_NAME)
         deadline, told = time.monotonic() + wait_seconds, False
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 try:
@@ -1654,65 +1649,72 @@ def history_lock(settings, verb, *, wait_seconds=0, lock_name=HISTORY_LOCK_NAME)
                 if not told:
                     print(f'history {verb}: waiting for {HistoryBusy(holder)} to be released', file=sys.stderr, flush=True)
                     told = True
-                time.sleep(1)
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(), 'publication_locks': 1,
-                               'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}).encode(), 0)
-        _history_lock_held.paths = held
-        held.add(path)
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+        if not shared:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, compact({'verb': verb, 'pid': os.getpid(),
+                                   'since': datetime.now(timezone.utc).isoformat(timespec='seconds')}).encode(), 0)
+        if reentrant:
+            _history_lock_held.paths = held
+            held.add(path)
         try:
             yield
         finally:
-            held.discard(path)
-            os.ftruncate(fd, 0)
+            if reentrant:
+                held.discard(path)
+            if not shared:
+                os.ftruncate(fd, 0)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
 
 # @beacon[
+#   id=opc-history@history_lock,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Maintenance admission: exclusive history-maintenance.lock serializes sweeps and real prunes, re-entrant only by exact path in one thread. A shared history-run.lock held for the whole run excludes legacy exclusive capture/sweep/prune binaries atomically, without excluding new captures. Busy maintenance waits at most wait_seconds, then raises HistoryBusy.,
+# ]
+@contextmanager
+def history_lock(settings, verb, *, wait_seconds=0):
+    """Serialize maintenance, sharing the legacy fence with all new captures."""
+    with _history_file_lock(settings, verb, HISTORY_MAINTENANCE_LOCK_NAME,
+                            wait_seconds=wait_seconds, reentrant=True):
+        with _history_file_lock(settings, verb, HISTORY_LOCK_NAME, wait_seconds=wait_seconds, shared=True):
+            yield
+
+
+# @beacon[
 #   id=opc-history@history_capture_lock,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Capture-only admission, independent of new maintenance runs. Briefly probe the legacy run lock: an already-running holder without publication_locks still excludes capture until it exits; a protocol-aware sweep or prune does not. Never release another process's lock, unlink its file, or wait for maintenance.,
+#   comment=Capture-only exclusive admission plus a shared history-run.lock held for the whole capture: new maintenance shares that fence, while legacy exclusive holders still exclude capture until natural exit. Kernel flock modes arbitrate compatibility without marker reads or a check/use gap. Neither acquisition waits or re-enters maintenance.,
 # ]
 @contextmanager
 def history_capture_lock(settings):
-    """Separate capture admission; honor an already-running legacy whole-run lock."""
-    with history_lock(settings, 'capture', lock_name=HISTORY_CAPTURE_LOCK_NAME):
-        path = Path(settings.lock_dir) / HISTORY_LOCK_NAME
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                try:
-                    holder = json.loads(os.pread(fd, 4096, 0) or b'{}')
-                except ValueError:
-                    holder = {}
-                if not isinstance(holder, dict) or holder.get('publication_locks') != 1:
-                    raise HistoryBusy(holder if isinstance(holder, dict) else {}) from None
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-        yield
+    """Independent admission with an atomic shared fence against legacy runs."""
+    with _history_file_lock(settings, 'capture', HISTORY_CAPTURE_LOCK_NAME):
+        with _history_file_lock(settings, 'capture', HISTORY_LOCK_NAME, shared=True):
+            yield
 
 
 # @beacon[
 #   id=opc-history@history_session_locks,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Per-session WSL publication locks: writers try one key without waiting; pruning locks its whole planned removal closure before fresh verification through original/deletion/stamping. Busy unrelated keys never block a capture pass. Deterministic key order and ExitStack release partial acquisitions and every exceptional exit; lock files are stable and never unlinked under a waiter.,
+#   comment=Per-session WSL publication locks: writers try one key without waiting; pruning locks its whole planned removal closure before fresh verification through original/deletion/stamping. A shared legacy fence also protects archive-only writers from old exclusive maintenance. Busy unrelated keys never block capture; deterministic key order and ExitStack release partial acquisitions and every exception. Stable lock files are never unlinked under a waiter.,
 # ]
 @contextmanager
 def history_session_locks(settings, keys, verb, *, wait_seconds=0):
     """Exclude publication only for these permanent keys, never for a whole sweep."""
     with ExitStack() as stack:
+        stack.enter_context(_history_file_lock(settings, verb, HISTORY_LOCK_NAME,
+                                                wait_seconds=wait_seconds, shared=True))
         for key in sorted(set(keys)):
             name = 'history-sessions/' + hashlib.sha256(key.encode('utf-8')).hexdigest() + '.lock'
-            stack.enter_context(history_lock(settings, verb, wait_seconds=wait_seconds, lock_name=name))
+            stack.enter_context(_history_file_lock(settings, verb, name, wait_seconds=wait_seconds))
         yield
+
 
 def tripwire_halt() -> str | None:
     """The sentinel tripwire's halt reason while one stands (oc_tripwire.halt_in_force), else None; never raises."""
@@ -3838,6 +3840,10 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     Captures try these locks without waiting and continue unrelated keys. The
     same R7 gate runs again after originals, so a source observed changing by a
     deferred capture is not deleted under the original's earlier witness.
+    History's locks exclude archive publication, not native source writers.
+    Ended/idle eligibility and fresh witnesses retain the existing live-source
+    race boundary: no History lock can atomically stop a backend resuming after
+    the final witness check.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
