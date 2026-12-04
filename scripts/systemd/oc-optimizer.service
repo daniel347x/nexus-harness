@@ -1,0 +1,21 @@
+[Unit]
+Description=The wall-clock optimizer's doorbell (opencode-companion oc.sh optimizer sweep): overdue passes reminded, the once-over started
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+# Reminds a running program's Conductor, once per due period, when its wall-clock optimizer pass is 30 minutes overdue
+# (after two unanswered reminders, one notice to the inbox), and starts the once-over across programs (one fresh
+# frontier seat through the Desk's launcher, memory.seats.start_seat; its doctrine agents/memory/fleet-optimizer.md)
+# every six hours while two or more programs are active. It starts nothing inside a program, stops no running work, and
+# does nothing while the tripwire's halt stands. Design [ap:G6ZET3] §5, §7.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" optimizer sweep
+TimeoutStartSec=10min
+Nice=10
+ProtectSystem=full

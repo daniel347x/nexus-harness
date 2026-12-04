@@ -1951,6 +1951,36 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
   `--check` reports without restarting. Probably unnecessary once the stall program's Unit 2 (an observer that
   survives proxy restarts) is installed.
 
+## The wall-clock optimizer: `oc.sh optimizer`
+
+A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh, by room) that a
+program's Conductor starts every two to six hours to find any way the program could finish sooner; it rewrites the
+program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority
+[ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
+
+- `start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]`: refuses while a pass runs (exit 2); builds the digest;
+  picks the first open rung (not closed by the program's allocator line, not at its wall; exit 3 when none); writes the
+  socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
+  root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
+- `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
+  (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
+  `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
+  session stamped `ANALYST.wallclock`.
+- `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
+  test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
+- `sweep [--dry-run]`: the doorbell, `oc-optimizer.timer` every 30 minutes. A running program with a live Conductor,
+  work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
+  doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
+  notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
+  nothing while the tripwire's halt stands.
+- `fleet [--dry-run]`: the once-over across programs, started by the sweep every six hours while two or more programs are
+  active: one fresh Opus 5.5 xhigh seat through the Desk's launcher (`memory.seats.start_seat`, kind `fleet-optimizer`,
+  doctrine `agents/memory/fleet-optimizer.md`), its run folder `…/optimizer/fleet/FO-‹stamp›/` (`run.json`,
+  `brief.md`, its `report.md`). It tells the inbox only when something is worth acting on.
+- `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
+  enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
+  engine's minute check watches it (`oc_engine.JOBS`), quiet while it is not installed.
+
 ## The allocator overlay
 
 `oc.sh allocator_queue` is the one writer of Dan's YAML status page [ap:153CP4]:

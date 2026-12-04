@@ -88,6 +88,8 @@ def test_digest_cli_writes_its_folder(tmp_path, monkeypatch):
 # ------------------------------------------------------------------------------ start · done · skip · status
 
 import json
+from pathlib import Path
+
 import pytest
 
 HOUR = 3600
@@ -313,3 +315,179 @@ def test_the_optimizers_own_passes_are_support_in_the_digest():
     assert not O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · IMPLEMENTER"})
     s = session("p", "WALL-CLOCK OPTIMIZER", [(0, 30)])
     assert O.critical_path([s], {}, 0, 60 * MIN)["primary_sessions"] == []
+
+
+# ------------------------------------------------------------------------------ sweep · fleet · install
+
+def live(**over):
+    """Program Core's facts for a running program with a live Conductor, working now, first started 3 h ago."""
+    return {"status": "running", "conductor": {"session": "cc-cond", "number": 1, "state": "idle"},
+            "activity": "resting", "first_started": NOW - 3 * HOUR, "last_active": NOW - 60, "passes": [], **over}
+
+
+def test_doorbell_rings_after_the_grace_once_per_period_then_tells_the_inbox():
+    st = {}
+    due = NOW - 3 * HOUR + 2 * HOUR                      # the first pass fell due an hour ago
+    assert O.doorbell(st, live(first_started=NOW - 2 * HOUR - 10 * 60), NOW)[1].startswith("due ")   # inside the grace
+    action, why, rem = O.doorbell(st, live(last_active=NOW), NOW)
+    assert action == "ring" and "reminder 1" in why and rem == {"due": due, "sent": [], "inbox": None}
+    st["reminders"] = {**rem, "sent": [NOW]}
+    assert O.doorbell(st, live(last_active=NOW + HOUR), NOW + HOUR)[0] == "none"                       # once per due period
+    action, why, rem = O.doorbell(st, live(last_active=NOW + O.REMIND_EVERY_S), NOW + O.REMIND_EVERY_S)
+    assert action == "ring" and "reminder 2" in why
+    st["reminders"] = {**rem, "sent": [NOW, NOW + O.REMIND_EVERY_S]}
+    assert O.doorbell(st, live(last_active=NOW + O.REMIND_EVERY_S + HOUR), NOW + O.REMIND_EVERY_S + HOUR)[0] == "none"
+    action, why, rem = O.doorbell(st, live(last_active=NOW + 2 * O.REMIND_EVERY_S), NOW + 2 * O.REMIND_EVERY_S)
+    assert action == "inbox" and "2 reminders" in why
+    st["reminders"] = {**rem, "inbox": NOW + 2 * O.REMIND_EVERY_S}
+    assert O.doorbell(st, live(last_active=NOW + 5 * O.REMIND_EVERY_S), NOW + 5 * O.REMIND_EVERY_S)[0] == "none"      # silent after the inbox
+    st["last_done"] = {"at": NOW + 5 * O.REMIND_EVERY_S, "next": NOW + 5 * O.REMIND_EVERY_S + HOUR}
+    st["last_start"] = {"at": NOW + 5 * O.REMIND_EVERY_S - 600, "session": "cc-p"}
+    later = NOW + 5 * O.REMIND_EVERY_S + HOUR + O.GRACE_S + 60                  # a new due: a new period
+    action, _why, rem = O.doorbell(st, live(last_active=later - 60), later)
+    assert action == "ring" and rem["sent"] == [] and rem["inbox"] is None
+
+
+@pytest.mark.parametrize("facts_over, state, words", [
+    ({"status": "done"}, {}, "status done"),
+    ({"status": "halted"}, {}, "status halted"),
+    ({"conductor": None}, {}, "no live Conductor"),
+    ({"activity": "no live Conductor"}, {}, "no live Conductor"),
+    ({"last_active": NOW - 31 * 60}, {}, "no work in the last 30 minutes"),
+    ({"passes": [{"sid": "cc-p", "started": NOW - 600, "state": "busy", "at": NOW}]}, {}, "running"),
+    ({}, {"skip": {"at": NOW, "until": NOW + HOUR, "until_done": False, "why": "short"}}, "skipped"),
+    ({}, {"last_start": {"at": NOW - HOUR, "session": "cc-p"}, "last_done": {"at": NOW - 600, "none": True, "why": "w"}},
+     "none"),
+    ({}, {"last_start": {"at": NOW - HOUR, "session": "cc-p"}, "last_done": {"at": NOW - 600, "next": NOW + HOUR}},
+     "later"),
+    ({"error": "store unreadable"}, {}, "Program Core unreadable"),
+])
+def test_doorbell_exclusions(facts_over, state, words):
+    action, why, _rem = O.doorbell(state, live(**facts_over), NOW)
+    assert action == "none" and words in why
+
+
+def test_an_allocator_pause_halt_stop_or_zero_lines_holds_the_doorbell():
+    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · pause · words [ap:ROOTAA] · why: hot"})])
+    assert O.paused_by_line([("root", {"state": "stopped"})])
+    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · run · w [ap:ROOTAA] · lines 0 held by Dan"})])
+    assert O.paused_by_line([("root", {"last_line": "🎛️ ALLOCATOR · run · w [ap:ROOTAA] · lines 2 · closed: go"})]) is None
+    assert O.paused_by_line([]) is None
+
+
+@pytest.fixture
+def sweep_env(state, monkeypatch):
+    sent = {"ring": [], "inbox": [], "fleet": []}
+    monkeypatch.setattr(O, "STATE", state)
+    monkeypatch.setattr(O, "halted", lambda: None)
+    monkeypatch.setattr(O, "running_programs", lambda: (["[ap:ROOTAA]", "[ap:ROOTBB]"], None))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: live(name=f"PROGRAM · {p}"))
+    return sent
+
+
+def stubs(sent, line=None):
+    return dict(ring=lambda p, text: sent["ring"].append((p, text)) or (0, "delivered"),
+                inbox=lambda text: sent["inbox"].append(text) or (0, "delivered"),
+                start_fleet=lambda now: sent["fleet"].append(now) or {"state": "started", "run": "FO-x"},
+                lines=lambda p: ([("q", {"last_line": line})] if line else [], None))
+
+
+def test_sweep_rings_records_and_starts_the_once_over(sweep_env, state):
+    result = O.sweep(NOW, **stubs(sweep_env))
+    assert [r["action"] for r in result["programs"]] == ["ring", "ring"]
+    program, text = sweep_env["ring"][0]
+    assert program == "[ap:ROOTAA]" and text.startswith("🏎️ Wall-clock optimizer due · [ap:ROOTAA] · last pass never")
+    assert "(a script's reminder, not Dan's or the Manager's)" in text and 'optimizer start "[ap:ROOTAA]"' in text
+    assert json.loads((state / "programs" / "ROOTAA.json").read_text())["reminders"]["sent"] == [NOW]
+    assert result["fleet"]["action"] == "start" and sweep_env["fleet"] == [NOW]
+    again = O.sweep(NOW + 600, **stubs(sweep_env))                       # the same period: no second ring
+    assert [r["action"] for r in again["programs"]] == ["none", "none"] and len(sweep_env["ring"]) == 2
+
+
+def test_sweep_dry_run_sends_nothing_and_writes_nothing(sweep_env, state):
+    result = O.sweep(NOW, dry_run=True, **stubs(sweep_env))
+    assert [r["action"] for r in result["programs"]] == ["ring", "ring"] and result["fleet"]["action"] == "would start"
+    assert sweep_env == {"ring": [], "inbox": [], "fleet": []} and not (state / "programs").exists()
+
+
+def test_sweep_holds_for_a_paused_line_the_tripwire_and_a_second_sweep(sweep_env, state, monkeypatch):
+    result = O.sweep(NOW, **stubs(sweep_env, line="🎛️ ALLOCATOR · pause · w · why: hot"))
+    assert all(r["action"] == "none" and "pause" in r["why"] for r in result["programs"]) and not sweep_env["ring"]
+    with O._Lock(state / "sweep.lock"):
+        assert O.sweep(NOW, **stubs(sweep_env))["state"] == "busy"
+    monkeypatch.setattr(O, "halted", lambda: "sentinel tripwire halt X")
+    assert O.sweep(NOW, **stubs(sweep_env))["state"] == "halted" and not sweep_env["ring"]
+
+
+def test_sweep_tells_the_inbox_after_two_reminders(sweep_env, state, monkeypatch):
+    due = NOW - HOUR
+    for core in ("ROOTAA", "ROOTBB"):
+        O.save_state(f"[ap:{core}]", {"reminders": {"due": due, "sent": [due + 1800, due + 1800 + O.REMIND_EVERY_S],
+                                                    "inbox": None}})
+    later = due + 1800 + 2 * O.REMIND_EVERY_S
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: live(last_active=later - 60))
+    result = O.sweep(later, **stubs(sweep_env))
+    assert [r["action"] for r in result["programs"]] == ["inbox", "inbox"] and len(sweep_env["inbox"]) == 2
+    assert "two doorbells to its Conductor" in sweep_env["inbox"][0]
+    assert json.loads((state / "programs" / "ROOTAA.json").read_text())["reminders"]["inbox"] == later
+
+
+def test_once_over_waits_six_hours_and_needs_two_active_programs(sweep_env, state, monkeypatch):
+    run = state / "fleet" / "FO-20270115-060000"
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"run": run.name, "state": "running", "started_at": NOW - 5 * HOUR}))
+    result = O.sweep(NOW, **stubs(sweep_env))
+    assert result["fleet"]["action"] == "none" and "under six hours" in result["fleet"]["why"]
+    monkeypatch.setattr(O, "running_programs", lambda: (["[ap:ROOTAA]"], None))
+    assert "1 active program" in O.sweep(NOW + 60, **stubs(sweep_env))["fleet"]["why"]
+
+
+def test_fleet_starts_one_seat_with_its_run_folder(state, monkeypatch):
+    monkeypatch.setattr(O, "halted", lambda: None)
+    seen = {}
+
+    def start_seat(kind, folder, message, **kw):
+        seen.update(kind=kind, folder=folder, kw=kw, text=message("cc-fleet"))
+        return {"execution_id": "cc-fleet"}
+    rows = [{"program": "[ap:ROOTAA]", "name": "PROGRAM · The composer", "kind": "full",
+             "timing": {"state": "due", "due_at": NOW - HOUR, "last": None}}]
+    result = O.fleet(NOW, start_seat=start_seat, rows=rows, bands={"claude": "hot"})
+    assert result["state"] == "started" and result["session"] == "cc-fleet" and seen["kind"] == "fleet-optimizer"
+    assert seen["kw"]["model"] == "anthropic/claude-opus-5-5" and seen["kw"]["effort"] == "xhigh"
+    record = json.loads((Path(result["folder"]) / "run.json").read_text())
+    assert record["state"] == "running" and record["session"] == "cc-fleet"
+    brief = (Path(result["folder"]) / "brief.md").read_text()
+    assert "[ap:ROOTAA] · The composer · full · pass due" in brief and "This is the first once-over." in brief
+    # the previous one still works: nothing started; Claude at its wall: the once-over waits
+    assert O.fleet(NOW + HOUR, start_seat=start_seat, rows=rows, busy=lambda s: True, bands={})["state"] == "skipped"
+    assert O.fleet(NOW + HOUR, start_seat=start_seat, rows=rows, bands={"claude": "wall"})["state"] == "waiting"
+
+
+def test_fleet_dry_run_and_halt_start_nothing(state, monkeypatch):
+    monkeypatch.setattr(O, "halted", lambda: "sentinel tripwire halt X")
+    assert O.fleet(NOW, rows=[])["state"] == "halted"
+    dry = O.fleet(NOW, dry_run=True, rows=[])
+    assert dry["state"] == "dry run" and "Once-over FO-… (dry run)" in dry["brief"] and not (state / "fleet").exists()
+
+
+def test_the_doctrine_is_the_desks_launcher_kind():
+    doctrine = (O.HERE.parent / "agents" / "memory" / f"{O.FLEET_KIND}.md").read_text(encoding="utf-8")
+    assert doctrine.startswith("# The wall-clock once-over across programs") and "report.md" in doctrine
+
+
+def test_install_writes_both_units_then_enables_the_timer(capsys):
+    service = O.unit_text("oc-optimizer.service", user="dan", home="/home/dan")
+    assert f'ExecStart=/bin/bash "{O.HERE / "oc.sh"}" optimizer sweep' in service and "User=dan" in service
+    assert "Environment=HOME=/home/dan" in service and "@" not in service.replace("@beacon", "")
+    timer = O.unit_text("oc-optimizer.timer")
+    assert "OnCalendar=*:07/30" in timer and "WantedBy=timers.target" in timer
+    commands = O.install_commands()
+    assert commands[0] == ["sudo", "-n", "tee", "/etc/systemd/system/oc-optimizer.service"]
+    assert commands[-1] == ["sudo", "-n", "systemctl", "enable", "--now", "oc-optimizer.timer"]
+    ran = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+    assert O.install(run=lambda c, **kw: ran.append((c, kw.get("input"))) or Done()) == 0
+    assert [c for c, _ in ran] == commands and ran[0][1].startswith("[Unit]") and ran[1][1] is None
+    assert O.main(["install", "--dry-run"]) == 0 and "would run:" in capsys.readouterr().out

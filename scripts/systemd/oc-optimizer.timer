@@ -1,0 +1,12 @@
+[Unit]
+Description=The wall-clock optimizer's doorbell every 30 minutes (opencode-companion oc.sh optimizer sweep)
+
+[Timer]
+# Installed and started by `oc.sh optimizer install`, a new standing job: only on the Manager's or the Desk's word.
+# Every 30 minutes; not persistent (a sweep missed while the machine was off is simply the next one).
+OnCalendar=*:07/30
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
