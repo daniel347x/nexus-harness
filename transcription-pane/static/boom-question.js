@@ -102,6 +102,7 @@
     if (!view) return;
     const c = composer(), s = c.state(), v = view, p = shown(v.boxId);
     if (!s.stack.includes(v.boxId)) { close(false); return; }
+    v.retained.paint(s);
     v.refine.textContent = ['refine', 'chunk'].includes(p?.work[0]?.kind) ? 'Cancel Refine' : 'Refine';
     v.undo.hidden = p?.undo == null;
     if (p?.note) { v.status.textContent = c.status(p.id); v.status.dataset.error = String(!!p.note); }
@@ -186,14 +187,15 @@
     actions.append(controls.node, refineButton, after, undo, sendButton);
     panel.append(top, el('p', 'opc-note-where', title + ' · ' + handle + ' · bypasses the Manager'));
     const castUI = cast === null ? {} : castBlock(cast); if (castUI.box) panel.append(castUI.box);
-    panel.append(entry.node, ownerStatus, takeBack, status, cancelSend, actions); layer.append(panel);
+    const retained = engine().retainedPills(c, r.boxId);
+    panel.append(retained.node, entry.node, ownerStatus, takeBack, status, cancelSend, actions); layer.append(panel);
     const onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); close(); }
       else if ((event.key === 'Enter' && (event.ctrlKey || event.metaKey)) || (event.key === 'F4' && !event.ctrlKey && !event.altKey) || (event.key === 'F11' && event.shiftKey)) {
         event.preventDefault(); event.stopImmediatePropagation(); send(r);
       } else if (engine().refineKey(event)) { event.preventDefault(); event.stopImmediatePropagation(); refine(r); }
     };
-    view = { ...r, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey,
+    view = { ...r, retained, box, layer, entry, status, refine: refineButton, after, undo, send: sendButton, sheet, onKey,
       opener: document.activeElement, answerSelect: castUI.answerSelect, gatherSelect: castUI.gatherSelect };
     view.mount = opcComposerView.mount({ composer: c, box: r.boxId, textarea: box, ...controls, cancelSend, ownerStatus, takeBack,
       notice: (text, error) => say(r, text, error) });

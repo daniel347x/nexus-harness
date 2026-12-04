@@ -392,6 +392,33 @@
     } catch (_) {}
     node.textContent = text;
   }
+  // @beacon[
+  //   id=opc-pane@noteRetainedPills,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=The note and Boom one-text windows expose existing retained operations only when their core box has more than one pill. Stable buttons select real ids through tapPill; no plus action text copy recovery version or new words owner is added.,
+  // ]
+  function retainedPills(c, box) {
+    const node = el('div', 'opc-note-retained'), buttons = new Map();
+    node.setAttribute('aria-label', 'Kept operations');
+    function paint(s) {
+      const ids = s.order[box] || [];
+      node.hidden = ids.length < 2;
+      for (const [id, button] of buttons) if (!ids.includes(id)) { button.remove(); buttons.delete(id); }
+      for (const id of ids) {
+        let button = buttons.get(id);
+        if (!button) {
+          button = el('button', 'opc-note-button opc-note-retained-pill'); button.type = 'button'; button.dataset.pill = id;
+          button.addEventListener('pointerdown', event => event.preventDefault());
+          button.addEventListener('click', () => c.tapPill(id)); buttons.set(id, button); node.append(button);
+        }
+        const p = s.pills[id];
+        button.textContent = p.color + ' · ' + c.status(id);
+        button.setAttribute('aria-pressed', String(s.shown[box] === id)); button.disabled = !s.owner;
+      }
+    }
+    return { node, paint };
+  }
 
   // @beacon[
   //   id=opc-pane@noteComposerPorts,
@@ -468,7 +495,8 @@
     let blocks = parseBlocks(reply.text);
     if (!blocks.length) throw new Error('Claude answered with no text');
     if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];
-    if (context.job.through) return writerNoteText(blocks, kind);
+    const through = composer().state().pills[context.pill]?.work.find(j => j.id === context.job.id)?.through;
+    if (through) return writerNoteText(blocks, kind);
     if (current?.boxId !== open.boxId) throw cancelled();
     return pickBlocks(current, blocks, kind, context.signal);
   }
@@ -489,11 +517,12 @@
       const cancel = el('button', 'opc-note-button opc-note-picker-cancel', 'Cancel'), ok = el('button', 'opc-note-button opc-note-picker-ok', 'OK');
       cancel.type = ok.type = 'button'; let ended = false;
       const finish = (text, error) => {
-        if (ended) return; ended = true; sheet.remove(); open.picker = null; open.cancelPicker = null; signal.removeEventListener('abort', abort);
+        if (ended) return; ended = true; sheet.remove(); open.picker = null; open.cancelPicker = null; open.acceptPicker = null; signal.removeEventListener('abort', abort);
         if (error) reject(error); else resolve(text);
       };
       const abort = () => finish(null, cancelled());
       open.cancelPicker = abort;
+      open.acceptPicker = () => { void writerNoteText(blocks, kind).then(text => finish(text), error => finish(null, error)); };
       cancel.addEventListener('click', abort);
       ok.addEventListener('click', () => { void writerNoteText(blocks.filter((_, i) => ticks[i].checked), kind).then(text => finish(text), error => finish(null, error)); });
       const count = () => { ok.textContent = 'OK · ' + ticks.filter(t => t.checked).length + ' of ' + blocks.length; };
@@ -547,6 +576,7 @@
     if (!current) return;
     const open = current, c = composer(), s = c.state(), p = shownPill(open);
     if (!s.stack.includes(open.boxId)) { close(false); return; }
+    open.retained.paint(s);
     const head = p?.work[0], frozen = ['waiting', 'sending'].includes(p?.phase);
     open.refine.textContent = ['refine', 'chunk'].includes(head?.kind) ? 'Cancel Refine' : 'Refine';
     open.undo.hidden = p?.undo == null; open.ras.disabled = frozen || !s.owner;
@@ -628,7 +658,7 @@
     if (shown) { layer.dataset.message = 'true'; panel.dataset.message = 'small'; panel.append(shown.node); if (work !== panel) panel.append(work); }
     const status = el('div', 'opc-note-status'), local = el('small', 'opc-note-local'); status.setAttribute('role', 'status'); local.setAttribute('role', 'status');
     const ownerStatus = el('p', 'opc-composer-owner'), takeBack = button('Take back', 'opc-composer-take-back');
-    const state = { key, boxId, name: String(title) + (noteContext?.item && subtitle ? ' (' + subtitle + ')' : ''), context: noteContext, saver,
+    const state = { key, boxId, noteText: saved, name: String(title) + (noteContext?.item && subtitle ? ' (' + subtitle + ')' : ''), context: noteContext, saver,
       afterSave: typeof afterSave === 'function' ? afterSave : null, box, layer, work, status, local, count: counter, shown, selection: null, opener: activeControl(), picker: null };
     let write = null, writeFull = null, writerChip = null, writerPanel = null;
     if (noteContext) {
@@ -650,10 +680,17 @@
     const refineButton = button('Refine', 'opc-note-refine', () => refine(state));
     const after = button('After ---', 'opc-note-after', () => refine(state, 'break'));
     const undo = button('Undo', 'opc-note-undo');
-    const cancel = button('Cancel', 'opc-note-cancel', () => close());
+    const cancel = button('Cancel', 'opc-note-cancel', () => {
+      const p = shownPill(state);
+      if (p?.phase === 'waiting') c.cancelSend(p.id);
+      if (p && p.text !== state.noteText) c.dispatch({ type: 'delete', pill: p.id, confirmed: true });
+      close();
+    });
     const deleteButton = button('Delete note', 'opc-note-delete', () => {
       if (!globalThis.confirm('Delete this note?')) return;
-      c.type(shownPill(state)?.id, ''); save(state);
+      const p = shownPill(state); if (!p) return;
+      flush(state);
+      const out = c.send(p.id, { empty: true }); if (out.refused) say(state, out.refused, true);
     });
     deleteButton.hidden = !saved.trim();
     const ras = button('RA&S', 'opc-note-ras'), rasMenu = el('span', 'opc-note-ras-menu'), rasSlot = el('span', 'opc-note-ras-slot');
@@ -667,15 +704,15 @@
       const b = button(WRITER_MODES[mode] + ', then Save', 'opc-note-ras-choice opc-note-ras-write opc-note-ras-write-' + mode, () => { menu(false); writeNote(state, mode, true); }); rasMenu.append(b); return b;
     });
     rasSlot.append(rasMenu, ras);
-    const saveButton = button('Save', 'opc-note-save', () => save(state));
+    const saveButton = button('Save', 'opc-note-save', () => save(state)), restore = button('Restore', 'opc-note-restore');
     const structureNode = el('div', 'opc-structure-bar'), structureText = el('span', 'opc-structure-text');
     const structureCancel = button('✕ Cancel save', 'opc-structure-cancel', () => {
       const p = boxPills(boxId).find(p => p.phase === 'waiting'); if (p) c.cancelSend(p.id);
     });
     structureNode.append(structureText, structureCancel);
-    tools.append(controls.node, refineButton, after, undo); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
-    const entry = textEntry(box); work.append(entry.node, structureNode, ownerStatus, takeBack, local, status, actions); layer.append(panel);
-    Object.assign(state, { entry, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
+    tools.append(controls.node, refineButton, after, undo, restore); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
+    const retained = retainedPills(c, boxId), entry = textEntry(box); work.append(retained.node, entry.node, structureNode, ownerStatus, takeBack, local, status, actions); layer.append(panel);
+    Object.assign(state, { retained, entry, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); if (state.picker) state.cancelPicker?.(); else if (!rasMenu.hidden) menu(false); else close();
@@ -690,7 +727,7 @@
     state.onSelection = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     document.addEventListener('selectionchange', state.onSelection); window.addEventListener('keydown', state.onKey, true);
     current = state; descriptors.set(boxId, state); register(state);
-    state.mount = opcComposerView.mount({ composer: c, box: boxId, textarea: box, ...controls, undoButton: undo, cancelSend: structureCancel, ownerStatus, takeBack,
+    state.mount = opcComposerView.mount({ composer: c, box: boxId, textarea: box, ...controls, undoButton: undo, restoreButton: restore, cancelSend: structureCancel, ownerStatus, takeBack,
       status: structureText, resized: () => count(state), notice: (text, error) => say(state, text, error) });
     if (!subscribed) { subscribed = true; c.subscribe(observe); } else paint();
     document.body.classList.add('opc-note-open'); document.body.append(layer);
@@ -704,7 +741,9 @@
   }
   function close(closeBox = true) {
     const open = current; if (!open) return false;
-    current = null; open.cancelPicker?.();
+    current = null;
+    const through = boxPills(open.boxId).some(p => p.work.some(j => j.kind === 'write' && j.through));
+    if (through) open.acceptPicker?.(); else open.cancelPicker?.();
     if (closeBox !== false) composer().closeBox(open.boxId);
     open.mount?.destroy(); open.shown?.abort(); open.entry.abort(); open.box.value = '';
     window.removeEventListener('keydown', open.onKey, true); document.removeEventListener('selectionchange', open.onSelection);
@@ -726,7 +765,7 @@
     status: noteStatus,
     subscribe(fn) { if (typeof fn !== 'function') return () => {}; watchers.add(fn); return () => watchers.delete(fn); },
     engine: Object.freeze({ refineSettings, refineParts, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent,
+      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps, refineKey, spent, retainedPills,
       writerNoteText, sealNoteBody, strictNoteParts, notePartBlocks, notePartLabel, notePartsHeader, notePartsEnvelope, notePartsDigest }),
     text: () => current?.box.value ?? null, request: () => current?.lastRequest ?? null,
     structureRequest: () => current?.lastStructureRequest ?? null, writeRequest: () => current?.lastWrite ?? null,
