@@ -3868,6 +3868,9 @@ delivery guarantee is claimed for the old text-only `/api/send` bridge.
 On the desktop, a Reply waits in the core until an earlier legacy main-box Send
 settles, whether it succeeds or fails. Its id and transport start only after that
 completion; the main Send keeps its synchronous call and original promise.
+A refused or uncertain Send keeps its words and id but releases its slot; a
+later Reply may therefore arrive before an earlier uncertain Send. There is no
+peer-receipt wait or automatic retry.
 **Not built yet:** a desktop main-box Send started while a Reply is sending can
 go out alongside it, until the desktop migration. The legacy main Send is not
 given a new wait or refusal.
