@@ -149,6 +149,7 @@
         }
         // R5: only one Send on its way per page. The next one's head remains queued.
         if (s.sendingNow && s.sendingNow !== id) return;
+        if (ctx.sendBlocked) { job.stage = 'admission'; return; }
         // Confirmed note Delete is an empty Save. Capture every preceding job's
         // completed words in the existing Undo exactly when this Send can start.
         if (job.empty && s.boxes[p.box].kind === 'note') {
@@ -186,7 +187,7 @@
     for (const id of Object.keys(s.pills)) {
       if (s.sendingNow) return;
       const j = s.pills[id].work[0];
-      if (j && j.kind === 'send' && j.stage === 'queued') pump(ctx, id);
+      if (j && j.kind === 'send' && ['queued', 'admission'].includes(j.stage)) pump(ctx, id);
     }
   }
   function closeBoxNow(ctx, box, sending) {
@@ -271,10 +272,10 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Desktop admission keeps Sends Waiting without an id until an earlier legacy main Send settles. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
   // ]
-  function reduce(state, e, { sendId } = {}) {
-    const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
+  function reduce(state, e, { sendId, sendBlocked = false } = {}) {
+    const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
     const no = (refused, ask = null) => ({ state, effects: [], notes: [], refused, ask });
     const pillOf = id => s.pills[id] || null;
     if (!s.owner && !WORLD.has(e.type)) return no('The pills are open in another tab. Take them back to write here.');
@@ -601,6 +602,8 @@
         if (job.kind !== 'write' && !p.work.length && p.phase === 'waiting' && !joinedBy(s, p.id)) p.phase = 'writing';
         pump(ctx, p.id); startNextSend(ctx); break;
       }
+      case 'sendAdmission':
+        startNextSend(ctx); break;
       case 'reload':
         return { state: fromSnapshot(snapshot(s)), effects: [{ do: 'save' }], notes: ['Words restored; nothing runs by itself. In-flight chunks do not land after reload.'], refused: null, ask: null };
       case 'otherTab':
@@ -660,6 +663,7 @@
       const writer = s.boxes[p.box].kind === 'note' ? 'note writer' : 'block writer';
       return j.stage === 'running' ? '✍️ ' + writer + ' running' : writer;
     }
+    if (j.kind === 'send' && j.stage === 'admission') return 'send (waits for the earlier Send; one at a time)';
     if (j.kind === 'send' && s.sendingNow && s.sendingNow !== p.id) return 'send (waits: another pill is on its way; one at a time)';
     return KINDS[s.boxes[p.box].kind].verb;
   }

@@ -1219,6 +1219,27 @@ function deliverCoreReply(context) {
   });
   return transport.send(context);
 }
+let desktopSendCompletion = null, replyAdmissionWired = false;
+// @beacon[
+//   id=opc-pane@wireReplyAdmission,
+//   slice_labels=opc-pane,opc-composer,
+//   kind=ast,
+//   comment=Forward desktop main Send synchronously with identical arguments this and result. Track only its existing completion so the core keeps a later Reply Waiting until success or failure settles. No main words owner transport or timer changes; no reverse-order gate is added.,
+// ]
+function wireReplyAdmission() {
+  if (replyAdmissionWired) return;
+  const original = send;
+  send = function (...args) {
+    const result = original.apply(this, args);
+    const completion = Promise.allSettled(desktopSendCompletion ? [desktopSendCompletion, result] : [result]);
+    desktopSendCompletion = completion;
+    completion.then(() => { if (desktopSendCompletion === completion) desktopSendCompletion = null; });
+    return result;
+  };
+  replyAdmissionWired = true;
+  opcComposer.get().registerAdmission(() => desktopSendCompletion);
+}
+
 let lastCurrentManager = null;
 // @beacon[
 //   id=opc-pane@olderManagerView,
@@ -4213,6 +4234,7 @@ function wire() {
   } else if ($('drafts')) $('drafts').hidden = true;
   // Shared Reply uses the page core, with direct Manager delivery and its own kept pills.
   // Only non-Manager OpenCode follow/manual hands over to the deferred desktop owner.
+  if (globalThis.opcReply) wireReplyAdmission();
   globalThis.opcReply?.configure({ host: {
     target() {
       const oc = state.ocManagerTarget, t = state.claudeTarget;

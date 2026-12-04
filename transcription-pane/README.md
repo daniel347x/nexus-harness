@@ -3865,6 +3865,13 @@ legacy desktop store until the desktop migration.** Accepted staging, not native
 is that explicit transfer boundary. Failed staging keeps the core pill. No retained-id
 delivery guarantee is claimed for the old text-only `/api/send` bridge.
 
+On the desktop, a Reply waits in the core until an earlier legacy main-box Send
+settles, whether it succeeds or fails. Its id and transport start only after that
+completion; the main Send keeps its synchronous call and original promise.
+**Not built yet:** a desktop main-box Send started while a Reply is sending can
+go out alongside it, until the desktop migration. The legacy main Send is not
+given a new wait or refusal.
+
 Each phase-3 Refine request contains the conversation before the turn, THE TURN (a message whole; a call's name/status,
 input and output), CHAT AFTER, REPLY MODE with that pill's summary, the draft before the passage, the selected/whole/After
 `---` passage, and any draft after it, plus this browser's four saved prompt parts. The prefix
