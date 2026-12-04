@@ -11,7 +11,7 @@
   const baseProgram=()=>{const data=structuredClone(E.programReady);data.asOf=NOW-60000;data.servedAt=NOW;
     const s=data.entries[0].detail.summary;s.text='Echelon pipeline standing account.';s.at=NOW-43200000;s.cache={ageSeconds:43200};return data;};
   const viewHtml=await read('glimpse.html');
-  const modules=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js','note-editor.js','dictation.js','dictation-flow.js','boom-question.js'];
+  const modules=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js','note-editor.js','dictation.js','dictation-flow.js','composer-core.js','composer.js','composer-view.js','boom-question.js'];
   window.fixtures={};
   try {
     for(const device of ['desktop','phone']) {
@@ -143,8 +143,9 @@
       await until(()=>d.querySelector('.boom-question'),'question editor again');
       check(device+': Close and reopen keep unsent words on this device',Q('textarea').value==='Before.\n\nraw question\n\nAfter.');
       Q('textarea').value='My direct question';Q('textarea').dispatchEvent(new w.Event('input'));
+      const firstQuestionPill=w.opcComposer.get().state().shown['boom:[ap:ABC123]'];
       Q('textarea').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
-      Q('.boom-question-send')?.click();await until(()=>!d.querySelector('.boom-question'),'question accepted');
+      Q('.boom-question-send')?.click();await until(()=>!d.querySelector('.boom-question')&&!w.opcComposer.get().state().pills[firstQuestionPill]&&f.requests.filter(body=>body.mode==='ask').length===1,'question acknowledged by its bridge');
       check(device+': one question goes directly to its program, never to the Manager',f.requests.filter(body=>body.mode==='ask').length===1&&
         f.requests.find(body=>body.mode==='ask').handle==='[ap:ABC123]'&&d.getElementById('manager-draft').value==='MAIN MANAGER DRAFT'&&w.managerTarget.id==='MAIN_MANAGER_TARGET'&&w.mainSends===0);
       check(device+': Default sends no cast flags at all',
@@ -163,7 +164,8 @@
       await until(()=>d.querySelector('.boom-question'),'question editor, second send');
       castSel('Answering').value='quick-alpha-xhigh';castSel('Question gatherer').value='quick-grok-xhigh';
       Q('textarea').value='Second direct question';Q('textarea').dispatchEvent(new w.Event('input'));
-      Q('.boom-question-send').click();await until(()=>!d.querySelector('.boom-question'),'second question accepted');
+      const secondQuestionPill=w.opcComposer.get().state().shown['boom:[ap:ABC123]'];
+      Q('.boom-question-send').click();await until(()=>!d.querySelector('.boom-question')&&!w.opcComposer.get().state().pills[secondQuestionPill]&&f.requests.filter(body=>body.mode==='ask').length===2,'second question acknowledged by its bridge');
       const castAsk=f.requests.filter(body=>body.mode==='ask').at(-1);
       check(device+': chosen agents ride the ask as exactly their two fields, cast part of the request',
         castAsk.question==='Second direct question'&&castAsk.answerAgent==='quick-alpha-xhigh'&&castAsk.researchAgent==='quick-grok-xhigh');
@@ -181,6 +183,27 @@
       check(device+': controls remain within the visible box and the page has no sideways overflow',
         d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&vd.documentElement.scrollWidth<=vd.documentElement.clientWidth+1);
       check(device+': no script errors in the shared question host',w.errors.length===0);
+      // A separate inert callback at the unchanged Boom submit boundary models
+      // a lost acknowledgement without changing any route response above.
+      const unacknowledged=[],uncertainHandle='[ap:UNCERT]',core=w.opcComposer.get();
+      w.opcBoomQuestion.open({handle:uncertainHandle,title:'Uncertain fixture question',cast:castFor('[ap:ABC123]'),
+        submit:async(text,id,choices)=>{unacknowledged.push({text,id,choices});throw new TypeError('inert bridge reply lost');}});
+      Q('textarea').value='Keep this unacknowledged question.';Q('textarea').dispatchEvent(new w.Event('input'));
+      castSel('Answering').value='quick-alpha-xhigh';castSel('Question gatherer').value='quick-grok-xhigh';
+      const uncertainPill=core.state().shown['boom:'+uncertainHandle];
+      Q('.boom-question-send').click();await core.settled();
+      check(device+': an unacknowledged Boom callback keeps the exact question, captured cast and retained id on its core pill',
+        core.state().pills[uncertainPill]?.phase==='failed'&&core.state().pills[uncertainPill]?.text==='Keep this unacknowledged question.'&&
+        core.state().pills[uncertainPill]?.sendId===unacknowledged[0].id&&core.state().pills[uncertainPill]?.to?.answerAgent==='quick-alpha-xhigh'&&
+        core.state().pills[uncertainPill]?.to?.researchAgent==='quick-grok-xhigh'&&w.mainSends===0);
+      w.opcBoomQuestion.open({handle:uncertainHandle,title:'Uncertain fixture question',cast:castFor('[ap:ABC123]'),
+        submit:async(text,id,choices)=>{unacknowledged.push({text,id,choices});return true;}});
+      check(device+': no picker gesture on reopen preserves the failed operation’s two agents',
+        castSel('Answering').value==='quick-alpha-xhigh'&&castSel('Question gatherer').value==='quick-grok-xhigh');
+      Q('.boom-question-send').click();await core.settled();
+      check(device+': explicit retry uses the same question and id, and only the callback acknowledgement removes it',
+        unacknowledged.length===2&&unacknowledged[1].id===unacknowledged[0].id&&unacknowledged[1].text===unacknowledged[0].text&&
+        !core.state().pills[uncertainPill]&&w.mainSends===0);
       // A company-facing program: the pickers offer no Chinese-provider entry, and the window says why.
       const bm=api.boom().model;
       await bm.select('[ap:SWSMP1]');await until(()=>B('.boom-question-select')&&bm.state.selected==='[ap:SWSMP1]','company program selected');

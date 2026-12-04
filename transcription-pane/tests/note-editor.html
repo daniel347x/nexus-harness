@@ -1,16 +1,23 @@
 <!doctype html><meta charset="utf-8"><title>The Edit Note window: open, save, cancel, Escape, unsaved text, the phone's whole screen, Refine (model call stubbed)</title>
 <link rel="stylesheet" href="../static/note-editor.css">
+<link rel="stylesheet" href="../static/dictation-flow.css">
 <style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
 <div id="list"><p>a list the page redraws</p></div><button id="opener" type="button">Note</button><pre id="results">running…</pre>
 <script src="../static/refine-defaults.js"></script>
 <script src="../static/refine-core.js"></script>
+<script src="../static/structure-pass.js"></script>
 <script src="../static/refine-settings.js"></script>
 <script src="../static/context-service.js"></script>
 <script src="../static/edit-records.js"></script>
+<script src="../static/dictation.js"></script>
+<script src="../static/composer-core.js"></script>
+<script src="../static/composer.js"></script>
+<script src="../static/composer-view.js"></script>
 <script src="../static/note-editor.js"></script>
 <script src="startup-focus-browser.js"></script>
 <script src="conversation-harness.cjs"></script>
 <script src="note-owned-recovery.js"></script>
+<script src="composer-note-browser.js"></script>
 <script>
 // note-editor.js alone, on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet). The
 // provider call is stubbed (opcRefineCore.callWithRetry); everything else is the real refine-core.js and refine-defaults.js.
@@ -18,7 +25,17 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
-  const draftOf=key=>noteRecoveryFixture.latest(localStorage,key),clearNote=key=>noteRecoveryFixture.clear(localStorage,key),draftBytes=key=>noteRecoveryFixture.serialized(localStorage,key);
+  // The real core shell the window runs on: fixture reset is ordinary public close/delete events, and the old C8 draft
+  // observations are the core's own shown/order/pills and its one snapshot.
+  const composer=()=>globalThis.opcComposer.get(),coreState=()=>composer().state(),boxOf=key=>'note:'+key;
+  const pillsOf=key=>{const s=coreState();return (s.order[boxOf(key)]||[]).map(id=>s.pills[id]).filter(Boolean);};
+  const pillOf=key=>{const s=coreState();return s.pills[s.shown[boxOf(key)]];};
+  const shownId=key=>coreState().shown[boxOf(key)];
+  const snapshot=()=>{try{return JSON.parse(localStorage.getItem('pane_composer_v1')||'null')?.snapshot||null;}catch(_){return null;}};
+  const savedPill=id=>(snapshot()?.pills||[]).find(p=>p.id===id);
+  const savedPillsOf=key=>(snapshot()?.pills||[]).filter(p=>p.box===boxOf(key));
+  const oldDraftKeys=()=>[...Array(localStorage.length)].map((_,i)=>localStorage.key(i)).filter(key=>typeof key==='string'&&key.startsWith('opc_note_draft_v1:'));
+  const clearNote=key=>{if(typeof key!=='string'||!key)return;const c=composer(),id=boxOf(key);for(const pill of [...(c.state().order[id]||[])])c.dispatch({type:'delete',pill,confirmed:true});if(c.state().stack.includes(id))c.closeBox(id);};
   const $=sel=>editor()?.querySelector(sel),status=()=>$('.opc-note-status')?.textContent || '',type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
   const press=node=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true});node.dispatchEvent(e);return e.defaultPrevented;};
   const tap=node=>{press(node);node.click();};
@@ -49,23 +66,35 @@
     type('first line\nsecond line\n\nthird line');
     document.getElementById('list').replaceChildren(Object.assign(document.createElement('p'),{textContent:'redrawn'}));
     check('a background redraw of the page leaves the window and its text alone',box()?.value==='first line\nsecond line\n\nthird line'&&document.activeElement===box());
-    // ---- Save: the caller's save gets the exact text; the window goes; the draft is dropped
+    // ---- Save: the caller's save gets the exact text; the window goes; its core pill goes only with the acknowledgement
     tap($('.opc-note-save'));await sleep(10);
-    check('Save hands the exact multi-line text to save() once, closes, removes the window and gives focus back to its button',
+    check('Save hands the exact multi-line text to save() once, closes, removes the window, leaves no core operation and gives focus back to its button',
       saves.length===1&&saves[0]==='first line\nsecond line\n\nthird line'&&!editor()&&!document.querySelector('.opc-note-editor')&&
-      !document.body.classList.contains('opc-note-open')&&document.activeElement===document.getElementById('opener')&&!draftOf('session:test:1'));
+      !document.body.classList.contains('opc-note-open')&&document.activeElement===document.getElementById('opener')&&!pillsOf('session:test:1').length&&
+      !savedPillsOf('session:test:1').length&&!oldDraftKeys().length);
     // The saved text reopens exactly (a round trip through the caller's store).
-    E.open({title:'t',text:saves[0],key:'session:test:1',save:saver});
-    check('a multi-line note round-trips exactly: reopened with what was saved, no unsaved-text line',box().value==='first line\nsecond line\n\nthird line'&&!$('.opc-note-restored'));
-    // ---- a failed save keeps the window open with the text and says why; while saving the box is read-only
-    let finish;answer=()=>new Promise((resolve,reject)=>{finish={resolve,reject};});
+    let finish,failedAfters=0;
+    E.open({title:'t',text:saves[0],key:'session:test:1',save:saver,afterSave:()=>failedAfters++});
+    check('a multi-line note round-trips exactly: reopened with what was saved, no unsaved-text line',box().value==='first line\nsecond line\n\nthird line'&&!$('.opc-note-restored')&&pillOf('session:test:1')?.meta?.base===saves[0]);
+    // ---- a failed save: the window closes at once; its pending pill, then its failure, keep the exact words, the original base and id
+    answer=()=>new Promise((resolve,reject)=>{finish={resolve,reject};});
     type('kept after a failure');tap($('.opc-note-save'));await sleep(5);
-     check('while saving, the box is read-only and Save and Delete note are disabled',box().readOnly&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Saving/.test(status()));
+    const pendingId=shownId('session:test:1');
+    check('Save closes at once while its saver is held: the one core pill is pending, afterSave has not run and no old draft is kept',
+      !editor()&&JSON.stringify(E.pending())==='["session:test:1"]'&&coreState().pills[pendingId]?.phase==='sending'&&failedAfters===0&&!oldDraftKeys().length);
     finish.reject(new Error('disk full'));await sleep(10);
-    check('a failed save keeps the window open with the text and says why',!!editor()&&box().value==='kept after a failure'&&/Not saved: disk full/.test(status())&&
-      $('.opc-note-status').dataset.error==='true'&&!box().readOnly&&!$('.opc-note-save').disabled);
+    const failedStatus=E.status('session:test:1'),failedText=coreState().pills[pendingId]?.text,
+      failedBase=coreState().pills[pendingId]?.meta?.base,failedSend=coreState().pills[pendingId]?.sendId;
+    E.open({title:'t',text:'a newer server base',key:'session:test:1',save:saver,afterSave:()=>failedAfters++});
+    check('a failed save keeps the exact words, the original base and the id, all recoverable by reopening, which says why',
+      !!editor()&&box().value==='kept after a failure'&&failedText==='kept after a failure'&&failedBase==='first line\nsecond line\n\nthird line'&&
+      typeof failedSend==='string'&&pillOf('session:test:1')?.id===pendingId&&pillOf('session:test:1')?.sendId===failedSend&&
+      failedStatus==='failed'&&/Not sent: disk full/.test(status())&&$('.opc-note-status').dataset.error==='true');
     answer=()=>false;tap($('.opc-note-save'));await sleep(10);
-    check('a save that answers false is not saved either',!!editor()&&/Not saved/.test(status()));
+    const falseId=shownId('session:test:1');
+    E.open({title:'t',text:'a newer server base',key:'session:test:1',save:saver,afterSave:()=>failedAfters++});
+    check('a save that answers false is not saved either: reopening keeps its words and says Not saved',
+      !!editor()&&box().value==='kept after a failure'&&/Not sent: Not saved/.test(status())&&failedAfters===0&&coreState().pills[falseId]?.sendId===failedSend);
     answer=()=>true;
     // ---- Escape: heard first (the page's own Escape never sees it), closes, and the unsaved text stays on this device
     let pageEscape=0;const onPage=e=>{if(e.key==='Escape')pageEscape++;};document.addEventListener('keydown',onPage,true);
@@ -73,12 +102,15 @@
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
     check('Escape is heard first (no page Escape) and closes the window, removed',!editor()&&pageEscape===0);
     document.removeEventListener('keydown',onPage,true);
-    const kept=draftOf('session:test:1');
-    check('the unsaved text stays on this device after Escape',kept?.text==='unsaved words\nline two'&&kept.base==='first line\nsecond line\n\nthird line');
-    E.open({title:'t',text:'first line\nsecond line\n\nthird line',key:'session:test:1',save:saver});
-    check('reopening the same note offers the unsaved text back, and says so',box().value==='unsaved words\nline two'&&/Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
+    const kept=pillOf('session:test:1');
+    check('the unsaved text stays in the shared composer snapshot after Escape',kept?.text==='unsaved words\nline two'&&kept?.meta?.base==='first line\nsecond line\n\nthird line'&&savedPill(kept.id)?.text==='unsaved words\nline two');
+    E.open({title:'t',text:'a newer server base',key:'session:test:1',save:saver});
+    check('reopening the same note brings back the exact unsaved core words over their original base, never a freshly fetched one',
+      box().value==='unsaved words\nline two'&&pillOf('session:test:1')?.meta?.base==='first line\nsecond line\n\nthird line'&&!$('.opc-note-restored'));
+    const cancelledId=shownId('session:test:1');
     tap($('.opc-note-cancel'));
-    check('Cancel closes without saving and drops the owned unsaved text',!editor()&&saves.length===savedCount&&!draftOf('session:test:1'));
+    check('Cancel closes without saving and puts the changed words in the one Restore slot, without a question',
+      !editor()&&saves.length===savedCount&&coreState().bin===cancelledId&&!pillsOf('session:test:1').length&&savedPill(cancelledId)?.text==='unsaved words\nline two');
     // ---- every Send shortcut saves, heard first: the page's own Send (app.js, on document) never sees it, so the draft this window covers stays where it is
     const keySaves=[],keyCaptures=[];let keyAnswer=()=>true;const keySaver=(text,capture)=>{keySaves.push(text);keyCaptures.push(capture);return Promise.resolve().then(()=>keyAnswer());};
     let pageSend=0;const onSend=e=>{if(['F4','F11','Enter'].includes(e.key))pageSend++;};document.addEventListener('keydown',onSend);
@@ -105,18 +137,26 @@
     tap($('.opc-note-cancel'));
     let holdSave;keyAnswer=()=>new Promise(r=>{holdSave=r;});
     E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('held');const heldBefore=keySaves.length;pressKey({key:'F4'});pressKey({key:'F4'});await sleep(5);
-    check('a second F4 while it saves saves nothing more, and still never reaches the page',keySaves.length===heldBefore+1&&pageSend===3);
+    check('a second F4 after Save closes saves nothing more: one core Send is on its way, and the page now sees that key as ever',keySaves.length===heldBefore+1&&pageSend===4&&
+      E.pending().filter(key=>key==='session:test:keys').length===1&&Object.values(coreState().pills).filter(p=>p.work.some(j=>j.kind==='send')).length===1);
     holdSave(true);await sleep(10);document.removeEventListener('keydown',onSend);
     E.open({title:'t',text:'first line',key:'session:test:1',save:saver});
-    check('after Cancel the saved note opens as it is',box().value==='first line'&&!$('.opc-note-restored'));
-    // A newer saved note than the one the unsaved text started from is named.
+    check('after Cancel the saved note opens as it is',box().value==='first line'&&!$('.opc-note-restored')&&pillOf('session:test:1')?.meta?.base==='first line');
+    // An unchanged Cancel only closes: its words stay in the pill and nothing moves into the Restore slot.
+    const quietId=shownId('session:test:1');
+    tap($('.opc-note-cancel'));
+    check('an unchanged Cancel only closes: its pill keeps its words and does not enter the Restore slot',
+      !editor()&&coreState().bin!==quietId&&pillOf('session:test:1')?.id===quietId&&pillOf('session:test:1')?.text==='first line');
+    E.open({title:'t',text:'first line',key:'session:test:1',save:saver});
+    // Unsaved words over a note changed elsewhere keep their own original base, not the freshly fetched one.
     type('typed over');E.close();E.open({title:'t',text:'changed elsewhere',key:'session:test:1',save:saver});
-    check('unsaved text over a note changed elsewhere says Save keeps both if they differ',box().value==='typed over'&&/changed since; Save keeps both if they differ/.test($('.opc-note-restored')?.textContent || ''));
+    check('unsaved text over a note changed elsewhere comes back over its original base, never the freshly fetched one',
+      box().value==='typed over'&&pillOf('session:test:1')?.meta?.base==='first line'&&!$('.opc-note-restored'));
     tap($('.opc-note-cancel'));
     // Opening another note while one is open closes the first (its unsaved text kept), never stacking two windows.
     E.open({title:'one',text:'a',key:'item:one',save:saver});type('a edited');E.open({title:'two',text:'b',key:'item:two',save:saver});
     check('a second open replaces the first window (one at a time), keeping the first one\'s unsaved text',document.querySelectorAll('.opc-note-editor').length===1&&
-      $('.opc-note-title').textContent==='two'&&draftOf('item:one').text==='a edited');
+      $('.opc-note-title').textContent==='two'&&pillOf('item:one')?.text==='a edited'&&savedPill(shownId('item:one'))?.text==='a edited');
     tap($('.opc-note-cancel'));clearNote('item:one');
     // ---- the phone: the whole visible screen, on the values m.js keeps on the keyboard's edge
     E.configure({sheet:true,setup:'Chat → Refine setup'});
@@ -149,8 +189,9 @@
       whole.user===expected('um so this is the note')&&!whole.user.includes('The protected terms')&&whole.system===REFINE_DEFAULT_SYSTEM_PROMPT&&
       !whole.user.includes('<chat-history>')&&!whole.user.includes('<noted-item>')&&whole.user.includes('===== NOTE MODE')&&/one of his sessions/.test(whole.user)&&
       /\(no conversation context\)/.test(status()));
-    check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
-       $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Refining the whole note/.test(status()));
+    check('while it runs the box is a Writing pill: its one core Refine job carries the request, and typing and Save stay available',!box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
+       !$('.opc-note-after').disabled&&!$('.opc-note-save').disabled&&!$('.opc-note-delete').disabled&&/Refining the whole note/.test(status())&&
+       Object.values(coreState().pills).filter(p=>p.work.some(j=>j.kind==='refine')).length===1);
     // The grand total under the editor's Refine tab (app.js opcRefineTotal), stood in for here.
     const added=[];globalThis.opcRefineTotal={add:cost=>added.push(cost)};
     calls[0].resolve({text:'So this is the note.\n',cost:0.0042,estimated:true,cache:{read:0,write:12345}});await sleep(5);
@@ -202,9 +243,29 @@
     check('the desktop editor\'s Refine settings are used when the page has them',calls[6]?.options.provider==='openrouter'&&calls[6].options.apiKey==='or-key'&&
       calls[6].options.outputTokens===5000&&calls[6].options.thinking==='low');
     delete globalThis.opcRefineSettings;
+    // Close cuts the window but keeps its captured cleanup and words: the call is not aborted, and a late result may land
+    // only on its own unchanged pill — never on the box opened after it.
+    const closedRefinePill=shownId('session:test:2'),closingCall=calls[6];
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
-    check('closing mid-Refine stops the call and removes the window; the unsaved text is kept',calls[6].options.signal.aborted&&!editor()&&
-      draftOf('session:test:2')?.text===refinedNote);
+    check('closing mid-Refine removes the window and keeps the call and its words in the captured core pill; nothing is saved',
+      !editor()&&!closingCall.options.signal.aborted&&coreState().pills[closedRefinePill]?.text===refinedNote&&
+      !coreState().pills[closedRefinePill].work.some(j=>j.kind==='send')&&savedPill(closedRefinePill)?.text===refinedNote);
+    E.open({title:'another note',text:'other words',key:'session:test:3',save:saver});
+    const otherBox=box(),otherPill=shownId('session:test:3');
+    closingCall.resolve({text:'Late refined text.'});await composer().settled();
+    check('a late Refine result lands only on its captured, unchanged pill, never the box opened after it',
+      coreState().pills[closedRefinePill]?.text==='Late refined text.'&&savedPill(closedRefinePill)?.text==='Late refined text.'&&
+      box()===otherBox&&box().value==='other words'&&coreState().pills[otherPill]?.text==='other words'&&savedPill(otherPill)?.text==='other words');
+    tap($('.opc-note-cancel'));clearNote('session:test:3');
+    // A manual Refine runs on a Writing pill: typing continues, and a result for changed words is dropped, not parked.
+    clearNote('session:test:drop');E.open({title:'t',text:'words before the drop',key:'session:test:drop',save:saver});
+    const dropCalls=calls.length;tap($('.opc-note-refine'));await Promise.resolve();type('words changed while it ran');
+    check('a manual Refine leaves the box writable while its one core job runs',!box().readOnly&&calls.length===dropCalls+1);
+    calls[dropCalls].resolve({text:'Stale refined words.'});await composer().settled();
+    check('a Refine result for changed words is dropped, the typed words stay and nothing is saved',box().value==='words changed while it ran'&&
+      !status().includes('Stale')&&/did not apply; words kept/.test(status())&&savedPill(shownId('session:test:drop'))?.text==='words changed while it ran'&&
+      !(pillOf('session:test:drop')||{}).parked&&saves.length===savedCount);
+    tap($('.opc-note-cancel'));clearNote('session:test:drop');
     // ---- a starred item's note: the item and its OWN conversation go along (GET /api/item-stars/note-context)
     const realFetch=globalThis.fetch,asked=[],itemKey='item:opencode:ses_note1@msg_7';let reply=null;
     // An abort rejects the read, as a real fetch does.
@@ -308,8 +369,8 @@
     await workflow('RA&S: the button and its menu',async()=>{
       openNote('item:ras-menu','a note');
       const end=[...$('.opc-note-end').children].map(n=>n.matches('.opc-note-ras-slot')?n.querySelector('.opc-note-ras').textContent:n.textContent);
-      check('RA&S sits between Cancel and Save; Refine · After --- · Undo and Cancel · Save are as they were '+JSON.stringify(end),
-        JSON.stringify(end)==='["Cancel","RA&S","Save"]'&&[...$('.opc-note-tools').children].map(n=>n.textContent).join('|')==='Refine|After ---|Undo'&&
+      check('RA&S sits between Cancel and Save; the shared recorder joins Refine · After --- · Undo · Restore in order '+JSON.stringify(end),
+        JSON.stringify(end)==='["Cancel","RA&S","Save"]'&&JSON.stringify([...$('.opc-note-tools').children].map(n=>n.matches('.opc-note-refine')?'Refine':n.matches('.opc-note-after')?'After ---':n.matches('.opc-note-undo')?'Undo':n.matches('.opc-note-restore')?'Restore':n.className))==='["opc-dictation-controls","Refine","After ---","Undo","Restore"]'&&
         $('.opc-note-ras').getAttribute('aria-haspopup')==='menu'&&$('.opc-note-ras-menu').hidden);
       check('RA&S and its four choices keep the box\'s focus (their pointerdown is held)',press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break'))&&
         press($('.opc-note-ras-write-full'))&&press($('.opc-note-ras-write-short')));
@@ -338,32 +399,44 @@
       landed.length=0;afterSaves.length=0;awake=0;released=0;const before=calls.length;
       openNote('item:ras-one','the saved note');type('um the first note');ras('refine');await callsReach(before+1);
       const call=calls[before];
-      check('Refine, then Save: the window closes at once, afterSave waits for this operation, the text kept on this device; the Refine runs, nothing saved yet',
+      check('Refine, then Save: the window closes at once, afterSave waits for this operation, the text kept in its core pill; the Refine runs, nothing saved yet',
         !editor()&&afterSaves.length===0&&calls.length===before+1&&call.options.user===expected('um the first note','','',{kind:'item'})&&
-        draftOf('item:ras-one')?.text==='um the first note'&&draftOf('item:ras-one').base==='the saved note'&&landed.length===0&&
+        pillOf('item:ras-one')?.text==='um the first note'&&pillOf('item:ras-one')?.meta?.base==='the saved note'&&savedPill(shownId('item:ras-one'))?.text==='um the first note'&&landed.length===0&&
         JSON.stringify(E.pending())==='["item:ras-one"]'&&awake===1&&released===0&&!toasts().length);
       call.resolve({text:'The first note.\n'});await sleep(10);
-      check('…its applied result is saved for the note it began on, then its copy on this device goes; the screen hold is released; no toast',
-        JSON.stringify(landed)==='[{"key":"item:ras-one","text":"The first note."}]'&&!draftOf('item:ras-one')&&!E.pending().length&&released===1&&!toasts().length&&
+      check('…its applied result is saved for the note it began on, then its core pill goes; the screen hold is released; no toast',
+        JSON.stringify(landed)==='[{"key":"item:ras-one","text":"The first note."}]'&&!pillOf('item:ras-one')&&!savedPillsOf('item:ras-one').length&&!E.pending().length&&released===awake&&awake===2&&!toasts().length&&
         JSON.stringify(afterSaves)==='["item:ras-one"]');
     });
     await workflow('RA&S: two notes at once, and the same note while its run is on its way',async()=>{
       landed.length=0;clearToasts();const before=calls.length;
       openNote('item:ras-two','');type('um second note');ras('refine');await callsReach(before+1);
+      const twoOriginal=shownId('item:ras-two');
       openNote('item:ras-three','');type('Kept part.\n---\num third note');box().setSelectionRange(box().value.length,box().value.length);ras('break');await callsReach(before+2);
       const [two,three]=[calls[before],calls[before+1]];
       check('two notes refine at once, each with its own passage (After ---, then Save: the part after the last --- line)',
         !editor()&&calls.length===before+2&&two.options.user===expected('um second note','','',{kind:'item'})&&
         three.options.user===expected('um third note','Kept part.\n---\n','',{kind:'item'})&&JSON.stringify(E.pending())==='["item:ras-two","item:ras-three"]');
       const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
-      check('the same note does not open while its RA&S is on its way: a note over the page says so; its text stays on this device',
-        opened===false&&!editor()&&!toasts().length&&said.at(-1)?.error===false&&
-        /📝 Note · item:ras-two \(Where it is\) is still being written or refined and saved in the background \(RA&S\); open it again once it has saved\./.test(said.at(-1)?.text || '')&&
-        draftOf('item:ras-two')?.text==='um second note');
+      const reopenedBox=box(),reopenedPill=shownId('item:ras-two');
+      type('fresh words after reopening');
+      check('the same note opens while its RA&S is on its way: a fresh core pill takes the new words, with no refusal',
+        opened===true&&!!editor()&&reopenedPill!==twoOriginal&&box()===reopenedBox&&box().value==='fresh words after reopening'&&
+        pillOf('item:ras-two')?.text==='fresh words after reopening'&&!toasts().length);
+      const retained=$('.opc-note-retained');
+      check('…and its earlier operation stays selectable through the core retained-operation buttons',
+        !!retained&&!retained.hidden&&retained.children.length===2&&retained.children[0].dataset.pill===twoOriginal&&savedPill(twoOriginal)?.text==='um second note'&&
+        retained.children[1].dataset.pill===reopenedPill);
+      tap(retained.children[0]);
+      check('…selecting it shows the earlier operation’s exact words, read-only while it is on its way',box().value==='um second note'&&box().readOnly);
+      tap(retained.children[1]);
+      check('…and selecting the fresh pill brings back the later words',box().value==='fresh words after reopening'&&!box().readOnly);
       three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
       check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),
         JSON.stringify(landed)==='[{"key":"item:ras-three","text":"Kept part.\\n---\\nThird note."},{"key":"item:ras-two","text":"Second note."}]'&&
-        !draftOf('item:ras-two')&&!draftOf('item:ras-three')&&!E.pending().length);
+        !savedPillsOf('item:ras-two').some(p=>p.id===twoOriginal)&&!savedPillsOf('item:ras-three').length&&!E.pending().length);
+      check('the earlier acknowledgement never clears the reopened window or its later words',
+        !!editor()&&box()===reopenedBox&&box().value==='fresh words after reopening'&&savedPill(reopenedPill)?.text==='fresh words after reopening'&&!toasts().length);
       check('once it has saved, the note opens again',openNote('item:ras-two','Second note.')&&box().value==='Second note.'&&!$('.opc-note-restored'));
       tap($('.opc-note-cancel'));clearToasts();
     });
@@ -398,60 +471,72 @@
       landed.length=0;clearToasts();
       let n=calls.length;openNote('item:ras-fail','saved before');type('um failing note');ras('refine');await callsReach(n+1);
       calls.at(-1).reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
-      check('a failed Refine is never silent: the host status line names the note and says nothing was saved, the row keeps its failed mark, the text stays on this device '+(lastSaid() || ''),
+      check('a failed Refine is never silent: the host status line names the note, the row keeps its failed mark, the text stays in its core pill '+(lastSaid() || ''),
         !toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&
-        /Refine & Save stopped · 📝 Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529\. Nothing was saved; your text is kept on this device\./.test(lastSaid())&&
-        landed.length===0&&draftOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
+        /^\u{1F4DD} Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529 · words kept\. Open the note to save it again\.$/u.test(lastSaid())&&
+        landed.length===0&&pillOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
       const reopened=E.open({title:'📝 Note · item:ras-fail',subtitle:'Where it is',text:'saved before',key:'item:ras-fail',context:{item:'item:ras-fail'},save:keyedSaver('item:ras-fail')});
-      check('opening the note again brings its window back with the text offered back from this device (and clears the failed mark) '+
-        JSON.stringify({reopened,status:E.status('item:ras-fail'),box:box()?.value,restored:$('.opc-note-restored')?.textContent}),
-        reopened===true&&!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&
-        /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
+      check('opening the note again brings its window back with the exact core words over the original base, no restored banner '+
+        JSON.stringify({reopened,status:E.status('item:ras-fail'),box:box()?.value}),
+        reopened===true&&!toasts().length&&E.status('item:ras-fail')===''&&box()?.value==='um failing note'&&pillOf('item:ras-fail')?.meta?.base==='saved before'&&!$('.opc-note-restored'));
       saveAnswer=()=>Promise.reject(new Error('disk full'));n=calls.length;ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Failing note.'});await sleep(10);
-      check('a failed save after an applied Refine: the host status line names the note, the row marked failed, the refined text kept on this device '+(lastSaid() || ''),
+      check('a failed save after an applied Refine: the host status line names the note, the row marked failed, the refined text kept in its core pill '+(lastSaid() || ''),
         !editor()&&!toasts().length&&said.at(-1)?.error===true&&E.status('item:ras-fail')==='failed'&&JSON.stringify(landed)==='[{"key":"item:ras-fail","text":"Failing note."}]'&&
-        /Refine & Save · 📝 Note · item:ras-fail \(Where it is\): refined, but not saved: disk full\. The refined text is kept on this device\./.test(lastSaid())&&
-        draftOf('item:ras-fail')?.text==='Failing note.'&&draftOf('item:ras-fail').base==='saved before');
+        /^\u{1F4DD} Note · item:ras-fail \(Where it is\): disk full · words kept\. Open the note to save it again\.$/u.test(lastSaid())&&
+        pillOf('item:ras-fail')?.text==='Failing note.'&&pillOf('item:ras-fail')?.meta?.base==='saved before');
       saveAnswer=()=>true;
       E.open({title:'t',text:'saved before',key:'item:ras-fail',save:keyedSaver('item:ras-fail')});
-      check('…the note reopens with the refined text offered back',!toasts().length&&box().value==='Failing note.'&&!!$('.opc-note-restored'));
+      check('…the note reopens with the refined text over its original base',!toasts().length&&box().value==='Failing note.'&&pillOf('item:ras-fail')?.meta?.base==='saved before'&&!$('.opc-note-restored'));
       tap($('.opc-note-cancel'));
     });
-    await workflow('RA&S: Refine\'s own checks stop it in the window, saving nothing',async()=>{
+    await workflow('RA&S: Refine\'s own checks close at admission and save nothing',async()=>{
       landed.length=0;afterSaves.length=0;const before=calls.length;localStorage.removeItem('refine_anthropic_api_key');
-      openNote('item:ras-nokey','');type('a note to clean');ras('refine');await sleep(5);
-      check('no Refine key: the window stays, says so and that nothing was saved; no call, no save, no afterSave '+status(),
-        !!editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&$('.opc-note-status').dataset.error==='true'&&
-        /^Refine & Save stopped · Refine isn’t set up on this device yet: .* Nothing was saved\.$/.test(status())&&$('.opc-note-ras').textContent==='RA&S');
-      localStorage.setItem('refine_anthropic_api_key','sk-test');type('');ras('break');
-      check('an empty note: nothing to Refine, nothing saved',!!editor()&&/^Refine & Save stopped · Nothing to Refine yet\. Nothing was saved\.$/.test(status())&&!landed.length);
-      tap($('.opc-note-cancel'));
+      openNote('item:ras-nokey','');type('a note to clean');ras('refine');await composer().settled();
+      check('no Refine key: RA&S closes at admission and its failed core pill keeps the words; no call, no save, no afterSave '+(lastSaid() || ''),
+        !editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&said.at(-1)?.error===true&&
+        lastSaid()==='📝 Note · item:ras-nokey (Where it is): Refine failed: Refine isn’t set up on this device yet: enter your Refine key in Chat → Refine setup. Your note is unchanged. · words kept. Open the note to save it again.'&&
+        pillOf('item:ras-nokey')?.text==='a note to clean'&&/Refine failed: Refine isn’t set up/.test(pillOf('item:ras-nokey')?.note||''));
+      E.open({title:'📝 Note · item:ras-nokey',subtitle:'Where it is',text:'',key:'item:ras-nokey',context:{item:'item:ras-nokey'},save:keyedSaver('item:ras-nokey')});
+      check('…reopening shows those words and why they are not saved',box()?.value==='a note to clean'&&/Refine failed: Refine isn’t set up/.test(status()));
+      localStorage.setItem('refine_anthropic_api_key','sk-test');
+      openNote('item:ras-empty','');ras('break');await composer().settled();
+      check('an empty Refine continuation closes at admission, makes no call and never silently saves '+lastSaid(),
+        !editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&
+        /Refine failed: The selection is empty; your note is unchanged\./.test(lastSaid())&&
+        pillOf('item:ras-empty')?.text===''&&/The selection is empty/.test(pillOf('item:ras-empty')?.note||''));
     });
-    await workflow('RA&S in the window (a note with no key, or a device that would not keep its text)',async()=>{
+    await workflow('RA&S at admission (a note with no key, or a device that would not keep its text)',async()=>{
       landed.length=0;afterSaves.length=0;awake=0;released=0;
-      E.open({title:'no key',text:'',save:keyedSaver(null),afterSave:()=>afterSaves.push('none')});type('um keyless');ras('refine');await sleep(5);
-      check('with no key it runs in the window: RA&S reads Cancel, Refine and After --- wait, Save waits, the box is read-only',
-        !!editor()&&$('.opc-note-ras').textContent==='Cancel'&&!$('.opc-note-ras').disabled&&$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-refine').disabled&&
-        $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&box().readOnly&&$('.opc-note-ras-menu').hidden&&/Refining the whole note/.test(status())&&awake===1);
+      const frontPill=()=>coreState().pills[coreState().shown[coreState().stack.at(-1)]];
+      E.open({title:'no key',text:'',save:keyedSaver(null),afterSave:()=>afterSaves.push('none')});type('um keyless');
+      const keyless=frontPill();ras('refine');await sleep(5);
+      check('with no key RA&S closes at admission and its one core operation holds the words; the Refine runs, nothing saved yet',
+        !editor()&&coreState().pills[keyless.id]?.phase==='waiting'&&!landed.length&&!afterSaves.length&&awake===1&&released===0);
       calls.at(-1).resolve({text:'Keyless.'});await sleep(10);
-      check('…an applied result is saved by the ordinary Save, which closes the window and runs afterSave',
-        !editor()&&JSON.stringify(landed)==='[{"key":null,"text":"Keyless."}]'&&JSON.stringify(afterSaves)==='["none"]'&&released===1);
-      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um cancel me');ras('refine');await sleep(5);const cancelled=calls.at(-1);tap($('.opc-note-ras'));await sleep(5);
-      check('a tap on its Cancel cancels the Refine; nothing is saved and it says so',cancelled.options.signal.aborted&&!!editor()&&landed.length===1&&box().value==='um cancel me'&&
-        status()==='Refine & Save stopped · Refine cancelled; your note is unchanged. Nothing was saved.'&&$('.opc-note-ras').textContent==='RA&S'&&!box().readOnly);
-      ras('break');await sleep(5);calls.at(-1).reject(Object.assign(new Error('HTTP 500'),{status:500}));await sleep(5);
-      check('a failed Refine saves nothing and says so',!!editor()&&landed.length===1&&$('.opc-note-status').dataset.error==='true'&&
-        status()==='Refine & Save stopped · Refine failed: HTTP 500 · your note is unchanged. Nothing was saved.');
-      saveAnswer=()=>false;ras('refine');await sleep(5);calls.at(-1).resolve({text:'Cancel me.'});await sleep(10);
-      check('an applied Refine whose save fails keeps the window open with the refined text, as Save does',!!editor()&&box().value==='Cancel me.'&&
-        landed.length===2&&/Not saved: not saved · your text is kept here/.test(status())&&!box().readOnly&&!$('.opc-note-save').disabled);
-      saveAnswer=()=>true;tap($('.opc-note-cancel'));
-      // A device whose storage refuses the note's copy: RA&S stays in the window, so the text is never only in a closed one.
+      check('…an applied result is saved by the queued core Send, which runs afterSave once and releases every screen hold',
+        !editor()&&JSON.stringify(landed)==='[{"key":null,"text":"Keyless."}]'&&JSON.stringify(afterSaves)==='["none"]'&&released===awake&&awake===2&&!coreState().pills[keyless.id]);
+      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um cancel me');const cancelPill=frontPill();
+      ras('refine');await sleep(5);const cancelled=calls.at(-1);composer().cancelRefine(cancelPill.id);await composer().settled();
+      check('its explicit Cancel cancels the Refine; nothing is saved and the core pill keeps the words',
+        cancelled.options.signal.aborted&&!editor()&&landed.length===1&&coreState().pills[cancelPill.id]?.text==='um cancel me'&&
+        /Refine cancelled; words kept\. Nothing sent\./.test(composer().status(cancelPill.id)));
+      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um failed keyless');const failedKeyless=frontPill();
+      ras('break');await sleep(5);calls.at(-1).reject(Object.assign(new Error('HTTP 500'),{status:500}));await composer().settled();
+      check('a failed Refine saves nothing, keeps the words and the host line says why '+lastSaid(),
+        !editor()&&landed.length===1&&said.at(-1)?.error===true&&/Refine failed: HTTP 500 · words kept\./.test(lastSaid())&&
+        coreState().pills[failedKeyless.id]?.text==='um failed keyless');
+      saveAnswer=()=>false;E.open({title:'no key',text:'',save:keyedSaver(null)});type('um save will fail');const failedSave=frontPill();
+      ras('refine');await sleep(5);calls.at(-1).resolve({text:'Cancel me.'});await composer().settled();
+      check('an applied Refine whose save fails keeps the refined text in its failed core pill, as Save does '+lastSaid(),
+        !editor()&&landed.length===2&&coreState().pills[failedSave.id]?.text==='Cancel me.'&&coreState().pills[failedSave.id]?.phase==='failed'&&
+        /Not sent: Not saved\./.test(composer().status(failedSave.id))&&said.at(-1)?.error===true);
+      saveAnswer=()=>true;
+      // A device whose snapshot storage refuses: RA&S still closes at admission and its operation runs in memory.
       const realSet=Storage.prototype.setItem;
-      Storage.prototype.setItem=function(k,v){if(String(k).startsWith('opc_note_draft_v1:'))throw new DOMException('full','QuotaExceededError');return realSet.call(this,k,v);};
+      Storage.prototype.setItem=function(k,v){if(String(k)==='pane_composer_v1')throw new DOMException('full','QuotaExceededError');return realSet.call(this,k,v);};
       try{
-        const n=calls.length;openNote('item:ras-full','saved');type('um storage full');ras('refine');await callsReach(n+1);
-        check('storage refusing the copy: RA&S runs in the window instead (Cancel), nothing closes',!!editor()&&$('.opc-note-ras').textContent==='Cancel'&&!E.pending().length);
+        const n=calls.length;openNote('item:ras-full','saved');type('um storage full');const fullPill=shownId('item:ras-full');ras('refine');await callsReach(n+1);
+        check('storage refusing the snapshot: RA&S still closes at admission and its one core operation runs',!editor()&&coreState().pills[fullPill]?.phase==='waiting'&&JSON.stringify(E.pending())==='["item:ras-full"]'&&!!composer().storageError());
         calls.at(-1).resolve({text:'Storage full.'});await sleep(10);
       }finally{Storage.prototype.setItem=realSet;}
       check('…and saves as Save does',!editor()&&JSON.stringify(landed.at(-1))==='{"key":"item:ras-full","text":"Storage full."}');
@@ -485,7 +570,7 @@
       check('a failed save marks its row failed too (red, until opened), the reason on the host line',E.status('item:st-c')==='failed'&&heard.slice(-2).join('|')==='item:st-c=pending|item:st-c=failed'&&!toasts().length&&said.at(-1)?.error===true);
       clearToasts();saveAnswer=()=>true;const before=heard.length;
       E.open({title:'no key',text:'',save:keyedSaver(null)});type('um keyless status');ras('refine');await sleep(5);calls.at(-1).resolve({text:'Keyless status.'});await sleep(10);
-      check('the in-window run (no key) has no row status: the window is its own cue',!editor()&&heard.length===before);
+      check('a keyless RA&S at admission has no row status: there is no key to paint',!editor()&&heard.length===before);
       off();broken();
       n=calls.length;openNote('item:st-d','');type('um note D');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note D.'});await sleep(10);
       check('an unsubscribed listener hears nothing more',heard.length===before&&E.status('item:st-d')==='done');
@@ -501,26 +586,44 @@
          E.configure({sheet});
          for(const key of ['item:delete','session:delete','view:delete']){
            const writes=[];let after=0,finishDelete;
-           E.open({title:'Delete a note',text:'saved note',key,save:text=>{writes.push(text);return new Promise((resolve,reject)=>{finishDelete={resolve,reject};});},afterSave:()=>after++});
-            type('unsaved edits');const draft=draftBytes(key),questionCount=questions.length;
+           const save=(text,capture)=>{writes.push({text,capture});return new Promise((resolve,reject)=>{finishDelete={resolve,reject};});};
+           const open=()=>E.open({title:'Delete a note',text:'saved note',key,save,afterSave:()=>after++});
+           open();type('unsaved edits');
+           const beforePill=savedPill(shownId(key)),questionCount=questions.length;
            const del=$('.opc-note-delete');
            check(`${sheet?'phone':'desktop'} ${key}: Delete note is a separate bottom action, and its press keeps the box focus`,
              !del.hidden&&del.textContent==='Delete note'&&del.parentNode===$('.opc-note-actions')&&press(del));
            confirmed=false;tap(del);await sleep(5);
-           check(`${sheet?'phone':'desktop'} ${key}: declining confirm changes nothing (no save, afterSave or draft change)`,
+           check(`${sheet?'phone':'desktop'} ${key}: declining confirm changes nothing (no save, afterSave or snapshot change)`,
              questions.length===questionCount+1&&questions.at(-1)==='Delete this note?'&&writes.length===0&&after===0&&
-              !!editor()&&box().value==='unsaved edits'&&draftBytes(key)===draft);
+              !!editor()&&box().value==='unsaved edits'&&JSON.stringify(savedPill(shownId(key)))===JSON.stringify(beforePill));
            confirmed=true;tap(del);await sleep(5);tap(del);
-           check(`${sheet?'phone':'desktop'} ${key}: accepting writes empty text once, all save controls wait, no second confirm`,
-             writes.length===1&&writes[0]===''&&del.disabled&&$('.opc-note-save').disabled&&$('.opc-note-refine').disabled&&$('.opc-note-ras').disabled&&
-             box().readOnly&&after===0&&questions.length===questionCount+2);
+           const emptyId=shownId(key);
+           check(`${sheet?'phone':'desktop'} ${key}: accepting closes at once, writes the exact empty body once, asks only once and keeps the pre-delete words in the one Undo`,
+             !editor()&&questions.length===questionCount+2&&writes.length===1&&writes[0].text===''&&writes[0].capture.base==='saved note'&&after===0&&
+             coreState().pills[emptyId]?.text===''&&coreState().pills[emptyId]?.undo==='unsaved edits'&&typeof coreState().pills[emptyId]?.sendId==='string'&&
+             JSON.stringify(E.pending())===JSON.stringify([key]));
            finishDelete.reject(new Error('delete disk full'));await sleep(5);
-           check(`${sheet?'phone':'desktop'} ${key}: failed delete stays open with the reason, unsaved edits and draft intact`,
-             !!editor()&&box().value==='unsaved edits'&&/Not saved: delete disk full/.test(status())&&$('.opc-note-status').dataset.error==='true'&&
-              !del.disabled&&!box().readOnly&&after===0&&draftBytes(key)===draft);
-           tap(del);await sleep(5);finishDelete.resolve(true);await sleep(5);
-           check(`${sheet?'phone':'desktop'} ${key}: success clears the device draft, runs afterSave once and closes`,
-              !editor()&&after===1&&writes.join('|')==='|'&&!draftOf(key));
+           check(`${sheet?'phone':'desktop'} ${key}: a failed Delete keeps the exact words in the one Undo, the empty id and the host line's reason, with no window`,
+             !editor()&&after===0&&coreState().pills[emptyId]?.phase==='failed'&&coreState().pills[emptyId]?.undo==='unsaved edits'&&
+             coreState().pills[emptyId]?.sendId===writes[0].capture.operationId&&said.at(-1)?.error===true&&/delete disk full/.test(lastSaid()||''));
+           open();
+           check(`${sheet?'phone':'desktop'} ${key}: reopening shows the empty operation, its one Undo and the exact empty id`,
+             !!editor()&&box().value===''&&coreState().pills[emptyId]?.sendId===writes[0].capture.operationId&&!$('.opc-note-undo').hidden&&
+             /Not sent: delete disk full/.test(status()));
+           tap($('.opc-note-delete'));await sleep(5);
+           check(`${sheet?'phone':'desktop'} ${key}: an exact retry keeps the empty id and its base`,
+             writes.length===2&&writes[1].text===''&&writes[1].capture.operationId===writes[0].capture.operationId&&writes[1].capture.retry===true&&writes[1].capture.base==='saved note');
+           finishDelete.resolve(true);await sleep(5);
+           check(`${sheet?'phone':'desktop'} ${key}: its acknowledgement clears only that operation, runs afterSave once and leaves no window`,
+             !editor()&&after===1&&!pillsOf(key).length&&!savedPill(emptyId)&&!E.pending().length);
+           // The one Undo restores the pre-delete words and retires the empty identity (a new Delete then mints a new one).
+           open();type('edits for the Undo');tap($('.opc-note-delete'));await Promise.resolve();
+           const undoEmptyId=shownId(key);finishDelete.reject(new Error('delete disk full'));await composer().settled();
+           open();tap($('.opc-note-undo'));
+           check(`${sheet?'phone':'desktop'} ${key}: its Undo restores the pre-delete words and retires the empty id`,
+             box().value==='edits for the Undo'&&coreState().pills[undoEmptyId]?.sendId===null&&savedPill(undoEmptyId)?.text==='edits for the Undo'&&after===1);
+           clearNote(key);
          }
          E.open({title:'New note',text:'',key:'new-note',save:()=>true});type('only a draft');E.close();
          E.open({title:'New note',text:'',key:'new-note',save:()=>true});
@@ -529,11 +632,15 @@
            $('.opc-note-delete').hidden&&box().value==='only a draft'&&questions.length===before);
          tap($('.opc-note-cancel'));
        }
-       // RA&S's in-window fallback holds Delete note too; background RA&S already prevents reopening that same note.
-       E.open({title:'keyless',text:'um saved note',save:()=>true});ras('refine');await sleep(5);
-       const before=questions.length;tap($('.opc-note-delete'));
-       check('RA&S in the window: Delete note waits without asking or saving',$('.opc-note-delete').disabled&&questions.length===before);
-       tap($('.opc-note-ras'));await sleep(5);tap($('.opc-note-cancel'));
+       // RA&S closes at admission for a keyless note too: its work is the one core Send slot, Delete is never asked, and no empty Save is made.
+       const keylessSaved=[];E.open({title:'keyless',text:'um saved note',save:text=>{keylessSaved.push(text);return true;}});
+       const keylessPill=coreState().pills[coreState().shown[coreState().stack.at(-1)]];ras('refine');await Promise.resolve();
+       const before=questions.length;
+       check('RA&S on a keyless note closes at admission: its one core operation holds the words, Delete is never asked and nothing empty is saved',
+         !editor()&&document.querySelector('.opc-note-delete')===null&&questions.length===before&&coreState().pills[keylessPill.id]?.text==='um saved note'&&
+         coreState().pills[keylessPill.id]?.phase==='waiting'&&!keylessSaved.length);
+       calls.at(-1).resolve({text:'Refined keyless.'});await composer().settled();
+       check('…and only its applied result is saved, never an empty Delete',JSON.stringify(keylessSaved)==='["Refined keyless."]'&&!coreState().pills[keylessPill.id]);
      }finally{globalThis.confirm=realConfirm;E.close();E.configure({sheet:false});}
      localStorage.clear();
 
@@ -690,106 +797,10 @@
     E.configure({sheet:false});
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
-  async function runCrossPagePickup(record) {
-    const H = globalThis.ConversationHarness, frames = new Set();
-    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const assert = (condition, message) => { if (!condition) throw Error(message); };
-    const scenario = async (name, run) => { try { await run(); record('U06 cross-page ' + name, true); } catch (error) { record('U06 cross-page ' + name + ': ' + error.message, false); } finally { for (const actor of [...frames]) actor.remove(); } };
-    let actorId = 0;
-    async function mount(storage, adapterFactory = value => value) {
-      const frame = document.createElement('iframe'); frame.style.cssText = 'position:fixed;left:-2000px;width:1000px;height:800px'; document.body.append(frame);
-      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
-      frame.srcdoc = '<!doctype html><body></body>'; await loaded;
-      const w = frame.contentWindow, d = w.document, id = 'U06 pickup ' + (++actorId), saves = [];
-      const connection = storage.connect(id, change => { const event = new w.Event('storage'); Object.defineProperty(event, 'key', { value: change.key }); w.dispatchEvent(event); });
-      const adapter = adapterFactory(connection);
-      Object.defineProperty(w, 'localStorage', { configurable: true, value: adapter });
-      w.confirm = () => true;
-      w.fetch = () => Promise.reject(Error('inert'));
-      for (const asset of ['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'edit-records.js', 'note-editor.js']) {
-        await new Promise((resolve, reject) => { const script = d.createElement('script'); script.src = new URL('../static/' + asset, location.href); script.onload = resolve; script.onerror = reject; d.body.append(script); });
-      }
-      const E = w.opcNoteEditor;
-      const actor = { frame, w, d, storage, adapter, E, saves,
-        node: selector => d.querySelector(selector), box: () => d.querySelector('.opc-note-text'),
-        open(key, text, save = value => { saves.push(value); return true; }) { return E.open({ title: 'Invented pickup note', key, text, save }); },
-        type(text) { const box = actor.box(); box.value = text; box.dispatchEvent(new w.Event('input', { bubbles: true })); },
-        tap(selector) { actor.node(selector).click(); },
-        escape() { actor.box().dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); },
-        remove() { connection.disconnect(); frame.remove(); frames.delete(actor); } };
-      frames.add(actor); return actor;
-    }
-    const stale = (storage, key, text, base) => noteRecoveryFixture.entries(storage, key).filter(entry => entry.record.text === text && entry.record.base === base);
-    const S = 'saved note S', T = 'Words dictated before the page went away\n', C = 'Corrected words saved after the reload';
-    await scenario('Save finishes the picked-up draft; the same page and a new page show the saved note, and a quick Save submits it', async () => {
-      const storage = H.makeStorage(), key = 'session:pickup-save', D1 = await mount(storage);
-      D1.open(key, S); D1.type(T); D1.escape();
-      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T && entry.record.base === S);
-      assert(source, 'Escape did not keep exact T over S');
-      D1.remove();
-      const D2 = await mount(storage); D2.open(key, S);
-      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'D2 was not offered exact T');
-      assert(storage.getItem(source.physical) === source.value, 'opening consumed the source');
-      D2.type(C); D2.tap('.opc-note-save'); await sleep(20);
-      assert(D2.saves.at(-1) === C && !D2.E.isOpen(), 'Save did not submit C');
-      assert(!stale(storage, key, T, S).length, 'T over S remained after Save: ' + noteRecoveryFixture.serialized(storage, key));
-      D2.open(key, C);
-      assert(D2.box().value === C && !D2.node('.opc-note-restored'), 'reopen in D2 did not show saved C without a banner');
-      D2.escape();
-      const D3 = await mount(storage); D3.open(key, C);
-      assert(D3.box().value === C && !D3.node('.opc-note-restored'), 'new page D3 did not show saved C');
-      D3.tap('.opc-note-save'); await sleep(20);
-      assert(D3.saves.at(-1) === C && D3.saves.at(-1) !== T, 'a quick Save resubmitted the stale draft');
-      assert(!stale(storage, key, T, S).length, 'T over S returned after D3 Save');
-    });
-    await scenario('Cancel finishes the picked-up draft; the same page and a new page show the saved note', async () => {
-      const storage = H.makeStorage(), key = 'session:pickup-cancel', D1 = await mount(storage);
-      D1.open(key, S); D1.type(T); D1.escape(); D1.remove();
-      const D2 = await mount(storage); D2.open(key, S);
-      assert(D2.box().value === T && /Cancel drops it\./.test(D2.node('.opc-note-restored')?.textContent || ''), 'Cancel pickup was not offered T');
-      D2.tap('.opc-note-cancel'); await sleep(10);
-      assert(!D2.saves.length && !D2.E.isOpen(), 'Cancel saved or stayed open');
-      D2.open(key, S);
-      assert(D2.box().value === S && !D2.node('.opc-note-restored'), 'reopen after Cancel offered T again: ' + D2.box().value);
-      D2.escape();
-      const D3 = await mount(storage); D3.open(key, S);
-      assert(D3.box().value === S && !D3.node('.opc-note-restored'), 'new page after Cancel offered T again: ' + D3.box().value);
-      assert(!stale(storage, key, T, S).length, 'T over S remained after Cancel');
-    });
-    for (const action of ['Save', 'Cancel']) await scenario('a live newer source survives ' + action, async () => {
-      const storage = H.makeStorage(), key = 'session:pickup-live-' + action, D1 = await mount(storage);
-      D1.open(key, S); D1.type(T);
-      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
-      const D2 = await mount(storage); D2.open(key, S);
-      assert(D2.box().value === T && storage.getItem(source.physical) === source.value, 'the live copy consumed the source');
-      const T2 = 'Newer source words after the copy\n';
-      D1.type(T2);
-      assert(D1.box().value === T2, 'the source editor lost its newer words before settlement');
-      if (action === 'Save') { D2.type(C); D2.tap('.opc-note-save'); } else D2.tap('.opc-note-cancel');
-      await sleep(20);
-      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === T2 && entry.record.base === S), action + ' deleted the newer source tuple');
-      assert(D1.box().value === T2 && D1.E.isOpen(), action + ' cleared the live source editor');
-      if (action === 'Save') assert(D2.saves.at(-1) === C, 'Save submitted the stale draft instead of C');
-    });
-    await scenario('a write at the copied-source deletion boundary survives', async () => {
-      const storage = H.makeStorage(), key = 'session:pickup-boundary', D1 = await mount(storage);
-      D1.open(key, S); D1.type(T);
-      const source = noteRecoveryFixture.entries(storage, key).find(entry => entry.record.text === T);
-      let D2, fired = false;
-      D2 = await mount(storage, adapter => ({ ...adapter, get length() { return adapter.length; }, removeItem(itemKey) {
-        if (!fired && itemKey === source.physical) { fired = true; D1.type('words written at the deletion boundary\n'); }
-        return adapter.removeItem(itemKey);
-      } }));
-      D2.open(key, S); D2.tap('.opc-note-cancel'); await sleep(20);
-      assert(fired, 'source removal did not run');
-      assert(D1.box().value === 'words written at the deletion boundary\n', 'the source editor lost the boundary write');
-      assert(noteRecoveryFixture.entries(storage, key).some(entry => entry.record.text === 'words written at the deletion boundary\n'), 'the boundary write was not stored');
-    });
-  }
-  await runOwnedNoteRecovery(record);
-  try { await runCrossPagePickup(record); } catch (error) { record('U06 cross-page exception: ' + (error.stack || error.message), false); }
-  try { await runProtectedSourceSettlement(record); } catch (error) { record('U06 protected-history exception: ' + (error.stack || error.message), false); }
-  try { await runTakeOverSettlement(record); } catch (error) { record('U06 take-over exception: ' + (error.stack || error.message), false); }
+  // U05/U06 recovery is the current-core browser suite: reload starts no work and keeps the base and id, changed text
+  // mints a new id, an acknowledgement removes only its own submission, one tab owns the words, and explicit take-back
+  // reads the latest snapshot. The retired inline cross-page pickup and the three older recovery runs live in the ledger.
+  try { await runComposerNoteRecovery(record, {writerOnly:false}); } catch (error) { record('U06 composer recovery exception: ' + (error.stack || error.message), false); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,observations:globalThis.u06RecoveryObservations},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();
