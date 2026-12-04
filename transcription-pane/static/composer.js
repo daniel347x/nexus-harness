@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One page's composer shell: makes nonblocking snapshot writes before effects owns the one tab token and runs the recorder and surface adapters. Its read-only storageError reports the existing save failure for presentation and never gates words or work. Job signals implement Refine Cancel in the core's existing slot; recorder readiness repaints only after hardware opens. Lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
+  //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot, not another store. Its read-only storageError never gates words. Job signals implement Cancel in the existing slot and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -214,7 +214,9 @@
         const pill = 'p' + state.nextPill;
         return { ...dispatch({ type: 'receive', text, ...opts }), pill };
       },
-      openBox: (box, kind, to, title) => dispatch({ type: 'openBox', box, kind, to, title }),
+      openBox: (box, kind, to, title, meta) => dispatch({ type: 'openBox', box, kind, to, title, meta }),
+      annotate: (pill, meta) => dispatch({ type: 'annotate', pill, meta }),
+      boxMeta: (box, meta) => dispatch({ type: 'boxMeta', box, meta }),
       closeBox: box => dispatch({ type: 'closeBox', box }),
       plus: box => dispatch({ type: 'plus', box }),
       tapPill: pill => dispatch({ type: 'tapPill', pill }),
@@ -231,14 +233,16 @@
       cancelRefine: pill => dispatch({ type: 'cancelRefine', pill }),
       send: (pill, opts = {}) => dispatch({ type: 'send', pill, ...opts, to: capture(pill, opts.to) }),
       cancelSend: pill => dispatch({ type: 'cancelSend', pill }),
-      write: (pill, opts = {}) => dispatch({ type: 'write', pill, ...opts }),
+      write: (pill, opts = {}) => dispatch({ type: 'write', pill, ...opts, to: capture(pill, opts.to) }),
       record: () => dispatch({ type: 'record' }),
       pause: () => dispatch({ type: 'pause' }),
       resume: () => dispatch({ type: 'resume' }),
       chunk: () => dispatch({ type: 'chunk' }),
       finish(opts = {}) {
         const pill = state.shown[core.front(state)];
-        return dispatch({ type: 'finish', ...opts, ...(opts.send ? { to: capture(pill, opts.to) } : {}) });
+        const p = state.pills[pill], box = p && state.boxes[p.box];
+        const action = opts.send && box ? adapterFor(box).finishAction?.(p) || {} : {};
+        return dispatch({ type: 'finish', ...opts, ...action, ...(opts.send ? { to: capture(pill, opts.to) } : {}) });
       },
       select: manager => dispatch({ type: 'select', manager }),
       retryChunk: chunk => dispatch({ type: 'retryChunk', chunk }),

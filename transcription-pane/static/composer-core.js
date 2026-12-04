@@ -44,7 +44,7 @@
   // R1 and R7: this is the only current text; a changed text no longer names the old Send.
   function setText(p, text) {
     if (p.text === text) return;
-    p.text = text; p.sendId = null; p.note = '';
+    p.text = text; p.sendId = null; p.note = ''; p.version = (p.version || 0) + 1;
     if (p.phase === 'failed') { p.phase = 'writing'; p.note = ''; p.to = null; }
   }
   function newPill(ctx, box) {
@@ -60,7 +60,7 @@
     const s = ctx.s;
     for (const id of [...s.order[box]]) {
       const p = s.pills[id];
-      if (id !== s.shown[box] && p.phase === 'writing' && !p.text.trim() && !p.work.length && p.role !== 'instruction') {
+      if (id !== s.shown[box] && p.phase === 'writing' && !p.text.trim() && !p.work.length && p.role !== 'instruction' && !p.meta?.summary) {
         s.order[box] = s.order[box].filter(x => x !== id); delete s.pills[id];
       }
     }
@@ -133,9 +133,13 @@
         // Moving an already-running chunk to another pill would lose its callback owner.
         if (job.parts) {
           if (job.parts.some(x => s.pills[x]?.work.length)) return;
+          const contributors = [p, ...job.parts.map(id => s.pills[id]).filter(Boolean)];
+          const sources = contributors.flatMap(x => x.meta?.sources || []);
+          const sections = contributors.map(x => x.meta?.submitted ? x.text : (x.meta?.prefix || '') + x.text.trim());
+          setText(p, sections.filter(Boolean).join('\n\n---\n\n'));
+          p.meta = { kind: 'words', submitted: true, sources };
           for (const part of job.parts) {
-            const x = s.pills[part]; if (!x) continue;
-            setText(p, [p.text.trimEnd(), x.text.trim()].filter(Boolean).join('\n\n---\n\n'));
+             const x = s.pills[part]; if (!x) continue;
             s.order[x.box] = s.order[x.box].filter(y => y !== x.id); delete s.pills[x.id];
           }
           delete job.parts;
@@ -154,6 +158,10 @@
         ctx.notes.push('The ' + name(s, id) + ' is on its way to ' + destination(p.to) + '.');
         return;
       }
+      if (job.kind === 'refine' && job.reuseClean && p.meta?.cleanedVersion === (p.version || 0)) {
+        p.work.shift(); continue;
+      }
+      if (job.kind === 'refine' && job.reuseClean && !p.text.trim()) { p.work.shift(); continue; }
       if (job.stage === 'running') return;
       job.stage = 'running'; job.base = p.text;
       if (job.kind === 'refine') {
@@ -197,14 +205,18 @@
     const s = ctx.s, p = s.pills[id], kind = kindOf(s, p.box);
     if (FROZEN.has(p.phase)) return 'The ' + name(s, id) + ' is already ' + p.phase + '.';
     if (!kind.allowEmpty && !p.text.trim() && !p.work.some(j => j.kind === 'chunk')) return 'There is nothing to ' + kind.verb + '.';
+    if (['sub', 'new'].includes(s.boxes[p.box].kind) && p.sendId && opts.to !== undefined) {
+      const choices = to => JSON.stringify(['name', 'sub', 'runtime', 'opening', 'defaultOpening', 'agent', 'model', 'effort'].map(key => to?.[key] ?? null));
+      if (choices(p.to) !== choices(opts.to)) { p.sendId = null; p.to = null; }
+    }
     // An uncertain retry is the same Send, including its destination, not a new message
     // with the same id to whichever Manager happens to be selected after a reload.
     if (!p.sendId) p.to = clone(opts.to === undefined ? target(s, p.box) : opts.to);
     delete p.finishOnly; // an ordinary explicit Send is still usable after refused chunk cleanup
     p.phase = 'waiting'; p.note = '';
-    if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued',
+    if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', continuation: true,
       selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd, afterBreak: !!opts.afterBreak });
-    enqueue(ctx, p, { kind: 'send', stage: 'queued', ...(opts.parts?.length ? { parts: opts.parts } : {}) });
+    enqueue(ctx, p, { kind: 'send', stage: 'queued', ...(opts.parts ? { parts: opts.parts } : {}) });
     if (kind.closes) { if (s.stack.includes(p.box)) closeBoxNow(ctx, p.box, true); }
     else if (s.shown[p.box] === id) showFresh(ctx, p.box);
     pump(ctx, id);
@@ -215,7 +227,8 @@
     const s = ctx.s;
     let p = s.pills[id];
     if (s.boxes[p.box].kind === 'reply' && !FROZEN.has(p.phase) && !p.sendId) {
-      const parts = s.order[p.box].map(x => s.pills[x]).filter(x => x.role !== 'instruction' && x.phase === 'writing' && (x.text.trim() || x.work.length));
+      const parts = s.order[p.box].map(x => s.pills[x]).filter(x => x.role !== 'instruction' && x.phase === 'writing' &&
+        x.meta?.ticked !== false && !x.meta?.unread && (x.text.trim() || x.work.length));
       if (parts.length) {
         p = parts[0];
         for (const x of parts.slice(1)) {
@@ -227,12 +240,24 @@
     }
     return beginSend(ctx, p.id, opts);
   }
+  function beginWrite(ctx, p, opts) {
+    const s = ctx.s;
+    p.phase = 'waiting'; p.note = ''; p.to = clone(opts.to ?? target(s, p.box) ?? 'the block writer');
+    if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', continuation: true, afterBreak: !!opts.afterBreak, reuseClean: !!opts.reuseClean,
+      selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd });
+    enqueue(ctx, p, { kind: 'write', stage: 'queued', mode: opts.mode || 'short', through: !!opts.through });
+    if (s.shown[p.box] === p.id) {
+      const fresh = showFresh(ctx, p.box);
+      ctx.notes.push('The ' + name(s, p.id) + ' is frozen; a fresh ' + name(s, fresh) + ' takes the new words.');
+    }
+    pump(ctx, p.id);
+  }
 
   // @beacon[
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Accepts real Reply or launch handoffs without moving the front pill; orders structure Refine cancellation and retained-id Sends on the same list. Each successful manual or chunk Refine saves its complete preceding text in the same single Undo slot. Failed or unapplied cleanup keeps words and stops its queued continuation including a joined Reply Send; an explicit later Send stays usable. Recorder readiness is a stage of Recording. Named reload and storage-failure gaps remain explicit.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply writer metadata stays beside core words; accounted blocks join through one Send and acknowledgement removes only matching source instructions. Changed launch choices mint a new id; an exact captured launch retry retains it. Refine keeps one Undo and failed cleanup stops queued continuations while ordinary Send stays usable. Recorder readiness and named reload and storage-failure gaps remain explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -256,6 +281,14 @@
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '; use ✕ Cancel send while it waits.');
         setText(p, e.text); break;
       }
+      case 'annotate': {
+        const p = pillOf(e.pill); if (!p) return no('No such pill.');
+        p.meta = { ...p.meta, ...clone(e.meta || {}) }; break;
+      }
+      case 'boxMeta': {
+        const b = s.boxes[e.box]; if (!b) return no('No such box.');
+        b.meta = { ...b.meta, ...clone(e.meta || {}) }; break;
+      }
       case 'refine': {
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
         if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '.');
@@ -270,7 +303,7 @@
         ctx.effects.push({ do: 'abort', jobId: job.id });
         p.work.shift();
         if (job.kind === 'chunk') delete s.chunks[job.n];
-        p.work = p.work.filter(j => !['send', 'write'].includes(j.kind));
+        p.work = p.work.filter(j => !['send', 'write'].includes(j.kind) && !j.continuation);
         p.phase = 'writing'; if (!p.sendId) p.to = null;
         p.note = 'Refine cancelled; words kept. Nothing sent.';
         ctx.notes.push(p.note); pump(ctx, p.id); startNextSend(ctx); break;
@@ -335,7 +368,7 @@
         const id = e.box;
         if (id === 'main') return no('The main chat box is always open.');
         if (!s.boxes[id]) {
-          s.boxes[id] = { id, kind: e.kind, title: e.title || KINDS[e.kind].label, to: e.to ?? null };
+          s.boxes[id] = { id, kind: e.kind, title: e.title || KINDS[e.kind].label, to: e.to ?? null, ...(e.meta ? { meta: clone(e.meta) } : {}) };
           s.order[id] = []; s.shown[id] = null;
         }
         if (front(s) === id) return no('That box is already in front.');
@@ -344,7 +377,11 @@
         const pid = ensureShown(ctx, id), b = s.boxes[id];
         // A background save/start does not stop Dan opening a new text in that box.
         if (!KINDS[b.kind].multi && FROZEN.has(s.pills[pid].phase)) showFresh(ctx, id);
-        if (b.kind === 'reply' && !s.order[id].some(x => s.pills[x].role === 'instruction')) s.pills[s.shown[id]].role = 'instruction';
+        if (b.kind === 'reply' && !s.order[id].some(x => s.pills[x].role === 'instruction')) {
+          const current = s.pills[s.shown[id]];
+          const source = current.text || current.work.length || current.role || current.sendId || current.meta?.summary ? newPill(ctx, id) : current.id;
+          s.pills[source].role = 'instruction';
+        }
         break;
       }
       case 'closeBox': {
@@ -384,7 +421,8 @@
         if (!p || FROZEN.has(p.phase)) break;
         const finishOnly = !!p.finishOnly; delete p.finishOnly;
         if (p.text.trim() || p.work.length) enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
-        if (e.send && !finishOnly) { const why = sendPill(ctx, id, { to: e.to }); if (why) ctx.notes.push(why); }
+        if (e.send && !finishOnly && e.write && p.role === 'instruction') beginWrite(ctx, p, { to: e.to, mode: 'short', refineFirst: true, reuseClean: true });
+        else if (e.send && !finishOnly) { const why = sendPill(ctx, id, { to: e.to }); if (why) ctx.notes.push(why); }
         else {
           if (e.send && finishOnly) p.note += ' Finish only; nothing was sent. Tap Send when ready.';
           pump(ctx, id);
@@ -405,7 +443,8 @@
         if (p.phase === 'sending') return no('It is already on its way.');
         if (p.phase !== 'waiting') return no('Nothing is waiting to send.');
         const parts = p.work.find(j => j.kind === 'send')?.parts || [];
-        p.work = p.work.filter(j => j.kind !== 'send' && j.kind !== 'write');
+        for (const j of p.work) if (j.kind === 'write') ctx.effects.push({ do: 'abort', jobId: j.id });
+        p.work = p.work.filter(j => j.kind !== 'send' && j.kind !== 'write' && !(j.continuation && j.stage === 'queued'));
         for (const id of parts) if (s.pills[id]) s.pills[id].phase = 'writing';
         p.phase = 'writing'; if (!p.sendId) p.to = null; pump(ctx, p.id); break;
       }
@@ -414,10 +453,7 @@
         if (s.boxes[p.box].kind !== 'reply' || p.role !== 'instruction') return no('The block writer works on a Reply instruction.');
         if (FROZEN.has(p.phase)) return no('The instruction is already waiting.');
         if (front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, '✍️');
-        p.phase = 'waiting'; p.note = ''; p.to = 'the block writer';
-        if (e.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', afterBreak: !!e.afterBreak });
-        enqueue(ctx, p, { kind: 'write', stage: 'queued', mode: e.mode || 'short', through: !!e.through });
-        pump(ctx, p.id); break;
+        beginWrite(ctx, p, e); break;
       }
       case 'select': s.selected = e.manager ?? null; break;
       case 'heard': {
@@ -450,9 +486,11 @@
         const ok = e.type === 'jobDone'; p.work.shift();
         if (job.kind === 'chunk' || job.kind === 'refine') {
           if (ok && p.text === job.base) {
+            const cleanPrefix = !job.region.start || p.meta?.cleanedVersion === (p.version || 0) - (job.kind === 'chunk' ? 1 : 0);
             p.undo = p.text;
             const { start, end } = job.region;
             setText(p, p.text.slice(0, start) + e.result + p.text.slice(end));
+            if (cleanPrefix && end === job.base.length) p.meta = { ...p.meta, cleanedVersion: p.version || 0 };
           } else {
             p.note = ok ? 'The Refine result did not apply; words kept.' : 'Refine failed: ' + (e.reason || 'no result') + ' · words kept.';
             ctx.notes.push(p.note);
@@ -460,7 +498,7 @@
             for (const owner of Object.values(s.pills)) {
               if (owner.id !== p.id && !owner.work.some(j => j.kind === 'send' && j.parts?.includes(p.id))) continue;
               const sends = owner.work.filter(j => j.kind === 'send'), parts = sends.flatMap(j => j.parts || []);
-              owner.work = owner.work.filter(j => !['send', 'write'].includes(j.kind));
+              owner.work = owner.work.filter(j => !['send', 'write'].includes(j.kind) && !j.continuation);
               owner.phase = 'writing'; if (!owner.sendId) owner.to = null;
               if (job.kind === 'chunk' && sends.length) owner.note = p.note + ' Finish only; nothing was sent. Tap Send when ready.';
               for (const id of parts) if (s.pills[id]?.phase === 'waiting') s.pills[id].phase = 'writing';
@@ -471,20 +509,41 @@
           if (ok && p.text === job.base) {
             const { edits } = root.opcStructure.plan(p.text, e.result);
             if (edits.length) {
-              const note = p.note; p.undo = p.text; setText(p, root.opcStructure.apply(p.text, edits).text);
+              const note = p.note, clean = p.meta?.cleanedVersion === (p.version || 0);
+              p.undo = p.text; setText(p, root.opcStructure.apply(p.text, edits).text);
+              if (clean) p.meta = { ...p.meta, cleanedVersion: p.version || 0 };
               p.note = note; // formatting does not turn a refused cleanup's Finish into a successful Send
             }
           } else ctx.notes.push('The structure result did not apply; the words stay.');
         } else if (job.kind === 'write') {
           if (ok) {
-            const made = (e.result || []).map(text => {
-              const id = newPill(ctx, p.box); s.pills[id].text = text; s.pills[id].role = 'block'; return id;
+            const available = s.pills[s.shown[p.box]];
+            const laterWords = available && available.id !== p.id && (available.text.trim() || available.work.length);
+            const reuse = available && available.role !== 'instruction' && available.phase === 'writing' && !available.text.trim() && !available.work.length;
+            const made = (e.result || []).map((block, index) => {
+              const id = index === 0 && reuse ? available.id : newPill(ctx, p.box), made = s.pills[id];
+              made.text = typeof block === 'string' ? block : block.text;
+              made.role = 'block';
+              made.meta = { ...clone(typeof block === 'string' ? {} : block.meta || {}),
+                sources: [{ pill: p.id, version: p.version || 0 }] };
+              return id;
             });
             const rest = s.order[p.box].filter(x => !made.includes(x));
             let at = rest.indexOf(p.id) + 1; while (at < rest.length && s.pills[rest[at]].role === 'block') at++;
             rest.splice(at, 0, ...made); s.order[p.box] = rest;
-            if (made.length && s.stack.includes(p.box) && s.shown[p.box] === p.id) show(ctx, p.box, made[0]);
-          } else ctx.notes.push('The block writer failed; the instruction stays.');
+            if (made.length && s.stack.includes(p.box) && !laterWords) show(ctx, p.box, made[0]);
+            if (job.through && made.length && !laterWords && made.every(id => s.pills[id].text.trim())) {
+              for (const id of made) if (s.pills[id].meta) delete s.pills[id].meta.unread;
+              sendPill(ctx, made[0], { to: p.to });
+            } else if (job.through) {
+              p.note = laterWords ? 'RA&B → Send stopped: your later words stay in their own pill. The blocks wait for your Send.'
+                : 'RA&B → Send stopped: a block still needs your words. Nothing was sent.';
+              ctx.notes.push(p.note);
+            }
+          } else {
+            p.note = 'The block writer failed: ' + (e.reason || 'no result') + ' · the instruction stays.';
+            ctx.notes.push(p.note);
+          }
           if (!p.work.length) { p.phase = 'writing'; p.to = null; }
         } else if (job.kind === 'send') {
           s.sendingNow = null;
@@ -492,7 +551,12 @@
             s.recent = [{ id: p.id, color: p.color, box: p.box, to: p.to, sendId: p.sendId, already: !!e.result?.already }].concat(s.recent).slice(0, 5);
             if (s.boxes[p.box].kind === 'reply') {
               for (const x of s.order[p.box].map(id => s.pills[id]).filter(x => x.role === 'instruction' && !x.work.length)) {
-                removeFromBox(ctx, x.id); delete s.pills[x.id];
+                const sources = p.meta?.sources;
+                const stillNeeded = s.order[p.box].some(id => id !== p.id && s.pills[id]?.meta?.sources?.some(source =>
+                  source.pill === x.id && source.version === (x.version || 0)));
+                if (!stillNeeded && (!sources || sources.some(source => source.pill === x.id && source.version === (x.version || 0)))) {
+                  removeFromBox(ctx, x.id); delete s.pills[x.id];
+                }
               }
             }
             removeFromBox(ctx, p.id); delete s.pills[p.id];
@@ -526,11 +590,11 @@
   //   id=opc-pane@composerSnapshot,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The composer's one detached snapshot. Keeps every pill's words Undo destination and saved send id with box order shown pills and the one bin. No work audio recorder session or old storage format is persisted.,
+  //   comment=The composer's one detached snapshot. Keeps words Undo destination saved send id and Reply section/source metadata with box order shown pills and the one bin. No work audio recorder session or old storage format is persisted.,
   // ]
   function snapshot(s) {
     const pills = Object.values(s.pills).map(p => ({ id: p.id, box: p.box, color: p.color, role: p.role, text: p.text, undo: p.undo,
-      phase: p.phase, to: p.to, sendId: p.sendId, note: p.note }));
+      phase: p.phase, to: p.to, sendId: p.sendId, note: p.note, ...(p.meta ? { meta: p.meta } : {}), ...(p.version ? { version: p.version } : {}) }));
     const boxes = { main: s.boxes.main }; for (const p of pills) boxes[p.box] = s.boxes[p.box];
     return clone({ v: 1, pills, boxes, order: s.order, shown: s.shown, bin: s.bin, nextPill: s.nextPill, nextSend: s.nextSend, selected: s.selected });
   }

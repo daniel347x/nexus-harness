@@ -2124,9 +2124,9 @@
     await click('new-start',()=>phoneFixture.launched?.length===1);await settleLaunch();
     const fresh=phoneFixture.launched[0],launched=phoneFixture.launches.at(-1);
     await until(()=>api.state.selected===fresh.executionId&&el('read-status').textContent==='No prose messages in this conversation yet.');
-    check('Start posts the desktop’s exact New Manager request once, with a fresh browser UUID; nothing is sent to anyone',
+    check('Start posts the desktop’s exact New Manager request once, with its retained launch UUID; nothing is sent to anyone',
       Object.keys(launched).sort().join('|')==='backend|effort|model|name|nativeUuid|schemaVersion'&&launched.schemaVersion===1&&launched.backend==='claude'&&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launched.nativeUuid)&&launched.nativeUuid!==phoneFixture.launches[0].nativeUuid&&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launched.nativeUuid)&&launched.nativeUuid===phoneFixture.launches[0].nativeUuid&&
       launched.name==='Manager-Session-186'&&launched.model==='claude-opus-5-5'&&launched.effort==='xhigh'&&
       phoneFixture.posts.length===postsBeforeLaunch&&phoneFixture.controls.length===controlsBeforeLaunch);
     const chip=el('managers').querySelector('[aria-pressed="true"]');

@@ -5730,7 +5730,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Start the phone with main reason and New Manager views on one composer and recorder. Reply's current host bridge hands sections to real core pills. Only selection and current control or accepted-launch metadata restore here; old draft mirror Send journal original history and start-box records are untouched. Conversation and keyboard owners stay unchanged.,
+   //   comment=Start main reason New Manager and shared Reply on one composer recorder and Send slot. Reply's host delivers its own core submission directly rather than staging another main pill. Only selection control and accepted-launch metadata restore outside the core; retired word stores are untouched. Conversation and keyboard owners stay unchanged.,
   // ]
   async function phoneStart() {
     const problemCopy=globalThis.opcStatusToast?.copyControl(phoneFailureDiagnostics,document);
@@ -5804,8 +5804,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       notify:(text,error)=>notice(text,error)});  // a background RA&S outcome: Status messages (red ⋯ on error), never a floating toast
     globalThis.opcItemStars?.setNotifier?.((text,error)=>notice(text,error));  // a star/note failure: same line, no toast
     globalThis.opcMarksNote=(text,error)=>notice(text,error);  // marks write failures and the unavailable condition
-    // The reply view (reply.js): the same whole-screen layout; its message is one ordinary draft sent by the ordinary Send, a stopped
-    // Send leaving it on a chip. Its ↩ chips sit at the end of the draft row, and a reply changing repaints the heads' ↩.
+    // Reply owns pills on this same page core. Its adapter goes directly to delivery:
+    // no main-pill staging behind the Send slot, and its turn marker reopens kept words.
     globalThis.opcReply?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',prefix:NS+'replies:',host:{
       target:()=>{ const t=state.target; if (!t) return null; const id=mid(t); return {session:OC_SID.test(id || '') ? 'opencode:'+id : 'claude:'+id,name:t.title || 'the Manager'}; },
       // The selected Manager as a chain's origin: its Send then goes there whatever is selected later.
@@ -5821,12 +5821,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const data=await ocApi.validate(mid(row));
         return {...row,...data.target};
       },
-      send(text, {automatic=false, origin=null, originals=null, replyCurrent=null} = {}) {
-        if (replyCurrent && !replyCurrent()) throw new Error('The Reply destination changed before its tap was captured; words stay.');
-        const staged=receiveMainPill(text,origin || capturedManager(),{send:true});
-        notice('↩ Reply is on its '+composer.state().pills[staged.id].color+' pill. Your box is untouched: keep dictating.');
-        return staged;
-      }}});
+      deliver:paneActivity('send',delivery.send)}});
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;

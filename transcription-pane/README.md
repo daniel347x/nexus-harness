@@ -2329,8 +2329,12 @@ retained id; only the adapter acknowledgement removes them. Refine's Cancel stop
 and continuation without losing words. Refused or unapplied chunk cleanup keeps the raw words
 and downgrades that recording's Finish to stop without sending; ordinary Send stays usable.
 Session-start words leave only once the launch holds
-their captured opening. Reply's delivery bridge uses this same core Send slot; Reply's own
-instruction and blocks, notes and Boom are still awaiting their surface migration.
+their captured opening. Reply's instruction, block and meanwhile-word pills now use the same
+core on both devices. Its writer is core work, and Manager delivery uses that page's Send slot
+directly rather than staging another main draft. Notes and Boom still await their migration.
+Until the deferred desktop migration, only Reply to a non-Manager OpenCode follow/manual
+session transfers its joined words to the legacy desktop owner after accepted staging;
+the text-only legacy bridge has no retained-id delivery guarantee.
 
 The strip keeps the pill's colour and stable position. Its ✕ asks once when words are present;
 the labelled **Delete draft** remains direct. **Restore deleted draft** restores the one bin slot.
@@ -2362,21 +2366,14 @@ mark landed in another one, so no pill moves under a finger. Press and hold (or 
 words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
 the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
 
-**↩ Reply pills are pills of the same strip (2026-11-22).** A reply left open in ↩ Reply waits after ＋ as a dashed violet ↩ pill
-(`reply.js` hands its replies to the strip: `mount`'s `others`, the same `makePill` and press rule), with the same **✕** and the same hold
-or right-click menu: **Open reply**, **Delete reply**, **Restore deleted draft**. A tap still opens the Reply view, whose top row now has
-**🗑 Delete** beside ✕. Each deletes the whole reply (the pill's ✕ asks first when the reply holds words, as a draft's does); its words go to the same one restore slot
-(`keepDeleted`; `restoreDeleted` hands a reply back to `reply.js`), so **Restore deleted draft** brings back whatever was deleted last,
-a ↩ reply on its pill or a draft in the box. The phone's labelled **Delete draft** stays the box's draft only (its border wears that
-draft's colour). A reply finished on this page (sent, emptied or deleted) also removes the stored copies it took in from earlier loads of
-the page (`forget`), which used to bring it back at the next sync with its sent pills. 📝 Add note puts nothing in the strip: the Edit
-Note window keeps unsaved words in its own store.
+**↩ Reply has its own core strip.** Its turn's gold ↩ reopens the current instruction and blocks.
+Reply chips in the main strip are LATER, not another store or import. Its pill's ✕ asks once,
+the labelled Delete is direct, and Restore returns the core's one deleted pill. Notes remain
+on their existing owner until their migration.
 
-**＋ during background work (2026-11-12).** ＋ and dictation never touch a running job: each Refine, RA&S and reply Send
-keeps its own draft by id (`drafts.stage` makes a reply's message a draft of its own and leaves the box as it is; `sent`
-clears only that id), and a note's RA&S or ✍️ → Save writes only its note. When a reply's automatic Send stages its chip,
-one line says so (*↩ Reply sending by itself from its ‹colour› chip · the box is untouched: keep dictating, ＋ is safe*),
-and ＋'s tooltip says the same.
+**＋ during background work.** New words never replace a frozen core pill: each job stays on
+its stamped owner, and Reply's instruction, generated blocks and words spoken meanwhile have
+their own pills. The deferred desktop main box keeps its existing draft-id behavior.
 
 Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
 another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
@@ -3097,8 +3094,6 @@ history or draft as its model (its formatting, never its words) and may make onl
 genuinely requires: strongly erring toward pure formatting, never a change of substance. A request that the receiving
 agent format something is not one; every other request stays text to clean, and the directive stays in the cleaned text.
 The final fence, the transcription and chat-history preambles, NOTE MODE and REPLY MODE name the same two exceptions.
-Reply additionally routes an **explicit emoji-answer request to either Reply agent**, by role or name, through its fixed
-Reply rule: cleanup and direct block writing both cover it. The source request stays; Manager questions are not answered.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text.
 
@@ -3833,115 +3828,49 @@ your words as usual. Short stays concise; a tool call stays one block. Already w
 copies and other Replies do not get the older-Manager switch. Activate with the guarded pane restart, then reload the
 desktop page and `/m`.
 
-1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
-   `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
-     (directions to the block writer mixed with his own message, including unrelated brainstorming; Refine keeps those words). **RA&B** opens four choices:
-    **Refine → Short blocks · Refine → Full blocks · After --- → Short blocks · After --- → Full blocks**. Refine cleans the selection,
-    else the whole instruction; After --- cleans the selection, else only after the last `---`, `...` or `…` line outside code fences, else the whole instruction.
-    Once that Refine applies, the complete instruction goes straight to the existing Short or Full writer. Each choice's row ends in
-    **→ Send**, the same chain carried on through Send (*RA&B → Send*, below). Each tap chooses every rule; no mode is remembered.
-    While it runs the box is the holding box (below), and its Cancel, on the instruction's stub, acts at once,
-    with no menu. The hover text and the phone's **?** explain the choices.
-   Blank is allowed.
-2. **Phase 2, the blocks:** two buttons start the note writer's sealed call (`POST /api/note-writer`), built by `blocksRequest` (`writerRequest` with
-    `REPLY_WRITER_*`); his instruction and message go as the source text. Reply supplies its own system and source wrapper to the shared
-    request composer, without inheriting the note writer's classification of earlier notes. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
-    Ctrl/⌘+Enter and the other desktop Send shortcuts start it too; RA&B chooses either mode), asks for short summaries: the reply's prompt plus the same short addition as the notes'
-   (`NOTE_WRITER_SHORT_*`), the topic and the one fact that places it, about a quarter of what it summarizes; his words asking for a *full summary*
-    still win. **✍️ Full**, outlined beside it, sends the same reply prompt without the Short addition (`tests/note-writer.test.cjs` pins its golden). The
-   turn's kind adds its `REPLY_WRITER_KINDS` form: on **Dan's own message** each block says what Dan said there, as a follow-up of his; a
-    **tool call** gets one related summary when he answers it (or gives no source text), written from its input and output in
-    the places of the conversation before and after (the shared `NOTE_WRITER_CALL_*` wrappers; no conversation). Several call summaries
-    coming back join into one related pill; unrelated words-only blocks stay separate. If all his words concern new topics, there is no call summary.
-    Phase 1 and 3 Refine read a call's turn as a call (`REPLY_TURN_CALL_PREAMBLE`). While
-   either writes from the instruction, the holding box takes the box immediately, with **Stop Claude** on the instruction's stub above it
-   and no action row below it; Ctrl/⌘+Enter and the other shortcuts wait. The status line names the mode (*short blocks*, *full blocks*).
-   ✍️ Full gives way on a pill too, where the go button is Send. On a 390 px
-   phone the row stays one line, except while Undo also shows after a Refine of the instruction, when its right-hand group takes a second
-   line. Only the summary gets shorter: the headings, the drafts and the splitting into blocks are the same in both modes. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
-   block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
-   pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. From ✍️ Short, ✍️ Full or RA&B the box is the same holding box, below: words said meanwhile belong to a block, never extend the instruction.
-   Several blocks come on a checkbox sheet above that box, whose controls leave the box its focus while the phone's keyboard is up and
-   whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
-    **His instruction does double duty, without replacing his words with model prose.** The writer assigns exact source passages to each topic:
-    after `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) it returns a JSON array of source quotations, not a rewritten draft. `writerBlocks` builds
-    the pill's text from the captured source in source order. A requested topic with no words still has a blank box. Only directions to the
-    refinement agent or writer may be lifted out; a machine-only `<<<REPLY-INSTRUCTIONS>>>` block lists their exact source quotations.
-    Classification is best effort: a request to the Manager is his message, not a direction to remove. Uncertainty means keep it.
-    **New topics are welcome, even with zero relevance to the turn.** A `<<<REPLY-WORDS>>>` block has a heading for its checkbox and pill,
-    his source passages, and no summary. Its stored `kind` is `words`; its checkbox starts checked. Any source passage the writer fails to
-    account for becomes a checked words-only block too, so a missing, malformed or paraphrased draft cannot erase it. A reasoning wrapper is
-    never sent: with source words they survive as words-only text; without source words the writer fails and keeps the instruction.
-    His wording remains verbatim, however long or repetitive. Ordinary dictation cleanup belongs to Refine; formatting, section headers and
-    lifting directions are allowed, but no summarizing, shortening, paraphrasing, reordering or expansion, even for a tiny stub.
-    **An explicit emoji answer is separate agent feedback, not source attribution.** Either Reply agent may be addressed by role or name.
-    Cleanup puts its answer on a final emoji-only line. A direct Short or Full call can answer without cleanup: the writer supplies a
-    `<<<REPLY-FEEDBACK>>>` JSON object with an exact source `request` and an emoji-only `answer`. `writerBlocks` makes one checked
-    words-only block headed **Reply agent feedback**, containing only that supplied line. Bare machine marker lines work even if the
-    writer omits a repeated block delimiter. No answer is invented when the carrier is absent or malformed, and generated prose is
-    never admitted as a source draft. An existing trailing source emoji is preserved and suppresses another generated answer.
-    The source request stays too. Its semantic routing remains model best effort; the rule never authorizes a prose answer to the Manager's questions.
-    `splitDraft` still separates summary from source references at the first bare marker; quoted or backticked mentions are ordinary text.
-   The sheet shows each draft quietly under its block, after a ✎.
-3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
-   on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
-   and it waits as **Use result**. As in the main box, a result in the middle of the text stays selected and one at the end leaves the caret
-   there; each pill keeps its own selection and scroll while the box shows another. REPLY MODE then carries the summary, read-only. Words tick
-   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks. A draft is simply the pill's text, which
-   he can edit, Refine or clear; it opens at its head with the caret at its end. **A draft counts only once the box has shown it,** because he may
-   send from a phone without reading: it stays `unread`, with ✎ on its chip and outside `goes`, until `paint` puts it in the box, and then it ticks like his
-   own words. A lone block is shown at once, so Send stays one tap; with several he opens each, one tap each, and **Send · N** counts what he has
-     seen. A checked words-only block counts without another pill-opening tap; it contains his exact source, or the separately named
-     emoji-only agent feedback above. He can untick either like any other block.
-    `unread` is stored, so a close or a reload keeps a related draft waiting, and opening it in another tab counts here too. A draft arrives already
-   clean (`refined` is its text), so RA&S sends it without a pointless Refine; any edit of his brings Refine back, and after a Refine, Undo returns to the
-   draft.
+1. **Instruction.** Refine uses the selection, else the whole pill. After --- uses the selection,
+   else the text after the last break line. Undo is the core's one saved preceding text.
+   **RA&B** keeps the four Refine/After --- × Short/Full choices, each with **→ Send**.
+   **✍️ Short** and **✍️ Full** call the existing writer without another initial Refine.
+   Empty instructions still mean the whole turn.
+2. **Writer.** `POST /api/note-writer` keeps the existing `blocksRequest` and `REPLY_WRITER_*`
+   prompts. Short changes summaries only. `writerBlocks` remains the single source-accounting
+   boundary: `<<<REPLY-DRAFT>>>` cites exact source passages, `<<<REPLY-INSTRUCTIONS>>>`
+   identifies explicitly removed agent directions, and unmatched passages become
+   `<<<REPLY-WORDS>>>` blocks with `kind: 'words'`. Model paraphrases or reasoning cannot
+   erase source. Calls combine related summaries only; unrelated words stay separate.
+   The instruction remains a core pill until its accounted submission is acknowledged.
+   **Explicit emoji feedback remains separate from source attribution.** Either Reply agent
+   may be addressed by role or name. Cleanup can supply a final emoji-only line; direct Short
+   or Full can supply a machine-only `<<<REPLY-FEEDBACK>>>` object with an exact source
+   `request` and emoji-only `answer`. `writerBlocks` makes one ordinary checked words block
+   headed **Reply agent feedback**. Bare marker lines work without another block delimiter.
+   Missing or malformed feedback invents no answer. The exact source request and an existing
+   trailing emoji stay; an existing answer suppresses a second generated answer.
+3. **Blocks.** Each result is a core pill with its summary and kind beside its one text.
+   Several blocks retain a checkbox sheet, rendered directly from those pills; words-only
+   choices start checked. Related drafts count for Send after being opened; exact source
+   words-only blocks need no additional opening tap. Send joins the selected, read pills.
+   RA&S refines changed pills, using the selected passage only in the box in front.
+   Completed unchanged cleanup is reused; later edits make it dirty again.
+   A dropped result keeps current words, not a parked alternate.
 
-**The holding box** (`hold`, `pour`, `unhold`): he says what he wants about a block while RA&B's Refine and writer run, or while
-✍️ Short / ✍️ Full writes without Refine, instead of waiting. From the moment RA&B's Refine starts, or a writer starts from the instruction
-(before the context read returns), the one textarea shows a target of its own, `r.holding` (first in `shownTarget` while it
-exists, stored with the reply), so his words can neither change the instruction, which would park the Refine's result and stop the chain,
-nor end up on it. The instruction shrinks to a disabled one-line stub just above the box (`paintHold`: 📝, its words, *Refining…* or
-*Writing…*) carrying the chain's only control, **Cancel** (the Refine) or **Stop Claude** (the writer); the box keeps ⌨ and has no buttons
-under it, and every Send shortcut and Alt+R wait. **One block** (a tool call is always one) takes his words at once, the box simply
-becoming its pill's. **Several:** the sheet stands above the box, in flow (on the phone in the message's place), so the box stays in sight
-and keeps taking his words, and on the desktop too a press on the sheet leaves the box its focus; after OK one checked block takes them;
-with more, the new pills pulse (`holding.pick`, stored) under *↑ Tap the pill your words go to*, and the pill he taps, any pill, takes
-them. With nothing said meanwhile the blocks land as ever. `pour` puts the words after what the target holds with a `---` line between (a
-draft stays first, so After --- cleans just his words; Undo's other side gets them too) and keeps the caret's place in them, so dictation
-landing just after the tap continues there; into an empty pill the box's value is not even rewritten. Anything else (Cancel, Stop Claude,
-a failed Refine or writer, no blocks, the sheet's Cancel or Escape, another tab's edit parking the Refine's
-result) pours them back into the instruction after a `---` line and says so; a reload mid-chain does the same when the reply next opens,
-unless its blocks already wait on the sheet or as pills for the tap. The desktop Send shortcuts still start Short and get the same holding box.
+**Words said meanwhile have their own pill.** Starting a writer freezes its instruction
+and advances the same box, cutting the recorder first. Later chunks and typing go to that
+fresh pill, not the instruction and not a holding store. They join a later Reply Send as
+their own words. Cancel removes the waiting writer or Send continuation; its source and
+later words stay. A late cancelled result cannot create blocks.
 
-**Closing the view stops nothing.** RA&B's Refine, the writer it starts and ✍️ Short / ✍️ Full started from the instruction all
-carry on with the view closed: the writer is the reply's, not the view's (`writers`, page memory), and its blocks land in the stored
-reply (`land`) whether a view shows it or not. One block becomes its pill, his held words poured in as ever; several wait as **`r.sheet`**,
-stored with the reply, so reopening (↩ again, the ↩ chip, or a reload) draws the same checkbox sheet above the same holding box, exactly as
-if he had stayed. Reopened while the chain still runs, the stub and its Cancel / Stop Claude are back. How a chain that ended with no view
-on it ended (blocks to choose, a stop, a failure) is kept as **`r.said`**: the page's status line says it once (never a floating toast: Dan, 2026-11-21), the status line
-says it on reopening too, and the reply's **↩ chip** in the draft row carries it: **⟳** pulsing while a chain works on it with the view closed,
-**✎** (solid) when that chain left it waiting for him, **!** when it failed, its tooltip saying what happened. Only the page itself going
-away (a reload, a closed tab, iOS discarding it) ends a chain; backgrounding can pause it until the page returns, not cancel it.
-The screen is held awake meanwhile, as for RA&S.
+**Closing cuts and preserves work.** The turn's gold ↩ reopens its current core pills.
+After a reload words and metadata return, but no job or Send restarts. Main-strip Reply
+chips remain LATER. The shared recorder's paused 📤 waits for chunks and final structure,
+then writes Short blocks from an instruction or Sends from a block; hold 📤 → Finish does
+only the final pass. Refused or unapplied chunk cleanup keeps the plain-Finish downgrade.
 
-**RA&B → Send** (each RA&B choice's **→ Send**) goes on through phase 3 with no further tap: when the blocks come, if **every** block has
-a draft of his words and he said nothing into the holding box meanwhile, every block becomes a pill, the drafts accepted as written
-(already clean, as RA&S treats them; never unread) and the pills go as one message through the ordinary Send (`send` with exactly those
-pills), view open or closed; with nothing left the reply and its chip go, and the page's own Send cue and chip show the message. A block
-with no draft does not send: every block becomes a pill (no sheet), the drafts where they came (unread, as ever), the box on the first
-block without one, and the status (or, closed, the note, chip and status on reopening) names it. Words he said into the holding box
-meanwhile do not send either (a gap he is still filling): they go into their block as ever (one block: after its draft; several: the pills
-pulse for his tap). A stop or failure keeps every word. A refusal before staging keeps the accepted pills ticked; after staging the ordinary draft chip keeps the whole message.
-The stub reads *Refining… → Send* / *Writing… → Send*; ✍️ Short / ✍️ Full have no → Send.
-Blank instructions work too: the stub reads **Whole turn · one block per topic**, or **Whole call · one block**; with no instruction text,
-returned words simply fill the instruction, with no empty prefix. **＋** starts no call: it returns to the instruction, whose next writer
-uses the holding box again, keeping earlier pills. Phase 3 has no per-block writer: Send and RA&S keep their existing behavior.
-The stored `holding.writeOnly` flag changes only direct-writer help and reload wording; RA&B's lifecycle and help stay as before.
-
-Each **→ Send** closes the view itself (2026-11-12), the moment its Refine has started: the chain, the blocks and the Send
-carry on exactly as after ✕, and the ↩ chip and the page's status line say how it ended (no note over the page: Dan, 2026-11-21). A refusal before the Refine (nothing
-to refine, no key) leaves the view open with its reason; the plain RA&B choices keep the view open as before.
+**RA&B → Send** continues only when every resulting block has words and no words arrived
+on the fresh pill meanwhile. Otherwise the blocks and later words stay for an explicit
+Send. The writer, Refine and Send occupy the same ordered core work lists; there is no
+second automatic-chain queue.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them. A **words-only** section is just his text:
 no earlier-turn wrapper, generated heading, quote or summary above it. Each **related** section says it replies to an earlier
@@ -3949,28 +3878,17 @@ message and not the latest one, names the turn (whose, when, this conversation o
 block and heads his words *User says:*. On Dan's own message it *follows up on my message* and quotes *what I am following up on*; a
 tool call's is a **↩ REPLY TO AN EARLIER TOOL CALL** naming its tool (*your `Bash` tool call*, or *the `Bash` tool call from …* in
 another conversation) and how its input began. The block's heading stays inside the quote (`> ### …`): it renders as a heading in the quote on both
-conversation views and reads plainly as raw text for the Manager. It goes as **one ordinary draft through the page's ordinary Send** (`host.send`: `drafts.stage`, then
-`phoneSend(true, id, automatic)` or `send(id, automatic)`), so the journal, receipt, reconnect and steer are unchanged and there is no second route.
-**Reply's automatic Send (RA&B → Send or its phase-3 RA&S) waits instead of giving up** if another Send is in flight, including reconnect/readiness,
-or an earlier Send to that Manager is still unresolved. Its one staged draft waits on its colour chip (✨; its preview note says *Reply waiting for the earlier Send…*),
-then the same ordinary Send sends it once when the existing receipt owner sees the earlier Send settle (or Dan uses its existing release).
-Typing in another main draft, a second Reply chain, or viewing another conversation read-only does not stop it. Editing or deleting that waiting draft,
-or changing its Send target after handoff, keeps the ordinary changed-draft/target behavior; nothing is sent twice. The wait is page memory only:
-a reload leaves the staged draft for manual Send, never an automatic re-POST. Manual Reply Send and the main box's RA&S keep their existing stops.
-**A chain's Send is bound when it starts** (*Bound to where it started* above): RA&B → Send and phase 3 RA&S capture the
-Reply's explicit destination if it has one, else the Manager selected at their tap. A manual Send captures at the Send tap.
-Changing the main box's Manager or browsing read-only does not redirect a bound Send. Changing the Reply's own choice
-before transport stops that attempt with the words kept. Both hosts pass the captured authority through the same Send.
-Once staged, the ordinary draft owns the words and the staged pills leave Reply. If Send stops, Reply names the reason and the colour chip
-above Refine: close Reply, select that chip, check the Manager and Send when ready. If transport ran but delivery was not confirmed,
-check the receipt or conversation first. The ↩ chip keeps the message for reopening even if no pills remain; no second copy is staged
-and nothing retries automatically. If staging itself fails, the pills stay in Reply and it says why. **RA&S** opens the main box's two choices:
-**Refine, then Send** (the selection, else the whole response) and **After ---, then Send** (the selection, else after the
-last `---`, `...` or `…` line outside code fences, else the whole response). The chosen rule refines **every ticked pill** not refined
-as it stands, in parallel; a selection narrows only the pill in the box, the other pills have none. An unchanged clean
-draft skips Refine. It then sends exactly those pills, by identity and only if each still reads as the chain left it; words typed into another
-pill meanwhile stay for a later Send, and switching and background work stay free. A background result or failure with the view closed lands
-in its pill or says so over the page, with Open.
+conversation views and reads plainly as raw text for the Manager. The core joins these
+sections after contributing jobs finish, freezes the joined words and captures the destination.
+One page Send slot runs the actual Claude or OpenCode Manager adapter with the pill's retained
+id. Selection never redirects it. Only its exact acknowledgement removes its pill and the
+matching accounted instruction; a later instruction edit is never cleared. Failure or
+uncertainty keeps the assembled words and id on Reply's own surface for explicit retry.
+
+**Not built yet: desktop Reply to a non-Manager OpenCode session hands its words over to the
+legacy desktop store until the desktop migration.** Accepted staging, not native delivery,
+is that explicit transfer boundary. Failed staging keeps the core pill. No retained-id
+delivery guarantee is claimed for the old text-only `/api/send` bridge.
 
 Each phase-3 Refine request contains the conversation before the turn, THE TURN (a message whole; a call's name/status,
 input and output), CHAT AFTER, REPLY MODE with that pill's summary, the draft before the passage, the selected/whole/After
@@ -3981,37 +3899,22 @@ at most 20% of the context budget and 10 KiB even in Whole mode, and a call's in
 head-and-tail cuts. Thus this is not a promise of 100% of an arbitrarily long later chat or tool payload. Those bounds need
 a separately authorized server change; this browser update changes no route and needs only a desktop and `/m` reload.
 
-**Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
-fits what the button does now (RA&B or RA&S, ✍️ Short and ✍️ Full, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
-theirs. Send's names the selected Manager (`host.target`), else *the Manager*. The phone has no hover: a **?** beside ✕ (and at the left of the block
-sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, ⤢ among them, reading each control's own
-label and tip live, so the two cannot differ. It sits in the title, whose text gives up the width, so no row grows. It follows the view's tap rule: the
-box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
-step close it too. The holding box is a step of its own: where its words go, then the stub's control, ⤢ and ✕; direct ✍️ names the writer without a Refine.
+**Help and storage.** The **?** explains the shared machine and current Reply actions.
+Instruction, block metadata, tick/read state, words and Undo live only in `pane_composer_v1`.
+Nothing expires, no old Reply key is imported, and tabs never merge. The one-tab owner is
+shared with `/m`; legacy desktop main words keep their separate unchanged owner until their
+migration. A pill's ✕ asks once when it holds words, the labelled Delete is direct, and
+Restore returns the one core bin slot.
 
-**The store** is per device: each page writes its own verified immutable version of a turn's words under the prefix
-(`pane_replies_v1:`, phone `pane_m_v1:replies:`), one current version per target (instruction, holding box, each pill), so an iOS tab
-reload loses nothing, with no server store. `collect` runs on every load, save and return to the tab: an entry untouched for 36 hours goes, and only the 12 newest
-stay. A turn with a reply shows its ↩ gold, and a dashed ↩ pill at the end of the draft row brings it back (`shelf`; a pill of the draft
-strip, see *Several drafts*). One reply per turn: ↩ on a turn with pills reopens them, otherwise it starts empty. An emptied or sent reply
-leaves nothing, not even a copy an earlier load of the page wrote. **Deleting a reply** (its pill's ✕ or hold menu, or **🗑 Delete** in the
-view: `discard`) stops its Refines and writer, closes the view and removes every stored version this page has taken in, in one tap; its
-words wait in the strip's restore slot, and **Restore deleted draft** puts the reply back (`restore`, merged with anything since begun on
-that turn). An emptied, sent or deleted reply takes an earlier page's version with it only once a later version followed it with words
-of its own or still holds its words; words a later version merely put older words back over stay stored and come back (`takenOwners`).
+Snapshot failure remains visible without blocking typing or Send. **Accepted storage-failure
+/ reload duplicate limitation:** durable words without an id can return after every later write
+failed through acknowledged delivery; a later explicit Send then mints a new id and can
+duplicate those words. The guarantee is per retained id, with no alternate store or persistence gate.
 
-**Tabs share the store** with no lock and no prompt. Each page takes in every other owner's newest version, oldest first, so a reload ends on the newest words (`sync`/`reconcile`), at once on a `storage` event, on returning to a page that slept, and before every write
-and Send, so a stale tab never publishes over newer words; a version it has already taken in is not re-merged over its own newer words, and a page republishes its own
-version whenever it lags what the page holds (converged tabs write nothing, so they never bounce), but never republishes a copy past its age: what collection has judged
-stays collected. `merge` works target by target against what this page last saw: what changed on one side
-stands; a text changed on both keeps both, theirs, a `---` line, then these, and the status line says so. So a clean copy follows the store (the
-gold ↩, the chip and GC stay true across tabs, an open box included), a pill sent in another tab is not sent again, and words edited here on a
-pill sent elsewhere stay here. A Send in that same
-tap stops and says so when an owner that held its pills has no version left, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
-**Drop**, never a word. While a reply is open no path empties the box without saying so.
-
-**A damaged record** (any entry that fails `isReply`, which checks every field a painter, a merge or a Send reads) stops nothing: `mended` makes it
-a reply of its own with the raw stored text in its box, on a ↩ chip, written back as a sound record; GC takes it like any other.
+Reply has no whole-reply delete: pills are deleted one at a time and only the last deleted
+pill can be restored. Close or switching cuts and cleans the chunk but does not run the final
+structure pass; Finish structures only the pill that got the last words. Background structure
+remains LATER.
 
 **A turn needs no star:** `GET /api/item-stars/note-context` takes the row's `ref`, reading a turn never starred fresh through `_item_capture`,
 stored nowhere. A stale ref is not his problem: the turn is found again by its key, in the live conversation then in 📦 History, before anything fails.
@@ -6208,13 +6111,14 @@ normal Refine's system prompt (a saved override too), the conversation, then the
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop
-reload). Since Leg 15 Reply-to (its instruction and each pill) and every Edit Note window (a chat message's or tool call's
+reload). Every not-yet-migrated Edit Note window (a chat message's or tool call's
 note, a session's on the Programs pane, a saved view's or Recent root's) get the same pass after a region Refine in that
-box, from its own Refine context (`opcStructure.request`'s `between`: a Reply's turn and the chat after it, REPLY MODE left
-out; a note's item, the chat after it and NOTE MODE; a View note's note alone), in a bar under the box: Send or Save
+box, from its own Refine context (`opcStructure.request`'s `between`: a note's item, the chat after it and NOTE MODE;
+a View note's note alone), in a bar under the box: Save
 waits for a running pass there (Send now or Save now, ✕ Cancel), a closed note window saves nothing, and ↶ undoes the pass
-(`reply.js` `replyStructure`, `note-editor.js` `noteStructure`; `sessions.html` loads `structure-pass.js` for the
-desktop Programs pane's own editor; `tests/box-structure.test.cjs`). The button is
+(`note-editor.js` `noteStructure`; `sessions.html` loads `structure-pass.js` for the
+desktop Programs pane's own editor; `tests/box-structure.test.cjs`). Core-backed phone and Reply
+boxes instead run structure at Finish on that pill's work list, with no idle pass. The button is
 the recording's only sign: red with the time since the last chunk and a small count of chunks on their way, amber (…)
 while a finish waits, ↻ when a chunk did not come back after three tries (it is kept and the later ones wait: tap to
 send it again, press and hold to discard it). The microphone is opened by the first tap and held for the page session,
@@ -6552,8 +6456,6 @@ The universal dictation checks are `dictation-flow.test.cjs`, `refine-dictation-
 words-only persistence, manual Send and RA&B auto-send with synthetic data in `fixtures/reply-brain-dump.cjs`.
 `REPLY_SOURCE_FIXTURE` can name an external evidence fixture with the same fields; real incident text stays outside Git.
 These checks prove the writer boundary with inert responses, not a live model's semantic instruction classification.
-`reply-emoji.test.cjs` covers the separate emoji carrier, role/name prompts, source preservation, selection, persisted pills,
-manual Send and RA&B auto-send, including an existing cleanup answer without a second writer answer.
 The targeted `mobile-reply-dictation` browser suite loads complete `m.html` at top level, preserving every
 production script and its initialization order. Trusted touches open a chat turn's Reply and exercise idle,
 recording, chunk, pause and Finish controls at phone and short viewport sizes, including the observed 428 × 748 window,
@@ -6829,10 +6731,20 @@ line with the row kept marked failed (red) until the note is reopened (which off
 saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, failed (red, until opened) by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows; RA&B's four choices on screen above that unchanged row, trusted taps keeping the selection and keyboard-up focus, each chaining to the exact chosen writer, and immediate Cancel; the shared holding box at 430 and 360 px (RA&B and direct ✍️ Short / Full: the stub and the box on screen, a real tap on the stub's Cancel or Stop Claude, the sheet above the box, real taps on its ticks and OK, a real tap on a pulsing pill with the next words landing there, one block taking the words with no tap, and ⌨ in the holding box).
+dropped). `message-in-view` drives both windows at 390×844 with trusted touch and a simulated
+keyboard: scrolling, ⤢, the room each row leaves, Short/Full and RA&B. Its old Reply holding-box
+assertions still need named core-pill replacements; they are not current migration acceptance.
 `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short and Ctrl/⌘+Enter the short one; RA&B's four choices across both layouts, with selection, multiple breaks, no break and fenced breaks, stops and menu closing; Stop Claude on the stub, every shortcut waiting while held, the mode said in the status, ✍️ Full giving way on a pill). Its holding checks cover RA&B unchanged and direct ✍️ in both modes/layouts: immediate hold before context arrives, the writer getting the instruction alone, one block taking the words with the caret's place kept, a draft staying first, the sheet above the box, the pulsing pick surviving a reopen, every stop, failure, close and reload pouring the words back into the instruction, blank instructions, another round through ＋, a tool call, the phone's tap rule and help.
-`reply-owners.test.cjs` (Node) drives the actual reply view on fresh pages over one storage, desktop and phone prefixes: a reload sequence ends on the newest words, a reply deleted or emptied on a later page leaves nothing, words a later version merely reverted survive Delete and emptying and come back, and two live pages that both change the instruction still keep both.
-`reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft; and RA&B → Send with the view closed mid-Refine going as one journalled POST.
+`reply-owners.test.cjs` drives the actual Reply view over the one core snapshot on both layouts:
+reload keeps the newest instruction and block words, Delete/Restore acts on the last pill,
+empty words do not resurrect, stale tabs refuse, and explicit take-back reads the latest words
+without merging or importing old keys. `composer-reply.test.cjs` covers writer accounting,
+pending-marker recovery, shared recording/Finish, cancellation, partial acknowledgements and
+retained submissions. `composer-desktop-reply.test.cjs` checks the actual desktop direct
+adapters separately for Claude/OpenCode and the explicitly deferred legacy transfer.
+`reply-desktop` exercises RA&B and shortcuts on the actual editor page. Its legacy holding-box
+and staged-journal observations remain in reconciliation against the core; their presence is
+not a current pass. Main words, source sections and actual delivery truths must remain.
 Its shared `startup-focus-browser.js` traces and `note-editor` execute the actual automatic `app.js` startup while
 validation is held, then open Reply, an item note or a framed session note and insert subsequent words through the
 actual active editing document. They record the parent/frame focus and exact carets, failed validation, changed
@@ -6844,7 +6756,10 @@ defaults and ordinary Send remain controls. It is isolated Chrome, not native iP
 `test_note_writer.py` drives missing/null/nonliteral/valid witnesses through both fake CLI timing paths and the real
 injectable HTTP route. `note-writer` keeps the phone's exact input and accepted blocks on those route errors.
 These are isolated Chrome/VM/server fixtures, not native iPhone/WebKit, Wispr or cold-real-data assurance.
-`reply-send-hosts` uses both actual page hosts and their ordinary Send, never a fake `host.send`: Claude and OpenCode Managers, an empty or nonempty main draft, one or two drafted blocks, and the reply view open or closed during Refine or the writer. It checks the empty holding box, verified staging into a separate draft, one journalled Send of both sections without another Refine or tap, and the main draft staying untouched. Only transport is inert; these checks do not establish which stop occurred on a physical iPhone.
+`reply-send-hosts` uses both actual page hosts and inert transport across both Manager backends,
+main drafts and open/closed Reply views. Its old holding/staging/journal observations need
+explicit core replacements, while exact sections, delivery and untouched main words stay.
+None of these fixtures establishes physical iPhone behavior.
 
 `reply-send-activity` adds carrying on after closing: an ordinary Send held in its POST, reconnect or readiness; accepted/unacknowledged input and a busy Manager's queued steer; another Manager's Send; selection versus a read-only Chat switch (the actual sessions viewer on desktop; a selection made after → Send still sends to the Manager selected at the tap); typing/paste before and as blocks land; two Reply chains; visibility/pagehide/pageshow during the calls and Send; and edited/deleted waiting drafts and duplicate taps. Open-view twins keep the overlapping state comparable. The transport alone holds/releases requests; every reply still stages and uses real ordinary Send. It records the status, both kinds of chip, their notes, recovery and focus. Lifecycle events do not emulate iOS killing/discarding a page or prove physical Wispr input.
 `reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! saying how it ended, reopening as if he had stayed (by the ↩ chip too) or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept, its status line saying so, and a real tap where the note used to lie reaching the pill.
