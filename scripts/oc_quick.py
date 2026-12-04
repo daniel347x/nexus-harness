@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap:XUWU84], the whole procedure).
+r"""oc_quick.py — launch a quick or job-seeded full program in one command (⚡ QUICK PROGRAM [ap:XUWU84]).
 
     oc.sh quick --parent "‹session Dock›" --title-file T --job FILE --route fork|fresh|scouted --row CODE \
                 --authority-file A --purpose-file P [--owed-file O] \
@@ -7,6 +7,11 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
                 [--worker-speed fast|standard] [--worker-thinking xhigh] [--worker quick-…] \
                 [--conductor-speed fast|standard | --model provider/model] [--variant xhigh] \
                 [--session NNN] [--dry-run]
+
+For a full program, replace --route and all worker/fork flags with --full [--brief-file B].
+The job stays the contract; B holds Dan's shape words for the Conductor alone. The launcher
+creates the root, card, job and optional Brief, then starts an INIT Conductor, never a worker.
+The Conductor writes the StageConfiguration from that job. --dry-run shows the records and ignition.
 
 T holds the title, A the authority, P the purpose and O one Owed item. Each file is written first.
 Each prose flag also has its direct form (--title ‹what›, --authority ‹Dan's words›, --purpose ‹for Dan›,
@@ -74,6 +79,7 @@ import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live
 import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 import oc_doorbell  # noqa: E402  — the one wake line on the Conductor it launched
+import oc_managers  # noqa: E402 — the caller recorded on a job seed, never supplied by a flag
 import oc_kimi_seats  # noqa: E402 — Kimi Code admission; actual starts share the seat/launch gates
 import gpt62_launch_guard  # noqa: E402 — the same model ruling before a program writes anything
 from oc_client import parse_model_ref  # noqa: E402
@@ -139,12 +145,13 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Creates the quick root with one live reservation and an unbound registry-archive pointer; oc_launch binds model and variant and registry close moves stopped rows. The seed carries the job's SkyView as seed.skyview ({handle, revision: 1}, the Program Interface's field, which the boom's frame reads) only when the job names one; without one the note is unchanged. Policy maps, the job row and quick_state retain their existing meanings.,
+#   comment=Compose the unchanged quick root or a ready job seed with its caller and optional shape Brief, one live reservation and the minimal full policy stub. Both carry the job's optional SkyView and ordered maps; oc_launch binds row 001 and the full Conductor writes its StageConfiguration.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
                    fork_from: str | None, before: str | None, authority: str, state: str,
                    worker_sid: str | None, record: str | None, now: str, day: str, row: str | None = None,
-                   skyview: str | None = None) -> str:
+                   skyview: str | None = None, full: bool = False, brief: str | None = None,
+                   launcher: dict | None = None) -> str:
     """The initial live-only root; the archive pointer is bound on its first close.
     program_interface and policy sit in separate fences: oc_launch edits the first
     (registry), the Conductor the second (quick_state). quick_state starts with no support runs (`support: []`) and no
@@ -152,7 +159,59 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
     ordered map list; policy.map keeps its first entry (or null) for scalar-reader compatibility. policy.row (when
     given) is the job's codebook row, the --row the Conductor passes on. skyview (when given) is the job's resolved
     SkyView (resolve_skyview), written as a seeded program's is (`skyview: {handle: "[ap:…]", revision: 1}`), the one
-    SkyView the boom's orientation frame reads (oc_view_story.select_sources); with none, no seed line is written."""
+    SkyView the boom's orientation frame reads (oc_view_story.select_sources); with none, no seed line is written.
+    A full program instead starts ready with kind job, the caller and optional Brief, and only the policy stub
+    the Conductor needs to write its own StageConfiguration; its job is never a worker socket or Result."""
+    if full:
+        who = launcher or {}
+        session = who.get("conversation")
+        kind = ("unknown" if not session else "fork" if who.get("fork") else
+                "worker" if who.get("kind") in ("worker", "lead seat", "helper") else
+                who["kind"] if who.get("kind") in ("manager", "conductor") else "session")
+        return (
+            f"Job-seeded program: its Conductor writes this program's StageConfiguration from the job {job} "
+            "(🌱 Seed module [ap:E4T3JZ], *At a seed acceptance*); INIT [ap:QE4RXD] governs.\n\n"
+            "```yaml\n"
+            "program_interface:\n"
+            "  schema_version: 1\n"
+            f"  seeded_by: {yq(parent)}\n"
+            "  seed:\n"
+            "    state: ready\n"
+            "    kind: job\n"
+            + (f"    skyview: {{handle: {yq(skyview)}, revision: 1}}\n" if skyview else "")
+            + (f"    brief: {{handle: {yq(brief)}, revision: 1}}\n" if brief else "")
+            + f"    stage_configuration: {{handle: {yq(root)}, revision: 1}}\n"
+            f"    launcher: {{session: {yq(session)}, kind: {kind}}}\n"
+            f"    authorization: {{by: \"Dan\", record: {yq(authority)}, first_step: \"write this program's "
+            "StageConfiguration from its job (Seed module, At a seed acceptance), then its first authorized step\"}\n"
+            "    acceptance_record: null\n"
+            "  seal: null\n"
+            "  sessions:\n"
+            "    - number: 1\n"
+            f"      opencode_session_id: null   # reserved by oc_quick.py {day}; oc_launch binds it\n"
+            "      entry_action: seeded\n"
+            "      human_present: false\n"
+            f"      authority: {yq(authority)}\n"
+            "      state: registered\n"
+            "      report: null\n"
+            f"      briefs: {json.dumps([brief] if brief else [])}\n"
+            "  sessions_archive: null\n"
+            "  sessions_archive_version: 0\n"
+            "```\n\n"
+            "```yaml\n"
+            "policy:\n"
+            f"  program: {yq(root)}\n"
+            "  profile: minimal\n"
+            "  fixtures: root-note\n"
+            f"  job: {yq(job)}\n"
+            f"  map: {yq(map_handles[0] if map_handles else None)}\n"
+            f"  maps: {json.dumps(map_handles, ensure_ascii=False)}\n"
+            f"  row: {yq(row)}\n"
+            "  demand: {shape: full}\n"
+            f"  authority: {yq(authority)}\n"
+            "  accepted: null\n"
+            "```\n"
+        )
     fork = f"{{session: {yq(fork_from)}, before: {yq(before)}}}" if fork_from else "null"
     workers = f"[{yq(worker_sid)}]" if worker_sid else "[]"
     return (
@@ -271,20 +330,22 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write apply Dan's GPT-6.2 ruling to resolved worker and Conductor choices, then validate each on its own backend: OpenCode's catalog and installed agent or the Claude host's composed prompt quota and seat admission.,
+#   comment=Before any write apply Dan's GPT-6.2 ruling and runtime admission to the Conductor and, for a quick program only, its worker: OpenCode's catalog and installed agent or the Claude host's composed prompt quota and seat admission.,
 # ]
-def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False,
-                   allow_gpt62: bool = False) -> str:
+def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: bool = False,
+                   allow_gpt62: bool = False) -> str | None:
     """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
     validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
-    SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission."""
-    gpt62_launch_guard.check_launch(oc_seat.agent_model(worker), agent=worker, allow_gpt62=allow_gpt62)
+    SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission.
+    No worker (a full program): check only the Conductor and return None."""
+    if worker:
+        gpt62_launch_guard.check_launch(oc_seat.agent_model(worker), agent=worker, allow_gpt62=allow_gpt62)
     gpt62_launch_guard.check_launch(f"{model}#{variant}", allow_gpt62=allow_gpt62)
     try:
-        backend = oc_seat.seat_backend(worker, None)
+        backend = oc_seat.seat_backend(worker, None) if worker else None
         if backend == "claude":
             oc_seat.validate_claude_quick(worker, dry_run=dry_run)
         conductor_backend = oc_backend.backend_for(model)
@@ -292,7 +353,7 @@ def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = Fal
             validate_claude_conductor(model, variant, dry_run=dry_run)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
-    if backend != "claude":
+    if worker and backend != "claude":
         worker_ref = parse_model_ref(oc_seat.agent_model(worker))
         if worker_level := oc_seat.agent_variant(worker):
             worker_ref["variant"] = worker_level
@@ -344,11 +405,14 @@ def created_sid(out: str) -> str | None:
 
 
 def relaunch_command(root: str, model: str, variant: str, authority: str, title: str,
-                     *, allow_gpt62: bool = False) -> str:
-    """The one command that finishes a quick program whose Conductor is not confirmed: oc_launch's own arguments."""
-    return shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", root, "--seeded", "--quick",
-                       "--model", model, "--variant", variant, "--authority", authority, "--name", f"⚡ {title}"] +
-                      (["--allow-gpt62"] if allow_gpt62 else []))
+                     *, allow_gpt62: bool = False, full: bool = False, brief: str | None = None) -> str:
+    """The one relaunch for an unconfirmed Conductor, retaining a full program's shape Brief and INIT route."""
+    return shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", root, "--seeded"] +
+                      ([] if full else ["--quick"]) +
+                      ["--model", model, "--variant", variant, "--authority", authority,
+                       "--name", title if full else f"⚡ {title}"] +
+                      (["--brief", brief] if brief else []) +
+                       (["--allow-gpt62"] if allow_gpt62 else []))
 
 
 # ----------------------------------------------------------------------------- Workflowy
@@ -425,10 +489,18 @@ async def check(a, job_text: str) -> dict:
     return {"parent": parent, "maps": maps, "skyview": skyview}
 
 
+# @beacon[
+#   id=oc-quick@create_home,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Create and star a quick or full root, write its first-child card, then capture the verbatim job and optional full-program shape Brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition.,
+# ]
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
-    """Create/star the root, write its first-child card, then capture the job → (root AP-ID, root uuid, job AP-ID)."""
+    """Create/star root, card, job and optional full Brief, in order → (root AP-ID, root uuid, job AP-ID).
+    The optional shape Brief's handle is kept as a.brief_handle for the root note and Conductor launch."""
+    full = getattr(a, "full", False)
     async with Workflowy() as wf:
-        j = await wf_call(wf, "anchor", "dock.create", {"name": f"⚡ QUICK PROGRAM · {a.title}", "parent_handle": a.parent,
+        j = await wf_call(wf, "anchor", "dock.create", {"name": f"{'PROGRAM' if full else '⚡ QUICK PROGRAM'} · {a.title}", "parent_handle": a.parent,
                                                          "local": True, "extra_tags": ROOT_TAGS})
         root_uuid = ((j.get("detail") or {}).get("root_node_ids") or [None])[0]
         if not root_uuid:
@@ -440,21 +512,30 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
         print(f"✅ root AP-ID: {root}", flush=True)
         star_new_program(root)
-        await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='quick')
-        j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid, "name": f"⚡ QUICK · {a.title}",
-                                                           "content": job_text, "ap_id": "auto", "tags": ["prog-result"]})
+        await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='full' if full else 'quick')
+        j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
+                      "name": f"{'📋 Job' if full else '⚡ QUICK'} · {a.title}", "content": job_text, "ap_id": "auto",
+                      "tags": ["prog-spec--expand"] if full else ["prog-result"]})
         job = reply_ap(j)
         if not job:
             raise SystemExit(f"❌ capturing the job returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
         print(f"✅ job captured: {job}", flush=True)
+        if full and a.brief_text is not None:
+            j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
+                      "name": f"📨 Brief · {a.title} · shape · for -001 · rev 1", "content": a.brief_text,
+                      "ap_id": "auto", "tags": ["prog-brief--expand"]})
+            a.brief_handle = reply_ap(j)
+            if not a.brief_handle:
+                raise SystemExit(f"❌ capturing the Brief returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
+            print(f"✅ Brief captured: {a.brief_handle}", flush=True)
     return root, root_uuid, job
 
 
-async def write_root(root: str, note: str):
-    """Write the machine root note; quick programs are tracked by their cards, not the Board."""
+async def write_root(root: str, note: str, *, full: bool = False):
+    """Write the machine root note; this launcher writes no Board row for either kind of program."""
     async with Workflowy() as wf:
         await wf_call(wf, "node", "edit", {"node_handle": root, "note": note, "return_diff": False})
-        print("✅ root note written: program_interface · policy · quick_state", flush=True)
+        print("✅ root note written: program_interface · policy" + ("" if full else " · quick_state"), flush=True)
 
 
 # ----------------------------------------------------------------------------- main
@@ -465,22 +546,25 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch a quick program with existing row Purpose runtime model and Kimi checks and worker/Conductor fallbacks. Carry explicit queue flags to the one overlay writer before the worker starts; without them leave the queue alone. Prose flags and the job use the shared literal file/stdin reader. Preserve SkyView root/card/job order scouted starts posture and the final wake line.,
+#   comment=Launch the unchanged quick routes or a job-seeded full program with no worker, an optional verbatim shape Brief and the caller recorded once before writes. Reuse row Purpose runtime model Kimi queue and SkyView checks, root/card/job order and the final wake line; full dry runs show the policy stub, Brief and existing INIT ignition.,
 # ]
 def main() -> int:
-    """Launch one quick program with a Purpose card and birth star, never a Board row.
+    """Launch one quick or job-seeded full program with a Purpose card and birth star, never a Board row.
 
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
     Explicit Kimi choices remain allowed when their shared open-seat admission has room.
     Dan's model ruling is checked before writes; an explicit replay override reaches both actual starters.
     Only explicit queue flags create this quick program's overlay entry, before its worker starts.
+    Full programs start no worker and pass their optional shape Brief to the existing seeded INIT ignition.
     """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
     prose_flag(ap, "--title", required=True, help="what the job is, in a few words")
     ap.add_argument("--job", required=True, help="the job file (the QUICK PROGRAM template): its text becomes the job "
                                                   "note, verbatim: the contract and the first worker's prompt")
-    ap.add_argument("--route", required=True, choices=ROUTES)
+    ap.add_argument("--full", action="store_true", help="start a job-seeded full program: its Conductor writes the StageConfiguration")
+    ap.add_argument("--brief-file", help="full program only: Dan's shape words, verbatim, for the Conductor; UTF-8 file or -")
+    ap.add_argument("--route", choices=ROUTES)
     prose_flag(ap, "--authority", required=True,
                help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
     prose_flag(ap, "--purpose", required=True,
@@ -524,19 +608,38 @@ def main() -> int:
     a = ap.parse_args()
 
     # ---- local checks
+    if a.full:
+        for flag in ("route", "fork_from", "before", "worker", "worker_speed", "worker_thinking"):
+            if getattr(a, flag) is not None:
+                ap.error(f"--{flag.replace('_', '-')} is not allowed with --full")
+    else:
+        if a.brief_file is not None:
+            ap.error("--brief-file is allowed only with --full")
+        if a.route is None:
+            ap.error("--route is required without --full")
+    if a.job == "-" and a.brief_file == "-":
+        ap.error("--job - and --brief-file - cannot share stdin")
     a.row = oc_seat.checked_row(a.row, required=True, where="`oc.sh quick`, the quick program's worker",
                                 nothing="Nothing written.")
     try:
         card_plan = validate_birth(a.purpose, a.owed)
         a.worker, a.model, a.variant = select_models(worker=a.worker, worker_speed=a.worker_speed,
                 worker_thinking=a.worker_thinking, model=a.model, conductor_speed=a.conductor_speed, variant=a.variant)
+        if a.full:
+            a.worker = None
     except ValueError as e:
         ap.error(str(e))
     from oc_common import read_text_source
     try:
-        job_text = read_text_source(a.job)
+        job_text = read_text_source(a.job, **({"strip": False} if a.full else {}))
     except (OSError, UnicodeError, SystemExit) as error:
         raise SystemExit(f"❌ --job {a.job}: {error}") from None
+    a.brief_text, a.brief_handle = None, None
+    if a.brief_file is not None:
+        try:
+            a.brief_text = read_text_source(a.brief_file, strip=False)
+        except (OSError, UnicodeError, SystemExit) as error:
+            raise SystemExit(f"❌ --brief-file {a.brief_file}: {error}: nothing written") from None
     if a.route == "fork" and not a.fork_from:
         raise SystemExit("❌ the fork route needs --fork-from ‹your session id› (the first line of context_status)")
     if a.route != "fork" and (a.fork_from or a.before):
@@ -600,18 +703,22 @@ def main() -> int:
         model, agent, level = kimi[-1]
         oc_kimi_seats.require_room(model, agent=agent, variant=level, dry_run=a.dry_run)
 
+    launcher = oc_managers.caller_identity() if a.full else None
     day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
     print(RULE)
-    print(f"QUICK PROGRAM · {a.title}")
-    print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
-          f"row {a.row} · maps {', '.join(map_handles) or 'null'}")
+    print(f"{'FULL' if a.full else 'QUICK'} PROGRAM · {a.title}")
+    if a.full:
+        print(f"  row {a.row} · maps {', '.join(map_handles) or 'null'} · no worker starts at launch")
+    else:
+        print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
+              f"row {a.row} · maps {', '.join(map_handles) or 'null'}")
     if a.route == "fork":
         print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
     print(f"  authority: {a.authority}")
     from oc_seat_posture import model_of_agent, posture_lines
     seats = [("conductor", "Conductor", f"{a.model}#{a.variant}")]
-    if a.route != "fork":
+    if not a.full and a.route != "fork":
         seats.append(("implementers", "worker", model_of_agent(a.worker)))
     for line in posture_lines(seats, flag="--worker"):
         print(f"  {line}", flush=True)
@@ -622,7 +729,17 @@ def main() -> int:
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
                              worker=a.worker, fork_from=fork_from, before=before, authority=a.authority, state="running" if a.route != "scouted" else "seeded",
                              worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day,
-                             row=a.row, skyview=skyview))
+                             row=a.row, skyview=skyview,
+                             **({"full": True, "brief": "[ap:‹BRIEF›]" if a.brief_text is not None else None,
+                                 "launcher": launcher} if a.full else {})))
+        if a.full:
+            print(f"📋 Job · {a.title}\n{job_text}")
+            if a.brief_text is not None:
+                print(f"📨 Brief · {a.title} · shape · for -001 · rev 1\n{a.brief_text}")
+            from oc_launch import compose_ignition
+            print("  ignition: " + compose_ignition("[ap:‹ROOT›]", False, 1, False,
+                  ["[ap:‹BRIEF›]"] if a.brief_text is not None else [], a.model, a.variant))
+            print("Board row: the Manager adds it (a full program)")
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
         return 0
@@ -660,18 +777,23 @@ def main() -> int:
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
                           fork_from=fork_from, before=before, authority=a.authority,
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row,
-                          skyview=skyview)
-    asyncio.run(write_root(root, note))
+                          skyview=skyview,
+                          **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
+    asyncio.run(write_root(root, note, **({"full": True} if a.full else {})))
     if worker_limit:
         print(f"QUICK PROGRAM SEEDED · {root} · {job}: Kimi worker refused; no Conductor started.")
         return oc_kimi_seats.LIMIT_EXIT
 
     # ---- 5. the Conductor
-    cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded", "--quick",
-           "--model", a.model, "--variant", a.variant, "--authority", a.authority, "--name", f"⚡ {a.title}"]
+    cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded"] + (
+           [] if a.full else ["--quick"]) + ["--model", a.model, "--variant", a.variant, "--authority", a.authority,
+           "--name", a.title if a.full else f"⚡ {a.title}"]
+    if a.brief_handle:
+        cmd += ["--brief", a.brief_handle]
     if a.allow_gpt62:
         cmd.append("--allow-gpt62")
-    print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)
+    print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded{' --quick' if not a.full else ''} "
+          f"--model {a.model} --variant {a.variant}" + (f" --brief {a.brief_handle}" if a.brief_handle else ""), flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     shown, watched = launch_output(out)
@@ -680,18 +802,23 @@ def main() -> int:
     created = None if conductor else created_sid(out)
 
     print(RULE)
-    print(f"QUICK PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
-          f"QUICK PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · {a.title}")
-    print(f"  root {root} ({root_uuid}) · job {job} · route {a.route} · maps {', '.join(map_handles) or 'null'}")
-    print(f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor "
+    print(f"{'FULL' if a.full else 'QUICK'} PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
+          f"{'FULL' if a.full else 'QUICK'} PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · {a.title}")
+    print(f"  root {root} ({root_uuid}) · job {job}" + (f" · Brief {a.brief_handle or 'none'}" if a.full else f" · route {a.route}") +
+          f" · maps {', '.join(map_handles) or 'null'}")
+    print(("  Conductor " if a.full else f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor ")
           + (conductor or (f"{created} (created, not bound)" if created else '— (see oc_launch above)')))
     print(f"  look: oc.sh view \"{root}\"")
+    if a.full:
+        print("Board row: the Manager adds it (a full program)")
     if proc.returncode != 0 or not conductor:
         print(f"  ⚠️  oc_launch exited {proc.returncode}. Inspect first (look, above). The one way to finish is this "
               "same launch again: it starts the Conductor if none was created, binds the Claude Conductor an earlier "
               "attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; it never "
               "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
-        print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title, allow_gpt62=a.allow_gpt62)}")
+        again = relaunch_command(root, a.model, a.variant, a.authority, a.title, allow_gpt62=a.allow_gpt62,
+                                 **({"full": True, "brief": a.brief_handle} if a.full else {}))
+        print(f"     {again}")
     if conductor or created:
         print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
