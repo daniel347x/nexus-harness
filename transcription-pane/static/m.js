@@ -205,7 +205,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       validatePin:(target,history,context)=>revalidatePhonePin(target,hostContextPin(history),context.signal),
       parts:shapedParts,boundaries:history=>history ? historyBoundaries(history) : [],
       refineRequest,structureRequest,
-      completed:(result,settings)=>{recordLastRefine(cacheLine(result.cache),result);remindThinking(settings.thinking);},
+      completed:(result,settings)=>{
+        recordLastRefine(cacheLine(result.cache),result);
+        const substitution=opcRefineResolver.substitutionNote(settings);
+        if (substitution) notice(substitution);
+        remindThinking(settings.thinking);
+      },
     });
   }
   // @beacon[
@@ -3173,14 +3178,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone RA&S tap captures the Manager and selection once then queues Refine followed by Send on the same core pill. The core owns its wait and retained id and the actual job adapters hold activity leases.,
+  //   comment=The phone RA&S tap captures the Manager and selection once then queues Refine followed by Send on the same core pill. The core owns its wait and retained id and the actual job adapters hold activity leases. A stopped Refine with no Send id keeps the existing Nothing sent status; failed or uncertain delivery never claims that.,
   // ]
   async function phoneRefineAndSend(mode='break') {
     const box=$('draft'),pill=mainPill(),release=holdScreenAwake();
     try {
       const out=composer.send(pill,{refineFirst:true,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
       if (out.refused) {notice(out.refused,true);return {reason:out.refused};}
-      return await waitCorePill(pill);
+      const outcome=await waitCorePill(pill);
+      if (composer.state().owner && outcome.reason && !outcome.retainedId)
+        notice(outcome.reason+' · Nothing sent.',true);
+      return outcome;
     } finally { release(); }
   }
   // @beacon[
