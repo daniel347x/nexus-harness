@@ -1048,3 +1048,208 @@ def test_virtual_parent_cycles_and_bad_evidence():
     t = B._Tree(tree)
     assert [entry["why"] for entry in t.unplaced] == ["malformed placement evidence (placement)"]
     assert "[ap:M]" not in [n["id"] for n in t.children["[ap:PROG]"]]
+
+
+# --- Inherited YAML reader case (Desk-099, [ap:JNHGQI]): the real archived records. ---
+
+# U16_FINAL_N162W2 — ported from the real archived record [ap:N162W2] (node 5a23c84a-5557-4859-b7fe-cfd231629542) (note SHA-256 7976c5f7057d99860e1938ff014a20ffab39d0bac334fc5728a6b01aad369e40;
+# inventory SHA-256 8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20). Carried lines (1-based, byte-exact): 1-10 (block 1, the real dispatch: opener and role..target), a closing fence, a blank line, 93-104 (block 2 whole: the bare gate metadata with both fences), a blank line, then 271, 276, 278, 284, 288, 294, 296, 314 (block 3's opener, the pointer scalar line 276, the structural keys 278/284/294 that hold the malformed lines in their real parse context, the two \\' lines 288 and 296, the close)..
+# Reductions: block 1 is cut after line 10 and re-closed; block 3 is reduced to eight lines; the earlier-record Dock and the placement model are omitted; every other real child of the root, of U16, of U17 and of both Implementation docks is omitted; all other notes are empty. This constant is the real record class: a consolidation's account-metadata block whose dispatch: is a quoted scalar pointing at the preserved dispatch (block 1), beside malformed \\' scalars that YAML rejects.
+U16_FINAL_N162W2 = "\n".join([
+    '```yaml',
+    'dispatch:',
+    '  role: CONSOLIDATOR',
+    '  agent: glm53sub-max   # cast consolidator row; declared fallback sol61-max (on a quota 429 the Conductor restarts this socket on it)',
+    '  model: zai-coding-plan/glm-5.3',
+    '  variant: max',
+    "  role_manual: '[ap:4IW562]'",
+    "  recipe: '[ap:VL689Q]'",
+    '  mode: CONSOLIDATE',
+    "  target: {ap: 'this socket', version: 'rev 1 of this planned FINAL'}",
+    '```',
+    '',
+    '```yaml',
+    'form: SYNTHESIZE',
+    'kind: FINAL',
+    "covers: {scope: '[ap:O8EJRD] U16 · Server mark operations and full receipts (contract [ap:M5WR7Q] rev 2)', absorbs: [], rows: ['[ap:Z28XL5] Leg 1 RESULT', '[ap:X50WXM] Audit 1 dock', '[ap:LEX8CI] DECISION open Chain 1', '16f11dbe Chain 1 dock (FINAL SELECT [ap:UDNUTG])', '[ap:N7DV03] Audit 2 dock', '[ap:404O72] DECISION open Chain 2', '9b93e1bb Chain 2 dock (FINAL SELECT [ap:9NF853])', '[ap:2DPEXB] Audit 3 dock', '[ap:BSVG5C] DECISION unit CERTIFIED']}",
+    'rev: 2',
+    'status: accepted',
+    "accepted: {by: C, decision: '[ap:N0P4U0]', cites: '[ap:DXCHLN]'}   # Conductor -185, 2026-11-17",
+    "factual_pin: '06240263 (main after the U16 merge, pushed; tree 89e7cd04 — pane and U16-script bytes identical to the certified 9a6c31ba / tree 034dcbb8, verified read-only by this consolidator: ancestor check + empty diff over transcription-pane and the four U16 script files)'",
+    "exit_evidence: '[ap:BSVG5C] ⚖️ DECISION · U16 CERTIFIED @9a6c31ba on Audit 3 GO [ap:CN9T7K]'",
+    "register: '[ap:0NJ0BI]'",
+    'sources_count: 17',
+    '```',
+    '',
+    '```yaml',
+    "dispatch: 'the dispatch: block, the consolidation_assignment: block and the conductor prose at the top of this note, untouched and verbatim'",
+    'resolved_dispatch:',
+    '  worker_clauses_read:',
+    '    - {handle: \'[ap:XY27PH]\', title: \'🚧 NOTHING "FOR DAN\\\'S OWN GOOD" (GPT)\', rev: 3, read: full}',
+    '  inputs_read:',
+    "    - {handle: '[ap:2END53]', title: '✅ Authorization · Dan\\'s go', read: full}",
+    '```',
+]) + "\n"
+
+# U16_ACCEPT_N0P4U0 — ported from the real archived record [ap:N0P4U0] (node be03b9f7-672e-48d5-b54d-42504e2066ba) (note SHA-256 aa7fdfb9cec069f122bd0d9d9a3d71153abe3671c8bf656c0b9040825cb68cbb;
+# inventory SHA-256 8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20). Carried lines (1-based, byte-exact): 3-6 (the fence opener, gate_record:, artifact: Decision, the on: line), plus a closing fence..
+# Reductions: the rest of the gate record and the whole note body are omitted. Add no gate_record anywhere else: the real [ap:N162W2] has none, and a readable gate would make it a consolidation, so the row loop and validate_consolidation would skip it before lineage is ever asked. The on: line is ported as it is; lineage(N162W2, N0P4U0) returns at N162W2's role check and never reads it.
+U16_ACCEPT_N0P4U0 = "\n".join([
+    '```yaml',
+    'gate_record:',
+    '  artifact: Decision',
+    "  on: '[ap:N162W2] U16 unit FINAL, SYNTHESIZE, rev 2 (glm53sub-max; rev 2 applied A1-A5 and A6 of [ap:EM9URX] per adjudicating DECISION [ap:FUCU3Q], A6(c) as modified there; register 0NJ0BI, human FAR16Y)'",
+    '```',
+]) + "\n"
+
+# U17_FINAL_2KS75K — ported from the real archived record [ap:2KS75K] (node d41b43ac-761a-4b3b-a204-00b38c90f10e) (note SHA-256 c79fdbcff3b570437b168ac6206411637f1c6009a2a6f2825e54810863c339b1;
+# inventory SHA-256 8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20). Carried lines (1-based, byte-exact): 1-10 (block 1, the real dispatch: opener and role..target), a closing fence, a blank line, then 400, 406 and 410 (block opener, the pointer scalar line 406, the close)..
+# Reductions: block 1 is cut after line 10 and re-closed; the rest of the account-metadata block and the note body are omitted. The same record class, well formed: line 406 is a parseable quoted scalar, so the base reader's failure here is 'There must be only one dispatch block.' (two records), not malformed YAML.
+U17_FINAL_2KS75K = "\n".join([
+    '```yaml',
+    'dispatch:',
+    '  role: CONSOLIDATOR',
+    '  agent: sol62-max',
+    '  model: openai/gpt-6.2-sol',
+    '  variant: max',
+    "  role_manual: '[ap:4IW562]'",
+    "  recipe: '[ap:VL689Q]'",
+    '  mode: CONSOLIDATE',
+    "  target: {ap: 'this socket', version: 'rev 1 of this planned FINAL'}",
+    '```',
+    '',
+    '```yaml',
+    "dispatch: 'The original dispatch, consolidation assignment and instruction prose remain verbatim at the top of this socket.'",
+    '```',
+]) + "\n"
+
+# MALFORMED_DISPATCH_CONTROL — ported from the real archived record constructed only from real lines of [ap:N162W2] (node 5a23c84a-5557-4859-b7fe-cfd231629542) (note SHA-256 7976c5f7057d99860e1938ff014a20ffab39d0bac334fc5728a6b01aad369e40;
+# inventory SHA-256 8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20). Carried lines (1-based, byte-exact): 1-10 (the real dispatch mapping), 284 (  worker_clauses_read:) and 288 (the real malformed single-quoted scalar), then a closing fence..
+# This is a constructed control made only of real lines, not a record: one fenced block whose column-0 dispatch: opens a real mapping that holds the real malformed scalar, so the skip rule must never exclude it and the strict loader must still raise.
+MALFORMED_DISPATCH_CONTROL = "\n".join([
+    '```yaml',
+    'dispatch:',
+    '  role: CONSOLIDATOR',
+    '  agent: glm53sub-max   # cast consolidator row; declared fallback sol61-max (on a quota 429 the Conductor restarts this socket on it)',
+    '  model: zai-coding-plan/glm-5.3',
+    '  variant: max',
+    "  role_manual: '[ap:4IW562]'",
+    "  recipe: '[ap:VL689Q]'",
+    '  mode: CONSOLIDATE',
+    "  target: {ap: 'this socket', version: 'rev 1 of this planned FINAL'}",
+    '  worker_clauses_read:',
+    '    - {handle: \'[ap:XY27PH]\', title: \'🚧 NOTHING "FOR DAN\\\'S OWN GOOD" (GPT)\', rev: 3, read: full}',
+    '```',
+]) + "\n"
+def u16_real_nodes():
+    """The real U16/U17 arrangement at its journal-proved pre-cut parent, ported for the inherited
+    YAML reader case ([ap:JNHGQI]). Every node and title is a captured record from the read-only
+    inventory /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/cost-plan-031/
+    legacy-journal-proof/inventory.json (SHA-256 8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20), via titles.json beside the
+    extracted notes in cost-plan-032/yaml-reader/; titles are verbatim, including the archive's
+    leading 📦. No gate, title or note content is made up. U16 [ap:O8EJRD] and U17 [ap:PWI0GY] sit
+    under the program root [ap:6MU3WV], U16 first: both were moved at cut -301 from the root
+    (2e98e700…), U16 first, move order equal to sibling order, zero inversions (Desk-099
+    [ap:PWO9TY]; witnesses 11 and 21 in [ap:MGQ04A]'s extraction.json). The earlier-record Dock and
+    the placement model are omitted; every other real child of the root, of U16, of U17 and of both
+    Implementation docks is omitted; all notes are empty except the two named."""
+    return [
+        node("[ap:6MU3WV]", '🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers)', None),
+        node("[ap:O8EJRD]", '📦 📁 Unit U16 · Server mark operations and full receipts · started early (R2)', "[ap:6MU3WV]"),
+        node("d77c86ea", '📦 📁 Implementation · U16', "[ap:O8EJRD]"),
+        node("[ap:Z28XL5]", '📦 ⚖️ RESULT · U16 · Server mark receipts · Leg 1 · done · @13a9ad2b (base e698cc9) · quick-glm53sub-max · contract [ap:M5WR7Q] · targeted all green (7 pytest files · 2 browser suites · 1 node control)', "d77c86ea"),
+        node("[ap:BSVG5C]", "📦 ⚖️ DECISION · U16 CERTIFIED @9a6c31ba (U16 6d1113f3 merged onto main 4fbd4517) · on [ap:CN9T7K] · conductor 184 L1 · late split GO carried across a disjoint main delta; full event green but main's five known reds · → unit FINAL (SYNTHESIZE)", "d77c86ea"),
+        node("[ap:N162W2]", '📦 ⚖️ CONSOLIDATION · accepted · FINAL · covers U16 · rev 2 · SYNTHESIZE', "[ap:O8EJRD]",
+             note=U16_FINAL_N162W2),
+        node("[ap:N0P4U0]", '📦 ⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:N162W2] · cites [ap:DXCHLN] · conductor 185 · U16 FINAL faithful after the five sourced corrections and the wording rider; U16 closed', "[ap:O8EJRD]",
+             note=U16_ACCEPT_N0P4U0),
+        node("[ap:PWI0GY]", '📦 📁 Unit U17 · One ordered marks client · Phase 2', "[ap:6MU3WV]"),
+        node("[ap:VADZJE]", '📦 📁 Implementation · U17', "[ap:PWI0GY]"),
+        node("[ap:J9JXN6]", '📦 ⚖️ RESULT · U17 · Ordered marks client · stage 0 · Leg 1 · done · @e062d749 (base bed9288e) · contract [ap:OMIV6M] · targeted pass (CV-153 only, pre-existing)', "[ap:VADZJE]"),
+    ]
+
+
+def test_derive_on_the_real_archived_u16_record():
+    """The real U16 arrangement (u16_real_nodes above) through derive_inputs. Today (base 3bbe339b)
+    this raises BookkeepingError code malformed_input, 'Malformed YAML: while parsing a flow
+    mapping', through _History.scope -> _Tree.lineage -> _record -> _yaml: the inherited reader
+    failure on the real archived record [ap:N162W2]. After the rule it gives main's own residual —
+    N162W2's gate metadata is a bare mapping, not a gate_record, so the reader still sees no U16
+    FINAL. Without the CERTIFIED witness [ap:BSVG5C] inside U16's Implementation dock and the later
+    U17 rows the residual would not show, which is why those real nodes are carried."""
+    B = engine()
+    tree = {"root": "[ap:6MU3WV]", "scope_path": ["[ap:6MU3WV]"], "nodes": u16_real_nodes()}
+    got = B.derive_inputs(tree, assignment(scope="[ap:6MU3WV]"), {"standing_inputs": []})
+    assert got["history_status"] == "history_invalid", got["diagnostics"]
+    assert got["diagnostics"] == [{"code": "history_invalid", "scope": "[ap:6MU3WV]",
+                                   "message": "Execution advanced past the owed handoff of [ap:O8EJRD]."}]
+
+
+def test_lineage_reads_the_real_dispatch_of_the_archived_finals():
+    """The direct reads, in this order: first each lineage call — at the base the first raises the
+    inherited 'Malformed YAML' failure and the twin raises 'There must be only one dispatch block.' —
+    then the new dispatch read, so an AttributeError or TypeError could never stand as a red. The
+    2KS75K twin goes through _Tree.lineage too: main's walk never reaches its error, and must not
+    after the rule either."""
+    B = engine()
+    tree = {"root": "[ap:6MU3WV]", "nodes": u16_real_nodes()}
+    t = B._Tree(tree)
+    assert t.lineage(t.resolve("[ap:N162W2]"), t.resolve("[ap:N0P4U0]")) is False
+    real = t.dispatch(t.resolve("[ap:N162W2]"))
+    assert real.get("role") == "CONSOLIDATOR" and real.get("agent") == "glm53sub-max"
+    twin = {"root": "[ap:6MU3WV]", "nodes": [
+        node("[ap:6MU3WV]", '🔬 PROGRAM · Conversation view: a deep audit and respecification, desktop and phone, UI to server (HALT before implementers)', None),
+        node("[ap:PWI0GY]", '📦 📁 Unit U17 · One ordered marks client · Phase 2', "[ap:6MU3WV]"),
+        node("[ap:2KS75K]", '📦 ⚖️ CONSOLIDATION · accepted · FINAL · covers U17 · rev 1 · SYNTHESIZE', "[ap:PWI0GY]", note=U17_FINAL_2KS75K),
+        node("[ap:3GSGA1]", '📦 ⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:2KS75K] · cites [ap:EGLEU0] · conductor 205 · U17 FINAL faithful; U17 closed', "[ap:PWI0GY]"),
+    ]}
+    t2 = B._Tree(twin)
+    assert t2.lineage(t2.resolve("[ap:2KS75K]"), t2.resolve("[ap:3GSGA1]")) is False
+    other = t2.dispatch(t2.resolve("[ap:2KS75K]"))
+    assert other.get("role") == "CONSOLIDATOR" and other.get("agent") == "sol62-max"
+
+
+def test_a_malformed_real_dispatch_mapping_still_raises():
+    """Control (passes at the base and after the rule): the constructed control block opens a real
+    column-0 dispatch: mapping holding the real malformed scalar, so the skip rule never excludes it
+    and the strict loader raises exactly as today."""
+    B = engine()
+    nodes = u16_real_nodes()
+    for row in nodes:
+        if row["id"] == "[ap:N162W2]":
+            row["note"] = MALFORMED_DISPATCH_CONTROL
+    tree = {"root": "[ap:6MU3WV]", "nodes": nodes}
+    with pytest.raises(B.BookkeepingError) as error:
+        B.derive_inputs(tree, assignment(scope="[ap:6MU3WV]"), {"standing_inputs": []})
+    assert error.value.code == "malformed_input"
+    assert error.value.args[0].startswith("Malformed YAML: while parsing a flow mapping")
+
+
+def test_two_well_formed_dispatch_blocks_still_fail():
+    """Control (passes at the base and after the rule), the U25 shape: two well-formed dispatch:
+    mappings on one note are a genuine ambiguity; neither block opens a quoted scalar, so the rule
+    skips nothing and the one-record check still fails."""
+    B = engine()
+    note = ("```yaml\ndispatch:\n  role: CONSOLIDATOR\n```\n\n"
+            "```yaml\ndispatch:\n  role: SPEC_AUTHOR\n```\n")
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:C1]", "⚖️ CONSOLIDATION · accepted · PREFIX · rev 2 · SYNTHESIZE", "[ap:UNIT]", note=note),
+             node("[ap:C2]", "⚖️ CONSOLIDATION · accepted · FINAL · rev 2 · SYNTHESIZE", "[ap:UNIT]")]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    with pytest.raises(B.BookkeepingError) as error:
+        t.lineage(t.resolve("[ap:C1]"), t.resolve("[ap:C2]"))
+    assert "only one dispatch block" in error.value.args[0]
+
+
+def test_yaml_on_the_account_metadata_block_still_raises():
+    """Control (passes at the base and after the rule): the strict loader on block 3's carried body
+    (the lines between U16_FINAL_N162W2's block-3 opener and its closing fence) still raises the
+    malformed-input failure exactly as today."""
+    B = engine()
+    lines = U16_FINAL_N162W2.splitlines()
+    body = "\n".join(lines[26:32])
+    with pytest.raises(B.BookkeepingError) as error:
+        B._yaml(body)
+    assert error.value.code == "malformed_input"
+    assert error.value.args[0].startswith("Malformed YAML")

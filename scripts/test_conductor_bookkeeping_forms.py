@@ -472,3 +472,20 @@ def test_exact_source_window_survives_mixed_fences():
     window = fields["next_step"]
     # The window spans key start to value end inside the real block's coordinates.
     assert note[window["start"]:window["end"]] == "next_step: Read the page."
+
+
+def test_plain_and_required_dispatch_reads_of_the_real_note_still_raise():
+    """Control (passes at the base and after the rule): the default _record read — the one
+    parse_return_page's header read and plan_step's adopted-socket read make — and the required=True
+    read still meet the real malformed metadata block and raise exactly as today. The flag belongs
+    only to the history classifier's own _Tree.dispatch read."""
+    B = engine()
+    note = importlib.import_module("test_conductor_bookkeeping_history").U16_FINAL_N162W2
+    with pytest.raises(B.BookkeepingError) as error:
+        B._record(note, "dispatch")
+    assert error.value.code == "malformed_input"
+    assert error.value.args[0].startswith("Malformed YAML: while parsing a flow mapping")
+    with pytest.raises(B.BookkeepingError) as error:
+        B._record(note, "dispatch", required=True)
+    assert error.value.code == "malformed_input"
+    assert error.value.args[0].startswith("Malformed YAML")

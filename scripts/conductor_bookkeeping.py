@@ -208,17 +208,30 @@ def _verdict_record(note):
     return found[0] if len(found) == 1 else None
 
 
-def _record(note, key, *, required=False):
+def _record(note, key, *, required=False, skip_quoted_scalar=False):
     """Read one typed mapping, fenced or bare, without reserializing its surroundings.
 
     Only yaml, yml and bare fenced blocks are records; a closing fence never
     opens another block, and a key-looking line inside a plain fenced example is
-    not a bare top-level record.
+    not a bare top-level record. With skip_quoted_scalar=True — the history
+    classifier's optional dispatch read only — a candidate block whose every
+    column-0 `<key>:` key line carries an inline quoted scalar is skipped before
+    parsing: it is a pointer at the record preserved elsewhere in the note (a
+    consolidation's account-metadata block), provably not the record itself, so
+    the strict loader never meets its unrelated prose. The outside-fence bare
+    fallback, the one-record check and `required` are unchanged.
     """
     found = []
     blocks = _fence_blocks(note)
     for info, body, *_ in blocks:
         if info in RECORD_INFOS and re.search(rf"\b{re.escape(key)}\s*:", body):
+            if skip_quoted_scalar:
+                key_line = re.compile(rf"^{re.escape(key)}[ \t]*:")
+                quoted_line = re.compile(
+                    rf"{re.escape(key)}[ \t]*:[ \t]*(?:'(?:[^'\n]|'')*'|\"(?:[^\"\\\n]|\\.)*\")[ \t]*$")
+                key_lines = [line for line in body.splitlines() if key_line.match(line)]
+                if key_lines and all(quoted_line.fullmatch(line) for line in key_lines):
+                    continue  # a pointer at the preserved record, never parsed for this read
             value = _yaml(body)
             if isinstance(value, dict) and key in value:
                 found.append(value[key])
@@ -724,7 +737,7 @@ class _Tree:
         activity: opening a build against a spec is implementation."""
         if "DECISION" not in node["title"]:
             return False
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUTHOR":
             return True
         gate = self.gate(node)
@@ -791,7 +804,7 @@ class _Tree:
         if re.search(r"📁\s*Spec\s+audit", name, re.I) or re.search(r"\bspec\b", name, re.I) \
                 or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I):
             return True
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUDITOR":
             return True
         target = dispatch.get("target")
@@ -838,9 +851,17 @@ class _Tree:
         gate = self.consolidation(node)
         return bool(gate and str(gate.get("status", "")).lower() == "accepted")
 
+    def dispatch(self, node):
+        """The classifier's own optional dispatch read: a fenced block whose column-0
+        `dispatch:` key lines all carry inline quoted scalars is a pointer at the dispatch
+        preserved elsewhere in the note (a consolidation's account-metadata block), never a
+        dispatch record, and is not parsed here; every other candidate keeps the strict
+        read's outcomes, including its malformed and one-record-only failures."""
+        return _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
+
     def lineage(self, node, consolidation, seen=()):
         gate = self.gate(node)
-        dispatch = _record(node["note"], "dispatch") or {}
+        dispatch = self.dispatch(node)
         review = bool(re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I) or
                       dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
         if not review or node["id"] in seen:
