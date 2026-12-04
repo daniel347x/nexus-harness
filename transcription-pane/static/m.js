@@ -1666,22 +1666,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneResyncViewer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A viewed session whose handles went void (pane restart, rebuilt index): OpenCode rereads the same ses_ tail and 📦 History the same archived key (a re-archived conversation's new epoch); Claude scans the whole session list once (no role filter) for the same host execution, else source + UUID, a subagent under its parent by agent id, then reads it fresh; not listed retries every 10 s, never another session.,
+  //   comment=A viewed session whose handles went void (pane restart, rebuilt index, a re-archived History epoch, a newer generation): the shared model renews the same chat in place from its held run's low edge upward, keeping every loaded row, the same chat and Dan's reading place; the transitional resolver acquires a Claude viewer through the session list (not listed retries every 10 s, never another session). OpenCode and History keep their ses_ id and archived key. Notices and the owner call only.,
   // ]
-  async function phoneResyncViewer(reason='') {
-    const v=state.viewing; if (!v || v.finding || Date.now() < (v.retryAt || 0)) return;
+  function phoneResyncViewer(reason='') {
+    const chat=state.viewing?.chat; if (!chat?.model) return;
     notice('Reconnecting to the same conversation'+(reason ? ': '+reason : '')+' …',false,'read-status');
-    if (v.backend === 'opencode' || v.backend === 'history') { bindViewer(); return; }  // same ses_ id / archived key: no list
-    v.chat=null; v.finding=true;
-    try {
-      const row=await findClaudeSession(v);
-      if (state.viewing !== v) return;
-      if (!row) { v.retryAt=Date.now()+10000; notice(v.title+' is not listed right now; trying again · ✕ returns to your Manager.',true,'read-status'); return; }
-      Object.assign(v,{sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:typeof row.executionId === 'string' ? row.executionId : null,retryAt:0});
-      bindViewer();
-    } catch (e) {
-      if (state.viewing === v) { v.retryAt=Date.now()+5000; notice('Reconnecting failed: '+e.message+' · retrying',true,'read-status'); }
-    } finally { v.finding=false; }
+    return chat.model.resync(String(reason || 'viewer'));
   }
   async function findClaudeSession(v) {
     const rows=[]; let cursor=null, pages=0;
@@ -3034,7 +3024,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   comment=The phone's tick, the desktop poll's branch: the shown chat's shared model does the work. A pending renewal renews; an unopened chat opens at its newest page; one publishing job at a time; Following lands the newest row through the model's own continuation (a metadata-only continuation included); a delta is read only when no forward continuation is due; a paused renewal's short tail (chat.renewedTail) drains one page a tick below Dan's place; an indexing continuation drains. No read, page or paint state of its own.,
   // ]
   function phoneReadChat() {
-    if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
     const chat=shown(); if (!chat?.model) return;
     const m=chat.model, s=m.snapshot(), active=()=>shown() === chat;
     if (s.renewal) return m.resync('poll');
