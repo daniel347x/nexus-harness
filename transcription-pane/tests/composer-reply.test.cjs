@@ -159,3 +159,21 @@ test('a partial Reply acknowledgement keeps the unchosen block and its source; r
   f.q('.opc-note-save').click();await c.settled();
   assert.equal(f.state.sends[1],source.words);assert.equal(f.ctx.opcReply.waiting(key),false);
 });
+
+test('Reply After --- keeps Cancel on the pressed control and preserves words after cancellation',async()=>{
+  let release;
+  const f=page({beforeRefine:()=>new Promise(resolve=>{release=resolve;})}),c=open(f);
+  input(f,'Keep the prefix.\n\n---\n\nTail words.');
+  const id=c.state().shown['reply:'+key],original=c.state().pills[id].text;
+  f.q('.opc-note-after').click();await settle();
+  assert.equal(f.q('.opc-note-after').textContent,'Cancel');
+  assert.equal(f.q('.opc-note-after').disabled,false);
+  assert.equal(f.q('.opc-note-refine').disabled,true);
+  f.q('.opc-note-after').click();
+  release();await c.settled();
+  assert.equal(c.state().pills[id].text,original);
+  assert.equal(f.q('textarea').value,original);
+  assert.equal(f.q('.opc-note-after').textContent,'After ---');
+  assert.equal(f.q('.opc-note-refine').disabled,false);
+  assert.equal(f.state.sends.length,0);
+});

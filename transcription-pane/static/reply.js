@@ -376,7 +376,11 @@
     for (const row of view.rabRows) row.hidden = !isInstruction;
     view.rasRefine.hidden = view.rasBreak.hidden = isInstruction;
     view.chain.textContent = writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
-    view.refine.textContent = ['refine', 'chunk'].includes(job?.kind) ? 'Cancel' : 'Refine';
+    const refining = ['refine', 'chunk'].includes(job?.kind);
+    view.refine.textContent = refining && !job.afterBreak ? 'Cancel' : 'Refine';
+    view.after.textContent = refining && job.afterBreak ? 'Cancel' : 'After ---';
+    view.refine.disabled = refining && !!job.afterBreak;
+    view.after.disabled = refining && !job.afterBreak;
     view.undo.hidden = p?.undo == null;
     view.box.placeholder = isInstruction ? 'What are you replying to? Leave it blank for one block per topic.' : 'Your words for this block, or another topic.';
     const choice = choiceOf(r); view.destination.hidden = !choice.verdict && !choice.toCurrent;
@@ -413,7 +417,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance and the older/current Manager choice. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; closing cuts and preserves work. No old Reply import or independent words owner.,
+   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Preserve source-turn provenance and the older/current Manager choice. The same core recorder controls run on phone and desktop. Short Full RA&B Send Undo Delete Restore and waiting Cancel are core actions; manual Refine keeps Cancel on its pressed whole or After break control. Closing cuts and preserves work. No old Reply import or independent words owner.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -462,7 +466,7 @@
     if (config.sheet) { const band=el('div','opc-reply-strip');band.append(strip,card);panel.append(top, destination, band, message.node, entry.node, structureBar, restore, owner, takeBack, status, actions); }
     else { work.append(top, destination, strip, card, entry.node, structureBar, restore, owner, takeBack, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, undo, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
+    view = { key, layer, panel, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
     const binding = opcComposerView.mount({ composer: c, box, textarea: boxElement, strip, ...controls, undoButton: undo, restoreButton: restore,
       cancelSend: cancel, ownerStatus: owner, takeBack, status: workStatus, notice: (text, error) => said(r, text, error),
       onFinish: send => c.finish({ send, write: shown(box)?.role === 'instruction' }) });
