@@ -29,6 +29,11 @@ copied in the daily base. Its root is the Library's one setting, `library_dir` i
 named by the group's `root_key`, so no path is written for it. L never enters the Library's own daily set: it comes
 from the Library.
 
+Manager memory's search index (`~/.cache/opencode-companion/memory/index.sqlite3`, a few GB) is in no group: A copies
+`~/.local/state/opencode-companion`, the memory's small state included, but not `~/.cache`. Its sources are covered
+(History in D, nexus-data in K, the Workflowy pages in Workflowy), so after a loss `oc.sh mem ingest` rebuilds it,
+embedding every document again through the hosted embedder ([memory](memory.md#where-things-live)).
+
 Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
 daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
 only that file). D is current because History's own capture (`oc-history-capture.timer`, at :10/:25/:40/:55)
