@@ -1962,6 +1962,14 @@ An exited Claude process is not live, even when an unfinished input receipt stil
 
 ## Quick-run model selection
 
+For a full program, use `oc.sh quick --full --parent "[ap:SESS]" --title-file T --job FILE --row CODE
+--authority-file A --purpose-file P [--brief-file B]`. It creates the root, card, job and optional shape Brief,
+then starts only the Conductor, through INIT; the Conductor writes the StageConfiguration from the job.
+The Brief holds Dan's shape words for the Conductor alone. Full launches take the same Conductor, map and queue
+flags, but no `--route`, fork or worker flags; `--brief-file` is full-only. `--dry-run` shows the records and
+ignition without writes. `launch --seeded` only finishes a root `quick` created (`seed.kind: quick | job`);
+it no longer creates a full program or takes `--purpose` / `--owed`. Procedure: [ap:XUWU84].
+
 `oc.sh quick` launches a **GPT-6.1 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
 subscription; it stays awake in a background wait, which Sol Conductors have failed to do). **GPT speed has no
 default:** at each launch and steer, choose Fast (the priority tier — about 2.5 times ordinary Sol's subscription usage for the
@@ -1988,7 +1996,7 @@ Explicit experiment replays may pass `--allow-gpt62` to those launch commands or
 Running sessions and ordinary `seat resume` are never changed by this launch-only guard.
 Real quick launches refuse
 missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
-Before it starts anything, `oc.sh quick` (its Conductor and a fresh or scouted worker) and `oc.sh seat quick` (a fresh
+Before it starts anything, `oc.sh quick` (its Conductor and, without `--full`, a fresh or scouted worker) and `oc.sh seat quick` (a fresh
 worker that is not a helper) print one `🎛️ posture` line: each seat's subscription family and its band from
 `oc.sh posture` (`scripts/oc_seat_posture.py`, about two seconds). A family reading hot or wall adds one `⚠️🎛️` line
 naming the next seat on that role's seat ladder ([ap:UM3CSW], read live; else the allocator's cached copy) whose
