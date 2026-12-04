@@ -3327,10 +3327,13 @@ def project_socket(plan, job):
     return text
 
 
-def _is_support(plan, job):
-    """Use the supplied role/codebook row or an existing support row, never prompt prose."""
+def _is_support(plan, job, *, tree=None):
+    """Use the supplied role/codebook row or an existing support row, never prompt prose.
+    The existing-row check matches by resolved node identity through the plan's tree, so any
+    valid spelling of the same socket finds its row; a resolution failure is not a match."""
     socket = plan["page"] if job["mode"] == "self" else None
-    if any(r.get("socket") == socket for r in plan["state"]["value"].get("support", [])):
+    t = tree if tree is not None else (_Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None)
+    if any(_same_node(t, r.get("socket"), socket) for r in plan["state"]["value"].get("support", [])):
         return True
     role = (job.get("dispatch") or {}).get("role")
     if role:
@@ -3342,11 +3345,12 @@ def _is_support(plan, job):
 
 
 def _assignment_projection(plan, sockets, *, final):
-    """Project only named returned and next assignments; never alter unrelated primary work."""
+    """Project only named returned and next assignments by resolved socket identity, so one
+    assignment keeps its one row under any valid spelling; never alter unrelated primary work."""
     state = copy.deepcopy(plan["state_plan"]["after" if final else "before_start"])
+    t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
+    same = lambda a, b: _same_node(t, a, b)
     if plan["state"]["kind"] == "quick":
-        t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
-        same = lambda a, b: _same_node(t, a, b)
         support = state.get("support", [])
         for returned in plan["input"]["run"]["returned"]:
             matches = [r for r in support if same(r.get("socket"), returned["socket"])]
@@ -3368,7 +3372,7 @@ def _assignment_projection(plan, sockets, *, final):
         status = "starting" if compiled else "dispatched"
         if plan["state"]["kind"] == "full":
             rows = state.setdefault("in_flight", [])
-            row = next((r for r in rows if r.get("socket") == socket), None)
+            row = next((r for r in rows if same(r.get("socket"), socket)), None)
             if row is None:
                 row = {"socket": socket, "session_id": known}
                 rows.append(row)
@@ -3378,9 +3382,9 @@ def _assignment_projection(plan, sockets, *, final):
                        since=state["updated"], status=status)
             if known:
                 row["session_id"] = known
-        elif _is_support(plan, job):
+        elif _is_support(plan, job, tree=t):
             rows = state.setdefault("support", [])
-            row = next((r for r in rows if r.get("socket") == socket), None)
+            row = next((r for r in rows if same(r.get("socket"), socket)), None)
             if row is None:
                 row = {"socket": socket, "session": known}
                 rows.append(row)
@@ -3627,6 +3631,8 @@ async def _record_start_id(journal, job, receipt, *, runtime):
     if not target:
         return
     plan = journal.plan
+    t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
+    same = lambda a, b: _same_node(t, a, b)
     _, note = await runtime.wf.read_note(plan["state"]["handle"])
     live = _record(note, plan["state"]["key"], required=True)
     after = copy.deepcopy(live)
@@ -3635,11 +3641,11 @@ async def _record_start_id(journal, job, receipt, *, runtime):
     # its authored starts have been attempted, including a partial fan-out failure.
     running = receipt["status"] == "running" and journal.data.get("starts_settled", False)
     if plan["state"]["kind"] == "full":
-        row = next(r for r in after["in_flight"] if r["socket"] == socket)
+        row = next(r for r in after["in_flight"] if same(r["socket"], socket))
         row["series" if receipt.get("kind") == "relay" else "session_id"] = target
         row["status"] = "running" if running else "starting"
-    elif _is_support(plan, job):
-        row = next(r for r in after["support"] if r["socket"] == socket)
+    elif _is_support(plan, job, tree=t):
+        row = next(r for r in after["support"] if same(r["socket"], socket))
         row.update(session=target, state="running" if running else "starting")
     else:
         if target not in after["worker_sessions"]:
@@ -3665,6 +3671,20 @@ async def _start_job(journal, job, *, runtime):
         receipt = starts[key] = {"status": "in progress", "compiled": compiled, "kind": compiled["owner"],
                                  "program": journal.program,
                                  "target": compiled["parsed"].get("sid") if compiled["verb"] == "resume" else None}
+        if compiled["owner"] == "seat" and compiled["verb"] == "resume":
+            # The resume's prior-input witness travels with the intent: one journal write
+            # carries both, so no journal state ever holds the intent without its witness.
+            # A read that fails is recorded as unknown, distinct from no earlier input.
+            reader = getattr(runtime, "_latest_input", None)
+            if reader is None:
+                receipt.update(prior_input=None, prior_input_read=False,
+                               prior_input_error="no prior-input reader")
+            else:
+                try:
+                    receipt["prior_input"] = await _await(reader(compiled["parsed"]["sid"]))
+                    receipt["prior_input_read"] = True
+                except Exception as error:
+                    receipt.update(prior_input=None, prior_input_read=False, prior_input_error=str(error))
         journal.save()
         await _checkpoint(runtime, "after native intent", key, journal)
         try:
@@ -3684,8 +3704,17 @@ async def _start_job(journal, job, *, runtime):
             journal.save()
         await _record_start_id(journal, job, receipt, runtime=runtime)
         if receipt["status"] != "running":
-            raise BookkeepingError(receipt.get("error") or "The native start needs reconciliation; no replacement was launched.",
-                                   step="start " + key, code="native_start", outcome="unknown" if receipt["status"] != "failed" else "failed")
+            # The owner's raw refusal stays visible: it reaches the stored receipt's pending
+            # start message and the printed "Unfinished effect" line; status stays unknown.
+            message = receipt.get("error") or "The native start needs reconciliation; no replacement was launched."
+            output = receipt.get("output")
+            if output:
+                lines = output.splitlines()
+                if len(lines) > 40:
+                    output = "\n".join(lines[-40:]) + f"\n[full owner output: {receipt.get('output_path')}]"
+                message += f"\nOwner output (raw exit {receipt.get('raw_exit')}):\n{output}"
+            raise BookkeepingError(message, step="start " + key, code="native_start",
+                                   outcome="unknown" if receipt["status"] != "failed" else "failed")
     await _record_start_id(journal, job, receipt, runtime=runtime)
     journal.recovered("start " + key)
     return journal.data["starts"][key]
@@ -4677,15 +4706,19 @@ def _native_id(output, compiled):
     return None
 
 
-def _send_evidence(target, socket, *, before=None):
-    """Read the existing native receipt or stamped user input; never send for reconciliation."""
+def _send_evidence(target, socket, *, before=None, before_read=True):
+    """Read the existing native receipt or stamped user input; never send for reconciliation.
+    A resume is proved only by input newer than the prior-input witness `before`; an unread
+    witness (`before_read` false) is unknown, not absent, and proves nothing."""
+    if not before_read:
+        return None
     if target.startswith("cc-"):
         import oc_claude
         from oc_backend import connect
         status = oc_claude.status(target)
         record = status["record"]
         mid = record.get("last_input_uuid")
-        if not mid or mid == before:
+        if not mid or (before is not None and mid == before):
             return None
         receipt = connect(require_seats=False).call("receipt", execution_id=target, message_uuid=mid)
         stamp = (receipt or {}).get("stamp") or {}
@@ -4698,9 +4731,14 @@ def _send_evidence(target, socket, *, before=None):
     messages = oc_messages(target)
     inbox = oc_inbox(target)
     pending = inbox if isinstance(inbox, list) else (inbox.get("messages") or []) if isinstance(inbox, dict) else []
-    for message in reversed([*messages, *pending]):
+    history = messages
+    if before is not None:
+        # Accept history only after the recorded witness; a history without that id proves nothing.
+        index = next((i for i, message in enumerate(messages) if message.get("id") == before), None)
+        history = messages[index + 1:] if index is not None else []
+    for message in reversed([*history, *pending]):
         stamp = (message.get("metadata") or {}).get("stamp") or message.get("stamp") or {}
-        if msg_type(message) == "user" and message.get("id") != before and stamp.get("socket") == socket:
+        if msg_type(message) == "user" and stamp.get("socket") == socket:
             return {"input_id": message["id"], "basis": "The existing stamped OpenCode input in native history or inbox."}
     return None
 
@@ -5064,7 +5102,7 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.start,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Run exactly the compiled existing owner through oc.sh with durable child output pid and prior input evidence; return its raw first-send outcome and created id without a fallback or replacement launch. A detached PAGE executor may set commitment_labels {job key: commitment label} first: each job then starts under its own OC_SB_COMMITMENT (U2 contract YTGG90 §6.11 piece D), and an unset mapping leaves the inherited env byte for byte.,
+    #   comment=Run exactly the compiled existing owner through oc.sh with durable child output pid; return its raw first-send outcome and created id without a fallback or replacement launch. The resume prior-input witness is recorded by _start_job with the intent, before this owner runs. A detached PAGE executor may set commitment_labels {job key: commitment label} first: each job then starts under its own OC_SB_COMMITMENT (U2 contract YTGG90 §6.11 piece D), and an unset mapping leaves the inherited env byte for byte.,
     # ]
     async def start(self, compiled, *, journal, job):
         """The existing launcher owns admission and sending; this boundary keeps its evidence."""
@@ -5072,11 +5110,6 @@ class BookkeepingRuntime:
         receipt = journal.data["starts"][key]
         log = journal.directory / ("start-" + _digest(key) + ".log")
         receipt.update(output_path=str(log), started_at=_clock(self))
-        if compiled["verb"] == "resume" and compiled["owner"] == "seat":
-            try:
-                receipt["prior_input"] = await self._latest_input(compiled["parsed"]["sid"])
-            except Exception:
-                receipt["prior_input"] = None
         journal.save()
         labels = getattr(self, "commitment_labels", None) or {}
         env = {**os.environ, "OC_SB_COMMITMENT": labels[key]} if key in labels else None
@@ -5117,7 +5150,12 @@ class BookkeepingRuntime:
             return {"status": "running", "target": target, "kind": "relay", "evidence": state} if (
                 owner_alive(state) or state.get("outcome")) else {"status": "unknown", "target": target, "kind": "relay"}
         socket = journal.data["produce"]["sockets"][job["key"]]
-        proof = await asyncio.to_thread(_send_evidence, target, socket, before=receipt.get("prior_input"))
+        if compiled["owner"] == "seat" and compiled["verb"] == "resume":
+            proof = await asyncio.to_thread(_send_evidence, target, socket,
+                                            before=receipt.get("prior_input"),
+                                            before_read=receipt.get("prior_input_read") is True)
+        else:
+            proof = await asyncio.to_thread(_send_evidence, target, socket)
         return {"status": "running" if proof else "unknown", "target": target, "kind": "seat", "evidence": proof}
 
     # @beacon[

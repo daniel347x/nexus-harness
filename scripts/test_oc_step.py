@@ -1856,3 +1856,410 @@ def test_step_records_the_ordinary_return(tmp_path, monkeypatch):
     assert handled[-1]["handler"] == "Conductor" and handled[-1]["base_session"] == "cc-conductor"
     assert not any("completion episode for [ap:OLD]" in str(line)
                    for line in result["observations"].get("limitations", []))
+
+
+# --- U1 Chain 2 ([ap:A4LUPW]): a resume is proved only by input newer than its witness;
+# --- one identity rule, not spelling, in the next-assignment path. ---
+
+CHAIN2_LAND_BY_REFUSAL = (
+    "🧮 ses_worker · session · sol61-xhigh|openai/gpt · context 700,000 / 872,000 tokens = 80% (land_by 70%)\n"
+    "⛔ at or past land_by: do NOT resume this seat. Fork a fresh seat with the continuation as its task.\n"
+)
+
+
+def _chain2_replace_state(runtime, handle, key, field, value):
+    name, note = runtime.notes[handle]
+    runtime.notes[handle] = name, B._apply_edit(note, B._field_edit(note, key, field, value))
+
+
+def _chain2_native_reads(monkeypatch, *, input_id="msg_prior_input", mid="prior-input-uuid"):
+    """Controlled native reads: one old stamped OpenCode input, one old Claude input receipt.
+    Like production, the Claude status carries last_input_uuid at both levels."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    old_input = {"id": input_id, "type": "user", "metadata": {"stamp": {"socket": "[ap:PAGE]"}}}
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: [copy.deepcopy(old_input)])
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    status = {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+    monkeypatch.setattr(oc_claude, "status", lambda sid: copy.deepcopy(status))
+    old_receipt = {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: SimpleNamespace(
+        call=lambda *args, **kwargs: copy.deepcopy(old_receipt)))
+
+
+def _chain2_owner(monkeypatch, calls, *, code, text):
+    """The controlled native owner: records its argv, writes text, exits with code."""
+    class Child:
+        pid, returncode = 4242, code
+
+        async def wait(self):
+            return code
+
+    async def create(*words, **kwargs):
+        calls.append(words)
+        if text:
+            kwargs["stdout"].write(text.encode())
+        return Child()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+
+
+def _chain2_native_boundary(runtime):
+    """The production native boundary, not the test double: start, prior-input witness
+    and reconciliation; only the OS process and native reads stay controlled."""
+    runtime.launcher = "/never/executed/oc.sh"
+    runtime.start = B.BookkeepingRuntime.start.__get__(runtime)
+    runtime._latest_input = B.BookkeepingRuntime._latest_input.__get__(runtime)
+    runtime.reconcile_start = B.BookkeepingRuntime.reconcile_start.__get__(runtime)
+    return runtime
+
+
+class Chain2PageRuntime(PageAliasRuntime):
+    """PageAliasRuntime whose write boundary also resolves the page's handle spellings,
+    as the daemon's node.edit does; the plain double matches parents by exact string."""
+
+    async def call(self, family, verb, params, **kwargs):
+        aliases = {self.page_uuid: "[ap:PAGE]", self.page_uuid[:8]: "[ap:PAGE]"}
+        params = copy.deepcopy(params)
+        if isinstance(params.get("node_handle"), str):
+            params["node_handle"] = aliases.get(params["node_handle"], params["node_handle"])
+        return await super().call(family, verb, params, **kwargs)
+
+
+def _chain2_resume_runtime(tmp_path, target):
+    """A full program whose PARTIAL on [ap:PAGE] is resumed in place on its original socket."""
+    runtime = PageAliasRuntime(tmp_path / "journal")
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "in_flight", [{
+        "socket": "[ap:PAGE]", "session_id": target, "status": "partial",
+        "role": "IMPLEMENTER", "agent": "sol61-xhigh",
+    }])
+    run = run_block(
+        returned=[{"socket": "[ap:PAGE]", "version": "rev 1", "disposition": "partial"}],
+        next={"mode": "self", "form": "full"},
+        start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]},
+    )
+    ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+    install(runtime, run, header=fenced({"dispatch": ticket}) + B.REMINDER + "\n")
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_interrupted_resume_is_not_proved_by_older_input(tmp_path, monkeypatch, backend):
+    """WO-1 (1): the intent is persisted, the process stops before the owner runs, and the
+    repeat proves nothing from the input the session already held: not completed, and the
+    owner is never invoked."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    runtime.stop_at = "after native intent", "main"
+    with pytest.raises(Interrupted):
+        asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert calls == [], "The interrupted resume never reached the owner."
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert calls == [], "The repeated operation must not invoke the owner again."
+    assert result["outcome"] != "completed", (
+        "An input older than this operation's intent is not proof its follow-up was sent.")
+    assert receipt["status"] != "running" and receipt["prior_input_read"] is True
+    assert receipt["prior_input"] == ("msg_prior_input" if backend == "opencode" else "prior-input-uuid")
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+
+
+@pytest.mark.parametrize("history", ["dispatch then steer", "dispatch then earlier follow-up"])
+def test_chain2_refused_resume_reports_the_refusal_and_is_not_completed(tmp_path, monkeypatch, history):
+    """WO-1 (2): the owner refuses at land_by (exit 3, nothing sent); an older stamped
+    same-socket instruction must not prove the follow-up, and the refusal text stays visible
+    in the stored receipt, in the pending start message and in the printed step output."""
+    import oc_client
+    dispatch_msg = {"id": "msg_dispatch", "type": "user",
+                    "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}}
+    messages = [dispatch_msg, {"id": "msg_reply", "type": "assistant"}, *{
+        "dispatch then steer": [{"id": "msg_steer", "type": "user",
+                                 "metadata": {"stamp": {"kind": "steer"}}},
+                                {"id": "msg_reply2", "type": "assistant"}],
+        "dispatch then earlier follow-up": [
+            {"id": "msg_follow_up_1", "type": "user",
+             "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}},
+            {"id": "msg_reply2", "type": "assistant"}],
+    }[history]]
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: copy.deepcopy(messages))
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=3, text=CHAIN2_LAND_BY_REFUSAL)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1, "The existing owner was invoked exactly once."
+    assert result["outcome"] != "completed", (
+        "The owner refused before sending (exit 3); an older stamped input is not proof of this follow-up.")
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"]), (
+        "A refused resume never marks its assignment row running.")
+    assert receipt["status"] != "running" and "⛔ at or past land_by" in receipt["output"]
+    assert result["pending"]["start main"]["outcome"] == "unknown"
+    assert "⛔ at or past land_by" in result["pending"]["start main"]["message"]
+    import oc_step
+    printed = oc_step.render(result)
+    assert "Unfinished effect start main:" in printed and "⛔ at or past land_by" in printed
+    assert "⛔ at or past land_by" not in result["next"]
+
+
+def test_chain2_claude_unread_witness_keeps_the_start_unknown_and_agreeing(tmp_path, monkeypatch):
+    """WO-1 (3): the witness read fails while the Claude host is down (recorded unknown, distinct
+    from absent), the owner fails without sending, and the repeat after recovery proves nothing
+    from the old input: no second owner call, the start receipt not running, and outcome,
+    pending list and start receipt in agreement."""
+    import oc_backend
+    import oc_claude
+    import oc_step
+    target = "cc-11111111-1111-4111-8111-111111111111"
+    host = {"up": False}
+
+    def status(sid):
+        if not host["up"]:
+            raise ConnectionRefusedError("The Claude host socket is not accepting connections.")
+        value = {"last_input_uuid": "prior-input-uuid",
+                 "record": {"last_input_uuid": "prior-input-uuid"}, "phase": "done"}
+        return copy.deepcopy(value)
+
+    monkeypatch.setattr(oc_claude, "status", status)
+    old_receipt = {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+    monkeypatch.setattr(oc_backend, "connect", lambda **kwargs: SimpleNamespace(
+        call=lambda *args, **kwargs: copy.deepcopy(old_receipt)))
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=1, text="❌ the Claude host is not reachable; nothing sent.\n")
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert len(calls) == 1 and first["outcome"] != "completed"
+    host["up"] = True
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1, "The repeat must not invoke the owner again."
+    assert result["outcome"] == "unknown" and receipt["status"] == "unknown", (
+        "An unread prior input is unknown, not absent: the old input cannot prove the follow-up that failed.")
+    assert receipt["prior_input"] is None and receipt["prior_input_read"] is False
+    assert "not accepting connections" in receipt["prior_input_error"]
+    assert set(result["pending"]) == {"start main"}
+    assert result["pending"]["start main"]["outcome"] == "unknown"
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+    assert "the Claude host is not reachable" in oc_step.render(result)
+
+
+def test_chain2_dispatch_only_refusal_stays_unknown(tmp_path, monkeypatch):
+    """WO-1 control (4): with dispatch as the only history input, the captured witness is that
+    input; the refused resume proves nothing and stays unknown, as before the change."""
+    import oc_client
+    messages = [{"id": "msg_dispatch", "type": "user",
+                 "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                {"id": "msg_reply", "type": "assistant"}]
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: copy.deepcopy(messages))
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=3, text=CHAIN2_LAND_BY_REFUSAL)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert len(calls) == 1
+    assert result["outcome"] == "unknown" and receipt["status"] == "unknown"
+    assert receipt["prior_input"] == "msg_dispatch"
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert all(r["status"] != "running" for r in state["in_flight"])
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_real_send_with_lost_reply_is_recovered_as_running(tmp_path, monkeypatch, backend):
+    """WO-1 control (5): the owner really sent (a new stamped input exists after the witness)
+    but its reply was lost; reconciliation recovers the start as running from the newer input."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    state = {"sent": False}
+    if backend == "opencode":
+
+        def messages(sid):
+            history = [{"id": "msg_dispatch", "type": "user",
+                        "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                       {"id": "msg_reply", "type": "assistant"}]
+            if state["sent"]:
+                history.append({"id": "msg_follow_up", "type": "user",
+                                "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}})
+            return copy.deepcopy(history)
+
+        monkeypatch.setattr(oc_client, "oc_messages", messages)
+        monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+
+        def create(*words, **kwargs):
+            state["sent"] = True  # The send happened; its reply is lost.
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    else:
+
+        def status(sid):
+            mid = "new-input-uuid" if state["sent"] else "prior-input-uuid"
+            return {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+
+        monkeypatch.setattr(oc_claude, "status", status)
+
+        def connect(**kwargs):
+            receipt = ({"status": "accepted", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}}
+                       if state["sent"] else
+                       {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}})
+            return SimpleNamespace(call=lambda *args, **kwargs: copy.deepcopy(receipt))
+
+        monkeypatch.setattr(oc_backend, "connect", connect)
+
+        def create(*words, **kwargs):
+            state["sent"] = True  # The send happened; its reply is lost.
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    receipt = result["starts"]["main"]
+    assert receipt["status"] == "running", (
+        "A lost reply after a real send is recovered by its newer stamped input.")
+    assert result["outcome"] == "completed"
+
+
+def _chain2_lost_child():
+    class Child:
+        pid, returncode = 4242, 1
+
+        async def wait(self):
+            return 1
+
+    return Child()
+
+
+def _chain2_spelling(runtime, form):
+    return {"ap": "[ap:PAGE]", "uuid": runtime.page_uuid, "8hex": runtime.page_uuid[:8]}[form]
+
+
+def _chain2_full_alias_runtime(tmp_path, stored_form, target="cc-worker"):
+    runtime = Chain2PageRuntime(tmp_path / "journal")
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "in_flight", [{
+        "socket": _chain2_spelling(runtime, stored_form), "session_id": target, "status": "partial",
+        "role": "IMPLEMENTER", "agent": "sol61-xhigh",
+    }])
+    run = run_block(returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "partial"}],
+                    next={"mode": "self", "form": "full"},
+                    start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]})
+    ticket = dispatch(inputs=[{"ap": "[ap:SPEC]", "how": "note", "version": "rev 3"}])
+    install(runtime, run, header=fenced({"dispatch": ticket}) + B.REMINDER + "\n")
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("stored,page", [("uuid", "ap"), ("8hex", "ap"), ("ap", "uuid"), ("ap", "8hex")])
+def test_chain2_full_resume_alias_keeps_one_row(tmp_path, monkeypatch, stored, page):
+    """WO-2 (6): resuming an existing full assignment under any valid spelling of its socket
+    leaves exactly one in_flight row for the node, updated in place in its stored spelling."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_full_alias_runtime(tmp_path, stored)
+    page_handle = _chain2_spelling(runtime, page)
+    result = asyncio.run(B.execute_step(page_handle, runtime=runtime))
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    tree = B._Tree(asyncio.run(runtime.inventory("[ap:PROG]")))
+    node_id = tree.resolve(page_handle)["id"]
+    rows = [r for r in state["in_flight"] if tree.resolve(r["socket"])["id"] == node_id]
+    assert result["outcome"] == "completed"
+    assert len(rows) == 1, "A resumed assignment keeps its one existing logical row under any spelling."
+    assert rows[0]["socket"] == _chain2_spelling(runtime, stored), "The found row keeps its stored spelling."
+    assert rows[0]["session_id"] == "cc-worker" and rows[0]["status"] in ("starting", "running")
+
+
+def _chain2_quick_alias_runtime(tmp_path, stored_form, target="cc-author"):
+    runtime = Chain2PageRuntime(tmp_path / "journal", quick=True)
+    runtime.check_records = B.BookkeepingRuntime.check_records.__get__(runtime)
+    _chain2_replace_state(runtime, "[ap:PROG]", "quick_state", "support", [{
+        "role": "PROMPT_AUTHOR", "socket": _chain2_spelling(runtime, stored_form),
+        "session": target, "state": "partial",
+    }])
+    run = run_block(returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "partial"}],
+                    next={"mode": "self", "form": "quick"},
+                    start={"command": "seat.resume", "argv": [target, "--socket", "$socket", "--no-wait"]})
+    install(runtime, run)
+    return _chain2_native_boundary(runtime)
+
+
+@pytest.mark.parametrize("stored,page", [("uuid", "ap"), ("8hex", "ap"), ("ap", "uuid"), ("ap", "8hex")])
+def test_chain2_quick_support_resume_alias_keeps_the_primary(tmp_path, monkeypatch, stored, page):
+    """WO-2 (7): resuming an existing quick support assignment under any valid spelling updates
+    that support row only; the primary's active_socket, worker_sessions and state stay
+    byte-for-byte unchanged."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_quick_alias_runtime(tmp_path, stored)
+    primary_before = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+    page_handle = _chain2_spelling(runtime, page)
+    result = asyncio.run(B.execute_step(page_handle, runtime=runtime))
+    state = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+    assert result["outcome"] == "completed"
+    assert state["active_socket"] == primary_before["active_socket"], (
+        "Resuming a support assignment must not replace a different running primary.")
+    assert state["worker_sessions"] == primary_before["worker_sessions"]
+    assert state["state"] == primary_before["state"]
+    assert len(state["support"]) == 1
+    support = state["support"][0]
+    assert support["socket"] == _chain2_spelling(runtime, stored), "The support row keeps its stored spelling."
+    assert support["session"] == "cc-author" and support["state"] == "running"
+
+
+@pytest.mark.parametrize("form", ["full", "quick"])
+def test_chain2_same_spelling_resume_controls(tmp_path, monkeypatch, form):
+    """WO-2 control (8): the same spelling matched as before the change: the full program keeps
+    its one row and the quick program updates only the support row."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    if form == "full":
+        runtime = _chain2_full_alias_runtime(tmp_path, "ap")
+        result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+        state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+        assert result["outcome"] == "completed"
+        assert len(state["in_flight"]) == 1
+        assert state["in_flight"][0]["socket"] == "[ap:PAGE]" and state["in_flight"][0]["status"] == "running"
+    else:
+        runtime = _chain2_quick_alias_runtime(tmp_path, "ap")
+        primary_before = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+        result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+        state = B._record(runtime.notes["[ap:PROG]"][1], "quick_state")
+        assert result["outcome"] == "completed"
+        assert state["active_socket"] == primary_before["active_socket"]
+        assert state["worker_sessions"] == primary_before["worker_sessions"]
+        assert state["support"][0]["session"] == "cc-author" and state["support"][0]["state"] == "running"
+
+
+def test_chain2_resolved_disposition_after_alias_resume_has_no_ambiguous_error(tmp_path, monkeypatch):
+    """WO-2 (9): after the alias resume kept its one row, a later resolved disposition on that
+    socket plans cleanly; the duplicated row's ambiguous preflight failure must not exist."""
+    _chain2_native_reads(monkeypatch)
+    calls = []
+    _chain2_owner(monkeypatch, calls, code=0, text="")
+    runtime = _chain2_full_alias_runtime(tmp_path, "uuid")
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert first["outcome"] == "completed"
+    second = run_block(id="return-18",
+                       returned=[{"socket": runtime.page_uuid, "version": "rev 1", "disposition": "resolved"}],
+                       next={"mode": "none"}, start=None)
+    header = fenced({"conductor_return": {"schema_version": 1, "program": "[ap:PROG]",
+                                          "operation": "return-18"}})
+    runtime.notes["[ap:PAGE2]"] = "[ap:PAGE2] Conductor return · return-18", page(second, header=header)
+    try:
+        second_result = asyncio.run(B.execute_step("[ap:PAGE2]", runtime=runtime))
+    except B.BookkeepingError as error:
+        raise AssertionError(f"The resolved disposition failed preflight: {error}") from error
+    state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+    assert second_result["outcome"] == "completed", "The resolved disposition must pass preflight unambiguously."
+    assert state["in_flight"] == []

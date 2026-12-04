@@ -438,7 +438,9 @@ not overwritten by the old prompt. A genuinely new continuation uses a new id.
 Unknown capture/send/start outcomes retain their invocation keys and evidence;
 reconcile, do not allocate replacements. A program mutation section ends before
 the long wait; a duplicate active invocation joins its operation rather than
-competing with it. No lease, heartbeat or new waiter service is introduced.
+competing with it. No lease, heartbeat or new waiter service is introduced. A
+resume is proved only by a stamped input newer than the prior-input witness
+recorded with its intent; an unread witness leaves the start unknown.
 
 ## Return observations and size measurements
 
