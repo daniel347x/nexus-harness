@@ -1,0 +1,438 @@
+<!doctype html><meta charset="utf-8">
+<title>U28 desktop routes · actual editor and sessions pages, inert C13 actors</title>
+<style>body{margin:0}iframe.fixture-shell{display:block;width:1400px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script src="conversation-harness.cjs"></script>
+<script src="u28-desktop-fixture.js"></script>
+<script>
+(async () => {
+  'use strict';
+  const {H, must, clone, capture, retained, pause, frames} = U28;
+  const checks = [], observations = [];
+  let serial = 0;
+  const progress = () => {
+    document.getElementById('results').textContent = JSON.stringify({running:true,
+      passed:checks.filter(check => check.passed).length,
+      failed:Math.max(1, checks.filter(check => !check.passed).length),
+      checks:[...checks, {name:'U28 P3 fixture trace unfinished', passed:false}],
+      observations}, null, 2);
+  };
+  const image = actor => {
+    const value = capture(actor);
+    return {modelId:value.modelId, viewId:value.viewId, coverage:value.coverage,
+      accounting:value.accounting, follow:value.follow, counts:value.counts,
+      rows:value.rows.length, target:value.editor.claudeTarget?.executionId || null};
+  };
+  const reads = (world, at = 0) => world.requests.slice(at).filter(request =>
+    /^\/api\/(?:claude|opencode|history)\/events$/.test(request.path) && !request.query.lean);
+  const inventory = request => /\/(?:sessions|programs)$/.test(request.path) &&
+    !request.query.keys && request.query.role !== 'Manager';
+  async function run(name, body, options = {}) {
+    let world, actor;
+    const entry = {name, phase:'fixture creation'};
+    observations.push(entry);
+    progress();
+    try {
+      world = await U28.create(options);
+      actor = await world.mount('u28-route-' + (++serial), options.mount);
+      entry.phase = 'actual page action';
+      progress();
+      await body(world, actor, entry);
+      must(world.errors.length === 0, 'The actual page has no unmodelled route or source error', world.errors);
+      entry.phase = 'collected';
+      checks.push({name, passed:true});
+    } catch (error) {
+      entry.error = String(error.message || error);
+      checks.push({name, passed:false, error:String(error.message || error), detail:error.detail});
+    } finally {
+      if (world) {
+        entry.requests = world.requests.map(request => ({path:request.path, query:request.query,
+          method:request.method, status:request.status, error:request.error}));
+        entry.sourceErrors = world.errors;
+        if (actor) try {
+          entry.final = image(actor);
+          entry.editorStatus = actor.editor.d.getElementById('status')?.textContent;
+        } catch (_) {}
+        world.dispose();
+      }
+      window.conversationFixtureEvidence = {checks, observations};
+      progress();
+    }
+  }
+  async function selectManager(world, actor, row) {
+    const control = U28.managerButton(actor, row);
+    must(control, 'The real Programs Manager control exists');
+    await U28.press(control);
+    await actor.u28.loader.until(() => actor.editor.w.eval('state.claudeTarget?.executionId') === row.executionId &&
+      !actor.api.state.targetAction, 'the actual editor target acknowledgment', 4000);
+    await world.settled(actor);
+  }
+  const pane = (actor, key) => actor.editor.d.querySelector('[data-pane-toggle="' + key + '"]');
+
+  await run('U28 P3 Reconnect keeps the loaded conversation on the actual desktop page', async (world, actor, entry) => {
+    await world.open(actor, 'host-stored', {full:true});
+    await selectManager(world, actor, world.primary.datasets.get('host-stored').descriptor);
+    actor.api.setFollow(false, {byScroll:true});
+    actor.d.getElementById('history-viewport').scrollTop = 500;
+    await frames(actor.w);
+    const before = capture(actor);
+    must(before.rows.length === 1290, 'The actual page has its whole 1290-row range');
+    world.renew('host-stored');
+    world.primary.datasets.get('host-stored').descriptor.targetRef = 'u28_fresh_target'.padEnd(32, 't');
+    await U28.reconnectHeld(world, actor, 'u28-browser-retained', {control:true,
+      pending:() => { entry.phase = 'pending renewal'; retained(actor, before, {pending:true, reading:true}); },
+      success:async () => {
+        entry.phase = 'successful renewal';
+        retained(actor, before);
+        must(actor.api.conversationSnapshot().follow.on, 'Successful Reconnect follows newest');
+        await actor.u28.loader.until(() => actor.editor.w.eval('state.claudeTarget?.targetRef') ===
+          world.primary.datasets.get('host-stored').descriptor.targetRef,
+        'the renewed target reaches the real editor', 4000);
+      }});
+  });
+
+  await run('U28 P3 late Reconnect A cannot undo desktop choice B', async (world, actor) => {
+    await world.open(actor, 'host-stored');
+    await selectManager(world, actor, world.primary.datasets.get('host-stored').descriptor);
+    world.primary.plan({id:'u28-late-A', tab:actor.id, path:'/api/conversation/binding',
+      hold:true, ignoreAbort:true});
+    actor.d.getElementById('ribbon-reconnect').click();
+    try {
+      await actor.u28.loader.until(() => U28.held(world, 'u28-late-A'), 'Reconnect A is held');
+      await U28.chooseFamily(actor, world.peer.descriptor);
+      await actor.u28.loader.until(() => actor.editor.w.eval('state.claudeTarget?.executionId') ===
+        world.peer.descriptor.executionId, 'choice B reaches the actual target owner', 4000);
+      pause(actor);
+      const chosen = capture(actor), notice = actor.d.getElementById('sessions-notice').textContent;
+      world.primary.release('u28-late-A');
+      await actor.u28.loader.until(() => !actor.api.state.reconnecting, 'late Reconnect completes');
+      retained(actor, chosen, {pending:true});
+      must(actor.editor.w.eval('state.claudeTarget?.executionId') === world.peer.descriptor.executionId,
+        'The late A continuation cannot restore A as Send target');
+      must(actor.d.getElementById('sessions-notice').textContent === notice,
+        'A departed Reconnect cannot publish its notice over B');
+    } finally {
+      if (U28.held(world, 'u28-late-A')) world.primary.release('u28-late-A');
+    }
+  }, {rows:531});
+
+  await run('U28 P3 Reconnect keeps selected prose and the held tool call', async (world, actor) => {
+    await world.open(actor, 'host-stored', {full:true});
+    actor.api.setFollow(false, {byScroll:true});
+    const proseRow = [...actor.api.state.rows.values()].find(row => row.seq === 111);
+    const toolRow = [...actor.api.state.rows.values()].find(row => row.seq === 114);
+    must(proseRow?.prose && toolRow?.calls?.[0], 'The fixture has real prose and tool rows');
+    const call = toolRow.calls[0], range = actor.d.createRange(), selection = actor.w.getSelection();
+    range.selectNodeContents(proseRow.prose); selection.addRange(range);
+    actor.d.dispatchEvent(new actor.w.Event('selectionchange'));
+    call.node.focus();
+    call.node.click();
+    await actor.u28.loader.until(() => actor.api.state.accepted?.callRef === call.callRef,
+      'the real Inspect handoff is accepted');
+    const words = selection.toString(), anchor = selection.anchorNode, accepted = actor.api.state.accepted;
+    const before = capture(actor);
+    await U28.reconnectHeld(world, actor, 'u28-selected', {
+      pending:() => {
+        retained(actor, before, {pending:true, reading:true});
+        must(selection.toString() === words && selection.anchorNode === anchor && call.node.isConnected,
+          'Pending renewal keeps selected words and the focused tool node');
+      },
+      success:() => {
+        retained(actor, before);
+        must(selection.toString() === words && selection.anchorNode === anchor && call.node.isConnected,
+          'Successful renewal never replaces the selected prose or held tool node');
+        must(actor.api.state.accepted?.callRef === accepted.callRef,
+          'The same conversation keeps its exact accepted tool call');
+      }});
+  });
+
+  await run('U28 P5 old host writer opens by issued binding outside both lists', async (world, actor) => {
+    await actor.api.browse(clone(world.peer.descriptor), null, null, {readOnly:true});
+    const oldRow = [...actor.api.state.rows.values()].find(row => row.seq === 511);
+    const turn = actor.api.turnAt(oldRow.node);
+    must(turn?.session?.descriptor, 'The actual page issued the old writer turn');
+    await world.open(actor, 'host-stored');
+    await selectManager(world, actor, world.primary.datasets.get('host-stored').descriptor);
+    await actor.api.setView('history');
+    actor.api.state.inventory = actor.api.state.inventory.filter(row => row.executionId !== world.peer.descriptor.executionId);
+    world.primary.datasets.delete('u28-peer');
+    pause(actor);
+    const target = clone(capture(actor).editor), at = world.requests.length;
+    must(await actor.w.opcShowTurn(turn), 'The issued old-writer turn lands through the actual facade');
+    must(actor.api.state.session.executionId === world.peer.descriptor.executionId, 'The exact old writer is shown');
+    must(JSON.stringify(capture(actor).editor) === JSON.stringify(target), 'Read-only writer open keeps Send untouched');
+    must(!world.requests.slice(at).some(inventory), 'No list/filter read reacquires that writer identity');
+    must(actor.d.querySelectorAll('#history-events .reveal-flash').length === 1, 'One exact writer row flashes');
+  }, {rows:531});
+
+  await run('U28 P5 Find the writer lands through opcShowTurn read-only', async (world, actor) => {
+    // The retained desktop-view suite exercises Find the writer itself. This
+    // route consumes its committed producer turn, unchanged, on the real page.
+    const turn = (await (await fetch('fixtures/view-writer-turns.json')).json()).desktop;
+    await actor.api.browse(clone(world.peer.descriptor), null, null, {readOnly:true});
+    const before = capture(actor);
+    must(await actor.w.opcShowTurn(turn), 'The actual facade accepts the Find-the-writer producer turn');
+    must(actor.api.state.session.executionId === turn.session.descriptor.executionId,
+      'Find the writer opens exactly its recorded writer');
+    must(JSON.stringify(capture(actor).editor) === JSON.stringify(before.editor),
+      'The second producer never chooses a Send target');
+    const flashed = [...actor.api.state.rows.values()].filter(row => row.node.classList.contains('reveal-flash'));
+    must(flashed.length === 1 && flashed[0].seq === 139, 'Only the writing turn flashes');
+  }, {rows:531, prepare:samples => {
+    const data = samples[0], event = data.events[139];
+    data.descriptor.sessionRef = 'J'.repeat(32);
+    data.descriptor.scopeRef = 'M'.repeat(32);
+    data.descriptor.scopes = [{label:'main', scopeRef:'M'.repeat(32)}];
+    Object.assign(event, {uuid:'uuid-139', kind:'assistant', text:'The recorded writer produced this node.'});
+    event.star = {key:'item:' + data.sessionKey + '@uuid-139', ref:event.star?.ref || 'fixture-writer-ref'};
+  }});
+
+  await run('U28 P5 Programs reselect keeps nodes place focus and makes no read', async (world, actor) => {
+    await world.open(actor, 'host-stored');
+    actor.api.setFollow(false, {byScroll:true});
+    actor.d.getElementById('history-viewport').scrollTop = 600;
+    const button = U28.managerButton(actor, actor.api.state.session);
+    button.focus();
+    const before = capture(actor), focus = actor.d.activeElement, at = world.requests.length;
+    await U28.press(button);
+    await frames(actor.w);
+    retained(actor, before, {pending:true, reading:true});
+    must(actor.d.activeElement === focus, 'The already focused row control keeps focus, not the conversation');
+    must(!reads(world, at).length && !world.requests.slice(at).some(request =>
+      request.path === '/api/conversation/binding'), 'Reselect makes no conversation acquisition read');
+  }, {rows:531});
+
+  await run('U28 P5 stale epoch while Following renews without blanking or held requests', async (world, actor) => {
+    await world.open(actor, 'host-stored', {full:true});
+    const before = capture(actor), at = world.requests.length;
+    const data = world.renew('host-stored');
+    world.primary.plan({id:'u28-stale-page', tab:actor.id, lane:'read', path:'/api/claude/events',
+      status:409, reply:{schemaVersion:1, backend:'claude', status:'stale-epoch',
+        error:'The inert pane binding was renewed'}});
+    await actor.api.page(actor.api.state.delta, 'delta');
+    await world.settled(actor);
+    retained(actor, before);
+    must(actor.api.conversationSnapshot().epoch === data.epoch, 'Automatic renewal adopts the current epoch');
+    must(actor.api.state.follow, 'Automatic renewal keeps Following');
+    must(reads(world, at).every(request => !('wait' in request.query) && !('since' in request.query)),
+      'The existing 600 ms reader does not issue held wait/since requests');
+  });
+
+  await run('U28 P5 hidden conversation document and frame retain their loaded state', async (world, actor, entry) => {
+    await world.open(actor, 'host-stored', {full:true});
+    actor.api.setFollow(false, {byScroll:true});
+    actor.d.getElementById('history-viewport').scrollTop = 500;
+    const key = world.primary.datasets.get('host-stored').events[11].star.key;
+    await actor.dispatch({type:'noteOpen', key, text:'Exact unsaved U28 note words.'});
+    const note = actor.editor.d.querySelector('.opc-note-text');
+    must(note, 'The actual unsaved note editor is open');
+    const before = capture(actor), input = note.value;
+    entry.subcases = [];
+    for (const state of ['conversation pane', 'document', 'frame']) {
+      const at = world.requests.length;
+      if (state === 'conversation pane') pane(actor, 'conversation').click();
+      if (state === 'document') Object.defineProperty(actor.d, 'hidden', {configurable:true, value:true});
+      if (state === 'frame') actor.editor.d.getElementById('claude-sessions-frame').hidden = true;
+      actor.api.state.nextPoll = 0;
+      await actor.api.poll();
+      const count = reads(world, at).length;
+      if (state !== 'conversation pane') must(count === 0, 'The existing hidden ' + state + ' gate reads nothing');
+      if (state === 'conversation pane') pane(actor, 'conversation').click();
+      if (state === 'document') Object.defineProperty(actor.d, 'hidden', {configurable:true, value:false});
+      if (state === 'frame') actor.editor.d.getElementById('claude-sessions-frame').hidden = false;
+      await frames(actor.w);
+      retained(actor, before, {pending:true});
+      must(actor.editor.d.querySelector('.opc-note-text') === note && note.value === input,
+        'Hiding and returning keeps the same unsaved note edit');
+      entry.subcases.push({state, conversationReads:count});
+      pause(actor);
+    }
+  });
+
+  await run('U28 P5 uuid Show rejects a same-sequence neighbour and positional Show checks epoch', async (world, actor) => {
+    await world.open(actor, 'host-stored', {full:true});
+    const run = actor.api.conversationSnapshot(), row = world.primary.datasets.get('host-stored').events[111];
+    const wrong = U28.showTurn(actor, row.seq, {uuid:'u28-absent-own-uuid'});
+    must(await actor.w.opcShowTurn(wrong) === false, 'An absent UUID does not land on its sequence neighbour');
+    must(![...actor.api.state.rows.values()].some(value => value.node.classList.contains('reveal-flash')),
+      'A wrong UUID flashes no neighbour');
+    const stale = U28.showTurn(actor, row.seq, {uuid:null, epoch:'u28-wrong-epoch'});
+    must(await actor.w.opcShowTurn(stale) === false, 'A positional Show cannot cross epochs');
+    const current = U28.showTurn(actor, row.seq, {uuid:null, epoch:run.epoch});
+    must(await actor.w.opcShowTurn(current), 'The same positional Show lands in its current epoch');
+    const landed = [...actor.api.state.rows.values()].find(value => value.seq === row.seq);
+    must(landed?.node.classList.contains('reveal-flash'),
+      'The epoch-qualified row, and not an arbitrary neighbour, flashes');
+  }, {rows:531});
+
+  await run('U28 P5 Show flashes only the addressed live or History projection', async (world, actor) => {
+    const turns = {};
+    for (const source of ['host-stored', 'history']) {
+      await world.open(actor, source);
+      const row = [...actor.api.state.rows.values()].find(value => value.seq === 511);
+      turns[source] = actor.api.turnAt(row.node);
+    }
+    for (const source of ['host-stored', 'history']) {
+      must(await actor.w.opcShowTurn(turns[source]), 'The addressed source copy opens');
+      const expected = source === 'history' ? 'history' : 'host';
+      must(actor.api.conversationSnapshot().binding.projection === expected, 'The addressed projection owns the landing');
+      const flashed = [...actor.api.state.rows.values()].filter(row => row.node.classList.contains('reveal-flash'));
+      must(flashed.length === 1 && flashed[0].seq === 511, 'Only the addressed copy has one mounted flash');
+    }
+  }, {rows:531, prepare:samples => {
+    const live = samples[0], history = samples[3];
+    history.sessionKey = live.sessionKey;
+    history.descriptor.uuid = live.descriptor.uuid;
+    history.descriptor.key = history.descriptor.archived.key = live.sessionKey;
+    for (let i = 0; i < history.events.length; i++) {
+      history.events[i].uuid = live.events[i].uuid;
+      if (history.events[i].star) history.events[i].star.key = live.events[i].star.key;
+      for (let j = 0; j < history.events[i].calls.length; j++)
+        if (history.events[i].calls[j].star) history.events[i].calls[j].star.key = live.events[i].calls[j].star.key;
+    }
+  }});
+
+  await run('U28 P5 exact opens work while inventories fail', async (world, actor) => {
+    await world.open(actor, 'host-stored');
+    await selectManager(world, actor, world.primary.datasets.get('host-stored').descriptor);
+    const target = clone(capture(actor).editor);
+    for (let i = 0; i < 8; i++) world.primary.plan({match:inventory, status:503,
+      reply:{schemaVersion:1, backend:'claude', status:'unavailable', sessions:[],
+        error:'The inert inventory is unavailable'}});
+    const sample = world.primary.datasets.get('host-stored'), saved = clone(sample.descriptor);
+    await actor.api.browse(clone(world.peer.descriptor), null, null, {readOnly:true});
+    await actor.api.browse(saved, null, null, {readOnly:true});
+    const key = sample.events[11].star.key;
+    must(await actor.api.showStar(key, world.primary.library.entries[key]), 'Resident exact ★ Show works');
+    const row = [...actor.api.state.rows.values()].find(value => value.seq === 11);
+    must(await actor.w.opcShowTurn(actor.api.turnAt(row.node)), 'The exact View turn works');
+    await actor.api.reconnect();
+    await world.settled(actor);
+    must(actor.api.conversationKey() === sample.sessionKey, 'Reconnect keeps the exact shown identity');
+    must(capture(actor).editor.claudeTarget?.executionId === target.claudeTarget?.executionId,
+      'Failed inventory discovery never selects another Send destination');
+  }, {rows:531});
+
+  await run('U28 P5 two desktop tabs keep each other\'s conversation and target through a Reconnect and a choice',
+    async (world, left) => {
+      const right = await world.mount('u28-second-editor');
+      await world.open(left, 'host-stored');
+      await world.open(right, 'host-stored');
+      await selectManager(world, left, world.primary.datasets.get('host-stored').descriptor);
+      await selectManager(world, right, world.primary.datasets.get('host-stored').descriptor);
+      const beforeRight = capture(right);
+      await left.api.reconnect();
+      await world.settled(left);
+      await left.u28.loader.until(() => !left.api.state.targetAction &&
+        left.editor.w.eval('state.claudeTarget?.executionId') === world.primary.datasets.get('host-stored').descriptor.executionId,
+      'the first editor own Reconnect target settles before the next independent choice', 4000);
+      retained(right, beforeRight, {pending:true});
+      must(JSON.stringify(capture(right).editor) === JSON.stringify(beforeRight.editor),
+        'One editor Reconnect changes no authority in the other');
+      const beforeLeft = capture(left);
+      await U28.chooseFamily(right, world.peer.descriptor);
+      await right.u28.loader.until(() => right.editor.w.eval('state.claudeTarget?.executionId') ===
+        world.peer.descriptor.executionId, 'the second editor chooses its own B');
+      retained(left, beforeLeft, {pending:true});
+      must(JSON.stringify(capture(left).editor) === JSON.stringify(beforeLeft.editor),
+        'The second editor family choice cannot retarget the first');
+    }, {rows:531});
+
+  await run('U28 P5 a reloaded sessions frame admits no continuation from before the reload', async (world, original) => {
+    await world.open(original, 'host-stored');
+    world.primary.plan({id:'u28-old-frame', tab:original.id, path:'/api/conversation/binding',
+      hold:true, ignoreAbort:true});
+    const late = original.api.reconnect();
+    Promise.resolve(late).catch(() => {}); // A navigated-away realm need not settle its old promise.
+    try {
+      await original.u28.loader.until(() => U28.held(world, 'u28-old-frame'), 'the old frame request is held');
+      const current = await world.reloadFrame(original);
+      await current.api.browse(clone(world.peer.descriptor), null, null, {readOnly:true});
+      await world.settled(current);
+      const before = capture(current), target = clone(before.editor);
+      world.primary.release('u28-old-frame');
+      must(world.primary.requests.find(request => request.rule === 'u28-old-frame')?.status === 200,
+        'The pre-reload endpoint reply was actually delivered');
+      await world.settled(current);
+      await frames(current.w, 3);
+      retained(current, before, {pending:true});
+      must(JSON.stringify(capture(current).editor) === JSON.stringify(target),
+        'The old frame cannot publish target authority into the reloaded frame');
+    } finally {
+      if (U28.held(world, 'u28-old-frame')) world.primary.release('u28-old-frame');
+    }
+  }, {rows:531});
+
+  await run('U28 P5 a conversation pane hidden at load shows its conversation without a second open', async (world, actor) => {
+    must(actor.d.documentElement.classList.contains('hide-conversation'), 'The remembered hidden pane starts hidden');
+    await world.open(actor, 'host-stored');
+    const before = capture(actor), at = world.requests.length;
+    pane(actor, 'conversation').click();
+    await frames(actor.w);
+    retained(actor, before);
+    must(!actor.d.documentElement.classList.contains('hide-conversation'), 'The real header shows the existing pane');
+    must(!reads(world, at).length, 'Showing the resident hidden pane performs no second conversation open/read');
+  }, {rows:531, mount:{hidden:true}});
+
+  await run('U28 P5 a held inventory and target validation never delay the first rows', async (world, actor) => {
+    const row = clone(world.primary.datasets.get('host-stored').descriptor);
+    actor.api.state.sections.collapsed.clear(); // Fixture UI input: open the already loaded Manager section.
+    actor.api.inventory(true);
+    const control = U28.managerButton(actor, row);
+    must(control?.isConnected, 'The listed Manager control is visible before either held read');
+    world.primary.plan({id:'u28-inventory', tab:actor.id, path:'/api/claude/sessions',
+      match:request => request.query.role !== 'Manager', hold:true, ignoreAbort:true});
+    world.primary.plan({id:'u28-validation', path:'/api/claude/target', hold:true, ignoreAbort:true});
+    const listing = actor.api.list();
+    try {
+      await actor.u28.loader.until(() => U28.held(world, 'u28-inventory'), 'the independent inventory is held');
+      // The held list can trigger a separate cached family repaint before the
+      // press. Re-read the actual control and execute its click task now, rather
+      // than keeping a detached test reference through that repaint.
+      const currentControl = U28.managerButton(actor, row);
+      must(currentControl?.isConnected, 'The listed Manager control remains available during the read');
+      currentControl.click();
+      await actor.u28.loader.until(() => U28.held(world, 'u28-validation'), 'the actual target validation is held');
+      await actor.u28.loader.until(() => actor.api.state.rows.size > 0, 'first selected rows while both reads remain held');
+      must(U28.held(world, 'u28-inventory') && U28.held(world, 'u28-validation'),
+        'Rows are readable before either independent lane answers');
+      must(actor.api.state.session.executionId === row.executionId, 'The first rows belong to the selected Manager');
+    } finally {
+      for (const id of ['u28-inventory', 'u28-validation']) if (U28.held(world, id)) world.primary.release(id);
+      await listing;
+    }
+  }, {rows:531});
+
+  await run('U28 P5 a background Refine and Send keeps its destination through Reconnect and a choice',
+    async (world, actor) => {
+      await world.open(actor, 'host-stored');
+      await selectManager(world, actor, world.primary.datasets.get('host-stored').descriptor);
+      const target = world.primary.datasets.get('host-stored').descriptor;
+      await actor.dispatch({type:'draft', text:'Exact U28 words for Manager A while another conversation is shown.'});
+      world.primary.plan({id:'u28-background-refine', path:'/__fixture__/refine', hold:true, ignoreAbort:true});
+      actor.editor.d.getElementById('ras-refine').click();
+      try {
+        await actor.u28.loader.until(() => U28.held(world, 'u28-background-refine'), 'the real Refine provider actor is held', 4000);
+        await actor.api.reconnect();
+        await world.settled(actor);
+        await U28.chooseFamily(actor, world.peer.descriptor);
+        await actor.u28.loader.until(() => actor.editor.w.eval('state.claudeTarget?.executionId') ===
+          world.peer.descriptor.executionId, 'the visible Manager choice reaches B');
+        world.primary.release('u28-background-refine');
+        await actor.u28.loader.until(() => world.primary.mutations.some(mutation => mutation.kind === 'inert-send'),
+          'the captured background chain sends', 4000);
+        const posts = world.primary.requests.filter(request => request.path === '/api/claude/send' && request.method === 'POST');
+        must(posts.length === 1 && posts[0].body.executionId === target.executionId,
+          'The captured chain sends once only to A, not the newer visible B');
+        must(world.peerWire.requests.every(request => request.path !== '/api/claude/send'),
+          'The later family choice receives no background Send');
+      } finally {
+        if (U28.held(world, 'u28-background-refine')) world.primary.release('u28-background-refine');
+      }
+    }, {rows:531, mount:{storage:H.makeStorage({refine_provider:'openrouter',
+      refine_openrouter_api_key:'inert', refine_openrouter_model:'anthropic/claude-opus-5.5'})}});
+
+  U28.report(checks, {observations});
+})().catch(error => U28.report([{name:'U28 P3 actual page fixture setup', passed:false,
+  error:String(error.stack || error)}]));
+</script>

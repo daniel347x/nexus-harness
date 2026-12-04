@@ -175,6 +175,254 @@ class Ignition(unittest.TestCase):
             self.assertNotIn("INIT", s)
 
 
+@pytest.mark.parametrize("brief", [None, "[ap:BRIEF1]"])
+@pytest.mark.parametrize("maps", [[], ["[ap:K8FSEV]", "[ap:MAP002]"]])
+def test_full_root_note_is_the_ready_job_seed_and_only_the_policy_stub(brief, maps):
+    text = note(full=True, brief=brief, map_handles=maps, row="IMPL.primary", skyview="[ap:SKY001]",
+                launcher={"conversation": "ses_fork", "kind": "session", "fork": True, "stamp": "335"})
+    interface, rows = oc_common.registry_from_note(text)
+    seed = interface["seed"]
+    assert text.splitlines()[0] == (
+        "Job-seeded program: its Conductor writes this program's StageConfiguration from the job [ap:JOB001] "
+        "(🌱 Seed module [ap:E4T3JZ], *At a seed acceptance*); INIT [ap:QE4RXD] governs.")
+    assert seed == {
+        "state": "ready", "kind": "job", "skyview": {"handle": "[ap:SKY001]", "revision": 1},
+        **({"brief": {"handle": brief, "revision": 1}} if brief else {}),
+        "stage_configuration": {"handle": "[ap:ROOT01]", "revision": 1},
+        "launcher": {"session": "ses_fork", "kind": "fork"},
+        "authorization": {"by": "Dan", "record": AUTH, "first_step": "write this program's StageConfiguration from "
+                          "its job (Seed module, At a seed acceptance), then its first authorized step"},
+        "acceptance_record": None}
+    assert interface["seeded_by"] == "a4601724-2b0f-4806-b976-e36e3580b081"
+    assert interface["seal"] is None and interface["sessions_archive"] is None
+    assert interface["sessions_archive_version"] == 0
+    assert rows == [{"number": 1, "opencode_session_id": None, "entry_action": "seeded", "human_present": False,
+                     "authority": AUTH, "state": "registered", "report": None, "briefs": [brief] if brief else []}]
+    assert oc_common.extract_yaml_block(text, "policy") == {"policy": {
+        "program": "[ap:ROOT01]", "profile": "minimal", "fixtures": "root-note", "job": "[ap:JOB001]",
+        "map": maps[0] if maps else None, "maps": maps, "row": "IMPL.primary", "demand": {"shape": "full"},
+        "authority": AUTH, "accepted": None}}
+    assert oc_common.quick_policy(text) is None
+    assert text.count("```yaml") == 2 and "quick_state:" not in text and "continuations:" not in text
+    oc_launch._sessions_block(text)
+
+
+@pytest.mark.parametrize("who,kind", [
+    ({}, "unknown"), ({"conversation": None, "kind": "manager"}, "unknown"),
+    ({"conversation": "cc-caller", "kind": "session", "fork": True}, "fork"),
+    *[({"conversation": "ses_caller", "kind": k}, k) for k in ("manager", "conductor", "session")],
+    *[({"conversation": "ses_caller", "kind": k}, "worker") for k in ("worker", "lead seat", "helper")],
+    ({"conversation": "ses_caller", "kind": "inbox"}, "session"),
+])
+def test_full_seed_records_only_the_callers_session_and_mapped_kind(who, kind):
+    seed = oc_common.registry_from_note(note(full=True, launcher=who))[0]["seed"]
+    assert seed["launcher"] == {"session": who.get("conversation"), "kind": kind}
+    assert "skyview" not in seed and "brief" not in seed
+
+
+@pytest.fixture
+def full_launch(tmp_path, monkeypatch):
+    """Use real root/card/job/Brief ordering and root composition; fake only I/O and admission boundaries."""
+    from types import SimpleNamespace
+    import oc_allocator_queue
+    import oc_managers
+    import oc_seat_posture
+    events, captures, notes, commands, runtime_calls = [], [], [], [], []
+    job = tmp_path / "job.md"
+    job.write_text("\n## Task\nKeep this job verbatim. $58 `words`\n\n", encoding="utf-8")
+    brief = tmp_path / "brief.md"
+    brief.write_text('\n## Dan\'s words\n"Show me the shape first." $58 `words`\n\n', encoding="utf-8")
+    who = {"conversation": "ses_fork", "kind": "session", "fork": True}
+
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+
+    async def check(a, text):
+        assert text == (job.read_text() if a.job != "-" else "job from stdin")
+        return {"parent": {"uuid": "parent-uuid"}, "maps": ["[ap:K8FSEV]"], "skyview": "[ap:SKY001]"}
+
+    async def call(wf, family, verb, params):
+        if verb == "dock.create":
+            events.append("root")
+            assert params == {"name": "PROGRAM · full test", "parent_handle": "[ap:DOCK01]", "local": True,
+                              "extra_tags": oc_quick.ROOT_TAGS}
+            return {"detail": {"root_node_ids": ["root-uuid"]}}
+        if verb == "point.assign_id":
+            events.append("ap")
+            return {"ap_id": "[ap:ROOT01]"}
+        if verb == "point.capture":
+            captures.append(params)
+            which = "job" if len(captures) == 1 else "brief"
+            events.append(which)
+            return {"ap_id": "[ap:JOB001]" if which == "job" else "[ap:BRIEF1]"}
+        assert (family, verb) == ("node", "edit")
+        assert params["node_handle"] == "[ap:ROOT01]"
+        events.append("root note")
+        notes.append(params["note"])
+        return {"success": True}
+
+    async def card(wf, root, **kwargs):
+        assert kwargs["kind"] == "full" and kwargs["purpose"] == "Why Dan wants it."
+        events.append("card")
+
+    async def queue(*args, **kwargs):
+        events.append("queue")
+
+    def caller():
+        events.append("caller")
+        return who
+
+    def runtimes(*args, **kwargs):
+        runtime_calls.append((args, kwargs))
+
+    def conductor(cmd, **kwargs):
+        events.append("conductor")
+        commands.append(cmd)
+        return result
+
+    result = SimpleNamespace(returncode=0, stdout="sid: ses_conductor\n", stderr="")
+    monkeypatch.setattr(oc_quick, "Workflowy", WF)
+    monkeypatch.setattr(oc_quick, "wf_call", call)
+    monkeypatch.setattr(oc_quick, "write_birth", card)
+    monkeypatch.setattr(oc_quick, "star_new_program",
+                        lambda *a, **k: None if k.get("dry_run") else events.append("star"))
+    monkeypatch.setattr(oc_quick, "check", check)
+    monkeypatch.setattr(oc_quick, "check_runtimes", runtimes)
+    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "335"})
+    monkeypatch.setattr(oc_managers, "caller_identity", caller)
+    monkeypatch.setattr(oc_allocator_queue, "event", queue)
+    monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
+    monkeypatch.setattr(oc_quick.subprocess, "run", conductor)
+    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: pytest.fail("a full launch starts no worker"))
+    monkeypatch.setattr(oc_seat, "start_quick_fork", lambda **kw: pytest.fail("a full launch starts no fork worker"))
+    argv = ["oc_quick.py", "--full", "--parent", "[ap:DOCK01]", "--title", "full test", "--job", str(job),
+            "--authority", AUTH, "--purpose", "Why Dan wants it.", "--row", "IMPL.primary"]
+
+    def run(*flags):
+        monkeypatch.setattr(sys, "argv", argv + list(flags))
+        return oc_quick.main()
+
+    return SimpleNamespace(run=run, argv=argv, events=events, captures=captures, notes=notes, commands=commands,
+                           runtimes=runtime_calls, job=job, brief=brief, who=who, result=result)
+
+
+@pytest.mark.parametrize("with_brief", [False, True])
+def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(full_launch, capsys, with_brief):
+    f = full_launch
+    assert f.run(*(["--brief-file", str(f.brief)] if with_brief else []),
+                 "--queue-note", "Dan wants it soon.") == 0
+    assert f.events == ["caller", "root", "ap", "star", "card", "job"] + (
+        ["brief"] if with_brief else []) + ["queue", "root note", "conductor"]
+    assert f.captures[0] == {"parent_handle": "root-uuid", "name": "📋 Job · full test", "content": f.job.read_text(),
+                             "ap_id": "auto", "tags": ["prog-spec--expand"]}
+    if with_brief:
+        assert f.captures[1] == {"parent_handle": "root-uuid",
+            "name": "📨 Brief · full test · shape · for -001 · rev 1", "content": f.brief.read_text(),
+            "ap_id": "auto", "tags": ["prog-brief--expand"]}
+    cmd = f.commands[0]
+    assert cmd[cmd.index("--name") + 1] == "full test" and "--quick" not in cmd and "--seeded" in cmd
+    assert ("--brief" in cmd) == with_brief
+    if with_brief:
+        assert cmd[cmd.index("--brief") + 1] == "[ap:BRIEF1]"
+    seed, rows = oc_common.registry_from_note(f.notes[0])
+    assert seed["seed"]["launcher"] == {"session": "ses_fork", "kind": "fork"}
+    assert rows[0]["briefs"] == (["[ap:BRIEF1]"] if with_brief else [])
+    assert f.runtimes[0][0] == (None, oc_quick.DEFAULT_MODEL, oc_quick.DEFAULT_VARIANT)
+    out = capsys.readouterr().out
+    assert "FULL PROGRAM LAUNCHED · full test" in out
+    assert "Board row: the Manager adds it (a full program)" in out
+    assert out.rstrip().splitlines()[-2].startswith("🛎️")
+
+
+def test_full_dry_run_prints_job_brief_card_stub_and_existing_ignition_without_writes(full_launch, capsys):
+    f = full_launch
+    assert f.run("--brief-file", str(f.brief), "--dry-run") == 0
+    assert f.events == ["caller"] and not f.commands
+    out = capsys.readouterr().out
+    for text in ("📇 Card · full test", "📋 Job · full test", f.job.read_text(), f.brief.read_text(),
+                 "📨 Brief · full test · shape · for -001 · rev 1", "    kind: job", "  profile: minimal",
+                 "no worker starts at launch", "DRY RUN — nothing written"):
+        assert text in out
+    assert oc_launch.compose_ignition("[ap:‹ROOT›]", False, 1, False, ["[ap:‹BRIEF›]"],
+                                      oc_quick.DEFAULT_MODEL, oc_quick.DEFAULT_VARIANT) in out
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--route", "fresh"), ("--fork-from", "ses_mgr"), ("--before", "msg_1"), ("--worker", "quick-sol61-high"),
+    ("--worker-speed", "standard"), ("--worker-thinking", "high")])
+def test_full_refuses_worker_and_route_flags_before_any_write(full_launch, flag, value, capsys):
+    with pytest.raises(SystemExit) as e:
+        full_launch.run(flag, value)
+    assert e.value.code == 2 and flag in capsys.readouterr().err
+    assert full_launch.events == [] and full_launch.runtimes == []
+
+
+def test_brief_file_without_full_is_flag_misuse(full_launch, capsys):
+    full_launch.argv.remove("--full")
+    with pytest.raises(SystemExit) as e:
+        full_launch.run("--route", "fresh", "--brief-file", str(full_launch.brief))
+    assert e.value.code == 2 and "--brief-file" in capsys.readouterr().err
+    assert full_launch.events == []
+
+
+def test_quick_still_requires_route(full_launch, capsys):
+    full_launch.argv.remove("--full")
+    with pytest.raises(SystemExit) as e:
+        full_launch.run()
+    assert e.value.code == 2 and "--route" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("contents", ["", " \n\t"])
+def test_full_refuses_empty_brief_before_any_write(full_launch, contents):
+    full_launch.brief.write_text(contents)
+    with pytest.raises(SystemExit, match=r"❌ --brief-file .*empty.*nothing written"):
+        full_launch.run("--brief-file", str(full_launch.brief))
+    assert full_launch.events == [] and full_launch.runtimes == []
+
+
+def test_full_refuses_unreadable_brief_before_any_write(full_launch):
+    with pytest.raises(SystemExit, match=r"❌ --brief-file .*not found.*nothing written"):
+        full_launch.run("--brief-file", str(full_launch.brief) + ".missing")
+    assert full_launch.events == []
+
+
+def test_full_refuses_job_and_brief_sharing_stdin(full_launch, capsys):
+    full_launch.argv[full_launch.argv.index("--job") + 1] = "-"
+    with pytest.raises(SystemExit) as e:
+        full_launch.run("--brief-file", "-")
+    assert e.value.code == 2 and "--job -" in capsys.readouterr().err and full_launch.events == []
+
+
+def test_full_reads_brief_from_stdin_without_parsing_its_words(full_launch, monkeypatch):
+    words = "\nnot YAML: [ or a template $58 `exact words`\n\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(words))
+    assert full_launch.run("--brief-file", "-") == 0
+    assert full_launch.captures[1]["content"] == words
+
+
+def test_full_unconfirmed_conductor_prints_one_relaunch_with_brief_and_no_quick(full_launch, capsys):
+    full_launch.result.returncode, full_launch.result.stdout = 1, ""
+    assert full_launch.run("--brief-file", str(full_launch.brief)) == 1
+    out = capsys.readouterr().out
+    assert "FULL PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · full test" in out
+    again = oc_quick.relaunch_command("[ap:ROOT01]", oc_quick.DEFAULT_MODEL, oc_quick.DEFAULT_VARIANT,
+                                      AUTH, "full test", full=True, brief="[ap:BRIEF1]")
+    assert out.count(again) == 1 and "--quick" not in again and "--brief" in again
+
+
+def test_full_runtime_admission_never_reads_a_worker(monkeypatch):
+    monkeypatch.setattr(oc_seat, "agent_model", lambda *a: pytest.fail("no worker"))
+    monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: pytest.fail("no worker"))
+    with patch.object(oc_quick, "validate_claude_conductor") as claude, \
+         patch.object(oc_seat, "validate_quick_runtime") as native:
+        assert oc_quick.check_runtimes(None, "anthropic/claude-opus-5-5", "xhigh") is None
+        claude.assert_called_once_with("anthropic/claude-opus-5-5", "xhigh", dry_run=False)
+        native.assert_not_called()
+        oc_quick.check_runtimes(None, "openai/gpt-6.1-sol", "high")
+        native.assert_called_once_with(parse_model_ref("openai/gpt-6.1-sol#high"))
+
+
 class LaunchOrder(unittest.TestCase):
     """main's order of writes and starts: fork and fresh start the primary worker before the Conductor; scouted leaves
     it to the Conductor. Every Workflowy, session and subprocess step is stubbed."""

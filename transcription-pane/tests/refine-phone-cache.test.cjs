@@ -421,12 +421,12 @@ test('U31-P9 history choice comes from the resolver policy',async()=>{
   f.store.set('refine_history_mode','invalid');await f.refine();
   assert.equal(f.requests[1].get('historyMode'),'whole');assert.equal(f.requests[1].has('budgetBytes'),false);
 });
-test('U31-P9 context and pin retain their existing request budgets',async()=>{
+test('U31-P9 a context read has a 60 s observer budget and the pin reads none',async()=>{
   const f=phoneFixture();await f.refine();
-  assert.ok(f.timerReads.find(r=>r.kind==='context').budgets.includes(12000));
+  assert.ok(f.timerReads.find(r=>r.kind==='context').budgets.includes(60000));
   const pins=f.timerReads.filter(r=>r.kind==='pin');
   assert.equal(pins.length,2);
-  assert.ok(pins.every(r=>!r.budgets.includes(12000)),'The pin reads do not acquire a context observer timer');
+  assert.ok(pins.every(r=>!r.budgets.includes(60000)&&!r.budgets.includes(12000)),'The pin reads do not acquire a context observer timer');
 });
 test('U31-P9 non-host jobs are refused before a read',async()=>{
   const f=phoneFixture();f.target.source='native';

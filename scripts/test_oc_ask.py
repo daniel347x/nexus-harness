@@ -551,6 +551,35 @@ def test_a_question_to_a_program_root_with_no_socket_is_kept_in_its_working_note
     assert "Q&A recorded under 📁 Working notes of [ap:PROG1] → [ap:QA0001]" in out
 
 
+@pytest.mark.parametrize("kind", ["conductor", "session"])
+@pytest.mark.parametrize("home_handle", ["working-notes-uuid", "[ap:PROG1]"])
+def test_a_conductor_or_its_fork_asking_the_launcher_keeps_qa_in_its_own_program(
+        claude, capsys, monkeypatch, kind, home_handle):
+    claude.asker = {"kind": kind, "conversation": "ses_conductor", "program": "[ap:PROG1]", "socket": None,
+                    "result": None, "label": "Conductor -001 of [ap:PROG1]"}
+    claude.record = {**IDLE, "role": "worker", "socket": None, "program": None,
+                     "labels": {"kind": "fork", "fork_source": "manager"}}
+    claude.receipts["m1"] = done("Dan asked to see the shape first.")
+    homes = []
+
+    async def home(program):
+        homes.append(program)
+        return home_handle, home_handle
+
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+    monkeypatch.setattr(oc_ask, "manager_dock", lambda *a: pytest.fail("the asker's program is its Q&A home"))
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and homes == ["[ap:PROG1]"]
+    assert claude.recorded[0]["worker_socket"] == home_handle
+    assert f"Q&A recorded under {home_handle} → [ap:QA0001]" in out
+    assert not claude.pointers
+
+
+def test_a_conductor_asking_its_own_worker_still_files_under_that_workers_socket(monkeypatch):
+    who = {"kind": "conductor", "conversation": "ses_conductor", "program": "[ap:PROG1]", "socket": None}
+    assert oc_ask.qa_home(who, "[ap:WORKER]", "[ap:PROG1]") == ("[ap:WORKER]", "[ap:WORKER]")
+
+
 def test_a_manager_refusal_names_the_steer_that_asks_one(claude, capsys):
     claude.record = {**IDLE, "role": "Manager"}
     code, out = run(capsys, "cc-1", "--file", claude.question)

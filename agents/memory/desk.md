@@ -27,6 +27,9 @@ Your first message holds the batch: each item's ref, sender, program and whole t
 - Grill Me, through `oc.sh desk ask-proxy` (below).
 
 ## How to work an item (guidelines, not a pipeline)
+
+A decision is not Dan's because a program says so. When a finish or an Owed line lists decisions as his, work each as its own question: a fact, a call the Manager would make, a question his words settle, or truly his. Rule the item once for the whole: one card that says where the matter stands and names the one real decision by its nature, with each part you settled or decided in a line; or `decided` with `show_dan: true` when nothing of his remains. Tell the program which Owed words go.
+
 0. **Your permission page first**, once per run (`node.read` on the handle your first message names).
 1. **Open cards first.** `oc.sh desk cards --open --json`: close any whose answer has since come (`oc.sh desk close DR-… --by-turn REF`, or `--note-file F` for a pass-up the Manager has dealt with).
 2. **Not a decision at all?** A fact the asker could look up, or the asker's own uncertainty handed upward → `returned`: give the fact, or tell it to decide and say why. Nobody waiting on it → `parked`.
