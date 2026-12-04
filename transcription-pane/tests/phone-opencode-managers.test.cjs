@@ -294,7 +294,8 @@ function phoneRules(server,{storage=new Storage(),dom=false}={}){
     append(...nodes){this.children.push(...nodes);},appendChild(node){this.children.push(node);return node;},
     replaceChildren(...nodes){this.children=nodes;},insertBefore(node){this.children.push(node);return node;},remove(){},
     setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},
-    addEventListener(name,fn){this['on'+name]=fn;},removeEventListener(){},querySelector(){return null;},querySelectorAll(){return [];},
+     addEventListener(name,fn){this['on'+name]=fn;},removeEventListener(){},
+     querySelector(selector){return selector.startsWith('.')?this.children.find(n=>String(n.className||'').split(' ').includes(selector.slice(1)))||null:null;},querySelectorAll(){return [];},
     setSelectionRange(){},blur(){},focus(){},scrollIntoView(){},closest(){return null;},
     scrollHeight:100,clientHeight:100,offsetWidth:0,offsetLeft:0,scrollTop:0,scrollLeft:0,scrollWidth:0,
     getBoundingClientRect(){return {top:0,bottom:100,height:100};}});
@@ -661,6 +662,40 @@ test('a different body under the first native id is a visible conflict; the word
   assert.equal(after.phase,'failed');
   assert.equal(after.text,'Mine');
   assert.equal(after.sendId,record.operationId);
+});
+
+test('a selection save retries only a failed snapshot and preserves the acknowledged writing pill through reload',async()=>{
+  const server=fakePane(),f=phoneSendBox(server),key='pane_composer_v1';
+  server.addSession(SID_B,'Manager B');
+  f.api.state.managers=[SID_A,SID_B].map(id=>({...mainTarget(server,id),id,kind:'manager',manager:true}));
+  const sent=typeMain(f,'Storage failure keeps me.'),durable=f.storage.getItem(key);
+  const set=f.storage.setItem.bind(f.storage);
+  f.storage.setItem=(name,value)=>{if(name===key)throw new Error('Inert snapshot failure');return set(name,value);};
+  await f.api.send();
+  assert.equal(server.calls.send,1);
+  assert.equal(f.composer.state().pills[sent],undefined);
+  const shown=f.composer.state().shown.main;
+  assert.equal(f.el('draft').value,'');
+  assert.equal(f.storage.getItem(key),durable);
+  assert.ok(f.composer.storageError());
+  const stale=f.ctx.ComposerCore.fromSnapshot(JSON.parse(durable).snapshot);
+  assert.notEqual(stale.shown.main,shown,'without a recovery save the later reload changes the shown pill');
+  assert.equal(stale.pills[stale.shown.main].text,'Storage failure keeps me.','this is the tune sequence’s stale durable text');
+  let writes=0;
+  f.storage.setItem=(name,value)=>{if(name===key)writes++;return set(name,value);};
+  await f.api.selectManager(SID_B);
+  assert.equal(f.composer.state().shown.main,shown);
+  assert.equal(f.composer.storageError(),null);
+  assert.equal(writes,1,'the failed save is retried without another Send');
+  const recovered=f.storage.getItem(key);
+  await f.api.selectManager(SID_A);
+  assert.equal(f.storage.getItem(key),recovered,'healthy unchanged selection remains write-free');
+  const reload=phoneSendBox(server,f.storage);
+  assert.equal(reload.composer.state().shown.main,shown);
+  assert.equal(reload.el('draft').value,'');
+  assert.equal(reload.composer.state().pills[shown].phase,'writing');
+  assert.equal(reload.composer.state().pills[sent],undefined);
+  assert.equal(server.calls.send,1);
 });
 
 test('the accepted storage-failure limitation: a Send acknowledged while every write fails clears in memory, reload restores the old words without an id, and the next Send is a new message',async()=>{

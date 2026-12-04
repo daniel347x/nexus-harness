@@ -314,11 +314,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneSaveDraft,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Save changed main words through the one composer only. An exact match to the shown pill needs no type event or snapshot write on Manager selection. Changed words still reach the core; no mirror or old draft key is read or written and selection keeps its existing owner.,
+  //   comment=Save main words through the one composer only. A healthy exact match needs no type event or snapshot write on Manager selection. A failed snapshot is retried even for unchanged words so a recovered store can retain an acknowledged clear before reload. Changed words still reach the core; no mirror old key persistence gate or selection owner is added.,
   // ]
   function saveDraft(text=$('draft').value) {
     const id=mainPill();
-    if (composer.state().pills[id]?.text === text) return;
+    if (composer.state().pills[id]?.text === text && !composer.storageError()) return;
     return composer.type(id,text);
   }
   // @beacon[
