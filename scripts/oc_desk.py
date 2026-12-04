@@ -11,16 +11,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import yaml
 
@@ -28,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import config, desk_records as records, formats, manager_turns, seats, store
 from memory.gitwriter import MemoryWriter
+from oc_export_git import Repo
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
@@ -47,9 +51,15 @@ def read_json(path):
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    side = path.with_name("." + path.name + ".tmp")
-    side.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    side.replace(path)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
 
 
 def git(nexus, *args, check=True):
@@ -359,9 +369,9 @@ def ingest_level5(cfg):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Checks caller and draft computes evidence renders and commits one ruling before sending its stamped message (settled going-ahead decided and returned to the program; a to-manager pass-up at once to the current primary; to-dan into the run's cards) then saves the receipt and best-effort level-five ingest result; explicit dry run commits and sends nothing.,
+#   comment=Checks caller draft and evidence then stamps the injected information-attention signal before rendering and committing the ruling; sends through the unchanged outcome routing and saves receipt and best-effort ingest. Explicit dry run commits and sends nothing.,
 # ]
-def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None):
+def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None):
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -397,6 +407,11 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
     ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
         session=run.get("session") or "starting", to=to, label=f"{run['desk']} {voice}")
     ruling["grill"]["proxy_session"] = run.get("proxy_session")
+    priority = (attention or records.desk_attention)(draft, item, evaluation)
+    if priority is None:
+        ruling.pop("attention", None)
+    else:
+        ruling["attention"] = priority
     text = formats.render_ruling(ruling)
     message = records.compose_message(ruling)
     if args.dry_run:
@@ -469,24 +484,40 @@ def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
     return rulings
 
 
+# @beacon[
+#   id=opc-memory@desk_sync_receipts,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Merges only receipt state time and receipt into recovered HEAD inside MemoryWriter's lock preserving fate report and other sent fields; marks the run synced only after the commit returns.,
+# ]
 def sync_receipts(cfg, path, run, *, writer=None):
-    files = {}
-    for item in run["items"]:
-        if item.get("path"):
-            text = git(cfg["nexus_data"], "show", "HEAD:" + item["path"])
-            ruling = formats.parse_ruling_file(text)
-            ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
-            updated = formats.render_ruling(ruling)
-            if updated != text:
-                files[item["path"]] = updated.encode()
-    if files:
-        (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(files,
-            commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"])))
+    """Prepare receipt-only changes under the repository lock, then record the sync."""
+    message = commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"]))
+    def prepare(repo):
+        files = {}
+        for item in run["items"]:
+            if item.get("path"):
+                text = repo.show(item["path"])
+                if text is None:
+                    raise ValueError("ruling not found: " + item["path"])
+                ruling = formats.parse_ruling_file(text)
+                ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
+                updated = formats.render_ruling(ruling)
+                if updated != text:
+                    files[item["path"]] = updated.encode()
+        return files, message
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
     run["receipts_synced"] = True
     write_json(path / "run.json", run)
 
 
-def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
+# @beacon[
+#   id=opc-memory@desk_finish,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Finishes the run and sends its unchanged notice; only a newly finished configured run enrolls its reports and hands the backlog to a detached explain after the last run write without waiting for reports or changing the notice exit.,
+# ]
+def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None):
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -495,7 +526,10 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
     if unfinished:
         print("REFUSED: items still need rulings: " + ", ".join(unfinished))
         return 1
-    run.update(state="finished", finished_at=records.iso(), receipts_synced=False)
+    was_finished = run.get("state") == "finished"
+    enrolled = bool((cfg.get("desk_reports") or {}).get("dock")) and not was_finished and "explain" not in run
+    run.update(state="finished", finished_at=records.iso(), receipts_synced=False,
+               **({"explain": {"enrolled_at": records.iso()}} if enrolled else {}))
     write_json(path / "run.json", run)
     sync_receipts(cfg, path, run, writer=writer)
     mine = [r for _, r in read_rulings(cfg) if (r.get("written") or {}).get("run") == run["run"]]
@@ -513,6 +547,19 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None):
         if re.search(r"log(?:ged)? only", output, re.I):
             print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
     write_json(path / "run.json", run)
+    if enrolled:
+        try:
+            import oc_usage_wake
+            import service_env
+            (spawn or oc_usage_wake._SPAWN)(
+                ["bash", str(REPO / "scripts/oc.sh"), "desk", "explain"],
+                env=service_env.clean_env()[0], cwd=str(REPO), unit_prefix="oc-desk-explain-",
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True)
+        except Exception as error:
+            # A failed handoff leaves enrollment owed; it must never fail the notice.
+            with contextlib.suppress(OSError):
+                _explain_log(cfg, f"{run['run']} · not started · {type(error).__name__}: {_explain_error(error)}")
     emit(run, args)
     return 1 if (run.get("card_notice") or {}).get("state") == "failed" else 0
 
@@ -569,7 +616,7 @@ def cmd_settled(args, cfg):
 #   id=opc-memory@desk_history,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Read-only `desk history [--since 24h|7d|0 | --id DR-YYYYMMDD-NNN] [--json]`: a window reads every outcome and state through read_rulings with older day folders skipped; --id reads only that exact committed file using its dated path, never the whole history. Unreadable files are listed, never fatal. JSON carries schemaVersion 1, since (one for an id), id when selected, count, rulings and unreadable; the Manager App's ⚖️ Desk decisions reads it through desk_history.py.,
+#   comment=Read-only history by window or exact committed id; lists unreadable rulings and enriches only mapping report fields on copies with three-state sidecar status lead and nullable address through the same helper as explain. No report-free ruling or text output changes and no ruling is written.,
 # ]
 def cmd_history(args, cfg):
     ruling_id = getattr(args, "id", None)
@@ -583,6 +630,8 @@ def cmd_history(args, cfg):
                if cutoff is None or (written_ms(r) or 0) >= cutoff]
     rulings.sort(key=lambda r: (written_ms(r) or 0, str(r.get("id") or "")), reverse=True)
     if args.json:
+        rulings = [{**r, "report": _report_view(cfg, r["report"])} if isinstance(r.get("report"), Mapping) else r
+                   for r in rulings]
         emit({"schemaVersion": 1, "since": "one" if ruling_id is not None else args.since,
               **({"id": ruling_id} if ruling_id is not None else {}), "count": len(rulings), "rulings": rulings,
               "unreadable": unreadable}, args)
@@ -597,6 +646,367 @@ def cmd_history(args, cfg):
     lines += [f"unreadable: {e['path']}: {e['error']}" for e in unreadable]
     print("\n".join(lines) or "No Desk rulings in this window.")
     return 0
+
+
+# @beacon[
+#   id=opc-memory@report_view,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=The shared read-time report projection for history and explain: sidecar presence wins over stored errors then writing; reads lead JSON only and isolates directory sidecar and address failures without changing the ruling.,
+# ]
+def _report_view(cfg, report):
+    """Read a report's sidecar, never its HTML; one failed check stays local to this report."""
+    import oc_export
+    import phone_links_server
+    view = dict(report)
+    view.pop("lead", None)
+    folder, sidecar, landed = None, None, False
+    try:
+        stored = report.get("folder")
+        if isinstance(stored, str) and stored and (Path(cfg["nexus_data"]) / stored).is_dir():
+            folder = Path(cfg["nexus_data"]) / stored
+        elif report.get("id"):
+            folder = oc_export.artifact_dir(Path(cfg["nexus_data"]), report["id"])
+    except Exception:
+        folder = None
+    if folder is not None:
+        try:
+            sidecar = folder / "lead.json"
+            landed = sidecar.is_file()
+        except Exception:
+            landed = False
+    error = report.get("error")
+    view["state"] = "landed" if landed else "not started" if isinstance(error, str) and error else "writing"
+    if landed:
+        try:
+            data = read_json(sidecar)
+            if isinstance(data, dict) and isinstance(data.get("markdown"), str):
+                view["lead"] = data["markdown"]
+        except Exception:
+            pass
+    view["address"] = None
+    if report.get("id") is not None:
+        try:
+            view["address"] = phone_links_server.address(report["id"])
+        except Exception:
+            pass
+    return view
+
+
+def explain_door(args: list[str], brief: str, fds=()) -> tuple[int, str, str]:
+    result = subprocess.run(["bash", str(REPO / "scripts/oc.sh"), "html", "open", *args],
+                            input=brief, capture_output=True, text=True, pass_fds=fds)
+    return result.returncode, result.stdout, result.stderr
+
+
+def explain_start(argv: list[str]) -> tuple[int, str, str]:
+    result = subprocess.run(argv, capture_output=True, text=True)
+    return result.returncode, result.stdout, result.stderr
+
+
+def explain_dock_pages(dock: str) -> list[tuple[str, str]]:
+    import oc_common
+    import program_cards
+    async def read():
+        async with oc_common.WorkflowyHTTP() as wf:
+            _, children = await program_cards._terrain(wf, dock)
+        pages = []
+        for child in children:
+            title = child.get("name") or ""
+            core = oc_common.ap_core(title)
+            if core:
+                pages.append((core, title))
+        return pages
+    return asyncio.run(read())
+
+
+def explain_socket_sessions(socket: str) -> list[str]:
+    """Read both backend owners without the optional seat listing's quiet fallback."""
+    import oc_common
+    import oc_claude
+    import oc_backend
+    core = oc_common.ap_core(socket) or socket
+    rows = []
+    for session in oc_common.oc_sessions():
+        on = (session.get("metadata") or {}).get("socket") or ""
+        if on and (oc_common.ap_core(on) or on) == core:
+            rows.append(((session.get("time") or {}).get("created") or 0, session["id"]))
+    try:
+        claude = oc_claude.sessions_on_socket(socket)
+    except oc_backend.SeatError as error:
+        if error.exit_code != oc_backend.EXIT_NO_HOST or oc_backend.host_socket().exists():
+            raise
+        claude = []
+    rows.extend((int(float(row.get("created") or 0) * 1000), row["id"]) for row in claude)
+    rows.sort(key=lambda row: row[0], reverse=True)
+    return [sid for _, sid in rows]
+
+
+def explain_first_input(sid: str) -> dict:
+    import oc_seat
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        return oc_seat.finish_first_input(sid, out=lambda *_: None)
+
+
+def _explain_error(value):
+    return next((line.strip() for line in str(value).splitlines() if line.strip()), "")
+
+
+def _explain_log(cfg, line):
+    folder = Path(cfg["state_dir"]) / "desk/explain"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "explain.log").open("a", encoding="utf-8") as stream:
+        stream.write(records.iso() + " · " + line + "\n")
+
+
+def _explain_line(result):
+    report = result["report"] or {}
+    tail = result["reason"] or f"[ap:{report.get('id')}] · writer {report.get('writer')}"
+    return f"{result['id']} · {result['result']} · {tail}"
+
+
+# @beacon[
+#   id=opc-memory@ExplainCard,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=One card's recovery visit under the caller's card lock: reads back before minting finds socket sessions confirms first input and commits only report through the locked memory writer; failed manual retries preserve the old field until a new session exists.,
+# ]
+class _ExplainCard:
+    """One locked visit; external effects precede the report-only locked field merge."""
+    def __init__(self, cfg, rid, path, *, again, writer, door, start, dock_pages, socket_sessions, first_input):
+        self.cfg, self.rid, self.path, self.again = cfg, rid, path, again
+        self.writer, self.door, self.start = writer, door, start
+        self.dock_pages, self.socket_sessions, self.first_input = dock_pages, socket_sessions, first_input
+        self.last_report, self.report, self.new_writer = None, {}, False
+
+    def result(self, outcome, reason):
+        return {"id": self.rid, "result": outcome, "reason": reason, "report": deepcopy(self.last_report)}
+
+    def persist(self, outcome):
+        message = commit_message(f"L5 · {self.rid} · report {outcome}", "oc.sh desk explain", "desk explain")
+        def prepare(repo):
+            text = repo.show(self.path)
+            if text is None:
+                raise ValueError("ruling not found: " + self.rid)
+            current = formats.parse_ruling_file(text)
+            self.last_report = deepcopy(current.get("report"))
+            current["report"] = self.report
+            updated = formats.render_ruling(current)
+            return ({self.path: updated.encode()} if updated != text else {}), message
+        (self.writer or MemoryWriter(self.cfg["nexus_data"], self.cfg["state_dir"])).commit(prepare, message)
+        self.last_report = deepcopy(self.report)
+
+    def fail(self, reason):
+        if self.again and not self.new_writer:
+            return self.result("not started", "--again: " + reason)
+        self.report["error"] = reason
+        try:
+            self.persist("not started")
+        except Exception as error:
+            return self.result("not started", f"{reason}; not recorded: {type(error).__name__}: {_explain_error(error)}")
+        return self.result("not started", reason)
+
+    def confirm(self, sid, reason):
+        self.report["writer"] = sid
+        try:
+            answer = self.first_input(sid)
+            state = str(answer.get("state") or "")
+            accepted = state not in ("uncertain", "withheld") and bool(
+                answer.get("sent") or state in ("delivered", "pending", "acknowledged", "accepted"))
+            why = state or "no accepted receipt"
+        except (Exception, SystemExit) as error:
+            accepted, why = False, _explain_error(error) or type(error).__name__
+        if not accepted:
+            return self.fail(f"writer {sid}: first message not confirmed: {why}")
+        self.report["error"] = None
+        self.persist("started")
+        return self.result("started", reason)
+
+    def open(self, ruling, fd):
+        title = " ".join(str(ruling.get("title") or ruling.get("question") or "").split())
+        name = self.rid + (" · " + title if title else "")
+        if len(name) > 60:
+            name = name[:59] + "…"
+        reach = ("a card for Dan: it asks him to decide" if ruling["outcome"] == "to-dan" else
+                 "a pass-up to the Manager" if ruling["outcome"] == "to-manager" else
+                 "decided by the Desk and marked for Dan's eyes" if ruling.get("show_dan") is True else
+                 "asked for on demand")
+        brief = (f"Desk card {self.rid}\nTitle: {title}\nProgram: {(ruling.get('item') or {}).get('program') or 'none'}\n"
+                 f"How it reached Dan: {reach}\nFile in nexus-data: {self.path}\n"
+                 f"read it whole first; oc.sh desk history --id {self.rid} --json gives the same record.\n"
+                 "Write it by HTML REPORT [ap:JMH50D] section 11, A Desk card: the question, not the answer, "
+                 "for someone who sees only the interface.\n")
+        name_file = Path(self.cfg["state_dir"]) / "desk/explain" / (self.rid + ".name")
+        dock = self.cfg["desk_reports"]["dock"]
+        argv = ["--about", dock, "--under", dock, "--trigger", "desk", "--name-file", str(name_file),
+                "--brief-file", "-"]
+        if self.report["id"]:
+            argv += ["--reuse", f"[ap:{self.report['id']}]"]
+        name_file.write_text(name + "\n", encoding="utf-8")
+        self.report["opened_at"] = records.iso()
+        try:
+            code, stdout, stderr = self.door(argv, brief, fds=(fd,))
+        finally:
+            name_file.unlink(missing_ok=True)
+        ident = re.search(r"^🖼️ report \[ap:([A-Z0-9]{6})\]", stdout, re.M)
+        folder = re.search(r"^folder[ \t]+(.+)$", stdout, re.M)
+        command = re.search(r"^start[ \t]+(.+)$", stdout, re.M)
+        if code or not (ident and folder and command):
+            reason = (_explain_error(stderr) or _explain_error(stdout) or
+                      f"html open exited {code} with no output") if code else (
+                          "html open printed no readable receipt: " + (_explain_error(stdout) or "nothing"))
+            return None, reason
+        self.report["id"] = ident[1]
+        directory = Path(folder[1].strip())
+        try:
+            directory = directory.relative_to(Path(self.cfg["nexus_data"]))
+        except ValueError:
+            pass
+        self.report["folder"] = str(directory)
+        return shlex.split(command[1]), None
+
+    def visit(self, fd):
+        try:
+            text = Repo(Path(self.cfg["nexus_data"])).show(self.path)
+            if text is None:
+                raise ValueError("ruling not found: " + self.rid)
+            ruling = formats.parse_ruling_file(text)
+            self.last_report = deepcopy(ruling.get("report"))
+            old = self.last_report if isinstance(self.last_report, Mapping) else {}
+            self.report = {key: old.get(key) for key in ("id", "folder", "opened_at", "writer", "error")}
+            self.report["opened_at"] = self.report["opened_at"] or records.iso()
+            state = _report_view(self.cfg, old)["state"]
+            if not self.again and (state == "landed" or state == "writing" and old.get("writer")):
+                return self.result("already", state)
+            if not self.report["id"]:
+                try:
+                    pages = self.dock_pages(self.cfg["desk_reports"]["dock"])
+                except Exception as error:
+                    return self.fail("could not read the report Dock to look for an earlier page: " + _explain_error(error))
+                matches = [core for core, title in pages if re.search(
+                    r"HTML report · " + re.escape(self.rid) + r"(?= ·| #|$)", title)]
+                if matches:
+                    self.report["id"] = matches[0]
+                    if len(matches) > 1:
+                        _explain_log(self.cfg, f"{self.rid} · adopted [ap:{matches[0]}] · other pages: " +
+                                     ", ".join(f"[ap:{core}]" for core in matches[1:]))
+            if self.report["id"] and not self.again:
+                sid = self.report["writer"]
+                if not sid:
+                    try:
+                        sessions = self.socket_sessions(f"[ap:{self.report['id']}]")
+                    except Exception as error:
+                        return self.fail(f"could not tell whether a writer already started on [ap:{self.report['id']}]: "
+                                         + _explain_error(error))
+                    sid = sessions[0] if sessions else None
+                if sid:
+                    return self.confirm(sid, "found a writer started earlier")
+            argv, error = self.open(ruling, fd)
+            if error:
+                return self.fail(error)
+            prior = []
+            socket = f"[ap:{self.report['id']}]"
+            if self.again:
+                try:
+                    prior = self.socket_sessions(socket)
+                except Exception as error:
+                    return self.fail(f"could not tell whether a writer already started on {socket}: " + _explain_error(error))
+            argv[argv.index("--agent") + 1] = self.cfg["desk_reports"]["writer"]
+            argv.append("--no-map")
+            code, stdout, stderr = self.start(argv)
+            printed = re.search(r"^⚡ QUICK .*?\b((?:ses_|cc-)[A-Za-z0-9_-]+) ·", stdout, re.M)
+            sid = printed[1] if printed and printed[1] not in prior else None
+            if not sid:
+                try:
+                    sessions = [s for s in self.socket_sessions(socket) if s not in prior]
+                except Exception as error:
+                    return self.fail("the writer's start could not be confirmed: " + _explain_error(error))
+                sid = sessions[0] if sessions else None
+            if not sid:
+                return self.fail(_explain_error(stderr) or _explain_error(stdout) or
+                                 f"the writer start exited {code} with no session id and no output")
+            self.new_writer = True
+            return self.confirm(sid, None)
+        except Exception as error:
+            if not self.report:
+                self.report = {"id": None, "folder": None, "opened_at": records.iso(), "writer": None, "error": None}
+            return self.fail(f"{type(error).__name__}: {_explain_error(error)}")
+
+
+# @beacon[
+#   id=opc-memory@desk_explain,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Explains explicit ruling ids or the enrolled owed backlog through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under the repository lock. No cap poller or live Docket dependency.,
+# ]
+def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start=None, dock_pages=None,
+                socket_sessions=None, first_input=None) -> int:
+    ids = list(dict.fromkeys(rid.strip().upper() for rid in args.rulings))
+    if args.again and not ids:
+        raise ValueError("--again requires explicit ruling ids")
+    reason = caller_allowed(caller_details=caller_details)
+    results = []
+    refused = reason is not None
+    if not reason and not (cfg.get("desk_reports") or {}).get("dock"):
+        reason = "desk_reports.dock is not set"
+        results = [{"id": rid, "result": "not started", "reason": reason, "report": None} for rid in ids]
+    if reason:
+        _explain_log(cfg, ("REFUSED: " if refused else "not started · ") + reason)
+    else:
+        def one(rid, path):
+            lock_path = Path(cfg["state_dir"]) / "desk/explain" / (rid + ".lock")
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            card = _ExplainCard(cfg, rid, path, again=args.again, writer=writer,
+                                door=door or explain_door, start=start or explain_start,
+                                dock_pages=dock_pages or explain_dock_pages,
+                                socket_sessions=socket_sessions or explain_socket_sessions,
+                                first_input=first_input or explain_first_input)
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return card.visit(lock.fileno())  # Close, never LOCK_UN: a door child may still own this lock.
+        if ids:
+            for rid in ids:
+                if not re.fullmatch(r"DR-\d{8}-\d+", rid):
+                    row = {"id": rid, "result": "not started", "reason": "not a ruling id (DR-YYYYMMDD-NNN)", "report": None}
+                else:
+                    found = read_rulings(cfg, ruling_id=rid)
+                    row = one(rid, found[0][0]) if found else {
+                        "id": rid, "result": "not started", "reason": "no such ruling", "report": None}
+                results.append(row)
+        else:
+            for run_file in sorted((Path(cfg["state_dir"]) / "desk/runs").glob("DK-*/run.json")):
+                run = read_json(run_file)
+                enrolled = run.get("explain") or {}
+                if not enrolled.get("enrolled_at") or enrolled.get("done_at"):
+                    continue
+                rows = []
+                for item in run["items"]:
+                    if not item.get("path"):
+                        continue
+                    text = Repo(Path(cfg["nexus_data"])).show(item["path"])
+                    if text is None:
+                        rows.append({"id": item.get("ruling"), "result": "not started", "reason": "no such ruling", "report": None})
+                        continue
+                    ruling = formats.parse_ruling_file(text)
+                    selection = (cfg.get("desk_reports") or {}).get("for") or []
+                    if ruling["outcome"] in selection or "show_dan" in selection and ruling.get("show_dan") is True:
+                        rows.append(one(ruling["id"], item["path"]))
+                results.extend(rows)
+                if all(row["result"] in ("started", "already") for row in rows):
+                    current = read_json(run_file)
+                    current["explain"]["done_at"] = records.iso()
+                    write_json(run_file, current)
+    for row in results:
+        _explain_log(cfg, _explain_line(row))
+    if args.json:
+        emit({"schemaVersion": 1, "results": results, "reason": reason}, args)
+    elif refused:
+        print("REFUSED: " + reason)
+    else:
+        for row in results:
+            print(_explain_line(row))
+    return 1 if reason or any(row["result"] == "not started" for row in results) else 0
 
 
 # @beacon[
@@ -647,22 +1057,38 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
     return 0
 
 
+# @beacon[
+#   id=opc-memory@desk_fate,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Finds a committed ruling then merges only its state selected fate key and note inside MemoryWriter's locked prepare preserving receipts reports and other fate keys; emits the merged state and fate.,
+# ]
 def cmd_fate(args, cfg, *, caller_details=None, writer=None):
+    """Change only this command's fate fields in the locked current ruling."""
     if reason := caller_allowed(caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     found = next(((p, r) for p, r in read_rulings(cfg) if r["id"] == args.ruling), None)
     if found is None:
         raise ValueError("ruling not found: " + args.ruling)
-    path, ruling = found
+    path, _ = found
     state, key = {"close": ("answered", "answered_by"), "confirm": ("confirmed", "confirmed_by"),
                   "overrule": ("overruled", "overruled_by"), "wipe": ("wiped", "wiped")}[args.command]
-    ruling["state"] = state
-    ruling["fate"][key] = args.by_turn or records.iso()
-    ruling["fate"]["note"] = args.note
-    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit({path: formats.render_ruling(ruling).encode()},
-        commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command"))
-    emit({"ruling": args.ruling, "state": state, "fate": ruling["fate"]}, args)
+    message = commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command")
+    ruling = None
+    def prepare(repo):
+        nonlocal ruling
+        text = repo.show(path)
+        if text is None:
+            raise ValueError("ruling not found: " + args.ruling)
+        ruling = formats.parse_ruling_file(text)
+        ruling["state"] = state
+        ruling["fate"][key] = args.by_turn or records.iso()
+        ruling["fate"]["note"] = args.note
+        updated = formats.render_ruling(ruling)
+        return ({path: updated.encode()} if updated != text else {}), message
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
+    emit({"ruling": args.ruling, "state": ruling["state"], "fate": ruling["fate"]}, args)
     return 0
 
 
@@ -881,6 +1307,9 @@ def build_parser():
     history_source = history.add_mutually_exclusive_group()
     history_source.add_argument("--since", default="24h", help="a duration such as 1h, 24h or 7d; 0 for every ruling")
     history_source.add_argument("--id", help="read only this DR-YYYYMMDD-NNN ruling")
+    explain = commands.add_parser("explain")
+    explain.add_argument("rulings", nargs="*")
+    explain.add_argument("--again", action="store_true")
     talk = commands.add_parser("conversation", help="Dan's recent conversation with the Manager, text only")
     talk.add_argument("--program", action="append", help="only the recent Manager turns naming this program "
                                                          "(repeatable)")
@@ -923,7 +1352,7 @@ def main(argv=None):
                         sync_receipts(cfg, path.parent, run)
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
-              "conversation": cmd_conversation, "mode": cmd_mode}.get(
+              "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
     except (ValueError, KeyError, TypeError, yaml.YAMLError, FileNotFoundError) as error:

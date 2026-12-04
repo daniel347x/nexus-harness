@@ -1285,7 +1285,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
   after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
-  (logged). In doubt (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
+  (logged), or it halted again on the same open question that already rang: then it only rested (logged). In doubt
+  (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
   cause; a turn that ended on an error its backend recorded (a provider's refusal, a context overflow; a deliberate
   interrupt is only attention) is an error stop, its error named. A relay, an `oc.sh ask`, a resume or a notice that
   changed nothing is logged, never rung; a repeat never rings. Each turn end is one journal event (`socket.landed`,

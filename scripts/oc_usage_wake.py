@@ -60,15 +60,22 @@ _SYSTEMD_ONLY = {"INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGER
                  "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "WATCHDOG_PID", "WATCHDOG_USEC"}
 
 
-def spawn_detached(argv: list[str], *, env: dict | None = None, cwd: str | None = None, **popen: Any) -> Any:
+# @beacon[
+#   id=oc-usage-wake@spawn_detached,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Starts an independent detached child or transient systemd user unit with a caller-supplied unit prefix; the meter default and its existing handoff policy stay unchanged.,
+# ]
+def spawn_detached(argv: list[str], *, env: dict | None = None, cwd: str | None = None,
+                   unit_prefix: str = "oc-meter-wake-", **popen: Any) -> Any:
     """Start a worker that outlives its caller: a new session, or under a systemd unit its own transient user unit.
 
     systemd stops every leftover process of a oneshot service (the 5-minute sampler) when its main process exits,
-    so a plain detached child of the sampler would die with it."""
+    so a plain detached child of the sampler would die with it. Other callers may name their unit prefix."""
     if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
         values = os.environ if env is None else env
         command = ["systemd-run", "--user", "--collect", "--quiet",
-                   f"--unit=oc-meter-wake-{os.getpid()}-{uuid.uuid4().hex[:8]}"]
+                   f"--unit={unit_prefix}{os.getpid()}-{uuid.uuid4().hex[:8]}"]
         if cwd:
             command.append(f"--working-directory={cwd}")
         command += [f"--setenv={key}={value}" for key, value in values.items()
