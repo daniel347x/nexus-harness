@@ -4082,13 +4082,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // Ledger CV-100: a Cancel that lands while the pin read still answers stops the Refine.
     if (signal?.aborted) throw new Error('Refine cancelled');
   }
-  // One page-side context service inside the phone's Manager: the phone's own transport keeps request()'s
-  // existing default observer budget for a context read, and budget:null for the pin read — no timer added,
-  // none removed (U33's).
+  // One page-side context service inside the phone's Manager: the phone's own transport gives a context read
+  // a 60 s observer budget (a whole long Manager conversation can take longer than request()'s 12 s default, which
+  // surfaced as a raw "Fetch is aborted"), says so plainly when it runs out, and keeps budget:null for the pin read.
+  const REFINE_CONTEXT_READ_MS=60000;
   let contextServiceInstance = null;
   function contextService() {
     return contextServiceInstance || (contextServiceInstance = opcContextService.create(
-      {claude:(url,{signal,pin})=>request(url,undefined,pin ? {signal,budget:null} : {signal})}));
+      {claude:async (url,{signal,pin})=>{
+        if (pin) return request(url,undefined,{signal,budget:null});
+        try { return await request(url,undefined,{signal,budget:REFINE_CONTEXT_READ_MS}); }
+        catch (e) {
+          if (e?.name === 'AbortError' && !signal?.aborted) throw new Error('Claude context read timed out after '+REFINE_CONTEXT_READ_MS/1000+' s (a very long conversation or a busy host); text kept');
+          throw e;
+        }
+      }}));
   }
   async function refineContext(t, revision, signal, budgetBytes=null) {
     // The shared budget, in bytes: a fresh or invalid saved value is 50 KiB, so a fresh phone stays byte-identical.
