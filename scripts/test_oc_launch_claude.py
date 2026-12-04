@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 import oc_backend
+import oc_card
 import oc_binding
 import oc_claude
 import oc_common
@@ -47,7 +48,7 @@ OLD_ROW = (
 
 
 def root_note(rows: str = OLD_ROW) -> str:
-    return ("A program root.\n\n```yaml\nprogram_interface:\n  schema_version: 1\n  seeded_by: human\n  seed: null\n"
+    return ("A program root.\n\n```yaml\nprogram_interface:\n  schema_version: 1\n  seeded_by: human\n  seed: {kind: job}\n"
             "  seal: null\n  sessions:\n" + rows + "```\n")
 
 
@@ -161,7 +162,7 @@ def env(tmp_path, monkeypatch):
     ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], cards=[], pins=SessionPins(star_path))
     async def card(wf, root, **kwargs):
         ns.cards.append((root, kwargs))
-    monkeypatch.setattr(oc_launch, 'write_birth', card)
+    monkeypatch.setattr(oc_card, 'write_birth', card)
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_claude, "start", functools.partial(oc_claude.start, sleep=lambda s: None))
     monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
@@ -210,7 +211,7 @@ def live_predecessor(env, sid="ses_old1", n=1):
 def args(**kw):
     base = dict(program=PROG, seeded=False, resume=True, brief=[], authority=AUTH, model="anthropic/claude-opus-5-5",
                 self_resume=False, variant="xhigh", target=None, quick=False, human_present=False, name=None,
-                force=False, dry_run=False, purpose='What Dan wants from this program.', owed=None)
+                force=False, dry_run=False)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -753,10 +754,10 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     assert isinstance(md["manager_session"], str) and md["context_target"] is None   # every key (engine.meta.vocab)
 
 
-# ------------------------------------------------------------------------------------ birth-only program favorites
+# ------------------------------------------------------------------------------------ only launcher-created seeds
 
-def birth_backend(env, monkeypatch, backend, before_start=lambda: None):
-    """Fake either session boundary, retaining the real reservation/star/bind owners."""
+def launch_backend(env, monkeypatch, backend, before_start=lambda: None):
+    """Fake either session boundary, retaining the real reservation and binding owners."""
     if backend == 'claude':
         start = oc_claude.start
 
@@ -782,40 +783,33 @@ def birth_backend(env, monkeypatch, backend, before_start=lambda: None):
 
 
 @pytest.mark.parametrize('backend', ['claude', 'opencode'])
-@pytest.mark.parametrize('adopt', [False, True])
-def test_full_seeded_birth_stars_after_first_reservation_before_session_start(env, monkeypatch, backend, adopt):
-    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
-
-    def check_star():
-        assert env.pins.get('program:PROG01') is not None
-        assert oc_launch.BIRTH_STAR_MARKER in oc_launch.binding_line(env.wf.note, 1)
-        assert env.cards == [(PROG, {'purpose': 'What Dan wants from this program.', 'owed': None,
-                                    'by': oc_launch.launched_by() or 'Manager launch', 'kind': 'full'})]
-
-    kw = birth_backend(env, monkeypatch, backend, check_star)
-    code, out = launch(seeded=True, resume=False, **kw)
-    assert code == 0, out
-    assert out.count('★ starred [ap:PROG01] (Favorite programs)') == 1
-    assert set(env.pins.all()) == {'program:PROG01'}
-    assert ('ADOPTING reserved row -001' in out) is adopt
-
-
-@pytest.mark.parametrize('backend', ['claude', 'opencode'])
-@pytest.mark.parametrize('adopt', [False, True])
-def test_first_seeded_dry_run_would_star_but_writes_nothing(env, monkeypatch, backend, adopt):
-    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
+@pytest.mark.parametrize('dry', [False, True])
+def test_job_seed_adopts_the_brief_reservation_and_never_stars_or_cards(env, monkeypatch, backend, dry):
+    env.wf.note = oc_quick.root_note_text(
+        root=PROG, job="[ap:JOB001]", parent="parent-uuid", route=None, map_handles=[], worker=None,
+        fork_from=None, before=None, authority=AUTH, state="seeded", worker_sid=None, record=None,
+        now="2026-12-04 04:00", day="2026-12-04", row="IMPL.primary", full=True, brief="[ap:BRIEF1]",
+        launcher={"conversation": "ses_fork", "kind": "session", "fork": True})
     before = env.wf.note
-    kw = birth_backend(env, monkeypatch, backend)
-    code, out = launch(seeded=True, resume=False, dry_run=True, **kw)
-    assert code == 0 and '★ would star [ap:PROG01] (Favorite programs)' in out
-    assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
-    assert not env.cards and '📇 Card' in out and 'What Dan wants' in out
-    assert not env.pins.path.exists() and not env.pins.path.parent.exists()
+    kw = launch_backend(env, monkeypatch, backend)
+    code, out = launch(seeded=True, resume=False, brief=["[ap:BRIEF1]"], dry_run=dry, **kw)
+    assert code == 0 and "ADOPTING reserved row -001" in out
+    assert oc_launch.compose_ignition(PROG, False, 1, False, ["[ap:BRIEF1]"],
+                                     kw.get("model", "anthropic/claude-opus-5-5"),
+                                     kw.get("variant", "xhigh")) in out
+    assert not env.cards and not env.pins.path.exists() and "★" not in out and "📇 Card" not in out
+    if dry:
+        assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
+    else:
+        assert oc_binding.row_backend(rows_of(env.wf.note)[1]) == backend
+        rec = next(iter(env.host.records.values())) if backend == "claude" else env.created[0]
+        labels = rec["labels"] if backend == "claude" else rec["metadata"]
+        assert labels["quick_program"] is False
 
 
 @pytest.mark.parametrize('backend', ['claude', 'opencode'])
 @pytest.mark.parametrize('mode', ['resume', 'self-resume', 'second-seeded', 'quick', 'promoted', 'promoted-unbound', 'sealed'])
-def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend, mode):
+def test_launches_do_not_restar_manual_unstar(env, monkeypatch, backend, mode):
     if mode in ('quick', 'promoted', 'promoted-unbound'):
         quick_root(env)
     if mode in ('promoted', 'promoted-unbound'):
@@ -827,7 +821,7 @@ def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend
     env.pins.set('program:PROG01')
     env.pins.set('program:PROG01', False)  # Dan removed it: never infer birth from pin absence.
     before = env.pins.path.read_bytes()
-    kw = birth_backend(env, monkeypatch, backend)
+    kw = launch_backend(env, monkeypatch, backend)
     if mode == 'self-resume':
         live_predecessor(env)
     code, out = launch(seeded=mode not in ('resume', 'self-resume'), resume=mode == 'resume',
@@ -841,76 +835,32 @@ def test_nonbirth_launches_do_not_restar_manual_unstar(env, monkeypatch, backend
 @pytest.mark.parametrize('mode', ['resume', 'seeded-with-self-resume'])
 def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
     env.wf.note = root_note('') if mode == 'resume' else root_note()
-    kw = birth_backend(env, monkeypatch, 'opencode')
+    kw = launch_backend(env, monkeypatch, 'opencode')
     if mode != 'resume':
         live_predecessor(env)
     code, out = launch(seeded=mode != 'resume', resume=mode == 'resume', self_resume=mode != 'resume', target=0.4, **kw)
     assert code == 0 and '★' not in out and not env.pins.path.exists()
 
 
-@pytest.mark.parametrize('backend', ['claude', 'opencode'])
-@pytest.mark.parametrize('adopt', [False, True])
-def test_unwritable_store_warns_once_and_full_launch_still_succeeds(env, monkeypatch, backend, adopt):
-    import mark_files
-    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
-    kw = birth_backend(env, monkeypatch, backend)
-
-    def fail_replace(*args):
-        raise PermissionError('store is read-only')
-    monkeypatch.setattr(mark_files.os, 'replace', fail_replace)
-    code, out = launch(seeded=True, resume=False, **kw)
-    assert code == 0, out
-    assert out.count('⚠️ program [ap:PROG01] was not starred') == 1 and 'store is read-only' in out
-    assert not env.pins.path.exists() and oc_binding.row_binding(rows_of(env.wf.note)[1]) is not None
+@pytest.mark.parametrize("seed", ["null", "{}", "{kind: manual}", "{state: ready}", "legacy"])
+@pytest.mark.parametrize("dry", [False, True])
+def test_seeded_refuses_hand_seed_before_quota_or_any_write(env, monkeypatch, seed, dry):
+    env.wf.note = root_note("").replace("seed: {kind: job}", f"seed: {seed}")
+    before = env.wf.note
+    monkeypatch.setattr(oc_backend, "quota_guard", lambda *a, **k: pytest.fail("admission must precede quota writes"))
+    code, out = refused(seeded=True, resume=False, dry_run=dry)
+    assert code == (f"{PROG}: --seeded starts a program oc.sh quick created; a full program starts with "
+                    "oc.sh quick --full; nothing written")
+    assert not env.wf.edits and not env.cards and not env.host.records and not env.created
+    assert env.wf.note == before and not env.pins.path.exists()
 
 
-@pytest.mark.parametrize('adopt', [False, True])
-def test_failed_unbound_first_launch_retry_cannot_undo_manual_unstar(env, monkeypatch, adopt):
-    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
-    monkeypatch.setattr(oc_launch, 'oc_create_session', lambda **k: (503, {'error': 'failed to start'}))
-    code, out = launch(seeded=True, resume=False, model='openai/gpt-6.1-sol', variant='high')
-    assert code == 1 and '★ starred' in out
-    assert oc_binding.is_reservation(rows_of(env.wf.note)[1])
-    assert oc_launch.BIRTH_STAR_MARKER in oc_launch.binding_line(env.wf.note, 1)
-    env.pins.set('program:PROG01', False)
-    before = env.pins.path.read_bytes()
-    kw = birth_backend(env, monkeypatch, 'opencode')
-    code, out = launch(seeded=True, resume=False, **kw)
-    assert code == 0 and '★' not in out and 'was not starred' not in out
-    assert env.pins.path.read_bytes() == before and env.pins.all() == {}
-
-
-def test_failed_birth_claim_warns_but_adopted_launch_still_succeeds(env, monkeypatch):
-    env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    '))
-    call = env.wf.call
-
-    async def fail_claim(family, verb, params):
-        if oc_launch.BIRTH_STAR_MARKER in params.get('note_replace', ''):
-            return json.dumps({'success': False, 'error': 'claim failed'})
-        return await call(family, verb, params)
-
-    monkeypatch.setattr(env.wf, 'call', fail_claim)
-    code, out = launch(seeded=True, resume=False)
-    assert code == 0 and out.count('⚠️ program [ap:PROG01] was not starred') == 1
-    assert not env.pins.path.exists()
-
-
-def test_birth_pin_key_uses_canonical_core_even_for_a_lowercase_launch_handle(env):
-    env.wf.note = root_note('')
-    code, out = launch(program='[ap:prog01]', seeded=True, resume=False)
-    assert code == 0 and '★ starred [ap:PROG01]' in out
-    assert set(env.pins.all()) == {'program:PROG01'}
-
-
-@pytest.mark.parametrize('purpose,owed', [(None, None), ('', None), ('x' * 1401, None), ('ok', ['Dan: ' + 'x' * 1400])])
-def test_birth_purpose_admission_precedes_even_quota_recovery(env, monkeypatch, purpose, owed):
-    env.wf.note = root_note('')
-    with pytest.MonkeyPatch.context() as m:
-        def quota(*a, **k):
-            pytest.fail('quota side effects preceded Purpose validation')
-        m.setattr(oc_backend, 'quota_guard', quota)
-        refused(seeded=True, resume=False, purpose=purpose, owed=owed)
-    assert not env.wf.edits and not env.cards and not env.pins.path.parent.exists()
+@pytest.mark.parametrize("flag", ["--purpose", "--owed", "--purpose-file", "--owed-file"])
+def test_launch_no_longer_accepts_birth_flags(monkeypatch, capsys, flag):
+    monkeypatch.setattr("sys.argv", ["oc_launch.py", PROG, "--seeded", flag, "unused"])
+    with pytest.raises(SystemExit) as e:
+        oc_launch.main()
+    assert e.value.code == 2 and flag in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("self_resume", [True, False])
