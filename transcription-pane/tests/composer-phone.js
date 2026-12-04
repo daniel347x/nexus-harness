@@ -134,7 +134,7 @@
       let a = 0x811c9dc5, b = 0x01000193;
       for (const ch of String(text)) { a = (a ^ ch.charCodeAt(0)) >>> 0; a = (a * 16777619) >>> 0; b = (b + ch.charCodeAt(0) * 31) >>> 0; }
       let out = '';
-      for (let i = 0; i < 8; i++) out += ((a = (a * 1103515245 + 12345) >>> 0) ^ (b = (b * 2654435761) >>> 0)).toString(16).padStart(8, '0');
+      for (let i = 0; i < 8; i++) out += (((a = (a * 1103515245 + 12345) >>> 0) ^ (b = (b * 2654435761) >>> 0)) >>> 0).toString(16).padStart(8, '0');
       return out.slice(0, 64);
     }
     const makeOpenCodeManager = spec => ({
@@ -1175,7 +1175,11 @@
           String(row.query || '').includes('id=' + sid)).length;
         const before = seen();
         await tap(oc, chip);
-        await until(() => oc.el('title').textContent.includes(title), what + ' selected', 3000);
+        await until(() => oc.el('title').textContent.includes(title), () => what + ' selected · ' + JSON.stringify({
+          title: oc.el('title').textContent, pressed: oc.d.querySelector('#m-managers [aria-pressed="true"]')?.dataset.executionId,
+          rect: chip.getBoundingClientRect().toJSON(), frame: oc.frame.getBoundingClientRect().toJSON(),
+          active: oc.d.activeElement?.id, errors: oc.ctx.errors
+        }), 3000);
         // The page's own state read revalidates this Manager's witness before any Send may use it.
         await until(() => seen() > before, what + ' validated by its own state read', 4000);
         await frames(oc);
