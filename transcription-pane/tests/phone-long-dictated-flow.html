@@ -2,10 +2,13 @@
 <style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone"></iframe><pre id="results">running…</pre><pre id="progress" hidden>starting</pre>
 <script>
-/* Dan's long dictation: ~20 KB in 20 paused chunks, an idle structure pass after each chunk (as on his phone),
-   📤 (Finish and send) at the end, and the bottom Send when the finish sent nothing. Real /m modules on an inert,
-   offline transport; the storage is healthy (no quota pressure), so a failure here is the product's own flow.
-   Built from tests/phone-first-dictated-send.html: same modules, same mock transport kind, same real iframe. */
+/* Dan's long dictation: ~20 KB in 20 paused chunks, 📤 (Finish and send) at the end, and the bottom Send when the
+   finish sent nothing. Real /m modules on an inert, offline transport; the storage is healthy (no quota pressure),
+   so a failure here is the product's own flow. The one composer owns the words, the work list and the Send; this
+   fixture observes that public state. The background idle structure pass is a NAMED LATER gap in the accepted
+   machine, so its absence after a chunk is recorded as an observation, never required here; the final pass at 📤 is
+   required and asserted. Built from tests/phone-first-dictated-send.html: same modules, same mock transport kind,
+   same real iframe. */
 (async()=>{
   const phase=name=>{document.getElementById('progress').textContent=name;};
   const checks=[],check=(name,passed,detail)=>checks.push({name,passed:!!passed,detail});
@@ -126,6 +129,8 @@
     new w.MutationObserver(()=>{const last=f.statuses.at(-1);
       if(!last||last.text!==el('status').textContent)f.statuses.push({text:el('status').textContent,error:el('status').dataset.error||''});})
       .observe(el('status'),{childList:true,subtree:true,characterData:true});
+    // The one composer is the only word store: observations below read its public state, never a removed store.
+    const core=()=>w.opcComposer.get().state();
     const pills=()=>[...d.querySelectorAll('#m-chips-row .dr-pill')].map(p=>({label:p.querySelector('.dr-label')?.textContent,
       mark:p.querySelector('.dr-pick')?.dataset.mark||'',glyph:p.querySelector('.dr-mark')?.textContent||''}));
     const ui=()=>({mic:el('mic').dataset.state,micPause:el('mic-pause').hidden?'hidden':el('mic-pause').textContent,
@@ -152,8 +157,10 @@
       const refined=await until(()=>f.refineCalls>refineFrom,'chunk '+n+' Refine starts',200);
       await waitIdle('chunk '+n+' settled');
       const landed=box.value.length>=n*TARGET-40;
-      let pass=null;   // null: not awaited (the lane allows 10 idle passes; later chunks have none by design)
-      if(n<=PASS_CHUNKS){pass=await until(()=>f.structureCalls>passFrom,'chunk '+n+' idle structure pass',120);await waitIdle('chunk '+n+' pass settled');}
+      // The background idle pass is a named LATER gap in the accepted machine (a manual/final pass only).
+      // Its presence or absence is recorded, never required; a pass that did run is allowed to settle.
+      let pass=null;
+      if(n<=PASS_CHUNKS){pass=await until(()=>f.structureCalls>passFrom,'chunk '+n+' idle structure pass',40);if(pass)await waitIdle('chunk '+n+' pass settled');}
       await sleep(20);
       f.pills.push({after:n,paused,refined,landed,idlePass:pass,calls:f.calls-at,storageChars:f.storageBytes(),pills:pills(),ui:ui(),
         refineBytes:(f.refines.at(-1)?.structure?null:f.refines.at(-1)?.bytes??null)});
@@ -200,36 +207,35 @@
       boot.remove();delete f.seed;
     }
     const mainStatuses=f.statuses.slice();
-    // ---- Control: the documented downgrade, in the shape Dan reports. A second turn whose single chunk's Refine is
-    // refused: the pill must show the red ❗, 📤 must run the final structure pass and send nothing (by design), and
-    // the bottom Send must then send that draft once, without starting another structure pass.
+    // ---- Control: keep the delivered cleanup-refusal stop. The raw words stay,
+    // Finish runs its last pass without sending, and an ordinary Send remains usable.
     let control={ran:false};
     if(sendsAfter===1){
       phase('Control: a failed chunk Refine, 📤 and the bottom Send');
       const before={sends:f.sends.length,structure:f.structureCalls,calls:f.calls};f.afterBottom=false;f.phase='control';
-      const statusFrom=f.statuses.length;
       f.failChunk=f.chunks+1;
       el('mic').click();
       const started=await until(()=>el('mic').dataset.state==='recording','control recording',120);
       w.testAudio.port.onmessage({data:samples});
       el('mic').click();
       const paused=await until(()=>el('mic').dataset.state==='paused','control paused',120);
-      const failedSeen=await until(()=>pills().some(p=>p.mark==='failed')||/Refine failed/.test(el('status').textContent),'control failed mark',200);
-      const failed={pills:pills(),ui:ui(),status:el('status').textContent,error:el('status').dataset.error||''};
+      const failedSeen=await until(()=>/Refine failed|did not apply/i.test(el('structure').querySelector('.m-structure-text')?.textContent||''),'control refused clean-up named',200);
+      const failed={pills:pills(),ui:ui(),status:el('status').textContent,error:el('status').dataset.error||'',words:box.value.length,
+        outcome:core().pills[core().shown.main]?.note||''};
       f.finishing=true;f.finalPassed=false;
       el('mic-pause').click();
       const pass=await until(()=>f.structureCalls>before.structure,'control final pass',200);
       await waitIdle('control final pass settled');
       await until(()=>el('mic').dataset.state==='idle'&&!api.state.sending,'control idle after 📤',160);
-      const downgraded={sent:f.sends.length>before.sends,pass,status:el('status').textContent,statusError:el('status').dataset.error||'',
+      const downgraded={sent:f.sends.length>before.sends,pass,status:el('status').textContent,
+        note:el('structure').querySelector('.m-structure-text')?.textContent||'',
         draftChars:box.value.length,pills:pills(),ui:ui()};
-      f.afterBottom=true;const from={structure:f.structureCalls,sends:f.sends.length,calls:f.calls};
+      f.afterBottom=true;const from={structure:f.structureCalls,sends:f.sends.length};
       el('send').click();
       const sent=await until(()=>f.sends.length>from.sends,'control bottom Send',250);
       await waitIdle('control bottom Send settled');
       control={ran:true,started,paused,failedSeen,failed,downgraded,
-        bottom:{sent,newStructureCalls:f.structureCalls-from.structure,newCalls:f.calls-from.calls,draftChars:box.value.length,
-          status:el('status').textContent,pills:pills(),ui:ui()}};
+        bottom:{sent,newStructureCalls:f.structureCalls-from.structure,draftChars:box.value.length}};
       f.flow.push(['control',control]);
     }
     // ---- The checks: what a healthy long dictation must do (the comparison is in the evidence).
@@ -249,11 +255,12 @@
       !control.ran||(control.failedSeen&&control.failed.pills.some(p=>p.mark==='failed')),
       control.ran?{failedSeen:control.failedSeen,pills:control.failed.pills,status:control.failed.status}:{used:false});
     check('📤 over a failed chunk runs the final structure pass and sends nothing (the documented downgrade)',
-      !control.ran||(control.downgraded.pass&&!control.downgraded.sent&&f.statuses.some(row=>/nothing was sent/i.test(row.text))),
+      !control.ran||(control.downgraded.pass&&!control.downgraded.sent&&control.downgraded.draftChars>0&&/nothing was sent/i.test(control.downgraded.note)),
       control.ran?control.downgraded:{used:false});
     check('the bottom Send then sends that draft once and starts no structure pass',
       !control.ran||(control.bottom.sent&&control.bottom.newStructureCalls===0),
       control.ran?control.bottom:{used:false});
+    f.flow.push(['control end',{sends:f.sends.length,words:box.value.length,ui:ui()}]);
     check('no page errors or unhandled rejections',f.errors.length===0,{errors:f.errors.slice()});
     f.summary={sentAfterFinish,bottom,reload,control,draftChars,chunks:f.chunks,refineCalls:f.refineCalls,structureCalls:f.structureCalls,
       sends:f.sends,storageChars:f.storageBytes(),idlePasses:f.pills.filter(row=>row.idlePass===true).length,

@@ -2,7 +2,9 @@
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
-// The real /m page with inert transport and fake browser audio. Three scenarios, each on a fresh boot:
+// The real /m page with inert transport and fake browser audio. Four scenarios, each on a fresh boot. Pill identity,
+// words and the one Send slot are read from the composer's public state (opcComposer.get().state()), never from a removed
+// drafts store: the page's own controls, not the store, are what the scenario drives.
 // 1 the heart of the leg — A's Finish and send, ＋, B records and submits a chunk while A's last chunk still
 //   transcribes: A sends exactly A's text once (both chunks refined, one final pass), B is untouched and sends
 //   itself once afterwards;
@@ -107,25 +109,29 @@
     const say=(w,n)=>{const node=w.__dictNode;if(!node)throw Error('no worklet node');
       const data=new w.Int16Array(n);for(let i=0;i<n;i++)data[i]=((i*7919)%55)-27;
       node.port.onmessage({data});};
+    const coreState=p=>p.w.opcComposer.get().state();
+    const shownPill=p=>coreState(p).shown.main;
+    const pillText=(p,id)=>coreState(p).pills[id]?.text;
+    const barText=p=>p.el('structure').hidden?'':p.el('structure').querySelector('.m-structure-text').textContent;
     const chips=p=>[...p.d.querySelectorAll('#m-drafts .dr-pill')].map(x=>x.dataset&&x.querySelector('.dr-label')?.textContent);
     const openText='Opening words of the turn.';
 
     { // 1 · the heart of the leg
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       const box=el('draft');box.value=openText;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A recording');
       say(w,9000); await sleep(60);
-      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);
+      el('mic-pause').click(); await until(()=>fixture.chunks.length===1,'chunk 1 cut'); await sleep(60);   // ⏎: chunk 1, still recording
       say(w,9000); await sleep(60);
-      el('mic-pause').click(); await sleep(100);                    // 📤: A's Finish and send
-      await until(()=>el('mic').dataset.state==='finishing','A finishing');
-      const plus=d.querySelector('#m-drafts .dr-add');
-      check('1 · ＋ is enabled while the last chunks come in',plus&&!plus.disabled);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);  // ⏸: chunk 2
+      el('mic-pause').click(); await sleep(60);                     // 📤: A's Finish and send
       check('1 · ✕ Cancel send is showing for the waiting turn',el('send-cancel').hidden===false);
-      plus.click(); await sleep(100);                               // Dan's move: the fresh pill
-      const B=api.drafts().activeId();
-      check('1 · ＋ opened a fresh empty pill',B!==A&&box.value==='');
+      const B=shownPill(p);
+      check('1 · the frozen turn keeps its words and the box shows a fresh empty pill',
+        B!==A&&box.value===''&&!!pillText(p,A)?.startsWith(openText),{A,B,box:box.value,words:pillText(p,A)});
+      check('1 · ＋ stays available (nothing about the wait disables it)',!d.querySelector('#m-drafts .dr-add')?.disabled);
+      await until(()=>fixture.sends.length===1,'A sends once',1200);
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','B records at once');
       say(w,9000); await sleep(60);
       el('mic-pause').click(); await sleep(60);                     // B submits a chunk while A still transcribes
@@ -134,10 +140,10 @@
         JSON.stringify(fixture.sends[0].submitted));
       check('1 · one final structure pass ran for A',fixture.refine.filter(r=>r.structure).length===1);
       check('1 · B was never disturbed (still recording while A sent)',el('mic').dataset.state==='recording');
-      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 3'),'B\'s chunk lands refined in B alone');
-      check('1 · nothing of A landed in B',api.drafts().get(B).text==='Refined chunk 3 prose.',JSON.stringify(api.drafts().get(B).text));
-      await until(()=>!api.drafts().get(A),'A\'s pill clears after its receipt');
-      check('1 · A\'s pill is gone (sent and cleared)',!api.drafts().get(A));
+      await until(()=>pillText(p,B)?.includes('Refined chunk 3'),'B\'s chunk lands refined in B alone');
+      check('1 · nothing of A landed in B',pillText(p,B)==='Refined chunk 3 prose.',JSON.stringify(pillText(p,B)));
+      await until(()=>!coreState(p).pills[A],'A\'s pill clears after its receipt');
+      check('1 · A\'s pill is gone (sent and cleared)',!coreState(p).pills[A]);
       say(w,9000); await sleep(60);
       el('mic').click(); await until(()=>el('mic').dataset.state==='paused','B paused');
       el('mic-pause').click(); await sleep(60);                     // B's own Finish and send
@@ -148,35 +154,36 @@
     }
     { // 2 · ✕ cancels only the old turn, while the new one records
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       const box=el('draft');box.value=openText;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
       fixture.holdChunk=2;                                   // A's last chunk stays out, so the wait is long
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A recording');
       say(w,9000); await sleep(60);
-      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);
+      el('mic-pause').click(); await until(()=>fixture.chunks.length===1,'chunk 1 cut'); await sleep(60);   // ⏎: chunk 1, still recording
       say(w,9000); await sleep(60);
-      el('mic-pause').click(); await until(()=>el('mic').dataset.state==='finishing','A finishing');
-      d.querySelector('#m-drafts .dr-add').click(); await sleep(100);
-      const B=api.drafts().activeId();
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);  // ⏸: chunk 2
+      el('mic-pause').click(); await until(()=>el('send-cancel').hidden===false,'A has a waiting Send');
+      const B=shownPill(p);
+      check('2 · the waiting turn left a fresh empty pill in the box',B!==A&&box.value==='',{A,B});
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','B records');
       say(w,9000); await sleep(60);
       // Dan taps back on A's busy pill: its ✕ is there again, whatever its state.
       const aChip=[...d.querySelectorAll('#m-drafts .dr-pill .dr-chip')].find(c=>c.dataset.id===A);
       aChip.click(); await sleep(100);
-      check('2 · tapping back on the busy pill shows its ✕',el('send-cancel').hidden===false&&api.drafts().activeId()===A);
+      check('2 · tapping back on the busy pill shows its ✕',el('send-cancel').hidden===false&&shownPill(p)===A);
       await sleep(600);                                             // past ✕'s 500 ms guard after it appeared
       el('send-cancel').click(); await sleep(120);                  // ✕ on A while B records, its last chunk still out
       check('2 · the ✕ cancelled A\'s waiting Send',fixture.sends.length===0&&el('send-cancel').hidden===true);
       fixture.releaseChunk();                                       // A's held chunk comes back
-      await until(()=>api.drafts().get(A)?.text.includes('Refined chunk 2'),'A\'s chunks land refined after the cancel');
+      await until(()=>pillText(p,A)?.includes('Refined chunk 2'),'A\'s chunks land refined after the cancel');
       await until(()=>fixture.refine.some(r=>r.structure),'A\'s final pass still lands');
       check('2 · nothing was sent',fixture.sends.length===0);
-      check('2 · A kept its refined words and its pass',api.drafts().get(A)?.text===openText+'\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',
-        JSON.stringify(api.drafts().get(A)?.text));
+      check('2 · A kept its refined words and its pass',pillText(p,A)===openText+'\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',
+        JSON.stringify(pillText(p,A)));
       check('2 · B\'s recording was undisturbed',el('mic').dataset.state==='recording');
       el('mic').click(); await until(()=>el('mic').dataset.state==='paused','B pauses');   // its chunk goes
-      await until(()=>api.drafts().get(B)?.text.includes('Refined chunk 3'),'B\'s chunk lands in B');
-      check('2 · B\'s pill holds only B\'s words',api.drafts().get(B)?.text==='Refined chunk 3 prose.',JSON.stringify(api.drafts().get(B)?.text));
+      await until(()=>pillText(p,B)?.includes('Refined chunk 3'),'B\'s chunk lands in B');
+      check('2 · B\'s pill holds only B\'s words',pillText(p,B)==='Refined chunk 3 prose.',JSON.stringify(pillText(p,B)));
       el('mic-pause').click(); await sleep(60);
       await until(()=>fixture.sends.length===1,'B sends itself once');
       check('2 · B alone sent, once',fixture.sends[0].submitted==='Refined chunk 3 prose.',JSON.stringify(fixture.sends[0].submitted));
@@ -186,17 +193,17 @@
     { // 3 · a Send that finds another Send's POST in flight waits and then goes (the row's button itself stays frozen:
       // the look Dan likes; Finish and send and the programmatic Sends take the wait)
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       const box=el('draft');box.value='First turn, sent slowly.';box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
       fixture.deferSend=true;
       const first=api.send();                                           // A's Send: its POST is held open
       await until(()=>fixture.sends.length===1&&fixture.releaseSend,'A\'s POST in flight');
-      check('3 · the row\'s Send button is frozen while the POST is in flight (the look Dan likes)',el('send').disabled===true);
-      d.querySelector('#m-drafts .dr-add').click(); await sleep(80);
-      const B=api.drafts().activeId();
+      check('3 · the box shows a Send on its way while the POST is in flight',el('draft').dataset.sendState==='sending',el('draft').dataset.sendState);
+      const B=shownPill(p);
+      check('3 · the Send left a fresh empty pill in the box',B!==A&&box.value==='',{A,B,box:box.value});
       box.value='Second turn, waiting politely.';box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
       const second=api.send(); await sleep(200);                       // B's Send while A's POST is still open
-      check('3 · B\'s Send says it waits for the earlier Send',/Waiting for the earlier Send/.test(el('status').textContent),el('status').textContent);
+      check('3 · B\'s Send says it waits for the earlier Send',/waits: another pill is on its way/.test(barText(p)),{status:barText(p),box:el('status').textContent});
       check('3 · B has not posted meanwhile',fixture.sends.length===1);
       fixture.releaseSend();                                            // A's POST completes
       await first; await second;
@@ -205,31 +212,30 @@
       check('3 · no page errors',fixture.errors.length===0,fixture.errors.join('; '));
       steps.push({stage:'3 done',sends:fixture.sends.map(s=>s.submitted)});
     }
-    { // 4 · 🎙 never records into the busy pill (both phases), and ＋'s fresh pill records at once
+    { // 4 · 🎙 never records into the busy pill: the core opens a fresh pill and that pill records at once
       const p=await boot(),{w,d,el,api}=p;
-      const A=api.drafts().activeId();
+      const A=shownPill(p);
       const box=el('draft');box.value=openText;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);
       fixture.holdChunk=2;                                   // A's last chunk stays out: a long chunks phase
       el('mic').click(); await until(()=>el('mic').dataset.state==='recording','A recording');
       say(w,9000); await sleep(60);
-      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);
+      el('mic-pause').click(); await until(()=>fixture.chunks.length===1,'chunk 1 cut'); await sleep(60);   // ⏎: chunk 1, still recording
       say(w,9000); await sleep(60);
-      el('mic-pause').click(); await until(()=>el('mic').dataset.state==='finishing','A finishing');
-      el('mic').click(); await sleep(150);                   // 🎙 on the busy pill, no ＋ first
-      check('4 · the chunks phase: 🎙 on the busy pill refuses and says what to do',
-        el('mic').dataset.state==='finishing'&&/This turn is still sending: tap ＋ for a fresh pill/.test(el('status').textContent),el('status').textContent);
-      fixture.releaseChunk();                                // the drain ends; its Send waits on the final pass
-      await until(()=>fixture.refine.some(r=>r.structure),'A\'s final pass runs');
-      await sleep(100);
-      el('mic').click(); await sleep(150);                   // 🎙 on the same pill during the pass wait
-      check('4 · the pass wait: 🎙 on the busy pill still refuses',
-        el('mic').dataset.state!=='recording'&&/This turn is still sending/.test(el('status').textContent),el('mic').dataset.state+' | '+el('status').textContent);
-      d.querySelector('#m-drafts .dr-add').click(); await sleep(80);   // ＋: the fresh pill
-      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','the fresh pill records at once');
-      check('4 · ＋\'s fresh pill records at once while the old turn still waits',api.drafts().activeId()!==A);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','A paused'); await sleep(120);  // ⏸: chunk 2
+      el('mic-pause').click(); await until(()=>el('send-cancel').hidden===false,'A has a waiting Send');
+      el('mic').click(); await until(()=>el('mic').dataset.state==='recording','a fresh pill records');   // 🎙 on the busy pill, no ＋ first
+      const fresh=shownPill(p),aWords=pillText(p,A);
+      check('4 · the chunks phase: 🎙 on the busy pill opens a fresh pill and records at once',
+        fresh!==A&&el('mic').dataset.state==='recording'&&aWords===openText+'\n\nRefined chunk 1 prose.',{fresh,A,aWords});
+      fixture.releaseChunk();                                // the drain ends; A\'s Send waits on its final pass
       await until(()=>fixture.sends.length===1,'the old turn sent itself once');
       check('4 · the old turn sent exactly its own text once',fixture.sends[0].submitted===openText+'\n\nRefined chunk 1 prose.\n\nRefined chunk 2 prose.',
         JSON.stringify(fixture.sends[0].submitted));
+      say(w,9000); await sleep(60);
+      el('mic').click(); await until(()=>el('mic').dataset.state==='paused','the fresh pill pauses');
+      await until(()=>pillText(p,fresh)?.includes('Refined chunk 3'),'what was said after A froze lands in the fresh pill');
+      check('4 · the fresh pill holds only what was said after A froze',
+        pillText(p,fresh)==='Refined chunk 3 prose.'&&fixture.sends.length===1,{fresh,freshWords:pillText(p,fresh),sends:fixture.sends.length});
       check('4 · no page errors',fixture.errors.length===0,fixture.errors.join('; '));
     }
   }catch(e){checks.push({name:String(e.stack||e.message),passed:false});}

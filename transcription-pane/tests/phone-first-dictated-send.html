@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Phone dictation after a Manager switch · actual modules and inert transport</title>
+<!doctype html><meta charset="utf-8"><title>Phone dictation after a Manager switch · the one composer, actual modules and inert transport</title>
 <style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone"></iframe><pre id="results">running…</pre><pre id="progress" hidden>starting</pre>
 <script>
@@ -84,8 +84,10 @@
            return json(env({...row,receipt:f.receipts.get(q.get('messageUuid'))||null,controlReceipt:null}));}
          if(u.pathname==='/api/claude/send'){
            const body=JSON.parse(options.body),recipient=f.managers.find(manager=>manager.executionId===body.executionId);f.sends.push(body);
-           const saved=JSON.parse(store.get('pane_m_v1:send:'+body.messageUuid));
-           f.admissions.push({messageUuid:body.messageUuid,target:saved.target.executionId,witness:saved.witness.executionId,origin:saved.witness.origin,state:saved.state});
+           // The one store is the page's composer snapshot, which the page writes before this POST.
+           const snapshot=(()=>{try{return JSON.parse(store.get('pane_composer_v1')||'{}').snapshot||null;}catch(_){return null;}})();
+           f.admissions.push({messageUuid:body.messageUuid,target:body.executionId,
+             saved:(snapshot?.pills||[]).filter(pill=>pill.sendId===body.messageUuid).map(pill=>({id:pill.id,phase:pill.phase,text:pill.text}))});
            const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,
              original:body.original,submitted:body.submitted,durable:true,acknowledged:!f.pendingAck,status:f.pendingAck?'accepted':'acknowledged'};
            f.receipts.set(body.messageUuid,receipt);return json(env({...recipient,receipt}));
@@ -101,6 +103,8 @@
     await new Promise(resolve=>frame.onload=resolve);await until(()=>f.api,'phone boot');
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=f.api,box=el('draft');
     new w.MutationObserver(()=>f.notices.push(el('status').textContent)).observe(el('status'),{childList:true,subtree:true,characterData:true});
+    // The one composer is the only word store: pill identity and words come from its public state.
+    const core=()=>w.opcComposer.get().state(),shownPill=()=>core().shown.main,pillText=id=>core().pills[id]?.text;
     const choose=async row=>{
       await until(()=>el('managers').querySelector('[data-execution-id="'+row.executionId+'"]'),'Manager chip');
       el('managers').querySelector('[data-execution-id="'+row.executionId+'"]').click();
@@ -108,7 +112,7 @@
     };
     const dictate=async(label,row)=>{
       check(label+' starts with an empty box',box.value==='');
-      const count=f.sends.length,passes=f.refines.filter(call=>call.structure).length,id=api.drafts().activeId();
+      const count=f.sends.length,passes=f.refines.filter(call=>call.structure).length,id=shownPill();
       el('mic').click();await until(()=>el('mic').dataset.state==='recording',label+' recording');
       const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
       el('mic').click();await until(()=>el('mic').dataset.state==='paused',label+' paused');
@@ -120,7 +124,10 @@
       check(label+' sends exactly once to its selected Manager',f.sends.length===count+1&&f.sends.at(-1).executionId===row.executionId);
       check(label+' sends the structured draft',f.sends.at(-1).submitted==='## Dictated message\\nA complete dictated message for this Manager.'.replace('\\n','\n'));
       check(label+' runs one final pass',f.refines.filter(call=>call.structure).length===passes+1);
-      check(label+' journals the captured draft identity',[...api.state.journals.values()].some(operation=>operation.witness?.draftId===id));
+      // Named replacement for the retired journal-identity row: the page's one snapshot held the
+      // sending pill (its id, phase and words) before the adapter POSTed that same retained id.
+      check(label+' saved the sending pill in its one snapshot before the POST closed that pill',
+        f.admissions.at(-1).saved.length===1&&f.admissions.at(-1).saved[0].phase==='sending'&&!core().pills[id]);
     };
     await choose(older);
     f.pressing=true;el('strip-log').click();f.pressing=false;
@@ -131,56 +138,20 @@
     check('Copy starts inside its own press and reports its size visibly',
       f.copyCalls.at(-1).duringPress&&/Copied [\d.]+ KB/.test(el('strip-log-status').textContent));
     const snapshot=el('strip-log-text').value;el('strip-log-text').focus();el('strip-log-text').setSelectionRange(0,12);
-    await api.loadManagers();await api.pollReceipts();
+    await api.loadManagers();await api.poll();
     check('Polling does not replace, collapse or deselect the diagnostics snapshot',
       el('strip-log-box').open&&el('strip-log-text').value===snapshot&&el('strip-log-text').selectionStart===0&&el('strip-log-text').selectionEnd===12);
     f.denyCopy=true;el('strip-log-copy').click();await sleep(20);
     check('Clipboard refusal keeps the full selectable snapshot and explains the fallback',
       /Select.*copy/i.test(el('strip-log-status').textContent)&&el('strip-log-text').value===snapshot&&el('strip-log-box').open);
     f.denyCopy=false;el('strip-log-close').click();
-     check('Broken JSON and invalid-witness Send records are visibly set aside without holding Send',
-       el('unreadable').querySelectorAll(':scope > details').length===2&&!el('send').disabled);
-     const record=el('unreadable').querySelector('details'),rawArea=record.querySelector('.m-record-summary'),rawText=rawArea.value,
-       untouchedDraft=box.value,untouchedTarget=api.state.selected,untouchedRevision=api.state.selectionRevision;
-     record.open=true;rawArea.focus();rawArea.setSelectionRange(2,19);rawArea.scrollTop=80;
-     const innerScroll=rawArea.scrollTop,polls=f.requests.filter(row=>row.path==='/api/claude/state').length;
-     await api.pollReceipts();await api.loadManagers();await sleep(5250);
-     check('An unreadable Send record keeps the same open element, summary textarea, selection and scroll through repaint and periodic polling',
-       el('unreadable').querySelector('details')===record&&record.open&&record.querySelector('textarea')===rawArea&&
-       rawArea.selectionStart===2&&rawArea.selectionEnd===19&&rawArea.scrollTop===innerScroll&&
-       f.requests.filter(row=>row.path==='/api/claude/state').length>polls);
-     check('The investigation summary is readable and small, with a separate complete local-only raw view',
-       rawArea.rows>=12&&rawArea.clientHeight>=180&&new TextEncoder().encode(rawText).length<8192&&
-       record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&record.querySelector(':scope > details > summary').textContent.includes('local only'));
-     const copy=record.querySelector('.pane-copy-button'),feedback=record.querySelector('.pane-copy-feedback');
-     f.holdCopy=true;f.pressing=true;copy.click();f.pressing=false;
-     check('Record Copy invokes the clipboard synchronously inside its click and shows Copying without toggling the disclosure',
-       f.copyCalls.at(-1).duringPress&&f.copied===rawText&&feedback.textContent==='Copying…'&&record.open);
-     f.finishCopy();f.holdCopy=false;await sleep(20);
-     check('Record Copy shows Copied and retains the selected range',feedback.textContent==='Copied'&&rawArea.selectionStart===2&&rawArea.selectionEnd===19);
-     record.querySelector('details').open=true;
-     f.pressing=true;copy.click();f.pressing=false;await sleep(20);
-     check('Opening the complete local raw view never changes Copy back to the large raw record',
-       f.copied===rawText&&record.querySelector('.m-record-raw').value===f.storage.get(f.badKeys[0])&&
-       record.querySelectorAll('.pane-copy-button').length===1);
-     f.denyCopy=true;copy.click();await sleep(20);
-     check('Record clipboard failure is visible and leaves the summary selected and full local raw text intact',
-       /Clipboard unavailable.*select/i.test(feedback.textContent)&&rawArea.value===rawText&&record.open);
-     f.denyCopy=false;
-     const second=el('unreadable').querySelectorAll(':scope > details')[1],temp='pane_m_v1:manager:opencode:broken-fixture';
-     f.storage.set(temp,'{broken OpenCode record');await api.loadManagers();
-     check('Adding an unreadable OpenCode record leaves existing disclosures and selections untouched',
-       el('unreadable').querySelectorAll(':scope > details').length===3&&el('unreadable').querySelector('details')===record&&record.open&&rawArea.selectionEnd===19);
-     const ocRecord=[...el('unreadable').querySelectorAll(':scope > details')].find(node=>node.textContent.includes(temp));
-     f.pressing=true;ocRecord.querySelector('.pane-copy-button').click();f.pressing=false;await sleep(20);
-     const ocSummary=JSON.parse(f.copied);
-     check('The OpenCode unreadable-record Copy uses its own small parse-error report, never raw text',
-       ocSummary.parse.valid===false&&ocSummary.record.chars==='{broken OpenCode record'.length&&
-       !f.copied.includes('broken OpenCode record')&&f.copyCalls.at(-1).duringPress);
-     f.storage.delete(temp);await api.loadManagers();
-     check('Removing a record only removes that record',el('unreadable').querySelectorAll(':scope > details').length===2&&
-       el('unreadable').querySelectorAll(':scope > details')[1]===second&&record.open&&rawArea.selectionEnd===19);
-     rawArea.blur();
+     // The old Send-journal key is not read or written by the page: the quarantined-record
+     // disclosure and its copy controls are gone with that store. Dan's old records stay on disk
+     // untouched and can never hold Send (named replacements: phone-pills' retained-record row and
+     // the composer snapshot in tests/composer-storage-limitation.test.cjs).
+     check('An old unreadable Send record is left untouched and never holds Send',
+       f.badKeys.every(key=>f.storage.has(key))&&!el('send').disabled&&el('unreadable').children.length===0);
+     const untouchedDraft=box.value,untouchedTarget=api.state.selected,untouchedRevision=api.state.selectionRevision;
      const setup=el('setup-status');setup.textContent='A setup message to hand to the Manager.';
      await sleep(20);f.pressing=true;setup.click();f.pressing=false;await sleep(20);
      check('A setup message copies by tapping its text and confirms inline',f.copied===setup.textContent&&
@@ -195,12 +166,11 @@
      const range=d.createRange();range.selectNodeContents(message);w.getSelection().removeAllRanges();w.getSelection().addRange(range);
      const selected=w.getSelection().toString(),logScroll=d.querySelector('.pane-status-entries');logScroll.scrollTop=0;
      const logAt=logScroll.scrollTop;
-     await api.loadManagers();await api.pollReceipts();await sleep(5250);
+     await api.loadManagers();await api.poll();await sleep(5250);
      check('A selected Status message and its reading position survive polling',w.getSelection().toString()===selected&&message.isConnected&&logScroll.scrollTop===logAt);
      w.getSelection().removeAllRanges();log.querySelector('header button').click();
      check('Copying display messages does not change the draft, selected Manager or selection revision',
        box.value===untouchedDraft&&api.state.selected===untouchedTarget&&api.state.selectionRevision===untouchedRevision);
-     record.open=false;
      await dictate('Before the switch with unreadable records present',older);
     f.managers=[current,older];await api.loadManagers();await sleep(100);
     check('The empty-box older-Manager bar offers Go to',!el('older').hidden&&el('older-move').textContent==='Go to 343');
@@ -221,139 +191,103 @@
     await until(()=>!api.state.viewing,'return to the selected primary Manager');
     await dictate('First message after viewing Grok and returning to the Manager',current);
     await dictate('Second message after returning to the Manager',current);
-    check('Every ordinary Send journal remains readable after both switch routes',
-      [...api.state.journals.values()].every(operation=>!api.state.badJournals.has('pane_m_v1:send:'+operation.messageUuid)));
-    check('Unreadable records were not pruned or replayed while valid dictated Sends completed',
-      f.badKeys.every(key=>f.storage.has(key))&&api.state.badJournals.size===2);
-    // Corruption cannot erase a previously known unresolved Send's in-memory hold. That is a separate
-    // condition from a quarantined record on boot, and its refusal must name the earlier Send rather than vanish.
-    const settled=[...api.state.journals.values()].find(operation=>operation.target.executionId===current.executionId),
-      journalKey='pane_m_v1:send:'+settled.messageUuid,raw=f.storage.get(journalKey),beforeHeld=f.sends.length;
-    const held={...settled,state:'accepted',handledAck:false,receipt:{durable:true,acknowledged:false,withheld:true,status:'withheld'}};
-    api.state.journals.set(held.messageUuid,held);f.storage.set(journalKey,'{broken after a known Send');
-    box.value='A new attempt while an earlier Send is unresolved.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
-    await api.send();
-    check('A cached valid pending Send still holds after storage corruption, with a named stop and no new POST',
-      f.sends.length===beforeHeld&&f.notices.some(note=>note.includes('Earlier Send '+held.messageUuid.slice(0,8)))&&api.state.badJournals.has(journalKey));
-    api.state.journals.set(settled.messageUuid,settled);f.storage.set(journalKey,raw);
-    box.value='';box.dispatchEvent(new w.Event('input',{bubbles:true}));await api.loadManagers();
+    check('Both switch routes ran ordinary Sends, each once, to the Manager that was selected',
+      f.sends.length>=9&&f.sends.slice(-2).every(send=>send.executionId===current.executionId));
+    check('The old unreadable Send records were left untouched through every Send',
+      f.badKeys.every(key=>f.storage.has(key)));
+    // RETIRED with named replacements (no deleted-internal observation remains): the valid-journal
+    // readability row, the quarantine counts, the corruption-holds-Send row, the journal-saved-before-
+    // transport row and the origin-bound journal/validator rows all read the removed browser Send
+    // journal. Their external meaning is proved on the real page by phone-pills' retained-record and
+    // acknowledgement/removal rows and by tests/composer-delivery.test.cjs's exact-receipt cases.
     // A deliberately failed chunk Refine reproduces the visible ending, not Dan's unknown triggering cause.
-    f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length;
+    f.faultControl=true;f.failRefine=true;const sentBeforeFault=f.sends.length,passes=f.refines.filter(row=>row.structure).length,
+      faultPill=w.opcComposer.get().state().shown.main;
     el('mic').click();await until(()=>el('mic').dataset.state==='recording','fault control recording');
     const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
     el('mic').click();await until(()=>el('mic').dataset.state==='paused','fault control pause');el('mic-pause').click();
-    await until(()=>f.refines.filter(row=>row.structure).length>passes&&box.value.includes('## Dictated message'),'fault control final pass');
+    await until(()=>f.refines.filter(row=>row.structure).length>passes&&
+      w.opcComposer.get().state().pills[faultPill]?.work.length===0,'fault control final pass');
+    d.querySelector('#m-drafts .dr-pick[data-id="'+faultPill+'"]').click();
     check('Injected chunk Refine refusal ends idle with a structured draft and no Send POST',
-      f.sends.length===sentBeforeFault&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
-    el('strip-log').click();el('strip-log-copy').click();await until(()=>f.copied.includes('plain Finish entered'),'diagnostic copy');
-    const packed=JSON.parse(f.copied.split('Finish and send diagnostics (this page; no audio or draft text):\n')[1].split('\n\nRecent strip')[0]);
-     let previous=[];
-     const trace=packed.rows.map(([mask,...values])=>{
-       if(packed.format==='Finish trace v2'){
-         const changed=values.shift();let at=0;
-         previous=packed.columns.map((_,index)=>!(mask&2**index)?undefined:(changed&2**index)?values[at++]:previous[index]);
-         values=previous;
-       }
-       return Object.fromEntries(packed.columns.flatMap((key,index)=>{
-      if (!(mask&2**index))return [];
-      let value=values[index]??null;
-      if(packed.stringColumns.includes(key)&&value!==null)value=packed.strings[value];
-      if(packed.arrayStringColumns.includes(key)&&value!==null){
-        if(value.runs)value=value.runs.flatMap(([item,count])=>Array(count).fill(item));
-        value=value.map(item=>packed.strings[item]);
+      f.sends.length===sentBeforeFault&&box.value.includes('## Dictated message')&&el('mic').dataset.state==='idle'&&!el('kbd').hidden);
+    const kept=box.value.length>0,faultSends=f.sends.length-sentBeforeFault,
+      said=(el('structure').querySelector('.m-structure-text')?.textContent||'')+' | '+el('status').textContent;
+    check('Injected chunk Refine refusal keeps every word and names the refusal',
+      kept&&/Refine failed|did not apply|dropped/i.test(said)&&el('mic').dataset.state!=='recording',
+      {faultSends,mic:el('mic').dataset.state,said,words:box.value.length});
+    // The cleanup-refusal stop is external behavior, not a deleted-journal assertion.
+    // The core keeps the raw words and the existing plain-Finish downgrade; a later
+    // ordinary Send is still usable ([ap:7L87G2]).
+    el('strip-log').click();el('strip-log-copy').click();await until(()=>f.copied.includes('"event"'),'diagnostic copy');
+    const cut=f.copied.indexOf('\n\nThumb strip diagnostics'),trace=JSON.parse(cut<0?f.copied:f.copied.slice(0,cut));
+    check('Copied diagnostics are the core\'s own event trace and record the declared clean-up refusal',
+      trace.length>0&&trace.every(row=>'event' in row&&'pill' in row&&'box' in row&&'phase' in row&&'refused' in row)&&
+      trace.some(row=>row.event==='jobFailed'&&row.refused===false));
+    check('The trace carries no dictated words and no provider key',
+      !JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
+    el('strip-log-close').click();f.faultControl=false;
+    // Hold actual chunk and structure provider calls while the real U23 owners browse or choose another Manager.
+    f.routes=[];
+    async function finishingAcross(mode) {
+      await choose(older);
+      const before=f.sends.length,from=f.refines.length;
+      f.holdRefine=true;f.holdStructure=true;f.holdTranscribe=mode==='another Manager';
+      el('mic').click();await until(()=>el('mic').dataset.state==='recording',mode+' recording');
+      const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
+      el('mic').click();await until(()=>el('mic').dataset.state==='paused',mode+' paused');
+      if(f.holdTranscribe)await until(()=>f.transcriptions.at(-1)?.held,mode+' last transcription');
+      else await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' chunk Refine');
+      el('mic-pause').click();await sleep(20); // 📤 is pressed on A before the following choice.
+      if(mode==='view-only Grok') {
+        await api.openSession(grok,{readOnly:true});
+        check('The actual view-only Grok route keeps Manager A as the composer target',
+          api.state.viewing?.backend==='opencode'&&api.state.selected===older.executionId&&api.state.target.executionId===older.executionId);
+      } else {
+        await choose(current);
+        if(mode==='away and back')await choose(older);
       }
-       if(key==='at'&&packed.baseAt)value=new Date(Date.parse(packed.baseAt)+value).toISOString();
-       return [[key,value]];
-     }));});
-    const lastTurn=trace.filter(row=>row.turn===trace.at(-1).turn);
-    check('Copied diagnostics retain the declined chunk outcome and the plain Finish instead of claiming a Send',
-      lastTurn.some(row=>row.phase==='chunk Refine returned'&&row.outcome==='failed')&&lastTurn.at(-1).phase==='plain Finish entered'&&
-      !lastTurn.some(row=>row.phase==='automatic Send entered'));
-     check('The trace includes target and draft identity but no dictated words or provider key',
-       lastTurn.every(row=>row.draftId&&row.managerId===current.executionId)&&!JSON.stringify(trace).includes('a complete dictated message')&&!JSON.stringify(trace).includes('offline-not-a-key'));
-     el('strip-log-close').click();f.faultControl=false;
-     // Hold actual chunk and structure provider calls while the real U23 owners browse or choose another Manager.
-     f.routes=[];
-     async function finishingAcross(mode) {
-       await choose(older);api.switchDraft(null);
-       const before=f.sends.length,from=f.refines.length;
-       f.holdRefine=true;f.holdStructure=true;f.holdTranscribe=mode==='another Manager';
-       el('mic').click();await until(()=>el('mic').dataset.state==='recording',mode+' recording');
-       const samples=new w.Int16Array(16000);samples.fill(7);w.testAudio.port.onmessage({data:samples});
-       el('mic').click();await until(()=>el('mic').dataset.state==='paused',mode+' paused');
-       if(f.holdTranscribe)await until(()=>f.transcriptions.at(-1)?.held,mode+' last transcription');
-       else await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' chunk Refine');
-       el('mic-pause').click();await sleep(20); // 📤 is pressed on A before the following choice.
-       if(mode==='view-only Grok') {
-         await api.openSession(grok,{readOnly:true});
-         check('The actual view-only Grok route keeps Manager A as the composer target',
-           api.state.viewing?.backend==='opencode'&&api.state.selected===older.executionId&&api.state.target.executionId===older.executionId);
-       } else {
-         await choose(current);
-         if(mode==='away and back')await choose(older);
-       }
-       if(f.holdTranscribe){f.holdTranscribe=false;f.transcriptions.at(-1).release();}
-       await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' pending chunk Refine');
-       const chunk=f.refines.slice(from).find(call=>!call.structure&&call.held);
-       f.holdRefine=false;chunk.release();
-       await until(()=>f.refines.slice(from).some(call=>call.structure&&call.held),mode+' final structure');
-       const pass=f.refines.slice(from).find(call=>call.structure&&call.held),selectedDuringPass=api.state.selected;
-       f.holdStructure=false;pass.release();
-       await until(()=>f.sends.length>before&&!api.state.sending,mode+' ordinary Send');
-       const actual=f.sends.at(-1),op=JSON.parse(f.storage.get('pane_m_v1:send:'+actual.messageUuid));
-       f.routes.push({mode,targetAtFinish:older.executionId,selectedDuringPass,chunkContext:chunk.contextId,structureContext:pass.contextId,
-         actualTarget:actual.executionId,posts:f.sends.length-before,draftEmpty:box.value==='',witness:op.witness.executionId});
-       check(mode+': the final pass is followed by one actual Send, not a formatted draft left unsent',
-         f.sends.length===before+1&&box.value==='');
-       check(mode+': the chunk Refine, structure pass and Send all retain the Manager chosen at Finish-and-send',
-         chunk.contextId===older.executionId&&pass.contextId===older.executionId&&actual.executionId===older.executionId);
-       if(mode==='view-only Grok')await api.leaveViewer();
-     }
-     await finishingAcross('view-only Grok');
-     await finishingAcross('away and back');
-     await finishingAcross('another Manager');
-     // The real origin-bound RA&S path: A's provider is held while B becomes selected and receives a new draft.
-     await choose(older);api.switchDraft(null);
-     box.value='An origin-bound message for Manager A.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
-     const originDraft=api.drafts().activeId(),beforeBound=f.sends.length;
-     f.holdRefine=true;f.pendingAck=true;
-     phase('Starting the held origin-bound Refine');
-     const bound=api.refineSend('refine');await until(()=>f.refines.at(-1)?.held&&!f.refines.at(-1).structure,'held origin Refine');
-     const heldRefine=f.refines.at(-1);await choose(current);api.switchDraft(null);
-     const unrelated='Unsent words for Manager B.';box.value=unrelated;box.dispatchEvent(new w.Event('input',{bubbles:true}));
-     f.holdRefine=false;heldRefine.release();phase('Awaiting the origin-bound Send after the Manager switch');await bound;
-     check('An origin-bound Send reaches A once while B is selected, and keeps B’s independent draft',
-       f.sends.length===beforeBound+1&&f.sends.at(-1).executionId===older.executionId&&box.value===unrelated&&api.state.selected===current.executionId);
-     const boundUuid=f.sends.at(-1).messageUuid,boundKey='pane_m_v1:send:'+boundUuid;
-     const admitted=JSON.parse(f.storage.get(boundKey));
-     check('The origin-bound journal was saved before transport and retains its pending receipt',
-       f.admissions.at(-1).state==='pending'&&admitted.state==='accepted'&&admitted.witness.origin===true&&!admitted.receipt.acknowledged);
-     await choose(older);const heldCount=f.sends.length;phase('Checking the known unresolved hold');await api.send();
-     check('A known unresolved origin-bound Send holds the next A attempt without reposting it',
-       f.sends.length===heldCount&&api.state.journals.get(boundUuid)?.state==='accepted'&&el('send').disabled);
-     f.receipts.get(boundUuid).acknowledged=true;f.receipts.get(boundUuid).status='acknowledged';f.pendingAck=false;
-     await api.pollReceipts();
-     const boundSettled=JSON.parse(f.storage.get(boundKey));
-     check('An exact later receipt settles the same UUID and clears only its origin draft',
-       boundSettled.state==='settled'&&boundSettled.handledAck&&api.drafts().live(originDraft)?.mark==='sent'&&box.value===unrelated&&f.sends.length===heldCount);
-     const legacyUuid='fb7212c5-3c1e-4f98-a58e-9f395339cb93',legacyKey='pane_m_v1:send:'+legacyUuid,
-       legacy={...boundSettled,messageUuid:legacyUuid,createdAt:1795167968971,original:'Already delivered legacy message.',submitted:'Already delivered legacy message.',
-         witness:{...boundSettled.witness,executionId:current.executionId,origin:true},state:'settled',handledAck:true,
-         receipt:{durable:true,acknowledged:true,queued:true,status:'acknowledged'}};
-     f.seed=[...f.storage.entries(),[legacyKey,JSON.stringify(legacy)]];
-     const boot=document.createElement('iframe');boot.hidden=true;document.body.append(boot);boot.srcdoc=frame.srcdoc;
-     phase('Booting from the settled journals');
-     await until(()=>f.api!==api&&f.api.state.target?.executionId===older.executionId,'reloaded origin target');
-     const restored=f.api;await restored.pollReceipts();await sleep(100);
-     check('Boot never replays or re-holds the old settled origin-mismatch record',
-       restored.state.badJournals.has(legacyKey)&&!restored.state.journals.has(legacyUuid)&&
-       !boot.contentDocument.getElementById('m-send').disabled&&f.sends.length===heldCount);
-     const verdict=api.rules.phoneJournalReport('phone Send',boundKey,JSON.stringify(boundSettled)).data.validation;
-     f.boundEvidence={admission:f.admissions.at(-1),settledState:boundSettled.state,handledAck:boundSettled.handledAck,
-       validator:verdict,newRecordQuarantined:restored.state.badJournals.has(boundKey),posts:f.sends.length-heldCount};
-     check('A newly written origin-bound witness names its actual Send target and survives boot validation',
-       boundSettled.witness.executionId===boundSettled.target.executionId&&verdict.valid&&!restored.state.badJournals.has(boundKey));
-     boot.remove();delete f.seed;
+      if(f.holdTranscribe){f.holdTranscribe=false;f.transcriptions.at(-1).release();}
+      await until(()=>f.refines.slice(from).some(call=>!call.structure&&call.held),mode+' pending chunk Refine');
+      const chunk=f.refines.slice(from).find(call=>!call.structure&&call.held);
+      f.holdRefine=false;chunk.release();
+      await until(()=>f.refines.slice(from).some(call=>call.structure&&call.held),mode+' final structure');
+      const pass=f.refines.slice(from).find(call=>call.structure&&call.held),selectedDuringPass=api.state.selected;
+      f.holdStructure=false;pass.release();
+      await until(()=>f.sends.length>before&&!api.state.sending,mode+' ordinary Send');
+      const actual=f.sends.at(-1);
+      const saved=(()=>{try{const snap=JSON.parse(f.storage.get('pane_composer_v1')||'{}').snapshot||null;
+        return (snap?.pills||[]).find(pill=>pill.sendId===actual.messageUuid)||null;}catch(_){return null;}})();
+      f.routes.push({mode,targetAtFinish:older.executionId,selectedDuringPass,chunkContext:chunk.contextId,structureContext:pass.contextId,
+        actualTarget:actual.executionId,posts:f.sends.length-before,draftEmpty:box.value==='',savedPill:saved&&{phase:saved.phase}});
+      check(mode+': the final pass is followed by one actual Send, not a formatted draft left unsent',
+        f.sends.length===before+1&&box.value==='');
+      check(mode+': the chunk Refine, structure pass and Send all retain the Manager chosen at Finish-and-send',
+        chunk.contextId===older.executionId&&pass.contextId===older.executionId&&actual.executionId===older.executionId);
+      check(mode+': the page saved that Send\'s pill with its id before the POST',
+        saved?.phase==='sending');
+      if(mode==='view-only Grok')await api.leaveViewer();
+    }
+    await finishingAcross('view-only Grok');
+    await finishingAcross('away and back');
+    await finishingAcross('another Manager');
+    // The real origin-bound RA&S path: A's provider is held while B becomes selected and receives a new draft.
+    await choose(older);
+    box.value='An origin-bound message for Manager A.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    const originPill=shownPill(),beforeBound=f.sends.length;
+    f.holdRefine=true;
+    phase('Starting the held origin-bound Refine');
+    const bound=api.refineSend('refine');await until(()=>f.refines.at(-1)?.held&&!f.refines.at(-1).structure,'held origin Refine');
+    const heldRefine=f.refines.at(-1);await choose(current);
+    const unrelated='Unsent words for Manager B.';box.value=unrelated;box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    f.holdRefine=false;heldRefine.release();phase('Awaiting the origin-bound Send after the Manager switch');await bound;
+    check('An origin-bound Send reaches A once while B is selected, and keeps B\u2019s independent draft',
+      f.sends.length===beforeBound+1&&f.sends.at(-1).executionId===older.executionId&&box.value===unrelated&&api.state.selected===current.executionId&&!core().pills[originPill]);
+    // RETIRED: the origin-bound journal's pre-transport save, its pending receipt, the known
+    // unresolved hold, the exact later receipt settling and the legacy-record boot/validator rows all
+    // read the removed browser journal. Replacements, all on real bytes: `composer-delivery`'s
+    // retained-id and six-field exact-receipt cases, phone-pills' retained send id acknowledgement
+    // and removal rows, and composer-phone's reload-while-Sending retained-id reuse.
      check('No page errors',f.errors.length===0);
   } catch(error) { checks.push({name:String(error.stack||error.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(check=>check.passed).length,failed:checks.filter(check=>!check.passed).length,
