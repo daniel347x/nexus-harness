@@ -180,9 +180,8 @@ function phoneNode(id){
     getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   return node;
 }
-// cue: the page's real status-toast.js Send cue on the draft box (its auto-mount skipped: no status DOM here), and a
-// held-Send explanation that answers "I checked — release it".
-function phone({cue=false}={}){
+// The actual core and box view on an inert DOM; no deleted Release-dialog stub.
+function phone(){
   const elements=new Map(),el=id=>{if(!elements.has(id))elements.set(id,phoneNode(id));return elements.get(id);},timers=[];
   const row={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:ref('T'),title:'Registered Manager',
     lifecycle:'live',capabilities:{nativeInput:true,controls:true}};
@@ -199,10 +198,6 @@ function phone({cue=false}={}){
     fetch:server.fetch};
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;',ctx);
-  if(cue){
-    ctx.document.getElementById=()=>null;vm.runInContext(TOAST,ctx);ctx.document.getElementById=el;
-    ctx.opcStatusToast.confirmHeldSend=async()=>true;
-  }
   vm.runInContext(SHARED,ctx);
   vm.runInContext(__u13Reader+'\n'+REFINE_DEFAULTS+'\n'+REFINE_SETTINGS+'\n'+CONTEXT_SERVICE+'\n'+__u23Selection+'\n'+REFINE_CORE+'\n'+STRUCTURE_PASS+'\n'+DICTATION+'\n'+COMPOSER_CORE+'\n'+COMPOSER+'\n'+COMPOSER_VIEW+'\n'+PHONE_COMPOSER+'\n'+COMPOSER_DELIVERY+'\n'+PHONE.replace(/\nphoneManager\.start\(\);\s*$/,'\n')+'\nglobalThis.__phone=phoneManager;',ctx);
   const api=ctx.__phone;
@@ -333,7 +328,7 @@ test('desktop: a Send whose own answer is withheld stops as undelivered, in red,
 // by composer-delivery and composer-phone's retained-id cases, not this fake server.
 test('phone: a withheld or uncertain Send keeps its words and id; only an explicit retry reuses that captured attempt',async()=>{
   for(const name of ['withheld','uncertain']){
-    const p=phone({cue:true});p.type('hello');
+    const p=phone();p.type('hello');
     const id=p.composer.state().shown.main,send=p.api.send();
     await settle(()=>p.server.count('/api/claude/send')===1);
     assert.equal(p.pill(id).phase,'sending');
