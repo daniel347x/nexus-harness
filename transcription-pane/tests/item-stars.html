@@ -23,7 +23,7 @@
   const archive=(S,session,key,call=false)=>{
     const events=Array.from({length:550},(_,n)=>({seq:n,uuid:'history-u'+n,recordRef:'history-r'+n,kind:n%2?'assistant':'user',status:'stored',
       text:n===230?'Annual report: the exact saved item':'History message '+n,calls:[],time:1760000000+n}));
-    if(call){events[230].kind='assistant';events[230].calls=[{id:'prt_report',block:0,name:'Bash',status:'stored',archived:true,previewData:{command:'annual report'},star:{key,ref:'history-tool'}}];}
+    if(call){events[230].kind='assistant';events[230].calls=[{id:'prt_report',callRef:'history-r230_0',block:0,name:'Bash',status:'stored',archived:true,previewData:{command:'annual report'},star:{key,ref:'history-tool'}}];}
     else events[230].star={key,ref:'history-message'};
     const a={key:session,sessionRef:'h-'+session,scopeRef:'h-main',title:'Annual report conversation',events};S.archives[session]=a;return a;
   };
