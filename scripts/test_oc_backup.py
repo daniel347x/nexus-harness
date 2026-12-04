@@ -984,6 +984,10 @@ def test_library_repository_restores_all_refs_index_and_working_data_without_sou
     write(repo / "memory/claims/the-desk.md", "a staged claim\n")
     git(repo, "add", "memory/claims/the-desk.md")
     write(repo / "memory/claims/the-desk.md", "the current working claim\n")
+    git(repo, "rm", "--cached", "memory/rulings/ruling.md")  # staged deletion with the working file still present
+    write(repo / "object-to-keep", "an unreachable object is still repository data\n")
+    unreachable = git(repo, "hash-object", "-w", "object-to-keep").strip().decode()
+    (repo / "object-to-keep").unlink()
     (repo / "programs/records.json").unlink()
     write(repo / "memory/rulings/new.md", "an uncommitted ruling\n")
     write(repo / "ignored/important.local", "ignored data is still repository data\n")
@@ -1005,6 +1009,7 @@ def test_library_repository_restores_all_refs_index_and_working_data_without_sou
     assert git(dest, admin, "show-ref") == refs
     assert git(dest, admin, "stash", "list") == git(repo, "stash", "list")
     assert git(dest, admin, "cat-file", "blob", ":memory/claims/the-desk.md") == b"a staged claim\n"
+    assert git(dest, admin, "cat-file", "blob", unreachable) == b"an unreachable object is still repository data\n"
     assert list((dest / "git/objects/pack").glob("*.pack")), "only the private copy is repacked"
     manifest = json.loads((dest / "index.json").read_text())
     record = manifest["worktrees"][0]
@@ -1017,6 +1022,7 @@ def test_library_repository_restores_all_refs_index_and_working_data_without_sou
         (checkout / relative).unlink(missing_ok=True)
     assert (checkout / "memory/claims/the-desk.md").read_text() == "the current working claim\n"
     assert (checkout / "memory/rulings/new.md").read_text() == "an uncommitted ruling\n"
+    assert (checkout / "memory/rulings/ruling.md").read_text() == "a ruling\n"
     assert (checkout / "memory/rulings/alias").readlink() == Path("new.md")
     assert (checkout / "memory/horizon.md").read_text() == "the horizon\n"
     assert (checkout / "memory/desk-modes.yaml").read_text() == "mode: normal\n"
