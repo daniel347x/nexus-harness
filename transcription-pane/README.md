@@ -6414,9 +6414,11 @@ pane even when `/m` is opened on the same PC origin. Refine's **`refine_*`** set
 deliberately compatible. The reused Programs sidebar shares only its local display preferences
 (`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar; its pinned-family
 fold (`pane_sidebar_pinned_open`) is the phone's own.
-Browser/profile/origin-local storage is not a server backup; quota
-failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
-its original backup fails, with the original retained on the page and a visible note.
+Browser/profile/origin-local storage is not a server backup. A failed composer snapshot keeps
+words and Undo on the page and visibly reports the failure; typing, Refine and Send stay usable.
+If every later write fails through acknowledged delivery, reload can restore older words without
+their send id, and a later explicit Send can duplicate them. No persistence gate or alternate store
+closes that accepted limitation.
 
 **Refine's key and model on the phone:** enter the provider, key and model in **Refine setup**; fields
     save when changed (there is no settings import, since 2026-11-26). With no saved choice the default is Anthropic `claude-opus-5-5`, medium
@@ -6436,6 +6438,11 @@ The shared composer's pure reducer is `static/composer-core.js`. Its targeted No
 and `composer-walkthroughs.test.cjs` (the twelve accepted tap sequences). These checks use inert IO;
 they do not establish either transport adapter's at-most-once delivery or physical iPhone behavior.
 `composer-shell.test.cjs` checks the one-snapshot shell, tab ownership and acknowledgement boundary.
+`composer-note.test.cjs` checks the note ports on that same core and shell: empty Save, a whole-string
+writer with one Undo, Cancel, changed-word drops and through-Save. An ordinary note writer keeps
+its shown pill frozen; dictated cuts queue behind it, while typing uses the existing frozen-pill
+status and Cancel. Through closes at admission; reopening takes a fresh pill. This is port proof,
+not certification of the note window's surface binding.
 `dictation-engine.test.cjs` checks the extracted `opcDictation.engine`, including the shell's real
 audio-to-work-list path. The existing recorder view delegates to that same engine; its deferred
 desktop callers keep their current controls and delivery behavior.

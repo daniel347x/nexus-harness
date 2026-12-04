@@ -11,7 +11,7 @@
   const KINDS = Object.freeze({
     main:  { multi: true,  label: 'Main chat',      verb: 'send',   going: 'sending to', done: 'Delivered', closes: false },
     reply: { multi: true,  label: 'Reply',          verb: 'send',   going: 'sending to', done: 'Delivered', closes: true },
-    note:  { multi: false, label: 'Note',           verb: 'save',   going: 'saving to',  done: 'Saved', closes: true },
+    note:  { multi: false, label: 'Note',           verb: 'save',   going: 'saving to',  done: 'Saved', closes: true, allowEmpty: true },
     boom:  { multi: false, label: 'Boom answer',    verb: 'answer', going: 'answering',  done: 'Answered', closes: true },
     sub:   { multi: false, label: '↳ reason',       verb: 'start',  going: 'starting',   done: 'Started', closes: true, allowEmpty: true },
     new:   { multi: false, label: '＋ New Manager', verb: 'start',  going: 'starting',   done: 'Started', closes: true, allowEmpty: true },
@@ -74,10 +74,13 @@
     if (list.length) { show(ctx, box, list[list.length - 1]); return s.shown[box]; }
     return showFresh(ctx, box);
   }
+  // An ordinary note writer keeps its one shown pill. Cuts queue behind that
+  // writer; a through writer closes at admission and follows the usual fresh rule.
+  const noteWriting = (s, p) => s.boxes[p.box].kind === 'note' && p.work.some(j => j.kind === 'write' && !j.through);
   // R2 and R3: the sole answer to where the next words go. The recorder owns no destination.
   function pillForWords(ctx) {
     const s = ctx.s, box = front(s), id = ensureShown(ctx, box);
-    if (!FROZEN.has(s.pills[id].phase)) return id;
+    if (!FROZEN.has(s.pills[id].phase) || noteWriting(s, s.pills[id])) return id;
     const fresh = showFresh(ctx, box);
     ctx.notes.push('The ' + name(s, id) + ' is frozen; a fresh ' + name(s, fresh) + ' takes the new words.');
     return fresh;
@@ -246,7 +249,9 @@
     if (opts.refineFirst) enqueue(ctx, p, { kind: 'refine', stage: 'queued', continuation: true, afterBreak: !!opts.afterBreak, reuseClean: !!opts.reuseClean,
       selectionStart: opts.selectionStart, selectionEnd: opts.selectionEnd });
     enqueue(ctx, p, { kind: 'write', stage: 'queued', mode: opts.mode || 'short', through: !!opts.through });
-    if (s.shown[p.box] === p.id) {
+    if (s.boxes[p.box].kind === 'note') {
+      if (opts.through && s.stack.includes(p.box)) closeBoxNow(ctx, p.box, true);
+    } else if (s.shown[p.box] === p.id) {
       const fresh = showFresh(ctx, p.box);
       ctx.notes.push('The ' + name(s, p.id) + ' is frozen; a fresh ' + name(s, fresh) + ' takes the new words.');
     }
@@ -257,7 +262,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply writer metadata stays beside core words; accounted blocks join through one Send and acknowledgement removes only matching source instructions. Changed launch choices mint a new id; an exact captured launch retry retains it. Refine keeps one Undo and failed cleanup stops queued continuations while ordinary Send stays usable. Recorder readiness and named reload and storage-failure gaps remain explicit.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers return a whole string with one Undo and unchanged-text apply; ordinary writing keeps the shown frozen pill and queues dictated cuts there while through closes and Sends only after success. Empty note Save is allowed. Reply blocks still join through one Send and acknowledgement removes only matching source. Captured launch ids cleanup stops and named reload/storage gaps remain.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -376,7 +381,7 @@
         s.stack = s.stack.filter(x => x !== id).concat(id);
         const pid = ensureShown(ctx, id), b = s.boxes[id];
         // A background save/start does not stop Dan opening a new text in that box.
-        if (!KINDS[b.kind].multi && FROZEN.has(s.pills[pid].phase)) showFresh(ctx, id);
+        if (!KINDS[b.kind].multi && FROZEN.has(s.pills[pid].phase) && !noteWriting(s, s.pills[pid])) showFresh(ctx, id);
         if (b.kind === 'reply' && !s.order[id].some(x => s.pills[x].role === 'instruction')) {
           const current = s.pills[s.shown[id]];
           const source = current.text || current.work.length || current.role || current.sendId || current.meta?.summary ? newPill(ctx, id) : current.id;
@@ -418,10 +423,14 @@
         const n = cut(ctx, e.send ? '📤 Finish and send' : 'Finish');
         r.mode = 'off'; r.starting = false; ctx.effects.push({ do: 'mic', what: 'stop' });
         const id = n ? s.chunks[n].pill : s.shown[front(s)], p = s.pills[id];
-        if (!p || FROZEN.has(p.phase)) break;
+        if (!p || FROZEN.has(p.phase) && !noteWriting(s, p)) break;
         const finishOnly = !!p.finishOnly; delete p.finishOnly;
         if (p.text.trim() || p.work.length) enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
-        if (e.send && !finishOnly && e.write && p.role === 'instruction') beginWrite(ctx, p, { to: e.to, mode: 'short', refineFirst: true, reuseClean: true });
+        if (e.send && !finishOnly && noteWriting(s, p)) {
+          p.work.find(j => j.kind === 'write').through = true;
+          p.to = clone(e.to === undefined ? target(s, p.box) : e.to);
+          closeBoxNow(ctx, p.box, true);
+        } else if (e.send && !finishOnly && e.write && p.role === 'instruction') beginWrite(ctx, p, { to: e.to, mode: 'short', refineFirst: true, reuseClean: true });
         else if (e.send && !finishOnly) { const why = sendPill(ctx, id, { to: e.to }); if (why) ctx.notes.push(why); }
         else {
           if (e.send && finishOnly) p.note += ' Finish only; nothing was sent. Tap Send when ready.';
@@ -450,8 +459,9 @@
       }
       case 'write': {
         const p = pillOf(e.pill); if (!p) return no('No such pill.');
-        if (s.boxes[p.box].kind !== 'reply' || p.role !== 'instruction') return no('The block writer works on a Reply instruction.');
-        if (FROZEN.has(p.phase)) return no('The instruction is already waiting.');
+        const kind = s.boxes[p.box].kind;
+        if (kind !== 'note' && (kind !== 'reply' || p.role !== 'instruction')) return no('The writer works on a note or Reply instruction.');
+        if (FROZEN.has(p.phase)) return no('This pill is already waiting.');
         if (front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, '✍️');
         beginWrite(ctx, p, e); break;
       }
@@ -515,6 +525,17 @@
               p.note = note; // formatting does not turn a refused cleanup's Finish into a successful Send
             }
           } else ctx.notes.push('The structure result did not apply; the words stay.');
+        } else if (job.kind === 'write' && s.boxes[p.box].kind === 'note') {
+          const applied = ok && typeof e.result === 'string' && p.text === job.base;
+          if (applied) {
+            p.undo = p.text; setText(p, e.result);
+            if (job.through) enqueue(ctx, p, { kind: 'send', stage: 'queued' });
+          } else {
+            p.note = ok && typeof e.result === 'string' ? 'The note writer result did not apply; words kept.'
+              : 'The note writer failed: ' + (e.reason || 'no usable text') + ' · words kept.';
+            ctx.notes.push(p.note);
+          }
+          if (!applied || !job.through) { p.phase = 'writing'; if (!p.sendId) p.to = null; }
         } else if (job.kind === 'write') {
           if (ok) {
             const available = s.pills[s.shown[p.box]];
@@ -625,7 +646,10 @@
     }
     if (j.kind === 'refine') return j.stage === 'running' ? '✨ Refine running' : 'Refine';
     if (j.kind === 'structure') return j.stage === 'running' ? '🧱 structure pass running' : 'structure pass';
-    if (j.kind === 'write') return j.stage === 'running' ? '✍️ block writer running' : 'block writer';
+    if (j.kind === 'write') {
+      const writer = s.boxes[p.box].kind === 'note' ? 'note writer' : 'block writer';
+      return j.stage === 'running' ? '✍️ ' + writer + ' running' : writer;
+    }
     if (j.kind === 'send' && s.sendingNow && s.sendingNow !== p.id) return 'send (waits: another pill is on its way; one at a time)';
     return KINDS[s.boxes[p.box].kind].verb;
   }
