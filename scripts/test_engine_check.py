@@ -27,6 +27,7 @@ from engine.door import Door
 from engine.store import Store
 
 REAL_DOOR_SEND = Door.send   # the keeper's own sends (the world below forbids them; a real keeper's test restores it)
+HEALTH = "claude-host-health"   # the Claude host's own answer, judged apart from its count (Desk-108, [ap:R0UWHX])
 T = 1_800_000_000.0          # 2027-01-15 08:00 UTC
 M = 60.0
 PRIMARY = "ses_mgr00000000000000000345"
@@ -794,7 +795,8 @@ def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_whi
     assert "positions" not in readings["oc-strands"] and "timer" not in readings["oc-tripwire"]
     parts = [job.unit for job in oc_engine.JOBS if job.answers]             # no systemd unit: asked, never systemd
     assert all(readings[unit] == {"answer": {"ok": True, "said": f"{unit} answers"}}
-               for unit in parts if unit != "opencode")
+               for unit in parts if unit not in ("opencode", HEALTH))
+    assert readings[HEALTH]["answer"] is readings["claude-host"]["answer"]  # the host asked once: two rows judge it
     assert readings["opencode"] == {"answer": {"ok": True, "said": "opencode answers",
                                                 "cpu_sample": {"error": "no OpenCode process PID has been read yet"}}}
     assert not any(name.rsplit(".", 1)[0] in parts for name in shown) and not any(n.split(".")[0] in parts
@@ -894,7 +896,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
     import socket
     rows = {job.unit: job.answers for job in oc_engine.JOBS if job.answers}
     assert rows == {"opencode": "opencode", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
-                    "claude-host": "claude-host", "nexus-daemon": "workflowy",
+                    "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
     listener = socket.socket()
@@ -1228,3 +1230,202 @@ def test_watchdog_thresholds_are_the_managers_recorded_package():
     assert oc_engine.CLAUDE_PROCESS_EXCESS == 20
     assert oc_engine.CLAUDE_CLIMB_LOOKS == 3
     assert oc_engine.FAILING_AFTER == oc_engine.CALM_AFTER == 15 * M
+
+
+# ---------------------------------------------------------------------------------------------- host and count, apart
+# Desk-108 ([ap:R0UWHX]): the combined claude-host row let a standing count alarm hide a host that stopped answering
+# and any later surge. The host's one answer is now judged by two rows: HEALTH (answered in time) and claude-host (its
+# native processes against busy/active), which, while its alarm stands told, tells again at 20 above the count last
+# told to the primary.
+
+def host(native=8, busy=8, *, ok=True):
+    """The Claude host's one answer at a look, as job_readings hands it to both of its rows: answered in time with its
+    counts, or (ok=False) no answer within the deadline and so no count."""
+    heard = ({"ok": True, "elapsed_s": 0.2, "said": "fake host answers", "processes": native, "live": 1000,
+              "busy": busy} if ok else {"ok": False, "elapsed_s": 5.0, "said": "no real answer within 5 s"})
+    return {"claude-host": {"answer": heard}, HEALTH: {"answer": heard}}
+
+
+def count_alarm(w, native=28):
+    """The count's first alarm, unchanged: 20 above busy/active through the sustained window, then told once."""
+    w.jobs = host(native)
+    for minute in range(15):
+        assert watch(w, T + minute * M)["jobs_told"] == []
+    result = watch(w, T + 15 * M)
+    assert result["jobs_told"] == [("claude-host", "alarm")] and len(w.sent) == 1
+    assert result["jobs"][HEALTH] == "ok"
+    return result
+
+
+def test_the_host_is_asked_once_a_look_and_both_rows_judge_that_one_answer(monkeypatch):
+    asked = []
+    monkeypatch.setattr(oc_engine, "JOBS", tuple(job for job in oc_engine.JOBS if job.answers == "claude-host"))
+    monkeypatch.setattr(oc_engine, "answer", lambda job: asked.append(job.unit) or {
+        "ok": True, "said": "fake host answers", "processes": 50, "live": 60, "busy": 8})
+    readings = oc_engine.job_readings()
+    assert asked == ["claude-host"] and set(readings) == {"claude-host", HEALTH}
+    assert readings[HEALTH]["answer"] is readings["claude-host"]["answer"]
+    verdicts = oc_engine.judge_jobs(T, readings, None, {})
+    assert (verdicts["claude-host"]["state"], verdicts[HEALTH]["state"]) == ("watching", "ok")   # the count, not the host
+    late = {"ok": False, "elapsed_s": 5.2, "said": "it answered in 5.200 s", "processes": 8, "live": 9, "busy": 8}
+    verdicts = oc_engine.judge_jobs(T, {"claude-host": {"answer": late}, HEALTH: {"answer": late}}, None, {})
+    assert (verdicts["claude-host"]["state"], verdicts[HEALTH]["state"]) == ("ok", "watching")   # the host, not the count
+
+
+def test_a_host_that_stops_answering_is_told_on_its_own_while_the_count_alarm_stands(world):
+    """The host's failure is its own outage, told after its sustained window though the count's alarm already stands
+    told; the count's row holds its episode (no count is no news, never a second outage), and each row tells its own
+    recovery."""
+    count_alarm(world)
+    world.jobs = host(ok=False)                                             # the host stops answering
+    for minute in range(16, 31):
+        result = watch(world, T + minute * M)
+        assert result["jobs_told"] == [] and result["jobs"]["claude-host"] == "watching"
+    result = watch(world, T + 31 * M)
+    assert result["jobs_told"] == [(HEALTH, "alarm")] and len(world.sent) == 2
+    message = world.sent[1][1]
+    assert message.startswith(
+        "Engine check writes: BACKGROUND JOB DOWN: claude-host-health (the Claude Code host, which supervises the "
+        f"native sessions, continuous): unhealthy since {hhmm(T + 16 * M)}: no real answer within 5 s.")
+    assert "BACKGROUND JOB DOWN: claude-host (" not in message              # the count's alarm is not told twice
+    jobs = oc_engine.recall()["jobs"]
+    assert jobs["claude-host"]["outage"]["told"]["at"] == T + 15 * M        # its episode stands, as it was told
+    assert "count is unreadable at this look" in jobs["claude-host"]["reason"]
+    for minute in range(32, 40):                                            # both still down: each told once
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    world.jobs = host(28)                                                   # back, its count still above the line
+    for minute in range(40, 54):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    result = watch(world, T + 54 * M)                                       # fifteen quiet minutes after its last fault
+    assert result["jobs_told"] == [(HEALTH, "recovery")] and len(world.sent) == 3
+    assert world.sent[2][1].startswith("Engine check writes: BACKGROUND JOB BACK: claude-host-health (")
+    assert result["jobs"]["claude-host"] == "down" and oc_engine.recall()["jobs"]["claude-host"]["outage"]["told"]
+
+
+def test_a_host_that_cannot_answer_is_one_outage_never_a_second_for_its_missing_count(world):
+    world.jobs = host(ok=False)
+    for minute in range(15):
+        result = watch(world, T + minute * M)
+        assert result["jobs_told"] == [] and result["jobs"][HEALTH] == result["jobs"]["claude-host"] == "watching"
+    result = watch(world, T + 15 * M)
+    assert result["jobs_told"] == [(HEALTH, "alarm")] and len(world.sent) == 1
+    for minute in range(16, 40):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    count = oc_engine.recall()["jobs"]["claude-host"]
+    assert count.get("outage") is None and count["trouble_since"] is None and count["probe_bad_at"] is None
+    world.jobs = host(8)                                                    # it answers again, its count well
+    assert watch(world, T + 40 * M)["jobs"]["claude-host"] == "ok"           # nothing of the count's to end
+    for minute in range(41, 54):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    assert watch(world, T + 54 * M)["jobs_told"] == [(HEALTH, "recovery")] and len(world.sent) == 2
+
+
+def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_for_smaller_bursts(world, monkeypatch,
+                                                                                                    capsys):
+    """While the count's alarm stands, a native count 20 (CLAUDE_PROCESS_EXCESS) above the count last told to the
+    primary is told again and becomes the next baseline; 19 above is not, nor are seat-launch bursts that come and go
+    below it."""
+    count_alarm(world)                                                      # told at 28
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {"count": 28, "at": T + 15 * M, "told": True}
+    for minute, native in enumerate((30, 40, 47, 35, 29, 46, 47), start=16):   # bursts up to +19: quiet
+        world.jobs = host(native)
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    world.jobs = host(48)                                                   # +20
+    result = watch(world, T + 23 * M)
+    assert result["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 2
+    assert world.sent[1][1].startswith(
+        "Engine check writes: BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the native Claude processes against the "
+        f"Claude host's busy/active sessions, every minute): 48 Claude processes now, 20 above the 28 it told you at "
+        f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; busy excess 40; live excess -952")
+    assert "The engine check tells you again if the count rises 20 above 48, and once more" in world.sent[1][1]
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {"count": 48, "at": T + 23 * M, "told": True}
+    for minute, native in enumerate((67, 50, 60), start=24):                 # +19 above the new baseline: quiet
+        world.jobs = host(native)
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    world.jobs = host(68)
+    assert watch(world, T + 27 * M)["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 3
+    assert "68 Claude processes now, 20 above the 48 it told you at" in world.sent[2][1]
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None, **kw: {**world.unit, "installed": True})
+    monkeypatch.setattr(oc_engine.time, "time", lambda: T + 27 * M)
+    oc_engine.main(["status"])
+    assert "told Manager-Session-345 at 2027-01-15 08:27:00 UTC · tells again at 88 processes" in capsys.readouterr().out
+
+
+def test_a_refused_retelling_leaves_the_baseline_and_the_next_look_decides_again(world, monkeypatch):
+    """A refused send moves nothing: the next look measures from the count last told, so a rise still 20 above it is
+    told then, and one that fell back below it is not owed on."""
+    import oc_steer
+    count_alarm(world)                                                      # told at 28
+    real = oc_steer.oc_sessions
+    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: (_ for _ in ()).throw(ConnectionError("OpenCode down")))
+    world.jobs = host(50)
+    result = watch(world, T + 16 * M)
+    assert (result["jobs_told"], result["jobs_sent"]["outcome"], result["owed"]) == (
+        [("claude-host", "alarm")], "refused", True)
+    memory = oc_engine.recall()["jobs"]["claude-host"]
+    assert memory["count_told"]["count"] == 28 and memory["last_failure"]["what"] == "alarm" and len(world.sent) == 1
+    monkeypatch.setattr(oc_steer, "oc_sessions", real)
+    world.jobs = host(45)                                                   # fell back under +20: nothing owed on
+    assert watch(world, T + 17 * M)["jobs_told"] == [] and len(world.sent) == 1
+    world.jobs = host(49)                                                   # 21 above the 28 still told: told now
+    result = watch(world, T + 18 * M)
+    assert (result["jobs_told"], result["jobs_sent"]["outcome"]) == ([("claude-host", "alarm")], "delivered")
+    assert len(world.sent) == 2 and "49 Claude processes now, 21 above the 28 it told you" in world.sent[1][1]
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"]["count"] == 49
+
+
+def test_memory_from_before_the_split_keeps_its_told_alarm_and_adopts_its_count_without_a_ring(world):
+    """The first look under this code finds the combined row's told count alarm with no baseline and no row for the
+    host's answer: nothing is told (the count adopts its own count as the baseline, the host's answer is simply ok),
+    and the next telling waits for 20 above that count."""
+    told = {"at": T - 165 * M, "kind": "down", "since": T - 180 * M, "outcome": "delivered", "code": 0,
+            "message_id": "msg_old", "to": "Manager-Session-358", "detail": None}
+    old = {"first_look_at": T - 240 * M, "trouble_since": T - 180 * M, "restarts": None, "bookmark": None,
+           "bookmark_since": None, "probe_bad_at": T - M, "probe_good_since": None,
+           "claude_count": {"minute": int((T - M) // M), "count": 306, "above": True, "rising_looks": 1},
+           "answer": {"ok": True, "said": "old answer", "processes": 306, "live": 310, "busy": 7},
+           "last_look_at": T - M, "state": "down", "reason": "unhealthy since 05:00 UTC: old answer",
+           "outage": {"since": T - 180 * M, "opened_at": T - 165 * M, "told": told, "kind": "down",
+                      "reason": "unhealthy since 05:00 UTC: old answer", "facts": {"answer": "old answer"}},
+           "recovery": None, "last_alarm": told}
+    oc_engine.remember({"jobs": {"claude-host": old}})
+    world.jobs = host(305, busy=7)
+    result = watch(world, T)
+    assert result["jobs_told"] == [] and world.sent == []
+    assert (result["jobs"]["claude-host"], result["jobs"][HEALTH]) == ("down", "ok")
+    memory = oc_engine.recall()["jobs"]["claude-host"]
+    assert memory["count_told"] == {"count": 305, "at": T, "told": False}
+    assert memory["outage"]["told"] == told and memory["outage"]["since"] == T - 180 * M    # the same episode
+    world.jobs = host(324, busy=7)
+    assert watch(world, T + M)["jobs_told"] == [] and world.sent == []      # +19
+    world.jobs = host(325, busy=7)
+    assert watch(world, T + 2 * M)["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 1
+    assert f"325 Claude processes now, 20 above the 305 it counted at {hhmm(T)}" in world.sent[0][1]
+
+
+def test_one_recovery_ends_a_count_episode_through_its_retelling_and_a_host_gap(world):
+    count_alarm(world)                                                      # told at 28
+    world.jobs = host(50)
+    assert watch(world, T + 16 * M)["jobs_told"] == [("claude-host", "alarm")]   # told again
+    world.jobs = host(ok=False)                                             # four looks with no answer, no count
+    for minute in range(17, 21):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    world.jobs = host(8)                                                    # back, and well below the line
+    for minute in range(21, 35):                                            # quiet minutes counted from a seen count
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    result = watch(world, T + 35 * M)
+    assert result["jobs_told"] == [("claude-host", "recovery")] and len(world.sent) == 3
+    assert world.sent[2][1].startswith(
+        "Engine check writes: BACKGROUND JOB BACK: claude-host (the native Claude processes against the Claude host's "
+        f"busy/active sessions, every minute) runs well again (seen running again {hhmm(T + 21 * M)}), after 21 "
+        f"minutes ({hhmm(T)} to {hhmm(T + 21 * M)}; it was down).")
+    for minute in range(36, 40):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] is None and len(world.sent) == 3
+
+
+def test_a_retelling_in_the_brief_form_still_names_the_rise():
+    due = {"what": "alarm", "again": True, "outage": {"kind": "down", "since": T, "facts": {
+        "processes": 68, "baseline": {"count": 48, "at": T + 10 * M, "told": True}}}}
+    brief = oc_engine._within_cap("x" * 5000, [("claude-host", due)], T + 20 * M)
+    assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 68 Claude processes (20 above 48)" in brief

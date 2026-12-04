@@ -20,7 +20,9 @@
                                      the Claude host, the NEXUS daemon, two Windows tasks) by whether each answers, and
                                      tells the primary, once a job's runs keep failing, a run hangs, no run has
                                      ended well for too long, a service stays down, or the exporter's bookmark stands
-                                     still, and once when it runs well again. --dry-run looks and prints what it would
+                                     still, and once when it runs well again; the Claude host's native processes
+                                     standing 20 above its busy/active sessions are a row of their own, told again
+                                     at each 20 more than the count last told. --dry-run looks and prints what it would
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
                                      unreadable, table, workflowy, step, recovered) composes that message as of now and
                                      routes it the same way as a dry run, sending nothing.
@@ -266,6 +268,9 @@ class Job(NamedTuple):
 
 
 MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
+# The Claude host's own answer, judged apart from its process count (Desk-108, [ap:R0UWHX]): both rows read the one
+# answer the host gives at each look (job_readings), so neither outage hides the other.
+CLAUDE_HEALTH = "claude-host-health"
 # What the check watches beside the keeper: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E] (what should be
 # running), less the keeper and this check, and the vendor's cloudflared-update; the daily pass among them (a start it
 # could not make fails its unit). A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export
@@ -273,7 +278,9 @@ MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
 # systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon, and the Windows tasks
 # that leave a file behind) are watched by the fact their row's check reads (answer); the one left out, the sign-in task
 # agent-ecosystem-start-after-reboot, runs once at sign-in, and whether it is switched on only Task Scheduler can say,
-# through Windows: the daily pass looks at it.
+# through Windows: the daily pass looks at it. The Claude host's answer is judged twice: CLAUDE_HEALTH, whether the
+# host answers in time (its row of ✅ A HEALTHY SYSTEM), and claude-host, its native processes against its busy/active
+# sessions (the count alarm, [ap:827QN4]).
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
@@ -300,7 +307,9 @@ JOBS = (
     Job("payload-proxy", "the payload proxy for OpenCode provider traffic, 127.0.0.1:4097, continuous",
         answers="127.0.0.1:4097"),
     Job("manager-app", "the Manager App, desktop and phone, 127.0.0.1:9911, continuous", answers="127.0.0.1:9911"),
-    Job("claude-host", "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
+    Job("claude-host", "the native Claude processes against the Claude host's busy/active sessions, every minute",
+        answers="claude-host"),
+    Job(CLAUDE_HEALTH, "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
     Job("nexus-daemon", "the Workflowy MCP daemon (NEXUS), port 8766 on Windows, continuous", answers="workflowy"),
     Job("oc-tripwire-e", "the E: sentinel watcher, a Windows task, its heartbeat every 5 minutes", 5 * MINUTE,
         answers="file:/mnt/c/ProgramData/oc-tripwire/state.json"),
@@ -315,7 +324,8 @@ POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (i
 ANSWER_WAIT = 3.0             # seconds a part with no systemd unit has to answer (start_after_reboot.sh gives 3 s)
 # Manager-Session-357's reading under Dan's approval, [ap:D21SGS]; not Dan's own numbers.
 REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a connection or response headers
-CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's busy/active sessions ([ap:O1GL9M])
+CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's busy/active sessions ([ap:O1GL9M]);
+#                              while that alarm stands told, also how far above the count it last told it tells again
 CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
 WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host")
 PROC = Path("/proc")
@@ -382,10 +392,11 @@ def export_positions() -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
+#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded, asked once a look and judged by two rows (claude-host-health: answered in time; claude-host: the count). Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts anything.,
 # ]
 def answer(job: Job) -> dict:
-    """Read a real cheap answer for the three watchdog rows, including full-body latency and count facts.
+    """Read a real cheap answer for the three watchdog parts, including full-body latency and count facts (the Claude
+    host's, read once a look, is judged by two rows: CLAUDE_HEALTH and claude-host).
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
     only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
@@ -502,10 +513,15 @@ def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
     (unit_state), and while a timer runs, its job's runs from the journal (job_runs) and the exporter's positions; a
     watchdog rows → {answer}, a real answer within REAL_ANSWER_WAIT across the complete call. OpenCode CPU comes from
-    proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT."""
+    proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT.
+    Rows that answer at one place share its one answer: the Claude host is asked once a look, and claude-host and
+    CLAUDE_HEALTH each judge that answer."""
     memory = memory or {}
-    readings = {}
+    readings, heard_at = {}, {}
     for job in JOBS:
+        if job.answers in heard_at:     # asked already at this look: the same answer, judged by this row too
+            readings[job.unit] = {"answer": heard_at[job.answers]}
+            continue
         if job.answers:
             watchdog = job.answers in WATCHDOG_ANSWERS
             heard = _within(REAL_ANSWER_WAIT if watchdog else 2 * ANSWER_WAIT, lambda job=job: answer(job))
@@ -521,6 +537,7 @@ def job_readings(memory: dict | None = None) -> dict:
                 else:
                     heard["cpu_sample"] = {"error": "no OpenCode process PID has been read yet"}
             readings[job.unit] = {"answer": heard}
+            heard_at[job.answers] = heard
             continue
         seen = readings[job.unit] = {"service": unit_state(f"{job.unit}.service", user=job.user)}
         if job.every:
@@ -650,12 +667,20 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
     every look; a part with no unit that does not answer, or a Windows task's file older than two of its periods and a
     minute) and unreadable, each once it has lasted five minutes; else watching (a fault not yet past its limit),
     ok (its newest run passed and none has failed for fifteen minutes), off (switched off or not installed: Dan's
-    switch) or halted (the tripwire's halt stands: quiet). The three real-answer watchdogs use FAILING_AFTER and
-    CALM_AFTER, not the older connection-only rows' five-minute rule."""
+    switch) or halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, and
+    the Claude host's answer, CLAUDE_HEALTH, and its count, claude-host) use FAILING_AFTER and CALM_AFTER, not the
+    older connection-only rows' five-minute rule; the count holds its episode at a look without a count, and while
+    its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the count last told (again)."""
     return {job.unit: _job_verdict(now, job, readings.get(job.unit) or {}, halt, memory.get(job.unit) or {})
             for job in JOBS}
 
 
+# @beacon[
+#   id=oc-engine@_job_verdict,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=One job's verdict at each look under judge_jobs' rules. The Claude host's one answer is judged twice: claude-host-health by whether it answered in time (FAILING_AFTER and CALM_AFTER like the other real-answer watchdogs) and claude-host by its native processes against busy/active sessions (CLAUDE_PROCESS_EXCESS and the three-look climb); a look without a count holds the count's episode as it stands, so a host failure is never a second outage. While the count's alarm stands told, a look CLAUDE_PROCESS_EXCESS above the count last told (count_told) asks advance to tell it again; memory without that baseline adopts its look's count and never rings; the episode's end clears it.,
+# ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""
     from engine.seats.health import STALE_AFTER
@@ -701,42 +726,65 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                        f"{sample['ticks'] / sample['hz']:.3f} CPU s total; interval pending")
             carry["cpu_percent"] = percent
             fact += f"; CPU: {cpu}"
-        if job.answers == "claude-host":
+        count_row = job.answers == "claude-host" and job.unit != CLAUDE_HEALTH   # the host's own answer: CLAUDE_HEALTH
+        again, counted = False, {}
+        if count_row:
             count, live, busy = heard.get("processes"), heard.get("live"), heard.get("busy")
             previous = memory.get("claude_count") or {}
             carry["claude_count"] = None
-            if all(type(value) is int and value >= 0 for value in (count, live, busy)):
-                above = count - busy >= CLAUDE_PROCESS_EXCESS
-                minute = int(now // MINUTE)
-                consecutive = previous.get("minute") == minute - 1
-                rises = (previous.get("rising_looks", 0) + 1 if consecutive and previous.get("above") and
-                         count > previous["count"] else 1) if above else 0
-                if previous.get("minute") == minute:
-                    rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
-                carry["claude_count"] = {"minute": minute, "count": count, "above": above, "rising_looks": rises}
-                fresh = fresh and not above
-                fact += (f"; busy excess {count - busy}; live excess {count - live} "
-                         f"(alarm line {CLAUDE_PROCESS_EXCESS} against busy/active)")
-                if rises >= CLAUDE_CLIMB_LOOKS:
-                    fact += f"; count rising across {rises} consecutive minute looks above that line"
-            elif fresh:
-                fresh = False
-                fact += "; the process, live-session or busy-session count is unreadable"
+            if not all(type(value) is int and value >= 0 for value in (count, live, busy)):
+                # No count at this look: the host did not answer (CLAUDE_HEALTH tells that) or answered without one. No
+                # outage begins or ends here: an episode stands as it was, its quiet minutes waiting for a count seen
+                # below the line again.
+                carry["trouble_since"] = memory.get("trouble_since")
+                if memory.get("outage") or memory.get("trouble_since") or memory.get("probe_bad_at"):
+                    carry.update(probe_bad_at=now, probe_good_since=None)
+                return said("watching", f"{fact}; the process, live-session or busy-session count is unreadable at "
+                                        f"this look (whether the host answers is {CLAUDE_HEALTH}'s to tell)",
+                            answer=fact)
+            above = count - busy >= CLAUDE_PROCESS_EXCESS
+            minute = int(now // MINUTE)
+            consecutive = previous.get("minute") == minute - 1
+            rises = (previous.get("rising_looks", 0) + 1 if consecutive and previous.get("above") and
+                     count > previous["count"] else 1) if above else 0
+            if previous.get("minute") == minute:
+                rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
+            carry["claude_count"] = {"minute": minute, "count": count, "above": above, "rising_looks": rises}
+            fresh = not above   # its count alone: an answer that came late but counted is CLAUDE_HEALTH's fault
+            fact += (f"; busy excess {count - busy}; live excess {count - live} "
+                     f"(alarm line {CLAUDE_PROCESS_EXCESS} against busy/active)")
+            if rises >= CLAUDE_CLIMB_LOOKS:
+                fact += f"; count rising across {rises} consecutive minute looks above that line"
+            # While its alarm stands told, a count CLAUDE_PROCESS_EXCESS above the one it last told is told again; that
+            # baseline moves only with an alarm handed over (_settle). Memory kept before this rule holds none: this
+            # look's count becomes it, and never rings.
+            told = (memory.get("outage") or {}).get("told")
+            base = memory.get("count_told") if told else None
+            if told and not base:
+                base = carry["count_told"] = {"count": count, "at": now, "told": False}
+            again = bool(base) and above and count >= base["count"] + CLAUDE_PROCESS_EXCESS
+            counted = {"processes": count, "baseline": base}
         if fresh:
+            good = now
             if watchdog and carry["probe_bad_at"] is not None:
                 carry["probe_good_since"] = memory.get("probe_good_since") or now
                 if now - carry["probe_bad_at"] < CALM_AFTER:
                     return said("watching", fact + "; well again after fifteen quiet minutes", answer=fact)
-                return said(OK, fact, good=carry["probe_good_since"])
-            return said(OK, fact, good=now)
+                good = carry["probe_good_since"]
+            if count_row:
+                carry["count_told"] = None   # an ok look ends its episode (advance tells the one recovery)
+            return said(OK, fact, good=good)
         if watchdog:
             carry.update(probe_bad_at=now, probe_good_since=None)
         since = carry["trouble_since"] = memory.get("trouble_since") or now
         words = job_words(job, "down", {"answer": fact}, since, now)
         after = FAILING_AFTER if watchdog else STALE_AFTER
-        if now - since < after:
+        if now - since < after and not again:
             return said("watching", f"{words}: told if it lasts {_minutes(after)}", answer=fact)
-        return said("down", words, kind="down", since=since, answer=fact)
+        verdict = said("down", words, kind="down", since=since, answer=fact, **counted)
+        if again:
+            verdict["again"] = True
+        return verdict
     error = switch.get("error") or service.get("error") or runs.get("error")
     if not error and not switch.get("installed"):
         return said("off", "not installed here")
@@ -936,16 +984,25 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
             f"({facts.get('sub') or '?'}{result})")
 
 
-def job_alarm_text(job: Job, outage: dict, now: float) -> str:
-    """One job's alarm: what is wrong since when, and where to look."""
+def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -> str:
+    """One job's alarm: what is wrong since when, and where to look. The Claude count's says when it tells again, and
+    told again (``again``: CLAUDE_PROCESS_EXCESS above the count it last told) leads with the rise."""
     user = " --user" if job.user else ""
     look = ("Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: its read-only check, and the guide that brings it back"
             if job.answers else
             f"Look: journalctl{user} -u {job.unit} -n 50 --no-pager · systemctl{user} status {job.unit}"
             + (f" · {LAUNCHER} export status" if job.bookmark else "") + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]")
-    return "\n".join([f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
-                      f"{job_words(job, outage['kind'], outage.get('facts') or {}, outage['since'], now)}.", look,
-                      "The engine check tells you once more when it runs well again."])
+    facts = outage.get("facts") or {}
+    count, base = facts.get("processes"), facts.get("baseline") or {}
+    head = f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
+    if again and count is not None and base:
+        head = (f"BACKGROUND JOB {outage['kind'].upper()}, RISEN AGAIN: {job.unit} ({job.what}): {count} Claude "
+                f"processes now, {count - base['count']} above the {base['count']} "
+                f"{'it told you' if base.get('told') else 'it counted'} at {_when(base.get('at'), now)}; ")
+    tail = ("The engine check tells you once more when it runs well again." if count is None else
+            f"The engine check tells you again if the count rises {CLAUDE_PROCESS_EXCESS} above {count}, and once "
+            "more when it runs well again.")
+    return "\n".join([head + f"{job_words(job, outage['kind'], facts, outage['since'], now)}.", look, tail])
 
 
 def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | None = None) -> str:
@@ -967,14 +1024,22 @@ def _family(kind: str) -> str:
     return kind if kind in (TABLE, WORKFLOWY, STEP) else "silent"
 
 
+# @beacon[
+#   id=oc-engine@advance,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The told-once machine for the keeper and every background job: the memory after a look and what is owed the primary. An alarm once per outage (owed until handed over), and again only when the verdict asks (the Claude count risen CLAUDE_PROCESS_EXCESS above the count last told; owed only at a look that still finds it so); one recovery when the outage ends. The keeper's silence, table, Workflowy and step outages are separate families; a job's faults are one outage.,
+# ]
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
     """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
-    outage}. An alarm once per outage (owed until it is handed over), one recovery when it ends. A keeper that does not
-    pass, one that cannot read its table, one whose passes cannot reach Workflowy and one with a step that keeps raising
-    are four outages, each told: one that becomes another (a silence that becomes the table as it passes again on a
-    table it cannot read, Workflowy unreachable that becomes a silence, a raising step that becomes a silence) opens a
-    new one. A background job's memory is advanced the same way, one job at a time: its faults are one outage (failing
-    that becomes hung is still one), ended when it is ok."""
+    outage, again (an alarm told once more)}. An alarm once per outage (owed until it is handed over), and once more
+    whenever a look's verdict asks for it (``again``: the Claude count risen CLAUDE_PROCESS_EXCESS above the count it
+    last told; a refused one is not owed on, the next look decides again), one recovery when it ends. A keeper that
+    does not pass, one that cannot read its table, one whose passes cannot reach Workflowy and one with a step that
+    keeps raising are four outages, each told: one that becomes another (a silence that becomes the table as it passes
+    again on a table it cannot read, Workflowy unreachable that becomes a silence, a raising step that becomes a
+    silence) opens a new one. A background job's memory is advanced the same way, one job at a time: its faults are one
+    outage (failing that becomes hung is still one), ended when it is ok."""
     new = {**memory, **verdict["carry"], "last_look_at": now, "state": verdict["state"], "reason": verdict["reason"]}
     outage = memory.get("outage")
     if outage and verdict["kind"] and _family(outage["kind"]) != _family(verdict["kind"]):
@@ -983,7 +1048,9 @@ def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]
         outage = {**(outage or {"since": verdict["silent_since"], "opened_at": now, "told": None}),
                   "kind": verdict["kind"], "reason": verdict["reason"], "facts": verdict["facts"]}
         new.update(outage=outage, recovery=None)    # a new silence supersedes a recovery not yet told
-        return new, (None if outage.get("told") else {"what": "alarm", "outage": outage})
+        if not outage.get("told"):
+            return new, {"what": "alarm", "outage": outage}
+        return new, ({"what": "alarm", "outage": outage, "again": True} if verdict.get("again") else None)
     if outage and verdict["state"] in ("passing", OK):
         new.update(outage=None, recovery={**outage, "resumed_at": verdict["last_pass_at"], "pass": verdict["pass"]})
     return new, ({"what": "recovery", "outage": new["recovery"]} if new.get("recovery") else None)
@@ -1059,14 +1126,15 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies and Claude process/live counts use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery. Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies and the Claude host's one answer use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery, the host's answer judged as two rows (claude-host-health: answered in time; claude-host: native processes against busy/active, told again at CLAUDE_PROCESS_EXCESS above the count last told while its alarm stands). Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
     """One look → {state, reason, told (alarm · recovery · None), sent, owed, memory, jobs ({unit: state}), jobs_told
-    ([(unit, alarm · recovery)]), jobs_sent}. ``world`` (tests) passes the unit's reading (``unit``) and the jobs'
-    (``jobs``), what is read from systemd or real-answer probes. Prior job memory supplies the CPU baseline and the
-    same stored job verdict machinery carries count trends and sustained trouble; no second alarm path."""
+    ([(unit, alarm · recovery)]: an alarm told again is an alarm), jobs_sent}. ``world`` (tests) passes the unit's
+    reading (``unit``) and the jobs' (``jobs``), what is read from systemd or real-answer probes. Prior job memory
+    supplies the CPU baseline and the same stored job verdict machinery carries count trends, the count told and
+    sustained trouble; no second alarm path."""
     world = world or {}
     now = time.time() if now is None else now
     with _alone() as alone:
@@ -1099,12 +1167,17 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
 
 def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
     """What one send changes in a memory (the keeper's, or one job's): an alarm handed over is told, a recovery handed
-    over is done; one refused before it was handed over stays owed, and says why (last_failure)."""
+    over is done; one refused before it was handed over stays owed, and says why (last_failure). An alarm handed over
+    that states the Claude count makes that count the one told (count_told), the baseline its next telling is measured
+    from; a refused one leaves the baseline where it was."""
     record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
     if sent["outcome"] in ("delivered", "dispatched"):
         if owed["what"] == "alarm":
             memory["outage"] = {**memory["outage"], "told": record}
             memory["last_alarm"] = record
+            count = (owed["outage"].get("facts") or {}).get("processes")
+            if count is not None:
+                memory["count_told"] = {"count": count, "at": now, "told": True}
         else:
             memory["recovery"] = None
             memory["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
@@ -1123,13 +1196,23 @@ def _tell_jobs(now: float, verdicts: dict, memory: dict, *, dry_run: bool, patie
             owed.append((unit, due))
     if not owed:
         return new, [], None
-    text = "\n\n".join(job_alarm_text(by_unit[unit], due["outage"], now) if due["what"] == "alarm" else
+    text = "\n\n".join(job_alarm_text(by_unit[unit], due["outage"], now, again=due.get("again", False))
+                       if due["what"] == "alarm" else
                        job_recovery_text(by_unit[unit], due["outage"], now,
                                          failure=(memory.get(unit) or {}).get("last_failure")) for unit, due in owed)
     sent = send(_within_cap(text, owed, now), dry_run=dry_run, patience=patience)
     for unit, due in owed:
         _settle(new[unit], due, sent, now)
     return new, [(unit, due["what"]) for unit, due in owed], sent
+
+
+def _risen(due: dict) -> str:
+    """The brief form's words for an alarm told again: the Claude count now, and the count it rose from."""
+    facts = due["outage"].get("facts") or {}
+    count, base = facts.get("processes"), facts.get("baseline") or {}
+    if not due.get("again") or count is None or not base:
+        return ""
+    return f", risen again to {count} Claude processes ({count - base['count']} above {base['count']})"
 
 
 def _within_cap(text: str, owed: list, now: float) -> str:
@@ -1143,7 +1226,7 @@ def _within_cap(text: str, owed: list, now: float) -> str:
     tail = ("Look: journalctl -u ‹unit› -n 50 --no-pager (--user for a user unit) · each one's row on ✅ A HEALTHY "
             "SYSTEM [ap:813C0E]\nThe engine check tells you once more when each runs well again.")
     lines = [f"- {unit}: " + (f"{due['outage']['kind'].upper()} since {_when(due['outage']['since'], now)}"
-                              if due["what"] == "alarm" else
+                              + _risen(due) if due["what"] == "alarm" else
                               f"runs well again (it was {due['outage']['kind']} from "
                               f"{_when(due['outage']['since'], now)})") for unit, due in owed]
     for keep in range(len(lines), 0, -1):    # as many as fit, then how many more
@@ -1439,10 +1522,12 @@ def status(as_json: bool) -> int:
             mine = jobs.get(job.unit) or {}
             if mine.get("state") in (OK, None) and not mine.get("outage") and job.answers not in WATCHDOG_ANSWERS:
                 continue
-            o = mine.get("outage")
+            o, base = mine.get("outage"), mine.get("count_told")
             told = "" if not o else (f" · ⚠️ outage since {_at(o['since'])}, told "
                                      f"{(o.get('told') or {}).get('to') or 'the primary'} at {_at(o['told']['at'])}"
                                      if o.get("told") else f" · ⚠️ outage since {_at(o['since'])}, NOT yet told")
+            if o and o.get("told") and base:
+                told += f" · tells again at {base['count'] + CLAUDE_PROCESS_EXCESS} processes"
             print(f"  {job.unit}: {mine.get('state')} · {mine.get('reason')}{told}")
     print(f"Daily: {DAILY}.timer · installed {'yes' if daily_timer['installed'] else 'no'} · enabled "
           f"{daily_timer['enabled']} · active {daily_timer['active']} · "
