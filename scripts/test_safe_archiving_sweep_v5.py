@@ -4,9 +4,9 @@ Written before the production fix by the dedicated test author Dan asked for (Un
 [ap:OWA38Y]). The contract is rev 5's §6.2(4) and §7.3: CF-12 (S3 reads the report outside fenced examples), CF-13
 and CF-19 (S4 anywhere beneath the root, bare verdict and decision layouts), CF-16 (S1's legacy layouts; a stale DRAFT
 payload needs its matching explicit acceptance), CF-21 (everything at or beneath a live or unclear socket stays, in
-the sweep's gate and in the cut's ripeness), CF-22 (S3's title exclusions) and S5 (pages directly in a Working-notes
-placement, five complete work days). The Conductor's readings, Q&A [ap:57Q74R]: S5 is an independent five-work-day
-rule that does not inherit S3's title exclusions; nested S4 never lets a typed Result or a DRAFT Consolidation FINAL
+the sweep's gate and in the cut's ripeness), the replacement of CF-22's title exclusions by the page's own markers,
+and S5 (pages directly in a Working-notes placement, five complete work days). S5 is an independent five-work-day
+rule; nested S4 never lets a typed Result or a DRAFT Consolidation FINAL
 bypass S3 or S1; root-level S4 behaviour is left as it is here.
 
 Every case drives public behaviour or an existing seam (oc_freeze_sweep.matches and sweep, oc_archive_cut.plan_cut and
@@ -300,7 +300,7 @@ def test_the_lead_case_end_to_end_freezes_the_finished_socket_and_never_the_unfi
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# CF-22 · S3 never takes a page titled as unfinished (§7.3 S3, rev 5)
+# S3 reads the page's newest marker, never a status word in its title
 # ---------------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("title", [
@@ -310,9 +310,26 @@ def test_the_lead_case_end_to_end_freezes_the_finished_socket_and_never_the_unfi
     "[ap:SOCKET] ⚖️ RESULT · Leg 14 · HELD",
     "[ap:SOCKET] ⚖️ RESULT · Leg 1 · continues",
     "[ap:SOCKET] ⚖️ RESULT · Leg 2 · continuing"])
-def test_s3_never_takes_a_page_titled_continuing_dispatched_running_partial_or_held(title):
-    """Even with a real `## Result` last, a title that says the work goes on keeps the page out of S3."""
-    assert filed("prompt\n\n## Result\n\nThe report so far.\n", title) is None
+def test_s3_takes_a_finished_page_whatever_continuing_dispatched_running_partial_or_held_title_it_has(title):
+    """A finished leg's newest real Result wins over every former title exclusion."""
+    assert filed("prompt\n\n## Result\n\nThe finished leg's report.\n", title) == "S3"
+
+
+@pytest.mark.parametrize("marker", ["PARTIAL", "Continuation"])
+def test_a_newest_unfinished_marker_is_neither_s3_nor_s4(marker):
+    note = "## Result\nThe earlier report.\n" + gate_record(artifact="Decision") + f"\n## {marker}\nWork resumed.\n"
+    assert filed(note, "[ap:SOCKET] ⚖️ DECISION · done") is None
+
+
+@pytest.mark.parametrize("title", [
+    "[ap:SOCKET] ⚖️ DECISION · on a leg that continues",
+    "[ap:SOCKET] ⚖️ DECISION · accept the DISPATCHED result",
+    "[ap:SOCKET] ⚖️ DECISION · RUNNING",
+    "[ap:SOCKET] ⚖️ DECISION · PARTIAL",
+    "[ap:SOCKET] ⚖️ DECISION · HELD",
+])
+def test_s4_reads_a_completed_decision_not_its_title_status_words(title):
+    assert filed(gate_record(artifact="Decision", status="accepted"), title) == "S4"
 
 
 def test_s3_still_takes_a_page_titled_done():
@@ -473,6 +490,15 @@ def test_s1_never_takes_acceptance_from_a_title_a_plan_an_older_revision_or_a_qu
     assert "[ap:UNITS1]" not in rules(unit_with(note, title, *extra))
 
 
+@pytest.mark.parametrize("status, accepted", [("DRAFT", False), ("PARTIAL", False), ("accepted", True)])
+def test_s1_reads_the_acceptance_decisions_own_status_not_its_title(status, accepted):
+    decision = acceptance(1)
+    decision["note"] = decision["note"].replace("  artifact: Decision", f"  artifact: Decision\n  status: {status}")
+    decision["name"] += " · on a leg that continues"
+    got = rules(unit_with(stale_draft(1), final_title(), decision))
+    assert (got.get("[ap:UNITS1]") == "S1") is accepted
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # CF-13 and CF-19 · S4 takes typed decisions, verdicts and handoffs anywhere beneath the root (§7.3 S4, rev 5)
 # ---------------------------------------------------------------------------------------------------------------
@@ -585,21 +611,20 @@ def test_a_title_that_merely_mentions_a_decision_is_no_record(title):
     assert rules([page("p", title, ROOT, "Plain prose about the decision to come.\n")]) == {}
 
 
-@pytest.mark.parametrize("title, note", [
+@pytest.mark.parametrize("title, note, expected", [
     pytest.param("[ap:LEGBYP] ⚖️ RESULT · Leg 2 · continues", "prompt\n\n## Result\n\n" + RESULT_RECORD + "round 1\n",
-                 id="a-typed-result-in-a-leg-titled-continues"),
+                 "S3", id="a-typed-result-in-a-leg-titled-continues"),
     pytest.param("[ap:LEGBYP] ⚖️ DISPATCHED · RESULT · QUICK · Leg 5", "prompt\n\n## Result\n\n" + RESULT_RECORD,
-                 id="a-typed-result-in-a-leg-titled-dispatched"),
+                 "S3", id="a-typed-result-in-a-leg-titled-dispatched"),
     pytest.param("[ap:LEGBYP] ⚖️ RESULT · Leg 3", "prompt\n\n## Result\n\n" + RESULT_RECORD + "\n## PARTIAL\n"
-                                                  "round 2 running\n", id="a-typed-result-above-a-later-partial"),
+                                                  "round 2 running\n", None, id="a-typed-result-above-a-later-partial"),
     pytest.param("[ap:LEGBYP] ⚖️ CONSOLIDATION · DRAFT · FINAL · covers Unit S · rev 1",
                  gate_record(artifact="Consolidation", kind="FINAL", status="DRAFT", rev=1,
-                             covers={"scope": "[ap:UNITS1]"}), id="a-draft-consolidation-final"),
+                             covers={"scope": "[ap:UNITS1]"}), None, id="a-draft-consolidation-final"),
 ])
-def test_s4_below_the_root_never_bypasses_s3_or_s1(title, note):
-    """Q&A [ap:57Q74R]: nested S4 types decisions, verdicts and handoffs. A typed Result that S3's title or ending
-    rules keep out, and a DRAFT Consolidation that S1 does not accept, are matched by no rule."""
-    assert rules([folder(), page("leg", title, "impl", note)]).get("[ap:LEGBYP]") is None
+def test_s4_below_the_root_never_bypasses_s3_or_s1(title, note, expected):
+    """Nested S4 never substitutes for S3's actual ending or S1's acceptance; title words decide neither."""
+    assert rules([folder(), page("leg", title, "impl", note)]).get("[ap:LEGBYP]") == expected
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -836,21 +861,21 @@ def test_s5_measures_untouched_over_the_whole_page(monkeypatch):
     assert rule == "S5" and gate is not None
 
 
-@pytest.mark.parametrize("title, note", [
-    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 1 · continues", "prompt\n\n## Result\nround 1", id="continues"),
-    pytest.param("[ap:TITLED] ⚖️ DISPATCHED · RESULT · QUICK · Leg 5", "prompt\n\n## Result\ndone", id="DISPATCHED"),
-    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 3 · RUNNING", "prompt only", id="RUNNING"),
-    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 4 · PARTIAL", "prompt\n\n## PARTIAL\nstopped", id="PARTIAL"),
-    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 14 · HELD", "prompt\n\n## PARTIAL\nheld", id="HELD"),
+@pytest.mark.parametrize("title, note, expected", [
+    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 1 · continues", "prompt\n\n## Result\nround 1", "S3", id="continues"),
+    pytest.param("[ap:TITLED] ⚖️ DISPATCHED · RESULT · QUICK · Leg 5", "prompt\n\n## Result\ndone", "S3", id="DISPATCHED"),
+    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 3 · RUNNING", "prompt only", "S5", id="RUNNING"),
+    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 4 · PARTIAL", "prompt\n\n## PARTIAL\nstopped", "S5", id="PARTIAL"),
+    pytest.param("[ap:TITLED] ⚖️ RESULT · Leg 14 · HELD", "prompt\n\n## PARTIAL\nheld", "S5", id="HELD"),
 ])
-def test_s5_is_independent_of_s3s_title_exclusions(monkeypatch, title, note):
-    """Q&A [ap:57Q74R]: S5 does not inherit S3's title exclusions. A page titled as unfinished, directly in Working
-    notes, is listed as S5 and held by the five-day window at three work days, and is S5 and free at five."""
+def test_s5_remains_independent_while_finished_pages_are_s3_whatever_their_title(monkeypatch, title, note, expected):
+    """A real Result uses S3's window; other pages directly in Working notes still use S5's five days."""
     rows = [program_root(), working_notes(), page("titled", title, "wn", note)]
     three = run(monkeypatch, rows, work_days(3))
     rule, gate = verdicts(three).get("[ap:TITLED]", (None, None))
-    assert rule == "S5" and gate is not None and "[ap:TITLED]" not in free(three)
-    assert verdicts(run(monkeypatch, rows, work_days(5))).get("[ap:TITLED]") == ("S5", None)
+    assert rule == expected
+    assert (gate is None and "[ap:TITLED]" in free(three)) is (expected == "S3")
+    assert verdicts(run(monkeypatch, rows, work_days(5))).get("[ap:TITLED]") == (expected, None)
 
 
 def test_s5_keeps_every_ordinary_gate(monkeypatch):
@@ -934,7 +959,7 @@ def test_neither_the_sweep_nor_the_cut_needs_historic_backfill_state(monkeypatch
             page("job", "[ap:JOB001] ⚡ QUICK · a finished job", "impl", "prompt\n\n## Result\ndone"),
             folder("b1", "[ap:B1UNIT] 📁 Unit B1 · historic backfill #pinned"),
             page("b1leg", "[ap:B1LEG9] ⚖️ RESULT · B1 Leg 9 · continues", "b1", "prompt\n\n## Result\nround 1")]
-    assert free(run(monkeypatch, rows, work_days(3))) == ["[ap:JOB001]"]
+    assert free(run(monkeypatch, rows, work_days(3))) == ["[ap:B1LEG9]", "[ap:JOB001]"]
     plan = A.plan_cut(CUT_ROOT, [node(1, "⚡ a finished job"), node(2, "📁 Unit B1 #pinned")], ripe_facts([]),
                       now=CUT_NOW)
     assert (plan["candidates"], plan["holds"], moved_ids(plan)) == ([], [], [])

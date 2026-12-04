@@ -67,33 +67,44 @@ class DailyRunner(unittest.TestCase):
         self.assertEqual(D.plan_holds({"holds": [], "warnings": ["journal: 2 malformed lines skipped"]}), [])
         self.assertEqual(D.plan_holds({"holds": ["live sessions unclear: x"]}), ["live sessions unclear: x"])
 
-    def one_program(self, args, *, facts=None, sweeps=None):
+    def one_program(self, args, *, facts=None, sweeps=None, events=None):
         working = row(1, "📁 Working notes")
         done = row(2, "⚡ QUICK · done #frozen", working["uuid"], note="## Result\ndone")
+        events = [] if events is None else events
+        plan_cut = D.cut.plan_cut
 
         async def read_program(wf, program):
             return dict(ROOT), {"id": "parent"}, [working, done], {}
 
         async def read_facts(wf, program, root, rows, interface):
+            events.append("facts")
             return ripe_facts([done["uuid"]]) if facts is None else facts
 
+        def plan(*args, **kwargs):
+            events.append("plan")
+            return plan_cut(*args, **kwargs)
+
         async def sweep(wf, program, *, apply=False, now=None, inventory=None):
+            events.append("sweep")
             sweeps.append((program, apply, [r["uuid"] for r in inventory[1]]))
             return {**SWEEP, "apply": apply}
 
         with patch.object(D.cut, "read_program", read_program), patch.object(D.cut, "read_facts", read_facts), \
-                patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(A.time, "time", return_value=NOW):
+                patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(D.cut, "plan_cut", plan), \
+                patch.object(A.time, "time", return_value=NOW):
             return asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
 
-    def test_the_sweep_runs_before_each_plan_and_apply_alone_never_applies_it(self):
-        """§7.3: a dry run before the plan, with its own switch; --apply alone leaves it a dry run."""
-        sweeps = []
-        dry = self.one_program(type("Args", (), {"min_mib": 0, "apply": False})(), sweeps=sweeps)
+    def test_the_sweep_runs_after_each_plan_and_apply_alone_never_applies_it(self):
+        """The cut plans first, even when held; the sweep's separate switch is unchanged."""
+        sweeps, events = [], []
+        dry = self.one_program(type("Args", (), {"min_mib": 0, "apply": False})(), sweeps=sweeps, events=events)
         self.assertEqual((dry["outcome"], dry["holds"], dry["moves"]), ("would_cut", [], 1))
         held_apply = self.one_program(type("Args", (), {"min_mib": 0, "apply": True, "sweep_apply": False})(),
                                       facts={**ripe_facts([]), "unavailable": "the daemon has no node.freeze.status yet"},
-                                      sweeps=sweeps)
-        swept = self.one_program(type("Args", (), {"min_mib": 0, "apply": False, "sweep_apply": True})(), sweeps=sweeps)
+                                      sweeps=sweeps, events=events)
+        swept = self.one_program(type("Args", (), {"min_mib": 0, "apply": False, "sweep_apply": True})(),
+                                 sweeps=sweeps, events=events)
+        self.assertEqual(events, ["facts", "plan", "sweep"] * 3)
         self.assertEqual([apply for _, apply, _ in sweeps], [False, False, True])
         self.assertEqual(sweeps[0][2][1], "00000002-1111-2222-3333-444444444444")  # the cut's own inventory, no 2nd read
         self.assertEqual(dry["sweep"], {"apply": False, "would_freeze": 1, "by_rule": {"S3": 1},
@@ -105,6 +116,15 @@ class DailyRunner(unittest.TestCase):
         self.assertEqual(held_apply["outcome"], "held")
         self.assertIn("the daemon has no node.freeze.status yet (Unit N is not live)", D.line_for(held_apply))
         self.assertEqual(held_apply["owner"]["reach"], "none")
+
+    def test_the_sweep_still_runs_after_a_raised_plan(self):
+        events = []
+        with patch.object(D.cut, "plan_cut", side_effect=ValueError("plan failed")):
+            result = self.one_program(type("Args", (), {"min_mib": 0, "apply": False})(), sweeps=[], events=events)
+        self.assertEqual(events, ["facts", "plan", "sweep"])
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["error"], "ValueError: plan failed")
+        self.assertEqual(result["sweep"]["would_freeze"], 1)
 
     def test_a_frozen_root_still_waiting_is_named_with_its_reason(self):
         facts = ripe_facts(["00000002-1111-2222-3333-444444444444"], days=["2026-11-24"])
@@ -143,6 +163,68 @@ class DailyRunner(unittest.TestCase):
                   {"event": "deleted", "dock": "d2"}]
         pending = D.pending_cuts(events)
         self.assertEqual([(p["dock"], p["nodes"], p["working_lane"]) for p in pending], [("d1", 5, 1)])
+
+
+def test_the_cut_finishes_before_the_sweep_even_when_apply_raises(monkeypatch):
+    events = []
+    root = inventory_row(row(0, "[ap:ROOT] Program"))
+    done = inventory_row(row(1, "a finished page #frozen", root["id"]))
+
+    async def read_program(*args):
+        return root, {"id": "parent"}, [root, done], {}
+
+    async def read_facts(*args):
+        events.append("facts")
+        return ripe_facts([done["id"]])
+
+    async def apply_cut(*args, **kwargs):
+        events.append("cut")
+        raise RuntimeError("cut failed")
+
+    async def sweep(*args, **kwargs):
+        events.append("sweep")
+        return SWEEP
+
+    monkeypatch.setattr(D.cut, "read_program", read_program)
+    monkeypatch.setattr(D.cut, "read_facts", read_facts)
+    monkeypatch.setattr(D.cut, "apply_cut", apply_cut)
+    monkeypatch.setattr(D.oc_freeze_sweep, "sweep", sweep)
+    monkeypatch.setattr(A.time, "time", lambda: NOW)
+    args = type("Args", (), {"min_mib": 0, "apply": True})()
+    result = asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
+    assert events == ["facts", "cut", "sweep"]
+    assert result["outcome"] == "error" and result["error"] == "RuntimeError: cut failed"
+    assert result["sweep"]["would_freeze"] == 1
+
+
+def test_a_same_run_freeze_never_looks_like_a_missing_mark_in_the_cut_plan(monkeypatch):
+    events, register = [], []
+    root = inventory_row(row(0, "[ap:ROOT] Program"))
+    fresh = inventory_row(row(1, "a finished leg", root["id"], note="## Result\ndone"))
+
+    async def read_program(*args):
+        return root, {"id": "parent"}, [root, fresh], {}
+
+    async def read_facts(*args):
+        events.append("facts")
+        return ripe_facts(list(register))
+
+    async def sweep(*args, **kwargs):
+        events.append("sweep")
+        assert kwargs["apply"] is True
+        register.append(fresh["id"])  # the register sees the new freeze; the original inventory has no mark
+        return {**SWEEP, "apply": True}
+
+    monkeypatch.setattr(D.cut, "read_program", read_program)
+    monkeypatch.setattr(D.cut, "read_facts", read_facts)
+    monkeypatch.setattr(D.oc_freeze_sweep, "sweep", sweep)
+    monkeypatch.setattr(A.time, "time", lambda: NOW)
+    args = type("Args", (), {"min_mib": 1, "apply": False, "sweep_apply": True})()
+    result = asyncio.run(D.one_program(AncestorsWorkflowy(), "[ap:ROOT]", args))
+    assert events == ["facts", "sweep"] and register == [fresh["id"]]
+    assert result["outcome"] == "nothing_to_cut"
+    assert result["candidates"] == 0 and result["waiting"]["by"] == {}
+    assert "mark missing" not in D.line_for(result)
 
 
 def test_daily_seal_child_read_keeps_large_notes_in_the_file_transport(tmp_path, monkeypatch):

@@ -48,6 +48,23 @@ def test_a_notice_with_only_deliberate_holds_is_not_a_fault(tmp_path):
     assert "No faults need a repair" in text and "standing ruling" not in text
 
 
+@pytest.mark.parametrize("eligible, clause", [
+    (0, ""),
+    (int(0.8 * alerts.MIB), "0.8 MiB ripe, under the 1 MiB cut line"),
+    (alerts.MIB, ""),
+])
+def test_a_deliberate_hold_names_ripe_material_below_the_cut_line(eligible, clause):
+    row = retained("[ap:DRAIN1]", eligible=eligible,
+                   freeze_facts={"work_days": ["2026-12-03"], "live": [], "release": None})
+    assert alerts.notice_class(row) == "held_on_purpose"
+    text = alerts.program_issue(row)
+    assert ("under the 1 MiB cut line" in text) is bool(clause)
+    if clause:
+        assert clause in text
+    assert "frozen pages are waiting on window" in text and "Fix:" not in text
+    assert "no repair or release is requested" in text
+
+
 def test_scheduled_notice_persists_the_three_sections_without_running_an_archive(tmp_path, monkeypatch):
     report = {"apply": True, "archives": [], "programs": [retained("[ap:PAUSED]")],
               "quick_seals": [{"program": "[ap:KEPT01]", "outcome": "held", "hold_kind": "keep"}]}

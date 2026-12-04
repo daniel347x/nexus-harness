@@ -251,7 +251,7 @@ def still_large(row):
 #   id=oc-archive-alerts@program_issue,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Name every retained program with archived and remaining size and its cause. Only needs-a-fix lines carry repair hints; ordinary protected waits and programs waiting on Dan's word explain the retained state without calling it a fault or authorizing a release.,
+#   comment=Name every retained program with archived and remaining size and its cause. Held-on-purpose lines name ripe material under the 1 MiB cut line as well as protection waits. Only needs-a-fix lines carry repair hints; ordinary waits and programs waiting on Dan's word never request a repair or authorize a release.,
 # ]
 def program_issue(row, extra=""):
     """A named sized line; a repair hint only for a fault, never for a deliberate or inactive-program wait."""
@@ -274,6 +274,8 @@ def program_issue(row, extra=""):
     if category == "held_on_purpose":
         why = ("a quick program leaves whole when sealed, never by a cut" if row.get("outcome") == "quick" else
                "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {})))
+        if row.get("outcome") == "nothing_to_cut" and 0 < (row.get("eligible") or 0) < MIB:
+            why += f"; {mib(row['eligible'])} ripe, under the 1 MiB cut line"
         return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
                 " · no repair or release is requested")
     hint = clears(row)

@@ -104,10 +104,10 @@ def test_each_rule_matches_and_every_gate_holds_what_it_must(monkeypatch):
         "[ap:PINNED]": ("S4", "pin"),                # a pinned page is never frozen
         "[ap:LEDRES]": ("S3", "control record"),     # never inside a control record
         "[ap:LIVE01]": ("S3", "live socket"),        # a live session's socket
-        "[ap:CONT01]": ("S5", "window 3/5 work days"),  # titled as continuing: never S3; directly in Working notes,
-    }                                                # S5 (rev 5) takes it whatever its title, after five work days
+        "[ap:CONT01]": ("S3", None),                 # the finished leg's heading wins over its continuing title
+    }
     assert sorted(S.handle_of(m["row"]) for m in data["would_freeze"]) == \
-        ["[ap:DECIDE]", "[ap:QANDA1]", "[ap:REPORT]", "[ap:SOCK01]", "[ap:UNIT01]"]
+        ["[ap:CONT01]", "[ap:DECIDE]", "[ap:QANDA1]", "[ap:REPORT]", "[ap:SOCK01]", "[ap:UNIT01]"]
     assert data["applied"] == []
 
 
@@ -132,7 +132,8 @@ def test_apply_freezes_only_the_ungated_outermost_matches_with_their_rule_as_bas
     daemon = Daemon()
     data = run_sweep(monkeypatch, ["2026-11-21", "2026-11-23", "2026-11-24"], apply=True, daemon=daemon)
     sent = [(p["handles"], p["basis"], p["basis_ref"]) for _f, verb, p in daemon.calls if verb == "freeze"]
-    assert sorted(sent) == [(["[ap:DECIDE]"], "sweep_S4", "[ap:DECIDE]"), (["[ap:QANDA1]"], "sweep_S2", "[ap:QANDA1]"),
+    assert sorted(sent) == [(["[ap:CONT01]"], "sweep_S3", "[ap:CONT01]"),
+                            (["[ap:DECIDE]"], "sweep_S4", "[ap:DECIDE]"), (["[ap:QANDA1]"], "sweep_S2", "[ap:QANDA1]"),
                             (["[ap:REPORT]"], "sweep_S2", "[ap:REPORT]"), (["[ap:SOCK01]"], "sweep_S3", "[ap:SOCK01]"),
                             (["[ap:UNIT01]"], "sweep_S1", "[ap:FINAL1]")]
     S.print_sweep(data)
@@ -337,8 +338,8 @@ def test_each_root_gate_record_kind_closes_without_title_or_written_cutoff(artif
 
 @pytest.mark.parametrize("artifact", ["Result", "Consolidation"])
 def test_a_root_typed_result_or_consolidation_alone_is_no_s4_record(artifact):
-    """DECISION [ap:TZBKKU] item 1, at the root as below it: a typed Result is S3's to judge (its real ending and
-    title) and a Consolidation S1's (an accepted FINAL); the gate record alone closes nothing. These two kinds were
+    """DECISION [ap:TZBKKU] item 1, at the root as below it: a typed Result is S3's to judge (its real ending)
+    and a Consolidation S1's (an accepted FINAL); the gate record alone closes nothing. These two kinds were
     the former [Result] and [Consolidation] cases of the test above."""
     record = ev_row("record", name="[ap:RECORD] arbitrary words", note=gate(artifact=artifact), modified=200)
     human = ev_row("human", parent="record", modified=300)
@@ -465,7 +466,9 @@ def test_indented_or_inline_fenced_partial_cannot_cancel_the_actual_result(fence
 # --- the actual Result section, the FINAL's lineage and its decoys (test_oc_archive_scopes) ---------------------
 
 @pytest.mark.parametrize("note,closed", [("## Result\ndone", True), ("## Result\ndone\n## PARTIAL\nunfinished", False),
-    ("## PARTIAL\nold\n## Result\ndone", True), ("```md\n## Result\n```", False), ("done label", False)])
+    ("## PARTIAL\nold\n## Result\ndone", True), ("## Result\ndone\n## Continuation\nresumed", False),
+    ("## Continuation\nresumed\n## Result\ndone", True), ("## Result\ndone\n```md\n## Continuation\n```", True),
+    ("## Result\ndone\n> ## Continuation\nexample", True), ("```md\n## Result\n```", False), ("done label", False)])
 def test_socket_completion_is_the_actual_section_not_the_title(note, closed):
     socket = ev_row("socket", name="[ap:SOCKET] RESULT · done", note=note)
     closures, _finals = evidence([socket])
@@ -575,4 +578,3 @@ def test_finished_navigator_socket_closes_unfinished_prompt_only_and_untagged_do
     assert closures["navdone"]["lineage"] == ["navchild", "navdone"]
     # the unfinished prompt and the untagged socket are never S2; directly in Working notes, rev 5's S5 lists them
     assert swept_rules(rows) == {"[ap:NAVD1]": "S2", "[ap:NAVP1]": "S5", "[ap:NAVU1]": "S5"}
-
