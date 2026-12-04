@@ -176,7 +176,7 @@
     // The red→amber case: a wake-up round's tools arrive after an unread final. A Claude task row carrying its run id
     // (a newer server) names the timer that wakes it.
     P.add('task',{text:'description: Coffee timer\nsummary: Background command "sleep 300" completed',runId:'run-timer'});
-    P.tools(2);const lastTool='main:u-'+(P.E.length-2);await until(()=>chat().rows.has(lastTool)&&settled(),'tools');await sleep(40);
+    P.tools(2);const lastTool='u-'+(P.E.length-2);await until(()=>[...chat().rows.values()].some(r=>r.event?.uuid===lastTool)&&settled(),'tools');await sleep(40);
     check('phone: a wake-up round\'s tools after an unread final: that reply stays final (red), the pill stays red with ⋯ '+say(),
       rowOf('Sixth answer').classList.contains('m-final')&&pill.textContent==='↓2 ⋯'&&pill.dataset.unseen==='final'&&rounds().streaming&&rounds().working);
 

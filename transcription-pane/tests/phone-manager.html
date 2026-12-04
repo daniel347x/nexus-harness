@@ -526,7 +526,7 @@
     const conversation=el('conversation');conversation.scrollTop=0;conversation.dispatchEvent(new w.Event('scroll'));
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
     el('latest').click();check('the ↓ Latest pill opens the rounds sheet and moves nothing',!el('rounds').hidden&&!api.state.follow&&conversation.scrollTop===0);
-    el('rounds-latest').click();check('the sheet\'s ↓ Latest returns to the newest message and resumes following, the pill staying on screen in grey',el('rounds').hidden&&
+    el('rounds-latest').click();await until(()=>el('rounds').hidden&&api.state.follow&&conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2,'the sheet Latest');check('the sheet\'s ↓ Latest returns to the newest message and resumes following, the pill staying on screen in grey',el('rounds').hidden&&
       !el('latest').hidden&&!el('latest').dataset.unseen&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
     // Dan: the pill is always on screen (the way into the rounds list), lit only when something is new.

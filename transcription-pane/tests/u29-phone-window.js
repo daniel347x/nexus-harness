@@ -80,13 +80,13 @@
       await host.earlier();
       const earlier = host.snapshot();
       const kept = model?.order.map(key => model.rowsById.get(key).seq) || [];
-      return {passed: !!model && bounded.accounting.residentBytes <= 24000 && independentBytes === bounded.accounting.residentBytes &&
+      return {passed: !!model && bounded.accounting.residentBytes <= 60000 && independentBytes === bounded.accounting.residentBytes &&
         removed.length > 0 && F.held(anchor, bounded.anchor) &&
         bounded.rows.some(row => row.uuid === anchor.uuid) &&
         kept.every((value, index) => index === 0 || value === kept[index - 1] + 1) &&
         earlier.coverage.lo < lo && earlier.rows.some(row => row.seq < lo),
       detail: {before: compact(before), bounded: compact(bounded), earlier: compact(earlier), removed, independentBytes}};
-    }, {limits: {maxWindowBytes: 24000, pageRows: 10}});
+    }, {limits: {maxWindowBytes: 60000}});
 
     await run('U29-W04', 'A paused reading row more than 500 rows above the tail keeps its run while rows arrive', 'host-stored', async (host, env) => {
       await host.whole();

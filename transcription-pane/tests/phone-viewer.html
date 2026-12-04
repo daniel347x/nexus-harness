@@ -295,7 +295,7 @@
       tool.querySelector('.m-diff .opc-diff').dataset.layout==='inline'&&diffStats.mounts===1);
     el('first').click();await until(()=>text().includes('CONDUCTOR_FIRST_PROMPT'),'viewer First');
     const firstPrompt=[...el('messages').children].find(node=>node.textContent.includes('CONDUCTOR_FIRST_PROMPT'));
-    check('⤒ First reads the viewed conversation’s opening page; ↓ Latest returns to its newest',reqs('/api/claude/events?sessionRef=session-c&scopeRef=main-c&fromSeq=0').length===1&&
+    check('⤒ First reads the viewed conversation’s opening page; ↓ Latest returns to its newest',fx.requests.filter(([u])=>{const q=new URL(u,'http://x').searchParams;return u.startsWith('/api/claude/events?')&&q.get('sessionRef')==='session-c'&&q.get('scopeRef')==='main-c'&&q.get('fromSeq')==='0';}).length===1&&
       (el('latest').click(),el('rounds-latest').click(),true));
     await until(()=>text().includes('CONDUCTOR_ANSWER')&&api.state.follow&&!api.state.viewing.chat.paintDue,'viewer Latest');
     record('U29 X03 · viewer Latest keeps its loaded first prompt and node while landing at the newest',

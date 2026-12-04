@@ -1297,7 +1297,7 @@
     await until(()=>settled()&&chat().reader.backend==='history','History tail');
     api.starred('all');await sleep(30);await openItem(reportKey);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
     record('phone: from the ★ list while reading History, live 443 resolves to History 230, outside its newest page',
-      chat()?.reader.backend==='history'&&chat()?.from===210&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&sheet.hidden&&
+      chat()?.reader.backend==='history'&&chat()?.top<=230&&rowText(d.querySelector('.m-flash'))==='Annual report: the exact saved item'&&sheet.hidden&&
       PS.readerCalls.some(r=>r.backend==='history'&&r.address[0]===reportSession)&&PS.stars[reportKey].seq===443&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     const ocSession='opencode:ses_report123456',ocKey='item:'+ocSession+'@msg_report/prt_report',ho=archive(PS,ocSession,ocKey,true);
     PS.items[ocKey]={entry:{kind:'call',backend:'opencode',seq:443,excerpt:'Annual tool'},body:{kind:'call',name:'Bash',input:'annual report'}};

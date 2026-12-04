@@ -111,8 +111,8 @@ test('U23-P9 · a late page cannot flash the newer choice and a stale pressedAt 
   const v = server.addClaude({
     uuid: UUID(68), source: 'native', executionId: null, title: 'A read conversation',
     events: [
-      { seq: 0, kind: 'user', uuid: 'v-row-0', recordRef: 'v-rec-0', text: 'V question', time: 1, calls: [], partial: false, scope: 'main' },
-      { seq: 1, kind: 'assistant', uuid: 'v-row-1', recordRef: 'v-rec-1', text: 'V answer', time: 2, calls: [], partial: false, scope: 'main' },
+      { seq: 60, kind: 'user', uuid: 'v-row-0', recordRef: 'v-rec-0', text: 'V question', time: 1, calls: [], partial: false, scope: 'main' },
+      { seq: 61, kind: 'assistant', uuid: 'v-row-1', recordRef: 'v-rec-1', text: 'V answer', time: 2, calls: [], partial: false, scope: 'main' },
     ],
   });
   const f = phoneRules(server);
@@ -495,7 +495,10 @@ test('U23-P10 · tapping the selected Manager chip from a viewer supersedes a he
     {seq:99, kind:'assistant', uuid:'A-row-99', recordRef:'A-rec-99',
       text:'A has its own row here.', time:1, calls:[], partial:false, scope:'main'},
   ]});
-  const b = server.addClaude({uuid:UUID(502)});
+  const b = server.addClaude({uuid:UUID(502), events:[
+    {seq:120, kind:'user', uuid:'B-row-120', recordRef:'B-rec-120', text:'B question', time:1, calls:[], partial:false, scope:'main'},
+    {seq:121, kind:'assistant', uuid:'B-row-121', recordRef:'B-rec-121', text:'B answer', time:2, calls:[], partial:false, scope:'main'},
+  ]});
   const f = phoneRules(server);
   f.api.state.managers = [a, b];
   await f.api.selectManager(a.executionId);
