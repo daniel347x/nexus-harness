@@ -466,7 +466,7 @@
       await papi.first();
       await until(()=>longReqs(0).some(x=>x.searchParams.get('fromSeq')==='0')&&!chatNow().busy&&hasText(fx.long.first),'T1 first window');
       const atLatest=fx.requests.length;
-      papi.latest();
+      await papi.latest();
       await soon(()=>hasText(fx.long.newest)&&chatNow()&&!chatNow().busy);
       const after=chatNow(),seqs=new Set([...(after?.rows.values()||[])].map(r=>r.event.seq));
       const kept=!!after&&Array.from({length:fx.long.n},(_,i)=>i).every(i=>seqs.has(i))&&hasText(fx.long.first)&&hasText(fx.long.newest);
