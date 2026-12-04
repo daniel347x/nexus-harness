@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import contextlib
 import io
+import json
 import re
 import sys
 import unittest
@@ -160,6 +161,85 @@ class Steer(unittest.TestCase):
         s = oc_steer.compose("a\nb", False, "029")
         self.assertTrue(s.startswith("Dan writes: a\nb"))
         self.assertTrue(s.endswith("\n\n(relayed by Manager-Session-029)"))
+
+
+class PreflightJobSeed(unittest.TestCase):
+    """The real preflight run with offline server, Workflowy and prior-session boundaries."""
+
+    def report(self, *, authority=None, registry_authority="Dan said go.", policy="  working_directory: /code\n"):
+        resolved = []
+        root = ROOT_NOTE.replace('authority: "[ap:BECYMO]"', f"authority: {json.dumps(registry_authority)}")
+        root = root.replace('briefs: ["[ap:SBDNUT]"]', "briefs: []")
+        sc = "```yaml\npolicy:\n" + policy + "```\n"
+
+        class WF:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def call(self, family, verb, params):
+                assert (family, verb) == ("system", "broker.status")
+                return '{"success": true, "endpoints": []}'
+            async def read_note(self, handle):
+                return ("root", root) if handle == "[ap:PROG01]" else ("policy", sc)
+
+        async def resolve(wf, handle):
+            resolved.append(handle)
+            return (handle != "[ap:MISSING]", "offline fixture")
+
+        async def prior(*args, **kwargs):
+            pass
+
+        def request(method, path, **kwargs):
+            assert method == "GET"
+            return (200, {"version": "fixture", "pid": 1}) if path == "/api/info" else (
+                200, [{"name": "workflowy", "status": {"status": "connected"}}])
+
+        args = argparse.Namespace(
+            program="[ap:PROG01]", model="openai/gpt-6.1-sol", variant="high", tabs=None, no_workflowy=False,
+            no_estates=True, estates=None, no_worker_clauses=True, worker_clauses=None, no_conductor_clauses=True,
+            conductor_clauses=None, no_attachments=True, attachments=None, no_seats=True, no_probe_modes=True,
+            brief=[], authority=authority)
+        out = io.StringIO()
+        with patch.object(oc_preflight, "Workflowy", WF), patch.object(oc_preflight, "resolve_handle", resolve), \
+             patch.object(oc_preflight, "oc_request", request), patch.object(oc_preflight, "oc_sessions", return_value=[]), \
+             patch.object(oc_preflight, "oc_status", return_value=(True, {})), \
+             patch.object(oc_preflight, "prior_session", prior), contextlib.redirect_stdout(out):
+            code = asyncio.run(oc_preflight.run(args))
+        return code, out.getvalue(), resolved
+
+    def test_authority_words_from_flags_or_registry_are_notes_never_resolved(self):
+        for authority in ("Dan, Manager-Session-335: go.", 'Dan said "use [ap:AUTH01] as context".'):
+            for cli in (False, True):
+                with self.subTest(authority=authority, cli=cli):
+                    code, out, resolved = self.report(authority=authority if cli else None, registry_authority=authority)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("authority is quoted words, not a handle: not resolved", out)
+                    self.assertEqual(resolved, ["[ap:AGWJPZ]"])
+
+    def test_authority_handles_from_flags_or_registry_are_still_resolved(self):
+        for authority in ("[ap:AUTH01]", "a1b2c3d4", "a1b2c3d4-1234-1234-1234-123456789abc"):
+            for cli in (False, True):
+                with self.subTest(authority=authority, cli=cli):
+                    code, out, resolved = self.report(authority=authority if cli else None, registry_authority=authority)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(resolved, ["[ap:AGWJPZ]", authority])
+                    self.assertNotIn("not a handle", out)
+        code, out, resolved = self.report(authority="[ap:MISSING]")
+        self.assertEqual(code, 1)
+        self.assertIn("❌ authority [ap:MISSING] resolves", out)
+
+    def test_code_policy_with_tests_absent_gets_one_note_not_a_failure(self):
+        code, out, _ = self.report()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("tests absent: a code program needs tests; prose work writes tests: null"), 1)
+
+    def test_explicit_tests_null_and_policies_without_a_directory_get_no_tests_note(self):
+        for policy in ("  working_directory: /code\n  tests: null\n",
+                       "  working_directory: /code\n  tests: {protocol: '[ap:TEST01]'}\n",
+                       "  profile: minimal\n", "  working_directory: null\n"):
+            with self.subTest(policy=policy):
+                code, out, _ = self.report(policy=policy)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("tests absent:", out)
 
 
 class Preflight(unittest.TestCase):

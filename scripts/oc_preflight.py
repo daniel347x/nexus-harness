@@ -68,15 +68,18 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
            expected: --attachments (bare, kind inferred, or 'node:…' / 'dock:…' / 'slice_group:…' / 'file:…' / 'uri:…'),
              else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
-           brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
+           brief / authority handles resolve (--brief/--authority, else those named on the newest registry row);
+             authority given as words is a note, never resolved
   shape    NOTES only, never ❌ (the Universal Brief Template [ap:CDRDBM] is every program's default shape): no Brief
              cites it · `prompt_author` empty or no `test_analyst` cast row, reported as support the Conductor supplies
              by default. A Pieces line (`Prompt author: …`, `Test analyst: …`) or a planner line (`Spine planner:
-             first|check`, `Support planner: check`) covers it; a plain spine needs no planner line.
+              first|check`, `Support planner: check`) covers it; a plain spine needs no planner line.
+             A policy naming working_directory with tests absent gets a note; tests: null is explicit prose work.
   prior   the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
              on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
-             recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running;
-             a stopped Claude predecessor with only background tasks warns instead (its successor owns its workers)
+              recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running;
+              a stopped Claude predecessor with only background tasks warns instead (its successor owns its workers).
+             The caller's own live Conductor row is a note, not counted; every other row still counts.
   claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
              Code (anthropic/*): the Claude host answers with the seat interface, the Max quota guard would admit a
              launch now, busy seats vs the cap (a note); each Claude row names its level (❌ if not: fixed at launch)
@@ -101,6 +104,7 @@ from pathlib import Path
 from oc_common import (
     Workflowy,
     ap_core,
+    extract_yaml_block,
     find_yaml_key,
     row_backend,
     row_session_id,
@@ -115,6 +119,7 @@ from oc_common import (
 )
 import oc_backend
 import oc_claude
+import oc_managers
 
 REQUIRED_TAB = "Load GLIMPSE"   # no longer required (Load GLIMPSE retired, Manager-Session-060); reported as a note when present
 # Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
@@ -1158,12 +1163,13 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
 #   id=oc-preflight@prior_session,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The preflight's prior-session checks: the prior Conductor is Meta's one answer read now (oc_meta.program_now through rules.acting_row: the newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend cannot be read, a failure), asked idle on its own backend; then the one-active rule over every other bound row of both backends (other_busy_conductors). OpenCode down: an OpenCode row not marked stopped counts against the server.,
+#   comment=Read Meta's current Conductor and the caller's own identity: this program's live Conductor checks itself with one note, not an idle failure. Everyone else's prior row is checked on its backend; every other bound row still counts in the one-active rule. Unknown Meta evidence remains a failure; OpenCode down still counts non-stopped OpenCode rows against the server.,
 # ]
 async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
                         sessions: list[dict], status_ok: bool, status: dict) -> None:
     """The prior Conductor session and the one-active rule, into ``r``: Meta names the prior Conductor (never a rule
-    of the preflight's own); its idle state and every other row's are read from their backends."""
+    of the preflight's own); its idle state and every other row's are read from their backends.
+    The live row is set aside only for this program's own Conductor, identified from its environment, not a flag."""
     if not rows:
         r.ok("prior conductor session", "none registered — a fresh -001")
     else:
@@ -1181,11 +1187,18 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
         import oc_meta
         from engine.meta import NoSuchProgram
         from engine.meta.rules import acting_row
+        who = oc_managers.caller_identity()
         try:
             live_row, why = acting_row(await oc_meta.program_now(program), rows)
         except NoSuchProgram as e:
             live_row, why = None, f"UNKNOWN: {e}"
-        if live_row is None and why.startswith(("UNKNOWN", "Meta names")):
+        own_row = (live_row and who.get("kind") == "conductor"
+                   and str(who.get("program") or "").strip().casefold() == program.strip().casefold()
+                   and who.get("conversation") == row_session_id(live_row))
+        if own_row:
+            r.note(f"prior conductor -{int(live_row.get('number') or 0):03d} is the caller "
+                   "(this program's own Conductor): not counted")
+        elif live_row is None and why.startswith(("UNKNOWN", "Meta names")):
             r.bad("prior conductor session", why[:200])
         elif not live_row:
             r.ok("prior conductor session idle", "no registry row has a live session on the server")
@@ -1220,6 +1233,7 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, note a code policy whose tests key is absent, and let the current Conductor preflight its own program without counting itself.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     r = Report()
@@ -1393,6 +1407,9 @@ async def run(args: argparse.Namespace) -> int:
                                 r.bad("StageConfiguration seats readable", str(e))
                         if ok:
                             sc_read = True
+                            policy = (extract_yaml_block(sc_note, "policy") or {}).get("policy")
+                            if isinstance(policy, dict) and policy.get("working_directory") and "tests" not in policy:
+                                r.note("tests absent: a code program needs tests; prose work writes tests: null")
                             prompt_author_sel = selection_from_note(sc_note, "prompt_author")
                             try:
                                 cast_rows = cast_from_note(sc_note)
@@ -1539,8 +1556,12 @@ async def run(args: argparse.Namespace) -> int:
             if brief_texts:
                 shape_notes(r, brief_texts, prompt_author_sel, cast_rows, sc_read)
             if authority:
-                ok, detail = await resolve_handle(wf, authority)
-                (r.ok if ok else r.bad)(f"authority {authority} resolves", detail)
+                if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8}",
+                                authority.strip(), re.I):
+                    ok, detail = await resolve_handle(wf, authority.strip())
+                    (r.ok if ok else r.bad)(f"authority {authority} resolves", detail)
+                else:
+                    r.note("authority is quoted words, not a handle: not resolved")
             elif not briefs:
                 r.note("no brief/authority handles given or on the registry", "pass --brief / --authority to check them")
 
