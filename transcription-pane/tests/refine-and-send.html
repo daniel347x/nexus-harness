@@ -62,6 +62,7 @@
       Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
       window.__vv=(height,top=0)=>{vv.width=innerWidth;vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
       const managers=${JSON.stringify([A,B])},byRef=k=>managers.find(m=>[m.targetRef,m.executionId,m.sessionRef].includes(k));
+      fx.managers=managers;
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       const env=x=>({schemaVersion:1,backend:'claude',...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x});
       const target=()=>({backend:'opencode',sessionId:'${SID}',witness:fx.witnessBump?'e'.repeat(64):'${WIT}'});
@@ -376,12 +377,18 @@
       fx.pinMode='match';
       await edit('Generation replaced');n=fx.calls.length;await ras('break');c=await held(n+1);
       const revision=api.state.selectionRevision;
-      api.bindManager({...api.state.target,generation:2});
-      answer(c,'Should not land.');await settle();await sleep(150);
-      record('bindManager replacing this execution’s generation, selection unchanged: nothing sent, words kept ['+status()+']',
-        api.state.selectionRevision===revision&&api.state.target.generation===2&&fx.claudePosts.length===posts+1&&
-        box.value==='Generation replaced'&&el('original').value==='Generation replaced'&&error()&&/Nothing sent\.$/.test(status()));
-      api.bindManager({...A,backend:'claude',scope:'main'});
+      const listed=fx.managers.find(row=>row.executionId===api.state.target.executionId);
+      try {
+        listed.generation=2;
+        api.bindManager({...api.state.target,generation:2});
+        answer(c,'Should not land.');await settle();await sleep(150);
+        record('bindManager replacing this execution’s generation, selection unchanged: nothing sent, words kept ['+status()+']',
+          api.state.selectionRevision===revision&&api.state.target.generation===2&&fx.claudePosts.length===posts+1&&
+          box.value==='Generation replaced'&&el('original').value==='Generation replaced'&&error()&&/Nothing sent\.$/.test(status()));
+      } finally {
+        listed.generation=1;
+        api.bindManager({...A,backend:'claude',scope:'main'});
+      }
       await until(()=>api.state.target.generation===1,'generation restored');
       await edit('Pin outage');n=fx.calls.length;await ras('refine');c=await held(n+1);
       fx.pinMode='outage';answer(c,'Should not land.');await settle();await sleep(150);

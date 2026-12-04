@@ -184,6 +184,7 @@
         await host.finish(sending, 'the intended background Send');
         const committed = env.wire.mutations.filter(value => value.kind === 'inert-send');
         const after = await F.completeGap(host, gap), sends = host.writes().filter(request => request.path === '/api/claude/send');
+        await host.until(() => !host.api.drafts().get(draftA), 'the sent draft A leaving after its ✓ chip');
         return {passed: sends.length === 1 && committed.length === 1 && sends[0].body.executionId === target &&
           host.el('draft').value === 'Draft B keeps these exact newly dictated words while A sends.' &&
           host.api.drafts().activeId() === active && !host.api.drafts().get(draftA) &&
@@ -322,6 +323,9 @@
         await host.until(() => host.chat()?.fileEpoch === gap.epoch && !host.chat()?.model?.snapshot().renewal &&
           !host.chat()?.swap && !host.chat()?.paintDue, 'the still-scroll renewal paint');
         const after = host.snapshot(), afterFinger = host.anchor();
+        await host.until(() => host.clock.performance.now() - host.api.state.scrollMoved >= 500, 'the shell width stillness');
+        const widthStill = host.snapshot();
+        if (!F.held(afterFinger, widthStill.anchor, 8)) throw Error('The reading place moved while waiting for the shell width stillness');
         host.frame.style.width = '428px';
         host.viewport(460, 384);
         await host.advance(250);
@@ -333,7 +337,7 @@
           !after.following && F.held(afterFinger, wider.anchor, 8) && F.held(wider.anchor, keyboardDown.anchor, 8) &&
           before.target === keyboardDown.target && before.draft === keyboardDown.draft &&
           !host.writes().some(request => request.path === '/api/marks/round-reads'),
-        detail: {before: compact(before), after: compact(after), wider: compact(wider), keyboardDown: compact(keyboardDown),
+        detail: {before: compact(before), after: compact(after), widthStill: compact(widthStill), wider: compact(wider), keyboardDown: compact(keyboardDown),
           publishedWhileMoving, paintedWhileMoving, frames}};
       } finally { await env.dispose(); }
     });
