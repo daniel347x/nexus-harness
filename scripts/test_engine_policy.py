@@ -500,6 +500,10 @@ def test_symptom_3_a_finish_dan_waits_on_reaches_the_primary_at_once_and_ends_hi
         assert f"{program} finished, Result ready: {result}" in message["message"]
         assert message["when"] == "now"                                     # never waits for a closed turn
         assert not policy.waited_on(s.store, program)                       # its delivery cleared the mark
+        with queue.edit(s.store, "inbox") as doc:                       # the primary's (noted): the batch settles
+            doc["batches"][f"B000{number}"]["state"] = "answered"      # (unanswered, it would expire and ride on)
+            for n in doc["batches"][f"B000{number}"]["items"]:
+                doc["items"][str(n)]["state"] = "noted"
     assert policy.waits(s.store) == []
     log = ia.render_log(ia.read_log(journal=False))
     assert "⏳ [ap:EU5RD2]: Dan's wait on it ends: its finish went at once (📥1)" in log
