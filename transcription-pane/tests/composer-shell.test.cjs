@@ -207,6 +207,27 @@ test('server trace contains state and ownership facts, never words, credentials 
   assert.doesNotMatch(JSON.stringify(r.c.diagnostics()), /private dictated|Private Manager|credential/);
 });
 
+test('the core diagnostic trace stays bounded without reading or changing retired phone journals', () => {
+  const env = environment(), retired = new Map([
+    ['pane_m_v1:send:old', '{"apiKey":"sk-private-fixture","original":"Private old words"},'],
+    ['pane_m_v1:manager:opencode:send:old', JSON.stringify({original:'Private old words', witness:'old witness'})],
+    ['pane_m_v1:manager:opencode:control:old', 'not JSON'],
+    ['pane_m_v1:manager:opencode:launch:old', JSON.stringify({opening:'Private old opening'})],
+  ]);
+  for (const [key, value] of retired) env.data.set(key, value);
+  const r = shell({}, env), id = fill(r.c, 'Private new words');
+  r.c.select({title:'Private Manager title', apiKey:'sk-private-fixture'});
+  for (let n = 0; n < 260; n++) r.c.type(id, 'Private new words ' + n);
+  const diagnostics = r.c.diagnostics(), header = r.c.traceHeader(1);
+  assert.equal(diagnostics.length, 200);
+  assert.ok(header.length <= 15000);
+  assert.ok(JSON.parse(decodeURIComponent(header)).rows.length <= 24);
+  assert.doesNotMatch(JSON.stringify(diagnostics) + decodeURIComponent(header), /Private|sk-private|old witness/);
+  assert.ok(env.reads.every(key => key === KEY), 'no retired journal is parsed, validated or imported');
+  assert.ok(env.writes.every(row => row.key === KEY), 'the snapshot is the only composer write');
+  for (const [key, value] of retired) assert.equal(env.data.get(key), value);
+});
+
 test('Refine Cancel aborts the adapter signal, drops its late answer and stops RA&S', async () => {
   const r = shell(), hold = deferred(), id = fill(r.c, 'rough words');
   let signal, sends = 0;

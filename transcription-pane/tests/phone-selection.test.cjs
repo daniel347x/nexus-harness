@@ -211,11 +211,14 @@ test('U23-P9 · read-only browsing keeps an actual background Refine then Send o
   // Refine implementation or a synthetic background-job state.
   f.storage.setItem('pane_m_v1:no_context', 'true');
   const raw = '  The complete dictated words before Refine Ω  ';
-  f.api.drafts().load(raw);
-  const draftId = f.api.drafts().activeId();
+  const c = f.ctx.opcComposer.get();
+  const view = f.ctx.opcComposerView.mount({composer:c, box:'main', textarea:f.el('draft'), document:f.doc});
   f.el('draft').value = raw;
+  f.el('draft').dispatchEvent(new Event('input'));
+  const draftId = c.state().shown.main;
   const running = f.api.refineSend();
   await f.until(() => providerAsked, 'The real RA&S owner reached its held provider');
+  const shownAfterQueue = c.state().shown.main;
   const revision = f.api.state.selectionRevision;
   await f.api.openSession({type:'open-session', schemaVersion:1, session:{
     backend:'claude', sessionRef:b.sessionRef, scopeRef:b.scopes[0].scopeRef,
@@ -225,20 +228,32 @@ test('U23-P9 · read-only browsing keeps an actual background Refine then Send o
   assert.equal(f.api.state.selected, a.executionId);
   assert.equal(f.api.state.target.executionId, a.executionId);
   assert.equal(f.api.state.selectionRevision, revision);
-  assert.equal(f.api.drafts().activeId(), draftId);
-  assert.equal(f.api.drafts().get(draftId).text, raw);
-  assert.equal(f.el('draft').value, raw);
+  assert.equal(c.state().shown.main, shownAfterQueue, 'browsing keeps the pill shown after RA&S queued');
+  assert.equal(c.state().pills[draftId].text, raw);
+  assert.equal(c.state().pills[draftId].phase, 'waiting');
+  assert.equal(f.el('draft').value, '');
+  assert.equal(f.el('draft').readOnly, false);
+  const saved = JSON.parse(f.storage.getItem(f.ctx.opcComposer.KEY)).snapshot;
+  const heldPill = saved.pills.find(pill => pill.id === draftId);
+  assert.equal(heldPill.text, raw, 'the one snapshot keeps the exact words before delivery');
+  assert.equal(heldPill.to.executionId, a.executionId, 'the one snapshot keeps the captured destination');
   releaseProvider(streamResponse(messageEvents({stop_reason:'end_turn',
     content:[{type:'text', text:'The complete refined response Ω'}]})));
   await running;
+  await c.settled();
   const posts = server.requests.filter(request =>
     request.url === '/api/claude/send' && request.method === 'POST');
   assert.equal(posts.length, 1, 'Only the ordinary RA&S continuation attempts its Send');
   assert.equal(posts[0].body.executionId, a.executionId,
     'The background continuation still sends to its original Manager, not viewed B');
   assert.equal(f.api.state.selected, a.executionId);
-  assert.ok([...f.storage.map.values()].some(value => value.includes(raw)),
-    'The full pre-Refine original remains in existing recovery storage');
+  assert.equal(c.state().pills[draftId].phase, 'failed', 'the existing fixture refusal is not an acknowledgement');
+  assert.equal(c.state().pills[draftId].text, 'The complete refined response Ω', 'a failed Send keeps its words');
+  assert.equal(c.state().pills[draftId].sendId, posts[0].body.messageUuid, 'a failed Send keeps its retained id');
+  assert.equal(c.state().pills[draftId].to.executionId, a.executionId, 'a failed Send keeps its captured destination');
+  assert.equal(c.state().shown.main, shownAfterQueue, 'the unrelated shown pill survives that refusal');
+  assert.ok(c.state().pills[shownAfterQueue], 'the new writing pill stays usable');
+  view.destroy();
 });
 
 // ---- U23-P10 -----------------------------------------------------------------------------------
