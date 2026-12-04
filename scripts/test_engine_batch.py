@@ -1109,6 +1109,151 @@ def test_when_the_allocators_notices_are_its_only_urgent_items_there_is_no_copy_
     assert (items[str(notice)]["state"], items[str(loose)]["state"]) == ("desk", "held")
 
 
+# ------------------------------------------------------------------ a reply window that closes with no answer
+# B0336 ([ap:64QP4F], [ap:NG7Q3I]): a batch delivered into a busy turn read `attention` on every pass for ten hours and
+# held the whole queue behind it. Every sent batch now expires one delivery-table window after the message its reply
+# is read from went out: its open items ride a new batch, and with none open it closes. Until then nothing changes.
+
+ATTENTION = ("attention", "its turn ended with no text in chat")
+
+
+def says(verdict, why=""):
+    """A reader that keeps returning one verdict other than ``answered``."""
+    return lambda conversation, message_id: (verdict, why)
+
+
+def settle_by_hand(s, n, *, at):
+    """What ``oc.sh inbox_agent done N`` leaves on an item (the Manager settled 📥960 so while B0336 held the queue)."""
+    with queue.edit(s.store, "inbox") as doc:
+        doc["items"][str(n)].update(state="done", note="settled by hand", settled_at=at)
+
+
+def test_b0336_a_batch_whose_turn_ended_with_no_text_expires_and_its_open_items_ride_a_new_batch():
+    s, backend = seated()
+    first, second, third = hold(s, *({"sender": f"Conductor -00{k} of [ap:PROG0{k}]", "program": f"[ap:PROG0{k}]",
+                                      "summary": f"Question {k}"} for k in (1, 2, 3)), at=T0)
+    assert advance(s, T0 + 900) == "B0001 composed (3 items)"
+    assert advance(s, T0 + 901) == "B0001 sent to Manager-Session-341 (delivered)"
+    later, = hold(s, {"sender": "Conductor -004 of [ap:PROG04]", "program": "[ap:PROG04]", "summary": "A HALT"},
+                  at=T0 + 902, every=60)                   # its window falls due long before B0001's ends
+    settle_by_hand(s, third, at=T0 + 1_000)
+    events = []
+
+    def log(event, **fields):
+        events.append((event, fields))
+    for at in (T0 + 902, T0 + 1_000, T0 + 901 + 899):     # inside its window: read exactly as before, nothing composed
+        assert advance(s, at, reader=says(*ATTENTION), log=log) == \
+            "B0001: attention: its turn ended with no text in chat"
+    doc = queue.read(s.store, "inbox")
+    assert doc["batches"]["B0001"]["state"] == "sent" and "B0002" not in doc["batches"] and events == []
+
+    assert advance(s, T0 + 901 + 900, reader=says(*ATTENTION), log=log) == (
+        "B0001: expired after 15 min with no answer (attention: its turn ended with no text in chat); 2 open items "
+        "ride the next batch")
+    doc = queue.read(s.store, "inbox")
+    row = doc["batches"]["B0001"]
+    assert (row["state"], row["expired"]["verdict"], row["expired"]["since"]) == ("unanswered", "attention", T0 + 901)
+    assert [(doc["items"][str(n)]["state"], doc["items"][str(n)].get("asked")) for n in (first, second, third)] == [
+        ("held", 1), ("held", 1), ("done", None)]
+    assert events == [("unanswered", {"batch": "B0001", "expired": "attention",
+                                      "why": "its turn ended with no text in chat", "carried": [first, second]})]
+
+    assert advance(s, T0 + 1_802) == "B0002 composed (3 items)"     # the window its later item opened is long due
+    assert advance(s, T0 + 1_803) == "B0002 sent to Manager-Session-341 (delivered)"
+    assert queue.read(s.store, "inbox")["batches"]["B0002"]["items"] == [first, second, later]
+    b0001, b0002 = to_primary(backend)                              # B0001 went once and never again
+    assert "📦 Batch B0001 · 3 items" in b0001["message"] and "B0001" not in b0002["message"]
+    assert "📦 Batch B0002 · 3 items" in b0002["message"] and b0002["message"].count("asked 1× before") == 2
+    assert "Question 3" not in b0002["message"]                    # the item settled by hand is never sent again
+    assert s.door.receipt("batch:B0002").message_id == b0002["message_id"] != b0001["message_id"]
+
+
+def test_a_reply_that_never_comes_waits_out_its_window_then_its_item_rides_a_new_batch():
+    s, backend = seated()
+    n = a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page"})
+    before = queue.read(s.store, "inbox")["batches"]["B0001"]
+    assert advance(s, T0 + 901 + 899, reader=says("not yet")) is None
+    assert queue.read(s.store, "inbox")["batches"]["B0001"] == before      # still waiting, nothing changed
+
+    def dying_reader(conversation, message_id):
+        raise Dying("the process died reading the reply")
+    with pytest.raises(Dying):                                             # an interrupted read is never an expiry
+        advance(s, T0 + 901 + 900, reader=dying_reader)
+    assert queue.read(s.store, "inbox")["batches"]["B0001"] == before
+
+    assert advance(s, T0 + 901 + 900, reader=says("not yet")) == \
+        "B0001: expired after 15 min with no answer (not yet); 1 open item rides the next batch"
+    doc = queue.read(s.store, "inbox")
+    assert (doc["batches"]["B0001"]["state"], doc["items"][str(n)]["asked"]) == ("unanswered", 1)
+    assert doc["window"]["due_at"] == T0 + 1_801 + 900                     # the unanswered path's own window
+    assert advance(s, T0 + 1_801 + 899) is None
+    assert advance(s, T0 + 1_801 + 900) == "B0002 composed (1 item)"
+    assert advance(s, T0 + 1_801 + 901) == "B0002 sent to Manager-Session-341 (delivered)"
+    first, again = to_primary(backend)
+    assert "📦 Batch B0001 · 1 item" in first["message"] and "📦 Batch B0002 · 1 item" in again["message"]
+    assert "asked 1× before" in again["message"]
+    assert (s.door.receipt("batch:B0001").message_id, s.door.receipt("batch:B0002").message_id) == (
+        first["message_id"], again["message_id"])
+
+
+@pytest.mark.parametrize("left_by", ["the Desk", "the Manager by hand"])
+def test_an_expired_batch_with_nothing_left_open_closes_answered_and_sends_nothing_again(left_by):
+    s, backend = seated()
+    if left_by == "the Desk":   # an urgent finish the Desk took: its copy is for Dan's eyes and owes no answer line
+        n = hold(s, FINISH, at=T0)[0]
+        assert advance(s, T0) == "B0001 composed (1 item)"
+        assert advance(s, T0 + 1, desk=Desk(accept=["B0001.1"])).startswith("B0001 sent to Manager-Session-341")
+        sent_at, (verdict, why), left = T0 + 1, ("unknown", "the host could not be read"), "desk"
+    else:
+        n = a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page"})
+        settle_by_hand(s, n, at=T0 + 1_000)
+        sent_at, (verdict, why), left = T0 + 901, ATTENTION, "done"
+    assert advance(s, sent_at + 899, reader=says(verdict, why)) == f"B0001: {verdict}: {why}"   # as before
+    events = []
+    assert advance(s, sent_at + 900, reader=says(verdict, why), log=lambda e, **f: events.append((e, f))) == (
+        f"B0001: expired after 15 min with no answer ({verdict}: {why}); nothing in it waits on the primary's answer: "
+        "settled")
+    doc = queue.read(s.store, "inbox")
+    row = doc["batches"]["B0001"]
+    assert (row["state"], row["left"], row["expired"]["verdict"]) == ("answered", [], verdict)
+    assert (doc["items"][str(n)]["state"], doc["items"][str(n)].get("asked")) == (left, None)
+    assert events == [("expired", {"batch": "B0001", "verdict": verdict, "why": why})]
+    assert advance(s, sent_at + 5_000) is None                              # nothing waits and nothing is out
+    assert len(to_primary(backend)) == 1 and list(queue.read(s.store, "inbox")["batches"]) == ["B0001"]
+
+
+def test_its_one_follow_up_gets_a_window_of_its_own_then_the_batch_expires_as_any_other():
+    s, backend = seated()
+    n = a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page"})
+    assert advance(s, T0 + 1_700, reader=answered("I will answer properly in a moment.")) == \
+        "B0001: no answer line; asked once"
+    assert advance(s, T0 + 901 + 900, reader=says("not yet")) is None       # its own send's window, not the batch's
+    assert advance(s, T0 + 1_700 + 899, reader=says(*ATTENTION)) == \
+        "B0001: attention: its turn ended with no text in chat"
+    assert advance(s, T0 + 1_700 + 900, reader=says(*ATTENTION)) == (
+        "B0001: expired after 15 min with no answer (attention: its turn ended with no text in chat); 1 open item "
+        "rides the next batch")
+    doc = queue.read(s.store, "inbox")
+    assert (doc["batches"]["B0001"]["state"], doc["batches"]["B0001"]["expired"]["since"]) == ("unanswered", T0 + 1_700)
+    assert doc["items"][str(n)]["asked"] == 1
+    assert len([m for m in to_primary(backend) if "your reply had no answer line" in m["message"]]) == 1
+
+
+@pytest.mark.parametrize("kept, since", [(("created_at",), T0 + 900), ((), 0.0)],
+                         ids=["no send time: from when it was composed", "no time at all: already past"])
+def test_a_legacy_sent_row_without_its_send_time_expires_from_the_time_it_keeps(kept, since):
+    s, _ = seated()
+    a_sent_batch(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page"})
+    with queue.edit(s.store, "inbox") as doc:
+        for field in {"sent_at", "created_at"} - set(kept):
+            doc["batches"]["B0001"].pop(field)
+    if since:
+        assert advance(s, since + 899, reader=says("not yet")) is None
+    assert advance(s, max(since + 900, T0 + 902), reader=says("not yet")) == \
+        "B0001: expired after 15 min with no answer (not yet); 1 open item rides the next batch"
+    assert queue.read(s.store, "inbox")["batches"]["B0001"]["expired"]["since"] == since
+
+
 # ------------------------------------------------------------------ the day's log page publish ([ap:LIXS1L])
 
 def test_a_refused_publish_after_a_settle_is_seen_on_the_heartbeat_never_swallowed():
