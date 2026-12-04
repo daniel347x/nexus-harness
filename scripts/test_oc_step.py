@@ -2403,3 +2403,169 @@ def test_chain2_r2_refusal_with_failed_first_read_keeps_one_start_main_entry(tmp
     assert "⛔ at or past land_by" in second["pending"]["start main"]["message"]
     printed = oc_step.render(second)
     assert "Unfinished effect start main:" in printed and "⛔ at or past land_by" in printed
+
+
+# --- U1 Chain 2 round 3 ([ap:SMQ7O3] WO-1R′, [ap:N8WEG9] L1): a completed step settles its own
+# --- entry, `id readback` settles with the start ids, and the start's Workflowy effects stay
+# --- filed under the `start` step row. Every failure is injected at the Workflowy boundary —
+# --- the runtime's own state-note read raises on chosen calls, the way a daemon outage would —
+# --- armed through the production checkpoint hook; no production function is replaced.
+
+CHAIN2_R3_PLAN_STEPS = {"check", "receipt", "socket", "state before start", "record and human",
+                        "start", "card and parse", "wait"}
+
+
+class Chain2R3Runtime(StepRuntime):
+    """StepRuntime whose state-note read raises on chosen calls. The chooser arms at a
+    production checkpoint — the hook the effect machinery already reports through — so the
+    raise lands on exactly the read the test aims at. An optional one-shot state edit
+    supports the human-conflict shape."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.arm_on_checkpoint = None   # (boundary, effect) that arms the failing reads
+        self.fail_reads_after_arm = 0   # how many reads fail once armed
+        self.fail_handles = {"[ap:STATE]"}  # which note reads fail once armed
+        self.state_read_failures = 0    # failing reads still owed
+        self.arms = []
+        self.edit_once = None           # (field, value) applied once at the socket intent
+
+    def checkpoint(self, boundary, effect, journal):
+        if self.arm_on_checkpoint == (boundary, effect):
+            self.arms.append(effect)
+            self.state_read_failures = self.fail_reads_after_arm
+        if self.edit_once and (boundary, effect) == ("before intent", "socket main"):
+            field, value = self.edit_once
+            self.edit_once = None
+            _chain2_replace_state(self, "[ap:STATE]", "conductor_state", field, value)
+        return super().checkpoint(boundary, effect, journal)
+
+    async def read_note(self, handle):
+        if handle in self.fail_handles and self.state_read_failures > 0:
+            self.state_read_failures -= 1
+            raise ConnectionError("Workflowy daemon unreachable (constructed outage).")
+        return await super().read_note(handle)
+
+
+def _chain2_r3_published_steps(runtime, result):
+    receipt = result["produce"]["receipt"]
+    run = B._record(runtime.notes[receipt][1], "conductor_run")
+    return [(s["name"], s["status"], [e["name"] for e in s["effects"]]) for s in run["steps"]]
+
+
+def test_chain2_r3_completed_start_receipt_lists_only_plan_steps(tmp_path):
+    """L1 (N1): a completed step receipt lists only the step plan's own names — no
+    `start <key>` row — with the start's Workflowy effects under the `start` row."""
+    runtime = StepRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    result = execute(runtime)
+    assert result["outcome"] == "completed" and "current_step" not in result
+    steps = _chain2_r3_published_steps(runtime, result)
+    extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
+    assert not extra, f"Completed operation's published receipt lists a step outside the plan: {extra}"
+    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
+    assert any(e.startswith("start id main known") for e in start_effects), (
+        f"The start's Workflowy effects are not filed under the start step row: {start_effects}")
+    row = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"][0]
+    assert row["status"] == "running" and row["session_id"] == "cc-created-1"
+
+
+def test_chain2_r3_completed_fanout_receipt_lists_only_plan_steps(tmp_path):
+    """L1 (N1) in a two-job fan-out: no `start one` / `start two` rows; both jobs' start
+    effects sit under the `start` row."""
+    runtime = StepRuntime(tmp_path)
+    run = run_block(next=[full_job(key="one"), full_job(key="two")],
+                    start=[start_for("one"), start_for("two")])
+    install(runtime, run, briefing="### Job · one\nDo the first job.\n### Job · two\nDo the second job.")
+    result = execute(runtime)
+    assert result["outcome"] == "completed"
+    steps = _chain2_r3_published_steps(runtime, result)
+    extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
+    assert not extra, f"Completed fan-out's published receipt lists steps outside the plan: {extra}"
+    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
+    assert any(e.startswith("start id one known") for e in start_effects) and \
+        any(e.startswith("start id two known") for e in start_effects), (
+        f"The fan-out's start effects are not filed under the start step row: {start_effects}")
+
+
+@pytest.mark.parametrize("shape,arm", [
+    ("inside_start_job", ("after native acknowledgement", "main")),
+    ("post_settle", ("after completion", "state title start id main known")),
+])
+def test_chain2_r3_recording_outage_settles_with_the_start_ids(tmp_path, shape, arm):
+    """WO-1R′ 2: the state read fails on the start's recording and again on the handler's
+    `id readback` follow-up; the repeat that records the ids leaves no pending entry under
+    any name, the receipt agrees, and a third repeat changes nothing."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = arm, 2
+    first = execute(runtime)
+    assert runtime.arms == [arm[1]], f"the boundary chooser armed at {runtime.arms}, not where the test aims"
+    assert first["starts"]["main"]["status"] == "running" and first["outcome"] != "completed"
+    assert set(first["pending"]) == {"start main", "id readback"}
+    second = execute(runtime)
+    assert len(runtime.started) == 1, "the owner is not invoked again"
+    assert second["starts"]["main"]["status"] == "running"
+    assert all(r["status"] == "running"
+               for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A start established and recorded by the repeat leaves a pending entry for it under another name.")
+    third = execute(runtime)
+    assert _chain2_r2_summary(third) == _chain2_r2_summary(second) == {
+        "outcome": "completed", "pending": {}, "start_status": "running"}
+    assert len(runtime.started) == 1
+
+
+@pytest.mark.parametrize("step_name,arm,handles", [
+    ("socket", ("after acknowledgement", "socket main"), ("[ap:NEW2]",)),
+    ("record and human", ("after completion", "step log freeze"), ("[ap:STATE]",)),
+])
+def test_chain2_r3_earlier_step_outage_settles_on_repeat(tmp_path, step_name, arm, handles):
+    """WO-1R′ 1, 3, 5: a read fails once inside an earlier step (for `socket`, the capture's
+    own created-page readback; for `record and human`, the state note); the repeat completes
+    it, settles its entry, starts exactly once, and the outcome is completed."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint, runtime.fail_reads_after_arm = arm, 1
+    runtime.fail_handles = set(handles)
+    first = execute(runtime)
+    assert runtime.arms == [arm[1]], f"the boundary chooser armed at {runtime.arms}, not where the test aims"
+    assert set(first["pending"]) == {step_name} and first["pending"][step_name]["outcome"] == "failed"
+    assert first["outcome"] == "failed" and not runtime.started
+    second = execute(runtime)
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        f"A repeat that completes the {step_name} step keeps its pending entry forever.")
+
+
+def test_chain2_r3_state_conflict_resolved_then_repeat_completes(tmp_path):
+    """WO-1R′ 1: a human edits an owned state field after planning; the phase conflict is
+    journaled under the step's own name as unknown; once the edit is reverted, the repeat
+    completes the step, settles its entry, and the outcome is completed."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    original = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state").get("next_step")
+    runtime.edit_once = ("next_step", "A human edited the next step after planning.")
+    first = execute(runtime)
+    assert set(first["pending"]) == {"state before start"}
+    assert first["pending"]["state before start"]["outcome"] == "unknown"
+    assert first["outcome"] == "unknown" and not runtime.started
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "next_step", original)  # the human reverts
+    second = execute(runtime)
+    assert len(runtime.started) == 1 and second["starts"]["main"]["status"] == "running"
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A repeat that completes the conflicted state before start step keeps its pending entry.")
+
+
+def test_chain2_r3_repeat_that_stops_again_keeps_the_step_entry(tmp_path):
+    """WO-1R′ 4, control: a repeat that stops inside the same step again keeps that step's
+    entry, journaled as today, and starts nothing."""
+    runtime = Chain2R3Runtime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    runtime.arm_on_checkpoint = ("after completion", "step log freeze")
+    runtime.fail_reads_after_arm = 2
+    first = execute(runtime)
+    second = execute(runtime)
+    assert set(first["pending"]) == {"record and human"} == set(second["pending"])
+    assert second["pending"]["record and human"]["outcome"] == "failed"
+    assert first["outcome"] == second["outcome"] == "failed" and not runtime.started
