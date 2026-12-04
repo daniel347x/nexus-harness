@@ -267,6 +267,21 @@
     e.noRetry = true; // a semantic failure is not a network error; never pay for automatic retries
     return e;
   }
+  // @beacon[
+  //   id=opc-pane@instructionEcho,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Every provider call refuses an answer that writes out its own instructions: three or more of the system prompt's long lines verbatim, or a <thinking_mode> tag at a line start. A model once returned the whole Refine system prompt inside Dan's cleaned message; refused, the original stays in the box.,
+  // ]
+  function instructionEcho(text, system) {
+    if (/(?:^|[\r\n])[ \t>]*<\/?thinking_mode(?=[ \t\r\n/>]|$)/i.test(text)) return true;
+    const flat = s => String(s ?? '').replace(/\s+/g, ' ').trim(), out = flat(text);
+    let hits = 0;
+    for (const line of new Set(String(system ?? '').split(/\r?\n/).map(flat).filter(l => l.length >= 80))) {
+      if (out.includes(line) && ++hits >= 3) return true;
+    }
+    return false;
+  }
   function responseText(p, j) {
     if (!j || j.error) throw incompleteResponse('provider error/invalid response');
     if (j.status && j.status !== 'completed') throw incompleteResponse('status ' + j.status);
@@ -455,6 +470,7 @@
         if (!resp.ok) { const e = new Error((j && j.error && (j.error.message || j.error)) || 'HTTP ' + resp.status); e.status = resp.status; throw e; }
         if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const txt = responseText(p, j);
+        if (instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
         const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
         const details = routerCache && j.usage?.prompt_tokens_details;
         return { text: txt, cost, estimated: false,
@@ -485,6 +501,7 @@
       const j = await readAnthropicStream(resp, ctrl);
       if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const txt = responseText(p, j);
+      if (instructionEcho(txt, system)) throw incompleteResponse('it wrote out its own instructions');
       // A failed stream leaves the last successful hint intact. Completion ordering cannot
       // replace a newer call's hint with an older overlapping call's end.
       if (prompt.memo && (!cacheMemo.has(prompt.memo.key) || cacheMemo.get(prompt.memo.key).at <= prompt.memo.at)) {
