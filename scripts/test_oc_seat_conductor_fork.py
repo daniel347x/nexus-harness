@@ -616,6 +616,7 @@ NOW_ID = "cc-" + str(uuid.UUID(int=9))
 
 def test_forks_lists_a_programs_conductor_forks_and_live_keeps_the_running_ones(monkeypatch, capsys):
     import oc_claude_view
+    import oc_manager_fork
     members = {
         "cc-a": {"execution_id": "cc-a", "forked_from": CON, "owner": "gone", "state": "exited",
                  "first_launched_at": NOW - 600, "labels": {"fork_source": "conductor", "returns": RET,
@@ -629,6 +630,9 @@ def test_forks_lists_a_programs_conductor_forks_and_live_keeps_the_running_ones(
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: object())
     monkeypatch.setattr(oc_claude_view, "observer_call", lambda host: "call")
     monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): asked.append(core) or members)
+    # The OpenCode leg (CONDUCTOR_FORK_OPENCODE_RELEASED) is a fake too, never the live server: no OpenCode forks here.
+    opencode = []
+    monkeypatch.setattr(oc_manager_fork, "program_forks", lambda core: opencode.append(core) or [])
     assert oc_seat.cmd_forks(SimpleNamespace(root=PROGRAM, live=False)) == 0
     out = capsys.readouterr().out.splitlines()
     day = lambda at: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at))  # noqa: E731
@@ -639,6 +643,7 @@ def test_forks_lists_a_programs_conductor_forks_and_live_keeps_the_running_ones(
     monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): {})
     oc_seat.cmd_forks(SimpleNamespace(root=PROGRAM, live=True))
     assert capsys.readouterr().out == f"no live Conductor forks of {PROGRAM}\n"
+    assert opencode == ["PROGRM", "PROGRM", "PROGRM"]
 
 
 def cli(monkeypatch, *argv):
