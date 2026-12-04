@@ -2966,12 +2966,12 @@ def _native(text: str, runtime: str, *, tools: bool = True) -> str:
 #   id=oc-seat@launch_doctrine,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork is the Manager for each program it launches (seed step, the programs' own records with a quick job's Readings block of the Manager's and the fork's own readings, launch lines with Dan's queue words, a full program's Board row, Purpose), and under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
+#   comment=The launch group's Launch doctrine item, written by the starter for one fork and saved with its launch reads: the fork launches each program by oc.sh quick (a full program job-seeded, --full, with Dan's shape words in a shape Brief file), writes only the job and Brief files with a Readings block, the seed step and queue words into the job, and stays available to a full program's Conductor; under the auto bell its RING line for one quick program. A fork reads it before any launch; it is never in the first message.,
 # ]
 def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell: str,
                     runtime: str = "claude") -> str:
-    """What every launch obliges a fork to do, moved out of its first message into the launch group (oc_fork_packet's
-    Launch doctrine): today's forklift doctrine, for each program the fork launches rather than exactly one."""
+    """The launch group's doctrine for each program: the fork writes a job and optional shape Brief, never a seed,
+    launches through oc.sh quick, and stays available to a full Conductor. The existing auto RING rule is unchanged."""
     ring = (
         "\n\n**Your RING line, when you launched exactly one quick program: does your report wake the Manager now?** "
         "A ring wakes the Manager, which then reads its whole conversation again, so ring at your own end only when "
@@ -2988,59 +2988,15 @@ def launch_doctrine(*, sid: str, session: str, title: str, forklift: bool, bell:
         "a missing or malformed line rings now."
         if bell == "auto" else "")
     return _native(
-        "**Launch doctrine: for each program you launch.** You are the Manager for each program you launch, for that "
-        "one seed only: the Program Interface's Manager obligations bind you for it, and you follow the Manager's "
-        "launch doctrine (⚡ QUICK PROGRAM [ap:XUWU84] *For the Manager* for a quick program, in this group; the "
-        "seeding reads for a full program, which you launch only when Dan's words ask for one). Reuse doctrine and "
-        "material already read, not live overlap observations. The other reads in this group are a Manager's "
-        "preparatory checks, run fresh as you started: don't run them again except where this says to. Items not "
-        "gathered, or meters reading stale, are how network or host trouble shows. Residue and the Board are as this "
-        "conversation holds them.\n\n"
-        "Before each launch, do the allocator's seed step from these reads: write the *Allocator seed advice* block, "
-        "the cast and the lines into the job (a full program: its Brief), choosing each seat (the Conductor and the "
-        "worker too) from the seat ladders' rungs the posture leaves open; `oc.sh quick` prints the same check at "
-        "launch. When unsure, you may ask the allocator (`oc.sh ask ‹its id› --when-idle 300 --max 540`; its id is "
-        "on the `Allocator:` line of `oc.sh managers`, in this group); you never have to. A full program's launch "
-        "writes its own entry on the status page [ap:153CP4]; a quick one gets an entry only through the queue flags. "
-        "Dan's words on priority, speed, cost or care go in `--queue-note \"‹his words, quoted›\"` on the launch line, "
-        "with `--queue-class`, `--queue-care` or `--queue-hold` as he gave them; none is required, and a full launch "
-        "with no note only warns. A real blocker means do not launch that program: say why in your "
-        "report. Minor issues and soft signals are not a launch gate; mention them in your final message.\n\n"
-        "You write each program's own records (a quick program's job note; a full program's root, SkyView, "
-        "StageConfiguration, Brief and Board row) exactly as the Manager would, under this session's Dock, the one "
-        f"this conversation captures into, with that session's number (it is {session} by the shared stamp; where "
-        "they differ, the Dock this conversation uses and its number win). A quick program's job carries the "
-        "template's `## Readings (the Manager's or the fork's, not Dan's)` block: every reading of his words, default "
-        "or choice, the Manager's or yours, that the job rests on, one line each and attributed, so none of them "
-        "reaches the program as his (a full program's Brief marks its own sentences the same way, [ap:O2QNOF] §6b). "
-        "New Anchor Points beyond those records "
-        "are allowed, slightly discouraged but encouraged when of clear value: only local Anchor Points in this "
-        f"session's Dock. Each opens with `{fork_receipt_stub(title, sid, forklift)}` so curation picks it up; your "
-        "result lists them. Edit no other existing Anchor Point: your writes remain your programs' own records and, "
-        "for a full program, its one Board-row insert (the launch commands write the status-page entries). "
-        "Residue, curation, other steering and the rest of the Board stay the primary Manager's.\n\n"
-        "Launch each program once, in the foreground. For a quick program, write its job file and launch it in one "
-        "Bash call (a quoted heredoc into "
-        "`/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/jobs/quick-‹slug›.md`, then the launch "
-        "on that file): `oc.sh quick … --parent \"‹that Dock›\" --session ‹its number› --row ‹CODE› --purpose \"…\" "
-        "[--queue-note \"…\"]` (Bash `timeout` 300000; --row is the job's codebook row, e.g. RESEARCH.measure or "
-        "IMPL.primary, every code in this group). For a full program: its seed under that Dock, `oc.sh preflight`, "
-        "then `oc.sh launch … --seeded --purpose \"…\" [--queue-note \"…\"]`. A good Purpose says for Dan what the "
-        "program is for, why he wants it, his words "
-        "where they carry it and what he said he would do with the result: one paragraph, two at most. Write that "
-        "paragraph once into `--purpose` and repeat it in your report immediately after its `Worker:` line, one per "
-        "program you launched. Skip QUICK PROGRAM's background launch and its doorbell step: you answer no one, and "
-        "the Manager's call is the doorbell. A quick program's `oc.sh quick` writes its own card, not a Board row. "
-        "For a full program, once it is launched, add its Board row yourself: one `node.edit` search/replace into "
-        "`## Programs` of the Board ([ap:QHUADA]), never a whole-note write. Write nothing else to the Board, and "
-        "nothing to Residue or .oc_config.json. If a decision only Dan can make is missing, stop before that launch "
-        "and ask it in your final message, with your recommendation; if a launch is refused or its outcome is "
-        "uncertain, report it and never run it again.\n\n"
-        "In your report, each program you launched has its `- created` line and, below the `For the human →` line, "
-        "its root, its job or Brief, the worker and Conductor ids, the launch line and whether a full program's "
-        "Board row landed; then every other Anchor Point you created, minor issues and the choices you made. The "
-        "human file says what you launched or why you did not, the choices you made for Dan, your answer to "
-        "anything he asked and anything he must decide." + ring, runtime, tools=False)
+        f"""**Launch doctrine: for each program you launch.** You launch for the Manager, one program at a time, by ⚡ QUICK PROGRAM [ap:XUWU84] *For the Manager* (in this group): a quick program, or a full one only when Dan's words ask for one. A full program starts job-seeded, launched like a quick one: you write its job and run `oc.sh quick --full`; its Conductor reads the Toolkit and writes the whole StageConfiguration. You write no StageConfiguration, SkyView or seed of your own and read no seeding page. Reuse doctrine and material already read, not live overlap observations. The other reads in this group are a Manager's preparatory checks, run fresh as you started: don't run them again except where this says to. Items not gathered, or meters reading stale, are how network or host trouble shows. Residue and the Board are as this conversation holds them.
+
+Before each launch, do the allocator's seed step from these reads: write the *Allocator seed advice* block, the cast and the lines into the job, quick or full, choosing each seat (the Conductor and the worker too) from the seat ladders' rungs the posture leaves open; `oc.sh quick` prints the same check at launch. When unsure, you may ask the allocator (`oc.sh ask ‹its id› --when-idle 300 --max 540`; its id is on the `Allocator:` line of `oc.sh managers`, in this group); you never have to. A full program's launch writes its own entry on the status page [ap:153CP4]; a quick one gets an entry only through the queue flags. Dan's words on priority, speed, cost or care go in `--queue-note-file Q` (his words, quoted), with `--queue-class`, `--queue-care` or `--queue-hold-file H` as he gave them; none is required, and a full launch with no note only warns. A real blocker means do not launch that program: say why in your report. Minor issues and soft signals are not a launch gate; mention them in your final message.
+
+You write each program's job file, and for a full program whose shape Dan spoke about, its shape Brief file; the launch writes everything else under this session's Dock, the one this conversation captures into, with that session's number (it is {session} by the shared stamp; where they differ, the Dock this conversation uses and its number win). A job carries the template's `## Readings (the Manager's or the fork's, not Dan's)` block: every reading of his words, default or choice, the Manager's or yours, that the job rests on, one line each and attributed, so none of them reaches the program as his. **The shape Brief:** when Dan said anything about how a full program should be shaped (pieces, models and levels, audits and their bar, chain or round numbers, a stop such as "show me the shape first", a piece he wants or does not want), write it beside the job and pass it with `--brief-file`: a first line `Written by ‹your session id› (fork of Manager-Session-NNN), for the Conductor only.`, then `## Dan's words on the shape (verbatim)`, each line his words exactly, quoted, with its session and time, then `## Readings (the fork's, not Dan's)`, one line each. Quote him; never put his words into Toolkit terms in their place (a reading may sit beside them); add no support piece he did not name. *📖 Program words* in your system prompt is for recognising his words, not translating them. The shape never goes into the job: workers read the job, only the Conductor reads the Brief. An obligation on workers that he stated (scope, writes, "halt before merge") also stays in the job's *May change*. No shape words: no Brief. New Anchor Points beyond those records are allowed, slightly discouraged but encouraged when of clear value: only local Anchor Points in this session's Dock. Each opens with `{fork_receipt_stub(title, sid, forklift)}` so curation picks it up; your result lists them. Edit no other existing Anchor Point: your writes remain your programs' own records (the launch commands write the status-page entries). Residue, curation, other steering and the Board stay the primary Manager's.
+
+Launch each program once, in the foreground: write its job file (and any shape Brief file) and launch it in one Bash call (quoted heredocs into `/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/jobs/quick-‹slug›.md` and, for a Brief, `…/jobs/brief-‹slug›.md`, then the launch on those files): `oc.sh quick … --parent "‹that Dock›" --session ‹its number› --row ‹CODE› --title-file T --authority-file A --purpose-file P [--queue-note-file Q]`, and for a full program `oc.sh quick --full …` with `[--brief-file B]`, no `--route` and no worker flags (Bash `timeout` 300000; --row is the job's codebook row, e.g. RESEARCH.measure or IMPL.primary, every code in this group). A good Purpose says for Dan what the program is for, why he wants it, his words where they carry it and what he said he would do with the result: one paragraph, two at most. Write that paragraph once into the Purpose file and repeat it in your report immediately after its `Worker:` line, one per program you launched. Skip QUICK PROGRAM's background launch and its doorbell step: you answer no one, and the Manager's call is the doorbell. `oc.sh quick` writes each program's card and no Board row; the Manager adds a full program's Board row from your report. Write nothing to the Board, Residue or .oc_config.json. If a decision only Dan can make is missing, stop before that launch and ask it in your final message, with your recommendation; if a launch is refused or its outcome is uncertain, report it and never run it again. **Stay available to a full program's Conductor:** its root note records your session, and it may ask you once, early, what Dan meant, with its draft shape. Answer from your own copy of the conversation, one line per question: `Q1 · Dan: "…" (Manager-Session-NNN, ~HH:MM)` for his words, `Q1 · the fork's reading: …` for yours, `Q1 · not settled: Dan's` when neither covers it; then say whether the draft shape contradicts anything Dan said, and where. Never answer for what was said after your copy ends: that is the Manager's.
+
+In your report, each program you launched has its `- created` line and, below the `For the human →` line, its root, its job (and shape Brief), the worker and Conductor ids and the launch line; then every other Anchor Point you created, minor issues and the choices you made. The human file says what you launched or why you did not, the choices you made for Dan, your answer to anything he asked and anything he must decide.""" + ring, runtime, tools=False)
 
 
 # @beacon[
