@@ -2263,3 +2263,143 @@ def test_chain2_resolved_disposition_after_alias_resume_has_no_ambiguous_error(t
     state = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
     assert second_result["outcome"] == "completed", "The resolved disposition must pass preflight unambiguously."
     assert state["in_flight"] == []
+
+
+# --- Chain 2 r2 · WO-1R · a non-bookkeeping failure during a start is journaled under that
+# --- start's own name, and a successful repeat settles every pending entry for it.
+
+def _chain2_r2_summary(result):
+    receipt = result["starts"]["main"]
+    return {"outcome": result["outcome"],
+            "pending": {key: value["outcome"] for key, value in result.get("pending", {}).items()},
+            "start_status": receipt["status"]}
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_chain2_r2_lost_reply_with_failed_first_read_is_journaled_by_its_start_and_settled(tmp_path, monkeypatch, backend):
+    """WO-1R (1, 2, 5): the owner's follow-up really lands but its reply is lost and the first
+    pass's reconciliation read raises: the entry is `start main`, unknown — never the bare step
+    name `start` typed failed; the repeat that proves the start running leaves no pending entry
+    under any name; a third repeat changes nothing."""
+    import oc_backend
+    import oc_claude
+    import oc_client
+    state = {"sent": False, "fail_next_read": False}
+    calls = []
+    if backend == "opencode":
+
+        def messages(sid):
+            if state["fail_next_read"]:
+                state["fail_next_read"] = False
+                raise RuntimeError("OpenCode message read timed out (constructed transient failure).")
+            history = [{"id": "msg_dispatch", "type": "user",
+                        "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                       {"id": "msg_reply", "type": "assistant"}]
+            if state["sent"]:
+                history.append({"id": "msg_follow_up", "type": "user",
+                                "metadata": {"stamp": {"kind": "follow-up", "socket": "[ap:PAGE]"}}})
+            return copy.deepcopy(history)
+
+        monkeypatch.setattr(oc_client, "oc_messages", messages)
+        monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+
+        def create(*words, **kwargs):
+            calls.append(words)
+            state["sent"] = True           # the follow-up really reached the session
+            state["fail_next_read"] = True  # the stalled backend loses the reply and fails the next read
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    else:
+
+        def status(sid):
+            if state["fail_next_read"]:
+                state["fail_next_read"] = False
+                raise ConnectionRefusedError("The Claude host socket is not accepting connections.")
+            mid = "new-input-uuid" if state["sent"] else "prior-input-uuid"
+            return {"last_input_uuid": mid, "record": {"last_input_uuid": mid}, "phase": "done"}
+
+        monkeypatch.setattr(oc_claude, "status", status)
+
+        def connect(**kwargs):
+            receipt = ({"status": "accepted", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}} if state["sent"]
+                       else {"status": "completed", "acknowledged": True, "stamp": {"socket": "[ap:PAGE]"}})
+            return SimpleNamespace(call=lambda *args, **kwargs: copy.deepcopy(receipt))
+
+        monkeypatch.setattr(oc_backend, "connect", connect)
+
+        def create(*words, **kwargs):
+            calls.append(words)
+            state["sent"] = True           # the input was accepted; the host restart loses the rest
+            state["fail_next_read"] = True
+            return _chain2_lost_child()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    target = "ses_worker" if backend == "opencode" else "cc-11111111-1111-4111-8111-111111111111"
+    runtime = _chain2_resume_runtime(tmp_path, target)
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    # WO-1R (1): the escaped exception belongs to its start and does not overstate.
+    assert set(first["pending"]) == {"start main"}, (
+        f"The failed reconciliation read is journaled under the start's own name, not {set(first['pending'])}.")
+    assert first["pending"]["start main"]["outcome"] == "unknown"
+    assert first["outcome"] == "unknown", "The start is unresolved, not failed: its proof may still arrive."
+    assert first["starts"]["main"]["status"] != "running"
+    second = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    # WO-1R (2)+(5): the establishing repeat settles every entry for this start.
+    assert len(calls) == 1, "The repeat reconciles from the stored evidence; the owner is not invoked again."
+    assert second["starts"]["main"]["status"] == "running"
+    assert all(r["status"] == "running" for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert not second.get("pending") and second["outcome"] == "completed", (
+        "A running start proved by new evidence leaves no pending entry under any name.")
+    third = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert _chain2_r2_summary(third) == _chain2_r2_summary(second) == {
+        "outcome": "completed", "pending": {}, "start_status": "running"}
+    assert len(calls) == 1
+
+
+def test_chain2_r2_refusal_with_failed_first_read_keeps_one_start_main_entry(tmp_path, monkeypatch):
+    """WO-1R (3): the owner refuses (exit 3, the land_by text) while the first pass's
+    reconciliation read also raises; the repeat with the read working keeps exactly one entry
+    for the start, `start main`, unknown, carrying the owner's refusal text."""
+    import oc_client
+    import oc_step
+    state = {"fail_next_read": False}
+
+    def messages(sid):
+        if state["fail_next_read"]:
+            state["fail_next_read"] = False
+            raise RuntimeError("OpenCode message read timed out (constructed transient failure).")
+        return copy.deepcopy([{"id": "msg_dispatch", "type": "user",
+                               "metadata": {"stamp": {"kind": "launch", "socket": "[ap:PAGE]"}}},
+                              {"id": "msg_reply", "type": "assistant"}])
+
+    monkeypatch.setattr(oc_client, "oc_messages", messages)
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    calls = []
+
+    class Child:
+        pid, returncode = 4242, 3
+
+        async def wait(self):
+            return 3
+
+    async def create(*words, **kwargs):
+        calls.append(words)
+        kwargs["stdout"].write(CHAIN2_LAND_BY_REFUSAL.encode())
+        state["fail_next_read"] = True
+        return Child()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    runtime = _chain2_resume_runtime(tmp_path, "ses_worker")
+    first = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert set(first["pending"]) == {"start main"} and first["pending"]["start main"]["outcome"] == "unknown"
+    second = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
+    assert len(calls) == 1, "The refused start is never sent again."
+    assert second["outcome"] != "completed"
+    assert second["starts"]["main"]["status"] == "unknown"
+    assert all(r["status"] != "running" for r in B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"])
+    assert set(second["pending"]) == {"start main"}
+    assert second["pending"]["start main"]["outcome"] == "unknown"
+    assert "⛔ at or past land_by" in second["pending"]["start main"]["message"]
+    printed = oc_step.render(second)
+    assert "Unfinished effect start main:" in printed and "⛔ at or past land_by" in printed

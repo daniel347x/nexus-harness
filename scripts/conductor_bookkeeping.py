@@ -3716,7 +3716,10 @@ async def _start_job(journal, job, *, runtime):
             raise BookkeepingError(message, step="start " + key, code="native_start",
                                    outcome="unknown" if receipt["status"] != "failed" else "failed")
     await _record_start_id(journal, job, receipt, runtime=runtime)
+    # The start is established and recorded: its own pending entry is settled, and a bare
+    # "start" entry an older journal left for it is settled with it.
     journal.recovered("start " + key)
+    journal.recovered("start")
     return journal.data["starts"][key]
 
 
@@ -4065,12 +4068,19 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     authored = authored if isinstance(authored, list) else [authored] if authored else []
                     by_key = {j["key"]: j for j in plan["jobs"]}
                     for start in authored:
-                        await _start_job(journal, by_key[start.get("job", "main")], runtime=runtime)
+                        job = by_key[start.get("job", "main")]
+                        # Attribute a failure while this job's start attempts, reconciles or
+                        # records to the start itself: a non-bookkeeping escape is journaled
+                        # as "start <key>" unknown, never the bare step name typed failed.
+                        journal.data["current_step"] = "start " + job["key"]
+                        await _start_job(journal, job, runtime=runtime)
                     journal.data["starts_settled"] = True
                     journal.save()
                     for job in plan["jobs"]:
                         if job["key"] in journal.data.get("starts", {}):
+                            journal.data["current_step"] = "start " + job["key"]
                             await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
+                    journal.data.pop("current_step", None)
                     journal.step("start", "completed")
                 if journal.data["steps"].get("card and parse", {}).get("status") != "completed":
                     journal.step("card and parse", "in progress")
@@ -4099,12 +4109,24 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     await _handling_observations(journal, runtime=runtime)
                     journal.step("card and parse", "completed")
                     journal.recovered("card and parse")
+                # With the start step complete on this pass, every authored start is
+                # established: a bare "start" entry left by an older journal is stale;
+                # clear it so the outcome comes only from what else remains.
+                journal.recovered("start")
                 journal.data["then"], journal.data["on_return"] = plan.get("then"), plan.get("on_return")
                 journal.save()
             await _step_wait(journal, runtime=runtime, max_s=max_s)
         except Exception as error:
             step = error.step if isinstance(error, BookkeepingError) else journal.data.get("current_step", "execution")
-            outcome = error.outcome if isinstance(error, BookkeepingError) else "failed"
+            if isinstance(error, BookkeepingError):
+                outcome = error.outcome
+            elif step.startswith("start "):
+                # A non-bookkeeping escape during one job's start attempt, reconciliation or
+                # recording is journaled under that start's own name and does not overstate:
+                # the receipt may still prove running on a later read, so unknown, not failed.
+                outcome = "unknown"
+            else:
+                outcome = "failed"
             journal.failure(step, outcome, str(error))
             if any(r.get("target") for r in journal.data.get("starts", {}).values()):
                 journal.data["starts_settled"] = True
