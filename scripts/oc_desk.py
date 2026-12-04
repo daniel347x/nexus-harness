@@ -469,19 +469,29 @@ def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
     return rulings
 
 
+# @beacon[
+#   id=opc-memory@desk_sync_receipts,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Merges only receipt state time and receipt into recovered HEAD inside MemoryWriter's lock preserving fate report and other sent fields; marks the run synced only after the commit returns.,
+# ]
 def sync_receipts(cfg, path, run, *, writer=None):
-    files = {}
-    for item in run["items"]:
-        if item.get("path"):
-            text = git(cfg["nexus_data"], "show", "HEAD:" + item["path"])
-            ruling = formats.parse_ruling_file(text)
-            ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
-            updated = formats.render_ruling(ruling)
-            if updated != text:
-                files[item["path"]] = updated.encode()
-    if files:
-        (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(files,
-            commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"])))
+    """Prepare receipt-only changes under the repository lock, then record the sync."""
+    message = commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"]))
+    def prepare(repo):
+        files = {}
+        for item in run["items"]:
+            if item.get("path"):
+                text = repo.show(item["path"])
+                if text is None:
+                    raise ValueError("ruling not found: " + item["path"])
+                ruling = formats.parse_ruling_file(text)
+                ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
+                updated = formats.render_ruling(ruling)
+                if updated != text:
+                    files[item["path"]] = updated.encode()
+        return files, message
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
     run["receipts_synced"] = True
     write_json(path / "run.json", run)
 
@@ -647,22 +657,38 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
     return 0
 
 
+# @beacon[
+#   id=opc-memory@desk_fate,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Finds a committed ruling then merges only its state selected fate key and note inside MemoryWriter's locked prepare preserving receipts reports and other fate keys; emits the merged state and fate.,
+# ]
 def cmd_fate(args, cfg, *, caller_details=None, writer=None):
+    """Change only this command's fate fields in the locked current ruling."""
     if reason := caller_allowed(caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     found = next(((p, r) for p, r in read_rulings(cfg) if r["id"] == args.ruling), None)
     if found is None:
         raise ValueError("ruling not found: " + args.ruling)
-    path, ruling = found
+    path, _ = found
     state, key = {"close": ("answered", "answered_by"), "confirm": ("confirmed", "confirmed_by"),
                   "overrule": ("overruled", "overruled_by"), "wipe": ("wiped", "wiped")}[args.command]
-    ruling["state"] = state
-    ruling["fate"][key] = args.by_turn or records.iso()
-    ruling["fate"]["note"] = args.note
-    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit({path: formats.render_ruling(ruling).encode()},
-        commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command"))
-    emit({"ruling": args.ruling, "state": state, "fate": ruling["fate"]}, args)
+    message = commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command")
+    ruling = None
+    def prepare(repo):
+        nonlocal ruling
+        text = repo.show(path)
+        if text is None:
+            raise ValueError("ruling not found: " + args.ruling)
+        ruling = formats.parse_ruling_file(text)
+        ruling["state"] = state
+        ruling["fate"][key] = args.by_turn or records.iso()
+        ruling["fate"]["note"] = args.note
+        updated = formats.render_ruling(ruling)
+        return ({path: updated.encode()} if updated != text else {}), message
+    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
+    emit({"ruling": args.ruling, "state": ruling["state"], "fate": ruling["fate"]}, args)
     return 0
 
 

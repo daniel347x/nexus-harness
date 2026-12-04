@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -579,6 +580,149 @@ def commit_ruling(cfg, draft, *, rid, outcome, at_ms, state="active", program="[
     MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({path: formats.render_ruling(ruling).encode()},
         oc_desk.commit_message(f"L5 · {rid} · {outcome}", "test", "desk cc-fake"))
     return path
+
+
+H1_OPERATIONS = [
+    ("close", "answered", "answered_by"),
+    ("confirm", "confirmed", "confirmed_by"),
+    ("overrule", "overruled", "overruled_by"),
+    ("wipe", "wiped", "wiped"),
+    ("sync", None, None),
+]
+
+
+@pytest.fixture
+def h1_merge_case(cfg, draft):
+    """A committed ruling with unrelated fields and a test-only locked report writer."""
+    rid = "DR-20261202-090"
+    path = commit_ruling(cfg, {**draft, "future_field": {"keep": "Unrelated metadata."}},
+                         rid=rid, outcome="to-manager", at_ms=NOW)
+    original = oc_desk.read_rulings(cfg)[0][1]
+    original["fate"].update(answered_by="Earlier answer.", confirmed_by="Earlier confirmation.",
+                            note="Earlier fate note.")
+    original["sent"].update(to="primary", label="Desk-001 asks", receipt="Earlier receipt.")
+    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    real.commit({path: formats.render_ruling(original).encode()}, "Seed unrelated fields.")
+    directory = oc_desk.run_dir(cfg, "DK-20261202-113000")
+    run = {"run": directory.name, "session": "cc-fake", "receipts_synced": False,
+           "items": [{"path": path, "sent": "delivered", "sent_at": records.iso(NOW + 1000),
+                      "receipt": "The new delivery receipt."}]}
+    oc_desk.write_json(directory / "run.json", run)
+    report = {"id": "ABC123", "folder": "reports/2026/12/ABC123", "opened_at": records.iso(NOW),
+              "writer": "cc-report-test", "error": None}
+
+    def write_report(writer=None):
+        # H1 has no product report writer: this participant owns only the report key.
+        message = oc_desk.commit_message(f"L5 · {rid} · report started", "test report merge", "test")
+        def prepare(repo):
+            text = repo.show(path)
+            assert text is not None
+            current = formats.parse_ruling_file(text)
+            current["report"] = deepcopy(report)
+            return {path: formats.render_ruling(current).encode()}, message
+        return (writer or real).commit(prepare, message)
+
+    def apply(operation, writer=None):
+        if operation == "sync":
+            return oc_desk.sync_receipts(cfg, directory, run, writer=writer)
+        return oc_desk.cmd_fate(args(operation, rid, "--by-turn", REF, "--note", "The new fate note."),
+                                cfg, caller_details=caller(), writer=writer)
+
+    def expected(operation, state, key):
+        merged = deepcopy(original)
+        merged["report"] = deepcopy(report)
+        if operation == "sync":
+            merged["sent"].update(state="delivered", at=run["items"][0]["sent_at"],
+                                  receipt="The new delivery receipt.")
+        else:
+            merged["state"] = state
+            merged["fate"].update({key: REF, "note": "The new fate note."})
+        return merged
+
+    return {"apply": apply, "write_report": write_report, "expected": expected, "run": run,
+            "directory": directory, "path": path}
+
+
+@pytest.fixture
+def h1_interleave(cfg):
+    """Gate A before the real commit, finish B, then release A; never rely on sleeps."""
+    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+
+    def interleave(first, second):
+        entered, release = threading.Event(), threading.Event()
+        calls, values, errors = [], [], []
+
+        class GatedWriter:
+            def commit(self, files, message):
+                calls.append((files, message))
+                entered.set()
+                assert release.wait(30), "The test did not release operation A."
+                return real.commit(files, message)
+
+        def run_first():
+            try:
+                values.append(first(GatedWriter()))
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run_first, daemon=True)
+        thread.start()
+        try:
+            assert entered.wait(30), "Operation A never reached its commit."
+            assert thread.is_alive() and not release.is_set()
+            second_value = second()
+            assert thread.is_alive() and not release.is_set(), "A must still be gated after B commits."
+        finally:
+            release.set()
+            thread.join(30)
+        assert not thread.is_alive(), "Operation A did not finish after its release."
+        if errors:
+            raise errors[0]
+        assert len(calls) == 1
+        return values[0], second_value, calls[0]
+
+    return interleave
+
+
+@pytest.mark.parametrize("operation,state,key", H1_OPERATIONS, ids=[row[0] for row in H1_OPERATIONS])
+def test_h1_gated_fate_or_receipts_keep_the_intervening_report(
+        cfg, h1_merge_case, h1_interleave, operation, state, key, capsys):
+    """Five stale-copy directions: behaviorally red at base because A erases B's report."""
+    case = h1_merge_case
+    first, _, (prepared, message) = h1_interleave(
+        lambda writer: case["apply"](operation, writer), case["write_report"])
+    actual = formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(case["path"]))
+    assert actual == case["expected"](operation, state, key)
+    assert callable(prepared), "The ruling must be read inside the real writer's locked prepare."
+    if operation == "sync":
+        assert first is None
+        assert case["run"]["receipts_synced"] is True
+        assert oc_desk.read_json(case["directory"] / "run.json") == case["run"]
+        assert message == oc_desk.commit_message(
+            f"L5 · {case['run']['run']} · sync receipts", "oc.sh desk finish", "desk cc-fake")
+    else:
+        assert first == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "ruling": actual["id"], "state": state, "fate": actual["fate"]}
+        assert message == oc_desk.commit_message(
+            f"L5 · {actual['id']} · fate {state}", "oc.sh desk " + operation, "desk fate command")
+
+
+@pytest.mark.parametrize("operation,state,key", H1_OPERATIONS, ids=[row[0] for row in H1_OPERATIONS])
+def test_h1_gated_report_keeps_the_intervening_fate_or_receipts_preserved_green_at_base(
+        cfg, h1_merge_case, h1_interleave, operation, state, key):
+    """Preserved, green at base: the test report participant already reads inside the lock."""
+    case = h1_merge_case
+    report_commit, second, (prepared, _) = h1_interleave(
+        case["write_report"], lambda: case["apply"](operation))
+    actual = formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(case["path"]))
+    assert actual == case["expected"](operation, state, key)
+    assert report_commit and callable(prepared)
+    if operation == "sync":
+        assert second is None and case["run"]["receipts_synced"] is True
+        assert oc_desk.read_json(case["directory"] / "run.json") == case["run"]
+    else:
+        assert second == 0
 
 
 def test_history_reads_every_outcome_newest_first_read_only_and_names_an_unreadable_file(
