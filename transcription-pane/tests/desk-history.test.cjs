@@ -123,8 +123,8 @@ test('the filters are kept on this device (a damaged store, unknown values and a
   const m=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
   m.set({outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});m.set({since:'7d'});
   const again=d.createModel({transport:()=>new Promise(()=>{}),clock:()=>NOW,storage});
-  assert.deepEqual(copy(again.filters),{since:'6h',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat'});
-  again.clear();assert.deepEqual(copy(again.filters),{since:'6h',outcomes:[],state:'',program:'',evidence:'any',text:''},'Clear keeps the current window; a new model starts on six hours');
+  assert.deepEqual(copy(again.filters),{since:'6h',outcomes:['to-dan','parked'],state:'active',program:'[ap:ABC123]',evidence:'l1',text:'seat',sentToYou:false});
+  again.clear();assert.deepEqual(copy(again.filters),{since:'6h',outcomes:[],state:'',program:'',evidence:'any',text:'',sentToYou:false},'Clear keeps the current window; a new model starts on six hours');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"');
   assert.equal(d.createModel({storage}).filters.since,'6h','a damaged store: the defaults');
   mem.set('pane_desk_history_v1','{"since":"1y","outcomes":["maybe","settled"],"evidence":"L9"}');
@@ -146,7 +146,7 @@ test('a direct ruling link reads only its id, clears incompatible filters and re
   assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-002',refresh:false},'read only the selected ruling');
   t.answer(1,200,payload('all'));
   assert.deepEqual(copy(await first),{id:'DR-20270115-002',good:true,found:true});
-  assert.deepEqual(copy(m.filters),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:''},'every filter that could hide it is cleared; One is selected');
+  assert.deepEqual(copy(m.filters),{since:'one',outcomes:[],state:'',program:'',evidence:'any',text:'',sentToYou:false},'every filter that could hide it is cleared; One is selected');
   assert.deepEqual(JSON.parse(mem.get('pane_desk_history_v1')),copy(m.filters),'what this device keeps is the cleared set');
   const again=m.reveal('DR-20270115-004');
   assert.deepEqual(copy(t.asked.at(-1).body),{id:'DR-20270115-004',refresh:false},'a different ruling has its own read');

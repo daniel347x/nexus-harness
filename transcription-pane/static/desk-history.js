@@ -24,7 +24,7 @@ const opcDeskHistory = (() => {
   const STATES = [['active', 'Active'], ['answered', 'Answered'], ['confirmed', 'Confirmed'], ['overruled', 'Overruled'], ['wiped', 'Wiped']];
   const LEVELS = {1: 'Dan\'s own words', 2: 'the Manager\'s Anchor Points', 3: 'program records', 4: 'claims', 5: 'Desk rulings', 6: 'Dan\'s Anchor Docks'};
   const EVIDENCE = [['any', 'Any evidence'], ['l1', 'Rests on Dan\'s own words (L1)'], ['lower', 'Quoted words below L1 only'], ['none', 'No quoted words']];
-  const FILTERS = {since: '6h', outcomes: [], state: '', program: '', evidence: 'any', text: ''};
+  const FILTERS = {since: '6h', outcomes: [], state: '', program: '', evidence: 'any', text: '', sentToYou: false};
 
   // ---- time: the server's clock (servedAt) ages what the phone shows, as in Boom
   const known = ms => typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
@@ -58,6 +58,23 @@ const opcDeskHistory = (() => {
     const id = String(value || '').trim().toUpperCase();
     return /^DR-\d{8}-\d+$/.test(id) ? id : '';
   };
+
+  // @beacon[
+  //   id=opc-pane@deskReachedManager,
+  //   slice_labels=opc-pane,opc-memory,
+  //   kind=ast,
+  //   comment=The single routing predicate for the Desk card's information icon and Sent to you filter: to-dan or to-manager or strict show_dan true. A closed card still reached the Manager; the sent line alone records delivery.,
+  // ]
+  function reachedManager(r) {
+    return r?.outcome === 'to-dan' || r?.outcome === 'to-manager' || r?.show_dan === true;
+  }
+  function cardNature(r) {
+    if (r?.outcome === 'to-dan' && r?.state === 'active')
+      return {mark: '✋', kind: 'hand', title: 'This one waits on Dan to decide'};
+    return reachedManager(r)
+      ? {mark: 'ℹ️', kind: 'info', title: 'Reached the Manager: information, no decision needed'}
+      : {mark: '☑️', kind: 'decided', title: 'Decided by the Desk; not sent to the Manager'};
+  }
 
   // ---- the evidence, from the record alone: rests_on (what the script computed) and the grill notes (what the Desk
   // wrote, each quoted one with its level). Nothing is guessed: no level where the record names none.
@@ -104,17 +121,18 @@ const opcDeskHistory = (() => {
   }
   function haystack(r) {
     const notes = (Array.isArray(r?.notes) ? r.notes : []).map(n => [n?.q, n?.a, n?.quote, n?.pointer].filter(Boolean).join(' '));
-    return [r?.id, r?.title, r?.question, r?.ruling, r?.recommend, r?.item?.program, r?.item?.from, r?.written?.desk, ...notes]
+    return [r?.id, r?.title, r?.question, r?.ruling, r?.recommend, r?.item?.program, r?.item?.from, r?.written?.desk, r?.report?.lead, ...notes]
       .filter(v => typeof v === 'string').join('\n').toLowerCase();
   }
   // @beacon[
   //   id=opc-pane@deskMatches,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Whether one ruling passes the Desk view's filters (outcomes none = all, state, program, evidence level any/l1/lower/none, and words in its id, title, question, ruling, recommendation, program, sender or notes); skip names one filter to leave out, for that filter's own counts. Time is the window's: the server's since, then the window's span over written.at.,
+  //   comment=Whether one ruling passes the Desk view's filters: outcomes none = all; Sent to you uses the shared routing predicate; state program evidence and words include the report lead. skip leaves one filter out for its own count. Time remains the server window and its span over written.at.,
   // ]
   function matches(r, f, skip = '') {
     if (skip !== 'outcome' && f.outcomes?.length && !f.outcomes.includes(r?.outcome)) return false;
+    if (skip !== 'sent' && f.sentToYou && !reachedManager(r)) return false;
     if (skip !== 'state' && f.state && r?.state !== f.state) return false;
     if (skip !== 'program' && f.program && programOf(r) !== f.program) return false;
     if (skip !== 'evidence' && f.evidence && f.evidence !== 'any') {
@@ -139,7 +157,7 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Desk view's DOM-free model: six hours initially, non-window filters kept on this device, and one ordered reading slot per window or exact ruling id with last-good/error handling. shown(since) uses that window's own or narrowest wider reading, cut by written.at, without changing filters or reading; this also gives a cheap snapshot count before Week/All. One never borrows a window. reveal(id) clears incompatible filters and asks only that id; different ids have independent slots.,
+  //   comment=The Desk view's DOM-free model: six hours initially and device-saved non-window filters including a boolean Sent to you (off for older saved sets). One ordered last-good slot per window or exact id; shown borrows only a narrowest wider window cut by written.at. reveal clears every incompatible filter and reads only that id; Week/All counts use held readings.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}, storage = null} = {}) {
     const slots = new Map(), filters = {...FILTERS, outcomes: []}, state = {filters, offset: 0, slots, id: ''};
@@ -150,6 +168,7 @@ const opcDeskHistory = (() => {
         if (Array.isArray(kept.outcomes)) filters.outcomes = kept.outcomes.filter(o => OUTCOMES.some(x => x[0] === o));
         for (const k of ['state', 'program', 'text']) if (typeof kept[k] === 'string') filters[k] = kept[k];
         if (EVIDENCE.some(e => e[0] === kept.evidence)) filters.evidence = kept.evidence;
+        if (typeof kept.sentToYou === 'boolean') filters.sentToYou = kept.sentToYou;
       }
     } catch (_) { /* a damaged or absent store: the defaults */ }
     const save = () => { try { storage?.setItem?.(STORE_KEY, JSON.stringify(filters)); } catch (_) { /* this page only */ } };
@@ -233,7 +252,7 @@ const opcDeskHistory = (() => {
   //   id=opc-pane@deskMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mounts the host-neutral read-only Desk sheet with its existing cards, evidence, Copy and handle opener. Normal show always starts on six hours, keeping non-window filters; links and the manual One field read only their exact ruling. Only Week and All ask one confirmation before loading, with a count from an already-held reading when available and no preliminary history load. The highlight, exact-card placement, latest-tap ownership and plain missing line remain. Optional confirm is the native confirmation seam for hosts and tests.,
+  //   comment=Mounts the host-neutral Desk sheet with truthful routing icons and Sent to you counts plus a collapsed safe-Markdown report lead under Asked or a writing/error line; explanation and evidence folds survive repaints. Keeps Copy and the handle opener; normal show starts on six hours and exact links clear filters. Only Week/All confirm using held counts; highlight placement and latest-tap ownership remain.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -286,6 +305,8 @@ const opcDeskHistory = (() => {
         const b = button('desk-chip', null, 'outcome', label + ': ' + what); b.dataset.outcome = outcome;
         b.append(el('span', 'desk-chip-label', label), el('span', 'desk-chip-count', '')); chips.append(b); return b;
       });
+      const sent = button('desk-toggle desk-sent', null, 'sent', 'Rulings that reached you or the Manager (routing, not a delivery receipt)');
+      sent.append(el('span', 'desk-chip-label', 'Sent to you'), el('span', 'desk-chip-count', '')); chips.append(sent);
       const more = button('desk-btn desk-more', '', 'more', 'State, program, evidence level and words'); chips.append(more);
       const extra = el('div', 'desk-extra');
       const field = (name, label) => {
@@ -299,7 +320,7 @@ const opcDeskHistory = (() => {
       const clear = button('desk-link', 'Clear filters', 'clear', 'Every outcome, state, program and evidence level; no words');
       extra.append(search, clear);
       bar.append(time, individual, chips, extra);
-      return {windows, individual, id, outcomes, more, extra, state, program, evidence: evidenceSelect, search, clear};
+      return {windows, individual, id, outcomes, sent, more, extra, state, program, evidence: evidenceSelect, search, clear};
     })();
     function fillSelect(selectNode, choices, value) {
       const same = selectNode.options.length === choices.length && choices.every(([v, text], i) => selectNode.options[i].value === v && selectNode.options[i].textContent === text);
@@ -317,6 +338,8 @@ const opcDeskHistory = (() => {
         if (n) delete b.dataset.empty; else b.dataset.empty = 'true';
         b.querySelector('.desk-chip-count').textContent = String(n);
       }
+      c.sent.setAttribute('aria-pressed', String(f.sentToYou));
+      c.sent.querySelector('.desk-chip-count').textContent = String(all.filter(r => reachedManager(r) && matches(r, f, 'sent')).length);
       const active = [f.state, f.program, f.evidence !== 'any' ? f.evidence : '', f.text.trim()].filter(Boolean).length;
       c.more.textContent = (ui.more ? '▴ ' : '▾ ') + 'More' + (active ? ' · ' + active + ' on' : '');
       c.more.setAttribute('aria-expanded', String(ui.more));
@@ -328,7 +351,7 @@ const opcDeskHistory = (() => {
       fillSelect(c.state, [['', 'Every state'], ...STATES.map(([v, label]) => [v, label + ' · ' + all.filter(r => r.state === v && matches(r, f, 'state')).length])], f.state);
       fillSelect(c.evidence, EVIDENCE, f.evidence);
       if (doc.activeElement !== c.search && c.search.value !== f.text) c.search.value = f.text;
-      c.clear.hidden = !(active || f.outcomes.length);
+      c.clear.hidden = !(active || f.outcomes.length || f.sentToYou);
     }
     // ---- one ruling
     const outcomeLabel = o => (OUTCOMES.find(x => x[0] === o) || [o, o || 'no outcome'])[1];
@@ -399,12 +422,9 @@ const opcDeskHistory = (() => {
       const box = el('article', 'desk-card'), id = String(r.id || '');
       box.dataset.id = id; box.dataset.outcome = r.outcome || ''; box.dataset.state = r.state || '';
       const top = el('div', 'desk-card-top');
-      // Info, not a raised hand: only a card still waiting on Dan is his to decide; anything the Desk has already
-      // decided, settled, parked or done is information.
-      const hand = r.outcome === 'to-dan' && r.state === 'active';
-      const nature = el('span', 'desk-nature', hand ? '✋' : 'ℹ️');
-      nature.dataset.nature = hand ? 'hand' : 'info';
-      nature.title = hand ? 'This one waits on Dan to decide' : 'Information: already decided, settled or done';
+      const kind = cardNature(r), nature = el('span', 'desk-nature', kind.mark);
+      nature.dataset.nature = kind.kind;
+      nature.title = kind.title;
       nature.setAttribute('aria-label', nature.title);
       const outcome = el('span', 'desk-outcome', outcomeLabel(r.outcome)); outcome.dataset.outcome = r.outcome || '';
       outcome.title = (OUTCOMES.find(x => x[0] === r.outcome) || [])[2] || '';
@@ -422,6 +442,23 @@ const opcDeskHistory = (() => {
       box.append(top, title, meta);
       const rests = restsLine(r); if (rests) box.append(rests);
       if (r.question && r.question !== r.title) { const q = el('div', 'desk-question'); q.append(el('span', 'desk-k', 'Asked: '), r.question); box.append(q); }
+      const report = r.report;
+      if (report?.state === 'landed') {
+        if (typeof report.lead === 'string' && report.lead.trim()) {
+          const fold = el('details', 'desk-explain'), key = 'explain:' + id;
+          fold.open = ui.open.has(key);
+          fold.append(el('summary', 'desk-explain-head', '💡 What is being asked'));
+          const body = el('div', 'desk-explain-body desk-md'); markdown(body, report.lead); fold.append(body);
+          fold.addEventListener('toggle', () => { if (fold.open) ui.open.add(key); else ui.open.delete(key); });
+          box.append(fold);
+        }
+      } else if (report?.state === 'writing') {
+        const started = millis(report.opened_at), line = el('div', 'desk-explain-status desk-dim',
+          '⏳ An explanation of what is being asked is being written · started ' + clockText(started, model.now()) + ' · ');
+        line.append(age(started)); box.append(line);
+      } else if (report?.state === 'not started') {
+        box.append(el('div', 'desk-explain-status desk-dim', report.error));
+      } else if (report) console.warn('desk: unknown report state', id, report.state);
       if (r.ruling) { const text = el('div', 'desk-ruling desk-md'); markdown(text, String(r.ruling)); box.append(text); }
       if (r.recommend) { const rec = el('div', 'desk-recommend'); rec.append(el('span', 'desk-k', 'Recommended: '), String(r.recommend)); box.append(rec); }
       box.append(times(r));
@@ -526,6 +563,7 @@ const opcDeskHistory = (() => {
         const o = target.dataset.outcome, list = f.outcomes.includes(o) ? f.outcomes.filter(x => x !== o) : [...f.outcomes, o];
         return void model.set({outcomes: list});
       }
+      if (kind === 'sent') return void model.set({sentToYou: !f.sentToYou});
       if (kind === 'more') { ui.more = !ui.more; return paint(); }
       if (kind === 'clear') return model.clear();
       if (kind === 'open') return void opener?.(target.dataset.handle, {from: 'desk'});
@@ -585,6 +623,6 @@ const opcDeskHistory = (() => {
     return Object.freeze({show, hide, reveal, refresh: () => model.load({refresh: true}), model, element: root, isShown: () => ui.shown});
   }
 
-  return Object.freeze({mount, createModel, levelSummary, evidence, matches, ago, clockText, rulingId, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
+  return Object.freeze({mount, createModel, levelSummary, evidence, reachedManager, cardNature, matches, ago, clockText, rulingId, WINDOWS, OUTCOMES, STATES, LEVELS, SCHEMA});
 })();
 globalThis.opcDeskHistory = opcDeskHistory;
