@@ -399,10 +399,11 @@
       !el('running-tools').hidden&&el('running-tools').querySelectorAll('.running-tool').length===1&&reqs('/api/opencode/events').length===beforeFast&&el('state').textContent.endsWith('Working'));
     api.state.viewing.activity=null;
     fx.ocReadFailure=false;fx.ocIdle=true;fx.runningCalls=[];await api.readChat();check('phone current-tool strip clears on idle',el('running-tools').hidden);fx.ocIdle=false;
+    const listReads=reqs('/api/claude/sessions?cursor').length;
     fx.stale.add('ses_viewoc0001');const ocReads=reqs('/api/opencode/events').length;await api.readChat();
     await until(()=>reqs('/api/opencode/events').length>ocReads+1&&text().includes('OPENCODE_ANSWER'),'OpenCode resync');
     check('a rebuilt OpenCode index rereads the same ses_ tail, with no session list read',api.state.viewing.sessionRef==='ses_viewoc0001'&&
-      reqs('/api/claude/sessions?cursor').length===1);
+      reqs('/api/claude/sessions?cursor').length===listReads);
     // Only the Programs frame may open a session.
     const foreign={type:'open-session',schemaVersion:1,session:{backend:'opencode',id:'ses_foreign0001',title:'foreign'}};
     w.postMessage(foreign,'*');await sleep(30);
