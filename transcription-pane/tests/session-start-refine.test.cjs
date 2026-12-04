@@ -2,7 +2,7 @@
 // offline VMs, an inert host and an inert provider. The first message never goes to Refine; RA&S starts the session only
 // when its Refine applied; an empty box launches exactly today's first message. The pinned phone cases below use
 // actual core views and registered phone adapters for append, stale, outage, no-context, OpenCode and RA&S.
-// The three basic phone() cases still need their separate removed-API setup reconciliation.
+// The basic phone cases also use the core's real views and adapters, with inert microphone IO.
 // Healthy RA&S keeps its frozen pill; later words get a fresh pill, while public Cancel still stops the launch.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -164,7 +164,7 @@ test('desktop ＋: paragraphs go after the first message and their box empties o
   }
 });
 
-function phone() {
+function phone({structureReply=null}={}) {
   const elements = new Map(), node = () => ({children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',disabled:false,selectionStart:0,selectionEnd:0,
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},append(...n){this.children.push(...n);},replaceChildren(...n){this.children=n;},remove(){},
     setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},addEventListener(){},removeEventListener(){},focus(){},blur(){},
@@ -173,80 +173,179 @@ function phone() {
   const el = id => { if (!elements.has(id)) elements.set(id, node()); return elements.get(id); };
   const storage = new Map([['refine_anthropic_api_key','fixture-key'],['pane_m_v1:no_context','true']]);
   const store = {get length(){return storage.size;},key:i=>[...storage.keys()][i]??null,getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)};
-  const calls = [], launches = [];
-  const ctx = {console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,crypto:require('node:crypto').webcrypto,localStorage:store,
+  const calls = [], launches = [], transcriptions = [];
+  let worklet;
+  const connection = () => ({connect(){},disconnect(){}});
+  class AudioContext {
+    constructor() { this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}; }
+    async resume() {}
+    async close() { this.state='closed'; }
+    createMediaStreamSource() { return connection(); }
+    createGain() { return {...connection(),gain:{value:1}}; }
+  }
+  class AudioWorkletNode {
+    constructor() {
+      worklet=this;
+      this.port={onmessage:null,postMessage:message=>{
+        if(message==='flush') this.port.onmessage?.({data:'done'});
+      }};
+    }
+    connect() {}
+    disconnect() {}
+  }
+  const track={readyState:'live',muted:false,stop(){},addEventListener(){}};
+  const ctx = {console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,Blob,Int16Array,
+    AudioContext,AudioWorkletNode,crypto:require('node:crypto').webcrypto,localStorage:store,
     document:{hidden:false,body:node(),documentElement:node(),getElementById:id=>el(id),createElement:()=>node(),createTextNode:t=>({textContent:t}),addEventListener(){},removeEventListener(){}},
     innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),performance:{now:()=>Date.now()},
-    navigator:{clipboard:{writeText:async()=>{}},sendBeacon(){return true;}},location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
+    navigator:{clipboard:{writeText:async()=>{}},sendBeacon(){return true;},
+      mediaDevices:{getUserMedia:async()=>({getTracks:()=>[track],getAudioTracks:()=>[track]})}},
+    location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
     setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},
-    fetch:async(url,options)=>{ const body=options?.body&&JSON.parse(options.body);
+    fetch:async(url,options)=>{
+      if(url==='/api/dictation') {
+        transcriptions.push(options);
+        const text='check the overnight test run',at=text.indexOf('overnight');
+        return {ok:true,status:200,json:async()=>({text,doubted:[{start:at,end:at+9,text:'overnight'}]})};
+      }
+      const body=options?.body&&JSON.parse(options.body);
       if (url === '/api/claude/first-messages') return response({schemaVersion:1,backend:'claude',manager:'Hello, Manager-Session-{N}.',subSession:TEMPLATE});
       if (url === '/api/claude/launch-manager') { launches.push(body); return response({schemaVersion:1,backend:'claude',uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid}); }
       return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503); }};
   vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;', ctx);
   vm.runInContext(DEFAULTS + '\n' + CORE + '\n' + SETTINGS + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '') + '\n' + ORDER + '\n' + RECORDS + '\n' + DRAFTS, ctx);
-  ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => { calls.push(options); if (ctx.failNext) throw new Error('fixture provider down'); return {text:'Check the overnight test run.',cache:null}; }};
-  const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n')
-    .replace('rules:{backendOf', 'test:{refineAdded:phoneRefineAdded,refineAddedAndSend:phoneRefineAddedAndSend,swapAdded,launchNewBox:phoneLaunchNewBox},rules:{backendOf');
+  ctx.opcRefineCore = {...ctx.opcRefineCore, callWithRetry: async options => {
+    calls.push(options);if(ctx.failNext) throw new Error('fixture provider down');
+    if(structureReply && /STRUCTURE MODE/.test(options.user)) return structureReply(options);
+    return {text:'Check the overnight test run.',cache:null};
+  }};
+  const source = read('m.js').replace(/\nphoneManager\.start\(\);\s*$/, '\n');
   vm.runInContext(__u13Reader + '\n' + __u23Selection + '\n' + STRUCTURE_PASS + '\n' + DICTATION + '\n' + COMPOSER_CORE + '\n' + COMPOSER + '\n' + COMPOSER_VIEW + '\n' + PHONE_COMPOSER + '\n' + COMPOSER_DELIVERY + '\n' + source + '\nglobalThis.api=phoneManager;', ctx);
-  const api = ctx.api; api.drafts().load();
+  const api=ctx.api,composer=ctx.opcComposer.get();
+  for(const which of ['main','sub','new']) {
+    composer.openBox(which,which);
+    ctx.opcComposerView.mount({composer,box:which,textarea:el(which==='main'?'m-draft':'m-'+which+'-added'),
+      document:ctx.document,status:el('m-'+which+'-core-status'),undoButton:el('m-'+which+'-undo'),
+      cancelSend:el('m-'+which+'-core-cancel')});
+  }
   el('m-new-runtime').value = 'claude'; el('m-new-model').value = 'claude-opus-5-5'; el('m-new-effort').value = 'xhigh';
-  return {ctx, api, el, calls, launches};
+  const input=(which,words)=>{
+    composer.openBox(which,which);
+    const id=composer.state().shown[which];composer.type(id,words);return id;
+  };
+  const saved=id=>JSON.parse(storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===id);
+  return {ctx,api,el,calls,launches,composer,input,saved,storage,transcriptions,
+    pill:id=>composer.state().pills[id],
+    speak:()=>{assert.ok(worklet,'the real engine constructed its worklet');worklet.port.onmessage({data:new Int16Array(16000).fill(1000)});}};
 }
 
 test('phone added boxes: dictated regions use shared doubt and structure mode keeps JSON out of their text', async () => {
   const p = phone();
-  vm.runInContext(read('dictation-flow.js') + '\n' + read('structure-pass.js'), p.ctx);
   for (const which of ['new', 'sub']) {
-    const box = p.el('m-' + which + '-added'), prefix = 'Earlier words.\n\n', chunk = 'check the overnight test run', full = prefix + chunk, at = chunk.indexOf('overnight');
-    box.value = full;
-    assert.equal(await p.api.test.refineAdded(which, 'refine', false, {value:full,start:prefix.length,end:full.length},
-      [{start:at,end:at+9,text:'overnight'}]), 'applied');
+    const box = p.el('m-' + which + '-added'), prefix = 'Earlier words.\n\n';
+    const id=p.input(which,prefix);
+    assert.equal(p.composer.record().refused,null);await p.composer.settled();
+    p.speak();assert.equal(p.composer.pause().refused,null);await p.composer.settled();
     assert.equal(box.value, prefix + 'Check the overnight test run.');
+    assert.equal(p.pill(id).text,box.value);
+    assert.equal(p.saved(id).text,box.value);
     assert.match(p.calls.at(-1).user, /WORDS THE SPEECH RECOGNISER DOUBTED/);
     const before = box.value;
-    const result = await p.api.test.refineAdded(which, 'structure', false, {value:before,start:0,end:before.length});
-    assert.equal(result.text, 'Check the overnight test run.');
+    // Finish requests the real final structure pass; the unchanged inert provider's
+    // plain-text answer is rejected, never written as a structure result.
+    p.composer.dispatch({type:'finish',send:false});await p.composer.settled();
     assert.equal(box.value, before);
+    assert.equal(p.pill(id).text,before);
+    assert.equal(p.saved(id).text,before);
+    assert.match(p.el('m-status').textContent,/not a list of edits/);
     assert.match(p.calls.at(-1).user, /STRUCTURE MODE/);
   }
+  assert.equal(p.transcriptions.length,2);
   assert.equal(p.launches.length, 0);
+});
+
+test('phone added boxes: an applied final structure pass keeps earlier words and doubt cleanup, never its operation JSON',async()=>{
+  const clean='Check the overnight test run.',structured='# Overnight run\n\n'+clean;
+  const operations=JSON.stringify([{op:'heading',find:clean,replace:structured}]);
+  const p=phone({structureReply:async()=>({text:operations,cache:null})});
+  for(const which of ['new','sub']) {
+    const prefix='Earlier words.\n\n',id=p.input(which,prefix);
+    p.composer.record();await p.composer.settled();p.speak();p.composer.pause();await p.composer.settled();
+    assert.equal(p.pill(id).text,prefix+clean);
+    assert.match(p.calls.at(-1).user,/WORDS THE SPEECH RECOGNISER DOUBTED/);
+    p.composer.finish({send:false});await p.composer.settled();
+    assert.match(p.calls.at(-1).user,/STRUCTURE MODE/);
+    for(const words of [p.el('m-'+which+'-added').value,p.pill(id).text,p.saved(id).text]) {
+      assert.equal(words,prefix+structured);
+      assert.doesNotMatch(words,/"op"|"find"|"replace"/);
+    }
+    assert.equal(p.pill(id).undo,prefix+clean);
+    assert.equal(p.saved(id).undo,prefix+clean);
+  }
+  assert.equal(p.transcriptions.length,2);
+  assert.equal(p.launches.length,0);
 });
 
 test('phone ↳: the reason refines alone, RA&S starts the sub-session with the opening then the refined reason; a failed Refine starts nothing', async () => {
   const p = phone();
   p.el('m-sub-form').dataset.name = 'Manager-Session-219-a';
   p.el('m-sub-text').value = 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: ';
-  p.el('m-sub-added').value = 'uh so check the uh overnight test run';
-  p.el('m-draft').value = 'my phone draft';
-  assert.equal(await p.api.test.refineAdded('sub', 'refine'), 'applied');
+  const main=p.input('main','my phone draft');
+  const id=p.input('sub','uh so check the uh overnight test run');
+  assert.equal(p.composer.refine(id).refused,null);await p.composer.settled();
   assert.equal(p.calls.length, 1);
   assert.match(p.calls[0].user, /check the uh overnight test run/);
   assert.doesNotMatch(p.calls[0].user + p.calls[0].system, /Greetings · sub-session/);
   assert.equal(p.el('m-sub-added').value, 'Check the overnight test run.');
-  p.api.test.swapAdded('sub');
+  p.composer.undo(id);
   assert.equal(p.el('m-sub-added').value, 'uh so check the uh overnight test run');
   p.ctx.failNext = true;
-  await p.api.test.refineAddedAndSend('sub', 'break');
+  assert.equal(p.composer.send(id,{refineFirst:true,afterBreak:true}).refused,null);await p.composer.settled();
   assert.equal(p.launches.length, 0);
-  assert.match(p.el('m-sub-status').textContent, /^Refine & Send stopped · Refine failed: fixture provider down.*Nothing started\.$/);
+  const status=p.el('m-sub-core-status').textContent;
+  assert.match(status,/Refine failed: fixture provider down.*words kept/);
+  assert.doesNotMatch(status,/Sends once|Waiting|will send/i);
+  assert.equal(p.el('m-sub-core-cancel').hidden,true);
+  assert.equal(p.pill(id).work.some(job=>job.kind==='send'),false);
+  assert.equal(p.pill(id).phase,'writing');
+  assert.equal(p.pill(id).text,'uh so check the uh overnight test run');
+  assert.equal(p.saved(id).text,'uh so check the uh overnight test run');
   p.ctx.failNext = false;
-  await p.api.test.refineAddedAndSend('sub', 'refine'); await settle();
+  const opening='Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.';
+  const removals=[],setItem=p.ctx.localStorage.setItem;
+  p.ctx.localStorage.setItem=(key,value)=>{
+    if(key==='pane_composer_v1'&&!JSON.parse(value).snapshot.pills.some(pill=>pill.id===id)) {
+      const held=JSON.parse(p.storage.get('pane_m_v1:composer-launch')||'null');
+      removals.push(held?.opening===opening&&held?.phase==='waiting'&&p.launches.length===1);
+    }
+    return setItem(key,value);
+  };
+  p.composer.openBox('sub','sub');p.composer.tapPill(id);
+  assert.equal(p.composer.send(id,{refineFirst:true}).refused,null);await p.composer.settled();
   assert.equal(p.launches.length, 1);
   assert.equal(p.launches[0].name, 'Manager-Session-219-a');
   const saved = JSON.parse(p.ctx.localStorage.getItem([...Array(p.ctx.localStorage.length).keys()].map(i => p.ctx.localStorage.key(i)).find(k => /launch/.test(k) && !/opencode/.test(k))));
-  assert.equal(saved.opening, 'Greetings · sub-session 219-a of Manager-Session-219.\n\nReason for this sub-session: Check the overnight test run.');
+  assert.equal(saved.opening,opening);
+  assert.ok(removals.length>0);
+  assert.equal(removals.every(Boolean),true);
+  assert.equal(p.pill(id),undefined);
+  assert.equal(p.saved(id),undefined);
+  assert.equal(p.pill(main).text,'my phone draft');
+  assert.equal(p.saved(main).text,'my phone draft');
   assert.equal(p.el('m-draft').value, 'my phone draft');
 });
 
 test('phone ＋: paragraphs follow the first message; an empty box launches today’s first message exactly', async () => {
   for (const words of ['What I’d like to do is try the box.', '']) {
     const p = phone();
-    p.el('m-new-name').value = 'Manager-Session-220'; p.el('m-new-opening').checked = true; p.el('m-new-added').value = words;
-    await p.api.test.launchNewBox(); await settle();
+    p.el('m-new-name').value = 'Manager-Session-220'; p.el('m-new-opening').checked = true;
+    const id=p.input('new',words);
+    assert.equal(p.composer.send(id).refused,null);await p.composer.settled();
     const key = [...Array(p.ctx.localStorage.length).keys()].map(i => p.ctx.localStorage.key(i)).find(k => /launch/.test(k) && !/opencode/.test(k));
     assert.equal(JSON.parse(p.ctx.localStorage.getItem(key)).opening, 'Hello, Manager-Session-220.' + (words ? '\n\n' + words : ''));
     assert.equal(p.el('m-new-added').value, '');
+    assert.equal(p.pill(id),undefined);
+    assert.equal(p.saved(id),undefined);
   }
 });
 
