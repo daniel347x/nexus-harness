@@ -58,20 +58,25 @@
         .replace('</head>',()=>'<style>'+css+(mobile?loaderPhoneCss.join('\n'):'')+'\ntextarea{overflow-anchor:none!important}</style></head>')
         .replace('</body>',()=>[mock,...scripts.slice(0,2),stub,...scripts.slice(2,-1),...(mobile?loaderPhoneDeps:[]),tail].map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
       await new Promise(resolve=>frame.onload=resolve);
-      await until(()=>fx.api?.drafts()?.active(),'the '+kind+' draft store');
-      const w=frame.contentWindow,d=w.document,box=d.getElementById(mobile?'m-draft':'transcript'),store=fx.api.drafts();
+      await until(()=>mobile?frame.contentWindow.opcComposer?.get().state().shown.main:fx.api?.drafts()?.active(),'the '+kind+' draft store');
+      const w=frame.contentWindow,d=w.document,box=d.getElementById(mobile?'m-draft':'transcript'),store=mobile?null:fx.api.drafts();
+      const c=mobile?w.opcComposer.get():null;
+      const saved=id=>JSON.parse(fx.storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===id);
+      const pose=()=>({start:box.selectionStart,end:box.selectionEnd,focus:d.activeElement,top:box.scrollTop,left:box.scrollLeft});
+      const samePose=before=>box.selectionStart===before.start&&box.selectionEnd===before.end&&d.activeElement===before.focus&&box.scrollTop===before.top&&box.scrollLeft===before.left;
       const edit=text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));};
       const start=()=>{const n=fx.calls.length,pending=fx.api.refine();return {pending,n};};
-      const answer=async run=>{await until(()=>fx.calls.length>run.n,'provider');fx.calls[run.n].resolve({text:CLEAN,cost:0.001,estimated:true,cache:{read:0,write:0}});return run.pending;};
+      const answer=async run=>{await until(()=>fx.calls.length>run.n,'provider');fx.calls[run.n].resolve({text:CLEAN,cost:0.001,estimated:true,cache:{read:0,write:0}});if(mobile){await run.pending;await c.settled();}else return run.pending;};
       const status=()=>d.getElementById(mobile?'m-status':'status').textContent;
       const tag=name=>kind+' · '+name;
-      check(tag('actual shell started with the real draft store and composition listeners'),!!box&&fx.errors.length===0);
+      if(mobile)check(tag('actual shell started with the shared composer and composition listeners'),!!box&&!!c.state().pills[c.state().shown.main]&&fx.errors.length===0);
+      else check(tag('actual shell started with the real draft store and composition listeners'),!!box&&fx.errors.length===0);
 
       for(const position of ['before','after','inside','selection']){
         const prefix=Array.from({length:40},(_,n)=>'Earlier paragraph '+n+'.').join('\n')+'\n\n';
         const suffix='\n\n'+Array.from({length:60},(_,n)=>'Later paragraph '+n+'.').join('\n');
         edit(prefix+RAW+suffix);box.setSelectionRange(prefix.length,prefix.length+RAW.length);
-        const id=store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
+        const id=mobile?c.state().shown.main:store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
         const before='New heading.\n'+prefix+RAW+suffix+'\nNew dictation.';
         edit(before);box.focus();
         const at=before.indexOf(RAW),end=at+RAW.length;
@@ -81,40 +86,61 @@
         const focus=d.activeElement;
         await answer(run);
         const next=before.slice(0,at)+CLEAN+before.slice(end);
-        check(tag(position+': only the original passage was replaced, with later words intact'),box.value===next&&store.get(id).text===next);
-        check(tag(position+': native caret or selection mapped without selecting the new passage'),box.selectionStart===map(a)&&box.selectionEnd===map(b));
-        check(tag(position+': focus and both scroll axes stayed put'),d.activeElement===focus&&box.scrollTop===top&&box.scrollLeft===left);
-        check(tag(position+': Undo keeps the entire pre-apply draft, saved with the refined mark'),store.get(id).alt?.text===before&&store.get(id).alt.kind==='original'&&store.get(id).mark==='refined'&&/later edits were kept/.test(status()));
-        check(tag(position+': one durable version contains both current and Undo words'),[...fx.storage.values()].some(raw=>{try{const r=JSON.parse(raw);return r.text===next&&r.original===before;}catch{return false;}}));
+        if(mobile){
+          const p=c.state().pills[id],snapshot=saved(id);
+          check(tag(position+': changed words drop the stale result, keeping the exact later words on the same pill'),box.value===before&&p.text===before&&c.state().shown.main===id&&p.work.length===0);
+          check(tag(position+': native caret or selection stays exactly where later dictation put it'),box.selectionStart===a&&box.selectionEnd===b);
+          check(tag(position+': focus and both scroll axes stayed put'),d.activeElement===focus&&box.scrollTop===top&&box.scrollLeft===left);
+          check(tag(position+': the dropped result creates no Undo or parked copy'),p.undo===null&&!('parked' in p)&&!p.text.includes(CLEAN));
+          check(tag(position+': the one durable snapshot keeps exact later words without an invented Undo'),snapshot.text===before&&snapshot.undo===null&&!('parked' in snapshot));
+        }else{
+          check(tag(position+': only the original passage was replaced, with later words intact'),box.value===next&&store.get(id).text===next);
+          check(tag(position+': native caret or selection mapped without selecting the new passage'),box.selectionStart===map(a)&&box.selectionEnd===map(b));
+          check(tag(position+': focus and both scroll axes stayed put'),d.activeElement===focus&&box.scrollTop===top&&box.scrollLeft===left);
+          check(tag(position+': Undo keeps the entire pre-apply draft, saved with the refined mark'),store.get(id).alt?.text===before&&store.get(id).alt.kind==='original'&&store.get(id).mark==='refined'&&/later edits were kept/.test(status()));
+          check(tag(position+': one durable version contains both current and Undo words'),[...fx.storage.values()].some(raw=>{try{const r=JSON.parse(raw);return r.text===next&&r.original===before;}catch{return false;}}));
+        }
         if(position==='inside'){
           d.execCommand('insertText',false,' NEXT WISPR WORDS ');
-          check(tag('the next native paste inserts at the collapsed caret, never over the refined passage'),box.value===next.slice(0,at+CLEAN.length)+' NEXT WISPR WORDS '+next.slice(at+CLEAN.length));
+          if(mobile)check(tag('the next native paste inserts at the unchanged user caret, never over later words'),box.value===before.slice(0,a)+' NEXT WISPR WORDS '+before.slice(a));
+          else check(tag('the next native paste inserts at the collapsed caret, never over the refined passage'),box.value===next.slice(0,at+CLEAN.length)+' NEXT WISPR WORDS '+next.slice(at+CLEAN.length));
         }
       }
 
       for(const problem of ['short','repeated','altered']){
         const orig=problem==='short'?'E':RAW;
-        edit(orig);box.setSelectionRange(0,0);const id=store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
+        edit(orig);box.setSelectionRange(0,0);const id=mobile?c.state().shown.main:store.activeId(),run=start();await until(()=>fx.calls.length>run.n,'provider');
         const before=problem==='repeated'?orig+'\n\n'+orig:problem==='altered'?orig.replace('first','changed')+'\nNew words.':orig+'\nNew words.';
-        edit(before);box.setSelectionRange(before.length,before.length);await answer(run);
-        check(tag(problem+': current words stay and the complete result is parked'),box.value===before&&store.get(id).alt?.kind==='refined'&&store.get(id).alt.text===CLEAN);
+        edit(before);box.setSelectionRange(before.length,before.length);const beforePose=mobile?pose():null;await answer(run);
+        if(mobile)check(tag(problem+': exact current words stay on the same pill and snapshot, with no stale result or Undo'),box.value===before&&c.state().shown.main===id&&c.state().pills[id].text===before&&saved(id).text===before&&c.state().pills[id].undo===null&&saved(id).undo===null&&!('parked' in c.state().pills[id])&&c.state().pills[id].work.length===0&&samePose(beforePose));
+        else check(tag(problem+': current words stay and the complete result is parked'),box.value===before&&store.get(id).alt?.kind==='refined'&&store.get(id).alt.text===CLEAN);
       }
 
       edit(RAW);box.setSelectionRange(0,0);
-      const compId=store.activeId(),composing=start();await until(()=>fx.calls.length>composing.n,'provider');
+      const compId=mobile?c.state().shown.main:store.activeId(),composing=start();await until(()=>fx.calls.length>composing.n,'provider');
       box.dispatchEvent(new w.CompositionEvent('compositionstart',{bubbles:true}));edit(RAW+'\n\nStill composing.');
+      const composingPose=mobile?pose():null;
       fx.calls[composing.n].resolve({text:CLEAN,cost:0,estimated:false});await sleep(50);
-      check(tag('an active IME composition is not interrupted by the finished Refine'),box.value===RAW+'\n\nStill composing.'&&store.get(compId).mark==='refining');
+      if(mobile){await c.settled();check(tag('an active IME composition keeps its exact later words and caret when the stale Refine is dropped'),box.value===RAW+'\n\nStill composing.'&&c.state().shown.main===compId&&c.state().pills[compId].text===box.value&&saved(compId).text===box.value&&c.state().pills[compId].undo===null&&saved(compId).undo===null&&samePose(composingPose));}
+      else check(tag('an active IME composition is not interrupted by the finished Refine'),box.value===RAW+'\n\nStill composing.'&&store.get(compId).mark==='refining');
       const committed=RAW+'\n\nCommitted words.';edit(committed);box.setSelectionRange(committed.length,committed.length);
+      const committedPose=mobile?pose():null;
       box.dispatchEvent(new w.CompositionEvent('compositionend',{bubbles:true,data:'Committed words.'}));
       await composing.pending;
-      check(tag('compositionend lands beside the committed words with an unselected caret'),box.value===CLEAN+committed.slice(RAW.length)&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length);
+      if(mobile)check(tag('compositionend keeps exact committed words and caret without reviving the dropped answer'),box.value===committed&&c.state().shown.main===compId&&c.state().pills[compId].text===committed&&saved(compId).text===committed&&c.state().pills[compId].undo===null&&saved(compId).undo===null&&samePose(committedPose));
+      else check(tag('compositionend lands beside the committed words with an unselected caret'),box.value===CLEAN+committed.slice(RAW.length)&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length);
 
       edit(RAW);box.setSelectionRange(0,0);
-      const old=store.activeId(),background=start();await until(()=>fx.calls.length>background.n,'provider');
-      const before=RAW+'\n\nMore words on the first draft.';edit(before);fx.api.switchDraft(null);edit('An unrelated active draft.');
-      const active=store.activeId(),focus=d.activeElement;await answer(background);
-      check(tag('an edited background draft lands in its own store, leaving the box and focus alone'),store.get(old).text===CLEAN+before.slice(RAW.length)&&store.get(old).alt.text===before&&store.activeId()===active&&box.value==='An unrelated active draft.'&&d.activeElement===focus);
+      const old=mobile?c.state().shown.main:store.activeId(),background=start();await until(()=>fx.calls.length>background.n,'provider');
+      const before=RAW+'\n\nMore words on the first draft.';edit(before);if(mobile)c.plus('main');else fx.api.switchDraft(null);edit('An unrelated active draft.');
+      const active=mobile?c.state().shown.main:store.activeId(),focus=d.activeElement,beforePose=mobile?pose():null;await answer(background);
+      if(mobile){
+        check(tag('an edited background pill drops its stale result, keeping exact words while the other box and focus stay untouched'),c.state().pills[old].text===before&&saved(old).text===before&&c.state().pills[old].undo===null&&saved(old).undo===null&&c.state().shown.main===active&&box.value==='An unrelated active draft.'&&d.activeElement===focus&&samePose(beforePose));
+        edit(RAW);box.setSelectionRange(0,0);
+        const unchanged=c.state().shown.main,positive=start();await until(()=>fx.calls.length>positive.n,'provider');
+        c.plus('main');edit('The next independent pill.');const shown=c.state().shown.main,frontPose=pose();await answer(positive);
+        check(tag('an unchanged background pill applies its real result and exact Undo without changing the front pill'),c.state().pills[unchanged].text===CLEAN&&c.state().pills[unchanged].undo===RAW&&saved(unchanged).text===CLEAN&&saved(unchanged).undo===RAW&&c.state().shown.main===shown&&box.value==='The next independent pill.'&&samePose(frontPose));
+      }else check(tag('an edited background draft lands in its own store, leaving the box and focus alone'),store.get(old).text===CLEAN+before.slice(RAW.length)&&store.get(old).alt.text===before&&store.activeId()===active&&box.value==='An unrelated active draft.'&&d.activeElement===focus);
       check(tag('all transports were inert and the real scripts raised no errors: '+JSON.stringify({errors:fx.errors,requests:fx.requests})),fx.errors.length===0&&fx.requests.every(url=>url.startsWith('/api/claude/sessions')||url.startsWith('/api/opencode/programs')||url==='/api/usage'));
     }
   } catch(error) { checks.push({name:error.stack||error.message,passed:false}); }
