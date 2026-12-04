@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot, not another store. Its read-only storageError never gates words. Job signals implement Cancel in the existing slot and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot, not another store. Desktop admission observes only an earlier main Send completion before the existing work list can Send. Its read-only storageError never gates words. Job signals implement Cancel in the existing slot and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -29,6 +29,7 @@
     const audio = new Map(), pending = new Set(), controllers = new Map(), log = [];
     let state, epoch = 0, destroyed = false, eventNumber = 0, recorder = options.recorder || null;
     let saving = false, lastStorageError = null, claimed = false;
+    let admission = null, admissionWait = null;
 
     function stored() {
       const raw = storage?.getItem(KEY);
@@ -72,6 +73,16 @@
       return work;
     }
     function live(mine) { return !destroyed && epoch === mine && state.owner; }
+    function watchAdmission(promise) {
+      const waiting = () => Object.values(state.pills).some(p => p.work[0]?.kind === 'send' && p.work[0].stage === 'admission');
+      if (!promise || promise === admissionWait || !waiting()) return;
+      admissionWait = promise;
+      const mine = epoch, resume = () => {
+        if (admissionWait === promise) admissionWait = null;
+        if (live(mine) && waiting()) dispatch({ type: 'sendAdmission' });
+      };
+      observe(Promise.resolve(promise).then(resume, resume));
+    }
     function jobContext(effect, signal) {
       const p = state.pills[effect.pill], job = p?.work[0], box = p && state.boxes[p.box];
       if (!job || job.id !== effect.jobId) return null;
@@ -172,12 +183,14 @@
       if (state.owner && state.recorder.mode === 'recording' && CUTS.has(event.type) && recorder?.hasAudio()) {
         state = freeze(core.reduce(state, { type: 'say', audio: true }).state);
       }
-      const out = core.reduce(state, event, { sendId: uuid });
+      const priorSend = admission?.();
+      const out = core.reduce(state, event, { sendId: uuid, sendBlocked: !!priorSend });
       if (!out.refused) state = freeze(out.state);
       trace(event, out);
       if (!out.refused && state.owner) persist(); // the saved send id precedes its first adapter call
       publish();
       if (!out.refused && state.owner) effects(out.effects);
+      if (!out.refused && state.owner) watchAdmission(priorSend);
       return { ...out, state };
     }
     function capture(pill, supplied) {
@@ -209,6 +222,7 @@
       state: () => state,
       subscribe(fn) { subscribers.add(fn); fn(state); return () => subscribers.delete(fn); },
       register(boxOrKind, adapter) { adapters.set(boxOrKind, adapter); return () => { if (adapters.get(boxOrKind) === adapter) adapters.delete(boxOrKind); }; },
+      registerAdmission(pendingSend) { admission = pendingSend; },
       dispatch,
       receive(text, opts = {}) {
         const pill = 'p' + state.nextPill;

@@ -58,6 +58,40 @@ function fixture(backend) {
   return {ctx,core,id,target,control,accepted,observations,sent,storage};
 }
 for(const backend of ['claude','opencode']) {
+  for (const outcome of ['success', 'failure']) {
+    test('desktop Reply '+backend+' waits for the earlier main Send '+outcome+' without changing its synchronous call or promise',async()=>{
+      const f=fixture(backend),receiver={},argument={id:'legacy-main'},calls=[];
+      let resolve,reject;
+      const original=new Promise((yes,no)=>{resolve=yes;reject=no;});
+      f.ctx.send=function(...args){calls.push({receiver:this,args});return original;};
+      f.ctx.wireReplyAdmission();
+      const returned=f.ctx.send.call(receiver,argument,'unchanged');
+      assert.equal(returned,original);
+      assert.equal(calls.length,1,'the original runs in the same tick');
+      assert.equal(calls[0].receiver,receiver);
+      assert.equal(calls[0].args[0],argument);
+      assert.equal(calls[0].args[1],'unchanged');
+      f.control.ack=true;
+      f.core.send(f.id);
+      const waiting=f.core.state().pills[f.id];
+      assert.equal(waiting.phase,'waiting');
+      assert.equal(waiting.sendId,null);
+      assert.equal(waiting.text,'Exact desktop Reply words. 😀');
+      assert.match(f.core.status(f.id),/waits for the earlier Send/);
+      assert.equal(f.observations.length,0);
+      assert.equal(f.accepted.length,0);
+      const before=JSON.parse(f.storage.get('pane_composer_v1')).snapshot.pills.find(p=>p.id===f.id);
+      assert.equal(before.sendId,null);
+      const answer=outcome==='success'?{exact:'legacy result'}:new Error('inert main failure');
+      if(outcome==='success'){resolve(answer);assert.equal(await returned,answer);}
+      else {reject(answer);await assert.rejects(returned,error=>error===answer);}
+      await f.core.settled();
+      assert.equal(f.accepted.length,1);
+      assert.equal(f.observations.filter(x=>x.url===(backend==='claude'?'/api/claude/send':'send')).length,1);
+      assert.equal(f.core.state().pills[f.id],undefined);
+      assert.equal(vm.runInContext('desktopSendCompletion',f.ctx),null);
+    });
+  }
   test('desktop Reply '+backend+' retains id and words after uncertainty; exact ACK removes only that pill with one semantic delivery',async()=>{
     const f=fixture(backend);f.core.send(f.id);await f.core.settled();
     const failed=f.core.state().pills[f.id];
