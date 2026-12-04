@@ -2617,7 +2617,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (chat.paintDue) return;  // the pending still-scroll paint draws this from the snapshot too
     const n=$('conversation'), top=n.scrollTop, anchor=state.follow ? null : readingAnchor(true);
     const touched=paintFromModel(chat);
-    if (state.follow) n.scrollTop=n.scrollHeight; else { if (n.scrollTop !== top) n.scrollTop=top; keepAnchor(anchor); }
+    // The page's own following write is not Dan's scroll: marking it keeps followCheck on his next real scroll (a
+    // chronological open's first page would otherwise judge Following at atEnd false and stop its own drain).
+    if (state.follow) { n.scrollTop=n.scrollHeight; state.stripConvAt=n.scrollTop; } else { if (n.scrollTop !== top) n.scrollTop=top; keepAnchor(anchor); }
     const arrived=trackRows(touched,patch.mode === 'delta');
     offerLatest(chat);
     for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);
