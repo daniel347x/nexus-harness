@@ -26,8 +26,8 @@
       capabilities:{nativeInput:true,controls:true,reconnect:true}};
     const event=(n,kind,text)=>({seq:n,kind,text,uuid:'event-'+n,recordRef:'record-'+n,scope:'main',calls:[],partial:false});
     const events=[];
-    for(let i=0;i<26;i++)events.push(event(i*2,i%2?'assistant':'user',(i%2?'The Manager answered this turn':'Dan asked about this turn')+' — '+('a readable line of the conversation that must stay on screen. '.repeat(2))));
-    events.push(event(90,'assistant','FINAL_VISIBLE the newest answer, with a real screenful of history above it.'));
+    for(let i=0;i<26;i++)events.push(event(i,i%2?'assistant':'user',(i%2?'The Manager answered this turn':'Dan asked about this turn')+' — '+('a readable line of the conversation that must stay on screen. '.repeat(2))));
+    events.push(event(26,'assistant','FINAL_VISIBLE the newest answer, with a real screenful of history above it.'));
     const mock=`
       const fixture=parent.phoneComposer;
       addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
@@ -54,7 +54,7 @@
         else if(u.pathname==='/api/claude/events'){
           const past=q.fromSeq==='9007199254740991';
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:'cc-'+'${uuid}',generation:1,fileEpoch:'epoch',
-            events:q.cursor||past?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
+            events:q.cursor||past?[]:${JSON.stringify(events)}.filter(e=>q.fromSeq===undefined||e.seq>=Number(q.fromSeq)),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
             ...(past?{contextReadout:{state:'measured',occupancy_tokens:41200,window_tokens:100000,measured_at:Date.now()/1000}}:{})});
         }else if(u.pathname==='/api/claude/state'){
           data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
