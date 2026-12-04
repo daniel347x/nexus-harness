@@ -104,6 +104,19 @@
     if (!s.stack.includes(v.boxId)) { close(false); return; }
     v.retained.paint(s);
     v.takeBack.hidden = s.owner;
+    if (p && v.castPill !== p.id) {
+      for (const [select, key] of [[v.answerSelect, 'answerAgent'], [v.gatherSelect, 'researchAgent']]) {
+        if (!select) continue;
+        for (const option of select.querySelectorAll('.boom-question-kept-cast')) option.remove();
+        const choice = p.to?.[key] || '';
+        if (choice && ![...select.querySelectorAll('option')].some(option => option.value === choice)) {
+          const kept = el('option', 'boom-question-kept-cast', 'Kept request · ' + choice);
+          kept.value = choice; select.append(kept);
+        }
+        select.value = choice;
+      }
+      v.castPill = p.id;
+    }
     if (!v.microphone.title.includes('ElevenLabs')) v.microphone.title += ' · ElevenLabs Scribe';
     v.refine.textContent = ['refine', 'chunk'].includes(p?.work[0]?.kind) ? 'Cancel Refine' : 'Refine';
     v.undo.hidden = p?.undo == null;
@@ -154,7 +167,7 @@
   //   id=opc-pane@openBoomQuestion,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open one program question pill on the page core using the existing note window chrome context and cast choices. Refine Undo recorder Finish Answer and waiting Cancel use shared core events. Close or reload keeps current words in its one snapshot with no old-buffer import. Only the existing Boom bridge receives Answer.,
+  //   comment=Open one program question pill on the core with existing context and cast controls. Reopen reload and retained-pill selection restore that pill's captured cast; only an explicit later choice changes it. Refine Undo recorder Finish Answer and Cancel use shared core events. No old buffer is imported and only the existing Boom bridge receives Answer.,
   // ]
   function open({ handle, title = handle, submit, sheet = false, cast = null } = {}) {
     if (typeof submit !== 'function') return false;
