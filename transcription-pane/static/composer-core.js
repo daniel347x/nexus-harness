@@ -231,7 +231,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Captures the destination at Send orders each pill's work serializes Sends applies the real Refine passage and structure edits and returns effects without IO. Ownership loss stops the recorder in state as well as in the shell; named reload gaps stay explicit.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Captures the Send destination orders work including explicit manual structure on the same list serializes Sends and applies the shared passage and edit engines. Ownership loss stops the recorder in state and shell; named reload and storage-failure gaps remain explicit.,
   // ]
   function reduce(state, e, { sendId } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId }, r = s.recorder;
@@ -250,6 +250,16 @@
         if (!p.text.trim()) return no('Nothing to refine.');
         enqueue(ctx, p, { kind: 'refine', stage: 'queued', selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, afterBreak: !!e.afterBreak });
         pump(ctx, p.id); break;
+      }
+      case 'structure': {
+        const p = pillOf(e.pill); if (!p) return no('No such pill.');
+        if (FROZEN.has(p.phase)) return no('This pill is ' + p.phase + '.');
+        if (e.send && front(s) === p.box && s.shown[p.box] === p.id) beforeFrontChange(ctx, 'Structure and Send');
+        if (!p.text.trim() && !p.work.length) return no('Nothing to structure.');
+        enqueue(ctx, p, { kind: 'structure', stage: 'queued' });
+        if (e.send) { const why = sendPill(ctx, p.id, { to: e.to }); if (why) return no(why); }
+        else pump(ctx, p.id);
+        break;
       }
       case 'undo': {
         const p = pillOf(e.pill); if (!p) return no('No such pill.');

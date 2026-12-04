@@ -6,6 +6,21 @@
   const canonical=value=>JSON.stringify(value && typeof value === 'object' ?
     Array.isArray(value) ? value.map(v=>JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k=>[k,JSON.parse(canonical(value[k]))])) : value);
   const valid=t=>t?.backend === 'opencode' && /^ses_[A-Za-z0-9]{8,64}$/.test(t.sessionId || '') && /^[a-f0-9]{64}$/.test(t.witness || '');
+  // The same exact receipt rules serve the deferred desktop journal and the new
+  // composer adapter. Moving them out does not relax any field or native-id check.
+  function verify(record,data) {
+    if (data.operationId !== record.operationId || data.kind !== record.kind || canonical(data.intent) !== canonical(record.intent) ||
+        (record.nativeId && data.nativeId !== record.nativeId) ||
+        (record.kind === 'send' && !/^msg_[a-f0-9]{12}[A-Za-z0-9]{14}$/.test(data.nativeId || '')) ||
+        (record.kind === 'launch' && !/^ses_[a-f0-9]{12}[A-Za-z0-9]{14}$/.test(data.nativeId || '')))
+      throw new Error('OpenCode receipt does not match the exact intent/native id; not acknowledged');
+    return data;
+  }
+  function acknowledged(record) {
+    const r=record?.receipt;
+    return !!r && r.acknowledged === true && !['conflict','uncertain','prepared','accepted'].includes(r.state) &&
+      (r.intentRef === record.operationId || r.intent && canonical(r.intent) === canonical(record.intent)) && r.nativeId === record.nativeId;
+  }
   async function request(path,body,signal,fetcher=root.fetch.bind(root),onTransport) {
     const url='/api/opencode/'+path, options={method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal,
       ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
@@ -20,7 +35,7 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST, with proven local pre-execute/transport failures durably not sent and non-holding; possibly-posted outcomes and recovered records only query the same native id. Finished history is bounded by bytes and count and may free space before one quota-write retry; unhandled ACKs, unresolved intents and uncleared delivered sends (the re-send question's evidence) never collect. Explicit missing pane launch receipts retain their existing durable observation retirement. Device adapters keep target/draft and checked-release UI ownership.,
+  //   comment=Deferred desktop and control/launch intent journal with unchanged write retention execute and polling behavior. Exact receipt verification and acknowledgement are shared pure exports for the composer adapter; this journal is not the phone composer's word owner. Unhandled or uncertain evidence and uncleared legacy sends still do not collect.,
   // ]
   function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root),reclaim=null}={}) {
     const base=prefix+':opencode:', req=(path,body,signal,onTransport)=>request(path,body,signal,fetcher,onTransport);
@@ -87,14 +102,6 @@
       }
       return result.sort((a,b)=>(a.createdAt || 0)-(b.createdAt || 0));
     }
-    function verify(record,data) {
-      if (data.operationId !== record.operationId || data.kind !== record.kind || canonical(data.intent) !== canonical(record.intent) ||
-          (record.nativeId && data.nativeId !== record.nativeId) ||
-          (record.kind === 'send' && !/^msg_[a-f0-9]{12}[A-Za-z0-9]{14}$/.test(data.nativeId || '')) ||
-          (record.kind === 'launch' && !/^ses_[a-f0-9]{12}[A-Za-z0-9]{14}$/.test(data.nativeId || '')))
-        throw new Error('OpenCode receipt does not match the exact intent/native id; not acknowledged');
-      return data;
-    }
     function compact(data) {
       const {intent,...receipt}=data;
       return {...receipt,intentRef:data.operationId}; // Exact body was verified; retain it ONCE in record.intent.
@@ -152,11 +159,6 @@
         return poll(record);  // a missing receipt is uncertainty, never a second POST
       }
     }
-    function acknowledged(record) {
-      const r=record?.receipt;
-      return !!r && r.acknowledged === true && !['conflict','uncertain','prepared','accepted'].includes(r.state) &&
-        (r.intentRef === record.operationId || r.intent && canonical(r.intent) === canonical(record.intent)) && r.nativeId === record.nativeId;
-    }
     function pending(target) {
       return entries('send',target).find(r=>!r.notSent && !r.releasedAt && !acknowledged(r) && r.receipt?.state !== 'failed') || null;
     }
@@ -188,7 +190,7 @@
       c.usedTokens.toLocaleString()+(c.window ? ' / '+c.window.toLocaleString() : ' · window unknown')+
       ' · '+c.basis+(c.measuredAt ? ' · as of '+new Date(c.measuredAt).toLocaleString() : '');
   }
-  const api={create:createOpenCodeManagerJournal,request,same,valid,contextLabel};
+  const api={create:createOpenCodeManagerJournal,request,same,valid,verify,acknowledged,contextLabel};
   root.opcOpenCodeManager=api;
   if (typeof module !== 'undefined') module.exports=api;
 })(globalThis);

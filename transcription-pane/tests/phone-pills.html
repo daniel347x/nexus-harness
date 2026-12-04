@@ -25,7 +25,9 @@
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','edit-records.js','drafts.js','structure-pass.js','dictation.js','dictation-flow.js',
-      'conversation-reader.js','conversation.js','m.js'].map(read));
+      'conversation-reader.js','conversation.js',
+      'composer-core.js','composer.js','composer-view.js','phone-composer.js','composer-delivery.js',
+      'm.js'].map(read));
     const contextService = /context-service\.js/.test(html) ? await read('context-service.js') : '';
     if (contextService) scripts[5] += '\n' + contextService;
     const app=scripts.at(-1);
