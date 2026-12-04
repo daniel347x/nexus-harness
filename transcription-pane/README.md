@@ -3825,6 +3825,7 @@ desktop page and `/m`.
    Several blocks retain a checkbox sheet, rendered directly from those pills; words-only
    choices start checked. Related drafts count for Send after being opened; exact source
    words-only blocks need no additional opening tap. Send joins the selected, read pills.
+   Unselected summary blocks stay available even before you add words to them.
    RA&S refines changed pills, using the selected passage only in the box in front.
    Completed unchanged cleanup is reused; later edits make it dirty again.
    A dropped result keeps current words, not a parked alternate.
