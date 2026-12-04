@@ -948,7 +948,7 @@
   //   id=opc-pane@replyLand,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude's blocks land in Reply even after the view closes. One becomes a pill; several wait on the stored checkbox sheet. RA&B → Send can stage every drafted block at once through ordinary Send using the captured Reply choice. Missing drafts or words still in the holding box stop at the pills and say why; a failed handoff keeps them ready.,
+  //   comment=Source-accounted blocks land even after Reply closes, retaining the words-only kind on the stored sheet and pills. One becomes a pill; several wait for selection. RA&B → Send accepts complete source drafts through ordinary Send using the captured Reply choice. Empty requested topics or held words stop at the pills; a failed handoff keeps the accounted words ready.,
   // ]
   function land(r, blocks, asked, mode, through, seconds) {
     settle(r);
