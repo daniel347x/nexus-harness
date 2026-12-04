@@ -1,6 +1,8 @@
 """U1 P1: tree-derived frontiers and the existing owed/pending/invalid classifier."""
 import copy
 import importlib
+import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -1253,3 +1255,310 @@ def test_yaml_on_the_account_metadata_block_still_raises():
         B._yaml(body)
     assert error.value.code == "malformed_input"
     assert error.value.args[0].startswith("Malformed YAML")
+
+
+# --- U1 maintenance: a retained archive root used as a placement anchor ([ap:XSJLZE]). ---
+
+# Reduced real fixtures, ported byte for byte from the diagnosis folder
+# /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/cost-plan-033/
+# retained-anchor-diagnosis/:
+#   fixture-first.json   1278be7ae96d55fe51ad1d62967fa4f7a5cca4e1da5af99a5807cacb0ea0ac21
+#   fixture-second.json  4e0f683b028915d5a110b47658a6a9b467ca73888194c800f950298ab74f4e4d
+# Both reduce the same 3979-node physical capture
+# (8e6f370c3ddc73012f17e248788174e000119b722dafcaeea8cdab913a0cee20) by keeping only the
+# named rows in their original relative order — descendants and unrelated nodes omitted,
+# every retained row unchanged — and copy the real placements and both order keys unchanged.
+RETAINED_FIXTURE_DIR = Path(__file__).with_name("fixtures") / "retained_archive_anchors"
+
+
+def retained_fixture(name):
+    """One reduced real fixture, loaded byte for byte from the ported copy."""
+    return json.loads((RETAINED_FIXTURE_DIR / name).read_text(encoding="utf-8"))
+
+
+def test_retained_archive_anchor_first_real_gap_places_the_chain():
+    """U23's witnessed gap (after Rows, before NOCN4K) puts it back among the live siblings, so
+    the recorded IXQ4MK → TKLK9M placements stand instead of contradicting the display tail."""
+    B = engine()
+    tree = retained_fixture("fixture-first.json")["tree"]
+    kept = copy.deepcopy(tree)
+    t = B._Tree(tree)
+    assert t.unplaced == [], t.unplaced
+    assert [n["id"] for n in t.children[tree["root"]]] == [
+        "5310d92a-4fbd-4fd2-ae23-3d081ec6af0d",   # Rows
+        "ec63099d-27c5-46c4-bec5-2333888549ba",   # U23, the retained archive anchor
+        "0202033b-c739-4db2-bf58-782d33c79b75",   # IXQ4MK
+        "f3e5bad3-817e-46c2-8eb1-d1f040754206",   # TKLK9M
+        "a7c9e21f-d208-4139-9ef8-6ed77ac23564",   # NOCN4K
+    ]
+    assert tree == kept  # building never mutates the caller's tree
+
+
+def test_retained_archive_anchor_second_real_gap_places_the_chain():
+    """U31's witnessed gap (after NOCN4K, before MXYW2B) lets the recorded six-root chain stand
+    instead of contradicting the display tail at FXLBKN."""
+    B = engine()
+    tree = retained_fixture("fixture-second.json")["tree"]
+    kept = copy.deepcopy(tree)
+    t = B._Tree(tree)
+    assert t.unplaced == [], t.unplaced
+    assert [n["id"] for n in t.children[tree["root"]]] == [
+        "a7c9e21f-d208-4139-9ef8-6ed77ac23564",   # NOCN4K
+        "9bf1e7e6-e425-41d6-a970-cf90f980cef4",   # U31, the retained archive anchor
+        "5f772310-8671-4852-ba99-0ec7007348b3",   # VI4YMQ
+        "219a0697-fce5-48b8-9adc-61dc8d355be6",   # B254CX
+        "ffb98c03-4f35-4a14-978d-861067b1dfad",   # XYTNQ9
+        "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",   # G5UMZP
+        "166b5ad7-b49b-4add-8858-514d5320eece",   # O3OTYC
+        "01d0ec4c-3a3d-42eb-840a-3f70948c1991",   # FXLBKN
+        "69f74b36-61be-41b5-81fe-4c0e22e58081",   # MXYW2B
+    ]
+    assert tree == kept  # building never mutates the caller's tree
+
+
+def test_retained_archive_anchor_without_evidence_keeps_todays_refusal():
+    """Control (passes at the base and after): the same fixture without its
+    retained_anchor_order key keeps today's outcome — without evidence, the served display
+    tail stays the anchor order and TKLK9M still contradicts it."""
+    B = engine()
+    tree = retained_fixture("fixture-first.json")["tree"]
+    del tree["retained_anchor_order"]
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["anchors contradict the current order"]
+    assert t.unplaced[0]["root"] == "f3e5bad3-817e-46c2-8eb1-d1f040754206"
+
+
+def retained_witness(parent, priority, siblings=None, position=0):
+    """One witness in exactly the inventory's shape; the null snapshot fields are the forward
+    case's priority-only witness, the listed siblings the snapshot-backed one."""
+    return {"original_parent": parent, "priority": priority, "siblings": siblings,
+            "snapshot": None, "snapshot_sha256": None, "snapshot_timestamp": None,
+            "dock": "[ap:DOCK]", "position": position, "archive_file": "archive.json",
+            "archive_sha256": "0" * 64, "archive_exported_at": None}
+
+
+def retained_sibling(handle, priority):
+    return {"id": handle, "priority": priority}
+
+
+def retained_archive_root(handle, parent, priority):
+    """An archived subtree root as the scry serves it: the marker, never the 📦 title, says so."""
+    return node(handle, f"📦 📁 Unit {handle[4:]}", parent, priority=priority,
+                _nexus_archive={"archive_root": handle, "archive_file": "archive.json",
+                                "exported_at": "2026-12-03T02:28:53Z", "archive_name": "Unit",
+                                "state": "active"})
+
+
+def test_retained_archive_anchor_unavailable_evidence_refuses_the_dependent_root():
+    """An unavailable reason marks the anchor invalid before any other anchor test: the dependent
+    moved root is refused with the named reason even though its other anchor stands."""
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R]", "[ap:PROG]", 999)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200, [retained_sibling("[ap:A]", 100),
+                                                           retained_sibling("[ap:R]", 200),
+                                                           retained_sibling("[ap:C]", 300)])],
+        "unavailable": ["the archive export named by the marker could not be read: gone"]}}
+    kept = copy.deepcopy(tree)
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R] unusable: the archive export named by the marker could not be read: gone"]
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:C]", "[ap:R]"]
+    assert tree == kept
+
+
+def test_retained_archive_anchor_unwitnessed_live_sibling_refuses():
+    """A live sibling between the witnesses that the snapshot does not list and whose priority is
+    missing leaves no usable witness: the anchor never stands at the display tail."""
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:X]", "live row without a priority", "[ap:PROG]"),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R]", "[ap:PROG]", 200)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200, [retained_sibling("[ap:A]", 100),
+                                                           retained_sibling("[ap:R]", 200),
+                                                           retained_sibling("[ap:C]", 300)])],
+        "unavailable": []}}
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R] unusable: no usable retained-anchor witness"]
+
+
+def test_retained_archive_anchor_unwitnessed_archive_root_in_the_gap_is_ambiguous():
+    """An unselected archive root sitting unwitnessed between the witnessed bounds refuses the
+    selected root rather than choosing a side."""
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             retained_archive_root("[ap:U]", "[ap:PROG]", 66503),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R]", "[ap:PROG]", 66501)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200, [retained_sibling("[ap:A]", 100),
+                                                           retained_sibling("[ap:R]", 200),
+                                                           retained_sibling("[ap:C]", 300)])],
+        "unavailable": []}}
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R] unusable: ambiguous gap: the unselected root [ap:U] "
+        "inside it is not ordered against the selected roots by their witnesses"]
+
+
+def test_retained_archive_anchor_contradictory_witnesses_refuse():
+    """A snapshot leg and a priority leg that disagree about the same live sibling drive the
+    bounds past each other: lo > hi refuses."""
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "reordered live row", "[ap:PROG]", priority=300),
+             node("[ap:C]", "reordered live row", "[ap:PROG]", priority=100),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R]", "[ap:PROG]", 200)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200, [retained_sibling("[ap:A]", 100),
+                                                           retained_sibling("[ap:R]", 200),
+                                                           retained_sibling("[ap:C]", 300)])],
+        "unavailable": []}}
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R] unusable: witnessed bounds contradict the current sibling order"]
+
+
+def test_retained_archive_anchor_shared_gap_ordered_and_conflicting():
+    """Two selected roots in one gap are placed in the one order their witnesses give; witnesses
+    that contradict each other leave both unusable."""
+    B = engine()
+    order_siblings = [retained_sibling("[ap:A]", 100), retained_sibling("[ap:R1]", 200),
+                      retained_sibling("[ap:R2]", 300), retained_sibling("[ap:D]", 400)]
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:D]", "live row", "[ap:PROG]", priority=400),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R1]", "[ap:PROG]", 66501),
+             retained_archive_root("[ap:R2]", "[ap:PROG]", 66502)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R2]", "[ap:D]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {
+        "[ap:R1]": {"witnesses": [retained_witness("[ap:PROG]", 200, order_siblings)], "unavailable": []},
+        "[ap:R2]": {"witnesses": [retained_witness("[ap:PROG]", 300, order_siblings)], "unavailable": []}}
+    kept = copy.deepcopy(tree)
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:R1]", "[ap:R2]", "[ap:M]", "[ap:D]"]
+    assert tree == kept
+    # the same gap with witnesses that disagree about the two roots: both are unusable
+    tree["retained_anchor_order"]["[ap:R2]"] = {
+        "witnesses": [retained_witness("[ap:PROG]", 300, [retained_sibling("[ap:A]", 100),
+                                                          retained_sibling("[ap:R2]", 300),
+                                                          retained_sibling("[ap:R1]", 200),
+                                                          retained_sibling("[ap:D]", 400)])],
+        "unavailable": []}
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R2] unusable: conflicting retained-anchor witness order"]
+
+
+def test_retained_archive_anchor_absent_or_empty_key_keeps_todays_outcome():
+    """A live-served anchor (never in the mapping), an archive root no placement names, and an
+    empty or absent key keep today's outcome exactly."""
+    B = engine()
+    # a live-served anchor with an empty key places as the existing case does
+    nodes = dock_fixture("[ap:M]") + [node("[ap:C]", "live row", "[ap:PROG]")]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:A]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {}
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M]", "[ap:C]"]
+    # without the key at all, an after-gone anchor stays unresolved exactly as today
+    tree = placed_tree(dock_fixture("[ap:M]"), {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:B]", None)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == ["anchors unresolved"]
+    assert t.vparent["[ap:M]"] == "[ap:DOCK]"
+    # a retained archive root that nothing anchors on is simply not in the mapping: untouched
+    nodes = dock_fixture("[ap:M]") + [node("[ap:C]", "live row", "[ap:PROG]"),
+                                      retained_archive_root("[ap:U]", "[ap:PROG]", 66503)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:A]", "[ap:C]")]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:M]", "[ap:C]", "[ap:U]"]
+
+
+def test_retained_archive_anchor_forward_cut_placement_places_by_priority():
+    """The forward case: a cut receipt's anchor on an archive root places from its retained
+    priority against the live siblings' priorities alone; an equal priority refuses."""
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             node("[ap:DOCK]", "Cost plan · earlier record", "[ap:OUT]"),
+             node("[ap:M]", "moved M", "[ap:DOCK]"),
+             retained_archive_root("[ap:R]", "[ap:PROG]", 200)]
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]",
+                                               source="cut", position=3)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200)], "unavailable": []}}
+    t = B._Tree(tree)
+    assert t.unplaced == []
+    assert [n["id"] for n in t.children["[ap:PROG]"]] == ["[ap:A]", "[ap:R]", "[ap:M]", "[ap:C]"]
+    # a live sibling whose priority equals the retained one makes the witness unusable
+    nodes[2] = node("[ap:C]", "live row", "[ap:PROG]", priority=200)
+    tree = placed_tree(nodes, {"[ap:M]": [item("[ap:M]", "[ap:PROG]", "[ap:R]", "[ap:C]",
+                                               source="cut", position=3)]},
+                       {"[ap:DOCK]": ["[ap:M]"]})
+    tree["retained_anchor_order"] = {"[ap:R]": {
+        "witnesses": [retained_witness("[ap:PROG]", 200)], "unavailable": []}}
+    t = B._Tree(tree)
+    assert [entry["why"] for entry in t.unplaced] == [
+        "retained archive anchor [ap:R] unusable: no usable retained-anchor witness"]
+
+
+def test_retained_archive_anchor_fixtures_place_on_priority_witnesses_alone():
+    """The real fixtures still place when their witnesses' siblings are set to null: the retained
+    priority alone agrees with the snapshot's witnessed order."""
+    B = engine()
+    for name, expected in (
+            ("fixture-first.json", ["5310d92a-4fbd-4fd2-ae23-3d081ec6af0d",
+                                    "ec63099d-27c5-46c4-bec5-2333888549ba",
+                                    "0202033b-c739-4db2-bf58-782d33c79b75",
+                                    "f3e5bad3-817e-46c2-8eb1-d1f040754206",
+                                    "a7c9e21f-d208-4139-9ef8-6ed77ac23564"]),
+            ("fixture-second.json", ["a7c9e21f-d208-4139-9ef8-6ed77ac23564",
+                                     "9bf1e7e6-e425-41d6-a970-cf90f980cef4",
+                                     "5f772310-8671-4852-ba99-0ec7007348b3",
+                                     "219a0697-fce5-48b8-9adc-61dc8d355be6",
+                                     "ffb98c03-4f35-4a14-978d-861067b1dfad",
+                                     "9d4ec4ef-2b18-4574-9fa9-c90e0534483d",
+                                     "166b5ad7-b49b-4add-8858-514d5320eece",
+                                     "01d0ec4c-3a3d-42eb-840a-3f70948c1991",
+                                     "69f74b36-61be-41b5-81fe-4c0e22e58081"])):
+        tree = retained_fixture(name)["tree"]
+        for entry in tree["retained_anchor_order"].values():
+            for witness in entry["witnesses"]:
+                witness["siblings"] = None
+        t = B._Tree(tree)
+        assert t.unplaced == [], (name, t.unplaced)
+        assert [n["id"] for n in t.children[tree["root"]]] == expected

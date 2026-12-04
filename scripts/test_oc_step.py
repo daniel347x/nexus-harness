@@ -1,6 +1,7 @@
 """P3 uses real forms, journals and exact edits with controlled native owners."""
 import asyncio
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -686,11 +687,14 @@ def test_inventory_still_refuses_terrain_the_daemon_reports_truncated():
 # --- WorkOrder WO-3: the production inventory includes earlier-record Docks. ---
 
 def earlier_reply(rows):
-    """One complete nested scry body for a fixture tree whose root is rows[0]."""
+    """One complete nested scry body for a fixture tree whose root is rows[0]; every row's other
+    fields (a marker, a priority) travel through untouched."""
     def raw(row):
         parent = row.get("parent_id", row.get("parent"))
         return {"id": row["id"], "name": row.get("name"), "note": row["note"],
                 "parent_id": parent, "children_status": "complete",
+                **{key: value for key, value in row.items()
+                   if key not in ("id", "name", "note", "parent_id", "parent", "children")},
                 "children": [raw(other) for other in rows
                              if other.get("parent_id", other.get("parent")) == row["id"]]}
     root = raw(rows[0])
@@ -989,6 +993,199 @@ def test_unreadable_ledger_note_is_printed(monkeypatch, tmp_path, capsys):
     assert "cut ledger could not be read" in captured.err
     assert tree["earlier_records"] == ["[ap:EARLY]"]
     assert any(row["id"] == "[ap:R1]" for row in tree["nodes"])
+
+
+# --- U1 maintenance: the inventory's retained-anchor order evidence. ---
+
+RETAINED_ARCHIVE = {"archive": {"root_ids": ["[ap:R]"], "source_parent_id": "[ap:PROG]",
+                                "exported_at": "2026-12-03T02:28:53Z"},
+                    "nodes": [{"id": "[ap:R]", "parent_id": "[ap:PROG]", "name": "📦 📁 Unit R",
+                               "note": "", "priority": 200}]}
+RETAINED_SNAPSHOT_RECORDS = [
+    {"id": "[ap:PROG]", "ap_id": "[ap:PROG]", "parent_id": "[ap:OUTSIDE]", "name": "[ap:PROG] PROGRAM",
+     "note": "", "priority": None},
+    {"id": "[ap:A]", "ap_id": "[ap:A]", "parent_id": "[ap:PROG]", "name": "[ap:A] A", "note": "",
+     "priority": 100},
+    {"id": "[ap:R]", "ap_id": "[ap:R]", "parent_id": "[ap:PROG]", "name": "[ap:R] R", "note": "",
+     "priority": 200},
+    {"id": "[ap:C]", "ap_id": "[ap:C]", "parent_id": "[ap:PROG]", "name": "[ap:C] C", "note": "",
+     "priority": 300}]
+
+
+def retained_world(tmp_path, *, archive=RETAINED_ARCHIVE, records=RETAINED_SNAPSHOT_RECORDS,
+                   write_archive=True):
+    """A fake archive export and a fake complete pre-cut snapshot in tmp_path."""
+    archive_path = tmp_path / "workflowy" / "unit-r-export.json"
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_archive:
+        archive_path.write_text(json.dumps(archive), encoding="utf-8")
+    snapshot_path = tmp_path / "snapshots" / "314.json"
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot_path.write_text(json.dumps({"inventory_complete": True,
+                                         "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00",
+                                         "nodes_export": {"nodes": records}}), encoding="utf-8")
+    return archive_path, snapshot_path
+
+
+def retained_row(archive_path, archive_id="[ap:R]", name="📦 📁 Unit R"):
+    """The served row of an archived subtree root: the marker, never the 📦 title, says so."""
+    return node(archive_id, name, "[ap:PROG]", priority=999,
+                _nexus_archive={"archive_file": str(archive_path), "archive_root": archive_id,
+                                "exported_at": "2026-12-03T02:28:53Z", "archive_name": name,
+                                "state": "active"})
+
+
+def retained_placement_event(snapshot_path, sha256, anchor="[ap:R]"):
+    """One placement event whose evidence cites the snapshot file exactly as attestation stores it."""
+    return {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+            "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]",
+                            "after": anchor, "before": "[ap:C]"}],
+            "evidence": {"snapshot": str(snapshot_path), "sha256": sha256,
+                         "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00"}}
+
+
+def retained_mapping(events, nodes, program="[ap:PROG]"):
+    """The loader called directly on the runtime's row shape, through the production
+    recorded_placements."""
+    from oc_archive_cut import recorded_placements
+    from oc_archive_inventory import inventory_row
+    normalized = [inventory_row({**n, "id": n.get("id") or n.get("uuid"),
+                                 "parent_id": n.get("parent_id", n.get("parent"))}, i)
+                  for i, n in enumerate(nodes)]
+    placements, _order = recorded_placements(events, program, program)
+    return B._retained_anchor_order(normalized, events, program, program, placements)
+
+
+def test_inventory_supplies_retained_anchor_order(monkeypatch, tmp_path):
+    archive_path, snapshot_path = retained_world(tmp_path)
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    ledger_line(monkeypatch, tmp_path, retained_placement_event(snapshot_path, digest))
+    live = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+            node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+            retained_row(archive_path)]
+    kept = copy.deepcopy(live)
+    runtime = earlier_runtime(live, {"[ap:DOCK]": [node("[ap:DOCK]", "Cost plan · earlier record")]})
+    tree = asyncio.run(runtime.inventory("[ap:PROG]"))
+    entry = tree["retained_anchor_order"]["[ap:R]"]
+    assert entry["unavailable"] == []
+    assert entry["witnesses"] == [{
+        "original_parent": "[ap:PROG]", "priority": 200,
+        "siblings": [{"id": "[ap:A]", "priority": 100}, {"id": "[ap:R]", "priority": 200},
+                     {"id": "[ap:C]", "priority": 300}],
+        "snapshot": str(snapshot_path), "snapshot_sha256": digest,
+        "snapshot_timestamp": "2026-12-02T01:16:00.397820+00:00",
+        "dock": "[ap:DOCK]", "position": 0,
+        "archive_file": str(archive_path),
+        "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "archive_exported_at": "2026-12-03T02:28:53Z"}]
+    # the returned physical rows are unchanged
+    by_id = {row["id"]: row for row in tree["nodes"]}
+    for original in kept:
+        row = by_id[original["id"]]
+        for key in ("id", "ap_id", "name", "note", "priority", "_nexus_archive"):
+            assert row.get(key) == original.get(key), (original["id"], key)
+        assert row["parent_id"] == original["parent"]
+        if not row.get("_root_metadata_missing"):  # the scry root's completion is None by contract
+            assert row.get("completed") == original.get("completed"), original["id"]
+
+
+def test_retained_anchor_order_names_unreadable_evidence(monkeypatch, tmp_path):
+    """A digest mismatch, a parent mismatch and a missing file each give one unavailable string
+    naming the check and the file."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(snapshot_path, "0" * 64)], nodes)
+    assert mapping["[ap:R]"]["witnesses"] == []
+    assert "does not match the placement event's evidence.sha256" in mapping["[ap:R]"]["unavailable"][0]
+    assert str(snapshot_path) in mapping["[ap:R]"]["unavailable"][0]
+    # an archive export whose root record sits under another parent
+    moved = {**RETAINED_ARCHIVE, "nodes": [{**RETAINED_ARCHIVE["nodes"][0], "parent_id": "[ap:ELSEWHERE]"}]}
+    archive_path, snapshot_path = retained_world(tmp_path, archive=moved)
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(
+        snapshot_path, hashlib.sha256(snapshot_path.read_bytes()).hexdigest())], nodes)
+    assert "not the placement's original parent" in mapping["[ap:R]"]["unavailable"][0]
+    # a missing archive file
+    archive_path, snapshot_path = retained_world(tmp_path, write_archive=False)
+    archive_path.unlink(missing_ok=True)  # the earlier sub-case wrote one at the same path
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([retained_placement_event(
+        snapshot_path, hashlib.sha256(snapshot_path.read_bytes()).hexdigest())], nodes)
+    assert "could not be read" in mapping["[ap:R]"]["unavailable"][0]
+    assert str(archive_path) in mapping["[ap:R]"]["unavailable"][0]
+
+
+def test_retained_anchor_order_reads_each_distinct_file_once(monkeypatch, tmp_path):
+    """Two anchors whose events cite one snapshot share one read of it; each archive export is
+    read once too."""
+    records = RETAINED_SNAPSHOT_RECORDS + [
+        {"id": "[ap:S]", "ap_id": "[ap:S]", "parent_id": "[ap:PROG]", "name": "[ap:S] S", "note": "",
+         "priority": 250}]
+    archive_path, snapshot_path = retained_world(tmp_path, records=records)
+    second = tmp_path / "workflowy" / "unit-s-export.json"
+    second.parent.mkdir(parents=True, exist_ok=True)
+    second.write_text(json.dumps({"archive": {"root_ids": ["[ap:S]"], "source_parent_id": "[ap:PROG]",
+                                              "exported_at": "2026-12-03T02:28:53Z"},
+                                  "nodes": [{"id": "[ap:S]", "parent_id": "[ap:PROG]",
+                                             "name": "📦 📁 Unit S", "note": "", "priority": 250}]}),
+                      encoding="utf-8")
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    events = [retained_placement_event(snapshot_path, digest, anchor="[ap:R]"),
+              retained_placement_event(snapshot_path, digest, anchor="[ap:S]")]
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300),
+             retained_row(archive_path), retained_row(second, archive_id="[ap:S]", name="📦 📁 Unit S")]
+    reads = []
+    original = Path.read_bytes
+
+    def counting(path):
+        reads.append(str(path))
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    mapping = retained_mapping(events, nodes)
+    assert set(mapping) == {"[ap:R]", "[ap:S]"}
+    assert all(entry["unavailable"] == [] and entry["witnesses"] for entry in mapping.values())
+    assert reads.count(str(snapshot_path)) == 1
+    assert reads.count(str(archive_path)) == 1 and reads.count(str(second)) == 1
+
+
+def test_retained_anchor_order_ignores_live_served_and_unreferenced_roots(monkeypatch, tmp_path):
+    """A live-served anchor (no marker) and an archive root no placement names are never
+    selected."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    digest = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+    event = {"event": "placement", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+             "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]", "after": "[ap:C]",
+                             "before": None}],
+             "evidence": {"snapshot": str(snapshot_path), "sha256": digest}}
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    assert retained_mapping([event], nodes) == {}
+
+
+def test_retained_anchor_order_forward_cut_witness(monkeypatch, tmp_path):
+    """A cut receipt cites no snapshot: its anchor still gets one witness, built from the archive
+    export alone with the receipt's dock and position."""
+    archive_path, snapshot_path = retained_world(tmp_path)
+    event = {"event": "cut", "program": "[ap:PROG]", "root": "[ap:PROG]", "dock": "[ap:DOCK]",
+             "number": 4, "frozen_roots": ["[ap:M]"],
+             "placements": [{"root": "[ap:M]", "original_parent": "[ap:PROG]", "after": "[ap:R]",
+                             "before": "[ap:C]"}]}
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:A]", "live row", "[ap:PROG]", priority=100),
+             node("[ap:C]", "live row", "[ap:PROG]", priority=300), retained_row(archive_path)]
+    mapping = retained_mapping([event], nodes)
+    assert mapping["[ap:R]"]["unavailable"] == []
+    assert mapping["[ap:R]"]["witnesses"] == [{
+        "original_parent": "[ap:PROG]", "priority": 200, "siblings": None,
+        "snapshot": None, "snapshot_sha256": None, "snapshot_timestamp": None,
+        "dock": "[ap:DOCK]", "position": 0, "archive_file": str(archive_path),
+        "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+        "archive_exported_at": "2026-12-03T02:28:53Z"}]
 
 
 def test_plain_parent_sibling_note_is_printed(monkeypatch, tmp_path, capsys):
