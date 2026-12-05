@@ -198,16 +198,16 @@ test('a Programs walk accepts pages of more than 100 rows, still accepts 100-row
   assert.match(bad.el('sessions-status').textContent,/List read: invalid inventory page/,'the page shape is checked as before');
 });
 
-test('the live lane (pollHostActivity) accepts pages of more than 100 rows, as the Programs walk does',async()=>{
+test('the delta lane accepts more than 100 changed rows and refreshes held activity without a live walk',async()=>{
   const live=Array.from({length:250},(_,i)=>({...session(i),state:'running'}));let f;
   f=fixture(async(url,q)=>{
-    if(q.get('live')!=='1')return env({sessions:[host],status:'complete',hasMore:false});
-    const n=pageOf(q);return paged(n===0?live.slice(0,150):live.slice(150),n,1);
+    if(!q.has('since'))return env({sessions:[host],status:'complete',hasMore:false,version:'fixture.1',delta:false});
+    return env({sessions:live,status:'complete',hasMore:false,version:'fixture.2',delta:true,removed:[]});
   });
   await f.api.list();
-  f.api.state.inventoryNextPoll=f.now()+60000;f.api.state.hostActivityNextPoll=0;
+  f.api.state.inventoryNextPoll=0;
   await f.api.poll();await f.flush(20);
-  assert.equal(f.api.state.hostActivityFailure,null,'no refusal of a 150-row live page');
+  assert.equal(f.api.state.hostActivityFailure,null,'no refusal of a 250-row delta');
   assert.ok(live.every(row=>f.api.state.hostActivity.has(row.executionId)),'every live row is observed');
   assert.equal(f.api.state.inventory.length,251,'and merged into the list');
 });

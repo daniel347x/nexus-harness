@@ -1,6 +1,6 @@
 // U4.5 host load caption: the static #sessions-host-load line in .side-top is painted from the
-// FIRST /api/claude/sessions inventory answer (never live=1 activity reads, never continuation
-// pages, never a new health request). The line is pure information: no control changes, no
+// FIRST /api/claude/sessions inventory answer and every later delta (never a new health
+// request). The line is pure information: no control changes, no
 // mutation, no dialog, and 📦 History is never a live source.
 //
 // Runtime path only: these tests call the exported list()/poll()/setView() on the real
@@ -23,8 +23,8 @@ const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',st
 const pageRow=(n)=>({...host,sessionRef:'host-'+n,uuid:'native-'+n,executionId:'cc-native-'+n});
 const emptyEvents=env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:null,events:[],branches:[],traces:[],
   diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:null});
-function fixture(transport,{sidebarOnly=false}={}) {
-  const nodes=new Map(),requests=[];
+function fixture(transport,{sidebarOnly=false,family}={}) {
+  const nodes=new Map(),requests=[];let now=Date.now();
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';
       this.scrollTop=0;this.clientHeight=100;this.isConnected=true;this.disabled=false;this.checked=false;this.title='';
@@ -60,11 +60,11 @@ function fixture(transport,{sidebarOnly=false}={}) {
     querySelectorAll:()=>[],
     createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>null,
     addEventListener:()=>{},defaultView:{localStorage:{getItem:()=>null,setItem(){},removeItem(){}}}};
-  const context={Date,TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,
+  const context={Date:class extends Date{static now(){return now;}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,
     setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},
     BroadcastChannel:class{postMessage(){}},
     fetch:async(u,opts={})=>{
-      const url=String(u),method=opts?.method||'GET';requests.push([url,method]);
+      const url=String(u),method=opts?.method||'GET';requests.push([url,method,opts]);
       const body=data=>new Response(JSON.stringify(data));
       if(url==='/api/pins')return body({schemaVersion:1,pins:{}});
       if(url.startsWith('/api/telemetry'))return body({schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}});
@@ -77,9 +77,9 @@ function fixture(transport,{sidebarOnly=false}={}) {
       if(url.startsWith('/api/claude/sessions')){
         const q=new URLSearchParams(url.split('?')[1]||'');
         // loadManagerFamily's own unwindowed read is a different lane, never the inventory's first answer.
-        if(q.get('role')==='Manager')return body(env({sessions:[],status:'complete',hasMore:false}));
+        if(q.get('role')==='Manager')return body(await family?.(q) ?? env({sessions:[],status:'complete',hasMore:false}));
         const data=await transport?.(url,opts,q);
-        return body(data===undefined?env({sessions:[host],status:'complete',hasMore:false}):data);
+        return data instanceof Response?data:body(data===undefined?env({sessions:[host],status:'complete',hasMore:false}):data);
       }
       throw new Error('No live network: '+url);
     }};
@@ -87,7 +87,7 @@ function fixture(transport,{sidebarOnly=false}={}) {
   context.document=doc;
   const api=context.opcClaudeHistory.create(doc);
   const flush=async(times=4)=>{for(let i=0;i<times;i++)await new Promise(r=>setImmediate(r));};
-  return {api,doc,el,requests,flush,caption:()=>el(CAPTION)};
+  return {api,doc,el,requests,flush,caption:()=>el(CAPTION),setNow:value=>now=value};
 }
 const captionText=f=>f.caption().textContent;
 const captionHidden=f=>{const node=f.caption();return node.hidden===true||node.style?.display==='none'||node.style?.visibility==='hidden';};
@@ -157,16 +157,130 @@ test('continuation pages never clear or replace the first page\'s load, and only
   await g.api.list();await g.flush();
   cleared(g);
 });
-test('live=1 activity reads never paint the caption',async()=>{
-  const f=fixture(async(url,opts,q)=>q.get('live')==='1'
-    ?env({sessions:[host],status:'complete',hasMore:false,hostLoad:{rows_behind_sets:0,loop_lag_ms_max_60s:7000}})
-    :env({sessions:[host],status:'complete',hasMore:false,hostLoad:{rows_behind_sets:2,loop_lag_ms_max_60s:0}}));
+test('the one delta lane refreshes the caption and never asks live=1',async()=>{
+  const f=fixture(async(url,opts,q)=>env({sessions:q.has('since')?[]:[host],version:'fixture.1',delta:q.has('since'),removed:[],
+    status:'complete',hasMore:false,hostLoad:{rows_behind_sets:q.has('since')?0:2,loop_lag_ms_max_60s:0}}));
   await f.api.list();await f.flush();
   shown(f,'host catching up · 2 conversations');
-  f.api.state.inventoryNextPoll=Date.now()+60000;f.api.state.hostActivityNextPoll=0;
+  f.api.state.inventoryNextPoll=0;
   await f.api.poll();await f.flush(8);
-  assert.equal(liveReads(f).length,1,'the activity lane did read once');
-  shown(f,'host catching up · 2 conversations');
+  assert.equal(liveReads(f).length,0,'the separate live lane is deleted');
+  assert.match(inventoryReads(f).at(-1)[0],/since=fixture\.1/);
+  cleared(f);
+});
+const listAnswer=(sessions,extra={})=>env({sessions,status:'complete',hasMore:false,delta:false,version:'fixture.1',
+  host:{state:'ok',rowsAsOf:100,answeredAt:100,since:100,tookMs:1},...extra});
+test('delta merge renews every held activity observation, removes departed rows, and paints only changed facts',async()=>{
+  let answer=listAnswer([pageRow(1),pageRow(2)]);
+  const f=fixture(()=>answer,{sidebarOnly:true});f.setNow(100000);
+  await f.api.list();
+  const second=f.api.state.inventory[1];
+  answer=listAnswer([{...pageRow(1),title:'Changed once'}],{delta:true,version:'fixture.2',removed:[],
+    host:{state:'ok',rowsAsOf:103}});
+  f.setNow(103000);await f.api.list();
+  assert.equal(f.api.state.inventory[0].title,'Changed once');
+  assert.equal(f.api.state.inventory[1],second,'unchanged display rows are retained');
+  assert.deepEqual([...f.api.state.hostActivity.values()].map(x=>x.at),[103000,103000],
+    'the follower observed every held row, including the row absent from this delta');
+  const tree=f.api.state.tree;
+  answer=listAnswer([],{delta:true,version:'fixture.3',removed:[],host:{state:'ok',rowsAsOf:106}});
+  f.setNow(106000);await f.api.list();
+  assert.equal(f.api.state.tree,tree,'an empty healthy delta does not rebuild the Programs tree');
+  answer=listAnswer([],{delta:true,version:'fixture.4',removed:[second.executionId],host:{state:'ok',rowsAsOf:109}});
+  await f.api.list();
+  assert.deepEqual([...f.api.state.inventory].map(x=>x.executionId),[pageRow(1).executionId]);
+  assert.equal(f.api.state.hostActivity.has(second.executionId),false);
+  assert.ok(inventoryReads(f).slice(1).every(([url])=>/[?&]since=fixture\./.test(url)));
+});
+test('all four host states keep the held rows and use rule 13, never host words for a stalled App reader',async()=>{
+  let answer=listAnswer([pageRow(1)]);
+  const f=fixture(()=>answer,{sidebarOnly:true});f.setNow(100000);await f.api.list();
+  const rows=[...f.api.state.inventory],asOf=f.api.clock(100),since=f.api.clock(101);
+  const words={
+    'not-answering':'Claude host not answering since '+since+' (a restart takes about 10 s) · showing the list as of '+asOf,
+    filling:'re-reading the Claude list · showing the list as of '+asOf,
+    stalled:"list as of "+asOf+" · the App's reader is behind"};
+  for(const state of ['not-answering','filling','stalled','ok']){
+    answer=listAnswer([],{delta:true,removed:[],host:{state,rowsAsOf:100,since:101}});
+    f.setNow(103000);await f.api.list();
+    assert.deepEqual([...f.api.state.inventory],rows);
+    if(state==='ok'){
+      assert.equal(f.api.state.hostActivityFailure,null);
+      assert.match(f.el('sessions-status').textContent,/complete · 1 sessions/);
+    }else{
+      assert.equal(f.api.state.hostActivityFailure.error,words[state]);
+      assert.equal(f.el('sessions-status').textContent,words[state]);
+    }
+  }
+});
+test('a foreign token gets a full replacement, paints the first page only at cold load, and sends no since during its walk',async()=>{
+  const queries=[];
+  const f=fixture((url,opts,q)=>{
+    queries.push(new URLSearchParams(q));
+    if(q.get('cursor')==='fresh-2')return listAnswer([pageRow(3)],{version:'new-app.9'});
+    if(q.has('since'))return listAnswer([pageRow(2)],{version:undefined,hasMore:true,nextCursor:'fresh-2'});
+    return listAnswer([pageRow(1)]);
+  },{sidebarOnly:true});
+  f.setNow(100000);await f.api.list();
+  await f.api.list();
+  assert.equal(queries[1].get('since'),'fixture.1');
+  assert.equal(queries[2].get('cursor'),'fresh-2');
+  assert.equal(queries[2].has('since'),false);
+  assert.equal(f.api.state.listVersion,'new-app.9');
+  assert.deepEqual([...f.api.state.inventory].map(x=>x.executionId),[pageRow(2).executionId,pageRow(3).executionId]);
+});
+test('an expired full cursor restarts only at the next ordinary poll, never during the failed walk',async()=>{
+  const queries=[];let expired=true;
+  const f=fixture((url,opts,q)=>{
+    queries.push(new URLSearchParams(q));
+    if(q.has('cursor') && expired)return new Response(JSON.stringify(env({error:'expired cursor'})),{status:409});
+    return listAnswer([pageRow(1)],expired?{hasMore:true,nextCursor:'old-page',version:undefined}:{version:'fixture.2'});
+  },{sidebarOnly:true});
+  f.setNow(100000);await f.api.list();await f.flush();
+  assert.equal(queries.length,2);
+  assert.equal(f.api.state.listVersion,null);
+  assert.equal(f.api.state.inventoryNextPoll,103000);
+  f.setNow(102999);await f.api.poll();await f.flush();
+  assert.equal(queries.length,2);
+  expired=false;f.setNow(103000);await f.api.poll();await f.flush();
+  assert.equal(queries.length,3);
+  assert.equal(queries[2].has('since'),false);
+  assert.equal(queries[2].has('cursor'),false);
+  assert.equal(f.api.state.listVersion,'fixture.2');
+});
+test('cards, Manager family and trimmed are outside the three-second list lane on the ten-second sidebar cycle',async()=>{
+  const f=fixture(()=>listAnswer([]));
+  f.setNow(100000);await f.api.list();await f.flush();
+  const side=()=>f.requests.filter(([url])=>url==='/api/program-cards' || url==='/api/history/trimmed' || /role=Manager/.test(url) && url.startsWith('/api/claude/'));
+  assert.equal(side().length,3,'the first list bootstraps the independent sidebar cycle once');
+  await f.api.poll();await f.flush();
+  assert.equal(side().length,3);
+  for(const now of [103000,106000,109000]){f.setNow(now);await f.api.poll();await f.flush();}
+  assert.equal(side().length,3,'only the delta lane runs at three seconds');
+  f.setNow(110000);await f.api.poll();await f.flush();
+  assert.equal(side().filter(([url])=>url==='/api/program-cards').length,2);
+  assert.equal(side().filter(([url])=>/role=Manager/.test(url)).length,2);
+  assert.equal(side().filter(([url])=>url==='/api/history/trimmed').length,1,'trimmed retains its existing minute/five-minute gate');
+});
+test('desktop Manager family follows its own token and drops rows that leave the role view',async()=>{
+  const one={...pageRow(1),role:'Manager'},two={...pageRow(2),role:'Manager'};
+  const queries=[];let answer=listAnswer([one,two]);
+  const f=fixture(()=>listAnswer([]),{family:q=>{queries.push(new URLSearchParams(q));return answer;}});
+  f.setNow(100000);await f.api.loadManagerFamily();
+  answer=listAnswer([{...two,title:'Renamed Manager'}],{delta:true,removed:[one.executionId],version:'fixture.2'});
+  f.setNow(110001);await f.api.loadManagerFamily();
+  assert.equal(queries[1].get('since'),'fixture.1');
+  assert.deepEqual([...f.api.state.managerFamilyRows.claude].map(x=>x.executionId),[two.executionId]);
+  assert.equal(f.api.state.managerFamilyRows.claude[0].title,'Renamed Manager');
+});
+test('every Programs/full/delta/Manager-family read sends one stable page-local tab header',async()=>{
+  const f=fixture((url,opts,q)=>listAnswer(q.has('since')?[]:[host],{delta:q.has('since'),removed:[]}));
+  await f.api.list();await f.flush();
+  await f.api.list();await f.flush();
+  const headers=f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).map(([,method,opts])=>opts.headers?.['X-Pane-Tab']);
+  assert.ok(headers.length>=3,'a full list, delta and Manager-family read were made');
+  assert.ok(headers[0]);
+  assert.ok(headers.every(value=>value===headers[0]),'one id per page, not per request or per lane');
 });
 test('a failed first page clears the caption instead of leaving a stale "catching up"',async()=>{
   let fail=false;

@@ -585,7 +585,12 @@ for in the last minute. It builds each changed display row once and publishes an
 snapshot; list requests do not call the host, build rows or take the conversation lock.
 Initial fills read Managers before the week. A warm host restart keeps the last list visible
 while the follower refills and diffs it; only a new App process, host store or reversed host
-version changes the App's token instance. Everything live explicitly selects all ages.
+version changes the App's token instance.
+Each host view is read once through its byte-bounded pages, painting the first page immediately.
+Then the browser follows `since=version` every three seconds, merging changed `executionId`s and
+removing rows that left that view. A foreign/expired version or an oversized delta becomes a full
+answer; its cursor pages send no `since`, and the final page supplies the next version.
+An expired cursor restarts at the next ordinary poll, never immediately. Everything live selects all ages.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
 On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before. The conversation top row's ＋ and ↳, and the box opened from them, are outside it.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
@@ -619,6 +624,21 @@ own explicit path. Browser reads retain their twelve-second observation budget a
 half-second retry burst. A view's first fill waits at most ten seconds; a sleeping follower's
 first request waits at most two seconds for one follow, then receives the snapshot and its time.
 Aborting that HTTP request does not cancel native execution; no execution timeout policy is added.
+There is no separate Claude activity read, browser health poll, setting, dialog or work gate.
+Desktop Manager family follows `role=Manager&since=version` on its separate ten-second cycle;
+the `/m` Claude Manager strip follows every three seconds. Cards and trimmed counts stay on
+the separate ten-second sidebar cycle, with trimmed's existing minute/five-minute gate.
+The editor's target recovery, launch adoption, phone session finder and Standing agents read
+one `executionId` or `uuid`; a native-only UUID uses the existing exact binding route.
+Each host-list lane skips an in-flight read and waits three seconds after its answer or failure;
+there is no half-second retry burst. The browser keeps its 12 s per-read abort and its 8 MiB page limit.
+Last-good rows stay: **Claude host not answering since HH:MM:SS (a restart takes about 10 s) ·
+showing the list as of HH:MM:SS**, **re-reading the Claude list · showing the list as of HH:MM:SS**,
+or **list as of HH:MM:SS · the App's reader is behind**. A non-`ok` host state makes running
+claims unknown; an App transport failure never invents a host outage.
+Stored native history is a separate, deliberate scan: host deltas continue while it reads,
+and its late answer adds native rows without replacing current host facts.
+Every Claude list GET carries a stable page-local `X-Pane-Tab` for diagnostics only, never stored.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
@@ -997,11 +1017,10 @@ A thin outline marks the entry (session or
 subagent) whose conversation is on screen. Background list redraws wait through a desktop mouse
 press, in the scrolling list and sticky Manager family, so replacing the pressed node cannot swallow
 its click. Document-capture release/cancel settles the deferred redraw after the click; the existing
-touch/scroll guard and lost-release timeout remain unchanged. The host list refreshes ten seconds after its preceding
-scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
-marks refresh independently every three seconds through transcript-free `live=1` host-only summaries:
-only nonterminal host records travel, not hundreds of ended sessions. Newly discovered live work is
-added immediately; a disappeared live row becomes unknown until the host inventory confirms its end.
+touch/scroll guard and lost-release timeout remain unchanged. After its initial walk, the host list
+and Claude running/waiting facts follow the same transcript-free `since` answer every three seconds
+while visible, and after an observed launch/readiness transition. Changed rows replace the same
+execution, new work joins immediately, and `removed` drops sessions that left the view.
 OpenCode activity retains its two-second lane; neither uses the optional-detail queue. A visible caption
 says **Updating current activity…** until both sources have been checked, then **Current activity checked**.
 A slow scan finishing later cannot overwrite newer activity. Failed, missing or older-than-15-second
@@ -1100,18 +1119,19 @@ the program's **last activity** (any member's latest known moment: a Claude row'
 OpenCode row's update or idle time, else a member's start; a program busy or waiting now is active today), from
 today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
 itself is a step brighter, `#9ba3b1`) at the host's list window
-(`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
+(`health.list_window_days`, carried on every list/delta answer as `listWindowDays`); it stays at
 that readable floor beyond the window, so a month-old program still at work stays bright. A missing/invalid window,
 or no known time at all, leaves the name's original colour. The age label still counts from the first turn. The dim second line ends with the program's first/latest
 times in the session rows' parenthetical, `(first … ET · last … ET)`, wrapping the same way (desktop and
 phone; nothing while neither is known), and the root hover starts with them on two lines, keeping its
 old text below. These are recomputed
-once per inventory from listed members: Claude's own `turnFacts.firstAt`/`lastAt` (creation stamp
+once per inventory render from listed members: Claude's own `turnFacts.firstAt`/`lastAt`, read
+only for visible details through `/api/claude/turns`, not attached to host list rows (creation stamp
 estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt,idleAt)` as a turn-time
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
 and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
 as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
-not reset age (it brightens the name). The pane reads health once per fresh host inventory, never per
+not reset age (it brightens the name). The App follower supplies health, never a browser read per
 program or continuation; an older/unavailable health reply disables fading without blocking rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
@@ -1804,10 +1824,11 @@ summary-accounting units across ≤32 resident indexes; 50,000 opaque handles;
 native inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
-readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor.
+readers (a second tab or another deliberate native scan) never reset each other's cursor.
 The host inventory has no record cap: the App's one follower fills summary selections once,
 then follows changes. Full App lists page its built snapshot at 200 rows or 4 MiB; deltas
-read only the change-log tail. Held list refs remain usable while their rows or cursors are held,
+read only the change-log tail. Deltas are not paged; over 500 rows or 4 MiB they become full answers.
+Held list refs remain usable while their rows or cursors are held,
 outside the ordinary 50,000-handle LRU. Complete host conversation rows read the addressed page
 plus its activity window and metadata, looking up each missing activity anchor at most once per read. A host
 conversation's **replay fallback** drains forward from event zero without an event, row-count or
@@ -2036,7 +2057,7 @@ rediscovered and validated; frozen work is cancelled and drafts/old receipts are
 A Refine (main box, session-start box or structure pass) whose Claude read meets an expired handle or a
 replaced generation starts this same recovery at once and says so (*the Manager's handle expired after a
 server restart · reconnecting… · Refine again in a moment*), text retained; it never re-runs itself. The
-rediscovery reads the light Manager list (`details=0&native=0&role=Manager`), never the whole inventory.
+rediscovery reads that one Manager (`executionId=`), never a Manager or whole-inventory walk.
 A selection during initialization is polled until writable. An ended or **sleeping** Manager
 stays selectable as a Send target with a named live successor offered explicitly; it can
 separately supply archived Refine context. No automatic recovery picks another execution,
