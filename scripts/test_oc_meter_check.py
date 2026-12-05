@@ -16,7 +16,8 @@ def ledger(tmp_path):
     path = tmp_path / "usage.sqlite"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE calls (id INTEGER PRIMARY KEY, provider TEXT, model TEXT, billing_account TEXT, "
-               "timestamp REAL, api_proxy_usd REAL, usage_known INTEGER)")
+               "timestamp REAL, api_proxy_usd REAL, usage_known INTEGER, finish TEXT, error_code TEXT, "
+               "duration_ms REAL)")
     yield db, path
     db.close()
 
@@ -27,9 +28,13 @@ def account(provider="ledger", label="go", *, limits=None, providers=None, enabl
     return subs.Account(provider, label, f"{provider}:{label}", enabled, None, credentials, settings, "file")
 
 
-def call(db, *, provider="opencode-go", model="new", billed="go", at=10, usd=.25, known=1, count=1):
-    db.executemany("INSERT INTO calls (provider,model,billing_account,timestamp,api_proxy_usd,usage_known) "
-                   "VALUES (?,?,?,?,?,?)", [(provider, model, billed, at, usd, known)] * count)
+def call(db, *, provider="opencode-go", model="new", billed="go", at=10, usd=.25, known=1, count=1, open=False):
+    # Closed by default: a finished step has its usage, a failed one none for good. open=True is a step still
+    # running at its source: no finish, error or completion yet, so no usage until the next build reads it.
+    closed = ("tool-calls", None, 1000.0) if known == 1 else ("error", "provider error", 1000.0)
+    db.executemany("INSERT INTO calls (provider,model,billing_account,timestamp,api_proxy_usd,usage_known,"
+                   "finish,error_code,duration_ms) VALUES (?,?,?,?,?,?,?,?,?)",
+                   [(provider, model, billed, at, usd, known, *((None, None, None) if open else closed))] * count)
     db.commit()
 
 
@@ -74,6 +79,67 @@ def test_unpriced_known_usage_and_unknown_usage_are_not_confused(ledger):
     assert result["covered_calls"] == 0
     assert "not proof" in kinds(result)["unknown_usage"]["reason"]
     assert set(kinds(report(db))) == {"missing_price", "unknown_usage", "missing_allowance"}
+
+
+def test_a_step_still_open_at_its_source_is_no_finding_until_it_closes(ledger):
+    db, _ = ledger
+    metered = [account(limits={"new": 60})]
+    call(db, usd=None, known=0, open=True)   # streaming, or running its tools: usage arrives when the step closes
+    call(db)
+    result = report(db, metered)
+    assert result["gaps"] == [] and result["calls"] == 2 and result["covered_calls"] == 2
+    call(db, usd=None, known=0)              # a failed step: unknown for good
+    assert kinds(report(db, metered))["unknown_usage"]["calls"] == 1
+    db.execute("UPDATE calls SET usage_known=1, api_proxy_usd=.25, finish='tool-calls', error_code=NULL, "
+               "duration_ms=1000 WHERE finish IS NULL")
+    db.commit()
+    assert kinds(report(db, metered))["unknown_usage"]["calls"] == 1   # the failed one; the open one never was
+
+
+def test_a_step_left_open_longer_than_any_step_runs_is_counted_again(ledger):
+    db, _ = ledger
+    call(db, usd=None, known=0, open=True)   # its process died mid-step: no later build will settle it
+    metered = [account(limits={"new": 60})]
+    edge = 10 + check.OPEN_STEP_S
+    assert "unknown_usage" not in kinds(report(db, metered, until=edge - 1))
+    assert kinds(report(db, metered, until=edge))["unknown_usage"]["calls"] == 1
+
+
+def test_calls_in_flight_at_a_build_never_raise_a_notice_on_a_ledger_pool(ledger, tmp_path):
+    db, path = ledger
+    state, sent = tmp_path / "state.json", []
+
+    async def deliver(p, s):
+        sent.append(s["pending"])
+        await accept(p, s)
+
+    pool = [account(label="commandcode", providers=["commandcode"],
+                    limits={"deepseek/deepseek-v4.1-flash": 100})]
+    for at in (41, 271, 401):   # one long call in flight at each build, settled before the next
+        call(db, provider="commandcode", model="deepseek/deepseek-v4.1-flash", billed=None,
+             at=at, usd=None, known=0, open=True)
+        check.notify(report(db, pool, since=0, until=at + 60), path, path=state, deliver=deliver)
+        db.execute("UPDATE calls SET usage_known=1, api_proxy_usd=.03, finish='tool-calls', duration_ms=87000 "
+                   "WHERE usage_known=0")
+        db.commit()
+    assert sent == [] and check.read_state(state)["pending"] is None
+
+
+def test_growth_counts_closed_calls_only(ledger, tmp_path):
+    db, path = ledger
+    state, sent = tmp_path / "state.json", []
+
+    async def deliver(p, s):
+        sent.append(s["pending"])
+        await accept(p, s)
+
+    metered = [account(limits={"new": 60})]
+    call(db, at=1, usd=None, known=0)
+    check.notify(report(db, metered, until=100), path, path=state, deliver=deliver)
+    assert len(sent) == 1
+    call(db, at=101, usd=None, known=0, open=True, count=200)
+    check.notify(report(db, metered, since=100, until=102), path, path=state, deliver=deliver)
+    assert len(sent) == 1 and check.read_state(state)["pending"] is None
 
 
 def test_any_real_reader_covering_the_account_needs_no_list_price(ledger):

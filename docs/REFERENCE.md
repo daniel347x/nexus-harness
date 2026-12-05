@@ -359,6 +359,7 @@ until the normal idle-only restart, then need post-activation certification.
 
 Forms, HOME, explicit per-job carry, receipts/recovery, observation output and
 measuring-only sizes: [conductor-bookkeeping.md](conductor-bookkeeping.md).
+Completed passes freeze only their final receipt when its block equals `journal.summary()`; stale receipts are logged and left writable, changed repeats unfreeze/edit/refreeze, and return pages and their human children stay writable.
 The commands carry decisions, never make them; no running program adopts them
 merely because the scripts or Toolkit wording changed.
 
@@ -1396,8 +1397,8 @@ answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-r
 minute) watches the keeper from outside it. When the keeper has not been seen passing for five minutes (the heartbeat's
 own rule), counted from its newest pass or a deliberate start of its unit, the check tells the primary Manager at once,
 once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
-standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart. It tells once
-more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
+standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart (a hung keeper
+or a held store: `oc.sh engine restart`, which captures it first, below). It tells once more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
 of its own (`table`), told once, and once more when a restart reads a table again. So is a keeper whose heartbeat has
 said at every look for fifteen minutes that its passes cannot reach Workflowy (`workflowy`, counted from the first look
 that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
@@ -1427,6 +1428,21 @@ until fifteen quiet minutes have passed (`CALM_AFTER`). The other three are watc
 `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
 answered for five minutes is down, told once. Answering is not health: their own status commands are the daily pass's to
 read. `oc.sh engine status` lists every job not ok.
+
+**Capture before a restart** (`oc.sh engine capture`, `oc.sh engine restart`, `scripts/engine/capture.py`; Dan's
+authorization [ap:16HJLP], after a restart lost what a hung keeper was stuck on, [ap:NQ8WW9]). `oc.sh engine run` arms
+the keeper before its first pass (its first journal line says so, or why not): on SIGUSR2, `faulthandler` writes every
+thread's stack from C into its spool, `captures/keeper-‹pid›.spool` beside the store, then a Python handler appends, once
+the main thread runs Python, every thread by name, every loop's pending asyncio tasks with their await chains, and the
+keeper's pass, step and that pass's Workflowy deadline. `oc.sh engine capture` takes one: the heartbeat's pid and
+systemd's MainPID, each verified from `/proc` (alive, running `oc_engine.py run`), signalled through a pidfd and only
+when armed (a keeper started before the capture landed is never signalled: SIGUSR2 would end it). What the signal added
+within 10 s goes to `captures/‹UTC stamp›-pid‹pid›/` (`faulthandler.txt`, `python.txt` and `capture.json`, the record);
+the command prints that folder or precisely why it failed, never a stack (exit 0 captured or partial, 1 failed).
+`oc.sh engine restart` is the remedy the `hung` and `unreadable` alarms name: the capture first, then `sudo -n systemctl
+restart oc-engine`, its outcome added to the capture's record. A failed capture is said first and never holds the
+restart (exit 0 captured and restarted, 3 restarted with the capture failed, 2 not restarted). Nothing prunes the
+captures but the empty spools of keepers gone.
 
 **The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
 persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
