@@ -157,9 +157,16 @@ def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
     assert assigned[0]["record_kind"] == kind and assigned[0]["ap_id"] == "auto"
 
 
-def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path):
+def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path, monkeypatch):
     from test_oc_handoff import HandoffRuntime, execute, request_for
     runtime = HandoffRuntime(tmp_path)
+    read_note = runtime.read_note
+
+    async def framed_read(handle):
+        name, note = await read_note(handle)
+        return name, "\n" + note
+
+    monkeypatch.setattr(runtime, "read_note", framed_read)
     del runtime.notes["[ap:ARTIFACTS]"]
     del runtime.parents["[ap:ARTIFACTS]"]
     request = request_for(runtime)
@@ -168,7 +175,7 @@ def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path)
     request["development_artifacts"] = [{"root": "/tmp/opencode/record-kind-fixture",
                                          "needs": "The next worker.", "release": "At integration."}]
     result = execute(runtime, request)
-    assert result["outcome"] == "completed"
+    assert result["outcome"] == "completed", result
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
     kinds = {p["name"]: p["record_kind"] for p in captures}
     assert any(name.startswith("Working note") and kind == "note" for name, kind in kinds.items())
