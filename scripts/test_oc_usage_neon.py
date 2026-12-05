@@ -135,7 +135,9 @@ def test_an_unfinished_tail_is_pending_not_unknown(source):
 @pytest.mark.parametrize("mutation", [
     {"input_tokens": None}, {"cache_read_tokens": -1}, {"output_tokens": True},
     {"model": "some-other-model"}, {"source": None}, {"created_at": "not a clock"},
-    {"step_index": None}, {"status": "ERROR"}, {"type": "NEW_MODEL_RESPONSE"}, {"partial": True},
+    {"step_index": None}, {"status": "CANCELLED"}, {"status": "INVALID"}, {"status": None},
+    {"status": "ERROR", "model": "some-other-model"}, {"status": "ERROR", "output_tokens": None},
+    {"type": "NEW_MODEL_RESPONSE"}, {"partial": True},
 ])
 def test_malformed_completed_invocations_are_unknown_not_zero(source, mutation):
     _, transcript, _ = source
@@ -365,3 +367,84 @@ def test_default_now_captures_clock_after_read_history(source, monkeypatch):
     assert reading["ok"] and reading["observed_at"] == NOW + 2.0
     assert reading["provider_data"]["totals"]["5h"]["calls"] == 2
     assert reading["provider_data"]["pending_future_calls"] == 0
+
+
+def test_errored_planner_call_and_tokenless_error_message_count_as_debit(source):
+    _, transcript, cache = source
+    errored = {
+        "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "ERROR", "step_index": 76,
+        "model": "gemini-4-neon-xhigh", "created_at": NOW - 600,
+        "input_tokens": 3198, "cache_read_tokens": 163359, "output_tokens": 18684,
+        "error": "PRIVATE ERROR PROSE MUST NOT BE CACHED",
+    }
+    err_msg = {
+        "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE", "step_index": 77,
+        "created_at": NOW - 595, "error": "PRIVATE SYSTEM ERROR MUST NOT BE CACHED",
+    }
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(errored) + "\n")
+        stream.write(json.dumps(err_msg) + "\n")
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"] and not reading["stale"]
+    expected_err_usd = (3198 * 3.0 + 163359 * 0.15 + 18684 * 15.0) / 1_000_000
+    assert reading["provider_data"]["errored_calls"] == 1
+    assert reading["provider_data"]["totals"]["5h"]["calls"] == 2
+    assert reading["provider_data"]["totals"]["weekly"]["calls"] == 2
+    assert reading["provider_data"]["totals"]["5h"]["api_value_usd"] == pytest.approx(4.8 + expected_err_usd)
+    assert reading["provider_data"]["totals"]["5h"]["tokens"] == [1_003_198, 2_163_359, 118_684]
+    cached_read = read(source)
+    assert cached_read["ok"] and cached_read["provider_data"]["cache_hits"] == 1
+    assert cached_read["provider_data"]["errored_calls"] == 1
+    cache_text = (cache / "neon-native-scalars.json").read_text()
+    assert "PRIVATE ERROR PROSE" not in cache_text and "PRIVATE SYSTEM ERROR" not in cache_text
+
+
+@pytest.mark.parametrize("token_field", [
+    {"input_tokens": 10}, {"cache_read_tokens": 100}, {"output_tokens": 1}, {"input_tokens": 0},
+])
+def test_token_bearing_error_message_stays_unknown(source, token_field):
+    _, transcript, _ = source
+    err_msg = {
+        "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE", "step_index": 77,
+        "created_at": NOW - 10, **token_field,
+    }
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(err_msg) + "\n")
+    reading = read(source)
+    assert not reading["ok"] and reading["status"] == "unavailable"
+    assert reading["windows"] == [] and "token-bearing error message" in reading["error"]
+
+
+def test_error_message_with_non_system_source_and_errored_checkpoint_stay_unknown(source):
+    _, transcript, _ = source
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "ERROR_MESSAGE", "source": "MODEL", "status": "DONE",
+                                 "step_index": 77, "created_at": NOW - 10}) + "\n")
+    reading = read(source)
+    assert not reading["ok"] and reading["status"] == "unavailable" and reading["windows"] == []
+    checkpoint_err = row(step=9) | {"type": "CHECKPOINT", "source": "SYSTEM", "status": "ERROR", "model": None}
+    with pytest.raises(neon.api.ProviderError, match="unknown completion or model"):
+        neon._call(checkpoint_err, NATIVE, include_checkpoints=True)
+
+
+def test_errored_planner_host_corroboration_and_status_conflict(source):
+    db, transcript, _ = source
+    errored = row(step=76, at=NOW - 600, fresh=3198, cached=163359, output=18684) | {"status": "ERROR"}
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(errored) + "\n")
+    put(db, "native", "1:100:200:err", {
+        "native_session_id": NATIVE,
+        "normalized": {k: errored[k] for k in ("type", "source", "step_index", "model")},
+        **{k: errored[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
+    })
+    reading = read(source)
+    assert reading["ok"] and reading["provider_data"]["errored_calls"] == 1
+    assert reading["provider_data"]["host_invocations"] == reading["provider_data"]["native_invocations"] == 2
+    # Status mismatch between host record (DONE) and transcript (ERROR) for the same step stays unknown.
+    put(db, "native", "1:100:200:err", {
+        "native_session_id": NATIVE,
+        "normalized": {k: errored[k] for k in ("type", "source", "step_index", "model")},
+        **{k: errored[k] for k in ("created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
+        "status": "DONE",
+    })
+    assert not read(source)["ok"]

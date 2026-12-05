@@ -98,7 +98,12 @@ the same subscription rather than drawing a second account.
 
 Neon uses `usage_db_neon.py` in the ordinary build. Each build backfills every
 recoverable completed planner call before its exclusive `until`, including calls
-older than the requested lookback. Stable call IDs are native conversation plus
+older than the requested lookback. Errored `PLANNER_RESPONSE` / `MODEL` calls on
+known Neon models with valid token counts are retained and priced as completed
+debits, marked `finish='error'` and `error_code='native_error'` (with no native
+error text copied), and counted in `errored_calls` on the build receipt;
+tokenless `ERROR_MESSAGE` / `SYSTEM` rows are ignored, while token-bearing ones
+and any other unknown status, model or row type stay unknown. Stable call IDs are native conversation plus
 step; `session_id` is the separate `agy-` host execution. Completed checkpoint
 token records are retained separately with `finish='checkpoint'`, unknown model
 and effort, and unknown price, never a zero-dollar charge. The build receipt
@@ -131,7 +136,12 @@ are reconstructed from retained completed calls and reset times are assumed, not
 reported by Google. Existing posture pacing and worst-window weighting are unchanged.
 Account identity is unknown: outside-host use can make the estimate read low;
 manual switches pool both accounts and can make it read high. Native compaction
-records are not counted as planner calls; their debit is not calibrated. Missing
+records are not counted as planner calls; their debit is not calibrated. Errored
+`PLANNER_RESPONSE` / `MODEL` invocations on known Neon models with valid token
+counts count as completed debits (erring high rather than toward free room), and
+tokenless `ERROR_MESSAGE` / `SYSTEM` records are admitted; token-bearing
+`ERROR_MESSAGE` rows and every other unknown status, model or row type stay
+unknown. Missing
 history, unreadable files, malformed complete records or conflicting counts yield
 unknown, never cold or an old number relabelled fresh. An unfinished trailing line,
 or a call stamped within 300 seconds after the reading's clock (such as one

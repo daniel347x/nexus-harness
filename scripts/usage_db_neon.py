@@ -32,7 +32,7 @@ def _session(host, record):
 #   id=usage-db-neon@ingest_neon,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Backfill recoverable Neon planner calls and separately marked checkpoint token records before the build cutoff, deduplicated by native conversation and step; checkpoint model effort and price stay unknown, planners alone feed quota calibration, and shared ownership plus partial-source diagnostics import no native content.,
+#   comment=Backfill recoverable Neon planner calls (DONE and ERROR on known models, with errored rows marked finish='error' and error_code='native_error') and separately marked checkpoint token records before the build cutoff, deduplicated by native conversation and step; checkpoint model effort and price stay unknown, planners alone feed quota calibration, and shared ownership plus partial-source diagnostics import no native content.,
 # ]
 def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=None):
     """The caller owns the ledger transaction; first and later builds reconcile all retained Neon history."""
@@ -63,6 +63,7 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
         session = sessions.setdefault(host, _session(host, record))
         fresh, cached, output = call["tokens"]
         checkpoint = call.get("kind") == "checkpoint"
+        errored = not checkpoint and call.get("status") == "ERROR"
         # An implicit cache has no separately reported cache-creation class.
         # Native output already includes thinking, so reasoning remains unknown.
         changed += upsert_call(db, {
@@ -73,7 +74,8 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
             "input_uncached": fresh, "cache_read": cached, "cache_write": 0, "output": output,
             "reasoning": None, "context_tokens": fresh + cached, "usage_known": 1,
             "source": "antigravity", "response_id": f"{call['native']}:{call['step']}",
-            "finish": "checkpoint" if checkpoint else None,
+            "finish": "checkpoint" if checkpoint else ("error" if errored else None),
+            "error_code": "native_error" if errored else None,
             "billing_account": None, "billing_evidence": "Native account identity was not recorded",
         })
         upsert_session(db, {"id": session["id"], "backend": "antigravity", "provider": "antigravity",
@@ -82,6 +84,7 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
     return {
         "status": "partial" if errors or ambiguous else "ok", "calls": len(selected),
         "planner_calls": sum(call.get("kind") != "checkpoint" for call in selected),
+        "errored_calls": sum(call.get("kind") != "checkpoint" and call.get("status") == "ERROR" for call in selected),
         "checkpoint_records": sum(call.get("kind") == "checkpoint" for call in selected),
         "changed_calls": changed, "sessions": len(sessions), "backfill": "all retained calls before until",
         "requested_since": since, "until": until, "source_errors": errors,
