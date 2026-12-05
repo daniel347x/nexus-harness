@@ -352,6 +352,20 @@ def message_rows(session_id, source):
         if kind != "user":
             text = "OpenCode · " + kind + "\n" + text
         row = event(m, "m", kind, text, originKind=None if kind == "user" else kind)
+        if kind == "skill":
+            skill_name = next((m.get(k) for k in ("name", "skill") if isinstance(m.get(k), str) and m.get(k)), "")
+            row["wake"] = {"kind": "skill", "name": skill_name}
+        elif kind in ("synthetic", "system"):
+            meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+            source = meta.get("source")
+            if source == "subagent":
+                desc = m.get("description") if isinstance(m.get("description"), str) else meta.get("description")
+                row["wake"] = {"kind": "subagent", "description": desc if isinstance(desc, str) else ""}
+            elif source == "shell":
+                cmd = m.get("description") if isinstance(m.get("description"), str) else meta.get("command")
+                row["wake"] = {"kind": "shell", "command": cmd if isinstance(cmd, str) else ""}
+            else:
+                row["wake"] = {"kind": "notice"}
         return [item_keys.stamp_row(row, item_keys.opencode_session(session_id), mid)]
     if kind == "shell":
         lines = ["OpenCode · shell"]
@@ -367,7 +381,9 @@ def message_rows(session_id, source):
             extras["output facts"] = {k: v for k, v in output.items() if k != "output"}
         if extras:
             lines.append(detail(extras))
-        return [event(m, "m", "shell", "\n".join(lines), originKind="shell", partial=m.get("status") == "running")]
+        row = event(m, "m", "shell", "\n".join(lines), originKind="shell", partial=m.get("status") == "running")
+        row["wake"] = {"kind": "shell", "command": m.get("command") if isinstance(m.get("command"), str) else ""}
+        return [row]
     label = "unknown message · " + str(kind or "unknown")
     text = "OpenCode · " + label + "\n" + detail({k: v for k, v in m.items() if k not in ("id", "time", "type")})
     return [event(m, "m", string_value(kind) or "unknown", text, originKind=string_value(kind) or "unknown",

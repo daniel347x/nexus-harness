@@ -479,9 +479,11 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
             raise
+        from .errors import TRANSITION_IN_PROGRESS, error_code
+        is_transition = error_code(error) == TRANSITION_IN_PROGRESS
         problem = RestartRefused(str(error), classification=(
-            'transition_lock' if 'transition in progress' in str(error) else 'permanent'),
-            safe_pre_stop_retry='transition in progress' in str(error))
+            'transition_lock' if is_transition else 'permanent'),
+            safe_pre_stop_retry=is_transition)
         problem.operation_id = operation_id
         raise problem from error
 

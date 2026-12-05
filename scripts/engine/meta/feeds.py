@@ -145,11 +145,15 @@ def read_backfill(port, token: str | None, floor: float | None = None, *,
 
 
 def read_journal(port, cursor: str | None) -> FeedRead:
-    """Whole journal lines after the cursor. An empty cursor (a cold start) starts at the journal's end."""
+    """Whole journal lines, including birth facts unchanged; cold starts begin at the end.
+
+    Non-object lines cannot be read as writes and are ignored. A malformed birth
+    never removes the enclosing write: its existing inference still runs.
+    """
     if not cursor:
         return FeedRead([], port.end())
     lines, after = port.read(cursor)
-    return FeedRead([entry for _, entry in lines], after)
+    return FeedRead([entry for _, entry in lines if isinstance(entry, dict)], after)
 
 
 def _after(message: dict, after: float | None) -> bool:
@@ -382,7 +386,7 @@ class MemoryJournal:
         return f"memory:{len(self.lines)}"
 
     def read(self, cursor: str):
-        start = int(str(cursor).rpartition(":")[2] or 0)
+        start = int(str(cursor or "").rpartition(":")[2] or 0)
         return [(f"memory:{i}", e) for i, e in enumerate(self.lines[start:], start)], f"memory:{len(self.lines)}"
 
 
@@ -516,10 +520,11 @@ class HostClaude:
 
     def session(self, sid: str) -> dict | None:
         from claude_headless.client import ask_session
+        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
         try:
             answer = ask_session(self._host(), sid, fields="card")
         except Exception as error:  # noqa: BLE001
-            if "unknown" in str(error).lower():
+            if error_code(error) == EXECUTION_NOT_FOUND:
                 return None
             raise
         return answer.get("row") if isinstance(answer, dict) and "row" in answer else answer

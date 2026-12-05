@@ -9,6 +9,7 @@ from the top of Host.serve, so a client's successful connect still means reconst
 """
 import asyncio
 import json
+import math
 import os
 import sqlite3
 
@@ -205,8 +206,11 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 
 
 def build(host, record, alive):
-    """Rebuild the one NativeSession on channels.attach: what the record holds stays, every in-memory field
-    starts as the constructor sets it. Nothing here touches the native process. A reused PID names someone
+    """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
+    starts as the constructor sets it. For a live process (same boot, proved by witness), a valid saved monotonic
+    ``settled_since`` (finite, ``0 <= saved <= host.monotonic()``) is restored before ``session.update(**values)``
+    so warm restarts preserve an idle countdown while blockers and gap work frames still reset it. Nothing here
+    touches the native process. A reused PID names someone
     else's process, so a dead generation is attached with none. A live generation's inputs its dead writer never
     journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`). A dead one's pending
     inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way.
@@ -225,6 +229,10 @@ def build(host, record, alive):
     try:
         with store.batch():
             session = NativeSession(host, record, process, None)
+            if alive:
+                saved = record.get('settled_since')
+                if type(saved) in (int, float) and math.isfinite(saved) and 0 <= saved <= host.monotonic():
+                    session.settled_since = saved
             session.workflowy_invocations.restore(*invocation_facts(store, sid, generation))
             session.workflowy_bearer = workflowy_bearer(record)
             session.adopted_turn = alive and record.get('primary_turn_open') is not False

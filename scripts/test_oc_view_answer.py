@@ -1,11 +1,16 @@
-"""Fake-only checks of the boom's answering adapter (oc_view_answer); no native, model or Workflowy calls.
+"""Fake-only checks of the boom's file-backed answering adapter (oc_view_answer); no native, model or Workflowy calls.
 
-Run through WSL pytest from the worktree, selecting this file. A fake Workflowy, a fake seat (start, wait, resume,
-its conversation) and a fake clock stand in for everything live; temporary files are the runner's tmp_path.
+Run through scripts/run_tests.sh, selecting this file. A fake Workflowy, a fake seat (its claimed start, typed turn
+ends, nudge resume, conversation and account) and the owner's own receipt behaviour stand in for everything live;
+temporary files are the runner's tmp_path. The shared table is oc_view_research.seat_lifecycle's; this file is the
+answerer's face of it: a nonblank answer.md is the answer, unchecked.md marks it partial and is shown verbatim, chat
+(its words, its size, its markers) and provider wording decide nothing, one same-seat nudge and one fallback, and
+seats claimed before a start are adopted after a restart.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sys
 from pathlib import Path
@@ -16,8 +21,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_backend  # noqa: E402
 import oc_view_answer as answering  # noqa: E402
+import oc_view_research as research  # noqa: E402
 import oc_view_summary as summary  # noqa: E402
 from oc_view_cache import tool_numbers  # noqa: E402
+from seat_turn import TurnEnd  # noqa: E402
 
 QUESTION = "Why did unit 3 change its approach, and what does the code do now?"
 PROMPT = ("# Program [ap:PROG] · Gapless handoff\n\n## Bundle map\nChronological source evidence.\n\n"
@@ -36,25 +43,6 @@ LONG = "x" * 700
 def quiet_environment(monkeypatch):
     for name in (answering.ANSWER_AGENT_ENV, "OC_VIEW_NO_CHINESE"):
         monkeypatch.delenv(name, raising=False)
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    class Clock:
-        def __init__(self):
-            self.now, self.sleeps = 0.0, []
-
-        def time(self):
-            return self.now
-
-        async def sleep(self, seconds):
-            self.sleeps.append(seconds)
-            self.now += seconds
-
-    fake = Clock()
-    monkeypatch.setattr(answering, "_clock", fake.time)
-    monkeypatch.setattr(answering, "_sleep", fake.sleep)
-    return fake
 
 
 def run_record(tmp_path, **changes):
@@ -84,6 +72,23 @@ def notification(mid, at, text="A background task finished."):
     return {"id": mid, "type": "synthetic", "time": {"created": at}, "text": text}
 
 
+def long_turn():
+    bash = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+    return [reply("msg_A", "Reading the unit's FINAL first. " + "a" * 300, at=1_010_000, tokens=(10, 1000, 200, 30),
+                  tools=[("Bash", {"command": f"{bash} ask \"[ap:PROG]\" --max 540 --when-idle 300 --check-answer <<'EOF'\nWhy?\nEOF"})]),
+            reply("msg_B", "The Conductor answered; checking the code. " + "b" * 300, at=1_020_000,
+                  tokens=(5, 1200, 100, 40), tools=[("Bash", {"command": f"{bash} ask --wait-on msg_123"}),
+                                                    ("mcp__workflowy__beacon", {"verb": "snippet"})]),
+            notification("n-1", 1_030_000),
+            reply("msg_C", "Unit 3 changed its approach because the proxy dropped frames. " + "c" * 300,
+                  at=1_040_000, tokens=(2, 1300, 50, 50))]
+
+
+def transcript():
+    """The seat's conversation: the boom's first input at 1_000_000, then the long turn (40.5 s, 3 calls, 3 tools)."""
+    return [user("u-first", "Your socket is [ap:CAPT0]: its note is your prompt.", 1_000_000), *long_turn()]
+
+
 class FakeWF:
     def __init__(self, unreadable=()):
         self.calls, self.unreadable, self.captured = [], set(unreadable), []
@@ -96,68 +101,143 @@ class FakeWF:
                 raise RuntimeError("the daemon does not answer")
             return f"[name: not editable] {params['node_handle']} {CLAUSE_TEXT[params['node_handle']]}"
         if (family, verb) == ("anchor", "point.capture"):
-            handle = ["[ap:ANSWER1]", "[ap:INCHAT1]"][len(self.captured)]
+            handle = f"[ap:CAPT{len(self.captured)}]"
             self.captured.append((params, handle))
             return json.dumps({"success": True, "detail": {"ap_id": handle}})
         raise AssertionError(f"unexpected Workflowy call {family}.{verb}")
 
 
-class FakeSeat:
-    """start_quick, wait_any and cmd_resume, the seat's conversation and its account, all in memory."""
+class Plan:
+    """One answering rung as the fakes need it: its scripted turn ends, its files, start error and nudge.
 
-    def __init__(self, monkeypatch, turn=(), *, completion=(), starts=(), waits=(), resume_code=0, sid=SID):
-        self.sid, self.turn, self.completion = sid, list(turn), list(completion)
-        self.outcomes, self.codes, self.resume_code = list(starts), list(waits), resume_code
-        self.starts, self.waited, self.resumes, self.conversation = [], [], [], []
-        self.on_announce = None
+    `script` is one (native wait exit or "gone", typed phase) pair per wait, in order. `answer`/`unchecked` are the
+    files written when the seat starts (None leaves a file absent, "" writes an empty file). `nudge` is the
+    (answer, unchecked) the nudge's turn writes; `nudge_code` is what the resume returns."""
+
+    def __init__(self, script=((0, "done"),), *, answer=None, unchecked=None, start_error=None, error=None,
+                 reasons=(), nudge=None, nudge_code=0, sid=None):
+        self.script, self.answer, self.unchecked = [tuple(step) for step in script], answer, unchecked
+        self.start_error, self.error, self.reasons = start_error, dict(error or {}) or None, tuple(reasons)
+        self.nudge, self.nudge_code, self.sid = nudge, nudge_code, sid
+
+
+class FakeAnswerSeat:
+    """start_quick, wait_any, turn_end, cmd_resume, socket adoption, the conversation and the host account, in memory.
+
+    The start records the claim the receipt held just before it began, calls `allocated(session=…, socket=…,
+    agent=…)` as the native starter does, then writes the seat's files: identity is on the receipt before the
+    deliverable exists, as in production. A typed end is a real seat_turn.TurnEnd; no script left fails loudly."""
+
+    def __init__(self, monkeypatch, run, plans, *, conversation=()):
+        self.run, self.plans, self.conversation = run, list(plans), list(conversation)
+        self.starts, self.waited, self.resumes, self.adopts = [], [], [], []
+        self.at_start, self.persisted_session, self.plan_of, self.last = [], [], {}, {}
+        self.allocated_kwargs = []
+        self.adopt = None
         monkeypatch.setattr(answering.seat, "start_quick", self.start_quick)
         monkeypatch.setattr(answering.seat, "wait_any", self.wait_any)
         monkeypatch.setattr(answering.seat, "cmd_resume", self.cmd_resume)
         monkeypatch.setattr(answering, "read_conversation", lambda sid: [dict(m) for m in self.conversation])
+        monkeypatch.setattr(research, "turn_end", self.turn_end)
+        monkeypatch.setattr(research, "_session_on_socket", self.session_on_socket)
         host = SimpleNamespace(call=lambda *a, **kw: {
             "account": {"label": "personal"}, "context_windows": {"claude-opus-5-5": 1_000_000}})
         monkeypatch.setattr(oc_backend, "connect", lambda **kw: host)
 
     def start_quick(self, **kwargs):
-        self.starts.append(kwargs)
-        outcome = self.outcomes.pop(0) if self.outcomes else None
-        if isinstance(outcome, BaseException):
-            print(f"refused: {outcome}", flush=True)
-            raise outcome
-        print(f"⚡ QUICK WORKER {self.sid} · {kwargs['agent']} (anthropic/claude-opus-5-5#xhigh · Claude Code on Max) · "
-              f"socket {kwargs['socket']}", flush=True)
-        if self.on_announce:
-            self.on_announce()
-        first = (f"You are a QUICK WORKER (session {self.sid}). Your socket is {kwargs['socket']}: its note is your "
-                 "prompt. Read it in full and follow it, as your instructions say.\n\n" + kwargs["attachment"])
-        self.conversation = [user("u-first", first, 1_000_000), *self.turn]
-        print("   first message u-first · acknowledged by Claude", flush=True)
-        return self.sid
+        row = self.run["seats"]["answerer"][-1]
+        index = row["rung"]                     # the plan is the rung's, in rung order
+        plan = self.plans[index] if index < len(self.plans) else Plan()
+        self.at_start.append({"session": row.get("session"), "startedAt": row.get("startedAt"),
+                              "deliverable": row.get("deliverable")})
+        self.starts.append({key: value for key, value in kwargs.items() if key != "allocated"})
+        if plan.start_error is not None:
+            raise plan.start_error
+        sid = plan.sid or (SID if index == 0 else f"cc-{index + 1}0000000-1111-2222-3333-444444444444")
+        self.plan_of[sid] = index
+        if kwargs.get("allocated"):
+            kwargs["allocated"](session=sid, socket=kwargs["socket"], agent=kwargs["agent"])
+            self.allocated_kwargs.append({"session": sid, "socket": kwargs["socket"], "agent": kwargs["agent"]})
+        self.persisted_session.append(self.run["seats"]["answerer"][-1].get("session"))
+        self.write(index, plan.answer, plan.unchecked)
+        print(f"⚡ QUICK WORKER {sid} · {kwargs['agent']}", flush=True)
+        return sid
 
-    def wait_any(self, sid, max_s, *, terminal=None):
-        self.waited.append((sid, max_s))
-        print("native wait diagnostic", flush=True)
-        return self.codes.pop(0) if self.codes else 0
+    def write(self, index, answer, unchecked):
+        row = self.run["seats"]["answerer"][index]
+        if answer is not None:
+            Path(row["deliverable"]).write_text(answer, encoding="utf-8")
+        if unchecked is not None:
+            Path(row["unchecked"]).write_text(unchecked, encoding="utf-8")
+
+    def wait_any(self, sid, seconds):
+        self.waited.append((sid, seconds))
+        index = self.plan_of.setdefault(sid, 0)      # an adopted seat is its row's plan
+        script = self.plans[index].script if index < len(self.plans) else []
+        if not script:  # pytest.fail is a BaseException: it escapes the lifecycle's catch and fails at once
+            pytest.fail(f"the fake seat {sid} has no scripted turn left")
+        code, phase = script.pop(0)
+        plan = self.plans[index]
+        self.last[sid] = phase if isinstance(phase, TurnEnd) else TurnEnd(phase=phase, error=plan.error,
+                                                                           reasons=plan.reasons)
+        if code == "gone":
+            raise SystemExit("the session no longer exists")
+        return code
+
+    def turn_end(self, sid):
+        if sid not in self.last:
+            pytest.fail(f"the fake seat {sid} was never waited on")
+        return self.last[sid]
 
     def cmd_resume(self, args):
-        self.resumes.append(args)
-        print(f"📨 FOLLOW-UP sent to {args.sid} · socket {args.socket}", flush=True)
-        self.conversation += [user("u-follow", f"FOLLOW-UP from your conductor (session {args.sid}). Then read your "
-                                               f"current socket {args.socket} and follow it.", 9_000_000),
-                              *self.completion]
-        return self.resume_code
+        self.resumes.append(vars(args))
+        index = self.plan_of.get(args.sid, 0)
+        plan = self.plans[index]
+        if plan.nudge is not None:
+            self.write(index, *plan.nudge)
+        return plan.nudge_code
+
+    def session_on_socket(self, row):
+        self.adopts.append(row["socket"])
+        found = self.adopt(row) if callable(self.adopt) else self.adopt
+        if found:
+            self.plan_of.setdefault(found, row["rung"])
+        return found
 
 
-def events_recorder():
-    events = []
+class BoomAnswer:
+    """One answerer run under the owner's receipt behaviour: every progress save merges, then REPLACES run's contents
+    (oc_view_run._save_run's run.clear()/run.update()), so a test proves the lifecycle survives the real owner."""
 
-    async def progress(**changes):
-        events.append(changes)
+    def __init__(self, tmp_path, monkeypatch, plans, *, choices=("quick-opus55-xhigh",), run=None, conversation=None):
+        self.run = run if run is not None else run_record(tmp_path, seatChoices={"answerer": list(choices)})
+        # The owner resolves and saves each role's plan before any seat work, so the answerer always finds one.
+        self.run.setdefault("seatChoices", {}).setdefault("answerer", [self.run.get("answerAgent")
+                                                                      or "quick-opus55-xhigh"])
+        self.wf, self.events, self.receipts, self.receipt = FakeWF(), [], [], None
+        self.seat = FakeAnswerSeat(monkeypatch, self.run, plans,
+                                   conversation=transcript() if conversation is None else conversation)
 
-    return events, progress
+        def live_reading(*args, **kwargs):
+            raise AssertionError("a saved seatChoices plan must need no live posture or ladders reading")
+        monkeypatch.setattr(research.posture, "disabled", lambda: False)   # the live path is armed, and never used
+        monkeypatch.setattr(research.posture, "read_bands", live_reading)
+        monkeypatch.setattr(research.posture, "read_ladders", live_reading)
+
+    def progress(self, **changes):
+        self.events.append(copy.deepcopy(changes))
+        latest = copy.deepcopy(self.run) if self.receipt is None else self.receipt
+        latest.update(copy.deepcopy(changes))
+        self.receipt = latest
+        self.run.clear()
+        self.run.update(copy.deepcopy(latest))
+        self.receipts.append(copy.deepcopy(latest))
+
+    def result(self):
+        return asyncio.run(answering.answer(self.run, PROMPT, wf=self.wf, progress=self.progress))
 
 
-# ----------------------------------------------------------------------------- the agent choice
+# ----------------------------------------------------------------------------- the agent choice and the ladder
 
 def test_the_agent_choice_defaults_warns_on_an_unknown_name_and_keeps_the_no_chinese_rule(monkeypatch, capsys):
     assert answering.answer_agent_choice(None) == answering.DEFAULT_ANSWER_AGENT == "quick-opus55-xhigh"
@@ -181,6 +261,77 @@ def test_the_agent_choice_defaults_warns_on_an_unknown_name_and_keeps_the_no_chi
     assert answering.answer_agent_choice("quick-sol61-high", no_chinese=True) == "quick-sol61-high"
     monkeypatch.setenv(answering.ANSWER_AGENT_ENV, "quick-sol61-high")
     assert answering.answer_agent_choice("quick-glm53sub-max", no_chinese=True) == "quick-sol61-high"
+
+
+def test_the_target_follows_the_runs_own_size(tmp_path, monkeypatch):
+    """The start's target comes from this run's ceiling (tool_numbers(size)), not a fixed number."""
+    for size, expected in (("medium", 0.375), ("small", 0.24)):
+        boom = BoomAnswer(tmp_path / size, monkeypatch, [Plan(answer="The answer.\n")],
+                          run=run_record(tmp_path / size, tools=tool_numbers(size)))
+        assert boom.result()["status"] == "ready"
+        assert boom.seat.starts[0]["target"] == pytest.approx(expected)
+
+
+def test_a_single_text_is_the_answer_as_it_is(tmp_path, monkeypatch):
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The whole answer. " + LONG)])
+    result = boom.result()
+    assert result["text"] == "The whole answer. " + LONG and result["answerer"]["messages"] == 1
+
+
+def test_the_answerer_ladder_is_opus_alone_and_a_saved_plan_needs_no_live_reading(tmp_path, monkeypatch):
+    """The default boom_answerers ladder is one rung; a run that saved its plan never reads posture or the ladders page,
+    even with the live path armed (posture never disabled)."""
+    events = []
+
+    async def progress(**changes):
+        events.append(changes)
+
+    def live_reading(*args, **kwargs):
+        raise AssertionError("a saved plan must need no live posture read")
+    monkeypatch.setattr(research.posture, "disabled", lambda: False)
+    monkeypatch.setattr(research.posture, "read_bands", live_reading)
+    monkeypatch.setattr(research.posture, "read_ladders", live_reading)
+    saved = run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh", "quick-opus55-max"]})
+    asyncio.run(research.prepare_seats(saved, ["answerer"], progress=progress))
+    assert saved["seatChoices"]["answerer"] == ["quick-opus55-xhigh", "quick-opus55-max"] and events == []
+
+    # A fresh run reads once, and the page's own boom_answerers shape (Opus alone) is one rung: no fallback by default.
+    monkeypatch.setattr(research.posture, "read_bands", lambda: ({}, None, None))
+    monkeypatch.setattr(research.posture, "read_ladders", lambda: (
+        {"boom_answerers": {"preferred": ["quick-opus55-xhigh"]}}, research.posture.LADDERS_PAGE))
+    fresh = run_record(tmp_path)
+    asyncio.run(research.prepare_seats(fresh, ["answerer"], progress=progress))
+    assert fresh["seatChoices"]["answerer"] == ["quick-opus55-xhigh"]
+    assert [sorted(event) for event in events[-1:]] == [["seatChoices", "seatPosture"]]
+    assert events[-1]["seatPosture"]["ladders"] == research.posture.LADDERS_PAGE
+
+
+def test_the_explicit_twin_is_rung_zero_and_the_ladder_supplies_the_single_fallback(tmp_path, monkeypatch, capsys):
+    """--answer-agent (and its environment twin) is rung 0, kept even if it reads wall (a warning only); the ladder's next
+    open rung is the one fallback. Every rung at its wall starts nothing (the named refusal helper_seat also makes)."""
+    ladders = {"boom_answerers": {"preferred": ["quick-opus55-xhigh", "quick-opus55-max"]}}
+    with pytest.raises(research.ResearchError, match="No open rung on the boom boom_answerers ladder"):
+        research.seat_choices("answerer", None, reading=({"claude": "wall"}, ladders))
+    monkeypatch.setenv(answering.ANSWER_AGENT_ENV, "quick-opus55-max")
+    assert research.seat_choices("answerer", None, reading=({"claude": "wall"}, ladders)) == [
+        "quick-opus55-max"]                             # the environment twin is rung 0, a wall a warning only
+    assert "Explicit boom answerer quick-opus55-max reads wall; starting as asked." in capsys.readouterr().err
+    # Rung 0 from the environment twin; the ladder's other open seat is the one fallback.
+    assert research.seat_choices("answerer", None, reading=({}, ladders)) == ["quick-opus55-max", "quick-opus55-xhigh"]
+    monkeypatch.delenv(answering.ANSWER_AGENT_ENV)
+    assert research.seat_choices("answerer", None, reading=({}, ladders)) == ["quick-opus55-xhigh",
+                                                                             "quick-opus55-max"]
+
+
+def test_the_launch_facts_come_from_the_one_agent_file_reading():
+    """answer_launch is the receipt's own pins: a Claude agent by its bare model id, an OpenCode one as provider/model,
+    a host-only native alias by its backend."""
+    assert answering.answer_launch("quick-opus55-max") == {
+        "agent": "quick-opus55-max", "model": "claude-opus-5-5", "effort": "max", "backend": "claude"}
+    assert answering.answer_launch("quick-sol61-high") == {
+        "agent": "quick-sol61-high", "model": "openai/gpt-6.1-sol", "effort": "high", "backend": "opencode"}
+    assert answering.answer_launch("quick-neon-xhigh")["backend"] == "antigravity"
+    assert answering.answer_launch("quick-neon-xhigh")["model"] == "antigravity/gemini-4-neon"
 
 
 def test_the_seat_target_is_the_ceiling_plus_working_room_over_the_agents_window(monkeypatch):
@@ -221,9 +372,19 @@ def test_the_brief_pastes_the_writers_rules_and_the_attachment_ends_with_the_que
     positions = [attachment.index(f"{handle} {CLAUSE_TEXT[handle]}") for handle in answering.CLAUSES]
     assert positions == sorted(positions) and positions[0] > len(brief)
     assert not any(text in brief for text in CLAUSE_TEXT.values())   # the socket holds the brief only
-    # The brief's parts (Appendix A).
+    # The brief's parts (Appendix A), now naming the one file Dan reads and the unchecked file beside it.
     assert brief.startswith("You are a QUICK WORKER answering one question about one program for the boom, with "
-                            "tools. Program: Gapless handoff ([ap:PROG]). Run boom-run-7.")
+                            "tools. Program: Gapless handoff ([ap:PROG]). Run boom-run-7. This is a question, not a "
+                            "task: research, then write the answer file.")
+    answer_path, unchecked_path = prepared["paths"]["answer"], prepared["paths"]["unchecked"]
+    assert answer_path == str(tmp_path / "run" / "answer.md")
+    assert unchecked_path == str(tmp_path / "run" / "unchecked.md")
+    assert f"Answer file: {answer_path}\nUnchecked file: {unchecked_path}\n\n" in brief
+    assert (f"Write the whole answer in UTF-8 to {answer_path}; only that file reaches Dan, not chat.") in brief
+    assert (f"If important work remains unchecked, write it plainly in {unchecked_path}: that file marks the answer "
+            "partial and is shown verbatim.") in brief
+    assert "Otherwise leave the unchecked file absent. No chat marker is needed." in brief
+    assert "## PARTIAL" not in brief and "in chat" not in brief.split("**What Dan reads.**")[1].split("Answer first")[0]
     assert "the program's whole deterministic packet (about " in brief and "rg -n" not in brief
     assert "under `## Gathered for this question`" in brief and "the newest Conductor messages in whole rounds" in brief
     assert "the earlier questions whose answers this one needs" not in brief   # no thread in this material
@@ -240,6 +401,16 @@ def test_the_brief_pastes_the_writers_rules_and_the_attachment_ends_with_the_que
     assert Path(prepared["paths"]["brief"]).read_text(encoding="utf-8") == brief
     assert Path(prepared["paths"]["attachment"]).read_text(encoding="utf-8") == attachment
     assert prepared["paths"]["log"] == str(tmp_path / "run" / "answerer.log")
+
+
+def test_a_second_seat_prepares_its_own_directory_and_files(tmp_path):
+    """The fallback seat's own output directory: answerer-2/answer.md and answerer-2/unchecked.md, never seat one's."""
+    prepared = answering.prepare_answer(run_record(tmp_path, answerScratch=str(tmp_path / "run" / "answerer-2")),
+                                        PROMPT, clauses=clauses())
+    assert prepared["paths"]["answer"] == str(tmp_path / "run" / "answerer-2" / "answer.md")
+    assert prepared["paths"]["unchecked"] == str(tmp_path / "run" / "answerer-2" / "unchecked.md")
+    assert Path(prepared["paths"]["brief"]).is_file() and Path(prepared["paths"]["attachment"]).is_file()
+    assert prepared["paths"]["answer"] in prepared["brief"]
 
 
 def test_the_rules_are_read_from_the_code_when_the_brief_is_built(tmp_path, monkeypatch):
@@ -268,6 +439,19 @@ def test_the_brief_by_route_check_model_thread_and_the_no_chinese_rule(tmp_path)
         "## Newest current Conductor / primary-worker material", "## Else")
     plain = answering.prepare_answer(run_record(tmp_path), bare, clauses=clauses())["brief"]
     assert "Gathered for this question" not in plain and "newest Conductor messages" not in plain
+
+
+def test_a_delta_brief_asks_for_one_merged_answer_file(tmp_path):
+    """E2's tested delta paragraphs keep their shape, with the file as the deliverable and the merge-never-append rule."""
+    delta = {"baseRun": "boom-run-3", "baseAt": 1_700_000_000, "gatheredAt": 1_700_000_100,
+             "changesPath": "/mnt/c/tmp/run/changes.md", "changesCharacters": 1200, "changesTokens": 400,
+             "packetPath": "/mnt/c/tmp/run/packet.txt", "packetCharacters": 9000, "sameWords": False,
+             "changed": True, "inline": True}
+    brief = answering.prepare_answer(run_record(tmp_path, delta=delta), PROMPT, clauses=clauses())["brief"]
+    assert "**as an update**" in brief and "then write the answer file." in brief
+    assert (f"Answer file: {tmp_path / 'run' / 'answer.md'}") in brief
+    assert "**Bring the answer up to date: merge, never append.**" in brief
+    assert "## What changed since the earlier answer" in brief and "the earlier answer: run boom-run-3" in brief
 
 
 def test_the_chained_ask_resumes_the_paused_agent_with_force_and_pauses_it_without(tmp_path):
@@ -375,58 +559,7 @@ def test_an_unreadable_clause_keeps_a_line_saying_so(tmp_path):
     assert read[1][1].startswith("[ap:70F9IK] could not be read now (the daemon does not answer); read it yourself")
 
 
-# ----------------------------------------------------------------------------- the capture
-
-def test_the_capture_takes_every_text_after_the_boom_input_with_claude_replies_coalesced():
-    messages = [
-        user("u-earlier", "an earlier prompt", 1),
-        reply("msg_0", "before the boom's input", at=2),
-        user("u-first", "Your socket is [ap:ANSWER1] …", 10),
-        reply("msg_A", "First half of one response.", at=11, tools=[("Bash", {"command": "ls"})]),
-        notification("n-1", 12),                                    # a task's return: a step, never a boundary
-        reply("msg_A", "Second half of the same response.", at=13),  # the same provider message id
-        reply("msg_B", at=14, tools=[("mcp__workflowy__node", {"verb": "read"})]),   # a tool call, no text
-        reply("msg_C", "The final answer.", at=15),
-        user("u-steer", "a steer", 16),                             # the next genuine prompt ends it
-        reply("msg_D", "after the steer", at=17)]
-    assert answering.capture_texts(messages, "u-first") == [
-        "First half of one response.\nSecond half of the same response.", "The final answer."]
-    assert answering.capture_texts(messages, "u-earlier") == ["before the boom's input"]
-    assert answering.capture_texts(messages, "u-missing") == []
-    assert answering.own_input(messages, "[ap:ANSWER1]") == "u-first"
-    assert answering.own_input(messages, "[ap:NOWHERE]") == "u-earlier"
-    assert answering.own_input(messages, "[ap:NOWHERE]", last=True) == "u-steer"
-    assert len(messages[3]["content"]) == 2   # the history itself is not changed
-
-
-def test_the_capture_reads_an_opencode_history_through_its_own_wake_turns():
-    messages = [
-        user("msg_q", "Your socket is [ap:ANSWER1] …", 10),
-        reply("msg_1", "Looking at the code first.", at=11, tools=[("bash", {"command": "rg -n x"})]),
-        reply("msg_2", "Started a background search; it reports back.", at=12),
-        {"id": "idle-1", "type": "idle", "time": {"created": 13}},          # the turn ended ...
-        notification("syn-1", 14, "the background shell finished"),        # ... and its own task woke it
-        reply("msg_3", "The answer, after the wake turn.", at=15),
-        {"id": "idle-2", "type": "idle", "time": {"created": 16}},
-        user("msg_x", "someone else's prompt", 17),
-        reply("msg_4", "not part of the answer", at=18)]
-    assert answering.capture_texts(messages, "msg_q") == [
-        "Looking at the code first.", "Started a background search; it reports back.", "The answer, after the wake turn."]
-
-
-# ----------------------------------------------------------------------------- one build, end to end
-
-def long_turn():
-    bash = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
-    return [reply("msg_A", "Reading the unit's FINAL first. " + "a" * 300, at=1_010_000, tokens=(10, 1000, 200, 30),
-                  tools=[("Bash", {"command": f"{bash} ask \"[ap:PROG]\" --max 540 --when-idle 300 --check-answer <<'EOF'\nWhy?\nEOF"})]),
-            reply("msg_B", "The Conductor answered; checking the code. " + "b" * 300, at=1_020_000,
-                  tokens=(5, 1200, 100, 40), tools=[("Bash", {"command": f"{bash} ask --wait-on msg_123"}),
-                                                    ("mcp__workflowy__beacon", {"verb": "snippet"})]),
-            notification("n-1", 1_030_000),
-            reply("msg_C", "Unit 3 changed its approach because the proxy dropped frames. " + "c" * 300,
-                  at=1_040_000, tokens=(2, 1300, 50, 50))]
-
+# ----------------------------------------------------------------------------- usage and provenance, from the transcript
 
 def test_usage_is_summed_and_tool_calls_and_asks_are_counted_from_the_transcript():
     turn = long_turn()
@@ -438,239 +571,6 @@ def test_usage_is_summed_and_tool_calls_and_asks_are_counted_from_the_transcript
                                                          "cache": {"read": 6, "write": 7}}}
     assert answering.seat_usage([opencode])["usage"] == {"input": 3, "cacheRead": 6, "cacheWrite": 7, "output": 9}
 
-
-def test_one_call_starts_one_programless_seat_and_returns_every_message_labelled(tmp_path, monkeypatch, capsys, clock):
-    wf, (events, progress) = FakeWF(), events_recorder()
-    seat = FakeSeat(monkeypatch, long_turn(), waits=(2, 2, 0))
-    seat.on_announce = lambda: events.append({"announced": True})
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=wf, progress=progress))
-    assert result["status"] == "ready" and result["error"] is None
-    texts = [message["content"][0]["text"] for message in long_turn() if message["type"] == "assistant"]
-    assert result["text"] == ("*assistant message 0*\n\n" + texts[0] + "\n\n*assistant message 1*\n\n" + texts[1]
-                              + "\n\n*assistant message final*\n\n" + texts[2])
-    brief = (tmp_path / "run" / "answer-brief.md").read_text(encoding="utf-8")
-    attachment = (tmp_path / "run" / "answer-first-message.md").read_text(encoding="utf-8")
-    # The seat: one, programless, the boom's launcher and row, the target for the default size, the material inline.
-    assert seat.starts == [{"agent": "quick-opus55-xhigh", "socket": "[ap:ANSWER1]", "program": None,
-                            "parent_seat": None, "lookup_conductor": False, "map_handles": [],
-                            "title": "Boom answer · Gapless handoff", "launcher": "oc_view.answer",
-                            "default_row": "MGR_TOOL.boom", "target": pytest.approx(0.525), "attachment": attachment}]
-    assert attachment.startswith(brief) and attachment.endswith(PROMPT)
-    # Workflowy: the three clauses read once, then the socket under the receipt Dock, holding the brief only.
-    assert [call[2]["node_handle"] for call in wf.calls if call[:2] == ("node", "read")] == list(answering.CLAUSES)
-    assert all(call[2]["max_lines"] == 0 for call in wf.calls if call[:2] == ("node", "read"))
-    assert [params for params, _ in wf.captured] == [{"parent_handle": "[ap:MGRDOCK]", "content": brief,
-                                                      "name": "🧰 Boom answer · Gapless handoff", "ap_id": "auto"}]
-    # The receipt: summarizing first, the socket, then the session id before the start returned.
-    assert events[0] == {"phase": "summarizing", "answerAgent": "quick-opus55-xhigh"}
-    assert events[1] == {"answerSocket": "[ap:ANSWER1]"}
-    assert events[2] == {"answerSessionId": SID} and events[3] == {"announced": True} and len(events) == 4
-    assert seat.waited == [(SID, 540)] * 3 and seat.resumes == []
-    assert capsys.readouterr() == ("", "")
-    log = (tmp_path / "run" / "answerer.log").read_text(encoding="utf-8")
-    assert "⚡ QUICK WORKER" in log and "native wait diagnostic" in log
-    # Usage summed, peak and window recorded, and tools and asks counted (a --wait-on is not a new ask).
-    usage = {"input": 17, "cacheRead": 3500, "cacheWrite": 350, "output": 120}
-    assert result["answerer"] == {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh",
-                                  "sessionId": SID, "socket": "[ap:ANSWER1]", "toolCalls": 3, "asks": 1,
-                                  "messages": 3, "completionTurn": False, "seconds": 40.5, "usage": usage,
-                                  "modelCalls": 3, "peakInputTokens": 1352, "contextWindowTokens": 1_000_000,
-                                  "noChinese": False}
-    assert result["usage"] == {**usage, "input_tokens": 17, "output_tokens": 120, "cache_read_input_tokens": 3500,
-                               "cache_creation_input_tokens": 350}
-    assert (result["model"], result["effort"], result["account"], result["cached"]) == (
-        "claude-opus-5-5", "xhigh", "personal", False)
-    assert result["seconds"] == 40.5 and isinstance(result["at"], float)
-    assert set(summary.summary_result("unavailable")) <= set(result)   # summarize_one's shape, plus answerer
-
-
-def test_a_single_text_is_the_answer_as_it_is(tmp_path, monkeypatch, clock):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", "The whole answer. " + LONG, at=1_000_100)])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["text"] == "The whole answer. " + LONG and result["answerer"]["messages"] == 1
-    assert len(seat.starts) == 1
-
-
-def test_the_target_follows_the_runs_size(tmp_path, monkeypatch, clock):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", LONG, at=1_000_100)])
-    asyncio.run(answering.answer(run_record(tmp_path, tools=tool_numbers("medium")), PROMPT, wf=FakeWF()))
-    assert seat.starts[0]["target"] == pytest.approx(0.375)
-
-
-def test_the_no_chinese_rule_is_applied_again_whatever_the_run_asked_for(tmp_path, monkeypatch, capsys, clock):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", LONG, at=1_000_100)])
-    result = asyncio.run(answering.answer(run_record(tmp_path, noChinese=True, answerAgent="quick-ds41go-flash"),
-                                          PROMPT, wf=FakeWF()))
-    assert seat.starts[0]["agent"] == "quick-opus55-xhigh" and result["answerer"]["noChinese"] is True
-    assert "No web lookups: this program is company-facing." in seat.starts[0]["attachment"]
-    assert capsys.readouterr().err == ""   # the warning went to the seat's log
-    assert "not allowed under the no-Chinese rule" in (tmp_path / "run" / "answerer.log").read_text(encoding="utf-8")
-
-
-# ----------------------------------------------------------------------------- the whole-capture guard
-
-def test_under_600_characters_one_completion_turn_follows_and_its_texts_are_the_answer(tmp_path, monkeypatch, clock):
-    wf, (events, progress) = FakeWF(), events_recorder()
-    seat = FakeSeat(monkeypatch, [reply("msg_A", "Done: the answer is in my socket.", at=1_000_100)],
-                    completion=[reply("msg_Z", "The whole answer, in chat. " + LONG, at=9_000_100)])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=wf, progress=progress))
-    assert result["status"] == "ready" and result["text"] == "The whole answer, in chat. " + LONG
-    assert clock.sleeps == [2]   # one more look at the transcript before the completion turn
-    params, child = wf.captured[1]
-    assert (params["parent_handle"], child) == ("[ap:ANSWER1]", "[ap:INCHAT1]")
-    assert params["content"].startswith(answering.COMPLETION)
-    assert params["name"] == "✍️ Boom answer · in chat · Gapless handoff"
-    [args] = seat.resumes
-    assert (args.sid, args.socket, args.no_wait, args.force, args.timeout) == (SID, "[ap:INCHAT1]", True, True, 540)
-    assert {"answerCompletionSocket": "[ap:INCHAT1]"} in events
-    assert result["answerer"]["completionTurn"] is True and result["answerer"]["messages"] == 1
-    assert len(seat.starts) == 1 and len(seat.waited) == 2
-    assert "written in a completion turn" in answering.answerer_line(result["answerer"])
-
-
-def test_no_text_even_after_the_completion_turn_fails_the_build(tmp_path, monkeypatch, clock):
-    FakeSeat(monkeypatch, [reply("msg_A", at=1_000_100, tools=[("Bash", {"command": "ls"})])],
-             completion=[reply("msg_Z", at=9_000_100, tools=[("Bash", {"command": "ls"})])])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "unavailable" and result["text"] is None
-    assert result["error"] == "the answering agent wrote no text in chat, even after the completion turn"
-    assert result["answerer"]["completionTurn"] is True and result["answerer"]["sessionId"] == SID
-
-
-def test_a_refused_completion_turn_fails_the_build(tmp_path, monkeypatch, clock):
-    FakeSeat(monkeypatch, [reply("msg_A", "short", at=1_000_100)], resume_code=3)
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["error"] == "the answering agent did not take the completion turn (resume exit 3)"
-
-
-def test_an_exact_partial_marker_on_the_final_reply_skips_the_completion_turn(tmp_path, monkeypatch, clock):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", "Checking sources.", at=1_000_100),
-                                reply("msg_B", "## PARTIAL\nI checked desktop, not phone.", at=1_000_900)])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "ready" and result["answerer"]["partialReason"] == "unchecked"
-    assert result["text"].startswith("Partial answer — Important work remains unchecked.\n\n")
-    assert result["text"].endswith("I checked desktop, not phone.") and "## PARTIAL" not in result["text"]
-    assert seat.resumes == [] and clock.sleeps == []
-    assert "`## PARTIAL`" in seat.starts[0]["attachment"]
-
-
-@pytest.mark.parametrize("last", ["The complete answer. ", "## PARTIAL is not an exact marker. "])
-def test_a_progress_marker_and_an_inexact_marker_do_not_label_the_answer(tmp_path, monkeypatch, clock, last):
-    FakeSeat(monkeypatch, [reply("msg_A", "## PARTIAL\nI am still looking.", at=1_000_100,
-                                tools=[("Bash", {"command": "ls"})]),
-                          reply("msg_B", last + LONG, at=1_000_900)])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "ready" and "partialReason" not in result["answerer"]
-    assert result["text"].endswith(last + LONG)
-
-
-@pytest.mark.parametrize("backend", ["claude", "opencode"])
-@pytest.mark.parametrize("text", ["The verified cause is X.", ""])
-def test_a_native_length_stop_requires_its_own_reply_text(tmp_path, monkeypatch, clock, backend, text):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", "Earlier progress. " + LONG, at=1_000_100),
-                                {**reply("msg_B", text, at=1_000_900), "finish": "length"}],
-                    sid=SID if backend == "claude" else "ses_length")
-    run = run_record(tmp_path)
-    if backend == "opencode":
-        def wait(sid, maximum, *, terminal):
-            terminal.update(inputId="u-first", replyId="msg_B", finish="length")
-            return seat.wait_any(sid, maximum)
-        monkeypatch.setattr(answering.seat, "wait_any", wait)
-        monkeypatch.setattr(answering.common, "oc_session", lambda sid: {"account": "personal"})
-        run["answerAgent"] = "quick-grok47sub-xhigh"
-    result = asyncio.run(answering.answer(run, PROMPT, wf=FakeWF()))
-    if text:
-        assert result["status"] == "ready" and result["answerer"]["partialReason"] == "length"
-        assert result["text"].startswith("Partial answer — The reply hit its length limit.\n\n")
-        assert result["text"].endswith(text)
-    else:
-        assert result["status"] == "unavailable" and result["text"] is None
-        assert result["error"] == "No new answer: the reply hit its length limit before returning any answer text"
-    assert seat.resumes == [] and clock.sleeps == []
-
-
-@pytest.mark.parametrize("code", [0, 4])
-def test_a_confirmed_failure_does_not_publish_earlier_chat(tmp_path, monkeypatch, clock, code):
-    seat = FakeSeat(monkeypatch, [reply("msg_A", "Earlier progress. " + LONG, at=1_000_100)], waits=[code])
-
-    def wait(sid, maximum, *, terminal):
-        assert terminal["socket"] == "[ap:ANSWER1]"
-        terminal["reason"] = "context window exceeded"
-        return seat.wait_any(sid, maximum)
-    monkeypatch.setattr(answering.seat, "wait_any", wait)
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "unavailable" and result["text"] is None
-    assert result["error"] == "No new answer: context window exceeded"
-    assert seat.resumes == [] and clock.sleeps == []
-
-
-# ----------------------------------------------------------------------------- start refusals, on a fake clock
-
-def cap():
-    return oc_backend.SeatError("⛔ the Claude seat cap is full (50 of 50)", oc_backend.EXIT_CAP)
-
-
-def test_the_seat_cap_is_retried_every_30_seconds_and_then_the_seat_starts(tmp_path, monkeypatch, clock):
-    wf, (events, progress) = FakeWF(), events_recorder()
-    seat = FakeSeat(monkeypatch, [reply("msg_A", LONG, at=1_000_100)], starts=(cap(), cap()))
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=wf, progress=progress))
-    assert result["status"] == "ready" and len(seat.starts) == 3 and clock.sleeps == [30, 30]
-    assert {start["socket"] for start in seat.starts} == {"[ap:ANSWER1]"} and len(wf.captured) == 1
-    notes = [event["answerNote"] for event in events if "answerNote" in event]
-    assert notes == [f"waiting for a free Claude seat (the seat cap is full): attempt {n}, again every 30 s for up "
-                     "to 10 minutes" for n in (1, 2)]
-
-
-def test_a_seat_cap_full_for_ten_minutes_fails_like_a_quota_refusal(tmp_path, monkeypatch, clock):
-    seat = FakeSeat(monkeypatch, starts=[cap() for _ in range(40)])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "unavailable"
-    assert result["error"] == "the Claude seat cap stayed full for 10 minutes (21 attempts): no answering agent started"
-    assert len(seat.starts) == 21 and clock.sleeps == [30] * 20 and clock.now == 600
-    assert (result["model"], result["effort"]) == ("claude-opus-5-5", "xhigh")
-
-
-def test_the_quota_refusal_fails_at_once(tmp_path, monkeypatch, clock):
-    quota = oc_backend.SeatError("⛔ the Max quota is at 98% of the week: nothing started", oc_backend.EXIT_QUOTA)
-    seat = FakeSeat(monkeypatch, starts=[quota])
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["status"] == "unavailable" and len(seat.starts) == 1 and clock.sleeps == []
-    assert result["error"] == "⛔ the Max quota is at 98% of the week: nothing started"
-
-
-@pytest.mark.parametrize("code", [4, 5])
-def test_a_wait_that_needs_attention_or_is_unknown_fails_the_build(tmp_path, monkeypatch, clock, code):
-    FakeSeat(monkeypatch, [reply("msg_A", LONG, at=1_000_100)], waits=(2, code))
-    result = asyncio.run(answering.answer(run_record(tmp_path), PROMPT, wf=FakeWF()))
-    assert result["error"] == f"the answering agent {SID} could not be collected (native wait exit {code})"
-
-
-# ----------------------------------------------------------------------------- an owner restarted mid-answer
-
-def test_a_run_that_names_its_seat_is_collected_never_started_again(tmp_path, monkeypatch, clock):
-    wf, (events, progress) = FakeWF(), events_recorder()
-    seat = FakeSeat(monkeypatch)
-    seat.conversation = [user("u-first", "Your socket is [ap:ANSWER1] …", 1_000_000), *long_turn()]
-    run = run_record(tmp_path, answerSessionId=SID, answerSocket="[ap:ANSWER1]")
-    result = asyncio.run(answering.answer(run, PROMPT, wf=wf, progress=progress))
-    assert result["status"] == "ready" and result["text"].startswith("*assistant message 0*\n\nReading the unit's FINAL")
-    assert seat.starts == [] and wf.calls == [] and seat.waited == [(SID, 540)]
-    assert events == [{"phase": "summarizing", "answerAgent": "quick-opus55-xhigh"}]
-    assert result["answerer"]["sessionId"] == SID and result["answerer"]["socket"] == "[ap:ANSWER1]"
-
-
-def test_a_restart_after_the_completion_prompt_collects_that_turn(tmp_path, monkeypatch, clock):
-    seat = FakeSeat(monkeypatch)
-    seat.conversation = [user("u-first", "Your socket is [ap:ANSWER1] …", 1_000_000),
-                         reply("msg_A", "short", at=1_000_100),
-                         user("u-follow", "read your current socket [ap:INCHAT1] and follow it", 2_000_000),
-                         reply("msg_Z", "The answer in chat.", at=2_000_100)]
-    run = run_record(tmp_path, answerSessionId=SID, answerSocket="[ap:ANSWER1]", answerCompletionSocket="[ap:INCHAT1]")
-    result = asyncio.run(answering.answer(run, PROMPT, wf=FakeWF()))
-    assert result["text"] == "The answer in chat." and seat.resumes == [] and result["answerer"]["completionTurn"]
-
-
-# ----------------------------------------------------------------------------- the provenance line
 
 def test_the_answerer_line_names_the_model_spend_and_rules():
     answerer = {"agent": "quick-opus55-xhigh", "model": "claude-opus-5-5", "effort": "xhigh", "toolCalls": 9,
@@ -684,8 +584,25 @@ def test_the_answerer_line_names_the_model_spend_and_rules():
     assert answering.answerer_line(other) == (
         "🧰 Answer · xai/grok-4.7:xhigh (quick-grok47sub-xhigh) on OpenCode · 1 tool call · 1 ask · 45 s · "
         "context in use: 300K input tokens (largest single call) · total input: 2.1M tokens summed over all 8 model "
-        "calls · 9K out · written in a completion turn (its first turn put almost nothing in chat) · "
+        "calls · 9K out · written after one nudge for a missing or unusable answer file · "
         "no Chinese model (the no-Chinese rule)")
+
+
+def test_the_answerer_line_names_a_fallback_and_a_typed_incomplete_end():
+    """The fallback names the seat before it and its recorded words; a typed attention or gone end is labelled incomplete
+    by its category. DEFECT (reported, not pinned): the fallback clause interpolates the row's `end` dict as Python
+    repr — "ended {'phase': …}" — where the gatherer's investigator_line renders its phase; the test asserts what the
+    line must say, not the defect's shape, so a fix does not have to rewrite it."""
+    answerer = {"agent": "quick-opus55-max", "model": "claude-opus-5-5", "effort": "max", "toolCalls": 1, "asks": 0,
+                "seconds": 30, "usage": {"input": 10, "cacheRead": 20, "cacheWrite": 0, "output": 5},
+                "fallback": True, "seats": [{"agent": "quick-opus55-xhigh",
+                                             "end": {"phase": "attention", "category": "quota"},
+                                             "reasons": ["a brand-new refusal sentence"]}],
+                "end": {"phase": "attention", "category": "quota"}, "reasons": ["a brand-new refusal sentence"]}
+    line = answering.answerer_line(answerer)
+    assert "· after quick-opus55-xhigh ended " in line and "a brand-new refusal sentence" in line
+    assert "· incomplete (quota): a brand-new refusal sentence" in line
+    assert "· native usage unavailable: no host" in answering.answerer_line({**answerer, "usageUnavailable": "no host"})
 
 
 def test_the_header_separates_peak_context_from_total_input_across_calls():
@@ -705,3 +622,526 @@ def test_the_header_separates_peak_context_from_total_input_across_calls():
     assert answering.answerer_line(old) == (
         prefix + "context in use: largest single call not recorded · total input: 1.3M tokens summed over all model "
         "calls · 17K out")
+
+
+# ----------------------------------------------------------------------------- one file-backed answer, end to end
+
+def test_one_clean_seat_answers_from_its_file_and_leaves_the_owner_receipt(tmp_path, monkeypatch):
+    answer = "# Unit 3\nThe proxy dropped frames, so it batches now.\n"
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer=answer)])
+    result = boom.result()
+
+    assert result["status"] == "ready" and result["error"] is None
+    assert result["text"] == answer                      # the file, byte for byte; chat is never consulted
+    assert (result["model"], result["effort"], result["account"], result["cached"]) == (
+        "claude-opus-5-5", "xhigh", "personal", False)
+    assert result["route"] == {"backend": "claude", "seat": SID, "launcher": "oc_view.answer"}
+    assert result["seconds"] == 40.5 and isinstance(result["at"], float)
+    assert set(summary.summary_result("unavailable")) <= set(result)
+    usage = {"input": 17, "cacheRead": 3500, "cacheWrite": 350, "output": 120}
+    assert result["usage"] == {**usage, "input_tokens": 17, "output_tokens": 120,
+                               "cache_read_input_tokens": 3500, "cache_creation_input_tokens": 350}
+    # The receipt's answerer facts: the model and its pins, the spend, the typed end, one seat, no fallback.
+    facts = result["answerer"]
+    assert {"agent", "model", "effort", "sessionId", "socket", "messages", "seconds", "completionTurn",
+            "fallback", "requested", "end", "reasons", "noChinese", "usage", "modelCalls", "peakInputTokens",
+            "toolCalls", "asks", "contextWindowTokens", "seats"} <= set(facts)
+    assert (facts["agent"], facts["model"], facts["effort"], facts["backend"]) == (
+        "quick-opus55-xhigh", "claude-opus-5-5", "xhigh", "claude")
+    assert (facts["sessionId"], facts["socket"]) == (SID, "[ap:CAPT0]")
+    assert facts["end"] == {"phase": "done", "category": None} and facts["reasons"] == []
+    assert facts["completionTurn"] is False and facts["fallback"] is False
+    assert facts["requested"] == "quick-opus55-xhigh" and facts["messages"] == 1
+    assert facts["contextWindowTokens"] == 1_000_000     # the host's window for the pinned model
+    assert (facts["usage"], facts["modelCalls"], facts["peakInputTokens"], facts["toolCalls"], facts["asks"]) == (
+        usage, 3, 1352, 3, 1)
+    assert [row["rung"] for row in facts["seats"]] == [0]
+
+    # One start, on the ladder's only rung, pinned with the agent file's model and level, the material inline.
+    [start] = boom.seat.starts
+    assert {key: start[key] for key in ("agent", "socket", "program", "parent_seat", "lookup_conductor",
+                                        "map_handles", "title", "launcher", "default_row", "model", "variant")} == {
+        "agent": "quick-opus55-xhigh", "socket": "[ap:CAPT0]", "program": None, "parent_seat": None,
+        "lookup_conductor": False, "map_handles": [], "title": "Boom answer · Gapless handoff",
+        "launcher": "oc_view.answer", "default_row": "MGR_TOOL.boom",
+        "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh"}
+    assert start["target"] == pytest.approx(0.525)
+    assert start["attachment"] == Path(tmp_path / "run" / "answer-first-message.md").read_text(encoding="utf-8")
+
+    # Claimed before its start, with no session yet; the allocated identity is on the receipt before the file exists.
+    claim = boom.seat.at_start[0]
+    assert claim["session"] is None and isinstance(claim["startedAt"], float)
+    assert claim["deliverable"] == str(tmp_path / "run" / "answer.md")
+    assert boom.seat.persisted_session == [SID]
+    assert boom.seat.waited == [(SID, 540)] and boom.seat.resumes == []
+
+    # Workflowy: the three clauses read once, then the socket under the receipt Dock, holding the brief only.
+    assert [call[2]["node_handle"] for call in boom.wf.calls if call[:2] == ("node", "read")] == list(answering.CLAUSES)
+    assert all(call[2]["max_lines"] == 0 for call in boom.wf.calls if call[:2] == ("node", "read"))
+    [(params, handle)] = boom.wf.captured
+    assert (params["parent_handle"], handle) == ("[ap:MGRDOCK]", "[ap:CAPT0]")
+    assert params["name"] == "🧰 Boom answer · Gapless handoff" and params["ap_id"] == "auto"
+    assert params["content"] == (tmp_path / "run" / "answer-brief.md").read_text(encoding="utf-8")
+
+    # The run receipt the owner stores: one row, its files and typed end, and the answer's identities.
+    row = boom.run["seats"]["answerer"][0]
+    assert (row["rung"], row["agent"], row["session"], row["socket"], row["usable"]) == (
+        0, "quick-opus55-xhigh", SID, "[ap:CAPT0]", True)
+    assert row["deliverable"] == str(tmp_path / "run" / "answer.md")
+    assert row["unchecked"] == str(tmp_path / "run" / "unchecked.md")
+    assert row["end"] == {"phase": "done", "category": None} and row["nudged"] is False
+    assert (boom.run["answerSessionId"], boom.run["answerSocket"]) == (SID, "[ap:CAPT0]")
+    assert boom.run["answerPath"] == row["deliverable"] and boom.run["uncheckedPath"] == row["unchecked"]
+    # The owner's own persistence: every save replaced run's contents; the stored receipt still holds the seat.
+    stored = boom.receipts[-1]
+    assert stored is not boom.run and stored["seats"]["answerer"][0]["session"] == SID
+    assert stored["seats"]["answerer"][0]["end"] == {"phase": "done", "category": None}
+    assert stored["answerSessionId"] == SID and stored["answerSocket"] == "[ap:CAPT0]"
+    assert boom.events[0] == {"phase": "summarizing"}
+    assert any(event["seats"]["answerer"][0].get("session") is None for event in boom.events if "seats" in event)
+    assert "⚡ QUICK WORKER" in (tmp_path / "run" / "answerer.log").read_text(encoding="utf-8")
+
+
+def test_the_chat_wording_machinery_is_deleted_from_the_adapter():
+    """What the replacement removes: no exact `## PARTIAL` marker rule, no 600-character completion guard, no chat
+    capture or terminal receipt, and no seat-cap retry loop. Asking for them by name must fail."""
+    for gone in ("PARTIAL_INSTRUCTION", "COMPLETION", "CAPTURE_GUARD_CHARACTERS", "CAP_RETRY_SECONDS",
+                 "CAP_RETRY_LIMIT", "_short", "_start_seat", "capture_texts", "own_input", "_settled", "_texts",
+                 "_capture_socket", "_clock", "_sleep"):
+        assert not hasattr(answering, gone), gone
+
+
+def test_only_the_answer_file_decides_chat_wording_size_and_partial_markers_do_not(tmp_path, monkeypatch):
+    """The deleted chat rules (the `## PARTIAL` first line, the 600-character completion turn) decide nothing: an exact
+    marker and 6000 characters of chat beside a short answer file still publish the file, unlabelled."""
+    chat = [user("u-first", "Your socket is [ap:CAPT0]: its note is your prompt.", 1_000_000),
+            reply("msg_A", "## PARTIAL\nI am only part-way; the whole answer follows in chat.", at=1_000_100),
+            reply("msg_B", "The complete answer, in chat: " + LONG * 8, at=1_040_000)]
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="Short file answer.")], conversation=chat)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "Short file answer."
+    assert "partialReason" not in result["answerer"]
+    assert len(boom.seat.starts) == 1 and boom.seat.resumes == []
+
+
+def test_an_unchecked_file_marks_the_answer_partial_and_is_shown_verbatim(tmp_path, monkeypatch):
+    unchecked = "I checked desktop, not phone; the phone path is untested.\n"
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", unchecked=unchecked)])
+    result = boom.result()
+    assert result["status"] == "ready"
+    assert result["text"] == ("Partial answer — Important work remains unchecked.\n\nThe answer.\n"
+                              "\n\nUnchecked work (verbatim):\n" + unchecked)
+    assert result["answerer"]["partialReason"] == "unchecked"   # the existing cache consumers keep their key
+    assert boom.seat.resumes == [] and len(boom.seat.starts) == 1
+
+
+def test_an_empty_unchecked_file_still_marks_the_answer_partial(tmp_path, monkeypatch):
+    """Presence marks it, not content: an empty unchecked file is a partial answer and shows nothing more."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", unchecked="")])
+    result = boom.result()
+    assert result["answerer"]["partialReason"] == "unchecked"
+    assert result["text"] == ("Partial answer — Important work remains unchecked.\n\nThe answer.\n"
+                              "\n\nUnchecked work (verbatim):\n")
+
+
+def test_a_blank_answer_file_gets_one_nudge_on_the_same_seat_and_that_turn_is_used(tmp_path, monkeypatch):
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(answer="   \n", script=((0, "done"), (0, "done")),
+             nudge=("The answer, written after the nudge.\n", None))])
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer, written after the nudge.\n"
+    assert result["answerer"]["completionTurn"] is True
+    assert "written after one nudge for a missing or unusable answer file" in answering.answerer_line(
+        result["answerer"])
+    assert len(boom.seat.starts) == 1 and boom.seat.waited == [(SID, 540), (SID, 540)]
+    [nudge] = boom.seat.resumes
+    assert (nudge["sid"], nudge["socket"], nudge["force"], nudge["timeout"]) == (SID, "[ap:CAPT1]", True, 540)
+    # The nudge socket is a child of the seat's own socket, and its text names the file and the reason.
+    params, handle = boom.wf.captured[1]
+    assert (params["parent_handle"], handle) == ("[ap:CAPT0]", "[ap:CAPT1]")
+    assert params["name"] == "🧰 Boom answer · finish the deliverable"
+    assert f"Your answerer deliverable at {tmp_path / 'run' / 'answer.md'} is missing or unusable" in params["content"]
+    assert "The answer file is blank." in params["content"] and "Write it now." in params["content"]
+    assert boom.run["answerCompletionSocket"] == "[ap:CAPT1]"
+    row = boom.run["seats"]["answerer"][0]
+    assert row["nudged"] is True and row["usable"] is True and row["end"] == {"phase": "done", "category": None}
+
+
+def test_missing_answers_after_the_nudge_move_once_to_the_next_rung_with_its_own_socket_and_files(
+        tmp_path, monkeypatch):
+    """A second seat: a child socket of the first, its own answerer-2 directory, and only its own unchecked file shown."""
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(script=((0, "done"), (0, "done")), unchecked="Rung one's unchecked work.\n"),
+        Plan(answer="The second seat's answer.\n", unchecked="Rung two's unchecked work.\n")], choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready"
+    assert result["text"].endswith("\n\nUnchecked work (verbatim):\nRung two's unchecked work.\n")
+    assert "Rung one's unchecked work." not in result["text"]
+    # One fallback, once: the first seat's clean failure after its nudge, never a third seat or a new nudge.
+    assert [start["agent"] for start in boom.seat.starts] == list(choices)
+    assert len(boom.seat.resumes) == 1
+    rows = boom.run["seats"]["answerer"]
+    assert [row["rung"] for row in rows] == [0, 1] and rows[0]["failed"] is True
+    assert rows[0]["deliverable"] == str(tmp_path / "run" / "answer.md")
+    assert rows[1]["deliverable"] == str(tmp_path / "run" / "answerer-2" / "answer.md")
+    assert rows[1]["unchecked"] == str(tmp_path / "run" / "answerer-2" / "unchecked.md")
+    # Sockets: seat one under the receipt Dock, its nudge under seat one, seat two also a child of seat one.
+    assert [(params["parent_handle"], handle) for params, handle in boom.wf.captured] == [
+        ("[ap:MGRDOCK]", "[ap:CAPT0]"), ("[ap:CAPT0]", "[ap:CAPT1]"), ("[ap:CAPT0]", "[ap:CAPT2]")]
+    assert boom.seat.starts[1]["socket"] == "[ap:CAPT2]"
+    facts = result["answerer"]
+    assert facts["fallback"] is True and facts["requested"] == choices[0] and facts["agent"] == choices[1]
+    assert [row["agent"] for row in facts["seats"]] == list(choices)
+    line = answering.answerer_line(facts)
+    assert "· after quick-opus55-xhigh ended" in line and "done" in line
+
+
+def test_two_seats_are_the_cap_and_the_failure_names_each_end(tmp_path, monkeypatch):
+    choices = ("quick-opus55-xhigh", "quick-opus55-max", "quick-opus55-high")
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(answer="  ", script=((0, "done"), (0, "done"))),
+        Plan(answer="", script=((0, "done"), (0, "done")))], choices=choices)
+    result = boom.result()
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert result["error"].startswith("No new answer: Boom answerer has no usable deliverable and no next open rung.")
+    assert result["error"].count("The answer file is blank.") == 2      # each seat's own recorded reason
+    assert "quick-opus55-xhigh" in result["error"] and "quick-opus55-max" in result["error"]
+    assert len(boom.seat.starts) == 2 and len(boom.seat.resumes) == 2
+    assert [start["agent"] for start in boom.seat.starts] == list(choices[:2])   # three saved, two seats at most
+    assert result["answerer"]["agent"] == "quick-opus55-max"
+
+
+@pytest.mark.parametrize("phase,script,end,label", [
+    ("attention", ((4, "attention"),), {"phase": "attention", "category": "quota"}, "quota"),
+    ("gone", (("gone", "gone"),), {"phase": "gone", "category": None}, "gone")])
+def test_attention_or_gone_with_a_usable_answer_is_partial_by_its_typed_category_and_its_words_are_diagnosis_only(
+        tmp_path, monkeypatch, phase, script, end, label):
+    """The table's second row: a usable file after a typed attention or gone end is used and labelled with the category
+    (the phase where it has none); the provider's new refusal sentence is recorded and never steers anything (no
+    fallback, no nudge)."""
+    words = "personal-team-blocked:spending-limit: a newly worded provider refusal"
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    typed = {"error": {"category": "quota", "text": words}, "reasons": (words,)} if phase == "attention" else {}
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(answer="The answer, written before the wall.\n", script=script, **typed),
+        Plan(answer="The fallback's answer.\n")], choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready"
+    assert result["text"] == (f"Partial answer — The answering turn ended {phase} "
+                              f"({end['category'] or phase}).\n\n"
+                              "The answer, written before the wall.\n")
+    assert result["answerer"]["partialReason"] == (end["category"] or phase)
+    assert result["answerer"]["end"] == end
+    if phase == "attention":
+        assert result["answerer"]["reasons"] == [words]          # diagnosis only, never a control input
+    assert len(boom.seat.starts) == 1 and boom.seat.resumes == []    # usable work is never retried
+    assert f"incomplete ({label})" in answering.answerer_line(result["answerer"])
+
+
+@pytest.mark.parametrize("phase,script,end", [
+    ("attention", ((4, "attention"),), {"phase": "attention", "category": "quota"}),
+    ("gone", (("gone", "gone"),), {"phase": "gone", "category": None})])
+def test_attention_or_gone_without_an_answer_moves_once_at_once_without_a_nudge(tmp_path, monkeypatch, phase, script,
+                                                                               end):
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    capabilities = dict(error={"category": "quota", "text": "a freshly worded refusal"}) if phase == "attention" else {}
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(script=script, **capabilities), Plan(answer="The second seat's answer.\n")], choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The second seat's answer.\n"
+    assert len(boom.seat.starts) == 2 and boom.seat.resumes == []     # no nudge after a non-clean end
+    assert boom.run["seats"]["answerer"][0]["end"] == end
+    assert boom.run["seats"]["answerer"][0]["failed"] is True
+    if phase == "gone":
+        assert "the session no longer exists" in boom.run["seats"]["answerer"][0]["waitError"]
+
+
+@pytest.mark.parametrize("code,phase", [(2, "running"), (5, "unknown")])
+def test_a_running_or_unknown_seat_re_arms_and_never_starts_a_second_seat(tmp_path, monkeypatch, code, phase):
+    """Exits 2 and 5 always re-arm: nothing is decided, and no second seat is started beside a live or unknown one."""
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", script=((code, phase), (0, "done")))],
+                      choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert len(boom.seat.starts) == 1 and boom.seat.waited == [(SID, 540), (SID, 540)]
+    assert boom.seat.resumes == []
+    row = boom.run["seats"]["answerer"][0]
+    assert row["observed"]["phase"] == "done" and bool(row.get("unknownSince")) is (code == 5)
+    assert any(event["seats"]["answerer"][0].get("observed", {}).get("phase") == phase
+               for event in boom.events if "seats" in event)
+
+
+def test_a_refused_start_with_no_session_is_that_rungs_failure_and_the_next_starts(tmp_path, monkeypatch):
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(start_error=SystemExit("❌ creating the quick session → 429: at capacity")),
+        Plan(answer="The second rung's answer.\n")], choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The second rung's answer.\n"
+    first = boom.run["seats"]["answerer"][0]
+    assert first["failed"] is True and first["end"] == {"phase": "gone", "category": "start failed"}
+    assert first["deliverableError"] == "No session on its claimed socket."
+    assert any("429" in reason for reason in first["reasons"])
+    assert boom.seat.adopts == ["[ap:CAPT0]"]     # the claimed socket is reconciled before any fallback
+    assert [start["agent"] for start in boom.seat.starts] == list(choices)
+
+
+def test_a_seat_cap_refusal_is_not_retried_and_moves_once_to_the_next_rung(tmp_path, monkeypatch):
+    """The old 30-second retry loop is gone: a cap refusal is one rung's typed start failure, then the next open rung."""
+    cap = oc_backend.SeatError("⛔ the Claude seat cap is full (50 of 50)", oc_backend.EXIT_CAP)
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(start_error=cap), Plan(answer="The answer.\n")], choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert len(boom.seat.starts) == 2          # exactly one attempt per rung
+    first = boom.run["seats"]["answerer"][0]
+    assert any("seat cap is full" in reason for reason in first["reasons"])
+
+
+def test_a_refusal_with_no_next_rung_fails_the_build_at_once(tmp_path, monkeypatch):
+    quota = oc_backend.SeatError("⛔ the Max quota is at 98% of the week: nothing started", oc_backend.EXIT_QUOTA)
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(start_error=quota)])
+    result = boom.result()
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert len(boom.seat.starts) == 1
+    assert result["error"].startswith("No new answer: Boom answerer has no usable deliverable and no next open rung.")
+    assert "the Max quota is at 98% of the week" in result["error"]
+    assert result["answerer"]["agent"] == "quick-opus55-xhigh"
+
+
+def test_a_nudge_the_seat_refuses_is_recorded_and_never_sent_twice(tmp_path, monkeypatch):
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [
+        Plan(script=((0, "done"), (0, "done")), nudge_code=3), Plan(answer="The second seat's answer.\n")],
+        choices=choices)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The second seat's answer.\n"
+    assert len(boom.seat.resumes) == 1                       # one nudge, never a retry loop
+    assert "Nudge resume exit 3." in boom.run["seats"]["answerer"][0]["reasons"]
+
+
+def test_a_chat_only_answer_never_publishes_and_fails_after_its_one_nudge(tmp_path, monkeypatch):
+    """Only the file decides: a long, well-written chat answer with no answer.md is a missing deliverable. One nudge,
+    then the role's failure; the chat words never reach Dan. DEFECT (reported, not worked around): a wholly absent
+    answer file reads as the OS "No such file or directory", where `check` names only a blank file."""
+    chat = [user("u-first", "Your socket is [ap:CAPT0]: its note is your prompt.", 1_000_000),
+            reply("msg_A", "The complete answer, in chat: " + LONG * 8, at=1_040_000)]
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(script=((0, "done"), (0, "done")))], conversation=chat)
+    result = boom.result()
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert "answer.md" in result["error"] and "No such file or directory" in result["error"]
+    assert len(boom.seat.resumes) == 1 and LONG not in str(result.get("error"))
+
+
+def test_the_partial_label_reaches_the_existing_cache_consumers(tmp_path, monkeypatch):
+    """`partialReason` stays on the account, so oc_view_cache.is_partial and summary_wire — the cache's own consumers —
+    see a partial answer without reading the text prefix or any chat."""
+    from oc_view_cache import is_partial
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", unchecked="Phone untested.\n")])
+    result = boom.result()
+    assert is_partial(result) is True
+    assert summary.summary_wire(result)["answerer"]["partialReason"] == "unchecked"
+    whole = BoomAnswer(tmp_path / "whole", monkeypatch, [Plan(answer="The answer.\n")]).result()
+    assert is_partial(whole) is False and "partialReason" not in summary.summary_wire(whole)["answerer"]
+
+
+def test_a_stale_answer_file_from_an_earlier_run_is_removed_before_the_next_seat_starts(tmp_path, monkeypatch):
+    """The run's scratch may hold an earlier attempt's answer.md: prepare removes it, so only this seat's file counts."""
+    scratch = tmp_path / "run"
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("An earlier attempt's answer.\n", encoding="utf-8")
+    (scratch / "unchecked.md").write_text("An earlier attempt's unchecked work.\n", encoding="utf-8")
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="This seat's answer.\n")])
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "This seat's answer.\n"
+    assert "partialReason" not in result["answerer"] and "earlier attempt" not in result["text"]
+
+
+def test_start_one_pins_the_agent_files_model_and_level_except_for_a_native_alias(tmp_path, monkeypatch):
+    """start kwarg pins come from one place: a provider agent gets model and variant, a host-only native alias none."""
+    calls = []
+    monkeypatch.setattr(research.seat, "start_quick", lambda **kwargs: calls.append(kwargs) or "sid")
+    log = str(tmp_path / "answerer.log")
+    research._start_one({"agent": "quick-opus55-max", "model": "anthropic/claude-opus-5-5#max", "variant": "max"},
+                        socket="[ap:S]", title="t", log_path=log, allocated=None)
+    research._start_one({"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon#xhigh", "variant": "xhigh"},
+                        socket="[ap:S]", title="t", log_path=log, allocated=None)
+    assert (calls[0]["model"], calls[0]["variant"]) == ("anthropic/claude-opus-5-5#max", "max")
+    assert "model" not in calls[1] and "variant" not in calls[1]
+
+
+def test_a_recorded_answer_survives_an_unreadable_usage_source_and_names_its_gap(tmp_path, monkeypatch):
+    """Usage is provenance, never a condition: a native transcript that cannot be read leaves the answer standing, with
+    the reason named on the receipt and on the 🧰 line; an unknown account and window are tolerated too."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")])
+
+    def unreadable(*args, **kwargs):
+        raise RuntimeError("the native usage source cannot be read")
+    monkeypatch.setattr(answering, "read_conversation", unreadable)
+    monkeypatch.setattr(answering, "seat_provenance", lambda *a: (None, None))
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    facts = result["answerer"]
+    assert facts["usageUnavailable"] == "the native usage source cannot be read"
+    assert facts["toolCalls"] is None and facts["modelCalls"] is None and facts["asks"] is None
+    assert facts["contextWindowTokens"] is None and result["account"] is None
+    assert result["usage"] == {"input": None, "cacheRead": None, "cacheWrite": None, "output": None,
+                               "input_tokens": None, "output_tokens": None, "cache_read_input_tokens": None,
+                               "cache_creation_input_tokens": None}
+    line = answering.answerer_line(facts)
+    assert "native usage unavailable: the native usage source cannot be read" in line
+    assert not line.endswith("out")                      # no invented spend figures beside the gap
+
+
+def test_the_allocated_callback_carries_the_session_socket_and_agent_before_delivery(tmp_path, monkeypatch):
+    """start_quick's structured allocation callback is the receipt's identity source: keyword session, socket and agent,
+    recorded before the seat writes anything, so a restart finds the same seat by its socket."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")])
+    assert boom.result()["status"] == "ready"
+    assert boom.seat.allocated_kwargs == [{"session": SID, "socket": "[ap:CAPT0]", "agent": "quick-opus55-xhigh"}]
+    # The claim was saved with no session; the allocated identity is saved before the file is read.
+    claim_index = next(i for i, event in enumerate(boom.events)
+                       if "seats" in event and event["seats"]["answerer"][0].get("startedAt")
+                       and event["seats"]["answerer"][0].get("session") is None)
+    identity_index = next(i for i, event in enumerate(boom.events)
+                          if "seats" in event and event["seats"]["answerer"][0].get("session") == SID)
+    usable_index = next(i for i, event in enumerate(boom.events)
+                        if "seats" in event and event["seats"]["answerer"][0].get("usable"))
+    assert claim_index < identity_index < usable_index
+
+
+# ----------------------------------------------------------------------------- an owner restarted mid-answer
+
+def test_a_restart_from_a_claimed_start_adopts_the_session_and_never_repeats_the_start(tmp_path, monkeypatch):
+    """A claimed row with no session id yet: the restarted owner finds the seat on the socket and adopts it."""
+    scratch = tmp_path / "run"
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("The answer the claimed seat wrote.\n", encoding="utf-8")
+    row = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
+           "session": None, "socket": "[ap:CLAIMED]", "startedAt": 1_700_000_000.0, "end": None,
+           "deliverable": str(scratch / "answer.md"), "unchecked": str(scratch / "unchecked.md"),
+           "nudged": False, "reasons": []}
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan()],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]},
+                                     seats={"answerer": [row]}))
+    boom.seat.adopt = SID
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer the claimed seat wrote.\n"
+    assert boom.seat.starts == [] and boom.seat.adopts == ["[ap:CLAIMED]"]
+    assert boom.run["seats"]["answerer"][0]["session"] == SID
+    assert boom.run["answerSessionId"] == SID
+    assert boom.wf.calls == []          # no clause read, no socket capture: that start is over
+
+
+def test_a_restart_naming_the_legacy_seat_collects_it_and_never_starts_one(tmp_path, monkeypatch):
+    """A receipt written before the seats list existed (answerSessionId and answerSocket only) is adopted the same way."""
+    scratch = tmp_path / "run"
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("The answer from the seat's file.\n", encoding="utf-8")
+    run = run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]},
+                     answerSessionId=SID, answerSocket="[ap:OLD]",
+                     answerPath=str(scratch / "answer.md"), uncheckedPath=str(scratch / "unchecked.md"))
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan()], run=run)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer from the seat's file.\n"
+    assert boom.seat.starts == [] and boom.seat.waited == [(SID, 540)]
+    assert boom.run["seats"]["answerer"][0]["socket"] == "[ap:OLD]"
+    assert boom.wf.calls == []
+
+
+def test_a_restart_after_the_nudge_was_sent_collects_that_turn_and_never_sends_it_again(tmp_path, monkeypatch):
+    """A row with nudged=True, its nudge socket recorded and no end: the restarted owner waits on the same seat."""
+    scratch = tmp_path / "run"
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("The answer from the nudge turn.\n", encoding="utf-8")
+    row = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
+           "session": SID, "socket": "[ap:CAPT0]", "startedAt": 1_700_000_000.0, "end": None,
+           "deliverable": str(scratch / "answer.md"), "unchecked": str(scratch / "unchecked.md"),
+           "nudged": True, "nudgeSocket": "[ap:CAPT1]", "reasons": []}
+    # This row's turn was already sent (nudged), so no start and no resume: the restarted owner only waits on it.
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="unused")],
+                      run=run_record(tmp_path, seats={"answerer": [row]}))
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer from the nudge turn.\n"
+    assert boom.seat.starts == [] and boom.seat.resumes == []      # that turn is already sent; collect it only
+    assert boom.seat.waited == [(SID, 540)]
+    assert result["answerer"]["completionTurn"] is True
+    assert boom.run["seats"]["answerer"][0]["nudged"] is True
+
+
+def test_a_start_that_allocated_a_session_then_failed_is_adopted_not_repeated(tmp_path, monkeypatch):
+    """A start cut off after its session exists is that session's to finish: the socket is reconciled and the same seat
+    is collected, never started again, and the recorded start error stays diagnosis on the row."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer from the allocated seat.\n")],
+                      choices=("quick-opus55-xhigh", "quick-opus55-max"))
+    original = boom.seat.start_quick
+
+    def allocated_then_failed(**kwargs):
+        original(**kwargs)          # allocates the identity, writes the file, then the send is lost
+        raise SystemExit("the first message's reply was lost")
+    monkeypatch.setattr(answering.seat, "start_quick", allocated_then_failed)
+    boom.seat.adopt = SID
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer from the allocated seat.\n"
+    assert len(boom.seat.starts) == 1 and boom.seat.adopts == []        # allocated was recorded; no reconcile needed
+    row = boom.run["seats"]["answerer"][0]
+    assert row["session"] == SID and any("reply was lost" in reason for reason in row["reasons"])
+    assert len(boom.run["seats"]["answerer"]) == 1                      # no fallback beside a live session
+
+
+def test_a_claimed_start_with_no_session_on_its_socket_fails_that_rung_and_moves_once(tmp_path, monkeypatch):
+    """A claimed row with startedAt but no session id (the start's own fate unknown) is reconciled first: no session
+    on its socket proves that rung failed, and one fallback starts. No start is repeated on the claimed socket."""
+    scratch = tmp_path / "run"
+    scratch.mkdir(parents=True)
+    row = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
+           "session": None, "socket": "[ap:CLAIMED]", "startedAt": 1_700_000_000.0, "end": None,
+           "deliverable": str(scratch / "answer.md"), "unchecked": str(scratch / "unchecked.md"),
+           "nudged": False, "reasons": []}
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="unused"),
+                                              Plan(answer="The fallback seat's answer.\n")],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh", "quick-opus55-max"]},
+                                     seats={"answerer": [row]}))
+    boom.seat.adopt = None                       # proved absence on the claimed socket
+    result = boom.result()
+    assert result["status"] == "ready", result.get("error")
+    assert result["text"] == "The fallback seat's answer.\n"
+    assert boom.seat.adopts == ["[ap:CLAIMED]"]
+    first, second = boom.run["seats"]["answerer"]
+    assert first["failed"] is True and first["end"] == {"phase": "gone", "category": "start failed"}
+    assert first["deliverableError"] == "No session on its claimed socket."
+    assert second["rung"] == 1 and second["socket"] == "[ap:CAPT0]"   # the fake's first capture, a fresh socket
+    assert [start["agent"] for start in boom.seat.starts] == ["quick-opus55-max"]   # never the claimed rung again
+
+
+# ----------------------------------------------------------------------------- the no-Chinese rule at the start
+
+def test_a_company_facing_run_briefs_no_web_lookups_and_answers_on_its_allow_listed_rung(tmp_path, monkeypatch):
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]}, noChinese=True))
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert "No web lookups: this program is company-facing." in boom.seat.starts[0]["attachment"]
+    assert result["answerer"]["noChinese"] is True
+
+
+def test_a_saved_chinese_rung_is_refused_before_any_start_under_the_no_chinese_rule(tmp_path, monkeypatch):
+    """The start-time allow-list refusal is the one refusal, and it protects a named property: nothing starts."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-ds41go-flash"]}, noChinese=True))
+    result = boom.result()
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert "is not allowed under the no-Chinese rule; not started." in result["error"]
+    assert boom.seat.starts == []
+
+
+def test_answerer_start_opts_out_of_socket_result_instructions(tmp_path, monkeypatch):
+    """prepare_answer forbids writing ## Result in Workflowy; answer() tells start_quick socket_result=False."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-neon-xhigh"]}, noChinese=True))
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert boom.seat.starts[0]["socket_result"] is False
+    assert "**Never** write in Workflowy (no `## Result`" in boom.seat.starts[0]["attachment"]

@@ -52,7 +52,8 @@ class RecordingHost:
             assert first["backend"] == "antigravity" and first["session"] == eid
             assert first["result_boundary"] == json.loads(params["labels"]["result_boundary"])
             assert first["result_boundary"]["message_uuid"] == first["message_id"]
-            assert first["result_boundary"]["marker"] in first["text"]
+            if getattr(self, "require_result_marker", True):
+                assert first["result_boundary"]["marker"] in first["text"]
             self.rows.setdefault(eid, {
                 **params, "execution_id": eid, "host_uuid": params["host_uuid"], "generation": 1,
                 "backend": "antigravity", "role": "worker", "phase": "running" if self.setup else "starting",
@@ -147,6 +148,156 @@ def launch():
 
 def eid_of(host):
     return next(iter(host.rows))
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_logged_preload_failure_retries_only_one_never_written_start(host, monkeypatch, capsys, failures):
+    original = host.call
+    launches = []
+    allocations = []
+
+    def allocated(**identity):
+        allocations.append(identity)
+        assert identity["session"] == launches[-1]
+        assert host.rows[identity["session"]]["ready"] is True
+        assert not host.writes
+
+    def start():
+        return oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
+
+    def call(method, **params):
+        answer = original(method, **params)
+        if params.get("operation") == "launch":
+            launches.append(answer["execution_id"])
+            if len(launches) <= failures:
+                witness = {"pid": 100 + len(launches), "start_ticks": "fixture"}
+                run = "/fixture/" + answer["host_uuid"]
+                answer.update(
+                    ready=False, phase="attention", owner="gone", state="setup failed",
+                    run_dir=run, process_witness=witness,
+                    owner_evidence={"process_witness": witness, "generation": 1, "run_dir": run,
+                                    "process_checked": True, "process_absent": True, "lock_held": False},
+                    start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": True})
+        return answer
+
+    monkeypatch.setattr(host, "call", call)
+    if failures == 2:
+        with pytest.raises(oc_agy.McpPreloadFailed) as caught:
+            start()
+        assert caught.value.reason_code == "mcp_preload_failed"
+        assert caught.value.execution_id == launches[-1]
+    else:
+        assert start() == launches[-1]
+    assert len(launches) == 2 and launches[0] != launches[1]
+    assert len(host.writes) == 2 - failures
+    assert allocations == ([] if failures == 2 else [
+        {"session": launches[-1], "socket": SOCKET, "agent": ALIAS}])
+    assert capsys.readouterr().out.count("retrying once") == 1
+    for eid in launches[:failures]:
+        first = json.loads(oc_seat.first_input_path(eid).read_text())
+        assert first["state"] == "never written" and first["start_failure"]["closed"] is True
+        assert first["result_boundary"]["execution_id"] == eid
+        assert not any(key[0] == eid for key in host.receipts)
+    if failures == 1:
+        first = json.loads(oc_seat.first_input_path(launches[-1]).read_text())
+        assert host.writes[0]["message_uuid"] == first["message_id"]
+        assert first["result_boundary"]["marker"] in host.writes[0]["submitted"]
+
+
+def test_unclosed_preload_failure_never_replaces_a_possible_owner(host, monkeypatch):
+    original = host.call
+
+    def call(method, **params):
+        answer = original(method, **params)
+        if params.get("operation") == "launch":
+            answer.update(ready=False, phase="attention", state="setup failed",
+                          start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False})
+        return answer
+
+    monkeypatch.setattr(host, "call", call)
+    with pytest.raises(oc_backend.SeatError) as caught:
+        launch()
+    assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
+    assert len(host.rows) == 1 and not host.writes
+
+
+@pytest.mark.parametrize("interrupted", [
+    {"owner": "gone", "phase": "attention"},
+    {"owner": "unknown", "phase": "unknown"},
+    {"owner": "owned", "phase": "attention",
+     "protocol_unknown_reason": "observer attached during incomplete native setup; setup is not replayed"},
+], ids=["owner gone", "owner unknown", "protocol unknown reason"])
+def test_wait_ready_stops_polling_interrupted_closing_failed_start(host, interrupted):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False},
+        reasons=["Native MCP preload failed before first input: context deadline exceeded"],
+        **interrupted)
+    sleeps = []
+
+    def no_spin(_):
+        sleeps.append(1)
+        if len(sleeps) >= 3:
+            raise AssertionError("wait_ready spun on an interrupted closing failed start")
+
+    with pytest.raises(oc_backend.SeatError) as caught:
+        oc_agy.wait_ready(host, eid, sleep=no_spin)
+    assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
+    assert sleeps == []
+
+
+def test_wait_ready_polls_owned_closing_failed_start_until_closed(host):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, owner="owned", phase="attention", state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False})
+    laps = []
+
+    def progress(_):
+        laps.append(1)
+        if len(laps) == 2:
+            host.rows[eid]["start_failure"]["closed"] = True
+            host.rows[eid]["owner"] = "gone"
+            host.rows[eid]["state"] = "setup failed"
+
+    with pytest.raises(oc_agy.McpPreloadFailed) as caught:
+        oc_agy.wait_ready(host, eid, sleep=progress)
+    assert caught.value.execution_id == eid
+    assert len(laps) == 2
+
+
+def test_allocation_callback_records_native_identity_before_delivery(host):
+    events = []
+
+    def allocated(**identity):
+        events.append(identity)
+        assert identity["session"] in host.rows
+        assert host.writes == []
+
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
+    assert events == [{"session": eid, "socket": SOCKET, "agent": ALIAS}]
+    assert len(host.writes) == 1
+
+
+def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
+    host.require_result_marker = False
+    brief = "**Never** write in Workflowy (no `## Result`: write answer.md only)."
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM,
+                              attachment=brief, socket_result=False)
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    row = host.rows[eid]
+    assert brief in first["text"]
+    assert "When you land this assignment's ## Result or PARTIAL" not in first["text"]
+    assert "Result execution:" not in first["text"]
+    assert first["result_boundary"]["execution_id"] == eid
+    assert json.loads(row["labels"]["result_boundary"]) == first["result_boundary"]
+
+
+def test_backend_resume_capability_fact():
+    assert oc_seat.backend_supports_resume("ses_abc123") is True
+    assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True
+    assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is False
 
 
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
@@ -522,10 +673,16 @@ def test_current_attributed_result_collects_by_id_and_socket_without_removing_hi
     host.socket_note += f"\n{heading}\n\n{boundary['marker']}\nCurrent assignment report.\n"
     monkeypatch.setattr(oc_socket_wait, "boom_wait", lambda *a, **k: None)
     capsys.readouterr()
-    assert oc_seat.main(["wait", eid, "--max", "0"]) == 0
-    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == 0
+    # Main's shared landing contract accepts literal level-two headings, not bold text.
+    expected = 4 if heading == "**PARTIAL**" else 0
+    assert oc_seat.main(["wait", eid, "--max", "0"]) == expected
+    assert oc_seat.main(["wait", "--socket", SOCKET, "--max", "1"]) == expected
     output = capsys.readouterr().out
-    assert "Current assignment report." in output and "Previous report retained" not in output
+    if expected == 0:
+        assert "Current assignment report." in output
+    else:
+        assert "NEEDS ATTENTION" in output and "Current assignment report." not in output
+    assert "Previous report retained" not in output
     assert host.socket_note.startswith(old) and len(host.writes) == 1
 
 
@@ -578,3 +735,41 @@ def test_result_transport_unknown_and_no_map_attachment_input_remain_exact(host)
     def unavailable(_):
         raise OSError("Socket transport unavailable")
     assert oc_agy.collection(record, read=unavailable)[0] == 5
+
+
+def test_collection_reads_structured_result_header_fields_and_rejects_fakes(host):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    boundary = json.loads(record["labels"]["result_boundary"])
+    mid = boundary["message_uuid"]
+
+    # Structured Result header fields immediately after ## Result / ## PARTIAL collect cleanly.
+    for header in (
+        f"execution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"message_uuid: {mid}\nexecution_id: {eid}\n",
+        f"execution_id: {eid}\nfirst_input: {mid}\n",
+        f"Result execution: {eid} | input: {mid}\n",
+        f"Result execution: {eid} - first_input {mid}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{header}\nTyped attribution landed.\n"
+        code, text = oc_agy.collection(record)
+        assert code == 0 and "Typed attribution landed." in text
+
+    # Structured header in body/quote/fence or with conflicting/wrong fields is rejected.
+    for bad in (
+        f"Old prose.\nexecution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"> execution_id: {eid}\n> message_uuid: {mid}\n",
+        f"```yaml\nexecution_id: {eid}\nmessage_uuid: {mid}\n```\n",
+        f"execution_id: agy-{uuid.uuid4()}\n{boundary['marker']}\n",
+        f"execution_id: {eid}\nmessage_uuid: {uuid.uuid4()}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{bad}\nShould not collect.\n"
+        assert oc_agy.collection(record)[0] == 4
+
+
+def test_oc_agy_wait_has_no_terminal_side_channel():
+    import inspect
+    assert "terminal" not in inspect.signature(oc_agy.wait).parameters
+    with pytest.raises(TypeError):
+        oc_agy.wait("agy-" + str(uuid.uuid4()), max_s=0, terminal={})

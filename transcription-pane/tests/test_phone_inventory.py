@@ -37,6 +37,7 @@ class PhoneInventoryTests(unittest.TestCase):
         self.port = self.httpd.server_address[1]
 
     def tearDown(self):
+        self.reader.claude_list.close()
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join()
@@ -46,9 +47,9 @@ class PhoneInventoryTests(unittest.TestCase):
         self.host = FleetHost(records)
         self.reader.client = self.reader.command_client = self.host
 
-    def request(self, **query):
+    def request(self, headers=None, **query):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
-        connection.request('GET', '/api/claude/sessions?' + urlencode(query))
+        connection.request('GET', '/api/claude/sessions?' + urlencode(query), headers=headers or {})
         response = connection.getresponse()
         result = response.status, json.loads(response.read())
         connection.close()
@@ -134,7 +135,7 @@ class PhoneInventoryTests(unittest.TestCase):
                 answered.set()
 
         # The full HTTP path includes label_sessions, not just the facade's projection.
-        with self.history.lock, patch.object(self.history, 'created_for_uuid',
+        with self.history.lock, patch.object(self.history, 'transcript_created',
                 side_effect=AssertionError('host creation must not read a transcript')):
             thread = threading.Thread(target=read)
             thread.start()
@@ -153,7 +154,39 @@ class PhoneInventoryTests(unittest.TestCase):
                                    'last_activity_at': 300}, 100),
                                  ({'context_generation_started_at': 200, 'last_activity_at': 300}, 200),
                                  ({'last_activity_at': 300}, 300), ({}, 0)):
-            self.assertEqual(self.reader._record_created(fields), expected)
+            value = record(1)
+            for key in ('first_launched_at', 'context_generation_started_at', 'last_activity_at'):
+                value.pop(key, None)
+            value.update(fields)
+            with patch.object(self.history, 'transcript_created',
+                              side_effect=AssertionError('host creation must not read a transcript')):
+                built = self.reader._list_row(value, None, None)
+            self.assertEqual(built['createdAt'], expected or None)
+
+    def test_host_rows_without_a_missing_manager_label_do_not_locate_transcripts(self):
+        rows = [
+            {'source': 'host', 'uuid': 'worker', 'displayRole': 'worker', 'createdAt': 123},
+            {'source': 'host', 'uuid': 'conductor', 'displayRole': 'conductor', 'createdAt': 234},
+            {'source': 'host', 'uuid': 'manager', 'displayRole': 'manager',
+             'sessionLabel': 'Manager-Session-999-b', 'createdAt': 345},
+        ]
+        with patch.object(self.history, '_host_transcript',
+                          side_effect=AssertionError('no native field is needed')):
+            self.assertIs(self.history.label_sessions(rows), rows)
+        self.assertEqual([row['createdAt'] for row in rows], [123, 234, 345])
+        self.assertEqual(rows[-1]['sessionLabel'], 'Manager-Session-999-b')
+
+    def test_unlabelled_manager_still_locates_its_own_label_without_a_creation_read(self):
+        manager = record(1)
+        self.native_transcript(manager['native_uuid'])
+        row = {'source': 'host', 'uuid': manager['native_uuid'], 'cwd': manager['cwd'],
+               'displayRole': 'manager', 'createdAt': 123}
+        with patch.object(self.history, '_host_transcript', wraps=self.history._host_transcript) as locate, \
+                patch.object(self.history, 'transcript_created',
+                             side_effect=AssertionError('the host creation is already known')):
+            self.history.label_sessions([row])
+        self.assertEqual(locate.call_count, 1)
+        self.assertEqual((row['createdAt'], row['sessionLabel']), (123, 'Manager-Session-999'))
 
     def test_list_request_logs_one_timing_line_without_changing_the_answer(self):
         self.install([record(1)])
@@ -178,6 +211,20 @@ class PhoneInventoryTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'read-failure')
                 self.assertIn('the App could not read the Claude host response', result['error'])
                 history_scan.assert_not_called()
+
+    def test_timed_line_counts_full_lists_per_tab_not_per_delta(self):
+        self.install([record(1)])
+        output = StringIO()
+        headers = {'X-Pane-Tab': 'phone-count-' + str(uuid.uuid4())}
+        with patch.object(server.sys, 'stderr', output):
+            _, first = self.request(headers=headers, role='Manager', details='0', native='0')
+            _, delta = self.request(headers=headers, role='Manager', since=first['version'], details='0', native='0')
+        lines = [json.loads(line.removeprefix('claude list ')) for line in output.getvalue().splitlines()
+                 if line.startswith('claude list ')]
+        self.assertEqual([line['full_lists'] for line in lines], [1, 1])
+        self.assertEqual([line['full_list'] for line in lines], [True, False])
+        self.assertEqual([line['delta'] for line in lines], [False, True])
+        self.assertTrue(all(line['bytes'] > 0 for line in lines))
 
     def test_more_than_64_managers_continuations_bound_to_role_and_independent_scans(self):
         count = HOST_INVENTORY_PAGE + 6  # more than one page of Managers

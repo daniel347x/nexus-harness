@@ -8,12 +8,25 @@ import struct
 import sys
 import time
 
+from .errors import (EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR, OPERATION_FAILED, QUESTIONS_NOT_READY,
+                     QUESTION_REFUSED, READER_UNAVAILABLE, UNKNOWN_METHOD, decode_error, error_code, error_object,
+                     is_reader_unavailable_reply)
 from .host import SOCKET_PATH
 from .wire import IPC_LIMIT, read_packet, write_packet
 
 
 class HostError(RuntimeError):
-    pass
+    """A host refusal/failure decoded by :func:`unpack`; carries canonical ``error`` ({code, message, extra})."""
+    def __init__(self, message='', *, code=None, extra=None, error=None):
+        super().__init__(message)
+        if isinstance(error, dict):
+            self.error = error_object(error.get('code') or code or OPERATION_FAILED,
+                                      error.get('message') if isinstance(error.get('message'), str) else str(message),
+                                      error.get('extra') if extra is None else extra)
+        else:
+            self.error = error_object(code or OPERATION_FAILED, str(message), extra)
+        self.code = self.error['code']
+        self.extra = self.error['extra']
 
 
 class HostNotSent(OSError):
@@ -29,9 +42,18 @@ class HostReplyLost(HostError):
 
 class ReaderUnavailable(HostReplyLost):
     """The host's read process could not take this read now (stopped, starting, frozen or busy): the host answered
-    ``{"ok": false, "error": "ReaderUnavailable"}`` and read nothing (contract rev 1 §6). A required call
-    (``connect_wait=True``) waits and asks again under the connect-wait rules; an observer makes one attempt and reports
-    it as a host gap. A HostReplyLost, so a caller not yet taught this name already reports UNKNOWN, never an error."""
+    ``reader_unavailable`` (exact legacy 3-key ``{"ok": false, "error": "ReaderUnavailable"}`` or canonical error
+    object) and read nothing (contract rev 1 §6, Contract C §1 [ap:S1WYLR]). A required call (``connect_wait=True``)
+    waits and asks again under the connect-wait rules; an observer makes one attempt and reports it as a host gap.
+    A HostReplyLost, so a caller not yet taught this name already reports UNKNOWN, never an error."""
+    def __init__(self, message='', *, error=None):
+        if isinstance(error, dict):
+            err = error_object(READER_UNAVAILABLE,
+                               error.get('message') if isinstance(error.get('message'), str) else str(message),
+                               error.get('extra'))
+        else:
+            err = error_object(READER_UNAVAILABLE, str(message))
+        super().__init__(message, error=err)
 
 
 def host_wait_notice(path, waited):
@@ -90,23 +112,28 @@ def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None,
 
 
 def reader_unavailable(response):
-    """Exactly the well-formed refusal ``{"ok": false, "error": "ReaderUnavailable"[, "message": text]}``; nothing
-    else (a malformed reply is never taken for "nothing happened")."""
-    return (isinstance(response, dict) and response.get('ok') is False
-            and response.get('error') == 'ReaderUnavailable' and set(response) <= {'ok', 'error', 'message'}
-            and isinstance(response.get('message', ''), str))
+    """True only for a well-formed ReaderUnavailable refusal (exact legacy 3-key, canonical dict error, or
+    additive code); a malformed reply is never taken for "nothing happened"."""
+    return is_reader_unavailable_reply(response)
 
 
 def unpack(response):
-    if (not isinstance(response, dict) or type(response.get('ok')) is not bool
-            or (response['ok'] and 'result' not in response)
-            or (not response['ok'] and not isinstance(response.get('error'), str))):
+    if not isinstance(response, dict) or type(response.get('ok')) is not bool:
         raise HostReplyLost('IPC response lost: invalid host envelope; query exact receipt, never resend')
-    if reader_unavailable(response):
-        raise ReaderUnavailable(f"ReaderUnavailable: {response.get('message') or 'the read process is not running'}")
-    if not response.get('ok'):
-        raise HostError(f"{response.get('error')}: {response.get('message')}")
-    return response['result']
+    if response['ok']:
+        if 'result' not in response:
+            raise HostReplyLost('IPC response lost: invalid host envelope; query exact receipt, never resend')
+        return response['result']
+    decoded = decode_error(response)
+    if decoded is None:
+        raise HostReplyLost('IPC response lost: invalid host envelope; query exact receipt, never resend')
+    err_obj, legacy_type = decoded
+    if err_obj['code'] == READER_UNAVAILABLE:
+        msg = err_obj['message'] or 'the read process is not running'
+        raise ReaderUnavailable(f"ReaderUnavailable: {msg}", error=err_obj)
+    display = (f"{legacy_type}: {response.get('message')}" if legacy_type is not None
+               else f"{err_obj['code']}: {err_obj['message']}")
+    raise HostError(display, error=err_obj)
 
 
 def _list_requests(params):
@@ -116,7 +143,7 @@ def _list_requests(params):
         try:
             reply = yield {**params, 'paged': True, 'cursor': cursor}
         except Exception as error:
-            if cursor is None or restarted or 'invalid or stale list cursor' not in str(error):
+            if cursor is None or restarted or error_code(error) != INVALID_LIST_CURSOR:
                 raise
             # The cursor came from this walk and its selection has not changed. It is
             # read-only, so discard that incarnation's prefix and enumerate afresh once.
@@ -310,33 +337,29 @@ SESSION_INCLUDES = ('recovery', 'last_receipt', 'synthetic')
 _FALLBACK = {'version': None, 'fallback': True}
 QUESTIONS = ('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts')
 _OLD_HOST = object()
-# The two exact refusals of a host that does not answer the questions now: an older host's unknown verb, and a new
-# host whose Catalog has not yet given every record its card (its first build; it announces no `questions` until then,
-# [ap:BQKQDF] item 24). Either sends a helper the old way; nothing else does.
-_NOT_ANSWERING = ('ValueError: unknown method',
-                  'RuntimeError: the Catalog is still building its cards: questions are not announced yet')
 
 
 # @beacon[
 #   id=opc@client._ask,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only a host that does not answer the questions now (an older host's exact unknown-method refusal, or a new host still building its cards, item 24) sends the helper to its old way (list_all, version None, fallback True). A new host's QuestionRefused is raised as one, a ReaderUnavailable as it came; store and version pass through unchanged.,
+#   comment=The question helpers' fast path (ruling 55): ask the question verb first, no health call and no cache; only a host answering unknown_method or questions_not_ready (item 24) sends the helper to its old way (list_all, version None, fallback True). question_refused is raised as QuestionRefused, ReaderUnavailable as it came; store and version pass through unchanged.,
 # ]
 def _ask(call, question, **params):
-    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on a host that does not
-    answer the questions now (an older host's exact ``unknown method``; a new host still building its cards, item 24).
-    A new host's refusal is raised as QuestionRefused; anything else (ReaderUnavailable included) is raised as it
-    came, never turned into the old way."""
+    """The question itself, first (§4, ruling 55): its answer unchanged, or ``_OLD_HOST`` on a host answering
+    ``unknown_method`` or ``questions_not_ready`` (item 24). ``question_refused`` is raised as QuestionRefused;
+    anything else (ReaderUnavailable included) is raised as it came, never turned into the old way."""
     try:
         return call(question, **{key: value for key, value in params.items() if value is not None})
     except Exception as error:
-        text = str(error)
-        if text.endswith(_NOT_ANSWERING) and not isinstance(error, ReaderUnavailable):
-            return _OLD_HOST
-        if 'QuestionRefused: ' in text and not isinstance(error, ReaderUnavailable):
-            from .catalog import QuestionRefused
-            raise QuestionRefused(text.split('QuestionRefused: ', 1)[1]) from None
+        if not isinstance(error, ReaderUnavailable):
+            code = error_code(error)
+            if code in (UNKNOWN_METHOD, QUESTIONS_NOT_READY):
+                return _OLD_HOST
+            if code == QUESTION_REFUSED:
+                from .catalog import QuestionRefused
+                msg = (getattr(error, 'error', None) or {}).get('message') or str(error)
+                raise QuestionRefused(msg) from None
         raise
 
 
@@ -406,8 +429,9 @@ def ask_session(call, id, *, fields='card', include=(), window_for=None):
         _refuse('window_for names a model')
     try:
         record = call('state', execution_id=eid)
-    except HostError as error:
-        if 'unknown exact execution ID' not in str(error):
+    except Exception as error:
+        if (isinstance(error, (HostReplyLost, ReaderUnavailable)) or getattr(error, 'lost', False)
+                or error_code(error) != EXECUTION_NOT_FOUND):
             raise
         record = None
     answer = {'row': None, **_FALLBACK}

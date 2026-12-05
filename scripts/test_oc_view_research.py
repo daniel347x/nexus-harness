@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import json
 import sys
-import urllib.error
 from pathlib import Path
 
 import pytest
@@ -17,13 +16,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view_research as research
 import oc_view_story as S
+from seat_turn import TurnEnd
+
+# The one boom gatherer ladder (the design's data): a first open rung and one fallback. A test sets its own where it
+# wants one rung or a company-facing order.
+DEFAULT_SEATS = ("quick-grok47sub-xhigh", "quick-glm54sub-max")
 
 
-def run_record(tmp_path, **changes):
+def run_record(tmp_path, *, choices=DEFAULT_SEATS, **changes):
+    """A run record; `choices` freezes the gatherer's seat choices, as prepare_seats would (None: no fixed choice)."""
     return {"runId": "research-test-run", "target": "[ap:TARGET]", "program": "01234567-89ab-cdef-0123-456789abcdef",
             "title": "Gapless handoff", "mode": "summary", "hint": None, "kind": "full", "regather": False,
             "scratch": str(tmp_path), "result": None, "gathererParent": "[ap:MGRDOC]", "previous": {},
-            "configuration": {"model": "sealed-writer", "effort": "high", "policy": "story-v2"}, **changes}
+            "configuration": {"model": "sealed-writer", "effort": "high", "policy": "story-v2"},
+            **({"seatChoices": {"gatherer": list(choices)}} if choices else {}), **changes}
 
 
 def source_bundle(**changes):
@@ -37,16 +43,21 @@ def source_bundle(**changes):
 
 
 class FakeWF:
-    def __init__(self, replies=None):
+    def __init__(self, replies=None, sockets=None):
         self.calls, self.prompt = [], None
         self.replies = replies or {}
+        self.sockets = list(sockets or [])
+        self.captures, self.minted = [], []
 
     async def call(self, family, verb, params=None):
         params = dict(params or {})
         self.calls.append((family, verb, params))
         if (family, verb) == ("anchor", "point.capture"):
             self.prompt = params["content"]
-            return json.dumps({"success": True, "detail": {"ap_id": "[ap:GATHER]"}})
+            self.captures.append(params)
+            socket = self.sockets.pop(0) if self.sockets else "[ap:GATHER]"
+            self.minted.append(socket)
+            return json.dumps({"success": True, "detail": {"ap_id": socket}})
         locator = params.get("node_handle", params.get("root_handle", family + "." + verb))
         reply = self.replies.get(locator, self.replies.get((family, verb), "[name: not editable] Source\n\nActual source body."))
         if isinstance(reply, BaseException):
@@ -59,60 +70,138 @@ def output_manifest(prompt):
                      if line.startswith("Output manifest: ")))
 
 
-def fake_native(monkeypatch, wf, manifest=None, waits=(0,), allocation_check=None):
-    launches, observations = [], []
-    native_id = "ses_ACTUAL_NATIVE_ID"
+class ScriptExhausted(BaseException):
+    """The test's scripted seat ends ran out: a loud stop, never a silent re-arm."""
 
-    def start(**kwargs):
-        launches.append(kwargs)
-        print(f"⚡ QUICK WORKER {native_id} · quick-sol61-high (openai/gpt-6.1-sol · high) · socket [ap:GATHER]", flush=True)
-        if allocation_check:
-            allocation_check(native_id)
-        if manifest is not None:
-            text = manifest(wf.prompt) if callable(manifest) else manifest
-            output_manifest(wf.prompt).write_text(text, encoding="utf-8")
-        print("Native prompt delivery is acknowledged.")
-        return native_id
 
-    statuses = iter(waits)
+def typed_phase(code):
+    return {0: "done", 2: "running", 4: "attention", 5: "unknown", "gone": "gone"}.get(code, "unknown")
 
-    def wait(sid, max_s, *, terminal=None):
-        observations.append((sid, max_s))
-        print("Native wait diagnostic.")
-        value = next(statuses)
-        if isinstance(value, tuple):
-            code, facts = value
-            assert terminal == {"socket": "[ap:GATHER]"}
-            terminal.update(facts)
-            return code
-        return value
 
-    usage = {"gatherer": {"sessionId": native_id, "status": "available", "input": 42, "cost": 0.25},
-             "helpers": [{"sessionId": "ses_HELPER", "status": "partial", "input": None}]}
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    monkeypatch.setattr(research.seat, "wait_any", wait)
-    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: usage)
-    monkeypatch.setattr(research.pack, "warm", lambda *a, **k: pytest.fail("A render-only research adapter must not park a seat."))
-    return launches, observations, usage
+class FakeSeats:
+    """Deterministic seats for the one boom lifecycle: start, wait, typed turn end and resumed turn.
+
+    `script` is one (native wait exit, typed phase) pair per wait, in order; "gone" raises from the wait as the
+    backend does. `manifests` holds one value per started seat (None, text, or a callable(path)); `on_resume(index,
+    path, wf)` runs when a nudge resumes that seat. Allocation, adopts, waits and resumes are all recorded, and no
+    live session, posture or Workflowy is read."""
+
+    def __init__(self, monkeypatch, wf, *, script=((0, "done"),), manifests=(), on_resume=None, sessions=(),
+                 adopt=None, resume_code=0, usage=None, error_text="the provider refused this turn",
+                 error_category="provider", allocation_check=None, fail_starts=(), on_start=None):
+        self.wf, self.script = wf, list(script)
+        self.manifests, self.on_resume = list(manifests), on_resume
+        self.session_ids, self.adopt, self.resume_code = list(sessions), adopt, resume_code
+        self.error_text, self.error_category = error_text, error_category
+        self.allocation_check, self.fail_starts, self.on_start = allocation_check, set(fail_starts), on_start
+        self.usage = usage
+        self.launches, self.sessions, self.waits, self.ends, self.resumes, self.adopted = [], [], [], [], [], []
+        self.manifest_paths, self._phase = [], None
+        monkeypatch.setattr(research.seat, "start_quick", self.start)
+        monkeypatch.setattr(research.seat, "wait_any", self.wait)
+        monkeypatch.setattr(research, "turn_end", self.turn_end)
+        monkeypatch.setattr(research.seat, "cmd_resume", self.resume)
+        monkeypatch.setattr(research, "_session_on_socket", self.session_on_socket)
+        monkeypatch.setattr(research, "_collect_native_usage", self.collect)
+
+    def start(self, **kwargs):
+        index = len(self.launches)
+        self.launches.append(kwargs)
+        path = output_manifest(self.wf.prompt)
+        self.manifest_paths.append(path)
+        if index in self.fail_starts:
+            raise SystemExit(self.error_text)
+        sid = self.session_ids[index] if index < len(self.session_ids) else f"ses_SEAT_{index + 1}"
+        self.sessions.append(sid)
+        if kwargs.get("allocated"):
+            kwargs["allocated"](session=sid, socket=kwargs["socket"], agent=kwargs["agent"])
+        if self.allocation_check:
+            self.allocation_check(index, sid, path)
+        if self.on_start:
+            self.on_start(index, sid, path, self.wf)
+        text = self.manifests[index] if index < len(self.manifests) else None
+        text = text(path) if callable(text) else text
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        return sid
+
+    def wait(self, sid, max_s):
+        self.waits.append((sid, max_s))
+        print("Native wait diagnostic.", flush=True)
+        if not self.script:
+            raise ScriptExhausted("the scripted seat ends ran out")
+        code, phase = self.script.pop(0)
+        self._phase = phase
+        if code == "gone":
+            raise SystemExit("the session no longer exists")
+        return code
+
+    def turn_end(self, sid):
+        self.ends.append(sid)
+        phase, self._phase = self._phase, None
+        reasons = (self.error_text,) if phase == "attention" else ()
+        error = {"category": self.error_category, "text": self.error_text} if phase == "attention" else None
+        return TurnEnd(phase=phase, error=error, reasons=reasons)
+
+    def resume(self, args):
+        self.resumes.append(args)
+        index = self.sessions.index(args.sid) if args.sid in self.sessions else 0
+        if self.on_resume:
+            self.on_resume(index, self.manifest_paths[index], self.wf)
+        return self.resume_code
+
+    def session_on_socket(self, row):
+        self.adopted.append(row["socket"])
+        return self.adopt(row) if callable(self.adopt) else self.adopt
+
+    def collect(self, sid):
+        return self.usage if self.usage is not None else {
+            "gatherer": {"sessionId": sid, "status": "unavailable"}, "helpers": []}
+
+
+def fake_native(monkeypatch, wf, manifest=None, waits=(0,), allocation_check=None, *, phases=None, usage=None):
+    """The happy-path seats: one typed end per wait (running/unknown while unfinished, done after a clean turn)."""
+    script = list(zip(waits, phases or [typed_phase(code) for code in waits]))
+    seats = FakeSeats(monkeypatch, wf, script=script, manifests=[manifest], allocation_check=allocation_check,
+                      sessions=("ses_ACTUAL_NATIVE_ID", "ses_ACTUAL_NATIVE_ID_2"),
+                      usage=usage or {"gatherer": {"sessionId": "ses_ACTUAL_NATIVE_ID", "status": "available",
+                                                   "input": 42, "cost": 0.25},
+                                      "helpers": [{"sessionId": "ses_HELPER", "status": "partial", "input": None}]})
+    return seats.launches, seats.waits, seats.usage
+
+
+def usable_manifest(tools, tmp_path):
+    """A deliverable the owner's own check renders to at least one usable item, in each mode."""
+    return "ap [ap:OUT001]\n" if tools else f"file {tmp_path / 'deterministic-packet.txt'}\n"
+
+
+def tool_wf():
+    return ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
+
 
 
 def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_is_quiet(tmp_path, monkeypatch, capsys):
     wf, events = FakeWF(), []
+    observed = []
 
     async def progress(**updates):
         events.append(updates)
 
-    def check(native_id):
-        assert any(event.get("sessionId") == native_id for event in events)
-        assert not any(event.get("phase") in ("ready", "publishing", "summarizing") for event in events)
+    def check(index, native_id, manifest_path):
+        observed.append((native_id, manifest_path, manifest_path.exists(),
+                         any(event.get("phase") in ("ready", "publishing", "summarizing") for event in events)))
 
     baseline = tmp_path / "deterministic-packet.txt"
     launches, waits, usage = fake_native(monkeypatch, wf, f"file {baseline}\n", waits=(2, 2, 0), allocation_check=check)
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=progress))
     expected = research.research_launch(research.DEFAULT_RESEARCH_AGENT)
-    assert expected["agent"] == "quick-grok47sub-high" and expected["model"].startswith("xai/grok-4.7")
+    assert expected["agent"] == "quick-grok47sub-xhigh" and expected["model"].startswith("xai/grok-4.7")
+    # The allocation is announced before delivery; nothing is ready, published or summarized on the way.
+    assert observed == [("ses_ACTUAL_NATIVE_ID", tmp_path / "research-manifest.txt", False, False)]
     # The standing gatherer's first message carries the frame inline (its brief stays its socket's note).
     attachment = launches[0].pop("attachment")
+    allocated = launches[0].pop("allocated")
+    assert callable(allocated)
     assert attachment == (tmp_path / "gatherer-first-message.md").read_text(encoding="utf-8")
     assert attachment.startswith("# The frame\nThe program's orientation, whole, as the writer gets it")
     assert launches == [{"agent": expected["agent"], "socket": "[ap:GATHER]", "model": expected["model"],
@@ -133,6 +222,27 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert "Native wait diagnostic." in (tmp_path / "gatherer.log").read_text()
     assert events[-1]["phase"] == "rendering"  # A stopped gatherer is not a published account.
     assert wf.prompt.count(str(tmp_path / "research-manifest.txt")) == 1
+    assert result["investigator"]["end"] == {"phase": "done", "category": None}
+    assert result["investigator"]["seats"][0]["socket"] == "[ap:GATHER]"
+
+
+def test_the_run_receipt_holds_the_seat_identity_the_moment_it_is_allocated(tmp_path, monkeypatch):
+    """The claim must be on the run's own record before delivery: a restarted owner adopts it from there, never
+    relaunches, and the progress receipt carries the same live rows."""
+    wf, events, snapshots = FakeWF(), [], []
+    run = run_record(tmp_path)
+
+    async def progress(**updates):
+        events.append(updates)
+
+    def check(index, native_id, manifest_path):
+        snapshots.append({"run": [row.get("session") for row in run["seats"]["gatherer"]],
+                          "events": [event.get("sessionId") for event in events]})
+
+    fake_native(monkeypatch, wf, f"file {tmp_path / 'deterministic-packet.txt'}\n", allocation_check=check)
+    asyncio.run(research.gather_research(run, source_bundle(), wf=wf, progress=progress))
+    assert snapshots[0]["run"] == ["ses_ACTUAL_NATIVE_ID"]
+    assert snapshots[0]["events"][-1] == "ses_ACTUAL_NATIVE_ID"
 
 
 def changes_bundle(**changes):
@@ -530,43 +640,57 @@ def test_missing_native_accounting_is_not_a_verified_zero(monkeypatch):
 
 def test_absent_manifest_is_readable_failure_with_recovery_not_an_approval(tmp_path, monkeypatch):
     wf, events = FakeWF(), []
-    fake_native(monkeypatch, wf, manifest=None)
-    with pytest.raises(research.ResearchError, match="stopped without a nonempty manifest") as failure:
-        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: events.append(kw)))
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")), manifests=[None],
+                      usage={"gatherer": {"sessionId": "ses_SEAT_1", "status": "available", "input": 42},
+                             "helpers": []})
+    with pytest.raises(research.ResearchError, match="no usable deliverable and no next open rung") as failure:
+        asyncio.run(research.gather_research(run_record(tmp_path, choices=("quick-grok47sub-xhigh",)), source_bundle(),
+                                             wf=wf, progress=lambda **kw: events.append(kw)))
     details = failure.value.details
-    assert details["sessionId"] == "ses_ACTUAL_NATIVE_ID" and details["gathererSocket"] == "[ap:GATHER]"
-    assert details["manifestPath"] == str(tmp_path / "research-manifest.txt")
-    assert Path(details["logPath"]).is_file() and Path(details["baselinePath"]).is_file()
-    assert details["usage"]["gatherer"]["input"] == 42
-    assert events[-1]["gathererRecovery"]["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+    assert Path(details["logPath"]).is_file()
+    assert Path(details["seats"]["gatherer"][0]["inputs"]["baselinePath"]).is_file()
     assert events[-1]["usage"] == details["usage"]
     assert not any(event.get("phase") in ("ready", "publishing", "rendering") for event in events)
-    assert all(verb == "point.capture" for _, verb, _ in wf.calls)
+    assert all(verb == "point.capture" for _, verb, _ in wf.calls)  # the seat's socket and its one nudge
+    assert len(seats.launches) == 1 and len(seats.resumes) == 1  # one nudge on the same seat, then the failure
+    assert "No such file" in str(failure.value)  # our own read fails, never a provider's words
+    assert "quick-grok47sub-xhigh ended {'phase': 'done'" in str(failure.value)
 
 
-def test_failed_send_after_native_allocation_keeps_actual_id_immediately(tmp_path, monkeypatch):
+def test_a_start_that_fails_after_allocation_waits_on_its_session_instead_of_relaunching(tmp_path, monkeypatch):
     wf, events = FakeWF(), []
 
-    def start(**kwargs):
-        print("⚡ QUICK WORKER ses_ALLOCATED · quick-sol61-high", flush=True)
-        assert events[-1]["sessionId"] == "ses_ALLOCATED"
+    def allocated_then_lost(index, sid, path, wf_):
+        path.write_text(usable_manifest(False, tmp_path), encoding="utf-8")  # the seat did deliver
         raise SystemExit("Prompt delivery outcome is unknown; do not duplicate launch.")
 
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {"gatherer": {"sessionId": sid, "status": "unavailable"}, "helpers": []})
-    with pytest.raises(research.ResearchError, match="delivery outcome is unknown") as failure:
-        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: events.append(kw)))
-    assert failure.value.details["sessionId"] == "ses_ALLOCATED"
-    assert failure.value.details["gathererSocket"] == "[ap:GATHER]"
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[None], on_start=allocated_then_lost,
+                      sessions=("ses_ALLOCATED",))
+    result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf,
+                                                  progress=lambda **kw: events.append(kw)))
+    assert len(seats.launches) == 1  # a session exists: its own to finish, never a second start
+    assert result["sessionId"] == "ses_ALLOCATED"
+    assert result["gathererSocket"] == "[ap:GATHER]"
+    assert seats.resumes == []
+    assert seats.manifest_paths[0].is_file()  # its delivery landed even though the start call did not return
+    assert result["investigator"]["end"] == {"phase": "done", "category": None}
+    assert seats.waits == [("ses_ALLOCATED", 540)] and seats.adopted == []  # the known session is waited, not rediscovered
 
 
-def test_native_unknown_never_means_gatherer_or_answer_ready(tmp_path, monkeypatch):
-    wf = FakeWF()
-    fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n", waits=(5,))
-    with pytest.raises(research.ResearchError, match="native wait exit 5") as failure:
-        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
-    assert failure.value.details["nativeWaitExit"] == 5
-    assert failure.value.details["sessionId"] == "ses_ACTUAL_NATIVE_ID"
+def test_an_unknown_or_running_observation_is_recorded_and_re_armed(tmp_path, monkeypatch):
+    for tools in (False, True):
+        scratch = tmp_path / f"{'tool' if tools else 'standing'}-{tools}"
+        wf = tool_wf() if tools else FakeWF()
+        run = tool_run(scratch, choices=("quick-grok47sub-xhigh", "quick-glm54sub-max")) if tools \
+            else run_record(scratch)
+        seats = FakeSeats(monkeypatch, wf, script=((5, "unknown"), (2, "running"), (2, "waiting"), (0, "done")),
+                          manifests=[usable_manifest(tools, scratch)])
+        result = asyncio.run(research.gather_research(run, tool_bundle() if tools else source_bundle(), wf=wf))
+        assert seats.waits == [("ses_SEAT_1", 540)] * 4 and seats.ends == ["ses_SEAT_1"] * 4
+        assert len(seats.launches) == 1 and seats.resumes == []  # nothing decided, nothing spent twice
+        assert result["sessionId"] == "ses_SEAT_1"
+        assert "researchIncomplete" not in result["investigator"]
+        assert result["investigator"]["end"] == {"phase": "done", "category": None}
 
 
 def test_explicit_collect_existing_reuses_recorded_seat_and_manifest_without_rewriting_inputs(tmp_path, monkeypatch):
@@ -580,19 +704,14 @@ def test_explicit_collect_existing_reuses_recorded_seat_and_manifest_without_rew
                      sessionId="ses_RECORDED", gathererSocket="[ap:EXISTS]", manifestPath=initial["manifestPath"],
                      logPath=initial["logPath"], gathererInputs={key: value for key, value in initial.items() if key != "prompt"})
     monkeypatch.setattr(research, "prepare_research", lambda *a, **kw: pytest.fail("An existing gatherer's inputs must not be rewritten."))
-    monkeypatch.setattr(research.seat, "start_quick", lambda **kw: pytest.fail("Collect-existing must not launch another native seat."))
-    waits, statuses = [], iter((2, 0))
-
-    def wait(sid, max_s):
-        waits.append((sid, max_s))
-        return next(statuses)
-
-    monkeypatch.setattr(research.seat, "wait_any", wait)
-    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {"gatherer": {"sessionId": sid, "status": "partial"}, "helpers": []})
     wf = FakeWF()
+    seats = FakeSeats(monkeypatch, wf, script=((2, "running"), (0, "done")),
+                      usage={"gatherer": {"sessionId": "ses_RECORDED", "status": "partial"}, "helpers": []})
+    monkeypatch.setattr(research.seat, "start_quick", lambda **kw: pytest.fail("Collect-existing must not launch another native seat."))
     result = asyncio.run(research.gather_research(run, source_bundle(text="New body must not overwrite in-use files."), wf=wf))
     assert wf.calls == []  # The existing child socket is not captured again.
-    assert waits == [("ses_RECORDED", 540), ("ses_RECORDED", 540)]
+    assert seats.waits == [("ses_RECORDED", 540), ("ses_RECORDED", 540)]
+    assert seats.adopted == []  # a recorded session is waited as it is, never discovered again
     assert result["sessionId"] == "ses_RECORDED" and result["gathererSocket"] == "[ap:EXISTS]"
     assert "Original prepared source bodies." in result["text"]
     assert "New body must not overwrite" not in result["text"]
@@ -609,7 +728,7 @@ def test_collect_existing_requires_explicit_complete_identities_and_never_guesse
 
 def test_stale_native_id_alone_does_not_adopt_previous_full_owed_cycle(tmp_path, monkeypatch):
     wf = FakeWF()
-    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n")
+    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'deterministic-packet.txt'}\n")
     run = run_record(tmp_path, resumeGatherer=False, sessionId="ses_EARLIER_CYCLE", gathererSocket="[ap:OLDSEAT]", regather=True)
     result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
     assert len(launches) == 1
@@ -624,26 +743,29 @@ def test_invalid_manifest_is_readable_and_does_not_invent_default_selection():
     assert failure.value.details["manifest"] == "an-invented-item [ap:SOURCE]"
 
 
-def test_research_agent_choice_uses_flag_then_env_then_grok_and_never_refuses(monkeypatch, capsys):
+def test_research_agent_choice_keeps_an_explicit_or_environment_agent(monkeypatch, capsys):
     monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
-    assert research.research_agent_choice(None) == research.DEFAULT_RESEARCH_AGENT
     assert research.research_agent_choice("quick-sol61-high") == "quick-sol61-high"
     monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "quick-opus55-high")
     assert research.research_agent_choice(None) == "quick-opus55-high"
     assert research.research_agent_choice("quick-glm53sub-high") == "quick-glm53sub-high"
     assert research.research_agent_choice("not-a-quick-agent") == "quick-opus55-high"
     assert "not-a-quick-agent" in capsys.readouterr().err
-    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "also-not-registered")
-    assert research.research_agent_choice(None) == research.DEFAULT_RESEARCH_AGENT
-    assert "also-not-registered" in capsys.readouterr().err
     assert research.research_launch("quick-sol61-high")["model"].startswith("openai/gpt-6.1-sol")
     assert research.research_launch("quick-opus55-high")["model"].startswith("anthropic/")
 
 
+def test_the_default_gatherer_is_the_same_xhigh_seat_in_both_modes(monkeypatch):
+    monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
+    assert research.DEFAULT_RESEARCH_AGENT == "quick-grok47sub-xhigh"
+    assert research.research_agent_choice(None) == research.DEFAULT_RESEARCH_AGENT
+    assert research.research_agent_choice(None, tools=True) == research.DEFAULT_RESEARCH_AGENT
+
+
 def test_named_research_agent_is_the_seat_that_starts(tmp_path, monkeypatch):
     wf = FakeWF()
-    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'selected-baseline.txt'}\n")
-    run = run_record(tmp_path, researchAgent="quick-sol61-high")
+    launches, _, _ = fake_native(monkeypatch, wf, f"file {tmp_path / 'deterministic-packet.txt'}\n")
+    run = run_record(tmp_path, researchAgent="quick-sol61-high", choices=None)
     result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
     assert launches[0]["agent"] == "quick-sol61-high"
     assert launches[0]["model"].startswith("openai/gpt-6.1-sol")
@@ -652,63 +774,21 @@ def test_named_research_agent_is_the_seat_that_starts(tmp_path, monkeypatch):
     assert "gpt-6.1-sol" in result["investigator"]["model"]
 
 
-def test_grok_start_refusal_falls_back_once_to_glm_and_not_to_gpt(tmp_path, monkeypatch, capsys):
-    wf = FakeWF()
-    launches = []
-
-    def start(**kwargs):
-        launches.append(kwargs)
-        if kwargs["agent"] == research.DEFAULT_RESEARCH_AGENT:
-            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
-        print(f"⚡ QUICK WORKER ses_GLM_FALLBACK · {kwargs['agent']}", flush=True)
-        output_manifest(wf.prompt).write_text(f"file {tmp_path / 'selected-baseline.txt'}\n", encoding="utf-8")
-        return "ses_GLM_FALLBACK"
-
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    monkeypatch.setattr(research.seat, "wait_any", lambda sid, max_s: 0)
-    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {
-        "gatherer": {"sessionId": sid, "status": "available", "model": "zai-coding-plan/glm-5.4", "effort": "high",
-                     "input": 1, "output": 1, "reasoning": 0, "cache_read": 0, "cache_write": 0, "cost": 0},
-        "helpers": []})
+def test_a_failed_start_with_no_session_on_the_socket_moves_once_to_the_next_rung(tmp_path, monkeypatch):
+    wf = FakeWF(sockets=["[ap:FIRST]", "[ap:SECOND]"])
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[None, usable_manifest(False, tmp_path)],
+                      sessions=("ses_FIRST", "ses_SECOND"), fail_starts={0},
+                      error_text="creating the quick session → 429: weekly pool exhausted", adopt=lambda row: None)
     result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
-    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.GROK_START_FALLBACK]
-    assert launches[1]["model"].startswith("zai-coding-plan/glm-5.4")
-    assert not any("gpt-6.1-sol" in item["model"] or item["agent"].startswith("quick-sol") for item in launches)
-    assert result["investigator"]["agent"] == research.GROK_START_FALLBACK
+    assert [launch["agent"] for launch in seats.launches] == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    assert seats.adopted == ["[ap:FIRST]"]  # the claimed socket was reconciled before any second start
+    assert wf.minted == ["[ap:FIRST]", "[ap:SECOND]"]
+    assert capture_parent(wf, "[ap:SECOND]") == "[ap:FIRST]"
+    assert seats.manifest_paths[0] != seats.manifest_paths[1]
+    assert result["sessionId"] == "ses_SECOND"
     assert result["investigator"]["fallback"] is True
-    assert result["investigator"]["requested"] == research.DEFAULT_RESEARCH_AGENT
+    assert result["investigator"]["requested"] == "quick-grok47sub-xhigh"
     assert "fell back once" in research.investigator_line(result["investigator"])
-    assert "429" in capsys.readouterr().err
-
-
-def test_grok_refusal_after_a_session_exists_does_not_start_a_second_seat(tmp_path, monkeypatch):
-    wf = FakeWF()
-    launches = []
-
-    def start(**kwargs):
-        launches.append(kwargs["agent"])
-        print("⚡ QUICK WORKER ses_ALLOCATED · quick-grok47sub-high", flush=True)
-        raise SystemExit("creating the quick session → 429: too late, the seat exists")
-
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    with pytest.raises(research.ResearchError, match="429") as failure:
-        asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf, progress=lambda **kw: None))
-    assert launches == [research.DEFAULT_RESEARCH_AGENT]
-    assert failure.value.details["sessionId"] == "ses_ALLOCATED"
-
-
-def test_non_grok_start_refusal_does_not_fall_back(tmp_path, monkeypatch):
-    wf = FakeWF()
-    launches = []
-
-    def start(**kwargs):
-        launches.append(kwargs["agent"])
-        raise urllib.error.URLError("connection refused")
-
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    with pytest.raises(research.ResearchError, match="connection refused"):
-        asyncio.run(research.gather_research(run_record(tmp_path, researchAgent="quick-opus55-high"), source_bundle(), wf=wf))
-    assert launches == ["quick-opus55-high"]
 
 
 def test_gathering_action_names_whole_approval_or_a_selection(tmp_path):
@@ -724,30 +804,12 @@ CHINESE_AGENTS = ("quick-glm53sub-high", "quick-glm54sub-high", "quick-glm54sub-
                   "quick-glm53-openrouter-prime", "quick-ds41-flash", "quick-kimi31-high", "quick-kimi-k3-or")
 
 
-def refusing_grok(tmp_path, monkeypatch, wf, *, helpers=()):
-    """Grok refuses at start (a 429); any other seat starts and writes its manifest."""
-    launches = []
-
-    def start(**kwargs):
-        launches.append(kwargs)
-        if kwargs["agent"] == research.DEFAULT_RESEARCH_AGENT:
-            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
-        print(f"⚡ QUICK WORKER cc-HAIKU-FALLBACK · {kwargs['agent']}", flush=True)
-        output_manifest(wf.prompt).write_text(f"file {tmp_path / 'selected-baseline.txt'}\n", encoding="utf-8")
-        return "cc-HAIKU-FALLBACK"
-
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    monkeypatch.setattr(research.seat, "wait_any", lambda sid, max_s: 0)
-    monkeypatch.setattr(research, "_collect_native_usage", lambda sid: {
-        "gatherer": {"sessionId": sid, "status": "unavailable", "model": None}, "helpers": list(helpers)})
-    return launches
-
-
 def test_the_allow_list_classifies_every_registered_agent_and_sample_swarm_by_any_handle(monkeypatch):
     for agent in CHINESE_AGENTS:
         assert not research.non_chinese_agent(agent), agent
-    for agent in (research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK, "quick-sol61-high", "quick-opus55-high"):
+    for agent in (research.DEFAULT_RESEARCH_AGENT, research.COMPANY_HELPER_AGENT, "quick-sol61-high", "quick-opus55-high"):
         assert research.non_chinese_agent(agent), agent
+    assert research.COMPANY_HELPER_AGENT == "quick-haiku55-high"  # the helper-only Haiku choice
     assert research.non_chinese_model("xai/grok-4.7") and research.non_chinese_model("claude-haiku-5-5")
     assert research.non_chinese_model({"providerID": "anthropic", "id": "claude-haiku-5-5"})
     assert not research.non_chinese_model({"providerID": "zai-coding-plan", "id": "glm-5.3"})
@@ -763,68 +825,65 @@ def test_the_allow_list_classifies_every_registered_agent_and_sample_swarm_by_an
         assert research.no_chinese_requested(False) is wanted, value
 
 
-def test_research_agent_choice_under_the_rule_warns_and_uses_a_non_chinese_default(monkeypatch, capsys):
+def test_the_removed_wording_and_built_in_fallback_machinery_is_gone():
+    for gone in ("_START_REFUSAL", "_start_refusal", "_first_turn_refusal", "_grok_launch", "research_fallback",
+                 "NO_CHINESE_FALLBACK", "TOOL_RESEARCH_AGENT", "TOOL_START_FALLBACK", "TOOL_NO_CHINESE_FALLBACK",
+                 "GROK_START_FALLBACK", "RESEARCH_FALLBACK_ENV", "_launch_gatherer"):
+        assert not hasattr(research, gone), gone
+    assert research.helper_agent_choice(None, no_chinese=True) == research.COMPANY_HELPER_AGENT
+    assert research.helper_agent_choice("quick-ds41go-flash", no_chinese=True) == research.COMPANY_HELPER_AGENT
+
+
+def test_under_the_rule_an_explicit_chinese_agent_is_refused_at_start_not_rewritten(tmp_path, monkeypatch):
     monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
-    for agent in CHINESE_AGENTS:
-        assert research.research_agent_choice(agent, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
-        assert agent in capsys.readouterr().err
-    assert research.research_agent_choice("quick-glm53sub-high") == "quick-glm53sub-high"  # no rule: unchanged
-    assert research.research_agent_choice("quick-sol61-high", no_chinese=True) == "quick-sol61-high"
-    assert research.research_agent_choice(None, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
-    assert capsys.readouterr().err == ""
-    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, "quick-ds41-flash")
-    assert research.research_agent_choice(None, no_chinese=True) == research.DEFAULT_RESEARCH_AGENT
-    monkeypatch.setenv(research.RESEARCH_AGENT_ENV, research.NO_CHINESE_FALLBACK)
-    assert research.research_agent_choice("quick-kimi31-high", no_chinese=True) == research.NO_CHINESE_FALLBACK
-
-
-def test_under_the_rule_a_grok_refusal_falls_back_to_haiku_never_glm(tmp_path, monkeypatch, capsys):
+    # The choice keeps what was asked; the allow-list refuses the start, it never swaps the agent silently.
+    assert research.research_agent_choice("quick-glm53sub-high", no_chinese=True) == "quick-glm53sub-high"
     wf = FakeWF()
-    launches = refusing_grok(tmp_path, monkeypatch, wf)
-    result = asyncio.run(research.gather_research(run_record(tmp_path, noChinese=True), source_bundle(), wf=wf))
-    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK]
-    assert launches[1]["model"].startswith("anthropic/claude-haiku")
-    assert not any(not research.non_chinese_model(item["model"]) for item in launches)
+    run = run_record(tmp_path, noChinese=True, choices=("quick-glm53sub-high", "quick-grok47sub-xhigh"))
+    seats = FakeSeats(monkeypatch, wf, script=(), manifests=[])
+    with pytest.raises(research.ResearchError, match="not allowed under the no-Chinese rule") as failure:
+        asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.launches == []  # refused before any start
+    assert wf.captures  # the brief and socket were prepared, then the rule refused the start
+    assert failure.value.details["seats"]["gatherer"][0]["agent"] == "quick-glm53sub-high"
+
+
+def test_a_company_facing_program_refuses_a_chinese_agent_at_start_even_on_an_old_receipt(tmp_path, monkeypatch):
+    wf = FakeWF()
+    run = run_record(tmp_path, program=SAMPLE_SWARM, target="[ap:SWSMP1]", researchAgent="quick-glm53sub-high",
+                     choices=None)
+    assert "noChinese" not in run and research.run_no_chinese(run)
+    seats = FakeSeats(monkeypatch, wf, script=(), manifests=[])
+    with pytest.raises(research.ResearchError, match="not allowed under the no-Chinese rule"):
+        asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.launches == []
+
+
+def test_the_company_facing_ladder_orders_grok_then_haiku_and_falls_back_to_it(tmp_path, monkeypatch):
+    assert research.posture.helper_rungs(BOOM_LADDERS, company_facing=True, ladder_name="boom_gatherers") == [
+        "quick-grok47sub-xhigh", "quick-haiku55-xhigh"]
+    wf = FakeWF()
+    run = run_record(tmp_path, noChinese=True, choices=("quick-grok47sub-xhigh", "quick-haiku55-xhigh"))
+    seats = FakeSeats(monkeypatch, wf, script=((4, "attention"), (0, "done")),
+                      manifests=[None, usable_manifest(False, tmp_path)],
+                      error_text="a provider's brand-new refusal sentence, never seen before")
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert [launch["agent"] for launch in seats.launches] == ["quick-grok47sub-xhigh", "quick-haiku55-xhigh"]
+    assert seats.launches[1]["model"].startswith("anthropic/claude-haiku")
+    assert not any(not research.non_chinese_model(launch["model"]) for launch in seats.launches)
     assert result["investigator"]["fallback"] is True and result["investigator"]["noChinese"] is True
     assert "no Chinese model" in research.investigator_line(result["investigator"])
-    assert "falling back once to quick-haiku55-high" in capsys.readouterr().err
-    assert f"Start a helper only as {research.NO_CHINESE_FALLBACK}" in wf.prompt
+    assert "Start a helper only as quick-haiku55-high" in wf.prompt
     assert "may follow the harness's current CAST rules" not in wf.prompt
-
-
-def test_a_company_facing_program_carries_the_rule_without_a_flag_even_on_an_old_receipt(tmp_path, monkeypatch, capsys):
-    wf = FakeWF()
-    launches = refusing_grok(tmp_path, monkeypatch, wf)
-    # A receipt from before the rule: Sample Swarm's program, an explicit GLM investigator, no noChinese key.
-    run = run_record(tmp_path, program=SAMPLE_SWARM, target="[ap:SWSMP1]", researchAgent="quick-glm53sub-high")
-    assert "noChinese" not in run and research.run_no_chinese(run)
-    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
-    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.NO_CHINESE_FALLBACK]
-    assert result["investigator"]["noChinese"] is True
-    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
-
-
-def test_without_the_rule_the_grok_fallback_and_the_brief_are_unchanged(tmp_path, monkeypatch):
-    wf = FakeWF()
-    launches = refusing_grok(tmp_path, monkeypatch, wf)
-    result = asyncio.run(research.gather_research(run_record(tmp_path), source_bundle(), wf=wf))
-    assert [item["agent"] for item in launches] == [research.DEFAULT_RESEARCH_AGENT, research.GROK_START_FALLBACK]
-    assert "noChinese" not in result["investigator"]
-    assert "may follow the harness's current CAST rules" in wf.prompt
-
-
-def test_the_launch_guard_never_starts_a_chinese_model_under_the_rule(tmp_path, monkeypatch):
-    monkeypatch.setattr(research.seat, "start_quick", lambda **kw: pytest.fail("a Chinese model must not start"))
-    with pytest.raises(SystemExit, match="not allowed under the no-Chinese rule"):
-        research._launch_gatherer("quick-glm53sub-high", socket="[ap:GATHER]", title="t", log_path=tmp_path / "log",
-                                  allocated=None, session_known=lambda: None, no_chinese=True)
 
 
 def test_a_helper_on_a_chinese_model_under_the_rule_is_shown_on_the_investigator(tmp_path, monkeypatch):
     wf = FakeWF()
     helpers = [{"sessionId": "ses_DS_HELPER", "model": "openrouter/deepseek/deepseek-v4.1-flash-1017"},
                {"sessionId": "ses_OK_HELPER", "model": {"providerID": "anthropic", "id": "claude-haiku-5-5"}}]
-    refusing_grok(tmp_path, monkeypatch, wf, helpers=helpers)
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[usable_manifest(False, tmp_path)],
+                      usage={"gatherer": {"sessionId": "ses_SEAT_1", "status": "available", "model": "xai/grok-4.7"},
+                             "helpers": helpers})
     result = asyncio.run(research.gather_research(run_record(tmp_path, noChinese=True), source_bundle(), wf=wf))
     assert result["investigator"]["chineseHelpers"] == ["ses_DS_HELPER"]
     assert "⚠️ yet a helper ran on a Chinese model: ses_DS_HELPER" in research.investigator_line(result["investigator"])
@@ -862,8 +921,8 @@ def tool_bundle(**changes):
 class ToolWF(FakeWF):
     """FakeWF with the resolver: `uuids` maps a handle to the node's full UUID (absent: unresolvable)."""
 
-    def __init__(self, replies=None, uuids=None):
-        super().__init__(replies)
+    def __init__(self, replies=None, uuids=None, sockets=None):
+        super().__init__(replies, sockets=sockets)
         self.uuids = uuids or {}
 
     async def call(self, family, verb, params=None):
@@ -1048,7 +1107,7 @@ def test_the_select_job_keeps_today_s_evidence_order_and_aims_at_s_never_below_h
 def test_the_tool_brief_under_the_no_chinese_rule_names_only_haiku_helpers_and_no_web(tmp_path):
     brief = research.prepare_research(tool_run(tmp_path, noChinese=True, helperAgent="quick-ds41go-flash"),
                                       tool_bundle(), tools=TOOLS)["prompt"]
-    assert f"Start a helper only as {research.NO_CHINESE_FALLBACK}, never DeepSeek, GLM" in brief
+    assert f"Start a helper only as {research.COMPANY_HELPER_AGENT}, never DeepSeek, GLM" in brief
     assert "quick-ds41go-flash" not in brief and "No web lookups: this program is company-facing." in brief
     assert research.helper_agent_choice("quick-ds41go-flash", no_chinese=True) == "quick-haiku55-high"
     assert research.helper_agent_choice("quick-sol61-high") == "quick-sol61-high"
@@ -1131,7 +1190,7 @@ def test_the_tool_gatherer_starts_with_its_attachment_and_target_and_renders_by_
                                                   progress=lambda **kw: events.append(kw)))
     prepared = research.prepare_research(tool_run(tmp_path / "again", thread=offered_thread(tmp_path)), tool_bundle(),
                                          tools=TOOLS)
-    assert launches[0]["agent"] == research.TOOL_RESEARCH_AGENT == "quick-grok47sub-xhigh"
+    assert launches[0]["agent"] == research.DEFAULT_RESEARCH_AGENT == "quick-grok47sub-xhigh"
     assert launches[0]["target"] == 0.6 and launches[0]["attachment"].startswith(wf.prompt.rstrip("\n") + "\n\n# The frame")
     assert launches[0]["attachment"].replace(str(tmp_path / "again"), str(tmp_path)) == prepared["attachment"].replace(
         str(tmp_path / "again"), str(tmp_path))
@@ -1144,82 +1203,38 @@ def test_the_tool_gatherer_starts_with_its_attachment_and_target_and_renders_by_
     assert "researchIncomplete" not in result["investigator"]
 
 
-@pytest.mark.parametrize("waits", [
-    ((0, {"reason": "the answering turn was interrupted"}),),
-    ((4, {"reason": "context window exceeded"}),),
-    ((0, {"finish": "length"}),),
-])
-def test_a_confirmed_tool_gatherer_cutoff_keeps_usable_research(tmp_path, monkeypatch, waits):
-    wf = ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
-    launches, waited, _ = fake_native(monkeypatch, wf, "ap [ap:OUT001]\n", waits=waits)
+@pytest.mark.parametrize("script", [((4, "attention"),), (("gone", "gone"),)], ids=["attention", "gone"])
+def test_an_attention_or_gone_tool_gatherer_with_usable_evidence_keeps_its_research(tmp_path, monkeypatch, script):
+    wf = tool_wf()
+    seats = FakeSeats(monkeypatch, wf, script=script, manifests=["ap [ap:OUT001]\n"],
+                      error_text="the answering turn was interrupted")
     result = asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
     assert "Actual source body." in result["outsideText"]
     assert result["investigator"]["researchIncomplete"] is True
-    assert research.investigator_line(result["investigator"]).endswith("; Research incomplete")
-    assert len(launches) == len(waited) == 1
+    assert "; Research incomplete" in research.investigator_line(result["investigator"])
+    if script[0][1] == "attention":  # recorded diagnosis; a backend's gone carries no words
+        assert "the answering turn was interrupted" in research.investigator_line(result["investigator"])
+    assert len(seats.launches) == 1 and seats.resumes == []  # used, labelled, never retried
 
 
 @pytest.mark.parametrize("manifest,expected", [
-    (None, "without a nonempty manifest"),
-    (" \n", "without a nonempty manifest"),
-    ("not-a-command xyz\n", "manifest could not be parsed"),
+    (None, "No such file"),
+    (" \n", "could not be parsed"),
+    ("not-a-command xyz\n", "could not be parsed"),
+    ("text \n", "without usable evidence"),
     ("file /nonexistent/boom-research-dossier.md\n", "without usable evidence"),
 ])
 def test_a_cutoff_without_usable_tool_research_still_fails(tmp_path, monkeypatch, manifest, expected):
     wf = ToolWF()
-    fake_native(monkeypatch, wf, manifest, waits=((4, {"reason": "context window exceeded"}),))
-    with pytest.raises(research.ResearchError, match=expected) as failed:
-        asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
-    assert "researchIncomplete" not in failed.value.details["investigator"]
-
-
-def test_a_nonterminal_observation_does_not_label_normal_research(tmp_path, monkeypatch):
-    wf = ToolWF(uuids={"[ap:OUT001]": OUT_UUID})
-    fake_native(monkeypatch, wf, "ap [ap:OUT001]\n",
-                waits=((2, {"reason": "a previous turn stopped"}), (0, {})))
-    result = asyncio.run(research.gather_research(tool_run(tmp_path), tool_bundle(), wf=wf))
-    assert "Actual source body." in result["outsideText"]
-    assert "researchIncomplete" not in result["investigator"]
-
-
-def test_the_start_fallback_and_the_default_follow_the_mode(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv(research.RESEARCH_AGENT_ENV, raising=False)
-    monkeypatch.delenv(research.RESEARCH_FALLBACK_ENV, raising=False)
-    assert research.research_agent_choice(None, tools=True) == "quick-grok47sub-xhigh"
-    assert research.research_agent_choice(None) == "quick-grok47sub-high"  # the sealed boom keeps its gatherer
-    assert research.research_agent_choice("quick-glm53sub-high", no_chinese=True, tools=True) == "quick-grok47sub-xhigh"
-    started = []
-
-    def start_one(launch, **kwargs):
-        started.append((launch["agent"], kwargs.get("attachment"), kwargs.get("target")))
-        if "grok" in launch["agent"]:
-            raise SystemExit("creating the quick session → 429: weekly pool exhausted")
-        return "ses_FALLBACK"
-
-    monkeypatch.setattr(research, "_start_one", start_one)
-
-    def launch(**kwargs):
-        started.clear()
-        sid, facts = research._launch_gatherer("quick-grok47sub-xhigh", socket="[ap:G]", title="t", log_path=tmp_path / "l",
-                                               allocated=None, session_known=lambda: None, attachment="A", target=0.5,
-                                               **kwargs)
-        return [agent for agent, _, _ in started], facts
-
-    assert research.research_fallback() == "quick-glm54sub-max"
-    assert research.research_fallback(no_chinese=True) == "quick-haiku55-xhigh"
-    agents, facts = launch(fallback=research.research_fallback())
-    assert agents == ["quick-grok47sub-xhigh", "quick-glm54sub-max"] and facts["fallback"] is True
-    assert started[-1][1:] == ("A", 0.5)
-    agents, facts = launch(fallback=research.research_fallback(no_chinese=True), no_chinese=True)
-    assert agents == ["quick-grok47sub-xhigh", "quick-haiku55-xhigh"] and facts["noChinese"] is True
-    monkeypatch.setenv(research.RESEARCH_FALLBACK_ENV, "quick-sol61-high")
-    assert research.research_fallback() == "quick-sol61-high"
-    monkeypatch.setenv(research.RESEARCH_FALLBACK_ENV, "quick-glm53sub-high")
-    assert research.research_fallback(no_chinese=True) == "quick-haiku55-xhigh"
-    assert "no-Chinese rule" in capsys.readouterr().err
-    # The sealed boom ignores the environment twin and keeps its own fallback.
-    agents, _ = launch()
-    assert agents == ["quick-grok47sub-xhigh", research.GROK_START_FALLBACK]
+    seats = FakeSeats(monkeypatch, wf, script=((4, "attention"),), manifests=[manifest],
+                      error_text="context window exceeded")
+    with pytest.raises(research.ResearchError, match="no usable deliverable and no next open rung") as failed:
+        asyncio.run(research.gather_research(tool_run(tmp_path, choices=("quick-grok47sub-xhigh",)), tool_bundle(),
+                                             wf=wf))
+    row = failed.value.details["seats"]["gatherer"][0]
+    assert expected in str(failed.value) or expected in str(row)
+    assert "researchIncomplete" not in failed.value.details.get("investigator", {})
+    assert len(seats.launches) == 1 and seats.resumes == []  # attention is never nudged, and no rung remained
 
 
 def measure_case(tmp_path, *, manifest, ceiling=375_000, route="direct", packet=True):
@@ -1336,6 +1351,7 @@ def test_the_tool_trim_turn_covers_the_whole_hand_off_in_tool_words_and_re_rende
     resumed, waited, handed, plain = [], [], [], []
     monkeypatch.setattr(research.seat, "cmd_resume", lambda args: resumed.append(args) or 0)
     monkeypatch.setattr(research.seat, "wait_any", lambda sid, seconds: waited.append(sid) or 0)
+    monkeypatch.setattr(research, "turn_end", lambda sid: TurnEnd(phase="done"))
 
     async def handoff(run, text, frozen, *, wf=None):
         handed.append((text, frozen))
@@ -1435,70 +1451,234 @@ def test_the_outside_gatherer_gets_a_small_packet_inline_byte_for_byte_and_the_s
     assert not large["packetInline"] and "# The packet\n" not in large["attachment"]
 
 
-def _first_turn_fakes(tmp_path, monkeypatch, wf, *, reasons, manifest_on):
-    launches, waits = [], []
+MODES = pytest.mark.parametrize("tools", [False, True], ids=["standing", "tool"])
 
-    def start(**kwargs):
-        launches.append(kwargs["agent"])
-        sid = f"ses_{len(launches)}"
-        print(f"⚡ QUICK WORKER {sid} · {kwargs['agent']}", flush=True)
-        if len(launches) == manifest_on:
-            output_manifest(wf.prompt).write_text(f"file {tmp_path / 'dossier.md'}\n", encoding="utf-8")
+BOOM_LADDERS = {  # the seat ladders page's boom shape, as data: a first open rung and one fallback per role
+    "boom_gatherers": {"preferred": ["quick-grok47sub-xhigh"], "acceptable": ["quick-glm54sub-max"],
+                       "company_facing": {"preferred": ["quick-grok47sub-xhigh"],
+                                          "acceptable": ["quick-haiku55-xhigh"]}},
+    "boom_answerers": {"preferred": ["quick-opus55-xhigh"]},
+    "helpers": {"preferred": ["quick-ds41go-flash", "quick-ds41ollama-flash"], "acceptable": ["quick-ds41-flash"]},
+}
+
+
+def mode_inputs(tools, tmp_path, *, sockets=None):
+    """(the run, its bundle, the fake connection) in the mode under test, with one deterministic ladder on the run."""
+    if tools:
+        return tool_run(tmp_path), tool_bundle(), ToolWF(sockets=sockets, uuids={"[ap:OUT001]": OUT_UUID})
+    return run_record(tmp_path), source_bundle(), FakeWF(sockets=sockets)
+
+
+def capture_parent(wf, socket):
+    return wf.captures[wf.minted.index(socket)]["parent_handle"]
+
+
+# ---------------------------------------------------------------- the seat lifecycle's four rows (the table)
+
+
+@MODES
+def test_a_done_turn_with_a_usable_deliverable_is_used(tmp_path, monkeypatch, tools):
+    run, bundle, wf = mode_inputs(tools, tmp_path)
+    seats = FakeSeats(monkeypatch, wf, script=((2, "running"), (0, "done")),
+                      manifests=[usable_manifest(tools, tmp_path)])
+    result = asyncio.run(research.gather_research(run, bundle, wf=wf))
+    assert len(seats.launches) == 1 and seats.resumes == []
+    assert result["sessionId"] == "ses_SEAT_1" and result["gathererSocket"] == "[ap:GATHER]"
+    assert result["investigator"]["end"] == {"phase": "done", "category": None}
+    assert "researchIncomplete" not in result["investigator"]
+
+
+@pytest.mark.parametrize("script,phase", [(((4, "attention"),), "attention"), ((("gone", "gone"),), "gone")],
+                         ids=["attention", "gone"])
+@MODES
+def test_an_attention_or_gone_turn_with_a_usable_deliverable_is_used_labelled_incomplete(tmp_path, monkeypatch, tools,
+                                                                                       script, phase):
+    run, bundle, wf = mode_inputs(tools, tmp_path)
+    seats = FakeSeats(monkeypatch, wf, script=script, manifests=[usable_manifest(tools, tmp_path)],
+                      error_text="a brand-new provider refusal sentence: quota refills at noon")
+    result = asyncio.run(research.gather_research(run, bundle, wf=wf))
+    assert len(seats.launches) == 1 and seats.resumes == []  # usable work is never retried
+    assert result["investigator"]["researchIncomplete"] is True
+    assert result["investigator"]["end"]["phase"] == phase
+    assert "; Research incomplete" in research.investigator_line(result["investigator"])
+    if phase == "attention":
+        assert "a brand-new provider refusal sentence" in research.investigator_line(result["investigator"])
+        assert any("a brand-new provider refusal sentence" in reason
+                   for reason in result["investigator"]["reasons"])  # recorded, not acted on
+
+
+@MODES
+def test_a_done_turn_with_an_unusable_deliverable_nudges_the_same_seat_once(tmp_path, monkeypatch, tools):
+    run, bundle, wf = mode_inputs(tools, tmp_path, sockets=["[ap:SEAT]", "[ap:NUDGE]"])
+
+    def on_resume(index, path, _wf):
+        path.write_text(usable_manifest(tools, tmp_path), encoding="utf-8")
+
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")), manifests=[None], on_resume=on_resume)
+    result = asyncio.run(research.gather_research(run, bundle, wf=wf))
+    assert len(seats.launches) == 1  # the same seat, never a second one
+    assert [args.sid for args in seats.resumes] == ["ses_SEAT_1"]
+    assert seats.resumes[0].force is True and seats.resumes[0].socket == "[ap:NUDGE]"
+    assert seats.waits == [("ses_SEAT_1", 540)] * 2
+    assert capture_parent(wf, "[ap:NUDGE]") == "[ap:SEAT]"
+    deliverable = run["seats"]["gatherer"][0]["deliverable"]
+    assert deliverable in wf.captures[1]["content"] and "Write it now" in wf.captures[1]["content"]
+    assert result["sessionId"] == "ses_SEAT_1"
+    assert result["investigator"]["end"]["phase"] == "done"
+
+
+@pytest.mark.parametrize("first_script,first_end,nudged", [
+    (((0, "done"), (0, "done")), "done", True),
+    (((4, "attention"),), "attention", False),
+    ((("gone", "gone"),), "gone", False),
+], ids=["done-after-nudge", "attention", "gone"])
+@MODES
+def test_a_failed_seat_falls_back_once_to_its_own_socket_and_manifest_then_the_run_fails(tmp_path, monkeypatch, tools,
+                                                                                        first_script, first_end, nudged):
+    run, bundle, wf = mode_inputs(tools, tmp_path, sockets=["[ap:FIRST]", "[ap:SECOND]"])
+    script = first_script + ((4, "attention"),)  # the fallback seat also ends with nothing usable
+    seats = FakeSeats(monkeypatch, wf, script=script, manifests=[None, None],
+                      error_text="never seen before: the provider declines at noon")
+    with pytest.raises(research.ResearchError, match="no usable deliverable and no next open rung") as failed:
+        asyncio.run(research.gather_research(run, bundle, wf=wf))
+    assert [launch["agent"] for launch in seats.launches] == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    assert len(seats.resumes) == (1 if nudged else 0)  # a failed clean turn nudges once; attention/gone never does
+    assert [socket for socket in wf.minted if socket in ("[ap:FIRST]", "[ap:SECOND]")] == ["[ap:FIRST]", "[ap:SECOND]"]
+    assert seats.manifest_paths[0] != seats.manifest_paths[1]
+    assert seats.manifest_paths[1].name == "research-manifest-2.txt"  # its own hand-off, never the first's
+    assert capture_parent(wf, "[ap:SECOND]") == "[ap:FIRST]"  # a child of the failed seat's socket
+    assert "quick-grok47sub-xhigh ended" in str(failed.value) and "quick-glm54sub-max ended" in str(failed.value)
+    assert f"'phase': '{first_end}'" in str(failed.value)
+    assert "'phase': 'attention'" in str(failed.value)
+
+
+def test_a_manifest_that_parses_but_renders_no_usable_item_is_never_success(tmp_path, monkeypatch):
+    wf = FakeWF()
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")), manifests=["text \n"])
+    with pytest.raises(research.ResearchError, match="no usable deliverable") as failed:
+        asyncio.run(research.gather_research(run_record(tmp_path, choices=("quick-grok47sub-xhigh",)), source_bundle(),
+                                             wf=wf))
+    assert "The manifest renders without usable evidence." in str(failed.value)
+    assert len(seats.resumes) == 1  # the one nudge on the same seat; still nothing usable, so it fails
+
+
+def test_a_claimed_seat_is_adopted_on_restart_without_a_second_start(tmp_path, monkeypatch):
+    wf = FakeWF()
+    run = run_record(tmp_path)
+    prepared = research.prepare_research({**run, "gathererAttempt": 0}, source_bundle())
+    Path(prepared["manifestPath"]).write_text(usable_manifest(False, tmp_path), encoding="utf-8")
+    run["seats"] = {"gatherer": [{
+        "rung": 0, **research.research_launch("quick-grok47sub-xhigh"), "session": None, "socket": "[ap:CLAIMED]",
+        "startedAt": 1.0, "end": None, "deliverable": prepared["manifestPath"], "nudged": False, "reasons": [],
+        "inputs": {key: value for key, value in prepared.items() if key not in ("prompt", "attachment")}}]}
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), adopt=lambda row: "ses_ADOPTED")
+    monkeypatch.setattr(research.seat, "start_quick",
+                        lambda **kw: pytest.fail("a claimed seat is adopted, never started again"))
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.adopted == ["[ap:CLAIMED]"] and seats.launches == [] and wf.captures == []
+    assert result["sessionId"] == "ses_ADOPTED" and result["gathererSocket"] == "[ap:CLAIMED]"
+    assert seats.waits == [("ses_ADOPTED", 540)]
+
+
+# ---------------------------------------------------------------- choosing the seats once, up front
+
+
+def test_seat_choices_begin_at_the_first_open_rung_in_ladder_order():
+    assert research.seat_choices("gatherer", reading=({}, BOOM_LADDERS)) == [
+        "quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    assert research.seat_choices("gatherer", reading=({"grok": "wall"}, BOOM_LADDERS)) == ["quick-glm54sub-max"]
+    with pytest.raises(research.ResearchError, match="No open rung"):
+        research.seat_choices("gatherer", reading=({"grok": "wall", "glm": "wall"}, BOOM_LADDERS))
+
+
+def test_seat_choices_continue_after_an_explicit_agent_at_the_first_remaining_rung():
+    assert research.seat_choices("gatherer", "quick-sol61-high", reading=({}, BOOM_LADDERS)) == [
+        "quick-sol61-high", "quick-grok47sub-xhigh"]
+
+
+def test_an_explicit_agent_that_reads_wall_starts_as_asked_with_a_warning(capsys):
+    seats = research.seat_choices("gatherer", "quick-grok47sub-xhigh", reading=({"grok": "wall"}, BOOM_LADDERS))
+    assert seats[0] == "quick-grok47sub-xhigh"
+    assert "reads wall; starting as asked" in capsys.readouterr().err
+
+
+def test_prepare_seats_reads_the_posture_once_and_freezes_each_choice_on_the_run(monkeypatch):
+    monkeypatch.setattr(research.posture, "disabled", lambda: False)
+    monkeypatch.setattr(research.posture, "read_bands", lambda: ({"grok": "wall"}, "12:00 UTC", None))
+    monkeypatch.setattr(research.posture, "read_ladders", lambda: (BOOM_LADDERS, research.posture.LADDERS_PAGE))
+    run, events = {}, []
+    asyncio.run(research.prepare_seats(run, ["gatherer"], progress=lambda **kw: events.append(kw)))
+    assert run["seatChoices"] == {"gatherer": ["quick-glm54sub-max"]}  # the walled rung is skipped
+    assert events[-1]["seatPosture"] == {"bands": {"grok": "wall"}, "at": "12:00 UTC", "warning": None,
+                                         "ladders": research.posture.LADDERS_PAGE}
+
+
+def test_a_run_with_fixed_seat_choices_never_reads_live_posture(monkeypatch):
+    run, events = {"seatChoices": {"gatherer": ["quick-grok47sub-xhigh"]}}, []
+    monkeypatch.setattr(research.posture, "read_bands", lambda: pytest.fail("a fixed choice must not read posture"))
+    monkeypatch.setattr(research.posture, "read_ladders", lambda: pytest.fail("a fixed choice must not read ladders"))
+    asyncio.run(research.prepare_seats(run, ["gatherer"], progress=lambda **kw: events.append(kw)))
+    assert events == []
+    assert run["seatChoices"] == {"gatherer": ["quick-grok47sub-xhigh"]}
+
+
+def test_neon_gatherer_runs_under_no_chinese_rule(tmp_path, monkeypatch):
+    wf = FakeWF()
+    run = run_record(tmp_path, target="[ap:SWSMP1]", noChinese=True, choices=("quick-neon-xhigh",))
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[usable_manifest(False, tmp_path)])
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert [launch["agent"] for launch in seats.launches] == ["quick-neon-xhigh"]
+    assert result["investigator"]["agent"] == "quick-neon-xhigh"
+
+
+def test_exit_unknown_from_collection_on_done_turn_settles_without_rearm_spin(tmp_path, monkeypatch):
+    """oc_agy.wait returning EXIT_UNKNOWN (5) from collection on an already-done turn settles from turn_end phase."""
+    wf = FakeWF()
+    run = run_record(tmp_path, choices=("quick-neon-xhigh",))
+    seats = FakeSeats(monkeypatch, wf, script=((5, "done"),), manifests=[usable_manifest(False, tmp_path)])
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert len(seats.waits) == 1
+    assert result["investigator"]["end"] == {"phase": "done", "category": None}
+    assert run["seats"]["gatherer"][0]["observed"]["waitExit"] == 5
+
+
+def test_backend_without_resume_capability_skips_nudge_socket_and_moves_to_next_rung(tmp_path, monkeypatch):
+    wf = FakeWF(sockets=["[ap:FIRST]", "[ap:SECOND]", "[ap:UNEXPECTED]"])
+    run = run_record(tmp_path, choices=("quick-neon-xhigh", "quick-grok47sub-xhigh"))
+    seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")),
+                      manifests=[None, usable_manifest(False, tmp_path)])
+    # Use a real agy- session handle on rung 0 (resume capability False) without touching backend names in research.
+    orig_start = seats.start
+
+    def start_with_agy(**kwargs):
+        sid = orig_start(**kwargs)
+        if kwargs["agent"] == "quick-neon-xhigh":
+            agy_sid = "agy-11111111-2222-3333-4444-555555555555"
+            kwargs["allocated"](session=agy_sid, socket=kwargs["socket"], agent=kwargs["agent"])
+            return agy_sid
         return sid
 
-    def wait(sid, max_s, *, terminal):
-        waits.append(sid)
-        reason = reasons.get(sid)
-        if reason:
-            terminal["reason"] = reason
-            return research.oc_backend.EXIT_ATTENTION
-        return 0
-
-    async def handoff(run, text, frozen, *, wf=None):
-        return {"text": "PACKET PART", "outsideText": "", "items": [], "earlier": [], "gaps": []}
-
-    monkeypatch.setattr(research.seat, "start_quick", start)
-    monkeypatch.setattr(research.seat, "wait_any", wait)
-    monkeypatch.setattr(research, "render_handoff", handoff)
-    monkeypatch.setattr(research, "_collect_native_usage",
-                        lambda sid: {"gatherer": {"sessionId": sid, "status": "unavailable"}, "helpers": []})
-    return launches, waits
+    monkeypatch.setattr(research.seat, "start_quick", start_with_agy)
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.resumes == []
+    assert [c["name"] for c in wf.captures] == [c["name"] for c in wf.captures if "finish the deliverable" not in c["name"]]
+    assert len(wf.captures) == 2
+    first = run["seats"]["gatherer"][0]
+    assert first["resumeCapability"] == {"backend": "antigravity", "supported": False}
+    assert "nudgeSocket" not in first and first["failed"] is True
+    assert result["investigator"]["agent"] == "quick-grok47sub-xhigh"
 
 
-XAI_WALL = ("personal-team-blocked:spending-limit: gRPC error: You have run out of credits or need a Grok "
-            "subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.")
-
-
-def test_tool_grok_refused_in_its_first_turn_falls_back_once_and_not_to_gpt(tmp_path, monkeypatch, capsys):
-    """Five tool-mode booms on 12-05 died as 'no manifest': the Grok seat started, then xAI refused its first reply
-    (out of credits at the weekly wall). That is the start refusal seen one turn later: fall back once, as at start."""
-    wf = ToolWF()
-    launches, waits = _first_turn_fakes(tmp_path, monkeypatch, wf, reasons={"ses_1": XAI_WALL}, manifest_on=2)
-    result = asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered"), tool_bundle(), wf=wf))
-    assert launches == [research.TOOL_RESEARCH_AGENT, research.research_fallback()]
-    assert waits == ["ses_1", "ses_2"]
-    assert result["sessionId"] == "ses_2"
-    assert result["investigator"]["fallback"] is True
-    assert result["investigator"]["requested"] == research.TOOL_RESEARCH_AGENT
-    assert not any(agent.startswith("quick-sol") for agent in launches)
-    assert "out of credits" in capsys.readouterr().err
-
-
-def test_a_first_turn_refusal_falls_back_only_once_and_the_failure_names_its_reason(tmp_path, monkeypatch):
-    wf = ToolWF()
-    launches, _ = _first_turn_fakes(tmp_path, monkeypatch, wf,
-                                    reasons={"ses_1": XAI_WALL, "ses_2": "503 Service Unavailable"}, manifest_on=0)
-    with pytest.raises(research.ResearchError, match="Its turn ended: 503 Service Unavailable"):
-        asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered"), tool_bundle(), wf=wf,
-                                             progress=lambda **kw: None))
-    assert launches == [research.TOOL_RESEARCH_AGENT, research.research_fallback()]
-
-
-def test_a_named_non_grok_gatherer_refused_in_its_first_turn_is_not_relaunched(tmp_path, monkeypatch):
-    wf = ToolWF()
-    launches, _ = _first_turn_fakes(tmp_path, monkeypatch, wf, reasons={"ses_1": "429 Too Many Requests"},
-                                    manifest_on=0)
-    with pytest.raises(research.ResearchError, match="Its turn ended: 429 Too Many Requests"):
-        asyncio.run(research.gather_research(tool_run(tmp_path, route="gathered", researchAgent="quick-sol61-high"),
-                                             tool_bundle(), wf=wf, progress=lambda **kw: None))
-    assert launches == ["quick-sol61-high"]
+def test_trim_research_skips_trim_socket_when_backend_lacks_resume_capability(tmp_path, monkeypatch):
+    manifest = tmp_path / "research-manifest.txt"
+    manifest.write_text("ap [ap:PKT001]\n", encoding="utf-8")
+    seated = dict(sessionId="agy-11111111-2222-3333-4444-555555555555",
+                  gathererSocket="[ap:GATHER]", manifestPath=str(manifest))
+    resumed = []
+    monkeypatch.setattr(research.seat, "cmd_resume", lambda args: resumed.append(args) or 0)
+    wf = FakeWF()
+    run = run_record(tmp_path, **seated)
+    with pytest.raises(research.ResearchError, match="does not support follow-up turns; the owner drops oldest-first"):
+        asyncio.run(research.trim_research(run, {"text": "S" * 1_000, "items": []}, target_characters=500, wf=wf))
+    assert wf.captures == [] and resumed == []
+    assert run["seats"]["gatherer"][-1]["trim"]["resumeCapability"] == {"backend": "antigravity", "supported": False}

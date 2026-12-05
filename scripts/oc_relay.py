@@ -54,6 +54,7 @@ import yaml
 import relay_file_records as file_records
 
 from oc_common import prose_flag
+from oc_landing import read_landing
 
 
 class FormError(ValueError):
@@ -308,14 +309,13 @@ def open_piece(value: str, pieces: list[dict]) -> str:
 #   id=oc-relay@parse_addendum,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Parses only the newest Result addendum and checks its required fields and caps.,
+#   comment=Uses the shared landing reader to locate only the newest Result addendum, then checks its required fields and caps.,
 # ]
 def parse_addendum(note: str) -> tuple[dict, str]:
     """Read only this leg's newest Result, never an addendum carried in its prompt."""
-    import oc_socket_wait
-    marker = oc_socket_wait.landed(note)
-    require(marker is not None and marker[0] == "Result", "The newest marker must be ## Result")
-    own = "".join(note.splitlines(keepends=True)[marker[1] + 1:])
+    marker = read_landing(note)
+    require(marker.state == "result", "The newest marker must be ## Result")
+    own = "".join(note.splitlines(keepends=True)[marker.line + 1:])
     block, fence = yaml_form(own, "addendum")
     require(len(fence.text) <= 1500, "The addendum block exceeds 1,500 characters")
     value = block["addendum"]
@@ -1190,11 +1190,10 @@ def row_w2(ctx: Landing) -> Check:
 
 
 def row_l1(ctx: Landing) -> Check:
-    import oc_socket_wait
     if missing := unavailable("L1", ctx.note):
         return missing
-    marker = oc_socket_wait.landed(ctx.note.value)
-    return Check("L1", "pass") if marker and marker[0] == "Result" else Check(
+    marker = read_landing(ctx.note.value)
+    return Check("L1", "pass") if marker.state == "result" else Check(
         "L1", "stop", "crashed", "The newest socket marker is not ## Result")
 
 
@@ -1891,6 +1890,8 @@ class Runtime:
 
     def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, roots=None, _attempt=0) -> Evidence:
         """The approved shared build, then only this leg's transitive session rows."""
+        from oc_usage_db import EXIT_LOCKED
+        from sqlite_errors import is_sqlite_locked
         from usage_db_store import DEFAULT_DB
         from urllib.parse import quote
         path = Path(os.environ.get("OC_USAGE_DB", str(DEFAULT_DB))).expanduser().resolve()
@@ -1901,7 +1902,7 @@ class Runtime:
             for attempt in range(_attempt, 2):
                 result = subprocess.run(command, capture_output=True, text=True)
                 error = result.stdout + result.stderr
-                collision = "database is locked" in error.lower() or "database table is locked" in error.lower()
+                collision = result.returncode == EXIT_LOCKED
                 if result.returncode == 0 or not collision or attempt:
                     break
             if result.returncode:
@@ -1916,6 +1917,10 @@ class Runtime:
                 turns = receipt.get("turns") or {}
                 warnings = turns.get("warnings") or {}
                 if turns.get("failure") or warnings.get("session_failures") or warnings.get("unreadable_sources"):
+                    if turns.get("failure_code") == "sqlite_locked":
+                        err = sqlite3.OperationalError(f"The ledger refresh recorded a turns failure: {turns}")
+                        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        raise err
                     raise OSError(f"The ledger refresh recorded a turns failure: {turns}")
                 if receipt.get("since", float("inf")) > datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp():
                     raise OSError("The ledger refresh does not cover the leg's first start")
@@ -1944,8 +1949,7 @@ class Runtime:
                               "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
                               "refresh": receipt, "refreshed_at": build["completed_at"]})
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-            if _attempt == 0 and locals().get("attempt", 0) == 0 and (
-                    "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()):
+            if _attempt == 0 and locals().get("attempt", 0) == 0 and is_sqlite_locked(exc):
                 return self.ledger(sid, started, worktree, scratch, roots=roots, _attempt=1)
             return Evidence("unknown", detail=f"Ledger refresh or read failed: {exc}")
 
@@ -2367,14 +2371,14 @@ def development_artifact_lists(runtime: Runtime, program: str) -> list:
 #   id=oc-relay@register_series_artifacts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Registers the exact series scratch root on the receiving program's Development artifacts list at arming for existing seal cleanup; deduplicates paths and reports a failed write without stopping arming.,
+#   comment=Registers the exact series scratch root with the fixed at seal release field on the receiving program's Development artifacts list at arming; deduplicates paths and reports a failed write without stopping arming.,
 # ]
 def register_series_artifacts(state: dict, runtime: Runtime) -> None:
-    """List the series files for the program's seal; failure leaves arming successful."""
+    """List the series files with release at seal; failure leaves arming successful."""
     import oc_dev_artifacts as artifacts
     root = series_records_root(state)
     row = (f"{root} · relay series {state['series']} records: staged runs, phase artifacts "
-           "and evidence files that published locators name · at the program's seal")
+           "and evidence files that published locators name · at seal")
     try:
         lists = development_artifact_lists(runtime, state["program"])
         if len(lists) > 1:

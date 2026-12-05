@@ -41,16 +41,39 @@ def workflowy_call(call):
             name == 'call_mcp_tool' and args.get('ServerName') == 'workflowy')
 
 
+def _typed_is_error(payload):
+    """Read a typed boolean error flag on payload or toolCall when supplied."""
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('is_error', 'isError'):
+            value = container.get(key)
+            if type(value) is bool:
+                return value
+    return None
+
+
 def original_error(payload):
     """Keep the native field without claiming an opaque Workflowy operation succeeded.
 
-    Empty native error proves runtime success only. Workflowy upstream error
-    provenance remains unknown unless supplied; its returned bytes are unchanged.
+    Typed boolean is_error/isError decides first when supplied. Otherwise (the
+    single flagged external-runtime fallback for native agy 1.5.25, which emits
+    only string error on PostToolUse), non-empty error text marks an error.
+    Empty/false native error proves runtime success only. Workflowy upstream
+    error provenance remains unknown unless supplied; returned bytes are unchanged.
     """
     error = payload.get('error')
+    native_error = error if isinstance(error, str) else None
+    is_workflowy = workflowy_call(payload.get('toolCall') or {})
+    typed = _typed_is_error(payload)
+    if typed is not None:
+        state = 'error' if typed else 'unknown' if is_workflowy else 'not_error'
+        return {'state': state, 'native_error': native_error}
+    # Flagged external-runtime fallback: native agy 1.5.25 PostToolUse emits
+    # string 'error' with no typed boolean is_error/isError field.
     if 'error' not in payload or not isinstance(error, str):
         return {'state': 'unknown', 'native_error': None}
-    state = 'error' if error else 'unknown' if workflowy_call(payload.get('toolCall') or {}) else 'not_error'
+    state = 'error' if error else 'unknown' if is_workflowy else 'not_error'
     return {'state': state, 'native_error': error}
 
 
@@ -59,43 +82,146 @@ _BANNER = re.compile(
     r"in a file at (?P<uri>file://[^\r\n]+)\.\r?\n\r?\n"
     r"Here is a preview with the middle of the output truncated:\r?\n")
 _NOTICE = re.compile(r'\A(?:\[[^\r\n]*\]|(?:Note|Notice):[^\r\n]*|[^\r\n]+)\r?\n*')
+_TYPED_REFERENCE_KEYS = (
+    'retained_reference', 'retainedReference',
+    'output_reference', 'outputReference',
+    'output_file', 'outputFile',
+    'output_uri', 'outputUri',
+    'artifact_reference', 'artifactReference',
+    'artifact',
+)
+_TYPED_REFERENCE_DICT_KEYS = ('uri', 'file_uri', 'fileUri', 'path', 'file_path', 'filePath')
+
+
+def _typed_truncated(payload):
+    for key in ('truncated', 'is_truncated', 'isTruncated'):
+        value = payload.get(key)
+        if type(value) is bool:
+            return value
+    return None
+
+
+def _coerce_typed_reference(value):
+    if isinstance(value, dict):
+        selected = None
+        for key in _TYPED_REFERENCE_DICT_KEYS:
+            if key in value and value[key] is not None:
+                selected = value[key]
+                break
+        if not isinstance(selected, str) or not selected:
+            raise ValueError('typed retained-output reference lacks a path or file URI')
+        value = selected
+    if not isinstance(value, str) or not value:
+        raise ValueError('typed retained-output reference has an invalid shape')
+    if '://' in value:
+        return value
+    if Path(value).is_absolute():
+        return Path(value).as_uri()
+    raise ValueError('native retained-output reference is not a local file URI')
+
+
+def _typed_retained_reference(payload):
+    """Return (True, uri_or_None) when payload supplies typed reference/inline fields, else (False, None)."""
+    for key in _TYPED_REFERENCE_KEYS:
+        if key in payload:
+            value = payload[key]
+            if value is None:
+                return True, None
+            return True, _coerce_typed_reference(value)
+    if _typed_truncated(payload) is False:
+        return True, None
+    return False, None
+
+
+def _typed_changed_input(payload, explicit=None):
+    """Read typed changed-input markers on payload/toolCall or host PreToolUse overwrite fact."""
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('changed_arguments_notice', 'changedArgumentsNotice'):
+            value = container.get(key)
+            if isinstance(value, str) and value:
+                return True, value
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('arguments_modified', 'argumentsModified', 'input_modified', 'inputModified'):
+            value = container.get(key)
+            if type(value) is bool:
+                return value, None
+    if type(explicit) is bool:
+        return explicit, None
+    return None, None
+
+
+def _banner_uri_fallback(text, *, arguments_modified=None, notice_prefix=None, truncated=None):
+    """Flagged external-runtime fallback for agy 1.5.25 truncation banner and leading changed-argument notice."""
+    match = _BANNER.match(text)
+    if match is None:
+        # PreToolUse overwrites prepend a native changed-argument notice.
+        # Source text elsewhere is never searched for a file URI.
+        if isinstance(notice_prefix, str) and notice_prefix and text.startswith(notice_prefix):
+            pos = len(notice_prefix)
+            while pos < len(text) and text[pos] in '\r\n':
+                pos += 1
+            match = _BANNER.match(text, pos)
+        elif arguments_modified is True:
+            # Typed changed-input fact: skip the leading notice line or paragraph without matching notice words.
+            notice = _NOTICE.match(text)
+            if notice:
+                match = _BANNER.match(text, notice.end())
+            if match is None:
+                paragraph = re.search(r'\r?\n\r?\n', text)
+                if paragraph:
+                    match = _BANNER.match(text, paragraph.end())
+        elif arguments_modified is None:
+            # Flagged external-runtime fallback: native agy 1.5.25 emits no typed changed-input marker.
+            notice = _NOTICE.match(text)
+            if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
+                    r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
+                match = _BANNER.match(text, notice.end())
+            if match is None:
+                paragraph = re.search(r'\r?\n\r?\n', text)
+                prefix = text[:paragraph.end()] if paragraph else ''
+                if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
+                        re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
+                    match = _BANNER.match(text, paragraph.end())
+    if match is None:
+        if truncated is True or text.startswith("The tool's output was truncated") or (
+                'truncated' in text[:300].lower() and 'file://' in text[:600]):
+            raise ValueError('unrecognized native retained-output framing')
+        return None
+    return match.group('uri')
 
 
 # @beacon[
 #   id=opc@agy_retained_reference,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Consume the actual native truncation banner and supplied artifact root with call and step correlation; tolerate only a leading changed-argument notice and never guess or scan an output file.,
+#   comment=Read typed artifact/reference and changed-input fields first with one flagged external-runtime fallback for agy 1.5.25 truncation banners and leading changed-argument notices; verify the resolved output path strictly against the supplied artifact root conversation and step and never guess or scan an output file.,
 # ]
-def retained_reference(payload):
+def retained_reference(payload, *, arguments_modified=None):
     """Return (path, exact URI), None for inline, or raise for ambiguous framing.
 
-    The path comes only from the recognized native banner. Checking the step
-    directory verifies that reference; it never constructs a replacement path.
+    Typed artifact/reference fields decide first when present; otherwise the
+    single flagged native-banner fallback reads the recognized banner. Checking
+    the step directory verifies that reference; it never constructs a replacement path.
     """
-    text = payload.get('result')
-    if not isinstance(text, str):
-        raise ValueError('native tool result is not complete text')
-    match = _BANNER.match(text)
-    if match is None:
-        # PreToolUse overwrites prepend the native changed-argument notice.
-        # Source text elsewhere is never searched for a file URI.
-        notice = _NOTICE.match(text)
-        if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
-                r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
-            match = _BANNER.match(text, notice.end())
-        if match is None:
-            paragraph = re.search(r'\r?\n\r?\n', text)
-            prefix = text[:paragraph.end()] if paragraph else ''
-            if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
-                    re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
-                match = _BANNER.match(text, paragraph.end())
-    if match is None:
-        if text.startswith("The tool's output was truncated") or (
-                'truncated' in text[:300].lower() and 'file://' in text[:600]):
-            raise ValueError('unrecognized native retained-output framing')
+    has_typed, uri = _typed_retained_reference(payload)
+    if not has_typed:
+        text = payload.get('result')
+        if not isinstance(text, str):
+            raise ValueError('native tool result is not complete text')
+        changed, notice_prefix = _typed_changed_input(payload, arguments_modified)
+        uri = _banner_uri_fallback(
+            text, arguments_modified=changed, notice_prefix=notice_prefix,
+            truncated=_typed_truncated(payload))
+    elif uri is None:
+        text = payload.get('result')
+        if not isinstance(text, str):
+            raise ValueError('native tool result is not complete text')
+    if uri is None:
         return None
-    uri = match.group('uri')
     parsed = urlsplit(uri)
     if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost') or parsed.query or parsed.fragment:
         raise ValueError('native retained-output reference is not a local file URI')
@@ -121,7 +247,7 @@ def retained_reference(payload):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own per-call originals plans and proofs from the completed native prefix; create=False provides the same stored report without filesystem work, while normal owners keep private artifacts and pending observation remains distinct from failure and residency.,
+#   comment=Own per-call originals plans and proofs from the completed native prefix with per-turn delivery scoping (earlier turns stay visible history without latching attention on later compaction), intact-prefix preservation of proven deliveries on suffix step gaps, and native-transcript inline verification when a PostToolUse hook is missed; create=False provides the same stored report without filesystem work.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
@@ -137,20 +263,85 @@ class Delivery:
     def put(self, result):
         self.store.agy_put('result', self.sid, result, result['result_id'])
 
+    def is_current_turn(self, result):
+        """Judge required delivery and observation for the current input's turn; earlier turns remain visible history."""
+        current = self.record.get('last_input_uuid')
+        if not current:
+            return True
+        if result.get('input_uuid'):
+            return result['input_uuid'] == current
+        before = self.record.get('current_turn_before_step')
+        if type(before) is int and before >= 0 and type(result.get('native_step_index')) is int:
+            return result['native_step_index'] > before
+        return True
+
     def failure(self, payload, reason, cursor):
         call = payload.get('toolCall') or {}
+        err = original_error(payload)
         key = sha(canonical([self.record.get('native_session_id'), call.get('id'), cursor]).encode())
         result = {'result_id': 'unresolved-' + key, 'native_session_id': payload.get('conversationId'),
                   'tool_call_id': call.get('id'), 'tool_name': call.get('name'),
-                  'original_error': original_error(payload), 'route': 'unresolved',
-                  'state': 'incomplete', 'reason': reason, 'required': workflowy_call(call),
+                  'original_error': err, 'route': 'unresolved',
+                  'state': 'incomplete', 'reason': reason,
+                  'required': workflowy_call(call) and err['state'] != 'error',
                   'completion_cursor': cursor, 'source_bytes': None, 'source_sha256': None,
                   'context_epoch': self.record.get('context_epoch', 0),
-                  'generation': self.record['generation'], 'residency': 'unknown'}
+                  'generation': self.record['generation'], 'residency': 'unknown',
+                  'input_uuid': self.record.get('last_input_uuid')}
         self.put(result)
         return result
 
-    def retain(self, payload, cursor):
+    def verify_without_post_hook(self, call, rows, cursor, *, existing_result_id=None):
+        """Verify an unhooked completed inline Workflowy call from committed native rows; never claims truncated reads."""
+        native_update = call.get('native_update') or {}
+        raw_output = native_update.get('rawOutput')
+        if not isinstance(raw_output, str):
+            return False
+        try:
+            if retained_reference({**native_update, 'result': raw_output}) is not None:
+                return False  # Truncated output without PostToolUse was never injected; keep it unverified.
+        except ValueError:
+            return False
+        boundary = next((row for row in rows if row['type'] == 'GENERIC' and row['source'] == 'MODEL'
+                         and row.get('status') == 'DONE'
+                         and any(raw_output in value for value in row['content_texts'])), None)
+        if boundary is None:
+            return False
+        step = boundary['step_index']
+        invocation = next((row for row in rows if row['step_index'] > step
+                           and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'
+                           and row.get('status') == 'DONE'), None)
+        if invocation is None:
+            return False
+        raw = raw_output.encode('utf-8')
+        digest = sha(raw)
+        native = self.record.get('native_session_id')
+        source_key = [native, call['tool_call_id'], digest]
+        rid = existing_result_id or ('result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key))))
+        folder = private_dir(self.root / rid)
+        artifact = folder / 'original.bin'
+        immutable(artifact, raw)
+        checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in rows)
+        prior = self.store.agy_get('result', self.sid, rid) or {}
+        input_uuid = prior.get('input_uuid') or self.record.get('last_input_uuid')
+        result = {
+            **prior, 'result_id': rid, 'source_key': source_key, 'native_session_id': native,
+            'tool_call_id': call['tool_call_id'], 'tool_name': call.get('tool_name'),
+            'tool_args': call.get('tool_args'), 'original_error': {'state': 'unknown', 'native_error': ''},
+            'source_bytes': len(raw), 'source_sha256': digest, 'artifact_path': str(artifact),
+            'native_reference': None, 'native_step_index': step, 'completion_cursor': cursor,
+            'context_epoch': self.record.get('context_epoch', 0), 'generation': self.record['generation'],
+            'route': 'inline', 'required': True, 'input_uuid': input_uuid,
+            'verified_without_post_hook': True,
+            'delivered_at_invocation': {key: invocation[key] for key in ('cursor', 'step_index', 'model')},
+            'state': 'compacted' if checkpoint else 'delivered',
+            'residency': 'summary only' if checkpoint else 'full original observed',
+            'reason': ('native checkpoint changed inline result residency' if checkpoint else
+                       'native inline boundary and subsequent invocation verified without PostToolUse hook')}
+        self.put(result)
+        return True
+
+    def retain(self, payload, cursor, *, arguments_modified=None):
         """Retain exact original bytes and identity before returning any pointer."""
         call = payload.get('toolCall') or {}
         native = self.record.get('native_session_id')
@@ -159,7 +350,7 @@ class Delivery:
             return {}
         is_workflowy = workflowy_call(call)
         try:
-            reference = retained_reference(payload)
+            reference = retained_reference(payload, arguments_modified=arguments_modified)
             if reference:
                 path, uri = reference
                 raw = path.read_bytes()
@@ -195,6 +386,7 @@ class Delivery:
             'transcript_reference': payload.get('transcriptPath'),
             'native_step_index': payload.get('stepIdx'), 'completion_cursor': cursor,
             'context_epoch': self.record.get('context_epoch', 0), 'generation': self.record['generation'],
+            'input_uuid': self.record.get('last_input_uuid'),
             'state': 'retained', 'residency': 'not yet observed',
             'route': 'injected' if reference and is_workflowy else 'native preview' if reference else 'inline',
             'required': is_workflowy and original_error(payload)['state'] != 'error',
@@ -342,6 +534,17 @@ class Delivery:
                 if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
                     continue  # Pending work is not a disposition of a known failure.
                 if not continuity.get('ok') and not pending:
+                    delivered_at = result.get('delivered_at_invocation')
+                    proof = result.get('proof') or {}
+                    intact_step = continuity.get('committed_last_step')
+                    if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                            and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                            and delivered_at['step_index'] <= intact_step
+                            and proof.get('accepted') is True and proof.get('delivered') is True
+                            and result.get('state') == 'delivered'):
+                        result.update(residency='historical delivery retained; later native suffix unavailable')
+                        self.put(result)
+                        continue
                     result.update(state='unknown', residency='unknown',
                                   reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
                     self.put(result)
@@ -446,6 +649,21 @@ class Delivery:
             if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
                 continue
             if not continuity.get('ok') and not pending:
+                delivered_at = result.get('delivered_at_invocation')
+                intact_step = continuity.get('committed_last_step')
+                if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                        and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                        and delivered_at['step_index'] <= intact_step
+                        and result.get('state') == 'delivered'):
+                    try:
+                        raw = Path(result['artifact_path']).read_bytes()
+                        intact_file = len(raw) == result['source_bytes'] and sha(raw) == result['source_sha256']
+                    except (OSError, KeyError):
+                        intact_file = False
+                    if intact_file:
+                        result.update(residency='historical delivery retained; later native suffix unavailable')
+                        self.put(result)
+                        continue
                 result.update(state='unknown', residency='unknown',
                               reason='inline native source continuity is unavailable: ' +
                               continuity.get('reason', 'unknown'))
@@ -487,10 +705,10 @@ class Delivery:
         """
         results = [{key: value for key, value in result.items() if key not in
                     ('tool_args', 'pointer', 'manifest')} for result in self.results()]
-        incomplete = [r['result_id'] for r in results if r.get('required') and
+        incomplete = [r['result_id'] for r in results if r.get('required') and self.is_current_turn(r) and
                        (r['state'] != 'delivered' or r.get('observation_pending'))]
         source = self.store.agy_get('source', self.sid, self.record['generation']) or {}
-        observation_pending = bool(any(r.get('observation_pending') for r in results) or
+        observation_pending = bool(any(r.get('observation_pending') for r in results if self.is_current_turn(r)) or
                                    source.get('pending') and source.get('prefix_ok') and
                                    not source.get('continuity_lost'))
         coverage = self.record.get('hook_coverage') or {}
@@ -507,8 +725,8 @@ class Delivery:
                        latest_batch is not None and result.get('batch_id') == latest_batch]
             keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
                     'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
-                     'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation',
-                     'observation_pending', 'observation_reason')
+                     'required', 'batch_id', 'context_epoch', 'generation', 'input_uuid',
+                     'delivered_at_invocation', 'observation_pending', 'observation_reason')
             compact_results = []
             for result in results:
                 item = {key: result[key] for key in keys if key in result}

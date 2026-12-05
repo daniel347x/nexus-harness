@@ -734,3 +734,45 @@ def test_the_route_answers_cast_and_refuses_its_bad_bodies(pane):
     assert request(pane, {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]', 'refresh': True})[0] == 400
     assert request(pane, {'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]', 'answerAgent': 'x'})[0] == 400
     assert pane.boom.runner.calls == []
+
+
+def test_host_only_neon_is_offered_validated_and_permitted_for_company_facing(monkeypatch, tmp_path):
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    # Cast lists host-only quick-neon-xhigh (no .md file) without SystemExit, including on company-facing Sample Swarm.
+    for handle, company in (('[ap:ABC123]', False), ('[ap:SWSMP1]', True)):
+        payload = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': handle})[1]
+        by_agent = {row['agent']: row for row in payload['entries']}
+        assert by_agent['quick-neon-xhigh'] == {
+            'agent': 'quick-neon-xhigh', 'model': 'antigravity/gemini-4-neon', 'level': 'xhigh', 'nonChinese': True}
+        assert payload['companyFacing'] is company
+    # Environment override pointing at host-only quick-neon-xhigh is runnable without an agent .md file.
+    monkeypatch.setenv('OC_VIEW_RESEARCH_AGENT', 'quick-neon-xhigh')
+    payload = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:SWSMP1]'})[1]
+    assert payload['defaults']['gatherer'] == {
+        'agent': 'quick-neon-xhigh', 'model': 'antigravity/gemini-4-neon', 'level': 'xhigh',
+        'nonChinese': True, 'runnable': True, 'reason': None}
+    # Explicit ask choosing quick-neon-xhigh on Sample Swarm succeeds and passes both flags.
+    runner = Runner([(0, json.dumps(program_update('ready', handle='[ap:SWSMP1]')), '')])
+    b = bridge(runner)
+    code, _ = b.answer({'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:SWSMP1]', 'question': 'What next?',
+                        'operationId': 'op-neon', 'researchAgent': 'quick-neon-xhigh'})
+    assert code == 202
+    argv = runner.calls[0][0]
+    assert argv[argv.index('--research-agent') + 1] == 'quick-neon-xhigh' and argv[-1] == '--no-chinese'
+
+
+def test_default_seat_choice_defers_to_run_owner_without_reading_posture(monkeypatch, tmp_path):
+    import oc_view_research
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    monkeypatch.setattr(oc_view_research, 'seat_choices', lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError('boom_bridge must defer ladder seat choice to the run owner')))
+    monkeypatch.setattr(oc_view_research, 'research_agent_choice', lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError('boom_bridge must defer ladder seat choice to the run owner')))
+    runner = Runner([(0, json.dumps(program_update('ready')), '')])
+    b = bridge(runner)
+    assert b.answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[0] == 200
+    assert b.answer({'schemaVersion': 1, 'mode': 'ask', 'handle': '[ap:ABC123]', 'question': 'Status?',
+                     'operationId': 'op-defer'})[0] == 202
+    assert runner.calls[0][0][2:] == ['view', '--json', '-v', '[ap:ABC123]', '--hint-file', '-']

@@ -101,7 +101,8 @@ class FakeClient:
         if method in QUESTIONS:
             # An older host (clarifications 55, 56): the question verbs are unknown, nothing is read or recorded, so
             # the client helpers take their old way through `list` and every call-sequence assertion stands.
-            raise HostError('ValueError: unknown method')
+            from claude_headless.errors import UNKNOWN_METHOD
+            raise HostError('ValueError: unknown method', code=UNKNOWN_METHOD)
         self.calls.append((method, params))
         return self.handler(method, params)
 
@@ -233,7 +234,8 @@ class Harness:
             return self.settle_effect(row, self)
         if method == "state":
             if self.state_record is None:
-                raise ValueError('unknown exact execution ID')
+                from claude_headless.errors import EXECUTION_NOT_FOUND, coded
+                raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
             return self.state_record
         if method == 'reconnect':
             old = self.state_record

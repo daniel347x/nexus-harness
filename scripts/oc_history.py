@@ -399,15 +399,15 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                     for entry in calls.get(tool_id, []):
                         entry['status'] = status
                 elif block.get('type') == 'text' and isinstance(block.get('text'), str):
-                    if not block['text'].strip().startswith('<system-reminder>'):
+                    from claude_headless.lexical import is_system_reminder
+                    if not is_system_reminder(block['text']):
                         text.append(block['text'])
             if any(text):
+                from claude_headless.lexical import claude_user_origin
                 value = turn('user', stamp, '\n'.join(text), record.get('uuid'))  # V2 id: the record uuid
-                origin = record.get('origin') if isinstance(record.get('origin'), dict) else {}
-                if record.get('turnOrigin') == 'task_notification' or origin.get('kind') == 'task-notification':
-                    value['origin'] = 'task-notification'
-                elif '[Request interrupted by user]' in value['text']:
-                    value['origin'] = 'interrupt'
+                origin_kind = claude_user_origin(record, value['text'])
+                if origin_kind is not None:
+                    value['origin'] = origin_kind
                 add_turn(reduced, value)
         elif (queued := queued_message(record)) is not None:
             # V3: a message delivered into the running turn; its id is the input's own uuid (the host's live row's),
@@ -2545,8 +2545,6 @@ def _waited_on(ident, socket, targets):
 _NAMED_CC = re.compile(r'(?<![0-9A-Za-z])cc-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
 _NAMED_UUID = re.compile(r'(?<![0-9A-Za-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z])')
 _NAMED_SES = re.compile(r'(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{8,}')
-_PARTIAL_HEADING = re.compile(r'^#{1,4}[ \t]*PARTIAL\b', re.M | re.I)
-_FENCE = re.compile(r'```.*?```', re.S)
 
 
 def _state_names(texts):
@@ -2631,7 +2629,7 @@ def program_newest(points, days, now):
 #   id=opc-history@program_trim_state,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: the root note (name, #oc-persist, program_interface, quick_state) and its ConductorState (state pointer, else the one root child so titled), every session id either names, then the PARTIAL heading of each remaining candidate's socket. A seal in Workflowy that is not reopened, or anything unreadable or unparseable, is an error that holds the program.,
+#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: root and ConductorState references, then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
 # ]
 def program_trim_state(wanted, workflowy_factory):
     """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
@@ -2644,6 +2642,7 @@ def program_trim_state(wanted, workflowy_factory):
     from oc_archive_inventory import decode_record, title
     from oc_sessions import PERSIST_RE
     from oc_socket_wait import canonical
+    from oc_landing import read_landing
     out = {core: {'name': core, 'persisted': False, 'error': None, 'names': [], 'handles': [], 'sockets': {}}
            for core in wanted}
 
@@ -2699,8 +2698,8 @@ def program_trim_state(wanted, workflowy_factory):
                         continue
                     try:
                         _, body = await wf.read_note(socket)
-                        text = _FENCE.sub('', html.unescape(body or ''))
-                        sockets[socket] = 'partial' if _PARTIAL_HEADING.search(text) else None
+                        marker = read_landing(html.unescape(body or ''))
+                        sockets[socket] = 'partial' if marker.state == 'partial' else None
                     except Exception as error:
                         sockets[socket] = f'unreadable: {error}'[:200]
 
@@ -3684,7 +3683,8 @@ def _restore_claude(original, sources, host, item):
     try:
         state = host.call('state', execution_id=manifest['id'], wait=True)
     except Exception as error:
-        if 'unknown exact execution ID' not in str(error):
+        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+        if error_code(error) != EXECUTION_NOT_FOUND or getattr(error, 'lost', False):
             raise
         state = None
     if state and state.get('archived') and state.get('forget_pending'):
@@ -3971,7 +3971,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                         try:
                             answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
                         except Exception as error:
-                            if 'unknown method' not in str(error).lower():
+                            from claude_headless.errors import UNKNOWN_METHOD, error_code
+                            if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):
                                 raise
                             plan['host']['forget'] = False
                             result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
@@ -4155,7 +4156,8 @@ def junk():
         try:
             admission = host.call('forget', empty_sid=True, wait=True)
         except SeatError as error:
-            if 'unknown method' not in str(error) or error.lost:
+            from claude_headless.errors import UNKNOWN_METHOD
+            if error.code != UNKNOWN_METHOD or error.lost:
                 raise
             print(needs_restart, flush=True)
             return 1

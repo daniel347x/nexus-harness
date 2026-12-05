@@ -986,7 +986,8 @@ def program_digest(args: argparse.Namespace, session: str, message: str, who: di
 
 def _host_refused_busy(e: oc_backend.SeatError) -> bool:
     """The host's Send refused because a turn began between the observation and the send: nothing was delivered."""
-    return not e.lost and "busy" in str(e)
+    from claude_headless.errors import BUSY_CODES
+    return not e.lost and (isinstance(e, oc_backend.SeatBusy) or e.code in BUSY_CODES)
 
 
 def claude_quota(host, record) -> str:

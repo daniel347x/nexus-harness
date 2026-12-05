@@ -116,7 +116,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+SCRIPTS_DIR = HERE.parent / "scripts"
+for _path in (str(HERE), str(SCRIPTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+import allocator_providers as provider_table
 from stream_observation import ObservationStore, observation_header, process_start_ticks
 
 
@@ -189,40 +193,7 @@ UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can
 # far end's kernel answers every probe whatever its model is doing, so a silent model is never cut ([ap:OKUCEJ]).
 UPSTREAM_KEEPALIVE = (60, 10, 6)
 
-# Kimi Code's 429s (its Error Reference, read 2026-11-08): only these two are transient. The rest are account-side:
-# the risk-control "You've reached your concurrent request limit" and the quota / credit / Extra Usage limits.
-KIMI_TRANSIENT_429 = ("receiving too many requests", "engine is currently overloaded")
-KIMI_RISK_CONTROL_429 = "concurrent request limit"
 KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is still relayed
-
-# Z.AI's GLM Coding Plan 429s (its error codes, docs.z.ai/api-reference/api-code, read 2026-11-08): only the plain rate
-# limit 1302 (the plan's rate/concurrency limit, which Z.AI raises and lowers with load) and 1305 (overloaded) are
-# transient. The rest are account-side: a used-up 5-hour or weekly window (1308, 1310, 1316-1321), no balance (1113),
-# an expired or wrong plan (1309, 1311, 1314, 1315), and the Fair Usage Policy restriction 1313 (Dan's stop sign).
-ZAI_TRANSIENT_429 = {"1302", "1305"}
-ZAI_FAIR_USE_429 = "1313"
-ZAI_TRANSIENT_TEXT = ("rate limit reached for requests", "temporarily overloaded")   # when no code can be read
-
-# OpenCode Go's refusals (read 2026-11-10: OpenCode 2.2.6's own classifier, ai/src/provider-error.ts and
-# core/src/session/to-session-error.ts; issues #62306 and #57849). Its gateway keeps an upstream code it does not
-# forward as a "[code]" label: DeepSeek's cell answers "Upstream request failed: [prefill_cap_refused] the cell is at
-# capacity; retry shortly (after 5 s)" (also [ttft_admission_refused]; hints of 2-59 s seen) as an HTTP 400, which
-# OpenCode treats as a rejected request. A used-up 5-hour, weekly or monthly window is a typed GoUsageLimitError (with
-# its limitName); the free tier, a workspace budget and a used-up balance are typed alike.
-GO_CAPACITY_TEXT = ("at capacity", "prefill_cap_refused", "ttft_admission_refused")
-GO_LIMIT_TEXT = ("gousagelimiterror", "freeusagelimiterror", "budgetlimiterror", "creditlimitexceeded",
-                 "insufficient_quota", "usage limit")
-GO_RETRY_HINT = re.compile(r"retry shortly \(after (\d+(?:\.\d+)?) ?s\)")
-# Provider refusal bodies documented in [ap:TBZQ6O], reviewed 2026-11-18. An account limit wins over capacity.
-OLLAMA_LIMIT_TEXT = ("monthly usage limit", "extra usage", "add usage credits", "auto reload", "payment required")
-OLLAMA_CAPACITY_TEXT = ("concurrent request slot", "temporarily unavailable", "overloaded")
-CMDCODE_LIMIT_TEXT = ("usage limit", "spending limit", "reached your", "upgrade_required", "insufficient")
-CMDCODE_CAPACITY_TEXT = ("rate-limited by the upstream", "rate_limit_error", "model_temporarily_unavailable",
-                         "upstream_unavailable", "overload")
-OPENDESIGN_LIMIT_TEXT = ("model_limit_exceeded", "insufficient_balance", "workspace_credits_exhausted",
-                         "usage_limit_exceeded", "membership entitlement")
-OPENDESIGN_CAPACITY_TEXT = ("tier_limit_exceeded", "workspace_billing_scope_unavailable")
-OPENDESIGN_RETRY_HINT = re.compile(r"\bresets\s+(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:\d{2}))")
 
 
 def route(path: str) -> tuple[str, str, str]:
@@ -282,122 +253,71 @@ def upstream_socket(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_addr
 #   id=opc@kimi_429_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Kimi Code's 429 rule: only Moonshot's two transient 429s are retried (short budget); the risk-control concurrent-request limit (Dan's stop sign) and every quota or unrecognized 429 pass to OpenCode at once with x-should-retry false.,
+#   comment=Kimi Code's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words only when no decisive code exists; only transient 429s retry on the short budget while risk-control and account/unrecognized 429s pass at once with x-should-retry false.,
 # ]
 def kimi_429_kind(body: bytes, encoding: str | None) -> str:
-    """Classify a Kimi Code 429 by its message: 'transient' (retry), 'risk_control' (the concurrent request limit:
-    Dan's stop sign), 'account_limit' (quota, credit or Extra Usage, or a message we don't know) or 'unreadable'
-    (no body, or one we cannot decode). Only 'transient' is retried; the stop sign wins over everything else."""
-    text = _error_text(body, encoding)
-    if KIMI_RISK_CONTROL_429 in text:
-        return "risk_control"
-    if any(k in text for k in KIMI_TRANSIENT_429):
-        return "transient"
-    return "account_limit" if text.strip() else "unreadable"
+    """Classify a Kimi Code 429 from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("kimi", 429, _error_text(body, encoding))
 
 
 # @beacon[
 #   id=opc@zai_429_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Z.AI GLM Coding Plan's 429 rule: only codes 1302 (rate/concurrency) and 1305 (overloaded) are retried (short budget); the Fair Usage Policy restriction 1313 (Dan's stop sign) and every window, balance, plan or unrecognized 429 pass to OpenCode at once with x-should-retry false.,
+#   comment=Z.AI GLM Coding Plan's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: numeric error code first (1302/1305 retry, 1313 fair_use, others account_limit), table words only when no code can be read.,
 # ]
 def zai_429_kind(body: bytes, encoding: str | None) -> str:
-    """Classify a Z.AI GLM Coding Plan 429 by its error code (the message only when no code can be read):
-    'transient' (1302, 1305: retry), 'fair_use' (1313, the Fair Usage Policy restriction: Dan's stop sign),
-    'account_limit' (a used-up window, balance or plan, or a code we don't know) or 'unreadable' (no body, or one we
-    cannot decode). Only 'transient' is retried; the stop sign wins over everything else."""
-    text = _error_text(body, encoding)
-    codes = {c for c in re.findall(r'"code"\s*:\s*"?(\d+)', text) if len(c) == 4 and c.startswith("1")}
-    if ZAI_FAIR_USE_429 in codes or "fair usage policy" in text:
-        return "fair_use"
-    if codes:
-        return "transient" if codes <= ZAI_TRANSIENT_429 else "account_limit"
-    if any(k in text for k in ZAI_TRANSIENT_TEXT):
-        return "transient"
-    return "account_limit" if text.strip() else "unreadable"
+    """Classify a Z.AI GLM Coding Plan 429 from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("zai", 429, _error_text(body, encoding))
 
 
 # @beacon[
 #   id=opc@go_refusal_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Go's refusal rule, read on every error status: at capacity (an HTTP 400 included) is retried like a 429 on the go route's 150-second budget; a used-up Go window or other typed account limit passes to OpenCode at once with x-should-retry false; anything else is decided by its status as on every route.,
+#   comment=OpenCode Go's refusal rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: typed error/bracket code first, table words only when absent; account limits pass at once and capacity retries on the 150-second budget.,
 # ]
 def go_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
-    """Classify an OpenCode Go error reply, whatever its status: 'account_limit' (GoUsageLimitError and the other typed
-    account limits, or a 402: passed at once), 'capacity' (the cell is at capacity: retried on the route's short budget,
-    even as a 400) or 'other' (its status decides, as on every route: 408/429/5xx retried on the short budget, any
-    other 4xx passed unchanged). The account limit wins over everything else."""
-    text = _error_text(body, encoding)
-    if status == 402 or any(k in text for k in GO_LIMIT_TEXT):
-        return "account_limit"
-    if any(k in text for k in GO_CAPACITY_TEXT):
-        return "capacity"
-    return "other"
+    """Classify an OpenCode Go error reply from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("go", status, _error_text(body, encoding))
 
 
 # @beacon[
 #   id=opc@ollama_refusal_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Ollama Cloud errors: payment or monthly allowance limits pass at once; queued-slot and capacity refusals retry within 150 seconds; other errors retain status-based handling.,
+#   comment=Ollama Cloud errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: payment or monthly allowance limits pass at once; queued-slot and capacity refusals retry within 150 seconds; other errors retain status-based handling.,
 # ]
 def ollama_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
-    """Classify every Ollama error; account limits win, capacity retries, other statuses keep their usual handling."""
-    text = _error_text(body, encoding)
-    if status == 402 or any(k in text for k in OLLAMA_LIMIT_TEXT):
-        return "account_limit"
-    if any(k in text for k in OLLAMA_CAPACITY_TEXT):
-        return "capacity"
-    return "other"
+    """Classify every Ollama error from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("ollama", status, _error_text(body, encoding))
 
 
 # @beacon[
 #   id=opc@cmdcode_refusal_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Command Code errors: spent windows and account limits pass at once; upstream rate or availability refusals retry within 150 seconds; other errors retain status-based handling.,
+#   comment=Command Code errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when ambiguous or absent; spent account windows win over upstream throttles.,
 # ]
 def cmdcode_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
-    """Classify every Command Code error; a spent account window wins over an upstream throttle."""
-    text = _error_text(body, encoding)
-    if status == 402 or any(k in text for k in CMDCODE_LIMIT_TEXT):
-        return "account_limit"
-    if any(k in text for k in CMDCODE_CAPACITY_TEXT):
-        return "capacity"
-    return "other"
+    """Classify every Command Code error from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("cmdcode", status, _error_text(body, encoding))
 
 
 # @beacon[
 #   id=opc@opendesign_refusal_kind,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Open Design errors: spent model windows balance and entitlement failures pass at once; tier RPM/concurrency and unavailable billing scope retry within 150 seconds even as HTTP 400; other errors retain status-based handling.,
+#   comment=Open Design errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when absent; spent model windows pass at once and tier capacity retries within 150 seconds.,
 # ]
 def opendesign_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
-    """Classify both Open Design envelopes without inventing a refusal for an unknown error."""
-    text = _error_text(body, encoding)
-    if status == 402 or any(k in text for k in OPENDESIGN_LIMIT_TEXT):
-        return "account_limit"
-    if any(k in text for k in OPENDESIGN_CAPACITY_TEXT):
-        return "capacity"
-    return "other"
+    """Classify Open Design error envelopes from the shared provider refusal table."""
+    return provider_table.proxy_refusal_kind("opendesign", status, _error_text(body, encoding))
 
 
 def body_retry_after(body: bytes, encoding: str | None) -> float | None:
-    """Seconds from Go's "after N s" or Open Design's "resets <ISO>" hint; None when absent or malformed."""
-    text = _error_text(body, encoding)
-    m = GO_RETRY_HINT.search(text)
-    if m:
-        return float(m.group(1))
-    m = OPENDESIGN_RETRY_HINT.search(text)
-    if m:
-        try:
-            return max(0.0, datetime.fromisoformat(m.group(1).upper().replace("Z", "+00:00")).timestamp() - time.time())
-        except ValueError:
-            pass
-    return None
+    """Seconds from a provider's declared body retry hint when Retry-After headers were absent."""
+    return provider_table.body_retry_after_seconds(_error_text(body, encoding), now=time.time())
 
 
 def _error_text(body: bytes, encoding: str | None) -> str:
@@ -426,86 +346,35 @@ ROUTE_ERROR_KIND = {"go": go_refusal_kind, "ollama": ollama_refusal_kind,
 
 
 def zai_code_of(body: bytes, encoding: str | None) -> str | None:
-    """A Z.AI refusal body's own numeric code ('1308' …), read only to log it; None when the body gives none."""
-    codes = sorted({c for c in re.findall(r'"code"\s*:\s*"?(\d+)', _error_text(body, encoding))
-                    if len(c) == 4 and c.startswith("1")})
-    return codes[0] if codes else None
+    """A Z.AI refusal body's own numeric code ('1308' …), via the shared provider table."""
+    return provider_table.extract_provider_code(_error_text(body, encoding), provider="zai", proxy_markers=True)
 
 
 def go_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
-    """The typed marker in an OpenCode Go refusal (its gateway keeps the upstream code as a [label]): the used-up
-    window's typed error ('GoUsageLimitError' and its typed kin) or the capacity cell's own label; None otherwise."""
-    text = _error_text(body, encoding)
-    if status == 402 or any(k in text for k in GO_LIMIT_TEXT):
-        return "GoUsageLimitError"
-    m = re.search(r"\[(prefill_cap_refused|ttft_admission_refused)\]", text)
-    if m:
-        return m.group(1)
-    if any(k in text for k in GO_CAPACITY_TEXT):
-        return "cell_at_capacity"
-    return None
-
-
-def _body_code_of(body: bytes, encoding: str | None) -> str | None:
-    """The explicit code or type in either a flat or nested provider error, only for shape-only logging."""
-    text = _error_text(body, encoding)
-    # Regex still reads a complete field when the body peek ends before the surrounding JSON does.
-    for field in ("code", "type"):
-        m = re.search(r'"' + field + r'"\s*:\s*"([a-z0-9_.-]+)"', text)
-        if m:
-            return m.group(1)
-    return None
+    """The typed marker in an OpenCode Go refusal, via the shared provider table."""
+    return provider_table.extract_provider_code(_error_text(body, encoding), provider="go", status=status, proxy_markers=True)
 
 
 def ollama_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
-    """Ollama's own code, or its documented message marker when its error is just a string."""
-    code = _body_code_of(body, encoding)
-    if code:
-        return code
-    text = _error_text(body, encoding)
-    for marker in OLLAMA_LIMIT_TEXT + OLLAMA_CAPACITY_TEXT:
-        if marker in text:
-            return marker.replace(" ", "_")
-    return "payment_required" if status == 402 else None
+    """Ollama's own code or table marker, via the shared provider table."""
+    return provider_table.extract_provider_code(_error_text(body, encoding), provider="ollama", status=status, proxy_markers=True)
 
 
 def cmdcode_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
-    """Command Code's error code/type, or its published spent-window message marker."""
-    code = _body_code_of(body, encoding)
-    if code:
-        return code
-    text = _error_text(body, encoding)
-    for marker in CMDCODE_LIMIT_TEXT + CMDCODE_CAPACITY_TEXT:
-        if marker in text:
-            return marker.replace(" ", "_")
-    return "payment_required" if status == 402 else None
+    """Command Code's error code/type or table marker, via the shared provider table."""
+    return provider_table.extract_provider_code(_error_text(body, encoding), provider="cmdcode", status=status, proxy_markers=True)
 
 
 def opendesign_code_of(status: int, body: bytes, encoding: str | None) -> str | None:
-    """Open Design's own flat or nested code/type, or its entitlement message marker."""
-    code = _body_code_of(body, encoding)
-    if code:
-        return code
-    text = _error_text(body, encoding)
-    for marker in OPENDESIGN_LIMIT_TEXT + OPENDESIGN_CAPACITY_TEXT:
-        if marker in text:
-            return marker.replace(" ", "_")
-    return "payment_required" if status == 402 else None
+    """Open Design's own flat or nested code/type or table marker, via the shared provider table."""
+    return provider_table.extract_provider_code(_error_text(body, encoding), provider="opendesign", status=status, proxy_markers=True)
 
 
 def classify_code(name: str, kind: str | None, status: int | None, body: bytes, encoding: str | None) -> str | None:
     """The provider's own refusal code or typed marker, on the routes whose body is read, for the request log's
     `refusal_code` field (the usage database's refusals table stores it per event)."""
-    if name == "zai":
-        return zai_code_of(body, encoding)
-    if name == "go":
-        return go_code_of(status, body, encoding)
-    if name == "ollama":
-        return ollama_code_of(status, body, encoding)
-    if name == "cmdcode":
-        return cmdcode_code_of(status, body, encoding)
-    if name == "opendesign":
-        return opendesign_code_of(status, body, encoding)
+    if name in ROUTE_429_KIND or name in ROUTE_ERROR_KIND:
+        return provider_table.extract_provider_code(_error_text(body, encoding), provider=name, status=status, proxy_markers=True)
     return None
 
 STOP_SIGN_NOTE = {"risk_control": " (concurrent request limit: RISK CONTROL, Dan’s stop sign)",

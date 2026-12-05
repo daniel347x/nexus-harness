@@ -897,9 +897,13 @@ def test_strand_sweep_failure_never_fails_the_operation(capsys):
 
 
 class RestartQueueTests(unittest.TestCase):
+    def _receipt(self, outcome='ok', **kw):
+        import oc_receipt
+        return oc_receipt.format_receipt(oc_receipt.build_receipt(outcome, **kw)) + '\n'
+
     def warm_worker(self, managers, *, result=None, timeout=3600, clock=None):
         """oc_restart.worker(warm=True) with check_running_managers answering from `managers` in turn."""
-        result = result or Mock(returncode=0, stdout='READY', stderr='')
+        result = result or Mock(returncode=0, stdout='READY\n' + self._receipt('ok'), stderr='')
         with patch.object(oc_restart, 'oc_status', side_effect=AssertionError('quiet check')), \
                 patch.object(s, 'check_running_managers', side_effect=managers) as check, \
                 patch.object(oc_restart.time, 'sleep') as sleep, \
@@ -914,7 +918,7 @@ class RestartQueueTests(unittest.TestCase):
         check, sleep, popup, run = self.warm_worker([turn, OSError('timed out'), None])
         self.assertEqual(check.call_count, 3)
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0][-1], '--warm')
+        self.assertEqual(run.call_args.args[0][-2:], ['--warm', '--json'])
         self.assertEqual(sleep.call_args_list, [unittest.mock.call(3), unittest.mock.call(2), unittest.mock.call(2)])
         self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
 
@@ -927,19 +931,36 @@ class RestartQueueTests(unittest.TestCase):
         self.assertIn('ses_mgr (manager: Manager-Session-9)', popup.call_args.args[1])
 
     def test_a_restart_that_meets_the_lock_says_so_instead_of_failed(self):
-        held = Mock(returncode=1, stdout='', stderr='RESTART FAILED / NOT READY: another restart is running (lock held)')
+        held = Mock(
+            returncode=1,
+            stdout=self._receipt('not_run', error={'code': 'operation_failed', 'message': 'lock held'}),
+            stderr='RESTART FAILED / NOT READY: reworded lock notice',
+        )
         _, _, popup, run = self.warm_worker([None], result=held)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(popup.call_args.args[0], 'OpenCode restart: NOT RUN, another restart holds the lock')
 
+    def test_degraded_restart_receipt_reports_no_workflowy_regardless_of_prose(self):
+        degraded = Mock(returncode=0, stdout='reworded degraded notice\n' + self._receipt('degraded'), stderr='')
+        _, _, popup, _ = self.warm_worker([None], result=degraded)
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE, NO WORKFLOWY')
+
+    def test_prose_without_receipt_never_claims_clean_or_lock_outcome(self):
+        prose_only = Mock(returncode=0, stdout='READY WITHOUT WORKFLOWY MCP\n', stderr='')
+        _, _, popup, _ = self.warm_worker([None], result=prose_only)
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: FAILED')
+        lock_prose = Mock(returncode=1, stdout='', stderr='another restart is running (lock held)')
+        _, _, popup, _ = self.warm_worker([None], result=lock_prose)
+        self.assertEqual(popup.call_args.args[0], 'OpenCode restart: FAILED')
+
     def test_default_queue_retains_idle_wait_and_plain_restart(self):
         path = 'Restart path: PTY handoff. The new server takes over the process daemon and every shell it runs'
-        result = Mock(returncode=0, stdout='\n'.join([path] + [f'line {i}' for i in range(12)] + ['READY']), stderr='')
+        result = Mock(returncode=0, stdout='\n'.join([path] + [f'line {i}' for i in range(12)] + ['READY']) + '\n' + self._receipt('ok'), stderr='')
         with patch.object(oc_restart, 'oc_status', side_effect=[(True, {'ses_busy': 'busy'}), (True, {})]), \
                 patch.object(oc_restart.time, 'sleep'), patch.object(oc_restart, 'popup') as popup, \
                 patch.object(oc_restart.subprocess, 'run', return_value=result) as run:
             oc_restart.worker(3600)
-        self.assertEqual(run.call_args.args[0][-1], str(oc_restart.HERE / 'restart_oc_server.sh'))
+        self.assertEqual(run.call_args.args[0][-2:], [str(oc_restart.HERE / 'restart_oc_server.sh'), '--json'])
         # The guarded restart's path line (were the shells handed over?) reaches the pop-up above the READY tail.
         self.assertEqual(popup.call_args.args[0], 'OpenCode restart: DONE')
         self.assertIn(path + '\nline 5', popup.call_args.args[1])

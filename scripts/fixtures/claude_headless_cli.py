@@ -183,7 +183,7 @@ for line in sys.stdin.buffer:
             continue
         if text.startswith('continue\n') and os.environ.get('FIXTURE_RECOVERY_ERROR'):
             emit({'type':'result','uuid':str(uuid.uuid4()),'subtype':'success','is_error':True,
-                'result':'API Error: 529 INERT RECOVERY FAILURE','user_message_uuid':mid,'result_index':0})
+                'api_error_status':529,'result':'API Error: 529 INERT RECOVERY FAILURE','user_message_uuid':mid,'result_index':0})
             continue
         if text == 'crash':
             sys.exit(0)

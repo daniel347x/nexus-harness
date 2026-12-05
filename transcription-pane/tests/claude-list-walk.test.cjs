@@ -1,7 +1,7 @@
 // The browser's Programs list walk (sessions.js list(); line D2 of the Claude host architecture build, [ap:XLGTF3]):
-// a first load paints its first page at once, then at most twice a second while it walks, and the whole list the moment
-// the walk completes; a refresh matches its pages against one key set per walk, exactly as against the list as it
-// stands; and a page may hold more than 100 rows, on the Programs walk and on the live lane (pollHostActivity) alike.
+// a first load paints its first page at once, skips mid-walk rebuilds while collecting the remaining pages, and paints
+// the whole list the moment the walk completes (or fails); a refresh matches its pages against one key set per walk,
+// exactly as against the list as it stands; and a page may hold more than 100 rows.
 // And the whole-sidebar rebuild every lane asks for (inventory() → sidebarActivity) finds each session's subagents in
 // one pass over the list, with the same rows in the same order as before.
 //
@@ -21,7 +21,6 @@ const env=x=>({schemaVersion:1,backend:'claude',...x});
 const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',storeRef:'store-1',generation:2,role:'worker',source:'host',
   title:'Worker',cwd:'fixture',state:{},capabilities:{},scopes:[{scopeRef:'main',label:'main'}]};
 const session=n=>({...host,sessionRef:'host-'+n,uuid:'native-'+n,executionId:'cc-native-'+n,title:'Worker '+n});
-const PAINT_MS=500; // sessions.js LIST_PAINT_MS: a first load's repaints, at most two a second
 const pageOf=q=>Number((q.get('cursor') || 'page-0').slice('page-'.length));
 const paged=(rows,n,last,extra={})=>env({sessions:rows,status:'complete',hasMore:n<last,...(n<last?{nextCursor:'page-'+(n+1)}:{}),...extra});
 const noLive=()=>env({sessions:[],status:'complete',hasMore:false});
@@ -86,60 +85,59 @@ function fixture(transport,{sidebarOnly=true}={}) {
 // The moments (by the fixture's clock) at which a walk's partial list was painted, from what each page request saw.
 const paintMoments=seen=>seen.filter((s,i)=>i>0 && s.rows!==seen[i-1].rows).map(s=>s.at);
 
-test('a first load paints its first page at once, repaints at most twice a second while it walks, and paints the whole list the moment it completes',async()=>{
-  // Eight pages of ten rows, each taking 100 ms to arrive.
-  const all=Array.from({length:80},(_,i)=>session(i)),seen=[];let f,treeBeforeEnd;
+test('a first load paints its first page at once, skips mid-walk repaints, and paints the whole list the moment it completes',async()=>{
+  // Twenty pages of ten rows, each taking 100 ms (2 s total): only page 1 and completion rebuild the sidebar.
+  const all=Array.from({length:200},(_,i)=>session(i)),seen=[];let f,treeAfterPage1,treeBeforeEnd;
   f=fixture(async(url,q)=>{
     if(q.get('live')==='1')return noLive();
     const n=pageOf(q);seen.push({page:n,at:f.now(),rows:f.api.state.inventory.length,partial:f.api.state.listPartial});
-    if(n===7)treeBeforeEnd=f.api.state.tree;
+    if(n===1)treeAfterPage1=f.api.state.tree;
+    if(n===19)treeBeforeEnd=f.api.state.tree;
     f.tick(100);
-    return paged(all.slice(n*10,n*10+10),n,7);
+    return paged(all.slice(n*10,n*10+10),n,19);
   });
   await f.api.list();
   assert.deepEqual([seen[0].rows,seen[1].rows],[0,10],'the first page is painted the moment it arrives');
   assert.equal(seen[1].partial,true,'and as a partial list');
-  const moments=paintMoments(seen);
-  assert.ok(moments.length>=2,'the walk repaints while it runs: '+JSON.stringify(seen.map(s=>s.rows)));
-  for(let i=1;i<moments.length;i++)
-    assert.ok(moments[i]-moments[i-1]>=PAINT_MS,`repaints at most twice a second: ${JSON.stringify(seen.map(s=>[s.at-seen[0].at,s.rows]))}`);
+  assert.deepEqual(paintMoments(seen),[seen[1].at],'no intermediate repaints while pages 2..20 are collected');
+  assert.ok(seen.slice(1).every(s=>s.rows===10 && s.partial===true),'every intermediate page keeps page 1 on screen');
+  assert.equal(treeBeforeEnd,treeAfterPage1,'the sidebar tree is not rebuilt during intermediate pages');
   // The whole list is painted when the last page arrives, with no timer run: never deferred.
-  assert.equal(f.api.state.inventory.length,80);
+  assert.equal(f.api.state.inventory.length,200);
   assert.deepEqual([...f.api.state.inventory].map(row=>row.sessionRef),all.map(row=>row.sessionRef),'the complete list, in the walk\'s order');
   assert.equal(f.api.state.listPartial,false);
   assert.notEqual(f.api.state.tree,treeBeforeEnd,'the sidebar was rebuilt for the complete list');
-  assert.match(f.el('sessions-status').textContent,/80 sessions .*\(8 server pages\)/);
-  // A repaint still waiting when the walk completed never runs after it: the complete list stays.
+  assert.match(f.el('sessions-status').textContent,/200 sessions .*\(20 server pages\)/);
+  // No pending repaint timer remains after completion.
   f.tick(5000);f.fire();
-  assert.equal(f.api.state.inventory.length,80);assert.equal(f.api.state.listPartial,false);
+  assert.equal(f.api.state.inventory.length,200);assert.equal(f.api.state.listPartial,false);
 });
 
-test('a first load\'s coalesced repaint paints the rows that have arrived when a later page is slow, and never after supersession',async()=>{
-  const all=Array.from({length:40},(_,i)=>session(i));let f,during=null;
+test('a first load paints its collected rows if a later page fails, and never paints after supersession',async()=>{
+  const all=Array.from({length:40},(_,i)=>session(i));let f;
   f=fixture(async(url,q)=>{
     if(q.get('live')==='1')return noLive();
     const n=pageOf(q);
-    if(n===2){
-      // The third page is slow: half a second later the coalesced repaint is due and paints both pages that arrived.
-      f.tick(PAINT_MS);f.fire();during={rows:f.api.state.inventory.length,partial:f.api.state.listPartial};f.tick(400);
-    }
-    else f.tick(100);
+    f.tick(600);
+    if(n===2)throw new Error('page 3 failed');
     return paged(all.slice(n*10,n*10+10),n,3);
   });
   await f.api.list();
-  assert.deepEqual(during,{rows:20,partial:true},'the second page was painted while the third was still on its way');
-  assert.equal(f.api.state.inventory.length,40);assert.equal(f.api.state.listPartial,false);
-  // A walk superseded while a repaint waits (a view switch, History) never paints its partial list.
+  assert.equal(f.api.state.inventory.length,20,'collected rows from pages 1 and 2 are painted on mid-walk failure');
+  assert.equal(f.api.state.listPartial,true);
+  assert.match(f.el('sessions-status').textContent,/List read: page 3 failed/);
+  // A walk superseded mid-walk (a view switch, History) never paints later pages or leaves a timer.
   let g,held=null;
   g=fixture(async(url,q)=>{
     if(q.get('live')==='1')return noLive();
     const n=pageOf(q);
-    if(n===2){held=g.api.state.inventory.length;g.api.state.listGeneration++;g.tick(PAINT_MS*2);g.fire();held=[held,g.api.state.inventory.length];}
+    if(n===2){held=g.api.state.inventory.length;g.api.state.listGeneration++;g.tick(2000);g.fire();held=[held,g.api.state.inventory.length];}
     else g.tick(100);
     return paged(all.slice(n*10,n*10+10),n,3);
   });
   await g.api.list();
   assert.equal(held[1],held[0],'no repaint of a superseded walk');
+  assert.equal(g.api.state.inventory.length,10,'superseded walk does not overwrite inventory after return');
 });
 
 test('a refresh matches its pages against one key set per walk, exactly as against the list as it stands',async()=>{
@@ -198,16 +196,16 @@ test('a Programs walk accepts pages of more than 100 rows, still accepts 100-row
   assert.match(bad.el('sessions-status').textContent,/List read: invalid inventory page/,'the page shape is checked as before');
 });
 
-test('the live lane (pollHostActivity) accepts pages of more than 100 rows, as the Programs walk does',async()=>{
+test('the delta lane accepts more than 100 changed rows and refreshes held activity without a live walk',async()=>{
   const live=Array.from({length:250},(_,i)=>({...session(i),state:'running'}));let f;
   f=fixture(async(url,q)=>{
-    if(q.get('live')!=='1')return env({sessions:[host],status:'complete',hasMore:false});
-    const n=pageOf(q);return paged(n===0?live.slice(0,150):live.slice(150),n,1);
+    if(!q.has('since'))return env({sessions:[host],status:'complete',hasMore:false,version:'fixture.1',delta:false});
+    return env({sessions:live,status:'complete',hasMore:false,version:'fixture.2',delta:true,removed:[]});
   });
   await f.api.list();
-  f.api.state.inventoryNextPoll=f.now()+60000;f.api.state.hostActivityNextPoll=0;
+  f.api.state.inventoryNextPoll=0;
   await f.api.poll();await f.flush(20);
-  assert.equal(f.api.state.hostActivityFailure,null,'no refusal of a 150-row live page');
+  assert.equal(f.api.state.hostActivityFailure,null,'no refusal of a 250-row delta');
   assert.ok(live.every(row=>f.api.state.hostActivity.has(row.executionId)),'every live row is observed');
   assert.equal(f.api.state.inventory.length,251,'and merged into the list');
 });

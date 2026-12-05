@@ -69,7 +69,7 @@ ALLOWED_PROVIDER_DATA = {
     "opendesign": {"funding", "funding_check", "model_covered", "eligible", "reset_modes",
                     "wallet_total_usd", "wallet_period_start", "wallet_period_end"},
     "opencode-go": {"window_statuses"},
-    "commandcode": {"window_statuses", "period_start", "period_end", "purchased_credits", "free_credits"},
+    "commandcode": {"window_statuses", "period_start", "period_end", "purchased_credits", "free_credits", "error_status"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -898,18 +898,15 @@ def _claude_window(row: Any) -> dict | None:
     """Keep each Claude allowance in its own points and preserve the reported parent shares."""
     if not isinstance(row, dict):
         return None
+    from allocator_providers import normalize_window_identity
     kind = row.get("kind")
-    label = _clean_text(row.get("label") or kind or "window") or "window"
-    model = None
-    if kind in ("weekly_all", "seven_day"):
-        window_id, label, normalized_kind, seconds, scope = "weekly", "weekly", "weekly", 604800, "account"
-    elif kind == "weekly_scoped":
-        model = re.sub(r"\s+weekly$", "", label, flags=re.IGNORECASE)
-        window_id, normalized_kind, seconds, scope = f"weekly:{_slug(model)}", "weekly", 604800, "model"
-    elif kind == "five_hour":
-        window_id, label, normalized_kind, seconds, scope = "5h", "five-hour", "rolling_5h", 18000, "account"
-    else:
-        window_id, normalized_kind, seconds, scope = _slug(kind or label), "period", None, "account"
+    meta = normalize_window_identity("claude", row)
+    window_id = meta["id"]
+    label = _clean_text(meta["label"]) or window_id
+    normalized_kind = meta["kind"]
+    seconds = meta["seconds"]
+    scope = meta["scope"]
+    model = meta["model"]
     percent = _num(row.get("percent"))
     result = {"id": window_id, "label": label, "kind": normalized_kind, "seconds": seconds, "unit": "percent",
               "used": percent, "limit": 100 if percent is not None else None,
@@ -1031,28 +1028,15 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
 def _chatgpt_window(row: Any) -> dict | None:
     if not isinstance(row, dict):
         return None
-    label = _clean_text(row.get("label") or "window") or "window"
-    lower = label.lower()
-    model = None
-    scope = "account"
-    if lower == "five-hour":
-        window_id, kind, seconds = "5h", "rolling_5h", 18000
-    elif lower == "weekly":
-        window_id, kind, seconds = "weekly", "weekly", 604800
-    elif lower.endswith(" weekly"):
-        model = label[:-7]
-        window_id, kind, seconds, scope = f"weekly:{_slug(model)}", "weekly", 604800, "model"
-    elif lower.endswith(" five-hour"):
-        model = label[:-10]
-        window_id, kind, seconds, scope = f"5h:{_slug(model)}", "rolling_5h", 18000, "model"
-    else:
-        window_id, kind, seconds = _slug(label), "period", None
+    from allocator_providers import normalize_window_identity
+    meta = normalize_window_identity("chatgpt", row)
     percent = _num(row.get("percent"))
-    return {"id": window_id, "label": label, "kind": kind, "seconds": seconds, "unit": "percent",
+    return {"id": meta["id"], "label": _clean_text(meta["label"]) or meta["id"],
+            "kind": meta["kind"], "seconds": meta["seconds"], "unit": "percent",
             "used": percent, "limit": 100 if percent is not None else None,
             "remaining": round(100 - percent, 2) if percent is not None else None, "percent_used": percent,
             "percent_resolution": None, "resets_at": row.get("resets_at"), "reset_semantics": "timestamp",
-            "scope": scope, "model": model}
+            "scope": meta["scope"], "model": meta["model"]}
 
 
 def _quota_state(raw: dict) -> str:
@@ -1075,9 +1059,13 @@ def _quota_state(raw: dict) -> str:
 #   comment=Normalize today's composed ChatGPT account reading, including model windows, banked weekly resets, tri-state binding and model availability, with no Codex home or cache key.,
 # ]
 def normalize_chatgpt(account: Account, raw: dict, ctx: Context) -> dict:
-    error_text = str(raw.get("error") or "").lower()
-    auth = any(word in error_text for word in ("codex login", "invalid_grant", "refresh_token", "refresh token"))
-    unenrolled = "not a configured chatgpt account" in error_text or "no chatgpt account registry" in error_text
+    from allocator_providers import is_auth_error_code
+    error_code = raw.get("error_code")
+    http_status = raw.get("http_status")
+    auth = (raw.get("needs_login") is True
+            or is_auth_error_code("openai", error_code)
+            or http_status == 401)
+    unenrolled = raw.get("unenrolled") is True
     if auth or unenrolled:
         status = "auth_needed"
     elif raw.get("rate_limited") is True:

@@ -32,15 +32,20 @@ def inbox_db(tmp_path, rows):
         con.execute("create table session_inbox (id text primary key, session_id text not null, type text not null, "
                     "payload text not null, delivery text not null, enqueued_seq integer not null, "
                     "time_created integer not null)")
-        for i, (sid, kind, text, age_s) in enumerate(rows):
+        for i, (sid, kind, payload, age_s) in enumerate(rows):
+            body = payload if isinstance(payload, dict) else {"text": payload}
             con.execute("insert into session_inbox values (?,?,?,?,?,?,?)",
-                        (f"msg_{i}", sid, kind, json.dumps({"text": text}), "steer", i, int(NOW_MS - age_s * 1000)))
+                        (f"msg_{i}", sid, kind, json.dumps(body), "steer", i, int(NOW_MS - age_s * 1000)))
     return db
 
 
 def notice(jid, command="bash oc_seat.sh wait ses_W --max 3000", state="cancelled"):
-    return (f'<shell id="{jid}" state="{state}" command="{command}">\n'
-            "Command cancelled because the server restarted\n</shell>")
+    return {
+        "text": (f'<shell id="{jid}" state="{state}" command="{command}">\n'
+                 "Command cancelled because the server restarted\n</shell>"),
+        "description": command,
+        "metadata": {"source": "shell", "jobID": jid, "shellID": jid, "state": state},
+    }
 
 
 class FakeOpenCode:
@@ -114,11 +119,19 @@ def test_held_notices_are_background_shell_notices_in_the_inbox(tmp_path):
 
 
 def test_held_notices_read_opencode_2_4s_background_result_wrapper(tmp_path):
-    """OpenCode 2.4 renders the same notice as `<background-result kind="shell" …>`; a subagent's is not ours."""
-    wrapped = ('<background-result kind="shell" id="sh_9" state="cancelled" command="bash oc_seat.sh wait ses_W">\n'
-               "Command cancelled because the server restarted\n</background-result>")
-    subagent = ('<background-result kind="subagent" sessionID="ses_C1" state="cancelled" description="x">\n'
-                "Cancelled\n</background-result>")
+    """OpenCode 2.4 carries typed shell metadata (`source: 'shell'`) and `description`; a subagent's is not ours."""
+    wrapped = {
+        "text": ('<background-result kind="shell" id="sh_9" state="cancelled" command="bash oc_seat.sh wait ses_W">\n'
+                 "Command cancelled because the server restarted\n</background-result>"),
+        "description": "bash oc_seat.sh wait ses_W",
+        "metadata": {"source": "shell", "jobID": "sh_9", "shellID": "sh_9", "state": "cancelled"},
+    }
+    subagent = {
+        "text": ('<background-result kind="subagent" sessionID="ses_C1" state="cancelled" description="x">\n'
+                 "Cancelled\n</background-result>"),
+        "description": "x",
+        "metadata": {"source": "subagent", "childID": "ses_C1", "state": "cancelled"},
+    }
     db = inbox_db(tmp_path, [("ses_A", "synthetic", wrapped, 60), ("ses_B", "synthetic", subagent, 60)])
     got = S.held_notices(db, NOW_MS)
     assert [(l.key, l.session, l.cause, l.state, l.command) for l in got] == [

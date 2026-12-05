@@ -381,7 +381,8 @@ def test_unread_native_caller_retains_its_session_id_not_terminal_authority():
     sid = "agy-12345678-1234-4234-8234-123456789abc"
     who = oc_managers.caller_identity({"AGY_CONTEXT_EXECUTION_ID": sid}, runtime=None, read=lambda *_a: None)
     assert who["kind"] == "session" and who["manager"] is False and who["unread"] is True
-    assert oc_ask.compose("What is next?", who).startswith(f"Question from session {sid} (not Dan).")
+    assert who["conversation"] == sid
+    assert oc_ask.compose("What is next?", who).startswith(f"Question from session {oc_managers.short_id(sid)} (not Dan).")
 
 
 def test_native_host_worker_role_uses_its_real_helper_label_without_manager_fork_rights():
@@ -725,3 +726,100 @@ def test_the_inbox_watch_shows_on_the_watch_line_and_its_coverage_comes_from_sea
     assert (got["revision"], got["last_check_at"], got["next_wake_at"]) == (3, 1000, 4000)
     assert oc_managers.public(s)["watch"]["kind"] == "inbox"
     assert "kind" not in oc_managers.public(duty_state(PAGES + WATCHES))["watch"]     # a page's JSON as before
+
+
+# ------------------------------------------------------------------------------------ Antigravity Conductor identity (A3)
+
+def agy_caller(cid="agy-1234abcd-0000-4000-8000-000000000001"):
+    return {"conversation": cid, "backend": "antigravity", "manager": False, "numbers": []}
+
+
+def test_antigravity_conductor_identity_uses_standing_role_or_role_conductor_and_distinct_short_ids():
+    ident = oc_managers.identity_of
+    cid1 = "agy-1234abcd-0000-4000-8000-000000000001"
+    cid2 = "agy-9876fedc-0000-4000-8000-000000000002"
+
+    # Distinct agy- UUIDs produce distinct 12-char agy-<8hex> short ids (matching oc_agy.resolve_id)
+    s1, s2 = oc_managers.short_id(cid1), oc_managers.short_id(cid2)
+    assert (s1, s2) == ("agy-1234abcd", "agy-9876fedc") and s1 != s2
+    assert oc_managers.short_id("cc-1234abcd-0000-4000-8000-000000000001") == "cc-1234abcd"
+    assert oc_managers.short_id("ses_abc123") == "ses_abc123"
+
+    # MOU3W0 launch-label contract: role='worker', standing_role='conductor', result_required='false', never kind='conductor'
+    cond = ident(agy_caller(cid1), {
+        "role": "worker", "program": "[ap:PROG01]",
+        "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 4},
+    })
+    assert (cond["kind"], cond["label"], cond["reply"], cond["conductor_n"], cond["manager"], cond["fork"]) == (
+        "conductor", "Conductor -004 of [ap:PROG01]", 'oc.sh steer "[ap:PROG01]"', 4, False, False)
+
+    # role='conductor' on antigravity is also recognised
+    cond_role = ident(agy_caller(cid2), {
+        "role": "conductor", "program": "[ap:PROG01]", "labels": {"conductor_n": 5},
+    })
+    assert (cond_role["kind"], cond_role["label"], cond_role["conductor_n"], cond_role["manager"]) == (
+        "conductor", "Conductor -005 of [ap:PROG01]", 5, False)
+
+    # Reusing kind='conductor' WITHOUT standing_role does NOT grant Conductor identity (MOU3W0 ruling)
+    reused_kind = ident(agy_caller(cid1), {
+        "role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]",
+        "labels": {"kind": "conductor", "registry_n": 4},
+    })
+    assert reused_kind["kind"] == "worker" and reused_kind["label"] == "worker on [ap:SOCK01]"
+    assert reused_kind["reply"] == f'oc.sh steer "[ap:PROG01]" --sid {s1}'
+
+    # R10 still applies: a Conductor fork is a plain session even if standing_role was carried
+    cfork = ident(agy_caller(cid1), {
+        "role": "worker", "program": "[ap:PROG01]",
+        "labels": {"standing_role": "conductor", "fork_source": "conductor", "registry_n": 4},
+    })
+    assert (cfork["kind"], cfork["label"], cfork["manager"], cfork["fork"]) == ("session", f"session {s1}", False, False)
+
+    # Claude rule unchanged: standing_role on a Claude worker never makes it a Conductor
+    claude_worker = ident(claude_caller(), {
+        "role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]",
+        "labels": {"standing_role": "conductor", "registry_n": 4},
+    })
+    assert claude_worker["kind"] == "worker"
+
+
+def test_antigravity_conductor_never_satisfies_manager_tests_or_gains_manager_rights():
+    cid = "agy-aaaa1111-2222-4333-8444-555566667777"
+    # caller_of never marks antigravity as a manager even if cid somehow appeared in convs
+    c = oc_managers.caller_of({cid: conv(cid, "260", backend="antigravity")}, {"claude": True, "opencode": True},
+                              {"AGY_CONTEXT_EXECUTION_ID": cid}, "antigravity")
+    assert c["manager"] is False and c["backend"] == "antigravity"
+
+    # identity_of never grants Manager or Manager-fork rights to Antigravity under any role or label combination
+    for rec in (
+        {"role": "worker", "program": "[ap:PROG01]",
+         "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 1}},
+        {"role": "conductor", "program": "[ap:PROG01]",
+         "labels": {"registry_n": 1, "kind": "fork", "fork_source": "manager", "manager_session": "260"}},
+        {"role": "Manager", "program": "[ap:PROG01]",
+         "labels": {"standing_role": "conductor", "registry_n": 1}},
+        {"role": "Manager", "labels": {"manager_session": "260"}},
+        None,
+    ):
+        who = oc_managers.identity_of(c, rec)
+        assert who["manager"] is False, (rec, who)
+        assert who["kind"] != "manager" and oc_managers.kind_of(who) != "manager", (rec, who)
+        assert who["fork"] is False and who["stamp"] is None, (rec, who)
+
+    # Steering/sender guards treat an Antigravity Conductor as non-Manager
+    cond = oc_managers.caller_identity(
+        env={"AGY_CONTEXT_EXECUTION_ID": cid}, runtime="antigravity",
+        read=lambda backend, eid: {
+            "role": "worker", "program": "[ap:PROG01]",
+            "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 7},
+        },
+    )
+    assert cond["kind"] == "conductor" and cond["label"] == "Conductor -007 of [ap:PROG01]" and cond["manager"] is False
+    assert oc_managers.kind_of(cond) in oc_managers.NON_MANAGER
+    # Non-Manager cannot steer an older primary or closed sub-session, and sender_identity refuses --session
+    s = state(caller=c)
+    assert oc_managers.steer_rule(s, None, "259", who=cond)["allowed"] is False
+    assert oc_managers.steer_rule(s, None, "258-b", who=cond)["allowed"] is False
+    assert oc_managers.steer_rule(s, None, "260", who=cond)["allowed"] is True
+    sender, line = oc_managers.sender_identity(s, "260", "--session")
+    assert sender is None and "never acts as a Manager" in line

@@ -21,6 +21,7 @@ mis-transcriptions. `doubt_logprob` sets the line (null: none are reported); -0.
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -217,7 +218,7 @@ def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.
             raise DictationError(502, "provider-busy", f"ElevenLabs is rate-limiting or out of credit (429){words}")
         raise DictationError(502, "provider", f"ElevenLabs answered {error.code}{words}")
     except (TimeoutError, OSError) as error:  # urllib.error.URLError is an OSError
-        if isinstance(error, TimeoutError) or "timed out" in str(error):
+        if _is_timeout(error):
             raise DictationError(504, "timeout", "ElevenLabs did not answer in time")
         raise DictationError(502, "provider", f"ElevenLabs could not be reached ({type(error).__name__})")
     except ValueError:
@@ -226,6 +227,18 @@ def elevenlabs(data: bytes, wav: dict, settings: dict, *, opener=urllib.request.
         raise DictationError(502, "provider", "ElevenLabs answered without a transcript")
     return {"text": answer["text"].strip(), "model": settings["model_id"],
             "doubted": doubted_spans(answer, _threshold(settings))}
+
+
+def _is_timeout(error: BaseException | None) -> bool:
+    """True when an exception or its wrapped urllib/cause chain is TimeoutError or ETIMEDOUT."""
+    seen: set[int] = set()
+    cur: object = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError) or getattr(cur, "errno", None) == errno.ETIMEDOUT:
+            return True
+        cur = getattr(cur, "reason", None) if getattr(cur, "reason", None) is not None else getattr(cur, "__cause__", None)
+    return False
 
 
 def _threshold(settings: dict) -> float | None:

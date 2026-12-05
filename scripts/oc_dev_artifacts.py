@@ -1,7 +1,8 @@
 """Cleanup of the exact roots on a program's 🧹 Development artifacts list.
 
-Rows are ``absolute path · what needs it · when it can go``. A missing release
-means at seal; a named later event stays kept until the list says it is released.
+Rows are ``absolute path · what needs it · release``. The release field is exactly
+``at seal``, ``keep``, a calendar date ``YYYY-MM-DD``, or ``handed on to [ap:CORE]``.
+Missing, empty and unreadable releases stay kept with a reason.
 This module never discovers candidates outside the listed roots.
 Standalone clones are disposable only with exclusive program use, a non-primary
 location, a clean tree, no stash and every local/ref-log commit on remote refs.
@@ -22,38 +23,45 @@ REPOS_ROOT = Path("/mnt/e/__daniel347x/__Dan_Root/__repos")
 
 
 def listed_roots(note: str) -> list[dict]:
-    """Read plain or bulleted rows, retaining malformed rows as reportable failures."""
+    """Read plain or bulleted rows without inventing a missing release."""
     rows = []
     for line in unescape(note).splitlines():
         text = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?", "", line).strip()
-        if not text or text.startswith(("#", "```")) or text.lower().rstrip(".") in (
-                "none", "none created", "none kept"):
+        if not text or text.startswith(("#", "```")):
             continue
         fields = [part.strip().strip("`").strip() for part in text.split(" · ", 2)]
         rows.append({"path": fields[0], "need": fields[1] if len(fields) > 1 else "",
-                     "release": fields[2] if len(fields) > 2 else "at seal"})
+                     "release": fields[2] if len(fields) > 2 else ""})
     return rows
 
 
+# @beacon[
+#   id=oc_dev_artifacts@release_status,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Reads only the fixed release field: at seal, keep, a canonical calendar date or handed on to an AP-ID; missing and unreadable values stay kept with a reason, and need prose never decides release.,
+# ]
 def release_status(row: dict) -> tuple[str, str]:
-    """A handoff is not a release; dates and explicit release/at-seal wording are."""
-    release = row["release"].strip().lower().rstrip(".")
-    if re.search(r"\bhanded[ -]on\b", row["need"] + " " + release, flags=re.I):
-        return "handed_on", row["need"] + " · " + row["release"]
-    if release in ("", "seal", "at seal", "at program seal", "when sealed", "when the program is sealed",
-                   "when this program is sealed", "now", "released"):
-        return "due", row["release"]
-    if re.fullmatch(r"(?:at|on|after|upon|once|when|until|keep until)\s+(?:(?:this|the|owning)\s+)*"
-                    r"(?:program(?:'s)?\s+)?(?:is\s+)?seal(?:ed|ing)?", release):
-        return "due", row["release"]
-    match = re.fullmatch(r"(?:on |after )?(\d{4}-\d{2}-\d{2})", release)
-    if match:
-        try:
-            if date.fromisoformat(match.group(1)) <= date.today():
-                return "due", row["release"]
-        except ValueError:
-            pass
-    return "kept", "release not yet established: " + row["release"]
+    """Parse the exact release field; never infer deletion or handoff from prose."""
+    release = row.get("release", "")
+    if release == "at seal":
+        return "due", release
+    if release == "keep":
+        return "kept", release
+    prefix = "handed on to [ap:"
+    if release.startswith(prefix) and release.endswith("]"):
+        core = release[len(prefix):-1]
+        if core and all(char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for char in core):
+            return "handed_on", row.get("need", "") + " · " + release
+    try:
+        day = date.fromisoformat(release)
+        if day.isoformat() == release:
+            if day <= date.today():
+                return "due", release
+            return "kept", "release date not reached: " + release
+    except ValueError:
+        pass
+    return "kept", "release not readable: " + release
 
 
 def disk_path(text: str) -> Path:
@@ -357,7 +365,7 @@ def account_text(report: dict) -> str:
 #   id=oc_dev_artifacts@cleanup_program,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Seal cleanup from the program's own Development artifacts child: exact released roots only; handoffs and later events stay; clean merged worktrees use git without force; standalone clones need exclusive program ownership, a non-primary location and no unpushed work or stash. Account for every root and clone; dry runs write nothing and repeat seals retry failures.,
+#   comment=Seal cleanup from the program's own Development artifacts child: only fixed release fields can make roots due; missing or unreadable releases and handoffs stay and are reported. Clean merged worktrees use git without force; standalone clones need exclusive program ownership, a non-primary location and no unpushed work or stash. Account for every root and clone; dry runs write nothing and repeat seals retry failures.,
 # ]
 async def cleanup_program(wf, core, handle, reply, *, dry_run, read_node, root_children, edit_note, quiescence):
     """One hook after seal writes, shared by first, finish, repeat and dry-run paths.

@@ -661,44 +661,42 @@ class Smoke:
     #   id=opc@smoke-allocation-provenance,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Smoke-owned ids come only from this invocation's source/socket-bound allocation announcement or the fork owner's returned-id re-tag failure; diagnostic/correction/wait/holder references never authorize cleanup.,
+    #   comment=Smoke-owned ids come only from this invocation's Contract C receipt (session, socket, allocation='created'), including when a fork fails after creation during re-tagging; extension verifies the same-base follow-up receipt without allocating. Diagnostic/correction/wait/holder references never authorize cleanup.,
     # ]
     def sid_from(self, rec: dict, step: str) -> tuple[str | None, str]:
-        """Read allocation provenance, not arbitrary ids mentioned by the CLI.
+        """Read allocation provenance from the Contract C receipt, not arbitrary ids mentioned by the CLI.
 
-        Fresh/fork announcements bind the new id to this invocation's socket/source. Re-tagging can fail inside
-        fork_session before cmd_fork announces: that owner's first error line still identifies its returned fork.
-        Extension acknowledges an already-owned conversation and never allocates another session.
+        Fresh/fork receipts bind the new id to this invocation's socket with allocation='created', even when a late
+        error (such as re-tagging failure) causes a non-zero exit. Extension acknowledges an already-owned conversation
+        (allocation=None, ignited=True) and never allocates another session.
         """
-        stdout, stderr = rec.get("stdout") or "", rec.get("stderr") or ""
+        from oc_receipt import read_receipt
+        receipt = read_receipt(rec.get("stdout") or "")
         known = {v["id"] for v in self.sessions.values()}
-        sid = SES_RE.pattern
         if step == "extension":
-            pattern = rf"^📨 FOLLOW-UP sent to ({sid}) · socket {re.escape(self.sockets['extension'])} ·"
-            ids = set(re.findall(pattern, stdout, re.MULTILINE))
-            return ((next(iter(ids)), "same") if ids == {self.sid("prepass")} else
-                    (None, "extension: no same-base follow-up acknowledgement"))
-        who = r"(?:LEAD SEAT|SEAT|WORKER|HELPER)"
+            if (isinstance(receipt, dict)
+                    and receipt.get("outcome") == "ok"
+                    and receipt.get("session") == self.sid("prepass")
+                    and receipt.get("socket") == self.sockets["extension"]
+                    and receipt.get("allocation") is None
+                    and receipt.get("ignited") is True):
+                return receipt["session"], "same"
+            return None, "extension: no same-base follow-up acknowledgement"
         if step == "dispatch":
-            pattern = (rf"^🚀 {who} ({sid}) · .+ · fresh, no seat base · socket "
-                       rf"{re.escape(self.sockets['prepass'])} · PRE-PASS(?:\s|$)")
+            expected_socket = self.sockets["prepass"]
         elif step.startswith("fork-") and step[5:] in FORK_JOBS:
-            job = step[5:]
-            pattern = (rf"^🚀 {who} ({sid}) · forked from {re.escape(self.sid('prepass'))} "
-                       rf"\(.+\) · socket {re.escape(self.sockets[job])}(?:\s|$)")
+            expected_socket = self.sockets[step[5:]]
         else:
             return None, f"{step}: not an allocation command"
-        evidence = [(s, f"{step} allocation announcement") for s in re.findall(pattern, stdout, re.MULTILINE)]
-        if step.startswith("fork-") and rec.get("exit") != 0:
-            # A busy diagnostic can contain holder titles/advice: only the error owner's FIRST error line counts.
-            first_error = next((line.strip() for line in stderr.splitlines() if line.lstrip().startswith("❌")), "")
-            retag = re.match(rf"^❌ re-tagging fork ({sid}) →", first_error)
-            if retag:
-                evidence.append((retag.group(1), "fork_session returned id before re-tag failure"))
-        ids = {s for s, _ in evidence}
-        if len(ids) == 1 and not ids.intersection(known):
-            allocation = next(iter(ids))
-            return allocation, "; ".join(dict.fromkeys(why for s, why in evidence if s == allocation))
+        if (isinstance(receipt, dict)
+                and receipt.get("allocation") == "created"
+                and receipt.get("socket") == expected_socket
+                and isinstance(receipt.get("session"), str)
+                and SES_RE.fullmatch(receipt["session"])
+                and receipt["session"] not in known):
+            why = (f"{step} receipt allocation" if rec.get("exit") == 0
+                   else f"{step} receipt allocation before late failure")
+            return receipt["session"], why
         return None, f"{step}: no unambiguous new allocation proof (diagnostic/reference ids are not ownership)"
 
     def record_session(self, name: str, sid: str, how: str) -> None:
@@ -941,7 +939,7 @@ class Smoke:
         model = f"{self.model['providerID']}/{self.model['id']}#{self.model['variant']}"
         args = ["dispatch", "--agent", self.m["agent"], "--lead", "--pre-pass",
                 "--socket", self.sockets["prepass"], "--program", self.m["program"],
-                "--model", model, "--no-wait"]
+                "--model", model, "--no-wait", "--json"]
         rec = self.cmd("dispatch-prepass", args)
         sid, how = self.sid_from(rec, "dispatch")
         if sid:
@@ -1099,7 +1097,7 @@ class Smoke:
         """Fork once through the CLI; keep known allocation after late errors, never own diagnostic/source ids."""
         base = self.sid("prepass")
         before = self.snapshot(f"base-before-{job}")
-        args = ["fork", "--base", base, "--socket", self.sockets[job], "--no-wait"]
+        args = ["fork", "--base", base, "--socket", self.sockets[job], "--no-wait", "--json"]
         if variant:
             args += ["--variant", variant]
         rec = self.cmd(f"fork-{job}", args)
@@ -1205,7 +1203,7 @@ class Smoke:
         self.snapshots["base-before-extension"] = {"session": copy.deepcopy(self.read_session(base) or {}),
                                                    "messages": copy.deepcopy(current)}
         rec = self.cmd("resume-extension", ["resume", base, "--extend", "--socket", self.sockets["extension"],
-                                           "--no-wait"])
+                                           "--no-wait", "--json"])
         sid, how = self.sid_from(rec, "extension")
         self.check("extension.exit", rec["exit"] == 0, f"`oc_seat resume --extend` exit {rec['exit']}"
                    + (f": {self.stderr_of('resume-extension').strip()[-300:]}" if rec["exit"] else ""))

@@ -703,8 +703,14 @@ def host_call(socket_path: str, method: str, timeout: float = 20.0, **params):
             reply = json.loads(exact(struct.unpack('!Q', exact(8))[0]))
         if reply.get('ok'):
             return reply.get('result')
+        from claude_headless.errors import READER_UNAVAILABLE, decode_error
+        decoded = decode_error(reply)
         pause = pauses[min(attempt, len(pauses) - 1)]
-        if not str(reply.get('error') or '').startswith('ReaderUnavailable') or time.monotonic() + pause >= deadline:
+        if decoded is None or decoded[0]['code'] != READER_UNAVAILABLE or time.monotonic() + pause >= deadline:
+            if decoded is not None:
+                err_obj, legacy_type = decoded
+                label = legacy_type or err_obj['code']
+                raise RuntimeError(f"{label}: {err_obj['message']}")
             raise RuntimeError(f"{reply.get('error')}: {reply.get('message')}")
         time.sleep(pause)
         attempt += 1

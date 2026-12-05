@@ -479,10 +479,10 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
-                      reuse=None, by=None, clock=time.time) -> list[str]:
+                      reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
     """Open (or take up again) one report; returns the printed lines. Raises Refused before anything is written."""
     name = ' '.join((name or '').split())
     if not name or len(name) > NAME_CHARS:
@@ -557,6 +557,16 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
                                              'since': f'{L.eastern(now):%H:%M}'})
     seat = f'bash {HERE / "oc_seat.sh"} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
     seat += f' --program "[ap:{home["core"]}]" --no-map' if home['state'] == 'live' else ''
+    start_argv = ['bash', str(HERE / 'oc_seat.sh'), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
+    if home['state'] == 'live':
+        start_argv += ['--program', f'[ap:{home["core"]}]', '--no-map']
+    start_argv += ['--row', 'RESEARCH.explain', '--no-wait']
+    if receipt_out is not None:
+        receipt_out.update(
+            root=f"[ap:{home['core']}]" if home.get('core') else None,
+            socket=f'[ap:{ident}]',
+            report={'id': f'[ap:{ident}]', 'folder': os.path.abspath(str(folder)), 'start': start_argv},
+        )
     lines += [f'🖼️ report [ap:{ident}] · {_name_of(page_title) or name} · being written',
               f'folder   {folder}', f'address  {address}',
               f'start    {seat} --row RESEARCH.explain --no-wait',
@@ -848,7 +858,7 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (no usable lead or a converter error: warn, but desk refuses); writes or removes lead.json before the existing folder commit, leaving an identical page hash and Markdown untouched. Commits under the export's lock (busy, or #git--none: a line), marks the head landed or updated and adds a missing Result (frozen or archived pages stay untouched), updates live cards and writable For-the-human pages, and checks the address. Run again, it repeats nothing already done.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); writes or removes lead.json and commits under the export lock. Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0) -> list[str]:
@@ -928,7 +938,8 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
     humans = _merge(head['human'], [_ap(h) for h in human])
     alsos = _merge(head.get('also') or [], also_cores)
     _, rest = _split(note)
-    has_result = re.search(r'^## Result\b', rest, re.M) is not None
+    from oc_landing import read_landing
+    has_result = read_landing(rest).state == 'result'
     why = await writable(wf, f'[ap:{ident}]')
     if why:
         out.append(f'⚠️ page     [ap:{ident}] is {why}: left as it is')
@@ -983,6 +994,8 @@ def parser() -> argparse.ArgumentParser:
                    'stop and wave (none: one standing line); required at discretion, request and desk')
     o.add_argument('--under', help='[ap:page]: where the report page sits when its home takes no write')
     o.add_argument('--reuse', help='[ap:ID]: take an existing report up again (nothing minted)')
+    o.add_argument('--json', action='store_true',
+                   help='emit one compact Contract C JSON receipt as the last line of stdout')
     land = sub.add_parser('land', help='check the page and publish it: page, cards, For-the-human pages, Git')
     land.add_argument('report', help='[ap:ID]')
     prose_flag(land, '--name', help='a new name for the report')
@@ -992,27 +1005,37 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-async def _run(args) -> list[str]:
+async def _run(args, receipt_out: dict | None = None) -> list[str]:
     from oc_common import WorkflowyHTTP, read_text_source
     async with WorkflowyHTTP() as wf:
         if args.verb == 'open':
             brief = '' if args.brief_file is None else read_text_source(args.brief_file, strip=False, allow_empty=True)
             return await open_report(wf, about=args.about, name=args.name, trigger=args.trigger, brief=brief,
-                                     human=args.human, also=args.also, under=args.under, reuse=args.reuse)
+                                     human=args.human, also=args.also, under=args.under, reuse=args.reuse,
+                                     receipt_out=receipt_out)
         return await land_report(wf, args.report, name=args.name, human=args.human, also=args.also)
 
 
 def main(argv=None) -> int:
+    import oc_receipt
     args = parser().parse_args(argv)
+    want_json = bool(getattr(args, 'json', False))
+    receipt_out: dict = {}
     try:
-        lines = asyncio.run(_run(args))
+        lines = asyncio.run(_run(args, receipt_out=receipt_out if want_json else None))
     except Refused as error:
-        print(f'❌ {error}', file=sys.stderr)
+        print(f'❌ {error}', file=sys.stderr, flush=True)
+        if want_json:
+            oc_receipt.emit_receipt('failed', error=oc_receipt.make_error(error))
         return 1
     except (OSError, RuntimeError, ValueError, oc_export.NotSetUp) as error:
-        print(f'❌ oc.sh html {args.verb}: {error}', file=sys.stderr)
+        print(f'❌ oc.sh html {args.verb}: {error}', file=sys.stderr, flush=True)
+        if want_json:
+            oc_receipt.emit_receipt('failed', error=oc_receipt.make_error(error))
         return 1
-    print('\n'.join(lines))
+    print('\n'.join(lines), flush=True)
+    if want_json:
+        oc_receipt.emit_receipt('ok', **receipt_out)
     return 0
 
 

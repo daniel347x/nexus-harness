@@ -228,8 +228,11 @@ its bytes must be repaired before a host can adopt or reconcile it. Nothing reti
 Reconstruction runs before the loop, so sessions are built there and started at the top of
 `Host.serve`, before the bind: a client's successful connect still means reconstruction is done.
 An adopted session holds no lock fd; the child's inherited flock stays the ownership proof, and the
-next launch's `owner_lock` stays the gate. What memory held starts fresh, so the collector needs a new
-three-hour settled span and context reads as the last completed call until the next one. For the rest
+next launch's `owner_lock` stays the gate. What memory held starts fresh, so context reads as the last
+completed call until the next one; a live process's monotonic settled timestamp (`settled_since`, proved
+same boot) is restored from its record so an idle session keeps its three-hour settled countdown across
+warm restarts (gap work frames still reset it during catch-up, and collection still requires its live
+boundary readback). For the rest
 of a turn adopted mid-way, the root-search hook treats the folder as unknown: it allows on doubt, and a
 result it never saw raises no false flag. A queued write is not restored, and its receipt is never left
 `accepted` (clarification 108): each input with `written: false` that was queued (its `stdin_intent` is
@@ -327,7 +330,7 @@ page retains its own existing observer deadline. Only service-readiness probes d
 
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
 UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
-`{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...}`. Explicit IPC limit: 64 MiB;
+`{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...,"code":...,"extra"?:...}` (Contract C §1, amended [ap:S1WYLR]: ordinary failures keep the legacy exception type name and public message alongside a semantic snake_case `code` and optional structured `extra`; `ReaderUnavailable` keeps its exact 3-key `{"ok":false,"error":"ReaderUnavailable","message":...}` wire shape so running older clients keep working, while shared decoders normalize dict-`error`, additive `code`/`extra`, and legacy `ReaderUnavailable` into one canonical `{code, message, extra}` object and map uncoded legacy errors to `operation_failed`). Explicit IPC limit: 64 MiB;
 oversize is an error, never a cropped success. Required calls wait through a failed connect before
 any request byte is written; observers retain their own budgets and report UNKNOWN during a gap.
 There is no replay after a write may have happened. A lost Send response
@@ -653,19 +656,34 @@ Only a failure no session explains (the recovery journal unreadable) sets health
 the guarded restart reports it, never refuses on it. A collection that fails on storage marks only its
 own session; any other collection failure is its supervision attention.
 
-Registry (`supervision.classify_result`), applied only to terminal result error envelopes:
+Registry (`supervision.classify_result`), applied only to terminal result error envelopes.
+Native result fields choose the handler. The latest primary assistant's typed error and
+parameters are used only for the same generation and turn ending with `terminal_reason:api_error`;
+child frames, earlier turns, an intervening ordinary assistant or a different explicit result
+API cause cannot supply that evidence.
+Only a rejected rate observation from this turn can supply a missing API cause, never an
+allowed/warning observation or a rejection overriding another typed failure.
 
 | Match | Handler |
 |---|---|
 | authorized interruption + interrupted/aborted/`aborted_*` native reason (2.1.300 ends an interrupted retry with `aborted_streaming`) | record; no continue |
 | native sign-in time limit, or terminal auth plus matching native grant clearance | retain typed expiry; only an exact bound failure can hand off |
-| not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
-| entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
-| context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
-| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
-| observed 500/timeout/malformed response, or unknown terminal error | durable escalation |
+| `api_error_status:401`, `api_error_type:authentication_error`, or primary assistant `error:authentication_failed/oauth_org_not_allowed` | alert Dan; no auth changes/respawn |
+| typed billing error, status 402/403, or `api_error:model_requires_usage_credits/long_context_credits_required` | alert Dan; no purchase/overage/fallback |
+| `terminal_reason:blocking_limit/prompt_too_long/rapid_refill_breaker`, typed context API kind or context-window stop/cut | continuation needed; escalate, never auto-compact |
+| `subtype:error_max_turns` / `terminal_reason:max_turns`; `subtype:error_max_budget_usd` / `terminal_reason:budget_exhausted` | continuation / configuration needed |
+| known configuration `startup_failure_reason`, including `config_file_invalid` | configuration needed |
+| status 429/529, typed rate-limit/overload error, `api_error:usage_limit_reached`, or this turn's rejected rate observation with no other typed API cause | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
+| typed native API/transport error, or an unrecognised terminal failure | durable escalation |
 
-Both `result` text and `errors[]` matter; `subtype:success` may have `is_error:true`. Denials/tool errors
+`subtype:success` may have `is_error:true`; a nonempty `errors[]` also denotes an error.
+General `result` / `errors[]` wording never chooses a handler. Two existing wording rows
+remain because CLI 2.1.332 has no complete stream discriminant: the exact native sign-in
+time-limit sentence (ordinary authentication failure does not distinguish expiry), and
+the legacy invalid-config/unknown-option match (unknown options can exit on stderr without
+a typed result). The configuration fallback runs only when native fields did not decide.
+These are unresolved schema gaps, not new regexes, retries or refusals.
+Denials/tool errors
 remain beside results, never algorithmic task failure (negative tests may expect them).
 `origin.kind:task-notification` synthetic results are separate; first main result is not background
 settlement. Every result has `task_acceptance:unjudged`.
@@ -1604,10 +1622,9 @@ Reads run in a separate process, so a read cannot stall an agent (`scripts/claud
   since)` (the Reader worker's read-only store stand-in); `host.reader.watch_file(path)` adds a database whose
   `data_version` wakes held callers; `reader.StatementBudget(db)` puts the same per-statement cut on any read
   connection.
-- **The client.** `client.ReaderUnavailable` (a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
+- **The client.** `client.unpack` is the one wire decoder for sync and async calls, preserving the canonical `{code, message, extra}` object on `HostError` and `ReaderUnavailable` (`client.ReaderUnavailable`, a `HostReplyLost`, so an unchanged caller reports UNKNOWN): a required
   call (`connect_wait`) asks again under the connect-wait rules, an observer makes one attempt. The question helpers ask
-  the question first and answer the old way only where the host does not answer questions now: an older host's exact
-  `unknown method`, or a new host's exact `the Catalog is still building its cards` during its first build.
+  the question first and answer the old way only on typed `unknown_method` or `questions_not_ready` (during the Catalog's first build); `question_refused` re-raises as `QuestionRefused`.
 
 ### Line C1 · seats
 
@@ -1672,7 +1689,7 @@ write point, the position it wrote) is taken on only when the store reports that
 - **Two modes, one switch, read at start** (`claude_headless/syncer.py`; contract [ap:GVRRGJ]): `meta.sync_mode` is `inline` (absent: today's host, unchanged) or `group`; the core verb `sync_switch` (`to: inline | group | status`, reached as `claude_host.sh call sync_switch`) stores the next start's mode. Scratch hosts only: `syncer.start_override(mode)`, or `CLAUDE_HOST_SYNC` for a host built with a test launch builder (the rig's `CLAUDE_RIG_SYNC`). `health.sync` carries the mode, state, `store_epoch`, cycles, log and raw (channel-file) syncs, the barrier's wait and the tail's wake lag (histograms), the barrier's wait split by part for a writer's, a Send's and any other barrier (`barrier_split`: rounds missed, the covering round's syncs, the wake's crossing, the slowest few), the Syncer thread's syscalls by wall time (`syscalls_ms`) and the log rounds by phase and wave width (`log_round_parts_ms`, `wave`), the channel files (`channels`: synced for barriers, owed and at a clean stop; how many are read past what is durable), a control frame's reader wake (`reader_wake`: its path, and each way's crossing to the wake and to the reader's task running again), syncs on the core's thread by site (`core_syncs`; the inline ones also as `inline_syncs`, with their time), checkpoints (the core's own as `tail`), log bytes (`largest`, `restarts`), the record filter (`records`), a launch's new files and directories handed to the log round and each launch's parts by wall time (`launch`) and `durable` (each synced file's length at its last completed sync, relative to the state root).
 - **What group mode changes:** the core's connection runs `synchronous=NORMAL` and `wal_autocheckpoint=0`. A channel file is read as inline reads it, with no sync on the read path (clarification 105): the Syncer thread (`claude-syncer`) is the tail, waking a reader that has caught up when a one-shot inotify watch (or a 50 ms sweep) finds its file grown. It wakes it when a 100 ms read-coalescing window ends, so one read and its fixed cost take the window's frames, and at once when the new bytes hold a control frame (a request, response or cancel) or a turn's result, so a callback, and a turn's end that a caller's next Send waits on, is never held behind the window (clarification 110; `channels.coalescing`). A control frame's wake goes to the front of the loop's ready queue, and on CPython's selector loop its reader's task resumes there too, so a callback request is never held behind the loop's queue either; every other wake keeps its order (clarification 132). The Syncer syncs the log: after reading the store's commit count, the host-appended files dirtied for it and the channel files a waiting barrier needs, one after another (clarification 129: an adaptive wave, a burst's round of four or more files at once, shortened those rounds but cost B2 about 20 ms at p99 over W1, so it is a scratch host's `CLAUDE_HOST_SYNC_WAVE` for the width and `CLAUDE_HOST_SYNC_WAVE_FROM` for the threshold, for measuring; `health.sync.wave.ways` counts each way's rounds by size), then the log once, at once for a waiting barrier or at least every 25 ms while commits are pending; then one wake of the loop. The read batches, the writer's evidence, `send`, `launch`, `collection.collect_session` and the control path (a control's issue and its reply's commits; `dispatch_control` and `begin_control` answer their caller only after the barrier: clarification 134) commit deferred and wait at the barrier before they write to a CLI, answer a caller or start a process (the collector's close keeps its journal inline); `launch` also makes its new directories and files, its own and the builder's (`build_launch`'s `write`), with no sync on the core's thread, and the round its barrier before the spawn waits for syncs them before the log; a barrier acting for a session (the writer's, `send`'s) also waits for that session's channel files to be synced through everything its readers had read, so whatever was decided from them is on disk first. A Send's or steer's reply is written to its caller by the barrier's release itself, the moment the sync holds, and its connection writes no second packet (clarification 125(b); `barrier.replied_in_release`). The writer's barrier for an answer decided in a read waits for that read's commit, which holds the request's event, its decision and its intent, and for the channel bytes read when it was decided, not for later commits or frames (clarifications 121 and 123). Every other commit is synced inline before it returns, named by site. Adopted channel files after a run that did not stop cleanly count as durable only once synced again (in the background), and a clean stop syncs every channel file read past its durable length.
 - **The log restarts:** a checkpoint thread copies the log back on its own connection, PASSIVE only, 1,000 frames at a time; once the log holds 4,096 frames the core, right after a commit, copies the last few itself (one PASSIVE checkpoint of at most 256 frames that never waits on a lock: two syncs), so its next write restarts the log (SQLite syncs the header then). Both are counted in `core_syncs` by site. So that a device stall never becomes a long step on the core's thread (clarification 110), the core skips that tail while a log round's syncs are in flight and for 2 s after a tail or a log round took over 25 ms (`checkpoints.tail.skipped_by`); the log then grows until the device recovers, and past about 1 GiB only a sync in flight holds the tail, so it stays bounded (`log_bytes.largest`, `restarts`).
-- **The record when it changes (R2.13):** a batch writes a session record only when it changed beyond `last_native_cursor`, `settled_age_seconds`, `last_activity_at` and `last_subagent_cursor` between two non-null values; a held record is written once due (held 200 ms) by its session's own next batch, else by a flush step that ends at about 5 ms of writing (checked record by record as the batch writes them, its commit set aside: clarification 129), overdue records first, so within about 250 ms; also by its next real change or at a clean stop. A held write never holds the card's live fields: when the session's settled clock or collection check moved, the Catalog's touch writes `settled_at` and `collecting` into that batch's transaction (clarification 137(5)). After a group run that did not stop cleanly, and after a rolled-back read, `syncer.rederive` restores those keys from the committed events.
+- **The record when it changes (R2.13):** a batch writes a session record only when it changed beyond `last_native_cursor`, `last_activity_at` and `last_subagent_cursor` between two non-null values; a held record is written once due (held 200 ms) by its session's own next batch, else by a flush step that ends at about 5 ms of writing (checked record by record as the batch writes them, its commit set aside: clarification 129), overdue records first, so within about 250 ms; also by its next real change or at a clean stop. A held write never holds the card's live fields: when the session's settled clock or collection check moved, the Catalog's touch writes `settled_at` and `collecting` into that batch's transaction (clarification 137(5)). After a group run that did not stop cleanly, and after a rolled-back read, `syncer.rederive` restores those keys from the committed events.
 - **Crashes and failure:** a host crash, `kill -9` included, loses nothing. A hook or permission answer the CLI already had when the host died, before its `stdin_written` evidence committed, is sent once more at adoption as its stored decision, byte for byte (in either mode, as before R2); Claude Code drops it silently (2.1.330, checked on a real session, clarification 119), and a Send is never written twice. A machine crash under group mode is found at the next start (`meta.sync_run` names another boot): `meta.store_epoch` rises by one, the next event's seq jumps 1,000,000 past the newest and one incident says so; only commits after the last completed sync can be gone, none of them acknowledged, and an event may name a channel byte that never reached the disk, one nothing acknowledged depended on: its readers answer `short-read` (`raw_frames` skips it, `raw` raises its `OSError` with `ENODATA`, R1's rows record a `short-read` diagnostic for that event, adoption ends the session with `protocol_attention`). A sync error, or no completed cycle for 5 s with work waiting, falls back to inline for the rest of the run (incident `group_sync_fell_back`): waiting inputs withheld, waiting Sends answered an error, held records written, no session lost.
 - **Acknowledged on every route only once synced** (clarifications 141, 143; Audit 3 F2, F3): a committed row is not acceptance. `receipt`, `session`'s `last_receipt`, a duplicate Send, `permission_receipt` and a pending `control_receipt` (`syncer.unsynced_acceptance`) are answered by the core after the barrier, and by the Reader (another process, which sees a commit before its sync) once the boundary the Syncer publishes covers its snapshot: `sync-boundary` in the state root, rewritten with no sync only after a sync completed, tied to this run's `meta.sync_run` (another run's is never trusted), marked inline by a fall back's last sync and a clean stop, removed by an inline start; the Reader waits holding no read transaction, with no deadline (`health.sync.boundary`). A Send's admission (its accepted receipt, the session's update, its input intent and the receipt with its `intent_cursor`) is one transaction under group sync, so no snapshot holds the receipt without its intent and the raw bytes the intent names (clarification 144), and its live state shares that boundary: a rollback puts the record and pending set back exactly, and its input is queued for the writer only once the transaction has committed. The raw files a covering sync takes (a log round, an inline sync, the settle) are owned until synced or given back, still under `raw_lock` (`Syncer._owned`), and after a fall back a barrier passes only once they are synced and then the log: by the settle (its failure is the error of the barriers waiting on it) or, after a failed settle, by the barrier's own inline sync, which reports its own error while storage still fails (Audit 3 checks 2 and 3). A receipt already written answers at once. The writer checks its storage guard again at the actual stdin write (the release's and a met-at-call one), so a failure while an input waited withholds it as one found before the wait (`barrier.withheld_in_release`).
 - **Proofs:** `scripts/test_claude_syncer_group.py` (the same store either mode, the acknowledgement fence on every route and the writer's guard at the write, the rule that bites, the held Syncer, the launch's barrier, the fall back, a control frame's wake and its task at the front of the loop's queue, a Send's one reply by the release, the log's restart and the tail held on a slow device, no sync on the read path and the barrier's channel sync, the collector's deferred commits, the control path's deferred commits and its caller's answer after the barrier, a launch's files synced by its pre-spawn round, the record filter, its flush budget and the card's live fields through a held write, and its re-derivation) and `scripts/test_claude_syncer_crash.py` (`kill -9` under that delivery rule, `callback_rule`, and an imitated machine crash on ten stand-ins, every Send acknowledged by its reply or a receipt read kept, that names the events past each cut channel file and every reader's answer; the rows rebuild's `short-read`).
@@ -1684,7 +1701,7 @@ quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
 `call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
 complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
 `context_target` is advisory. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
-text and optional stamp. `state`, `list`, `receipt` and `context` read that same record. Health advertises
+text, optional stamp, and optional `only_if_idle: false` (under the same command lock, after duplicate lookup and before any write, raising typed `SendBusy` with `not_ready`/`own_turn`/`pending_input`/`wake_due`/`retry`; health `antigravity_send_only_if_idle: 1`) plus optional per-input `result_boundary`. `state`, `list`, `receipt`, `context` and read-only `turn_reply` (committed `PLANNER_RESPONSE` rows, never `~/.gemini`) read that same record; bounded `close` (idle-guarded by default or operator-`authority` forced) wraps `Native.close` without rewriting it; receipts are turn-bounded and immutable once consumed/completed, delivery is scoped per turn, and `oc_agy.collection` reads per-input boundaries through `oc_agy.read_result_attribution` (structured `execution_id`/`message_uuid` Result header fields first, or the legacy `Result execution:` header line) while refusing `result_required: false` explicitly ([ap:17JJDA], [ap:S55VM8]). Health advertises
 `antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
 not `native_session_id`, `cc-UUID` or `opencode_session_id`.
 
@@ -1692,7 +1709,23 @@ The native composer is `claude_headless.antigravity.compose_quick_worker_prompt`
 and source/hash manifests. Scalar JSON labels `prompt_manifest` and `native_context_reference` retain that
 provenance and the alias's 498,303-token planning reference (separate from the reported native window).
 The CLI records its first message and UUID before launch, reconciles that exact receipt after a lost reply and
-never repeats a possible Send. `ready` means setup and applied choices verified, not work done. The host's `phase`
+never repeats a possible Send. Before first input, the host checks the fresh native owner's private
+`--log-file` and its `.PID` worker log, bound by the front PID and native session id. A native
+`Failed to preload the session's MCP servers: context deadline exceeded` warning is written before
+`session/new` replies. That exact failure closes through `Native.close` (sending `session/close`,
+closing stdin, and on `channels` terminating the witnessed `O_RDWR` FIFO frontend so exit drains
+commit `owner='gone'` and `owner_evidence`) and reports `start_failure.code: mcp_preload_failed`
+with a never-written first input, setting `closed: true` only when process absence and an unheld
+`owner.lock` are checked. The quick starter polls `closing failed start` only while owned with no
+`protocol_unknown_reason`, retains that failed input record and retries once with a fresh
+execution and message UUID; an interrupted close surfaces a non-retried `SeatError` and a second
+failure surfaces the same typed reason. A lost reply, possible input write or unverified close never
+takes this retry. There is no added sleep or turn deadline.
+
+This is a negative failure check, **not positive tool-catalog certification**: the native build
+exposes no catalog receipt over ACP. Missing or changed diagnostic formats remain visibly
+unavailable in `mcp_preload`, and normal successful setup retains that qualification.
+`ready` means setup and applied choices verified, not work done. The host's `phase`
 owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
 delivery. Ordinary wait emits one bounded final summary, not per-lap delivery inventories: host/native identities,
 generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
@@ -1769,6 +1802,14 @@ projected state commit with `acp_offsets`; a partial UTF-8/frame suffix remains 
 The successor restores hook transcript references, Workflowy invocation associations and the existing
 per-call delivery records. Accepted ranges and historical consuming invocations remain evidence, not
 new input or permission to inject again. A late response reconciles its original input receipt.
+
+The `session/new` response binds native conversation identity in frame order, before the RPC waiter
+resumes, so a same-chunk update cannot be mistaken for a foreign conversation. An update alone does
+not establish identity; once known, a different conversation still latches unknown. At reconstruction,
+only the exact old mismatch reason can be retracted: the complete retained stdout snapshot must name
+no foreign conversation, with no missing committed prefix or known retention loss. Missing, partial or
+unreadable evidence leaves the reason unchanged. Retraction journals the snapshot hash and frame counts;
+it replays no frame or input and changes no ownership, delivery or completion fact.
 
 Hooks and bound context calls wait before connecting across the host gap; a possibly written request
 is never retried. Missing replies, unwritten input and partial or uncertain insertion retain their actual

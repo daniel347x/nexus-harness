@@ -930,16 +930,8 @@ async def archive_block(wf, plan, report, *, from_id, protected, known, now):
 
 
 async def archive_states(wf):
-    try:
-        listing = await wf.call("system", "archives.list", {})
-    except Exception as error:  # noqa: BLE001
-        return {"_error": sealed.error_line(error)[:200]}
-    states = {}
-    for line in listing.splitlines():
-        match = re.match(r"^(\S+\.json) · (\w+)", line)
-        if match:
-            states[match[1]] = match[2]
-    return states
+    from workflowy_read import archive_states as read_archive_states
+    return await read_archive_states(wf)
 
 
 # ----------------------------------------------------------------------------- the run

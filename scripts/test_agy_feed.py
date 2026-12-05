@@ -350,8 +350,10 @@ def test_terminal_error_objects_and_legacy_reader(feed, error, expected):
 def test_health_and_stopping_route_allow_the_three_reads(feed):
     health = feed.health()
     assert health['antigravity_feed'] == health['antigravity_interface'] == 1
+    assert health['antigravity_send_only_if_idle'] == 1
     assert health['antigravity_operations'] == [
-        'launch', 'send', 'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs']
+        'launch', 'send', 'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs',
+        'turn_reply', 'close']
     eid = put(feed, execution())
     host = SimpleNamespace(stopping=True, antigravity=feed)
     async def dispatch(operation, **params):
@@ -359,7 +361,7 @@ def test_health_and_stopping_route_allow_the_three_reads(feed):
     assert asyncio.run(dispatch('changes', since=0, limit=1))['rows'][0]['id'] == eid
     assert asyncio.run(dispatch('select', by='execution_id', value=eid))['rows'][0]['id'] == eid
     assert asyncio.run(dispatch('inputs', execution_id=eid)) == {'complete': True, 'inputs': []}
-    for operation in ('launch', 'send', '_hook', '_hook_emitted'):
+    for operation in ('launch', 'send', 'close', '_hook', '_hook_emitted'):
         with pytest.raises(RuntimeError, match='host stopping'):
             asyncio.run(dispatch(operation))
 

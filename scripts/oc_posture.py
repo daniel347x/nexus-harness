@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from allocator_providers import is_model_scoped_window, window_period_hours  # noqa: E402
 import usage_db_quota as quota  # noqa: E402
 from oc_usage_neon import neon_usage  # noqa: E402
 from oc_backend import native_quick_workers  # noqa: E402
@@ -303,15 +304,9 @@ def outside_lane(root) -> str:
 
 # ----------------------------------------------------------------------------- meters
 
-def period_hours(window: str) -> float | None:
-    name = window.lower()
-    if name.startswith("5h") or "five" in name:
-        return 5.0
-    if name.startswith("weekly") or "seven" in name:
-        return 168.0
-    if name.startswith("monthly"):
-        return 720.0
-    return None
+def period_hours(window) -> float | None:
+    """Window period in hours via the shared quota-window normaliser."""
+    return window_period_hours(window)
 
 
 def login_line(used, hours_left, period, aim) -> tuple[float | None, bool]:
@@ -377,7 +372,7 @@ def read_logins(conn, now: float, until: float | None, aim: float,
                              "usd_a_day_1d": r2((pace.get("d1") or {}).get("rate")),
                              "usd_a_day_7d": r2((pace.get("d7") or {}).get("rate"))})
             continue
-        if family is None or "fable" in row["window"]:
+        if family is None or is_model_scoped_window(row):
             continue
         limit = _rows(conn, "SELECT limit_value, unit FROM quota_readings WHERE provider=? AND account=? "
                             "AND window=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 1",
@@ -389,7 +384,7 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         used = pace.get("estimated_percent_used", row.get("used_percent"))
         resets = row.get("resets_at")
         hours_left = (resets - now) / 3600.0 if resets is not None and resets > now else None
-        line, refilled = login_line(used, hours_left, period_hours(row["window"]), aim)
+        line, refilled = login_line(used, hours_left, period_hours(row), aim)
         observed = row.get("observed_at")
         age = None if observed is None else now - observed
         h1, h6 = burns.get("h1"), burns.get("h6")
@@ -597,7 +592,7 @@ def neon_logins(reading, now, aim):
         reset = window.get("resets_at") if good else None
         left = (reset - now) / 3600 if reset is not None and reset > now else None
         used = window.get("percent_used") if good else None
-        line, refilled = login_line(used, left, period_hours(window["id"]), aim)
+        line, refilled = login_line(used, left, period_hours(window), aim)
         burns = rates.get(window["id"]) or {}
         logins.append({
             "family": "neon", "provider": "neon", "account": "host (unknown identity)",

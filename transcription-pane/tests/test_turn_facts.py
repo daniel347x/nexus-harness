@@ -308,7 +308,7 @@ class HostFactsTests(unittest.TestCase):
         again = self.facade.events(sessionRef=page["sessionRef"], scopeRef=page["scopeRef"], cursor=delta["deltaCursor"])
         self.assertFalse(any(e["uuid"] == uid(2) for e in again["eventUpdates"]))  # sent once
 
-    def test_the_inventory_route_attaches_each_sessions_recorded_models_and_levels(self):
+    def test_inventory_keeps_host_turn_facts_on_the_explicit_turns_route(self):
         self.record(2, "claude-opus-5-5", "high"); self.record(3, "claude-fable-5-1", "medium")
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         httpd.claude_reader = self.facade
@@ -320,10 +320,15 @@ class HostFactsTests(unittest.TestCase):
                 connection.request("GET", "/api/claude/sessions")
                 body = json.loads(connection.getresponse().read())
                 connection.close()
+                row = next(r for r in body["sessions"] if r["source"] == "host")
+                self.assertNotIn("turnFacts", row)
+                connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=15)
+                connection.request("GET", "/api/claude/turns?uuid=" + UUID)
+                facts = json.loads(connection.getresponse().read())["turnFacts"]
+                connection.close()
         finally:
             httpd.shutdown(); httpd.server_close(); thread.join()
-        row = next(r for r in body["sessions"] if r["source"] == "host")
-        self.assertEqual(row["turnFacts"], {"status": "complete", "records": 2,
+        self.assertEqual(facts, {"status": "complete", "records": 2,
                                             "models": ["claude-opus-5-5", "claude-fable-5-1"],
                                             "levels": ["high", "medium"], "modelsComplete": True, "levelsComplete": True})
 
@@ -343,8 +348,8 @@ class HostFactsTests(unittest.TestCase):
         self.assertEqual((row["turnFacts"]["models"], row["turnFacts"]["levels"], row["turnFacts"]["records"]),
                          (["claude-fable-5-1"], ["xhigh"], 1))                 # the copied base call is not the fork's
         self.assertEqual(row["turnFacts"]["firstAt"], cr.stamp_seconds("2026-10-21T20:06:03.462Z"))
-        # The creation order stamp is the fork's own launch, never the base record above it.
-        self.assertEqual(row["createdAt"], cr.stamp_seconds("2026-10-21T20:06:03.442Z"))
+        # A host row without host launch or activity stamps never borrows its transcript's creation.
+        self.assertIsNone(row["createdAt"])
 
 
 if __name__ == "__main__":

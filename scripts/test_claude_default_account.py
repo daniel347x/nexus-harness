@@ -798,8 +798,12 @@ def test_expiry_folder_evidence_is_bound_and_unknown_is_not_expiry(expiry_host, 
             if fact == 'new_grant':
                 grant(personal, end=time.time() + 25 * 86400)
             mid = await expiry_input(failed)
-            expiry_result(failed, mid, TIME_LIMIT if fact == 'new_grant' else 'Unauthorized (401)')
+            if fact == 'new_grant':
+                expiry_result(failed, mid, TIME_LIMIT)
+            else:
+                expiry_result(failed, mid, 'Unauthorized (401)', terminal_reason='api_error', api_error_status=401)
             receipt = host.store.get('receipts', failed.sid, mid)
+            assert receipt['results'][0]['category'] == ('login_expiry' if (expected or fact == 'new_grant') else 'auth')
             assert receipt['results'][0].get('expiry_basis') == (expected or
                 ('native_time_limit' if fact == 'new_grant' else None))
             assert accounts.known_login_expiry(binding) == expected

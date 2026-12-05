@@ -664,7 +664,7 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serves the requested account or a labelled stand-in and response-time native messages before quota. A standing account labels a check or replacement and shows a short metadata delta when the hour holds changes; collecting its receipt does not start a second check. Every question is a tool question, keyed by follow_up's picks or bypass (standalone skips it); its earlier answer (question_base) goes to request: the same words' stored answer is shown, labelled while it is checked or brought up to date (cache.updating, so --wait waits on it) and with UNCHANGED_LINE after a check found nothing changed; a near-repeat shows its base's answer, labelled, while its own builds. A --prompt-author question is an ordinary one in the same thread and key: the combiner is told who asks, the run is marked, and only Dan's own look at the same words makes its stored answer his. Its other fallback is an older ordinary answer to those words, then the standing account, never an unrelated question's answer. Stored build, investigator and thread provenance stay with the displayed account; the no-Chinese rule rides on every applicable run.,
+#   comment=Serve the requested account or its labelled stand-in and native messages before quota. Preserve standing cadence and tool-question threads deltas asker and publication provenance. Carry explicit agent requests and the no-Chinese rule unchanged to the owner, which resolves ladders once before spending; a default never becomes a false explicit override here.,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
@@ -682,7 +682,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     (request), and its look never claims an answer for Dan; Dan's own look at the same words does (Cache.touch
     `human`). `no_chinese` (--no-chinese), or a company-facing
     program (oc_view_research.NO_CHINESE_PROGRAMS), puts the build under the no-Chinese rule, which every
-    agent choice on the run (the gatherer; in tool mode the answering agent and the helpers) is checked against.
+    seat is checked against at start. Explicit requests stay explicit; the owner resolves ladder defaults once.
 
     With no question this is the standing account. `collected` maps the program to a run ID after a wait,
     so this read can show the check or replacement that just ran without launching a second check.
@@ -697,7 +697,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     ordinary answer to the same words, else the standing account, else nothing but the building line, never an
     unrelated question's answer. `model` and `effort` (the sealed writer's) play no part in a tool run."""
     from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint, newest_standing, tool_numbers
-    from oc_view_research import company_facing, research_agent_choice
+    from oc_view_research import company_facing
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
     now = time.time() if now is None else now
@@ -712,11 +712,8 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     if tool:
         tools = tools if isinstance(tools, dict) else tool_numbers(None)
     if no_chinese:
-        research_agent = research_agent_choice(research_agent, no_chinese=True, tools=tool)
-        if tool:  # the run's other agents too, so its receipt records what runs (§10.3)
-            from oc_view_answer import answer_agent_choice
+        if tool:
             from oc_view_research import helper_agent_choice
-            answer_agent = answer_agent_choice(answer_agent, no_chinese=True)
             helper_agent = helper_agent_choice(helper_agent, no_chinese=True)
     if tool:
         thread = (follow_up(cache, hint, title=getattr(row, "title", None), now=now, combiner=combiner,
@@ -1765,11 +1762,15 @@ def _gatherer_asks(sid):
 
 
 def _claude_answerer(run) -> bool:
-    """Whether the run's answering agent is a Claude seat (the Max quota is checked only then); unsure is True."""
+    """Whether a fresh answering rung needs the initial Claude quota check; claimed seats are only collected."""
+    if run.get("answerSessionId") or (run.get("seats") or {}).get("answerer"):
+        return False
     try:
         from oc_view_answer import answer_agent_choice, answer_launch
         from oc_view_research import run_no_chinese
-        return answer_launch(answer_agent_choice(run.get("answerAgent"), no_chinese=run_no_chinese(run)))["backend"] == "claude"
+        agent = ((run.get("seatChoices") or {}).get("answerer") or
+                 [answer_agent_choice(run.get("answerAgent"), no_chinese=run_no_chinese(run))])[0]
+        return answer_launch(agent)["backend"] == "claude"
     except Exception:  # noqa: BLE001
         return True
 
@@ -1792,7 +1793,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@delta_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=A question's update on an earlier answer ([ap:NO3P6I] §1.8, E2 [ap:X2YFT0]): the six triggers first (question_full_reason: --refresh, a partial or failed base, three deltas, a swept cut, a wider scope), then one scry with the change finder against the base's cut (gather_program changes_cut, select_sources delta), no model call: the same words with nothing changed mark the stored answer checked (UNCHANGED_LINE), keep its --keep-under nodes and end the run; changes over the size's ceiling go on to a full build on the same packet; otherwise the delta: no gatherer, the changes file (changes.md, its table of contents by packet_toc) and the whole current packet in the run's scratch, the material (delta_prompt: the earlier answer under DELTA_HEAD, the table of contents, the changes inline when at most DELTA_INLINE_TOKENS, the related answers, the question) within the ceiling, the Max quota, then one answering seat on the delta brief (prepare_answer with run delta); an owner restarted mid-answer collects the same seat.,
+#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer. Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
 # ]
 async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current, clock, agent):
     """One update run's work → None (it ended here: nothing changed, or the Max quota refused), (account, bundle,
@@ -1808,7 +1809,8 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
     info = run.get("base") if isinstance(run.get("base"), dict) else {}
     frozen = load_json(scratch / "delta-input.json")
     prompt_path = scratch / "prompt.txt"
-    if frozen and run.get("answerSessionId") and run.get("answerSocket") and prompt_path.is_file():
+    if frozen and ((run.get("seats") or {}).get("answerer") or
+                   (run.get("answerSessionId") and run.get("answerSocket"))) and prompt_path.is_file():
         # An owner restarted mid-answer: the same seat is collected (answer), never a second one started.
         packet, base, prompt = frozen["packet"], frozen["base"], prompt_path.read_text(encoding="utf-8")
         _save_run(cache, run, resumeAnswer=True)
@@ -1907,7 +1909,8 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
     if _claude_answerer(run):
         refusal, quota_line = await asyncio.to_thread(quota)
     else:
-        refusal, quota_line = None, "Max quota not checked: the answering agent is not a Claude seat."
+        refusal, quota_line = None, (run.get("quota") or
+                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
     _save_run(cache, run, quota=quota_line)
     if refusal:
         with cache.lock():
@@ -1940,7 +1943,7 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
 #   id=oc-view-run@tool_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One tool mode generation: resolve who asked (asker_of) once, before the briefs; an update run (kind delta) goes first to _delta_generation (nothing changed, a delta without a gatherer, or a trigger's full build on the packet it gathered); a full build freezes the packet with earlier records references and the other sources index, attaches a same-words earlier answer as related when it replaces a delta (_with_base); route its measured material and check Max quota only for a Claude answerer. Collect the gatherer and record its asks and any confirmed cutoff on the investigator. Compose the answer material under the ceiling without a trim turn for an interrupted gatherer. Invoke the answering seat not the sealed writer. Recovery recollects the same seats.,
+#   comment=One tool generation resolves and persists both role ladders before the answering rung's quota precheck or any gatherer spend. Freeze and route the packet with earlier records references and the other sources index; collect claimed seats on restart. Preserve the delta path ceiling publication and typed incomplete provenance; invoke the answering seat not the sealed writer.,
 # ]
 async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sources, quota, current_reader,
                            prompt_builder, clock, previous):
@@ -1952,9 +1955,10 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     called."""
     from oc_view_answer import run_asker
     from oc_view_cache import opus_tokens, plan_build
-    from oc_view_research import gather_research, trim_research
+    from oc_view_research import gather_research, trim_research, prepare_seats
     from oc_view_summary import thread_block
     scratch, numbers = Path(run["scratch"]), run["tools"]
+    await prepare_seats(run, ["answerer", "gatherer"], progress=lambda **changes: _save_run(cache, run, **changes))
     _save_run(cache, run, state="gathering")
     if not isinstance(run.get("asker"), dict) and str(run.get("hint") or "").strip():
         # Who asked, resolved once before the briefs, which name an agent asker (oc_view_answer.waiting_paragraph).
@@ -1972,7 +1976,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         if checked is None or isinstance(checked, tuple):
             return checked
     frozen = load_json(scratch / "research-input.json")
-    resuming = bool(run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket") and frozen)
+    resuming = bool(frozen and ((run.get("seats") or {}).get("gatherer") or
+                               (run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket"))))
     if resuming:
         packet = frozen["packet"]  # the index is in it already: an owner restarted mid-build recollects its gatherer
         _save_run(cache, run, resumeGatherer=True)
@@ -2027,7 +2032,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     if _claude_answerer(run):
         refusal, quota_line = await asyncio.to_thread(quota)
     else:
-        refusal, quota_line = None, "Max quota not checked: the answering agent is not a Claude seat."
+        refusal, quota_line = None, (run.get("quota") or
+                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
     _save_run(cache, run, quota=quota_line)
     if refusal:
         with cache.lock():
@@ -2132,7 +2138,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One check or build: settle cache and probes before admitting new standing work; when the hour holds changes, retain a short metadata index and filter old records absent from the previous cut. Keep one private writer route from quota before the optional gatherer through the one sealed call under a shared writer slot. Publish once; a lost sealed result is not replayed. Tool mode shares publication but keeps its own gatherer and host-routed answerer; a question's update run may end with nothing changed (no publication) or publish a delta on its earlier answer (_delta_generation), counted on that answer's deltas. A question's publication also resolves who asked (asker_of), writes its slim record beside the entry (_publish_question: questions/‹run›.json, never swept; a later cycle's ‹run›-N) and then its answer nodes (keep_answer: under every keepUnder target, else its answerSocket; again after ready for a late joiner); a node never fails the answer.,
+#   comment=One check or build preserves cache cadence private standing writer quota and publication. Adopt claimed boom seat rows on owner restart; a deliberately new full-owed cycle archives those rows and clears its seat choices. Tool answers keep their delta and question record paths; a lost sealed call is never replayed and answer nodes never fail the stored answer.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
@@ -2182,8 +2188,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             if asyncio.iscoroutine(current):
                 current = await current
             frozen = load_json(scratch / "research-input.json")
-            resuming = bool(run.get("route") == "gathered" and run.get("sessionId") and run.get("manifestPath") and
-                            run.get("gathererSocket") and frozen)
+            resuming = bool(run.get("route") == "gathered" and frozen and
+                            ((run.get("seats") or {}).get("gatherer") or
+                             (run.get("sessionId") and run.get("manifestPath") and run.get("gathererSocket"))))
             if resuming:
                 packet, previous, base = frozen["packet"], frozen.get("previous") or previous, frozen.get("base") or {}
                 _save_run(cache, run, resumeGatherer=True)
@@ -2370,7 +2377,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             _save_run(cache, run, kind="full", regather=True, refresh=True, fullOwed=False, previousAt=account["at"],
                       state="gathering", resumeGatherer=False, sessionId=None, gathererSocket=None,
                       manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
-                      threadRecord=None, threadFile=None, priorCycles=[*(run.get("priorCycles") or []), {"usage": run.get("usage"), "finishedAt": clock()}],
+                      threadRecord=None, threadFile=None, seats={}, seatChoices={}, seatPosture=None,
+                      priorCycles=[*(run.get("priorCycles") or []),
+                                   {"usage": run.get("usage"), "seats": run.get("seats"), "finishedAt": clock()}],
                       # A tool run's next cycle starts its own answering seat: the old one is never collected again
                       # (answerAgent, the request's choice once resolved, stays).
                       **({"job": None, "handoffTokens": None, "packetPath": None, "answerSocket": None,

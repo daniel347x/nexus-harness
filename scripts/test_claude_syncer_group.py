@@ -1732,13 +1732,15 @@ def test_the_subagent_cursor_from_none_writes_at_once_and_between_cursors_is_hel
     store = Store()
     records = syncer._Records(store)
     base = {'native_uuid': 's', 'state': 'running', 'last_native_cursor': 'i:1', 'last_activity_at': 1.0,
-            'settled_age_seconds': None, 'last_subagent_cursor': None, 'tasks': {'a': [1, 2]}}
+            'settled_since': None, 'last_subagent_cursor': None, 'tasks': {'a': [1, 2]}}
 
     def stored(record):
         store.session_cache = {'s': (json.loads(json.dumps(record)), json.dumps(record))}
     stored(base)
-    assert records('s', {**base, 'last_native_cursor': 'i:2', 'last_activity_at': 2.0, 'settled_age_seconds': 3}) is False
+    assert records('s', {**base, 'last_native_cursor': 'i:2', 'last_activity_at': 2.0}) is False
     assert 's' in records.held                                          # volatile keys only: held
+    assert records('s', {**base, 'settled_since': 123.0}) is True       # settled_since is not volatile: written at once
+    assert 's' not in records.held
     assert records('s', {**base, 'last_subagent_cursor': 'i:3'}) is True  # None to a cursor: written at once
     assert 's' not in records.held
     stored({**base, 'last_subagent_cursor': 'i:3'})

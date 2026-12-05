@@ -23,6 +23,34 @@ from oc_common import WorkflowyHTTP, note_json, prose_flag
 from oc_posture import QUEUE_PAGE, iso, parse_queue
 
 
+def _error_code(data=None, exc=None):
+    """Structured NEXUS error code from a decoded reply dict or exception, else None."""
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict) and isinstance(err.get("code"), str):
+            return err["code"]
+    if exc is not None:
+        from workflowy_invocation import as_dict, tool_error
+        err = tool_error(exc)
+        if isinstance(err, dict) and isinstance(err.get("code"), str):
+            return err["code"]
+        raw = as_dict(getattr(exc, "error", None))
+        nested = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        if isinstance(nested, dict) and isinstance(nested.get("code"), str):
+            return nested["code"]
+    return None
+
+
+def _edit_search_missed(data):
+    """True when node.edit reported a successful no-op search miss (edit_results[].matched is False or no_op)."""
+    if not isinstance(data, dict):
+        return False
+    results = data.get("edit_results")
+    if isinstance(results, list) and any(isinstance(row, dict) and row.get("matched") is False for row in results):
+        return True
+    return data.get("no_op") is True
+
+
 def warn(text):
     print(f"⚠️ allocator queue: {text}", file=sys.stderr)
 
@@ -180,8 +208,14 @@ async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_que
             if not data:
                 warn(f"entry outcome was not readable: {reply}")
                 return False
-            if data and (data.get("success") is False or data.get("error")):
-                if attempt == 0 and re.search(r"match|changed|conflict|not.found", reply, re.I):
+            if data.get("success") is False or data.get("error"):
+                if attempt == 0 and _error_code(data) == "concurrent_edit_detected":
+                    warn("entry changed meanwhile; re-reading and retrying once")
+                    continue
+                warn(f"entry was not changed: {reply}")
+                return False
+            if old is not None and _edit_search_missed(data):
+                if attempt == 0:
                     warn("entry changed meanwhile; re-reading and retrying once")
                     continue
                 warn(f"entry was not changed: {reply}")
@@ -190,7 +224,7 @@ async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_que
             out(f"🎛️ {label} after:\n{shown(projected, added=True) if not remove else '(removed)'}")
             return True
         except Exception as error:
-            if attempt == 0 and re.search(r"no.match|search.*not.found|entry.*changed", str(error), re.I):
+            if attempt == 0 and _error_code(exc=error) == "concurrent_edit_detected":
                 warn("entry changed meanwhile; re-reading and retrying once")
                 continue
             warn(f"{program}: {error}; continuing")

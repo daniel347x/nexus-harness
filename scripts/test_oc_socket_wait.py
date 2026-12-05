@@ -85,9 +85,9 @@ def test_landed_is_the_newest_result_or_partial_and_a_later_continuation_resumes
     assert W.landed(PROMPT) is None                                         # an inline `## Result` is not a heading
     assert W.landed(RESULT)[0] == "Result"
     assert W.landed(PROMPT + "\n## PARTIAL\n\nhalf\n")[0] == "PARTIAL"
-    assert W.landed(PROMPT + "\n## Result (PARTIAL)\n")[0] == "PARTIAL"
-    assert W.landed(PROMPT + "\n**PARTIAL** — stopped at the context target\n")[0] == "PARTIAL"
-    assert W.landed(PROMPT + "\n## ✅ Result\n")[0] == "Result"
+    assert W.landed(PROMPT + "\n## Result (PARTIAL)\n")[0] == "Result"          # the heading's name decides, not its prose
+    assert W.landed(PROMPT + "\n**PARTIAL** — stopped at the context target\n") is None
+    assert W.landed(PROMPT + "\n## ✅ Result\n") is None
     continued = PROMPT + "\n## PARTIAL\n\nhalf\n\n## Continuation 1\n\nThe previous worker stopped …\n"
     assert W.landed(continued) is None                                      # the next worker is on it: not done
     assert W.landed(continued + "\n## Result\n\nall of it\n")[0] == "Result"

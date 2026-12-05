@@ -130,6 +130,9 @@ class Workflowy:
                 self.gone[row["id"]] = self.nodes.pop(row["id"])
             return json.dumps({"success": True, "detail": {"success": True, "deleted_id": params["node_handle"]}})
         if verb == "archives.list":
+            if (params or {}).get("detail") == "full":
+                return json.dumps({"success": True, "files": [
+                    {"file": f.name, "state": "active"} for f in sorted(self.folder.glob("*.json"))]})
             return "\n".join(f"{f.name} · active" for f in sorted(self.folder.glob("*.json")))
         raise AssertionError((family, verb))
 

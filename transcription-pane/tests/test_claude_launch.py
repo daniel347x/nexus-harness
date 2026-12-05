@@ -48,7 +48,9 @@ class FakeHost:
             return {'protocol_version': 1}
         if method == 'launch':
             if self.registered or params['native_uuid'] in self.records:
-                raise ReaderError(409, 'refused', 'UUID already registered; explicit resume required')
+                from claude_headless.errors import EXECUTION_EXISTS, error_object
+                raise ReaderError(409, 'refused', 'UUID already registered; explicit resume required',
+                                  error=error_object(EXECUTION_EXISTS, 'UUID already registered; explicit resume required'))
             record = {'execution_id': 'cc-' + params['native_uuid'], 'native_uuid': params['native_uuid'],
                       'generation': 1, 'role': params['role'], 'state': 'initializing', 'owner': 'host',
                       'cwd': params['cwd']}
@@ -413,7 +415,10 @@ class LaunchJoin(unittest.TestCase):
             def call(self, method, **params):
                 if method == 'launch' and self.refusals:
                     self.refusals -= 1
-                    raise ReaderError(409, 'refused', 'Claude account/host transition in progress; retry after it settles')
+                    from claude_headless.errors import TRANSITION_IN_PROGRESS, error_object
+                    raise ReaderError(409, 'refused', 'Claude account/host transition in progress; retry after it settles',
+                                      error=error_object(TRANSITION_IN_PROGRESS,
+                                                         'Claude account/host transition in progress; retry after it settles'))
                 return super().call(method, **params)
 
         pauses = []

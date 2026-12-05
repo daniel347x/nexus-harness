@@ -1881,11 +1881,11 @@ def observe_with(cache, **kw):
 
 
 def test_a_company_facing_program_puts_every_build_under_the_rule_whoever_asks(cache, tmp_path, capsys):
-    from oc_view_research import DEFAULT_RESEARCH_AGENT, NO_CHINESE_PROGRAMS
+    from oc_view_research import NO_CHINESE_PROGRAMS
     swarm = C.Cache(NO_CHINESE_PROGRAMS["SWSMP1"], root=tmp_path / "v2", scratch=tmp_path / "scratch")
     update = observe_with(swarm, research_agent="quick-glm53sub-high")["update"]  # no flag, a Chinese investigator
-    assert update["noChinese"] is True and update["researchAgent"] == DEFAULT_RESEARCH_AGENT
-    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+    assert update["noChinese"] is True and update["researchAgent"] == "quick-glm53sub-high"
+    assert capsys.readouterr().err == ""  # The owner's start allow-list checks it; a view does not rewrite it.
     ordinary = observe_with(cache, research_agent="quick-glm53sub-high")["update"]
     assert "noChinese" not in ordinary and ordinary["researchAgent"] == "quick-glm53sub-high"
 
@@ -1899,47 +1899,47 @@ def test_the_flag_reaches_the_run_record_through_summarize_rows(cache, monkeypat
     monkeypatch.setenv("OC_VIEW_NO_CHINESE", "1")
     S.summarize_rows([row()], window(), structured=True)
     assert [kw["no_chinese"] for kw in seen] == [True, False, True]
-    assert seen[0]["research_agent"] == "quick-grok47sub-high"
+    assert seen[0]["research_agent"] == "quick-ds41-flash"
 
 
 SEALED_OBSERVE = {"model", "effort", "hint", "mode", "refresh", "json_mode", "research_agent", "standalone", "no_chinese"}
 
 
-def test_summarize_rows_resolves_the_tool_agents_and_the_size_once_and_leaves_the_sealed_call_as_it_was(monkeypatch, capsys):
+def test_summarize_rows_passes_raw_seat_requests_and_size_to_the_owner(monkeypatch, capsys):
     seen = []
     monkeypatch.setattr(R, "observe", lambda row, window, **kw: seen.append(kw) or {"status": "skipped"})
     for twin in ("OC_VIEW_NO_CHINESE", "OC_VIEW_ANSWER_AGENT", "OC_VIEW_RESEARCH_AGENT", "OC_VIEW_HELPER_AGENT"):
         monkeypatch.delenv(twin, raising=False)
     S.summarize_rows([row(), row()], window(), structured=True)
     assert set(seen[0]) == SEALED_OBSERVE and seen[0]["mode"] == "summary"  # the standing account's call, unchanged
-    assert seen[0]["research_agent"] == "quick-grok47sub-high" and seen[0]["hint"] is None
+    assert seen[0]["research_agent"] is None and seen[0]["hint"] is None
     seen.clear()
     # A question without --tools is a tool question at the default size ([ap:UZA2ED] §4).
     S.summarize_rows([row()], window(), structured=True, hint="Q")
     assert set(seen[0]) == SEALED_OBSERVE | {"tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
     assert (seen[0]["mode"], seen[0]["tools"], seen[0]["research_agent"]) == (
-        "tools", C.tool_numbers(None), "quick-grok47sub-xhigh")
+        "tools", C.tool_numbers(None), None)
     seen.clear()
     S.summarize_rows([row()], window(), structured=True, hint=" \n\t")  # blank is no question
     assert seen[0]["mode"] == "summary" and set(seen[0]) == SEALED_OBSERVE
     seen.clear()
     S.summarize_rows([row(), row()], window(), structured=True, hint="Q", tools="medium", answer_agent="quick-nonesuch",
                      check_model="claude-haiku-5-5:max", combiner_model="claude-opus-5-5:low")
-    assert "'quick-nonesuch' is not a registered quick agent" in capsys.readouterr().err  # warned once, not per row
+    assert capsys.readouterr().err == ""  # The owner resolves and warns once, before spending.
     assert len(seen) == 2 and seen[0] == seen[1] and set(seen[0]) == SEALED_OBSERVE | {
         "tools", "answer_agent", "helper_agent", "check_model", "combiner_model"}
     assert (seen[0]["mode"], seen[0]["tools"]) == ("tools", C.tool_numbers("medium"))
     assert (seen[0]["answer_agent"], seen[0]["helper_agent"], seen[0]["research_agent"]) == (
-        "quick-opus55-xhigh", "quick-ds41go-flash", "quick-grok47sub-xhigh")
+        "quick-nonesuch", "quick-ds41go-flash", None)
     assert (seen[0]["check_model"], seen[0]["combiner_model"]) == ("claude-haiku-5-5:max", "claude-opus-5-5:low")
     seen.clear()
     S.summarize_rows([row()], window(), structured=True, hint="Q", tools=True, no_chinese=True,
                      answer_agent="quick-glm53sub-max", helper_agent="quick-ds41go-flash")
     assert seen[0]["tools"] == C.tool_numbers(None) and seen[0]["no_chinese"] is True
-    assert (seen[0]["answer_agent"], seen[0]["helper_agent"]) == ("quick-opus55-xhigh", "quick-haiku55-high")
+    assert (seen[0]["answer_agent"], seen[0]["helper_agent"]) == ("quick-glm53sub-max", "quick-haiku55-high")
 
 
-def test_observe_reads_any_other_mode_as_summary_and_a_company_facing_tool_run_checks_every_agent(cache, tmp_path, capsys):
+def test_observe_reads_other_modes_as_summary_and_carries_the_rule_and_raw_agent_requests(cache, tmp_path, capsys):
     from oc_view_research import NO_CHINESE_PROGRAMS
     assert observe_with(cache, mode="research")["update"]["mode"] == "summary"  # --research is gone
     assert observe_with(cache, hint="Q", mode="research")["update"]["mode"] == "tools"  # a question: tool mode
@@ -1948,8 +1948,8 @@ def test_observe_reads_any_other_mode_as_summary_and_a_company_facing_tool_run_c
                           helper_agent="quick-ds41go-flash", research_agent="quick-glm53sub-high")["update"]
     assert update["noChinese"] is True and update["mode"] == "tools"
     assert (update["answerAgent"], update["helperAgent"], update["researchAgent"]) == (
-        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
-    assert "not allowed under the no-Chinese rule" in capsys.readouterr().err
+        "quick-glm53sub-max", "quick-haiku55-high", "quick-glm53sub-high")
+    assert capsys.readouterr().err == ""
 
 
 def test_an_old_research_receipt_and_entry_stay_readable(cache):
@@ -2079,6 +2079,48 @@ class ToolBuild:
         return asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=self.gather, researcher=self.research,
                                    answerer=self.answer, sources=self.sources, writer=self.writer,
                                    quota=quota or (lambda: (None, "Fixture quota")), clock=lambda: 11000))
+
+
+def test_boom_ladders_are_saved_before_the_answering_rung_quota_check(tools_env, monkeypatch):
+    import oc_seat_posture as posture
+    calls = []
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_bands", lambda: (calls.append("bands") or {"grok": "wall"}, "now", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({
+        "boom_answerers": {"preferred": ["sol61-high"]},
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"], "acceptable": ["glm54sub-max"]}}, posture.LADDERS_PAGE))
+    cache = tools_env.cache
+    observed = tool_observe(cache)
+    run = cache.load_run(observed["update"]["runId"])
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run, quota=lambda: pytest.fail("The resolved answering rung is not Claude."))
+    assert result["state"] == "ready"
+    assert calls == ["bands"]
+    assert build.answer_runs[0]["seatChoices"]["answerer"] == ["quick-sol61-high"]
+    assert build.answer_runs[0]["seatChoices"]["gatherer"] == ["quick-glm54sub-max"]
+
+
+def test_a_walled_answering_ladder_stops_before_any_gatherer_spend(tools_env, monkeypatch):
+    import oc_seat_posture as posture
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "wall"}, "now", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({
+        "boom_answerers": {"preferred": ["opus55-xhigh"]},
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"]}}, posture.LADDERS_PAGE))
+    cache = tools_env.cache
+    observed = tool_observe(cache)
+    run = cache.load_run(observed["update"]["runId"])
+    build = ToolBuild(tool_packet())
+    result = build.owner(cache, run)
+    assert result["state"] == "failed" and "No open rung" in result["error"]
+    assert build.gatherers == build.prompts == []
+
+
+def test_a_claimed_answerer_is_collected_without_another_quota_admission(monkeypatch):
+    import oc_view_answer
+    monkeypatch.setattr(oc_view_answer, "answer_agent_choice", lambda *a, **k: pytest.fail("Already claimed."))
+    assert R._claude_answerer({"seats": {"answerer": [{"session": None, "socket": "[ap:CLAIM]"}]}}) is False
+    assert R._claude_answerer({"answerSessionId": "cc-already-started"}) is False
 
 
 @pytest.fixture
@@ -2488,6 +2530,8 @@ def test_incomplete_research_reaches_the_answerer_and_stays_labelled_in_the_cach
     packet = tool_packet(size)
     rendered = handoff_render(packet["items"][:1])
     rendered["investigator"]["researchIncomplete"] = True
+    rendered["investigator"]["end"] = {"phase": "attention", "category": "context"}
+    rendered["investigator"]["reasons"] = ["A native context stop."]
     build = ToolBuild(packet, rendered)
     result = build.owner(cache, run)
     assert result["state"] == "ready", result.get("error")
@@ -2498,7 +2542,8 @@ def test_incomplete_research_reaches_the_answerer_and_stays_labelled_in_the_cach
     shown = tool_observe(cache, now=11500, start=lambda *a: pytest.fail("no rebuild"))
     lines = S.summary_lines(shown)
     assert lines[0].startswith("🧰 Answer ·") and "cached from" in lines[0]
-    assert lines[1].startswith("   Investigated by ") and "; Research incomplete · " in lines[1]
+    assert lines[1].startswith("   Investigated by ") and "; Research incomplete (context)" in lines[1]
+    assert "A native context stop." in lines[1]
     assert S.summary_wire(shown)["investigator"]["researchIncomplete"] is True
 
 

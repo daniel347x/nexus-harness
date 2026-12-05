@@ -263,6 +263,25 @@ def landing(value=None, *, pieces=None, **changes):
         spills={}, pending={}, legs_used=1, leg_cap=4, **changes)
 
 
+@pytest.mark.parametrize("prefix,suffix,passes", [
+    ("", "", True),
+    ("", "\n## PARTIAL\nunfinished", False),
+    ("", "\n## Continuation\nresumed", False),
+    ("## PARTIAL\nold\n", "", True),
+    ("```markdown\n## PARTIAL\n```\n", "", True),
+    ("", "\n~~~markdown\n## PARTIAL\n~~~\n", True),
+])
+def test_l1_and_addendum_share_the_current_landing(prefix, suffix, passes):
+    ctx = landing()
+    ctx.note = R.known(prefix + ctx.note.value + suffix)
+    assert (R.row_l1(ctx).status == "pass") is passes
+    if passes:
+        assert R.parse_addendum(ctx.note.value)[0] == addendum()
+    else:
+        with pytest.raises(R.FormError, match="newest marker must be ## Result"):
+            R.parse_addendum(ctx.note.value)
+
+
 @pytest.mark.parametrize("code,status,reason", [
     (0, "pass", ""), (2, "wait", ""), (4, "stop", "crashed"),
     (5, "wait", ""), (1, "stop", "crashed"),
@@ -2318,15 +2337,17 @@ def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(l
     import sqlite3
     import subprocess
     import time
+    from oc_usage_db import EXIT_LOCKED
     commands = []
     def build(command, **kw):
         commands.append(command)
         assert "timeout" not in kw
         if failure == "twice" or failure == "collision" and len(commands) == 1:
-            return subprocess.CompletedProcess(command, 1, "", "database is locked")
+            return subprocess.CompletedProcess(command, EXIT_LOCKED, "", "database is locked")
         bad = failure == "receipt" or failure == "receipt_collision" and len(commands) == 1
-        receipt = {"since": 0, "until": time.time(), "turns": {
-            "failure": "database is locked" if failure == "receipt_collision" else "Unreadable transcript"} if bad else {}}
+        turns_err = ({"failure": "database is locked", "failure_code": "sqlite_locked"}
+                     if failure == "receipt_collision" else {"failure": "Unreadable transcript"})
+        receipt = {"since": 0, "until": time.time(), "turns": turns_err if bad else {}}
         if failure == "unreadable":
             receipt["turns"] = {"warnings": {"unreadable_sources": 1}}
         with sqlite3.connect(ledger_db) as db:

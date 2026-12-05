@@ -301,11 +301,15 @@ class ElevenLabsVoice:
                     raise ReadAloudError(502, "tts-empty", "ElevenLabs returned no audio for this part")
                 return audio, int(cost) if cost and cost.isdigit() else None
             except urllib.error.HTTPError as e:
-                detail = ""
+                status, detail = "", ""
                 try:
                     payload = json.loads(e.read() or b"{}")
                     d = payload.get("detail") if isinstance(payload, dict) else None
-                    detail = (d.get("message") or d.get("status") or "") if isinstance(d, dict) else str(d or "")
+                    if isinstance(d, dict):
+                        status = str(d.get("status") or "")
+                        detail = str(d.get("message") or status or "")
+                    else:
+                        detail = str(d or "")
                 except (ValueError, OSError):
                     pass
                 if e.code == 401:
@@ -314,7 +318,7 @@ class ElevenLabsVoice:
                 if e.code in (404, 422):
                     raise ReadAloudError(502, "tts-voice", f"ElevenLabs could not use that voice or model ({e.code}"
                                          + (": " + detail if detail else "") + ")") from None
-                if e.code == 429 and "quota" in detail.lower():
+                if e.code == 429 and status == "quota_exceeded":
                     raise ReadAloudError(502, "tts-quota", "ElevenLabs quota exceeded: " + detail) from None
                 if e.code != 429 and not 500 <= e.code <= 599:
                     raise ReadAloudError(502, "tts-refused", f"ElevenLabs refused this part (HTTP {e.code}"

@@ -288,15 +288,12 @@ def reply_ap(j: dict) -> str | None:
 
 
 # The job template's SkyView line ([ap:XUWU84]: `SkyView: [ap:‹SKYVIEW›]` under ## Purpose). Its value opens with one
-# handle: an AP-ID, a UUID or its 8-hex segment; the rest of the line is commentary. A fence (oc_socket_wait's rule)
-# holds examples; the first Result or PARTIAL heading (oc_view_story.RESULT: where the boom's assignment ends) is the
-# report body. Neither is ever read for a declaration.
+# handle: an AP-ID, a UUID or its 8-hex segment; the rest of the line is commentary. The shared landing reader and
+# fence scan separate examples and the first Result or PARTIAL from the assignment. Neither is read for a declaration.
 SKYVIEW_LINE = re.compile(r"^(?:\*\*|__)?SkyView[ \t]*:(?:\*\*|__)?[ \t]*(.*?)[ \t]*$", re.I)
 SKYVIEW_HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\w-])|[0-9a-f]{8}(?![\w-])",
                             re.I)
-_FENCE = re.compile(r"^[ \t]*(```|~~~)")
 _HEADING = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t#]*$")
-_RESULT = re.compile(r"^#{1,3}\s+(?:Result|PARTIAL)\b", re.I)
 
 
 def skyview_declarations(job_text: str) -> list[dict]:
@@ -306,15 +303,15 @@ def skyview_declarations(job_text: str) -> list[dict]:
     A declaration is a line opening `SkyView:` in the job's Purpose section (a heading whose first word is Purpose:
     the template's `## Purpose`) or above the job's first heading (a socket's header line); a SkyView line anywhere
     else, inside a fence, or after the first Result or PARTIAL heading is not one."""
-    found, section, fenced = [], "head", False
-    for number, line in enumerate((job_text or "").splitlines(), 1):
-        if _FENCE.match(line):
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
-        if _RESULT.match(line):
+    from oc_landing import read_landing, scan_note
+    boundary = read_landing(job_text, first=True).line
+    lines, _blocks, hidden = scan_note(job_text or "")
+    found, section = [], "head"
+    for index, line in enumerate(lines):
+        if boundary is not None and index >= boundary:
             break
+        if index in hidden:
+            continue
         heading = _HEADING.match(line)
         if heading:
             section = "purpose" if re.match(r"purpose\b", re.sub(r"^[\W_]+", "", heading.group(1)), re.I) else "other"
@@ -322,7 +319,7 @@ def skyview_declarations(job_text: str) -> list[dict]:
         m = SKYVIEW_LINE.match(line) if section in ("head", "purpose") else None
         if m:
             handle = SKYVIEW_HANDLE.match(m.group(1).lstrip("*_` "))
-            found.append({"line": number, "value": m.group(1), "handle": handle.group(0) if handle else None})
+            found.append({"line": index + 1, "value": m.group(1), "handle": handle.group(0) if handle else None})
     return found
 
 
@@ -330,7 +327,7 @@ def skyview_declarations(job_text: str) -> list[dict]:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write admit the Conductor on its existing backend and its quick worker through the native alias registry or existing agent admission. Native workers need the running host capability, never an invented installed OpenCode agent; Dan's GPT ruling stays on ordinary model routes.,
+#   comment=Before any write admit the Conductor on its backend (Claude, Antigravity via agy_launch_choice + oc_agy.connect, or OpenCode) and its quick worker through the native alias registry or existing agent admission. Native workers and Antigravity Conductors need the running host capability, never an OpenCode catalog check; Dan's GPT ruling stays on ordinary model routes.,
 # ]
 def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: bool = False,
                    allow_gpt62: bool = False) -> str | None:
@@ -339,8 +336,9 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
-    validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
-    SystemExit, with the Claude exit code on that side. Dan's model ruling precedes catalog or host admission.
+    validate_claude_conductor checks it; an antigravity/* Conductor --model is checked by validate_agy_conductor
+    (oc_backend.agy_launch_choice + oc_agy.connect); any other Conductor model is checked against OpenCode's catalog.
+    Raises SystemExit, with the host exit code on native sides. Dan's model ruling precedes catalog or host admission.
     No worker (a full program): check only the Conductor and return None."""
     native = oc_backend.native_quick_worker(worker)
     if worker and not native:
@@ -356,6 +354,8 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
         conductor_backend = oc_backend.backend_for(model)
         if conductor_backend == "claude":
             validate_claude_conductor(model, variant, dry_run=dry_run)
+        elif conductor_backend == "antigravity":
+            validate_agy_conductor(model, variant)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
     if worker and backend not in ("claude", "antigravity"):
@@ -363,9 +363,19 @@ def check_runtimes(worker: str | None, model: str, variant: str, *, dry_run: boo
         if worker_level := oc_seat.agent_variant(worker):
             worker_ref["variant"] = worker_level
         oc_seat.validate_quick_runtime(worker_ref, agent=worker, dry_run=dry_run)
-    if conductor_backend != "claude":
+    if conductor_backend not in ("claude", "antigravity"):
         oc_seat.validate_quick_runtime(parse_model_ref(f"{model}#{variant}"))
     return backend
+
+
+def validate_agy_conductor(model: str, variant: str | None) -> dict:
+    """Admission of an Antigravity Conductor before a quick program writes anything: validate model and level through
+    oc_backend.agy_launch_choice and probe the local host through oc_agy.connect(wait=False). Never falls back to
+    OpenCode's catalog."""
+    import oc_agy
+    choice = oc_backend.agy_launch_choice(model, variant)
+    oc_agy.connect(wait=False)
+    return choice
 
 
 def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False) -> dict:
@@ -397,16 +407,23 @@ def launch_output(out: str) -> tuple[str, str | None]:
     return shown, watched
 
 
-def printed_sid(out: str) -> str | None:
-    """The Conductor's id from oc_launch's output (`sid: ses_…`, or `sid: cc-…` for a Claude Conductor)."""
-    m = re.search(r"^\s*sid:\s*(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
-    return m.group(1) if m else None
+def launch_result(stdout: str) -> tuple[str | None, str | None, str, dict | None]:
+    """Decode oc_launch --json stdout via the shared receipt reader -> (confirmed_sid, created_sid, display_stdout, receipt).
 
-
-def created_sid(out: str) -> str | None:
-    """The Conductor oc_launch created, bound or not (`CREATED cc-…` / `CREATED ses_…`)."""
-    m = re.search(r"^CREATED\s+(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
-    return m.group(1) if m else None
+    Confirmation requires session, bound=True and ignited=True on the owner's receipt; an unconfirmed created/adopted
+    Conductor is reported separately from session + allocation. The child receipt line is stripped from display_stdout."""
+    import oc_receipt
+    display, receipt = oc_receipt.split_receipt(stdout or "")
+    if not isinstance(receipt, dict):
+        return None, None, display, None
+    session = receipt.get("session")
+    if not isinstance(session, str) or not session:
+        return None, None, display, receipt
+    if receipt.get("bound") is True and receipt.get("ignited") is True:
+        return session, None, display, receipt
+    if receipt.get("allocation") in ("created", "adopted"):
+        return None, session, display, receipt
+    return None, None, display, receipt
 
 
 def relaunch_command(root: str, model: str, variant: str, authority: str, title: str,
@@ -551,9 +568,9 @@ async def write_root(root: str, note: str, *, full: bool = False):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, and preserve root/card/job order and the final wake line.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
 # ]
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Launch one quick or job-seeded full program, including a registered native quick worker.
     Keep its Purpose card and birth star, never a Board row.
 
@@ -609,9 +626,44 @@ def main() -> int:
                                       "(default scripts/.oc_config.json)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    ap.add_argument("--json", action="store_true",
+                    help="emit one compact Contract C JSON receipt as the last line of stdout")
     from oc_allocator_queue import queue_flags
     queue_flags(ap)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    want_json = bool(a.json)
+    rec: dict = {"agent": "conductor"}
+    try:
+        rc = _run_quick(ap, a, rec)
+    except SystemExit as exc:
+        if not want_json:
+            raise
+        import oc_receipt
+        code = exc.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr, flush=True)
+            rc, msg = 1, code
+        elif isinstance(code, int):
+            rc, msg = code, "" if code == 0 else f"exit {code}"
+        else:
+            rc, msg = (0, "") if code is None else (1, str(code))
+        outcome = rec.pop("outcome", None) or ("ok" if rc == 0 else "failed")
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", msg)
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+        return rc
+    if want_json:
+        import oc_receipt
+        outcome = rec.pop("outcome", None) or ("ok" if rc == 0 else "failed")
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", f"exit {rc}")
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+    return rc
+
+
+def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
     # ---- local checks
     if a.full:
@@ -750,10 +802,15 @@ def main() -> int:
             print("Board row: the Manager adds it (a full program)")
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
+        rec["outcome"] = "dry_run"
         return 0
+
+    if oc_backend.backend_for(a.model) == "antigravity":
+        raise SystemExit("❌ Antigravity Conductor launch is not yet supported (Piece B); nothing written.")
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
+    rec["root"] = root
     if any(getattr(a, f"queue_{field}") is not None for field in ("class", "care", "note", "hold")):
         from oc_allocator_queue import event
         asyncio.run(event(root, a, words=a.title))
@@ -789,13 +846,16 @@ def main() -> int:
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
     asyncio.run(write_root(root, note, **({"full": True} if a.full else {})))
     if worker_limit:
+        import oc_receipt
+        rec.update(outcome="failed", bound=False, ignited=False,
+                   error=oc_receipt.make_error("operation_failed", record or "Kimi Code worker refused"))
         print(f"QUICK PROGRAM SEEDED · {root} · {job}: Kimi worker refused; no Conductor started.")
         return oc_kimi_seats.LIMIT_EXIT
 
     # ---- 5. the Conductor
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded"] + (
            [] if a.full else ["--quick"]) + ["--model", a.model, "--variant", a.variant, "--authority", a.authority,
-           "--name", a.title if a.full else f"⚡ {a.title}"]
+           "--name", a.title if a.full else f"⚡ {a.title}", "--json"]
     if a.brief_handle:
         cmd += ["--brief", a.brief_handle]
     if a.allow_gpt62:
@@ -803,11 +863,10 @@ def main() -> int:
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded{' --quick' if not a.full else ''} "
           f"--model {a.model} --variant {a.variant}" + (f" --brief {a.brief_handle}" if a.brief_handle else ""), flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    out = (proc.stdout or "") + (proc.stderr or "")
+    conductor, created, launch_stdout, child_receipt = launch_result(proc.stdout or "")
+    out = launch_stdout + (proc.stderr or "")
     shown, watched = launch_output(out)
     print(shown)
-    conductor = printed_sid(out)
-    created = None if conductor else created_sid(out)
 
     print(RULE)
     print(f"{'FULL' if a.full else 'QUICK'} PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
@@ -830,8 +889,26 @@ def main() -> int:
     if conductor or created:
         print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
-    return 0 if (proc.returncode == 0 and conductor) else (
-        oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1)
+    if isinstance(child_receipt, dict):
+        rec.update(
+            session=child_receipt.get("session"),
+            agent=child_receipt.get("agent") or "conductor",
+            root=child_receipt.get("root") or root,
+            row=child_receipt.get("row"),
+            allocation=child_receipt.get("allocation"),
+            ignited=child_receipt.get("ignited"),
+            bound=child_receipt.get("bound"),
+            predecessor=child_receipt.get("predecessor"),
+        )
+    if proc.returncode == 0 and conductor:
+        rec["outcome"] = "ok"
+        return 0
+    import oc_receipt
+    child_outcome = child_receipt.get("outcome") if isinstance(child_receipt, dict) else None
+    rec["outcome"] = child_outcome if child_outcome in ("failed", "unknown") else "failed"
+    rec["error"] = ((child_receipt.get("error") if isinstance(child_receipt, dict) else None)
+                    or oc_receipt.make_error("operation_failed", f"oc_launch exited {proc.returncode}"))
+    return oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1
 
 
 if __name__ == "__main__":

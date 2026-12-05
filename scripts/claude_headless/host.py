@@ -25,6 +25,10 @@ import time
 import threading
 import uuid
 
+from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
+                     FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
+                     OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
+                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, coded, error_object, failure_envelope)
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from . import wire
@@ -212,31 +216,25 @@ def safe_auth(value):
 def subscription_problems(auth):
     """What stands between this native login and a Max-only launch (an empty list = admitted).
 
-    The property is real: no API billing. So exactly what matters is checked: logged in, the
-    first-party provider, no API key in play, and a Max subscription (``max`` or its new name
-    ``ultra`` in subscriptionType, as initialize confirms it). Any other field, or a new spelling of
-    one (a renamed auth method, a ``max_20x`` tier), is not a refusal."""
+    The property is real: no API billing. Checks logged in, first-party provider, no API key in
+    play, and an enrolled Max/Ultra plan through the one shared reader in accounts.py."""
+    from .accounts import is_api_key_auth, max_plan
     problems = []
     if auth.get('loggedIn') is not True:
         problems.append('not logged in')
     if auth.get('apiProvider') != 'firstParty':
         problems.append('API provider is not firstParty')
-    method = str(auth.get('authMethod') or '').lower()
-    if auth.get('apiKey') or ('api' in method and 'key' in method):
+    if is_api_key_auth(auth):
         problems.append('an API key is in play (API billing)')
-    if not any(word in str(auth.get('subscriptionType') or '').lower() for word in ('max', 'ultra')):
+    if not max_plan(auth.get('subscriptionType')):
         problems.append('the subscription is not Max')
     return problems
 
 
 def initialize_confirms_subscription(account):
-    """Does the native initialize's account block confirm a subscription login (no API billing)?
-
-    Unlike auth status's short ``max``, initialize reports the plan's display name, which Anthropic
-    renames: ``Claude Max`` until 2026-10-31, then ``Claude Ultra`` for the same Max login. The
-    property is no API billing, so a first-party account naming a Max or Ultra plan is confirmed."""
-    name = str(account.get('subscriptionType') or '').lower()
-    return account.get('apiProvider') in (None, 'firstParty') and any(word in name for word in ('max', 'ultra'))
+    """Does the native initialize's account block confirm a subscription login (no API billing)?"""
+    from .accounts import max_plan
+    return account.get('apiProvider') in (None, 'firstParty') and max_plan(account.get('subscriptionType'))
 
 
 def _annual_native_identity(email):
@@ -245,16 +243,16 @@ def _annual_native_identity(email):
 
 
 def _annual_account_evidence(facts, expected):
+    from .accounts import max_plan
     email, plan = facts.get('email'), facts.get('subscriptionType')
     identity = 'unknown'
     if email not in (None, ''):
         identity = ('matches' if isinstance(email, str) and _annual_native_identity(email) == expected
                     else 'mismatch')
-    max_plan = 'unconfirmed'
+    max_plan_state = 'unconfirmed'
     if plan not in (None, ''):
-        max_plan = ('confirmed' if isinstance(plan, str)
-                    and re.search(r'\b(max|ultra)\b', plan.lower().replace('_', ' ')) else 'mismatch')
-    return {'native_identity': identity, 'max_plan': max_plan}
+        max_plan_state = 'confirmed' if max_plan(plan) else 'mismatch'
+    return {'native_identity': identity, 'max_plan': max_plan_state}
 
 
 def _annual_auth(raw, returncode, credential):
@@ -374,12 +372,14 @@ def own_turn_busy(record):
 class SendBusy(RuntimeError):
     """An only-if-idle Send refused before anything was written (NativeSession.send(only_if_idle=True)), with its
     reason: `own_turn` (own_turn_busy), `pending_input` (an input awaits its result), `wake_due` (native_wake_pending)
-    or `retry` (native_retry_active). Over IPC it is the usual error reply: error `SendBusy`, message
-    `busy: ‹reason›: ‹detail›`."""
+    or `retry` (native_retry_active). Carries code ``send_busy`` and ``extra={'reason': reason}``."""
 
     def __init__(self, reason, detail):
         super().__init__(f'busy: {reason}: {detail}')
         self.reason = reason
+        self.code = SEND_BUSY
+        self.extra = {'reason': reason}
+        self.error = error_object(SEND_BUSY, str(self), self.extra)
 
 
 def fork_blockers(record, *, self_call=False):
@@ -517,7 +517,7 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
                         or not isinstance(upper, str) or after >= upper or after not in keys or upper not in keys):
                     raise ValueError
             except (ValueError, TypeError, AttributeError, UnicodeError) as error:
-                raise ValueError('invalid or stale list cursor') from error
+                raise coded(ValueError('invalid or stale list cursor'), INVALID_LIST_CURSOR) from error
         records = [r for r in records if (after is None or r['native_uuid'] > after)
                    and (upper is None or r['native_uuid'] <= upper)]
     role = params.get('role')
@@ -678,7 +678,7 @@ class NativeSession:
         self.context_revision = 0
         self.context_stream = None
         self.call_timings = CallTimings(getattr(host, 'root', None), self.sid, self.generation)
-        self.settled_since = None  # monotonic, never restored across host/process generations
+        self.settled_since = None  # monotonic; persisted on the record and restored on same-boot live adoption
         # Fix θ: supervision's own silence clock (the supervisor's clock): the last chunk read from this process or input
         # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
         # session's own activity (supervision.activity_event).
@@ -699,8 +699,8 @@ class NativeSession:
             self.settled_since = None
         elif self.settled_since is None:
             self.settled_since = self.host.monotonic()
-        self.record['settled_age_seconds'] = (max(0, self.host.monotonic() - self.settled_since)
-            if self.settled_since is not None else None)
+        self.record['settled_since'] = self.settled_since
+        self.record.pop('settled_age_seconds', None)
         self.store.put('sessions', self.sid, self.record)
 
     def completed_call(self, call):
@@ -713,8 +713,13 @@ class NativeSession:
     def reset_settlement(self):
         self.work_revision += 1
         self.settled_since = None
+        if self.record.get('settled_since') is not None:
+            self.record['settled_since'] = None
+            store = getattr(self, 'store', None) or getattr(self.host, 'store', None)
+            if store is not None:
+                store.put('sessions', self.sid, self.record)
         if getattr(self.host, 'catalog', None) is not None:
-            self.host.catalog.touch(self.sid)  # the card's settled_at, with no record write here (contract rev 1 §2)
+            self.host.catalog.touch(self.sid)  # the card's settled_at when no record write ran (contract rev 1 §2)
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
@@ -986,7 +991,7 @@ class NativeSession:
         if self.host.stopping and not draining_close:
             raise RuntimeError('host stopping; input not admitted')
         if self.infrastructure_error:
-            raise RuntimeError('durability unavailable: input withheld')
+            raise coded(RuntimeError('durability unavailable: input withheld'), DURABILITY_UNAVAILABLE)
         offset = self.store.append_bytes(self.sid, self.generation, 'stdin', data)
         cursor = self.event('stdin_intent', {'intent_kind': kind, **(detail or {})},
                             stream='stdin', offset=offset, length=len(data))
@@ -1357,7 +1362,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Keeps initialized route evidence distinct from native Max proof and stamps each rate observation with its own generation and account. Extra usage is not API billing.,
+    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Retains typed assistant errors with their generation and turn for terminal supervision; rate observations keep their generation and account. Initialized route evidence is distinct from native Max proof and extra usage is not API billing.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1647,6 +1652,13 @@ class NativeSession:
                     self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'assistant':
             from .context import input_tokens
+            # The CLI's result repeats API status/kind, but not the generic assistant
+            # error discriminant or its parameters. A later ordinary assistant clears it.
+            assistant_error = {
+                'generation': self.generation, 'turn_start': turn_start, 'cursor': cursor,
+                **{key: event[key] for key in ('error', 'api_error', 'api_error_status',
+                    'api_error_type', 'api_error_code', 'api_error_params') if key in event},
+            } if event.get('is_api_error_message') is True or event.get('error') else None
             if annual:
                 self.host.supervisor.observe_annual_auth(self, event, cursor, turn_start)
             message = event.get('message') or {}
@@ -1682,7 +1694,7 @@ class NativeSession:
                     'measured_at': prior.get('measured_at') if same else time.time(),
                     'cursor': cursor, 'source': 'host completed assistant model-call usage'})
             self.update(last_assistant_model=event.get('message', {}).get('model'),
-                        last_assistant_cursor=cursor)
+                        last_assistant_cursor=cursor, last_assistant_error=assistant_error)
             self.verify_model_witness(event.get('message', {}).get('model'), cursor)
         elif typ == 'rate_limit_event':
             if (annual and (not (self.record.get('annual_initialize') or {}).get('accepted')
@@ -2276,9 +2288,10 @@ class NativeSession:
             if self.record.get('initialized') and initialize_route_ready(self.record):
                 await ensure_workflowy_ready(self)
             if self.record['state'] != 'ready' or self.process.returncode is not None:
-                raise RuntimeError('native session not initialized and Max-confirmed/ready')
+                raise coded(RuntimeError('native session not initialized and Max-confirmed/ready'), NATIVE_NOT_READY)
             if self.record.get('stdout_eof'):
-                raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
+                raise coded(RuntimeError('native stdout EOF; no observed reply channel, input withheld'),
+                            REPLY_CHANNEL_CLOSED)
             if only_if_idle:
                 # Only if idle (contract [ap:547BDB] §5): refused, typed and before any write, while the session's own
                 # turn is open, an input awaits its result, a wake-up turn is due or a native retry runs. Registered
@@ -2298,19 +2311,21 @@ class NativeSession:
             busy = own_turn_busy(self.record)
             turn_open = bool(self.pending or busy)
             if self.pending and not steer:
-                raise RuntimeError('busy: the Manager is still answering the previous message; wait or interrupt')
+                raise coded(RuntimeError('busy: the Manager is still answering the previous message; wait or interrupt'),
+                            INPUT_PENDING)
             if busy and not steer:
-                raise RuntimeError('busy: ' + busy + '; wait or interrupt')
+                raise coded(RuntimeError('busy: ' + busy + '; wait or interrupt'), OWN_TURN_BUSY)
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
-                raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld '
-                                   '(press Re-check settings, or apply the model/thinking again)')
+                raise coded(RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld '
+                                         '(press Re-check settings, or apply the model/thinking again)'),
+                            SETTINGS_PENDING)
             # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the
             # conversation and are its doorbell: they never block Dan's next message. An active native
             # retry blocks an ordinary Send, but never a steer into the open turn: Claude Code holds the
             # queued line through the retry and hands it to the model at its next tool step.
             steer_joins_turn = steer and turn_open
             if self.record.get('native_retry_active') and not steer_joins_turn:
-                raise RuntimeError('busy: native retry unsettled')
+                raise coded(RuntimeError('busy: native retry unsettled'), RETRY_ACTIVE)
             if admission_check is not None and not await admission_check():
                 return None  # stale coordination must not disposition a recovery or admit input
             # Line R2 (R2.4 path 4): every commit from here to the intent is deferred, and no await may come inside
@@ -2333,7 +2348,8 @@ class NativeSession:
                     action = self.host.supervisor.actions.get((self.record['execution_id'], rid))
                     recovery = self.store.get('recoveries', self.sid, rid)
                     if (action is not None and not action.done()) or (recovery or {}).get('status') in ('claimed', 'accepted'):
-                        raise RuntimeError('busy: an automatic recovery is sending its continue right now; wait a moment')
+                        raise coded(RuntimeError('busy: an automatic recovery is sending its continue right now; wait a moment'),
+                                    RECOVERY_ACTIVE)
                     if recovery and recovery.get('status') == 'scheduled':
                         recovery.update(status='cancelled', operator_disposition="superseded by Dan's explicit Send " + mid)
                         self.store.put('recoveries', self.sid, recovery, rid)
@@ -2370,7 +2386,7 @@ class NativeSession:
                 if superseded:
                     receipt['superseded_recovery'] = superseded
                 if self.infrastructure_error:
-                    raise RuntimeError('durability unavailable: Send refused')
+                    raise coded(RuntimeError('durability unavailable: Send refused'), DURABILITY_UNAVAILABLE)
                 self.store.put('receipts', self.sid, receipt, mid)
                 # Read back before attempting stdin. This receipt never authorizes blind replay.
                 if self.store.get('receipts', self.sid, mid) != receipt:
@@ -3580,8 +3596,9 @@ class Host:
             raise ValueError('the base has no completed turn yet: there is no conversation to fork')
         blockers = fork_blockers(base, self_call=self_call)
         if blockers:
-            raise RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
-                               ' (a fork copies its conversation as it stands; wait for its turn to end)')
+            raise coded(RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
+                                     ' (a fork copies its conversation as it stands; wait for its turn to end)'),
+                        FORK_UNAVAILABLE)
         if not base.get('run_dir') or not (Path(base['run_dir']) / 'prompt.md').is_file():
             raise ValueError("the base's stored run directory is gone (pruned?), so it cannot be forked")
         return base
@@ -3846,7 +3863,7 @@ class Host:
                 fork_self_binding=fork_self_binding, model=model, login=login, resume=resume)['admission_id']
         admitted = self.account_admissions.pop(admission_id, None)
         if admitted is None or admitted[0] != sid:
-            raise ValueError('account admission must name this exact launch UUID')
+            raise coded(ValueError('account admission must name this exact launch UUID'), ADMISSION_MISSING)
         account, fork_login, recovery_id, credential, monthly_expected, monthly_binding, warned = admitted[1:]
         if fork_return_proof is not None:
             self.verify_return_proof(fork_from, fork_return_proof)   # outside the launch lock (§6.3)
@@ -3859,7 +3876,7 @@ class Host:
             if resume:
                 refuse_archived(old)
             if old and not resume:
-                raise RuntimeError('UUID already registered; explicit resume required')
+                raise coded(RuntimeError('UUID already registered; explicit resume required'), EXECUTION_EXISTS)
             if resume and not old:
                 raise ValueError('resume requires an existing host-owned session snapshot')
             if sid in self.sessions and self.sessions[sid].process.returncode is None:
@@ -4068,7 +4085,7 @@ class Host:
                     # A resume starts a fresh native generation; the old generation's retry and
                     # background markers are dead evidence and are never copied into it.
                     'background_tasks': {}, 'background_unsettled': False, 'native_wake_pending': False,
-                    'background_level_known': False, 'native_session_state': 'unknown',
+                    'background_level_known': False, 'settled_since': None, 'native_session_state': 'unknown',
                     'native_state_required': (not bool(self.launch_builder) or
                         bool(spec['safe'].get('collector_envelope'))),
                     'pending_native_requests': {}, 'pending_control_requests': [],
@@ -4617,7 +4634,7 @@ class Host:
                 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, session.record)}
         record = self.store.get('sessions', sid)
         if record is None:
-            raise ValueError('unknown exact execution ID')
+            raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
         # Readers (the pane) apply exactly this host's reconnect rule, never a guessed one.
         return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, record)}
 
@@ -4798,7 +4815,7 @@ class Host:
         session = self.sessions.get(sid)
         record = session.record if session is not None else self.store.get('sessions', sid)
         if record is None:
-            raise ValueError('unknown exact execution ID')
+            raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
         if not (record.get('infrastructure_error') or record.get('incident_unpersisted')
                 or (session is not None and session.infrastructure_error)):
             return {**self.state(sid), 'cleared': False}
@@ -5128,7 +5145,8 @@ class Host:
                     await barrier.durable()
                 return answer
             if method in catalog.QUESTIONS:
-                raise RuntimeError('the Catalog is still building its cards: questions are not announced yet')
+                raise coded(RuntimeError('the Catalog is still building its cards: questions are not announced yet'),
+                            QUESTIONS_NOT_READY)
         if method == 'state':
             record = self.state(**params)
             # The newest background result (a wake-up turn's last word, on no receipt), from its own row.
@@ -5274,11 +5292,12 @@ class Host:
             return self.supervisor.release_input(native_id(params.pop('execution_id')), **params)
         if method == 'clear_infrastructure_error':
             return self.clear_infrastructure_error(**params)
-        raise ValueError('unknown method')
+        raise coded(ValueError('unknown method'), UNKNOWN_METHOD)
 
     async def connection(self, reader, writer, first=None):
         oversize = {'ok': False, 'error': 'oversize_response',
-                    'message': 'response exceeds 64 MiB; read raw records in slices'}
+                    'message': 'response exceeds 64 MiB; read raw records in slices',
+                    'code': OPERATION_FAILED}
 
         def frame(value):
             # wire.write_packet's payload, for a reply the barrier's release writes without awaiting (clarification
@@ -5336,9 +5355,7 @@ class Host:
                     response = {'ok': True, 'result': result}
                 except Exception as error:
                     # Do NOT serialize errors/argv/env/prompt bodies from arbitrary exceptions.
-                    response = {'ok': False, 'error': type(error).__name__,
-                                'message': str(error) if isinstance(error, (ValueError, RuntimeError))
-                                else 'infrastructure failure; inspect state/private records'}
+                    response = failure_envelope(error)
                 reply_bytes, ok = None, response['ok']
                 try:
                     if sent:  # the release wrote this request's one packet: never a second, whatever came after it

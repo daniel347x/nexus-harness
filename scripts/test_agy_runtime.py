@@ -793,10 +793,18 @@ def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_pa
     manifest.write_text(json.dumps(private))
     commands = []
 
+    import oc_receipt
     def invoke(argv, **kwargs):
         commands.append(argv)
+        if 'quick' in argv:
+            assert '--json' in argv
+            out = execution + '\n' + oc_receipt.format_receipt(oc_receipt.build_receipt(
+                'ok', session=execution, socket=private['socket'], agent=private['agent'],
+                allocation='created', ignited=True)) + '\n'
+        else:
+            out = execution + '\n'
         return SimpleNamespace(returncode=2 if 'wait' in argv else 0,
-                               stdout=(execution + '\n').encode(), stderr=b'')
+                               stdout=out.encode(), stderr=b'')
 
     assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2
     assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2
@@ -836,7 +844,9 @@ def test_native_launch_reuses_broker_binding_without_parent_or_api_identity(tmp_
     record = record_at(tmp_path)
     record['host_socket'] = str(tmp_path / 'host.sock')
     config = antigravity.build_launch(record, 'this generation binding')
-    assert config['argv'] == [str(binary), 'acp', '--process-per-session', '--dangerously-skip-permissions']
+    assert config['argv'] == [str(binary), 'acp', '--process-per-session', '--dangerously-skip-permissions',
+                              '--log-file', str(Path(record['run_dir']) / 'native-acp.log')]
+    assert config['safe']['native_log_path'] == config['argv'][-1]
     assert config['env']['AGY_CONTEXT_EXECUTION_ID'] == record['execution_id']
     assert config['env']['AGY_CONTEXT_BINDING'] == 'this generation binding'
     for name in ('OPENCODE_SESSION_ID', 'CC_CONTEXT_BINDING', 'GEMINI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI'):

@@ -306,7 +306,8 @@ def identify_caller(label: str, env: dict | None = None, *, runtime: str | None 
         try:
             record = claude_state(eid)
         except Exception as e:  # noqa: BLE001
-            if "unknown exact execution ID" in str(e):
+            from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
+            if error_code(e) == EXECUTION_NOT_FOUND and not getattr(e, "lost", False):
                 return None, None                  # another host's session (an isolated test host): not ours
             return None, (f"(note: doorbell registry skipped: could not read this conversation's host record "
                           f"({str(e).splitlines()[0][:160]}); waiting as an ordinary doorbell)")

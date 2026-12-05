@@ -155,6 +155,28 @@ def probe(call: dict) -> str | None:
     return "unknown runtime"
 
 
+TASK_ID_TAG = re.compile(r"<task-id>([^<]+)</task-id>")
+
+
+def _notice_task_id(record: dict | None, text: str | None = None) -> str | None:
+    """One reader for a Claude task notice's task id: typed record field first, else <task-id> in text.
+
+    Claude Code transcripts carry origin.runId (distinct from the task output filename's task_id) on
+    user task-notification records and no taskId field on queue-operation records; this is the one
+    fallback reader for Claude Code's text-only XML tag.
+    """
+    if isinstance(record, dict):
+        for key in ("taskId", "task_id"):
+            val = record.get(key)
+            if isinstance(val, str) and val:
+                return val
+    if isinstance(text, str):
+        match = TASK_ID_TAG.search(text)
+        if match:
+            return match.group(1)
+    return None
+
+
 def _claude_form(path: Path, native: str) -> str | None:
     """The transcript is in the form receipt() reads: its tail parses, names this session, and every model-facing
     task notice in it names its task id where this script looks."""
@@ -167,7 +189,7 @@ def _claude_form(path: Path, native: str) -> str | None:
         return "the Manager's transcript is not in the form this script reads (no record of this session in its tail)"
     for r in records:
         text = _notice_text(r)
-        if text is not None and "<task-notification>" in text and not re.search(r"<task-id>[^<]+</task-id>", text):
+        if text is not None and _notice_task_id(r, text) is None and "<task-notification>" in text:
             return "this Claude Code's task notices are not in the form this script reads"
     return None
 
@@ -243,7 +265,7 @@ def receipt(call: dict, *, ended_for: float | None = None, now: float | None = N
 
 def _claude_receipt(call: dict, ended_for: float | None, marker: str) -> dict:
     path, task = Path(call["transcript"]), str(call["task_id"])
-    tag = f"<task-id>{task}</task-id>"
+    task_bytes = task.encode()
     probe = marker.split("(")[0].encode()     # ASCII: the transcript may escape the marker's emoji
     try:
         size = path.stat().st_size
@@ -257,7 +279,7 @@ def _claude_receipt(call: dict, ended_for: float | None, marker: str) -> dict:
         lines = fh.read(size - start).split(b"\n")
     queued, dropped, noticed = False, None, None
     for raw in lines:
-        if tag.encode() not in raw and probe not in raw:
+        if task_bytes not in raw and probe not in raw:
             continue
         record = _parse(raw)
         if record is None:
@@ -266,10 +288,10 @@ def _claude_receipt(call: dict, ended_for: float | None, marker: str) -> dict:
             return _verdict("received", "its stop is in the Manager's conversation", uuid=record.get("uuid"),
                             at=record.get("timestamp"), record=record.get("type"))
         text = _notice_text(record)
-        if text is not None and tag in text:
+        if text is not None and _notice_task_id(record, text) == task:
             noticed = record.get("uuid") or "?"
             continue
-        if record.get("type") == "queue-operation" and tag in _text(record.get("content")):
+        if record.get("type") == "queue-operation" and _notice_task_id(record, _text(record.get("content"))) == task:
             # In file order: a notice removed unread and then queued again (a requeue) is queued.
             if record.get("operation") == "enqueue":
                 queued, dropped = True, None

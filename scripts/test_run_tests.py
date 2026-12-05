@@ -51,7 +51,9 @@ def fake_python(path, *, missing=(), exit_code=0, parallel_exit=None):
                 print(json.dumps({{"python": sys.argv[0], "args": args,
                                   "cwd": os.getcwd(), "tmp": os.environ["TMPDIR"],
                                   "tmp_exists": Path(os.environ["TMPDIR"]).is_dir(),
-                                  "bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE")}}))
+                                  "bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),
+                                  "pythonpath": os.environ.get("PYTHONPATH"),
+                                  "agy_scripts": os.environ.get("AGY_SCRIPTS")}}))
                 sys.exit({parallel_exit} if "-n" in args else {exit_code})
     """))
     path.chmod(0o755)
@@ -281,3 +283,73 @@ def test_every_exclusive_entry_names_a_file_and_a_test_that_exist():
             names |= {f"{cls.name}::{node.name}" for cls in tree.body if isinstance(cls, ast.ClassDef)
                       for node in cls.body if isinstance(node, kinds)}
             assert function in names, entry
+
+
+def test_clears_inherited_pythonpath_and_agy_scripts_for_serial_and_parallel(sandbox, monkeypatch):
+    fake_python(sandbox["dedicated"])
+    foreign = str(sandbox["cwd"] / "foreign-primary" / "scripts")
+    monkeypatch.setenv("PYTHONPATH", foreign)
+    monkeypatch.setenv("AGY_SCRIPTS", foreign)
+    serial = invoke(sandbox, "x.py")
+    assert serial.returncode == 0
+    receipt = json.loads(serial.stdout)
+    assert receipt["pythonpath"] is None and receipt["agy_scripts"] is None
+    parallel = invoke(sandbox, "--parallel", "2", "x.py")
+    assert parallel.returncode == 0
+    receipts = [json.loads(line) for line in parallel.stdout.splitlines()]
+    assert len(receipts) == 2
+    assert all(r["pythonpath"] is None and r["agy_scripts"] is None for r in receipts)
+
+
+def test_inherited_host_paths_do_not_shadow_worktree_imports_and_local_env_still_works(tmp_path):
+    """Inherited host PYTHONPATH/AGY_SCRIPTS must not shadow worktree imports (serial or xdist), while a test that
+    sets them locally still sees its own values."""
+    import importlib.util
+
+    primary = tmp_path / "primary" / "scripts"
+    worktree = tmp_path / "worktree" / "scripts"
+    primary.mkdir(parents=True)
+    worktree.mkdir(parents=True)
+    (primary / "shadow_probe_mod.py").write_text('ORIGIN = "primary"\n', encoding="utf-8")
+    (worktree / "shadow_probe_mod.py").write_text('ORIGIN = "worktree"\n', encoding="utf-8")
+    test_file = worktree / "test_shadow_probe.py"
+    test_file.write_text(textwrap.dedent("""\
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import shadow_probe_mod
+
+        def test_imports_worktree_module_without_inherited_host_vars():
+            assert shadow_probe_mod.ORIGIN == "worktree"
+            assert Path(shadow_probe_mod.__file__).resolve().parent == Path(__file__).resolve().parent
+            assert "PYTHONPATH" not in os.environ
+            assert "AGY_SCRIPTS" not in os.environ
+
+        def test_local_pythonpath_and_agy_scripts_are_preserved(tmp_path, monkeypatch):
+            local_dir = tmp_path / "local_pkg"
+            local_dir.mkdir()
+            (local_dir / "local_only_mod.py").write_text('VALUE = "local"\\n', encoding="utf-8")
+            monkeypatch.setenv("PYTHONPATH", str(local_dir))
+            monkeypatch.setenv("AGY_SCRIPTS", str(local_dir))
+            probe = subprocess.run(
+                [sys.executable, "-c",
+                 "import os, local_only_mod; print(local_only_mod.VALUE, os.environ['AGY_SCRIPTS'])"],
+                capture_output=True, text=True, check=True,
+            )
+            assert probe.stdout.strip() == f"local {local_dir}"
+    """), encoding="utf-8")
+
+    runner = Path(__file__).with_name("run_tests.sh")
+    env = dict(os.environ, OC_PY=sys.executable, PYTHONPATH=str(primary), AGY_SCRIPTS=str(primary))
+    serial = subprocess.run(
+        ["bash", str(runner), str(test_file)], cwd=worktree.parent, env=env,
+        capture_output=True, text=True, timeout=60,
+    )
+    assert serial.returncode == 0, f"serial failed:\n{serial.stdout}\n{serial.stderr}"
+    if importlib.util.find_spec("xdist") is not None:
+        parallel = subprocess.run(
+            ["bash", str(runner), "--parallel", "2", str(test_file)], cwd=worktree.parent, env=env,
+            capture_output=True, text=True, timeout=60,
+        )
+        assert parallel.returncode == 0, f"parallel failed:\n{parallel.stdout}\n{parallel.stderr}"

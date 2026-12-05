@@ -666,3 +666,52 @@ def test_complete_native_boundary_and_bad_controls():
         bad_controls(case, reasons)
     generated_controls(reasons)
     assert reasons == set(REASONS), reasons ^ set(REASONS)
+
+
+def test_typed_payload_texts_decides_without_wrapper_parsing_and_stays_authoritative():
+    """Typed-first reader: optional additive payload_texts proves delivery without wrapper parsing, never falls back to
+    content_texts when present, rejects malformed types, and preserves wrapper fallback when absent/None."""
+    raw, chunks, origin, frames, rows = fixture("real")
+    after_step = CAPTURED["real"]["after_step"]
+    steps = sdk_steps(rows)
+    step_to_frame = dict(zip(steps, frames))
+
+    # 1. Typed payload_texts succeeds even when content_texts carries completely drifted/unknown wrapper prose.
+    typed_rows = [
+        dict(item, content_texts=["<CHANGED_WRAPPER>arbitrary text</CHANGED_WRAPPER>"],
+             payload_texts=[step_to_frame[item["step_index"]]])
+        if item["step_index"] in step_to_frame else item
+        for item in rows
+    ]
+    proof = expect(verify_native_delivery(origin, chunks, typed_rows, after_step),
+                   "delivered", "delivered", True, True)
+    assert proof["reconstructed_bytes"] == len(raw) and proof["reconstructed_sha256"] == origin["source_sha256"]
+
+    # 2. When payload_texts is present, it is authoritative: wrapped text inside payload_texts is NOT unwrapped,
+    # and an empty payload_texts does NOT fall back to content_texts.
+    local = CAPTURED["real"]["local_time"]
+    step0 = steps[0]
+    wrapped_in_typed = [
+        dict(item, payload_texts=[wrap(step_to_frame[step0], local)]) if item["step_index"] == step0 else item
+        for item in typed_rows
+    ]
+    proof = expect(verify_native_delivery(origin, chunks, wrapped_in_typed, after_step),
+                   "incomplete", "incomplete_missing_range")
+    assert proof["range_occurrences"][0]["count"] == 0
+
+    empty_typed = [
+        dict(item, payload_texts=[]) if item["step_index"] == step0 else item
+        for item in rows
+    ]
+    proof = expect(verify_native_delivery(origin, chunks, empty_typed, after_step),
+                   "incomplete", "incomplete_missing_range")
+    assert proof["range_occurrences"][0]["count"] == 0
+
+    # 3. Explicit payload_texts=None uses the flagged wrapper fallback cleanly (additive compatibility).
+    none_typed = [dict(item, payload_texts=None) if item["step_index"] in step_to_frame else item for item in rows]
+    expect(verify_native_delivery(origin, chunks, none_typed, after_step), "delivered", "delivered", True, True)
+
+    # 4. Malformed payload_texts raises ValueError.
+    for bad in ("not-a-list", 7, [123]):
+        refuses(lambda bad=bad: verify_native_delivery(
+            origin, chunks, [dict(rows[5], payload_texts=bad)], after_step))

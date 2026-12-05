@@ -272,11 +272,13 @@ class MemorySource(Source):
 
 async def snapshot(source, handle):
     """Unlike scry depth 1, export is uncapped and includes completed children."""
-    from oc_export import ExportFailed
+    from oc_export import EmptyExport, ExportFailed
     try:
         return Snapshot(await source.records(handle))
+    except EmptyExport:
+        return None
     except ExportFailed as error:
-        if "root_not_in_cache" in str(error) or "no records" in str(error):
+        if error.code == "root_not_in_cache":
             return None
         raise
 

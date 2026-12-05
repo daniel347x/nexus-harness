@@ -338,19 +338,23 @@ def create_session(title: str, *, agent: str | None, model: dict, metadata: dict
 #   role=fork_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Public native history fork: omitted before copies full settled conversation including tools; exclusive before keeps boundary forks; copied identity metadata merges explicit caller restamping; errors retain exact known source/fork ids.,
+#   comment=Public native history fork: omitted before copies full settled conversation including tools; exclusive before keeps boundary forks; copied identity metadata merges explicit caller restamping; optional allocated callback records the forked id before re-tagging so re-tag failures retain exact allocation provenance.,
 # ]
-def fork_session(source_sid: str, title: str, metadata: dict | None = None, before: str | None = None) -> str:
+def fork_session(source_sid: str, title: str, metadata: dict | None = None, before: str | None = None,
+                 *, allocated=None) -> str:
     """Native history fork: omitted `before` copies the full settled conversation, including tool inputs/results.
     A fork is TOP-LEVEL with `fork: {sessionID: source}`, preserves native agent/model/location/lineage, and copies
     metadata; caller identity overrides are merged over that copy, so clearing an inherited field must be explicit.
     Its own `cost` starts at 0, but the copied messages keep their costs (split_session_turns separates them).
-    `before` (a msg_ id) copies only the messages before it: a quick program's fork of the Manager's conversation."""
+    `before` (a msg_ id) copies only the messages before it: a quick program's fork of the Manager's conversation.
+    Optional `allocated(sid)` is notified right after native fork creation, before metadata re-tagging."""
     code, f = oc_fork(source_sid, before)
     if code != 200 or not isinstance(f, dict) or not f.get("id"):
         raise SystemExit(f"❌ native fork of {source_sid} → {code}: {str(f)[:300]} — no new id returned; inspect this "
                          "source/server before retrying (no replay attempted)")
     sid = f["id"]
+    if allocated is not None:
+        allocated(sid)
     code, r = oc_update_session(sid, title=title, metadata={**(f.get("metadata") or {}), **(metadata or {})})
     if code >= 400:
         raise SystemExit(f"❌ re-tagging fork {sid} → {code}: {str(r)[:300]}")

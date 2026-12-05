@@ -43,9 +43,10 @@ Usage:
     oc.sh view "[ap:PROG]" -v --hint-file - --wait 3000 <<'EOF'  # a question about one program, on stdin (quoted
     Why did unit 3 change its approach, and what does the code do now?  #   heredoc): every question is answered in
     EOF                                         #   tool mode by agents with tools, about 15 minutes (more with
-                                                #   asks): a gatherer (--research-agent, default quick-grok47sub-xhigh)
-                                                #   always first, then one answering agent (--answer-agent, default
-                                                #   quick-opus55-xhigh) that may look things up and ask the program's
+                                                #   asks): a gatherer (--research-agent, else the boom_gatherers ladder
+                                                #   on [ap:UM3CSW]) always first, then one answering agent
+                                                #   (--answer-agent, else the boom_answerers ladder on [ap:UM3CSW]) that
+                                                #   may look things up and ask the program's
                                                 #   own agents; a pending answer prints one --wait-on line to re-arm,
                                                 #   exit 0 for proven Manager text, 2 for others/JSON; never resend. A Manager
                                                 #   runs every -v, question, --find or --wait boom in the background
@@ -74,13 +75,14 @@ Usage:
     oc.sh view --wait-on RUN --no-summary --wait 3000   # only wait on it: exit 0 done, 4 failed, 2 still building
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
                                                  #   gatherer over the budget: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
-                                                 #   else quick-grok47sub-high (Grok 4.7); an unknown name warns and uses the default
+                                                 #   else the boom_gatherers ladder on [ap:UM3CSW]; an unknown name warns and uses the ladder
     oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
-                                                 #   Grok gathers, a Grok refusal falls back to Haiku, never GLM; automatic
-                                                 #   for company-facing programs (e.g. programs carrying rule:no_chinese)
+                                                 #   uses each ladder's company_facing order and allow-listed providers
+                                                 #   (anthropic, openai, xai, antigravity); automatic for company-facing
+                                                 #   programs (e.g. programs carrying rule:no_chinese)
     oc.sh view --find-file F                    # F holds the question: find a program, live, trimmed or archived
                                                  #   matches with the commands to look closer (oc_view_find; '-' reads
-                                                 #   the question from stdin; --find-agent AGENT, default quick-ds41go-flash;
+                                                 #   the question from stdin; --find-agent AGENT, else the helpers ladder;
                                                  #   --since narrows; waits --wait, default 540 s)
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
@@ -132,8 +134,8 @@ NOW summaries display the known account (program x question; the empty question 
 fallback for everything) and native last-hour messages immediately; a due build runs in one detached owner. One
 boom, look or ask: with no question, -v shows the standing account, written by the sealed writer from the program's
 records alone and kept current; a question goes to tool mode (below). The standing account's build measures the whole
-program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of it; over it a Grok
-gatherer selects the evidence (about 450K tokens, the consolidators' FINALs first). Its due update over 300K is a
+program packet (characters / 2.2 = Opus tokens): at or under 300K the sealed writer reads all of it; over it a gatherer
+(from the boom_gatherers ladder) selects the evidence (about 450K tokens, the consolidators' FINALs first). Its due update over 300K is a
 delta (its previous account plus what the gatherer selects from the deterministic changes since it); a full rebuild
 follows a cold key, three deltas, 24 hours, a purpose or policy change, --refresh, or changes over the budget. No
 writer prompt exceeds 700K. Failed/quota-refused keys wait an hour before automatic retry, including cold keys;
@@ -434,11 +436,16 @@ def _lift_sse_limit() -> None:
             super().__init__(response, max_event_size=max_event_size or SSE_EVENT_LIMIT)
 
         async def __aiter__(self):
+            # httpx2._sse raises SSEError in exactly two places: _check_content_type() before
+            # streaming and _SSEEventDecoder._check_size() when an event exceeds _max_event_size.
+            # Run the content-type check outside the catch so only an over-limit SSEError converts.
+            if hasattr(self, "_check_content_type"):
+                self._check_content_type()
             try:
                 async for event in super().__aiter__():
                     yield event
-            except httpx2.SSEError as error:
-                if "byte limit" not in str(error):
+            except httpx2.SSEError:
+                if self._max_event_size is None:
                     raise
                 # The SDK gives a reply its request's id, so this ends the call as an MCP error, not a lost reply.
                 message = reply_too_large_message(self._max_event_size)
@@ -2049,12 +2056,13 @@ def main(argv: list[str] | None = None) -> None:
                          "hour it is checked and brought up to date (a larger size then rebuilds it in full); --refresh "
                          "builds it afresh. --no-summary wins: nothing runs")
     ap.add_argument("--answer-agent", metavar="AGENT", default=None,
-                    help="a question (tool mode): the answering agent, any registered quick agent (default: "
-                         "OC_VIEW_ANSWER_AGENT, else quick-opus55-xhigh); an unknown name warns and uses the default")
+                    help="a question (tool mode): the answering agent, any registered quick agent (override: flag, else "
+                         "OC_VIEW_ANSWER_AGENT, else the boom_answerers ladder on [ap:UM3CSW], built-in default "
+                         "quick-opus55-xhigh); an unknown name warns and uses the ladder")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
                     help="the gatherer, in both modes: standing-account builds over the budget, and every question "
-                         "(default: OC_VIEW_RESEARCH_AGENT, else quick-grok47sub-xhigh for a question, "
-                         "quick-grok47sub-high for the standing account); an unknown name warns and uses the default. "
+                         "(override: flag, else OC_VIEW_RESEARCH_AGENT, else the boom_gatherers ladder on [ap:UM3CSW], "
+                         "built-in default quick-grok47sub-xhigh); an unknown name warns and uses the ladder. "
                          "It reads the packet file (the program's own records, its earlier-record Docks included) "
                          "with the frame inline, then the references block (what the StageConfiguration and the "
                          "DECISIONs name; never the standing writer's) and the packet's table of contents (whole in "
@@ -2077,10 +2085,10 @@ def main(argv: list[str] | None = None) -> None:
                          "claude-haiku-5-5:xhigh; an unsuffixed model takes xhigh); anything else refuses")
     ap.add_argument("--no-chinese", action="store_true",
                     help="no Chinese-provider model anywhere in the build (also OC_VIEW_NO_CHINESE=1; automatic for "
-                         "restricted/company-facing programs, e.g. rule:no_chinese): the gatherer stays Grok, a Grok start refusal "
-                         "falls back to Haiku (quick-haiku55-high; with --tools quick-haiku55-xhigh), a Chinese "
-                         "--research-agent or --answer-agent warns and uses the default, the gatherer's helpers are "
-                         "Haiku only, and the request never joins a build started without the rule")
+                         "restricted/company-facing programs, e.g. rule:no_chinese): uses each ladder's company_facing order and "
+                         "starts only allow-listed non-Chinese providers (anthropic, openai, xai, antigravity); a "
+                         "disallowed explicit agent does not start, the gatherer's helpers are quick-haiku55-high "
+                         "only, and the request never joins a build started without the rule")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
                     help="NOW: wait up to SECONDS for the requested answer or the standing account's freshness check "
                          "and eligible replacement, even if a cached account exists. Still building prints --wait-on "
@@ -2099,9 +2107,10 @@ def main(argv: list[str] | None = None) -> None:
                          "--wait seconds (default 540), else one --wait-on line and exit 0 for a proven Manager, 2 for other callers; the same question within the "
                          "hour shows its answer again (--refresh searches anew); --since narrows the index")
     ap.add_argument("--find-agent", metavar="AGENT", default=None,
-                    help="--find: the finder, any registered quick agent (default: OC_VIEW_FIND_AGENT, else "
-                         "quick-ds41go-flash, DeepSeek on OpenCode Go; a frontier one, e.g. quick-opus55-high); an "
-                         "unknown name warns and uses the default; --no-chinese makes it quick-haiku55-high")
+                    help="--find: the finder, any registered quick agent (override: flag, else OC_VIEW_FIND_AGENT, else "
+                         "the helpers ladder on [ap:UM3CSW] — coldest open DeepSeek subscription pool, or its "
+                         "company_facing order under --no-chinese; e.g. quick-opus55-high for a frontier pass); an "
+                         "unknown name warns and uses the ladder")
     prose_flag(ap, "--hint", metavar="TEXT", default=None, strip=False, allow_empty=True,
                        help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); the question selector attaches the earlier question it repeats or nearly repeats (answered as a delta on that answer) and every other whose answer looked into what it asks (a mere mention never counts), whoever asked them, and their keys join its own; also --json -v; no effect without a summary")
     ap.add_argument("--standalone", action="store_true",

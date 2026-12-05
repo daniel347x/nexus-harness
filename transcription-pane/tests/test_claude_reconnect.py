@@ -80,13 +80,22 @@ class ReconnectFacadeTests(unittest.TestCase):
             collected_record(SLEEP),
             host_record(LIVE, started_at=2000.0),
         ])
+        self.now = [5000.0]
         self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
-                                   clock=lambda: 5000.0)  # the fixture's own epoch, matching its 1000/2000 launch stamps
+                                   clock=lambda: self.now[0])
+        self.facade.claude_list.autostart = False
+        self.follow()
         self.sleep_row = next(r for r in self.facade.sessions()['sessions'] if r['executionId'] == execution(SLEEP))
         self.sleep_target = self._target(self.sleep_row)
 
     def tearDown(self):
+        self.facade.claude_list.close()
         self.temp.cleanup()
+
+    def follow(self):
+        self.now[0] += 11
+        self.facade.claude_list.request_view('week')
+        self.facade.claude_list.follow()
 
     def _target(self, row):
         page = self.facade.events(sessionRef=row['sessionRef'],
@@ -197,7 +206,8 @@ class ReconnectFacadeTests(unittest.TestCase):
         # the pane's busy label reads; the host remains the idle-only authority.
         self.host.update(SLEEP, state='ready', owner='host', initialized=True,
                          native_session_state='running', native_queued_turns=2,
-                         pending_native_requests={'req-1': {'subtype': 'can_use_tool'}})
+                          pending_native_requests={'req-1': {'subtype': 'can_use_tool'}})
+        self.follow()
         state = self.facade.manager_operation('state', *self._identity_for(SLEEP))
         live = state['liveState']
         self.assertEqual(live['native_session_state'], 'running')
@@ -221,6 +231,7 @@ class ReconnectFacadeTests(unittest.TestCase):
         unknown = collected_record(UNKNOWN)
         unknown.update(state='ownership_unknown', owner='unknown')
         self.host.records[execution(UNKNOWN)] = unknown
+        self.follow()
         rows = {r['executionId']: r for r in self.facade.sessions()['sessions']}
         self.assertEqual(rows[execution(WORKER)]['capabilities']['reconnect'], False)
         self.assertEqual((rows[execution(UNKNOWN)]['lifecycle'], rows[execution(UNKNOWN)]['capabilities']['reconnect']),
@@ -250,6 +261,7 @@ class ReconnectFacadeTests(unittest.TestCase):
         gone['archived'] = {'at': 4_000_000, 'key': 'claude:' + execution(UNKNOWN), 'by': 'forget'}
         self.host.records[execution(UNKNOWN)] = gone
         self.host.stores[execution(UNKNOWN)] = {'events': [], 'raw': {}}  # forget deleted its rows: an empty page
+        self.follow()
         rows = {r['executionId']: r for r in self.facade.sessions()['sessions']}
         row = rows[execution(UNKNOWN)]
         self.assertEqual((row['trimmed'], row['lifecycle'], row['capabilities']['reconnect']), (True, 'ended', False))

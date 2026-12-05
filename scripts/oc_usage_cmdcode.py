@@ -159,8 +159,11 @@ def render_cmdcode(reading: dict) -> list[str]:
     from oc_usage import when
     title = "🐐 Command Code" + api.account_suffix(reading)
     # An HTTP 403 from this edge is either a rejected key or its refusal of the client (Cloudflare 1010).
-    refused = (f"the saved key was rejected, or Command Code's edge refused this client (Cloudflare 1010)"
-               if reading.get("status") == "auth_needed" and "403" in str(reading.get("error")) else None)
+    http_status = (reading.get("provider_data") or {}).get("error_status")
+    if http_status is None and isinstance(reading.get("error_status"), int):
+        http_status = reading["error_status"]
+    refused = ("the saved key was rejected, or Command Code's edge refused this client (Cloudflare 1010)"
+               if reading.get("status") == "auth_needed" and http_status == 403 else None)
     if not reading.get("ok") and not reading.get("stale"):
         return [f"{title}: {reading.get('status') or 'unavailable'}: {reading.get('error')}"
                 + (f" ({refused})" if refused else "")]

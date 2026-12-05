@@ -194,8 +194,12 @@ def caller_of(convs: dict[str, dict], ok: dict[str, bool], env, runtime: str | N
 # ----------------------------------------------------------------------------- who is calling: the true sender
 
 def short_id(cid: str) -> str:
-    """A session id as a label carries it: cc- plus 8 hex (the cc- router takes it), an OpenCode id whole."""
-    return cid[:11] if cid.startswith("cc-") else cid
+    """A session id as a label carries it: cc- or agy- plus 8 hex (their routers take it), an OpenCode id whole."""
+    if cid.startswith("cc-"):
+        return cid[:11]
+    if cid.startswith("agy-"):
+        return cid[:12]
+    return cid
 
 
 def _ap(handle) -> str | None:
@@ -219,12 +223,13 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     Manager's fork, the one `session` that relays Dan's ruling (as its Manager); `stamp` is its own Manager-Session
     number, `result` its own 🍴 Result / 🚜 Forklift AP when its launch recorded one. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
     no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a Manager's label or
-    relays Dan's. Conductor is the host's role `conductor` (Claude), or OpenCode metadata kind
+    relays Dan's. Conductor is the host's role `conductor` (Claude or Antigravity), Antigravity labels
+    `standing_role: conductor` (keeping `role: worker` and never reusing `kind`), or OpenCode metadata kind
     `conductor`, or agent `conductor` with no parentID and no seat kind: a worker, lead seat or helper never is. A
     Conductor fork (`fork_source: conductor`, oc_seat fork --self) is tested first on both runtimes: a `session` of its
     program, never a Manager's fork, with no Manager stamp and no Manager steering rights (ruling R10).
-    Native quick helpers retain the host's worker role and carry kind=helper in immutable labels; native quick
-    identities never acquire Claude Manager-fork relay rights."""
+    Native quick helpers retain the host's worker role and carry kind=helper in immutable labels; native Antigravity
+    identities (Conductors included) never acquire Claude Manager or Manager-fork relay rights."""
     who = {**caller, "kind": "unknown", "program": None, "socket": None, "conductor_n": None, "lead": None,
            "stamp": None, "fork": False, "result": None, "label": None, "reply": None}
     cid = caller.get("conversation")
@@ -243,7 +248,8 @@ def identity_of(caller: dict, record: dict | None) -> dict:
         program, socket, n = rec.get("program"), rec.get("socket"), labels.get("registry_n") or labels.get("conductor_n")
         if labels.get("fork_source") == "conductor":   # R10: a Conductor fork is never a Manager's fork
             kind = "session"
-        elif role == "conductor" and caller.get("backend") == "claude":
+        elif (role == "conductor" and caller.get("backend") in ("claude", "antigravity")) or (
+                caller.get("backend") == "antigravity" and labels.get("standing_role") == "conductor"):
             kind = "conductor"
         elif caller.get("backend") == "claude" and (
                 labels.get("kind") == "fork" or labels.get("fork_source") == "manager"):
@@ -321,7 +327,7 @@ def read_own(backend: str | None, cid: str):
 #   id=oc-managers@caller_identity,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Identify the actual caller from its runtime identity and one own-record read. Native quick workers use their AGY execution id and never inherit Dan or Manager authority, even when unread. Preserve existing Claude and OpenCode role labels forks and inbox identities for every steer and ask.,
+#   comment=Identify the actual caller from its runtime identity and one own-record read. Native Antigravity seats (Conductors via role=conductor or standing_role=conductor, workers, helpers) use their AGY execution id and short agy-+8-hex label, and never inherit Dan or Manager authority, even when unread. Preserve existing Claude and OpenCode role labels forks and inbox identities for every steer and ask.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:

@@ -229,7 +229,7 @@ class CheckRuntime:
             if not row.get("landed_note") and self.check_notes:
                 entry = self.check_notes.pop(0)
                 if entry is not None:
-                    self.notes[row["socket"]] += "\n## Check\n\n" + entry + "\n"
+                    self.notes[row["socket"]] += "\n## Result\n\n## Check\n\n" + entry + "\n"
                     row["landed_note"] = True
             if len(self.check_started) == 2:
                 self._die("second check")
@@ -536,6 +536,39 @@ def test_line_followup_that_fixes_the_line_continues(process_fixture):
     state = R.SeriesStore("[ap:SERIES]").read()
     assert state["outcome"]["reason"] == "series_done" and len(runtime.follow_ups) == 1
     assert state["piece_checks"][0]["verdict"]["reason"] == "fixed after the follow-up"
+
+
+@pytest.mark.parametrize("note,has_report", [
+    ("## Result\n## Check\nno finding", True),
+    ("## PARTIAL\nunfinished check", True),
+    ("## Check\nno finding", False),
+    ("PIECE CHECK · P1 · maybe · malformed", False),
+    ("```markdown\n## Result\n```\n", False),
+    ("## Result\nold\n## Continuation\nresumed", False),
+    ("**PARTIAL**\nunfinished check", False),
+])
+def test_malformed_check_report_presence_uses_only_the_shared_landing(monkeypatch, note, has_report):
+    class FailedReport(Exception):
+        pass
+
+    class Runtime:
+        def read(self, handle):
+            return "Checker", note
+
+        def append(self, handle, section):
+            assert has_report
+
+        def resume_leg(self, *args):
+            raise FailedReport("follow-up")
+
+    def failure(*args, **kwargs):
+        raise FailedReport("no report")
+
+    monkeypatch.setattr(PC, "_record_failure", failure)
+    state = {"options": {"stall_minutes": 10}}
+    current = {"socket": "[ap:CHECK1]", "session": "ses_checker", "piece": "P1"}
+    with pytest.raises(FailedReport, match="follow-up" if has_report else "no report"):
+        PC._land_check(None, Runtime(), state, current)
 
 
 def test_missing_report_restarts_once_on_the_same_agent(process_fixture):

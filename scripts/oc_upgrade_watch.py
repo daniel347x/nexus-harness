@@ -92,14 +92,34 @@ def behind(installed: str | None, newest: str | None) -> bool:
     return bool(installed and newest and version_key(newest) > version_key(installed))
 
 
+def _run_split(cmd: list[str], timeout: int) -> tuple[int | None, str, str]:
+    # The systemd user timer runs with a minimal PATH; `claude`, `npm` and `node` live in ~/.local/bin.
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), env.get("PATH", "")])
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return done.returncode, done.stdout or "", done.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, "", f"{type(error).__name__}: {error}"
+
+
 def contract_check(version: str, report_dir: Path) -> dict:
-    """`oc_upgrade.sh --check vX` (read-only). Returns exit code, a one-line verdict and the output file."""
-    code, out = run(["bash", str(HERE / "oc_upgrade.sh"), "--check", version], CHECK_TIMEOUT)
+    """`oc_upgrade.sh --check --json vX` (read-only). Returns exit code, a one-line verdict and the output file."""
+    from oc_receipt import split_receipt
+    code, stdout, stderr = _run_split(["bash", str(HERE / "oc_upgrade.sh"), "--check", "--json", version], CHECK_TIMEOUT)
+    display_stdout, receipt = split_receipt(stdout)
     path = report_dir / f"check-{version}.txt"
-    path.write_text(out, encoding="utf-8")
-    failed = re.search(r"❌ (\d+) contract check\(s\) failed", out)
-    verdict = ("passes" if code == 0 else f"{failed.group(1)} contract check(s) fail" if failed
-               else "timed out or did not run" if code is None else f"exit {code}")
+    path.write_text(display_stdout + stderr, encoding="utf-8")
+    outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+    checks_failed = receipt.get("checks_failed") if isinstance(receipt, dict) else None
+    if code is None:
+        verdict = "timed out or did not run"
+    elif code == 0 and outcome == "ok":
+        verdict = "passes"
+    elif type(checks_failed) is int and checks_failed > 0:
+        verdict = f"{checks_failed} contract check(s) fail"
+    else:
+        verdict = f"exit {code}"
     return {"exit": code, "verdict": verdict, "output": str(path)}
 
 

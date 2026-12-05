@@ -12,6 +12,7 @@ import pytest
 import oc_archive_daily as daily
 import oc_archive_sealed as archive
 import oc_dev_artifacts
+from oc_dev_artifacts import cleanup_program
 from test_oc_seal import root_note
 
 
@@ -337,6 +338,36 @@ def test_done_two_days_seals_via_real_seal_route_then_archives_without_clearing_
     seal_note = next(r["note"] for r in json.loads(path.read_bytes())["nodes"] if r["id"] == "seal")
     assert "human_present: false" in seal_note and archive.AUTHORITY in seal_note
     assert "daily archive sealed" in seal_note and "Dan: try it." in seal_note
+
+
+def test_daily_seal_reports_kept_and_handed_on_roots_without_deleting_them(wf, tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_dev_artifacts, "cleanup_program", cleanup_program)
+    roots = [tmp_path / name for name in ("missing", "empty", "unreadable", "handed", "keep")]
+    for root in roots:
+        root.mkdir()
+        (root / "receipt.txt").write_text("Evidence still needed.")
+    wf.nodes["artifacts"] = node("artifacts", oc_dev_artifacts.LIST_NAME, "root", "\n".join([
+        f"{roots[0]} · receipt",
+        f"{roots[1]} · receipt · ",
+        f"{roots[2]} · receipt · after seal",
+        f"{roots[3]} · receipt · handed on to [ap:OTHER1]",
+        f"{roots[4]} · receipt · keep",
+    ]))
+    wf.cards[CORE] = {"result": {"state": "done", "text": "Landed"}, "owed": {"items": []}}
+    report = run(wf, limit=1)
+    row, = report["quick_seals"]
+    assert row["outcome"] == "sealed"
+    reply = row["seal_reply"]
+    paths = reply["development_artifacts"]["paths"]
+    assert reply["development_artifacts"]["status"] == "accounted"
+    assert [path["status"] for path in paths] == ["kept", "kept", "kept", "handed_on", "kept"]
+    assert all((root / "receipt.txt").exists() for root in roots)
+    assert paths[2]["detail"] == "release not readable: after seal"
+    assert any(f"{roots[3]} · handed on" in line for line in reply["notes"])
+    path, = wf.folder.glob("program-*.json")
+    seal_note = next(r["note"] for r in json.loads(path.read_bytes())["nodes"] if r["id"] == "seal")
+    assert f"`{roots[0]}` · kept · release not readable:" in seal_note
+    assert f"`{roots[3]}` · handed on" in seal_note
 
 
 def test_one_day_old_and_kept_quick_programs_are_not_sealed(wf):

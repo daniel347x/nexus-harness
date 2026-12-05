@@ -367,7 +367,7 @@ def test_claude_live_checker_never_calls_a_silent_host_gone(tmp_path, monkeypatc
 
 def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(env):
     before_old_row = env.wf.note[env.wf.note.index("    - number: 1"):env.wf.note.index("    - number: 1") + len(OLD_ROW)]
-    code, out = launch(target=0.4, name="scratch")
+    code, out = launch(target=0.4, name="scratch", json=True)
     assert code == 0, out
     rec = next(iter(env.host.records.values()))
     eid = rec["execution_id"]
@@ -389,7 +389,7 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert oc_launch.model_from_binding(line) == ("anthropic/claude-opus-5-5", "xhigh")
     assert before_old_row.rstrip("\n") in env.wf.notes[env.wf.archive_handle]["note"]   # the old row, byte for byte
     assert before_old_row not in env.wf.note                                            # and it left the live root
-    assert oc_quick.printed_sid(out) == eid and f"sid: {eid}" in out
+    assert oc_quick.launch_result(out)[0] == eid and f"sid: {eid}" in out
     assert "VERIFY title ok" in out and "ignition acknowledged" in out and "Claude Code on Max" in out
     assert "1 closed registry row(s)" in out
     writes = env.wf.writes
@@ -742,14 +742,14 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
         "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}}))
     monkeypatch.setattr(oc_launch, "oc_prompt", lambda sid, text, **k: (200, {"id": "msg_1"}))
     monkeypatch.setattr(oc_launch, "confirm_prompt", lambda sid, mid: ("delivered", "in the history"))
-    code, out = launch(model="openai/gpt-6.1-sol", variant="high")
+    code, out = launch(model="openai/gpt-6.1-sol", variant="high", json=True)
     assert code == 0, out
     assert calls[0]["title"] == f"{PROG}-002 · {label}"
     line = oc_launch.binding_line(env.wf.note, 2)
     assert re.search(r'opencode_session_id: "ses_new2"   # bound by oc_launch\.py \S+ · title and model verified by GET · '
                      r"ignition delivered · model openai/gpt-6\.1-sol variant high$", line)
     assert 'execution: {backend: opencode' in env.wf.note and '"ses_new2"' in env.wf.note and not env.host.records
-    assert oc_quick.printed_sid(out) == "ses_new2"
+    assert oc_quick.launch_result(out)[0] == "ses_new2"
     md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
     assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
     assert isinstance(md["manager_session"], str) and md["context_target"] is None   # every key (engine.meta.vocab)
@@ -1249,9 +1249,15 @@ def test_a_self_resume_whose_predecessor_mark_drops_still_lands_the_bound_succes
 
 
 def test_oc_quick_names_the_created_conductor_and_the_one_command_that_finishes_it():
+    import oc_receipt
     eid = eid_of(9)
-    assert oc_quick.created_sid(f"x\nCREATED {eid}  title label: 't' · Claude Code on Max\n") == eid
-    assert oc_quick.created_sid("CREATED ses_abc  title: 't'") == "ses_abc" and oc_quick.created_sid("no") is None
+    r_cc = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "failed", session=eid, allocation="created", ignited=False, bound=False))
+    r_oc = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "failed", session="ses_abc", allocation="created", ignited=False, bound=False))
+    assert oc_quick.launch_result(f"x\nCREATED {eid}\n{r_cc}\n")[:2] == (None, eid)
+    assert oc_quick.launch_result(f"CREATED ses_abc\n{r_oc}\n")[:2] == (None, "ses_abc")
+    assert oc_quick.launch_result("CREATED ses_abc  title: 't'")[:2] == (None, None)
     cmd = shlex.split(oc_quick.relaunch_command(PROG, "anthropic/claude-opus-5-5", "xhigh", "Dan, 244 — 'go'", "Seal"))
     assert cmd[1].endswith("scripts/oc.sh") and cmd[2:] == [
         "launch", PROG, "--seeded", "--quick", "--model", "anthropic/claude-opus-5-5", "--variant", "xhigh",
@@ -1266,7 +1272,7 @@ def test_a_launch_writes_the_state_pointer_and_never_fails_on_it(env, monkeypatc
         calls.append(program)
         return "(no state pointer written: refused: no direct root child is titled ⚙️ ConductorState ·)"
     monkeypatch.setattr(oc_launch, "write_state_pointer", pointer)
-    code, out = launch(target=0.4, name="scratch")
+    code, out = launch(target=0.4, name="scratch", json=True)
     assert code == 0, out
     assert calls == [PROG]
     assert "(no state pointer written: refused: no direct root child is titled ⚙️ ConductorState ·)" in out

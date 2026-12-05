@@ -26,13 +26,15 @@ WINDOWS = (("5h", "rolling_5h", 18000, 330.0), ("weekly", "weekly", 604800, 1139
 PRICES = (3.0, 0.15, 15.0)  # USD per million fresh input, cache read, output (thinking included).
 CALIBRATION_FILE = "neon-manual-calibration.json"
 MANUAL_STALE_AFTER = 15 * 60
+MAX_FUTURE_SKEW = 300  # seconds; covers posture's preamble before neon_usage(now=now)
 NOTES = [
     "Estimate, not Google's quota meter: Ultra $200 provisional API-value allowances are $330 per 5 hours "
     "and $1,139 weekly; fresh / cache read / output prices are $3 / $0.15 / $15 per million tokens.",
     "First-use anchors are reconstructed from our own retained completed calls; reset times are assumed.",
     "Account identity is unknown. Use outside our host is not counted, so this can read low. Manual account "
     "switches pool both accounts in these records, so this can read high. Dan switches accounts by hand.",
-    "Only completed native model invocations count; an in-flight call and an unfinished trailing line are pending.",
+    "Only completed native model invocations at or before this reading's clock count; an in-flight call, "
+    "an unfinished trailing line, or a call stamped slightly after the clock is pending.",
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
 MODELS = {"gemini-4-neon", "gemini-4-neon-xhigh"}
@@ -319,13 +321,21 @@ def import_manual_reading(payload, *, cache_dir=api._CACHE_DEFAULT, path=None):
 
 
 def parse_neon(calls, now, calibration=None):
-    """Price native counts once using provisional or n=1 calibrated allowances and qualified resets."""
+    """Price native counts at or before now; bounded post-now calls are pending, farther ones fail unknown."""
     if calibration and calibration["observed_at"] > now:
         raise api.ProviderError("The manual Neon calibration is after this reading's clock")
     priced = []
+    pending_future_calls = 0
+    max_future_skew = 0.0
     for call in calls:
-        if call["at"] > now:
+        skew = call["at"] - now
+        if skew > MAX_FUTURE_SKEW:
             raise api.ProviderError("Neon invocation timestamp is in the future")
+        if skew > 0:
+            pending_future_calls += 1
+            if skew > max_future_skew:
+                max_future_skew = skew
+            continue
         usd = sum(n * rate for n, rate in zip(call["tokens"], PRICES)) / 1_000_000
         if usd > 0:
             priced.append((call["at"], usd, call["tokens"]))
@@ -379,7 +389,10 @@ def parse_neon(calls, now, calibration=None):
     data = {"estimated": True, "account_identity": "unknown",
             "assumed_resets": any(value != "Google hand reading" for value in reset_sources.values()),
             "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
-            "reset_sources": reset_sources}
+            "reset_sources": reset_sources, "pending_future_calls": pending_future_calls,
+            "pending_future_skew_limit_seconds": MAX_FUTURE_SKEW}
+    if pending_future_calls:
+        data["pending_future_max_skew_seconds"] = round(max_future_skew, 3)
     if calibration:
         age = max(0, now - calibration["observed_at"])
         data.update(calibration_source=calibration.get("source_record"), calibration=calibration,
@@ -396,16 +409,23 @@ def parse_neon(calls, now, calibration=None):
             "use makes that fitted allowance read low; unknown call-completion timing limits this one-point fit.",
             *NOTES[2:],
         ]
+    if pending_future_calls:
+        noun = "call" if pending_future_calls == 1 else "calls"
+        notes.append(
+            f"Excluded {pending_future_calls} pending Neon {noun} stamped after this reading's clock "
+            f"(up to {max_future_skew:.1f}s ahead, within the {MAX_FUTURE_SKEW}s skew bound); "
+            "counted on the next read."
+        )
     return {"windows": windows, "balances": [], "plan": "Ultra $200 (assumed)",
             "notes": notes, "provider_data": data}
 
 
 def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False, **_):
-    current = time.time() if now is None else now
     spec = api.PROVIDERS["neon"]
     account = api._account(label="host", active=None, binding="Account identity unknown; this host's Neon calls")
     try:
         calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
+        current = time.time() if now is None else now
         directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
         parsed = parse_neon(calls, current, _calibration(directory))
         parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
@@ -438,7 +458,7 @@ def render_neon(reading):
 #   id=oc-usage-neon@neon_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; preserve the manual reading's true age, fail unknown on bad sources, and never run a native quota command or alter a host.,
+#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; exclude bounded post-clock calls as pending, preserve the manual reading's true age, fail unknown on bad or far-future sources, and never run a native quota command or alter a host.,
 # ]
 def neon_usage(**kwargs):
     return api.read_provider("neon", **kwargs)

@@ -55,8 +55,10 @@ def test_junk_old_host_needs_only_its_manager_restart_line(monkeypatch, capsys):
 
 
 def test_junk_unknown_method_race_has_the_same_restart_line(monkeypatch, capsys):
+    from claude_headless.errors import UNKNOWN_METHOD
     from oc_backend import SeatError
-    calls = junk_host(monkeypatch, {'implemented': ['forget']}, error=SeatError('ValueError: unknown method'))
+    calls = junk_host(monkeypatch, {'implemented': ['forget']},
+                      error=SeatError('ValueError: unknown method', code=UNKNOWN_METHOD))
     assert h.main(['junk']) == 1
     assert calls == [('health', {}), ('forget', {'empty_sid': True})]
     assert len(capsys.readouterr().out.splitlines()) == 1
@@ -2868,6 +2870,26 @@ def active_program(e, monkeypatch, woke=False, program_star=False):
 
 def active_rows(plan):
     return {r['id']: r for g in plan['programs'] if g['core'] == 'ACTIVE' for r in g['sessions'] if r['kind'] == 'session'}
+
+
+@pytest.mark.parametrize('note,expected', [
+    ('## Result\nold\n## PARTIAL\nunfinished', 'partial'),
+    ('## PARTIAL\nold\n## Result\nfinished', None),
+    ('## PARTIAL\nold\n## Continuation\nresumed', None),
+    ('~~~markdown\n## PARTIAL\nexample\n~~~\n', None),
+    ('````markdown\n```\n## PARTIAL\n````\n', None),
+    ('```markdown\n## PARTIAL\nunclosed', None),
+    ('**PARTIAL**\nunfinished', None),
+    ('### PARTIAL\nunfinished', None),
+    ('## Partial\nunfinished', None),
+])
+def test_trim_partial_keep_is_the_current_shared_landing(trim_env, monkeypatch, note, expected):
+    e = trim_env
+    ids = active_program(e, monkeypatch)
+    e.wf.notes['HELP01'] = note
+    facts = h.program_trim_state({'ACTIVE': [(ids['partial'], '[ap:HELP01]')]}, lambda: e.wf)
+    assert facts['ACTIVE']['error'] is None
+    assert facts['ACTIVE']['sockets'] == {'[ap:HELP01]': expected}
 
 
 def test_program_newest_measures_a_woken_program_from_before_its_quiet_spell():

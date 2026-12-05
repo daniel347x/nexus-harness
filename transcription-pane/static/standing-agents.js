@@ -18,6 +18,8 @@
   const WORDS = ['covering', 'starting', 'overdue', 'stopped'];
   const POLL_MS = 20000, SLOW_MS = 60000, OPEN_KEY = 'pane_standing_agents_open_v1';
   const WINDOWS = [['24h', '24 h'], ['7d', '7 days'], ['all', 'All']];
+  // One page-local diagnostics id, never stored, shared with sessions.js and m.js when they load first.
+  const paneTabId = () => globalThis.opcPaneTabId ??= (globalThis.crypto?.randomUUID?.() || 'pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
 
   // ---- pure helpers (the Node checks run these)
   // The CLI's minute stamps, "YYYY-MM-DD HH:MM UTC" → epoch ms; anything else → null.
@@ -138,7 +140,7 @@
   function mount(root, deps = {}) {
     const doc = root.ownerDocument, view = doc.defaultView;
     const now = deps.now || (() => Date.now());
-    const get = deps.fetch || ((url) => view.fetch(url, {cache: 'no-store', credentials: 'same-origin'}));
+    const get = deps.fetch || ((url, options = {}) => view.fetch(url, {cache: 'no-store', credentials: 'same-origin', ...options}));
     const phone = deps.phone ?? (doc.body?.dataset?.view === 'programs');
     const sidebar = () => deps.sidebar || view.opcSidebar || null;
     const state = {readings: null, readAt: 0, missing: false, error: '', busy: false, timer: null, open: false, notes: {},
@@ -210,8 +212,8 @@
     }
     function say(id, text) { state.notes[id] = text; paint(); }
 
-    async function readJson(url) {
-      const response = await get(url);
+    async function readJson(url, options = undefined) {
+      const response = await get(url, options);
       let data = null; try { data = await response.json(); } catch (_) { data = null; }
       return {status: response.status, data};
     }
@@ -260,29 +262,19 @@
       const up = deps.parent || (view.parent !== view ? view.parent : null);
       up?.postMessage({type: 'open-session', schemaVersion: 1, session}, view.origin || view.location?.origin);  // sessions.js readChip's own target
     }
-    // The phone's Read › for a Claude session needs the host listing's own handles: one live (transcript-free) read.
+    // The phone's Read › for a Claude session needs the host listing's own handles: one exact executionId row, never a walk.
     async function claudeSession(sid, title) {
-      let cursor = null, store = null;
-      for (let page = 0; page < 6; page++) {
-        const q = new URLSearchParams({details: '0', live: '1'});
-        if (store) q.set('storeRef', store);
-        if (cursor) q.set('cursor', cursor);
-        const {status, data} = await readJson('/api/claude/sessions?' + q);
-        if (status !== 200 || !data) return null;
-        store = store || (typeof data.storeRef === 'string' ? data.storeRef : null);
-        const row = (data.sessions || []).find(r => r && r.source === 'host' && r.executionId === sid && r.role !== 'subagent' &&
-          typeof r.sessionRef === 'string' && Array.isArray(r.scopes) && r.scopes.length);
-        if (row) {
-          const scope = row.scopes.find(s => s.label === 'main') || row.scopes[0];
-          return {backend: 'claude', sessionRef: row.sessionRef, scopeRef: scope.scopeRef, executionId: row.executionId,
-            uuid: row.uuid || null, source: row.source, title, label: 'Quick worker',
-            ...(typeof row.role === 'string' ? {role: row.role} : {}), ...(typeof row.displayRole === 'string' ? {displayRole: row.displayRole} : {}),
-            ...(typeof row.roleSource === 'string' ? {roleSource: row.roleSource} : {})};
-        }
-        if (!data.hasMore || !data.nextCursor) return null;
-        cursor = data.nextCursor;
-      }
-      return null;
+      const {status, data} = await readJson('/api/claude/sessions?' + new URLSearchParams({details: '0', executionId: sid}),
+        {headers: {'X-Pane-Tab': paneTabId()}});
+      if (status !== 200 || !data) return null;
+      const row = (data.sessions || []).find(r => r && r.source === 'host' && r.executionId === sid && r.role !== 'subagent' &&
+        typeof r.sessionRef === 'string' && Array.isArray(r.scopes) && r.scopes.length);
+      if (!row) return null;
+      const scope = row.scopes.find(s => s.label === 'main') || row.scopes[0];
+      return {backend: 'claude', sessionRef: row.sessionRef, scopeRef: scope.scopeRef, executionId: row.executionId,
+        uuid: row.uuid || null, source: row.source, title, label: 'Quick worker',
+        ...(typeof row.role === 'string' ? {role: row.role} : {}), ...(typeof row.displayRole === 'string' ? {displayRole: row.displayRole} : {}),
+        ...(typeof row.roleSource === 'string' ? {roleSource: row.roleSource} : {})};
     }
 
     // ---- 📄 View, read as Node, Subtree or Dock: the desktop's own View pane, else /m's View tab

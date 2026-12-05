@@ -345,8 +345,9 @@ class _ClaudeIngest:
                     if kind != "assistant":
                         continue
                     message = row.get("message") or {}
+                    from allocator_providers import model_family_known
                     model = message.get("model") or ""
-                    if not model.startswith("claude-"):
+                    if model_family_known(model) != "claude":
                         self.diagnostics["non_claude_assistant_lines"] += 1
                         continue
                     at = timestamp(row.get("timestamp"))

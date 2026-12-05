@@ -112,6 +112,33 @@ def start(agent):
     return oc_seat.start_quick(agent=agent, socket=SOCKET, program=PROGRAM)
 
 
+def test_opencode_allocation_callback_is_structured_and_precedes_delivery(wire):
+    events = []
+
+    def allocated(**identity):
+        events.append(identity)
+        assert identity["session"] in wire.sessions
+        assert wire.admitted == []
+        assert record_of(identity["session"])["socket"] == identity["socket"]
+
+    sid = oc_seat.start_quick(agent=OPENCODE_AGENT, socket=SOCKET, program=PROGRAM, allocated=allocated)
+    assert events == [{"session": sid, "socket": SOCKET, "agent": OPENCODE_AGENT}]
+    assert len(wire.admitted) == 1
+
+
+def test_claude_allocation_callback_is_structured_and_precedes_delivery(host):
+    events = []
+
+    def allocated(**identity):
+        events.append(identity)
+        assert identity["session"] in host.records
+        assert host.sent == []
+
+    sid = oc_seat.start_quick(agent=CLAUDE_AGENT, socket=SOCKET, program=PROGRAM, allocated=allocated)
+    assert events == [{"session": sid, "socket": SOCKET, "agent": CLAUDE_AGENT}]
+    assert len(host.sent) == 1
+
+
 def started_sid(wire):
     (sid,) = wire.sessions
     return sid

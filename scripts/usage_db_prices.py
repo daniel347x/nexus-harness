@@ -373,7 +373,8 @@ def gpt62_cost(provider, model, tokens, *, priority=False):
     """Published API-equivalent dollars for these tokens; None outside the two GPT-6.2 routes."""
     if provider not in ("openai", "openrouter"):
         return None
-    base = str(model).removeprefix("openai/").removesuffix("-fast")
+    from allocator_providers import model_service_tier, strip_model_variant
+    base, _ = strip_model_variant(str(model).removeprefix("openai/"))
     rates = GPT62_PRICES.get(base)
     if rates is None:
         return None
@@ -381,7 +382,7 @@ def gpt62_cost(provider, model, tokens, *, priority=False):
     total = sum((tokens.get(token) or 0) * rates[key] * ((1.5 if key == "output" else 2) if long else 1)
                 for token, key in (("input_uncached", "input"), ("cache_read", "cache_read"),
                                    ("cache_write", "cache_write"), ("output", "output"), ("reasoning", "output")))
-    if provider == "openai" and (priority or str(model).endswith("-fast")):
+    if provider == "openai" and model_service_tier(model, service_tier="priority" if priority else None) == "priority":
         total *= GPT62_FAST_MULTIPLIER
     return total / 1e6
 
@@ -410,24 +411,14 @@ def seed_prices(db, catalog=None):
             for token, rate in (("input_uncached", fresh), ("cache_read", read), ("cache_write", read), ("output", out), ("reasoning", out)):
                 add("zai-coding-plan", model, token, period, 0, "credits", 10000, rate * multiplier,
                     "https://docs.z.ai/devpack/overview; [ap:JJS65Y]. Cache-write price is a cached-input proxy; observed writes are zero.")
+    from allocator_providers import resolve_catalog_cost
     for provider, model in db.execute("SELECT DISTINCT provider,model FROM calls WHERE provider IS NOT NULL AND model IS NOT NULL"):
-        base = model.removesuffix("-fast")
-        catalog_models = models.get(provider, {}).get("models", {})
-        cost = catalog_models.get(base, {}).get("cost") or {}
+        cost, proxy_note = resolve_catalog_cost(provider, model, models)
         source = "OpenCode model catalog · " + (getattr(models, "source", "") or CATALOG_URL)
-        if not cost and base.rsplit("-", 1)[-1].isdigit():
-            family = base.rsplit("-", 1)[0]
-            cost = catalog_models.get(family, {}).get("cost") or {}
-            if cost:
-                source += "; dated model uses its undated family as a proxy"
+        if proxy_note:
+            source += proxy_note
         if (provider, model) in LIST_PRICES:
             cost, source = dict(LIST_PRICES[(provider, model)][0]), LIST_PRICES[(provider, model)][1]
-        # Native Claude transcripts sometimes use a dated model suffix.
-        if provider == "anthropic" and not cost:
-            for name, item in models.get("anthropic", {}).get("models", {}).items():
-                if base.startswith(name):
-                    cost = item.get("cost") or {}
-                    break
         if not cost or not any(cost.get(k) for k in ("input", "output", "cache_read")):
             continue
         mapping = {"input_uncached": "input", "cache_read": "cache_read", "cache_write": "cache_write", "output": "output", "reasoning": "output"}

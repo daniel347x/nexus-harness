@@ -470,3 +470,71 @@ def test_pending_frontier_commits_only_stable_rows_and_resumes_without_a_gap(tmp
         assert Path(resumed['capture_path']).read_bytes() == path.read_bytes()
     finally:
         store.db.close()
+
+
+def test_unavailable_continuity_lost_is_typed_not_word_matched(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        observer = Transcript(store, record)
+        # Words in reason alone never set continuity_lost when typed flag is False.
+        not_lost = observer.unavailable(
+            'prefix continuity file was replaced repeat or reorder capture differs step gap',
+            continuity_lost=False)
+        assert not not_lost.get('continuity_lost')
+        assert not not_lost.get('committed_prefix_intact')
+
+        # Typed continuity_lost=True sets the flag regardless of reason wording.
+        lost = observer.unavailable(
+            'arbitrary internal reason', continuity_lost=True,
+            committed_prefix_intact=True, committed_last_step=5)
+        assert lost['continuity_lost'] is True
+        assert lost['committed_prefix_intact'] is True
+        assert lost['committed_last_step'] == 5
+    finally:
+        store.db.close()
+
+
+def test_background_task_and_settlement_typed_fields_beat_text_fallback(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        native = '00000000-0000-4000-8000-000000000001'
+        record = record_at(tmp_path, native=native)
+        observer = Transcript(store, record)
+        expected_task = native + '/task-17'
+
+        # Typed task_id on GENERIC RUNNING matches even when content wording changed completely.
+        rows = background_rows()
+        rows[17] = {**rows[17], 'task_id': expected_task, 'content': 'Completely reworded async notice.'}
+        rows[18].update(status='RUNNING', content='An ordinary mutable tool result.')
+        # Typed task_id + outcome on SYSTEM_MESSAGE DONE settles even with reworded content.
+        rows[20] = {**rows[20], 'task_id': expected_task, 'outcome': 'cancelled',
+                    'content': 'Completely reworded task completion.'}
+        payload = source_at(tmp_path, record, rows)
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == 17
+        entry = next(e for e in store.agy_records('native', record['host_uuid'])
+                     if e['normalized']['step_index'] == 17)
+        assert entry['background_settlement']['kind'] == 'matching task completion'
+        assert entry['background_settlement']['outcome'] == 'was canceled'
+        assert entry['background_settlement']['step_index'] == 20
+
+        # Mismatched typed task_id never falls through to legacy text.
+        bad_start = {**background_rows()[17], 'task_id': 'foreign/task-17'}
+        assert observer.background_task(bad_start) is None
+
+        # Mismatched typed completion task_id or non-terminal outcome never falls through to legacy text.
+        store2 = Store(tmp_path / 'store2')
+        try:
+            record2 = record_at(tmp_path, native=native)
+            observer2 = Transcript(store2, record2)
+            rows2 = background_rows()
+            rows2[18].update(status='RUNNING', content='An ordinary mutable tool result.')
+            rows2[20] = {**rows2[20], 'task_id': 'foreign/task-17', 'outcome': 'finished'}
+            payload2 = source_at(tmp_path / 'other', record2, rows2)
+            pending2 = observer2.observe(payload2)
+            assert pending2['pending'] and pending2['last_step'] == 16
+        finally:
+            store2.db.close()
+    finally:
+        store.db.close()

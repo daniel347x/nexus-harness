@@ -70,15 +70,22 @@ def fix_apostrophes(text):
     return match.group(1) + "'" + body.replace("'", "''") + "'" + text[len(stripped):]
 
 
-def known_repair(text, problem):
-    """(fixed line, cause, how) for a known mistake, else (None, cause, how)."""
-    if "unknown escape character" in problem:
-        return (fix_escapes(text), "a backslash inside a double-quoted value (a Windows path, \\w, \\) …)",
-                "write that backslash twice (\\\\), or put the value in single quotes")
-    if "found '<scalar>'" in problem or "block end" in problem:
-        return (fix_apostrophes(text), "an apostrophe inside a single-quoted value ends it early",
-                "write the apostrophe twice ('') inside the value, or put the value in double quotes")
-    if "mapping values are not allowed" in problem:
+def known_repair(text, error, mark=None):
+    """(fixed line, cause, how) from PyYAML's typed exception class, problem_mark and line syntax, never problem text."""
+    import yaml
+    if mark is None and isinstance(error, yaml.YAMLError):
+        mark = getattr(error, "problem_mark", None)
+    if isinstance(error, yaml.scanner.ScannerError):
+        fixed_esc = fix_escapes(text)
+        if fixed_esc != text:
+            return (fixed_esc, "a backslash inside a double-quoted value (a Windows path, \\w, \\) …)",
+                    "write that backslash twice (\\\\), or put the value in single quotes")
+    if isinstance(error, (yaml.parser.ParserError, yaml.scanner.ScannerError)):
+        fixed_apo = fix_apostrophes(text)
+        if fixed_apo is not None and fixed_apo != text:
+            return (fixed_apo, "an apostrophe inside a single-quoted value ends it early",
+                    "write the apostrophe twice ('') inside the value, or put the value in double quotes")
+    if isinstance(error, yaml.scanner.ScannerError) and mark is not None and mark.column < len(text) and text[mark.column] == ":":
         return None, "a ': ' inside an unquoted value", "put that value in quotes"
     return None, "malformed YAML", "correct that line so the block parses"
 
@@ -107,7 +114,7 @@ def snippet(note, old_line, new_line):
 #   id=oc-records-check@block_errors,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Every YAML error in one fenced block of a note: parse, take the parser's error and line, apply the known repair for it in memory (an invalid escape in double quotes, an apostrophe in single quotes) and parse again, so the list holds every line one repair round must fix; an unknown problem ends the list. Each error carries its note line, cause, how to fix it and exact unique old → new text.,
+#   comment=Every YAML error in one fenced block of a note: parse, classify from PyYAML's typed exception class and problem_mark plus the source line (never problem prose), apply the known repair in memory and parse again, so the list holds every line one repair round must fix; an unknown problem ends the list. Each error carries its note line, cause, how to fix it and exact unique old → new text.,
 # ]
 def block_errors(note, block_start, body):
     """[{'line', 'problem', 'cause', 'fix', 'old', 'new', 'text'}] for one block; [] when it parses."""
@@ -124,7 +131,7 @@ def block_errors(note, block_start, body):
                 errors.append({"line": None, "problem": problem, "cause": "malformed YAML",
                                "fix": "correct the block so it parses", "old": None, "new": None, "text": ""})
                 return errors
-            fixed, cause, how = known_repair(lines[mark.line], problem)
+            fixed, cause, how = known_repair(lines[mark.line], error, mark)
             entry = {"line": offset + mark.line + 1, "problem": problem, "cause": cause, "fix": how,
                      "old": None, "new": None, "text": lines[mark.line].strip()[:80]}
             if fixed is not None and fixed != lines[mark.line]:

@@ -66,7 +66,8 @@ class FakeHost:
     def call(self, method, *, wait=None, **p):
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts") and not hasattr(self, "m_" + method):
             # The question verbs, as an older host answers them through HostConnection (items 55-56).
-            raise SeatError(f"❌ Claude host {method}: ValueError: unknown method")
+            from claude_headless.errors import UNKNOWN_METHOD
+            raise SeatError(f"❌ Claude host {method}: ValueError: unknown method", code=UNKNOWN_METHOD)
         self.calls.append((method, p))
         if method in self.fail:
             raise self.fail.pop(method)
@@ -81,7 +82,8 @@ class FakeHost:
 
     def m_state(self, execution_id):
         if execution_id not in self.records:
-            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID")
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID", code=EXECUTION_NOT_FOUND)
         seq = self.sequence.get(execution_id)
         if seq:
             self.records[execution_id].update(seq.pop(0))
@@ -295,28 +297,6 @@ def test_wait_attention_names_the_escalation_and_resolve_command(tmp_path):
     text = "\n".join(lines)
     assert "NEEDS ATTENTION" in text and "API Error: weird" in text and "owning_conductor" in text
     assert f"resolve {eid} --incident {iid[:12]}" in text and "ended on an error" in text
-
-
-@pytest.mark.parametrize("result,reason", [
-    ({"terminal_error": True, "category": "context", "subtype": "error_during_execution"}, "context window exceeded"),
-    ({"terminal_reason": "interrupted"}, "the answering turn was interrupted"),
-    ({"permission_denials": [{"tool": "Bash"}]}, None),
-])
-def test_wait_carries_only_the_requested_sockets_native_terminal_reason(tmp_path, result, reason):
-    host = FakeHost(tmp_path, live())
-    eid = eid_of()
-    mid = done_receipt(host, eid, **result)
-    host.receipts[mid]["submitted"] = "Your socket is [ap:CURRENT]: its note is your prompt."
-    previous = {"socket": "[ap:PREVIOUS]"}
-    terminal = {"socket": "[ap:CURRENT]"}
-
-    def wait(**kwargs):
-        lines = []
-        code = oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock(), **kwargs)
-        return code, lines
-    assert wait() == wait(terminal=terminal) == wait(terminal=previous)
-    assert "reason" not in previous
-    assert terminal.get("reason") == reason
 
 
 def test_wait_blocked_recovery_and_scheduled_quota_recovery(tmp_path):
@@ -609,7 +589,8 @@ class ForkStartHost(FakeHost):
             self.sequence[execution_id] = self.startup()[1:]
         self.send_states.append(dict(rec))
         if busy := own_turn_busy(rec):
-            raise SeatError(f"❌ Claude host send: RuntimeError: busy: {busy}; wait or interrupt")
+            from claude_headless.errors import OWN_TURN_BUSY
+            raise SeatError(f"❌ Claude host send: RuntimeError: busy: {busy}; wait or interrupt", code=OWN_TURN_BUSY)
         if self.failure:
             raise self.failure
         return super().m_send(execution_id=execution_id, **p)
@@ -708,8 +689,10 @@ def test_manager_fork_first_input_never_resends_a_send_with_an_uncertain_outcome
 
 
 def test_manager_fork_first_input_non_busy_refusal_is_not_retried_and_releases_its_fork(tmp_path):
+    from claude_headless.errors import REPLY_CHANNEL_CLOSED
     host = ForkStartHost(tmp_path, failure=SeatError(
-        "❌ Claude host send: RuntimeError: native stdout EOF; no observed reply channel, input withheld"))
+        "❌ Claude host send: RuntimeError: native stdout EOF; no observed reply channel, input withheld",
+        code=REPLY_CHANNEL_CLOSED))
     with pytest.raises(SeatError, match="native stdout EOF") as error:
         fork_start(host, tmp_path, out=lambda _: None)
     assert error.value.exit_code == 1

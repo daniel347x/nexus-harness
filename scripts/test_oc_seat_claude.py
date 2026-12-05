@@ -495,10 +495,16 @@ def test_oc_quick_admits_a_claude_conductor_and_reports_quota_codes(host, monkey
 
 
 def test_oc_quick_reads_either_conductor_id():
-    assert oc_quick.printed_sid("  sid: ses_abc123\n") == "ses_abc123"
+    import oc_receipt
+    r_oc = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session="ses_abc123", allocation="created", ignited=True, bound=True))
+    assert oc_quick.launch_result(f"  sid: ses_abc123\n{r_oc}\n")[0] == "ses_abc123"
     eid = eid_of(4)
-    assert oc_quick.printed_sid(f"bound\n  sid: {eid}\n") == eid
-    assert oc_quick.printed_sid("no id here") is None
+    r_cc = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session=eid, allocation="created", ignited=True, bound=True))
+    assert oc_quick.launch_result(f"bound\n  sid: {eid}\n{r_cc}\n")[0] == eid
+    assert oc_quick.launch_result("  sid: ses_abc123\n")[0] is None
+    assert oc_quick.launch_result("no id here")[0] is None
 
 
 # ------------------------------------------------------------------------------------ the OpenCode installer (D6)

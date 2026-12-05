@@ -5139,14 +5139,11 @@ def _native_id(output, compiled):
     if compiled["owner"] == "relay":
         return compiled["parsed"].get("series")
     if compiled["verb"] == "resume":
-        match = re.search(r"FOLLOW-UP sent to (ses_[A-Za-z0-9]+|cc-[A-Za-z0-9-]+)", output)
-        return match[1] if match else compiled["parsed"].get("sid")
-    for line in output.splitlines():
-        if line.startswith(("🚀 ", "⚡ ")):
-            match = re.search(r"\b(ses_[A-Za-z0-9]+|cc-[A-Za-z0-9-]+)\b", line)
-            if match:
-                return match[1]
-    return None
+        return compiled["parsed"].get("sid")
+    from oc_receipt import read_receipt
+    receipt = read_receipt(output)
+    session = receipt.get("session") if isinstance(receipt, dict) else None
+    return session if isinstance(session, str) and session else None
 
 
 def _send_evidence(target, socket, *, before=None, before_read=True):
@@ -5556,9 +5553,14 @@ class BookkeepingRuntime:
         journal.save()
         labels = getattr(self, "commitment_labels", None) or {}
         env = {**os.environ, "OC_SB_COMMITMENT": labels[key]} if key in labels else None
+        start_argv = list(compiled["argv"])
+        if (compiled["owner"] == "seat"
+                and compiled["verb"] in ("quick", "dispatch", "fork", "resume")
+                and "--json" not in start_argv):
+            start_argv.append("--json")
         with log.open("ab", buffering=0) as output:
             child = await asyncio.create_subprocess_exec("bash", self.launcher, compiled["owner"], compiled["verb"],
-                                                         *compiled["argv"], stdout=output, stderr=output, env=env)
+                                                         *start_argv, stdout=output, stderr=output, env=env)
             receipt["pid"] = child.pid
             journal.save()
             code = await child.wait()
@@ -5699,11 +5701,14 @@ class BookkeepingRuntime:
         return {"notes": results, "state_handle": context["state"]["handle"], "errors": errors}
 
     async def plan_self_resume(self, program):
-        code, output = await self._command(["launch", program, "--self-resume", "--dry-run"])
+        from oc_receipt import read_receipt
+        code, output = await self._command(["launch", program, "--self-resume", "--dry-run", "--json"])
         result = {"raw_exit": code, "output": output}
-        predecessor = re.search(r"SELF-RESUME: predecessor row -(\d+) \(([^)]+)\) is the caller", output)
-        if predecessor:
-            result["predecessor"] = {"number": int(predecessor[1]), "session_id": predecessor[2]}
+        receipt = read_receipt(output)
+        predecessor = receipt.get("predecessor") if isinstance(receipt, dict) else None
+        if (isinstance(predecessor, dict) and type(predecessor.get("row")) is int
+                and isinstance(predecessor.get("session"), str) and predecessor["session"]):
+            result["predecessor"] = {"number": predecessor["row"], "session_id": predecessor["session"]}
         return result
 
     async def close_handoff_row(self, program, number, report, *, journal):
@@ -5742,7 +5747,7 @@ class BookkeepingRuntime:
                  code="launch_preflight", step="seat the successor")
         receipt = journal.data["successor"]
         output_path = journal.directory / "self-resume.log"
-        words = ["launch", journal.program, "--self-resume", "--handoff-facts-file", str(path)]
+        words = ["launch", journal.program, "--self-resume", "--handoff-facts-file", str(path), "--json"]
         receipt.update(argv=words, output_path=str(output_path), facts_file=str(path), started_at=_clock(self))
         journal.save()
         with output_path.open("ab", buffering=0) as output:
@@ -5790,6 +5795,7 @@ class BookkeepingRuntime:
         """Read evidence only: an unresolved native create or send never becomes a new launch."""
         from oc_binding import row_session_id
         from oc_common import ap_core
+        from oc_receipt import read_receipt
         from oc_registry import live_registry, read_registry, closed
         number = receipt["number"]
         text = receipt.get("output", "")
@@ -5807,12 +5813,21 @@ class BookkeepingRuntime:
             _, live = live_registry(note)
             row = next((r for r in rows if int(r.get("number") or 0) == number), None)
             target = row_session_id(row) if row else None
-            ids = list(dict.fromkeys(re.findall(
-                r"(?:CREATED |ADOPTED |^\s*sid:\s*)(cc-[0-9a-f-]+|ses_[A-Za-z0-9]+)", text, re.M)))
+            owner_receipt = read_receipt(text)
+            owner_session = (
+                owner_receipt.get("session")
+                if isinstance(owner_receipt, dict)
+                and isinstance(owner_receipt.get("session"), str)
+                and owner_receipt["session"]
+                and (owner_receipt.get("allocation") in ("created", "adopted")
+                     or owner_receipt.get("bound") is True)
+                else None
+            )
+            ids = [owner_session] if owner_session else []
             if target and ids and target not in ids:
                 return {**result, "error": "The stored native ids and registry binding disagree; preserve both and reconcile.",
                         "candidates": ids, "binding": row}
-            target = target or receipt.get("target") or (ids[0] if len(ids) == 1 else None)
+            target = target or receipt.get("target") or owner_session
             if not target:
                 # Creation stamps these identities; a title alone is not evidence.
                 predecessor = row_session_id(journal.plan["session"])
@@ -5855,15 +5870,20 @@ class BookkeepingRuntime:
                 return {**result, "error": "No successor identity is established; the stored launch may still be running."}
             result["target"] = target
             bound = bool(row and row_session_id(row) == target)
-            owner_bound = re.search(rf"^✅ bound: row -{number:03d}\.[^\n]* = {re.escape(target)}(?:\s|$)", text, re.M)
-            owner_sent = ("LAUNCHED ·" in text or "IGNITION prompt → 200" in text or
-                          re.search(r"\bignition (?:acknowledged|accepted|delivered):", text) or
-                          f"ADOPTED {target}:" in text)
+            owner_bound = bool(
+                isinstance(owner_receipt, dict)
+                and owner_receipt.get("row") == number
+                and owner_receipt.get("session") == target
+                and owner_receipt.get("bound") is True
+            )
+            owner_sent = bool(owner_bound and owner_receipt.get("ignited") is True)
             # A conclusive receipt from the existing owner already establishes its
             # checks. Do not add a new host-availability gate to a successful launch.
             proof = ({"identity_verified": True, "first_send": {
                 "basis": "The existing launch owner's verified binding and accepted ignition receipt.",
-                "bound_line": owner_bound[0]}, "owner_receipt": True}
+                "receipt": {"row": owner_receipt["row"], "session": owner_receipt["session"],
+                            "bound": True, "ignited": True, "allocation": owner_receipt.get("allocation")}},
+                "owner_receipt": True}
                      if bound and owner_bound and owner_sent else
                      await self._handoff_native_evidence(target, number=number, program=journal.program))
             result["native_evidence"] = proof

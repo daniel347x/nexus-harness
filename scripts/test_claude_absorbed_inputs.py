@@ -276,6 +276,7 @@ def test_u11_background_supervision_and_recovery_classification_are_unchanged(pr
     session.update(native_retry_active=True, interrupt_authorized={'authority': 'fixture'},
                    pending_recovery='existing-recovery')
     frame(session, result(mid, user_message_uuids=[mid, action_mid], is_error=error,
+                          api_error_status=529 if error else None,
                           result='API Error: 529 INERT' if error else 'done'))
     assert host.store.get('receipts', session.sid, mid)['completed']
     assert not host.store.get('receipts', session.sid, action_mid)['completed']

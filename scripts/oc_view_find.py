@@ -22,16 +22,16 @@ activity first:
     first lines, dated by History's record of the fork. Kept apart from program_index, whose other callers (the
     NOW list's trimmed rows, usage names) never see a result page.
 
-The search (start_find) writes the index and the fixed prompt (find_prompt), captures one socket
-(`🔎 Boom find · …`, untagged) in the caller's Manager-Session Dock and starts one programless quick seat, the
-finder: default quick-ds41go-flash (DeepSeek on OpenCode Go), --find-agent AGENT or OC_VIEW_FIND_AGENT; a start
-refusal falls back once to quick-ds41-flash (the same model on OpenRouter); under the no-Chinese rule the finder is
-quick-haiku55-high, falling back to quick-sol61-medium. The finder answers from the index when it can and digs
+The search writes the index once and claims a programless finder through the shared boom lifecycle. The helpers
+ladder chooses DeepSeek subscription pools by room, its company-facing order under the no-Chinese rule; an explicit
+--find-agent or OC_VIEW_FIND_AGENT is rung 0. A typed turn end and the parsed answer file decide the result, never
+error words. One clean missing deliverable gets a nudge; failure moves once to a child socket and its own answer
+path. A restarted collector adopts the claimed seat. The finder answers from the index when it can and digs
 (sift, search, cards; archives included) only when it cannot, writing `match [ap:CORE] · why` lines to its answer
 file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, one
 --wait-on line and exit 0 for a proven Manager, 2 for other callers; a Manager re-arms in the background), renders each match
 from the index, and keeps the answer: the same question within the hour shows it again, --refresh searches anew.
-Receipts live in STATE, run files (the index, the answer, the finder's log) in SCRATCH; both are swept after a week.
+Receipts live in STATE and files in SCRATCH. Finished runs are swept after a week; unended claims stay joinable.
 """
 from __future__ import annotations
 
@@ -53,9 +53,6 @@ STATE = Path.home() / ".local/state/opencode-companion/view-find"
 SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-find")
 DEFAULT_FIND_AGENT = "quick-ds41go-flash"
 FIND_AGENT_ENV = "OC_VIEW_FIND_AGENT"
-NO_CHINESE_FIND_AGENT = "quick-haiku55-high"
-# One start fallback when the start itself is refused (CAST [ap:DDXU5A]'s outage order), never a second.
-START_FALLBACK = {"quick-ds41go-flash": "quick-ds41-flash", "quick-haiku55-high": "quick-sol61-medium"}
 MANAGER_SESSIONS = "adee3c89"     # every program root lives under this Dock (the program-sifting lens's root)
 CARD_LENS = '{"tags": ["prog-card"], "root": "adee3c89"}'
 ROOT_LENS = '{"tags": ["prog-root"], "root": "adee3c89"}'
@@ -75,11 +72,11 @@ CROP = {"title": 160, "purpose": 240, "result": 160, "owed": 100, "reason": 300,
 EASTERN = ZoneInfo("America/New_York")
 TERMINAL = ("ready", "failed")
 GLYPH = {"running": "▶", "needs_you": "✋", "paused": "⏸", "finished": "✓"}   # ⏸ is paused only (U03 §5.5)
-_AP = re.compile(r"\[ap:([A-Za-z0-9]{6})\]")
+_AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 _CONDUCTOR_PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*[·:\-–—]\s*")
 _HEADING = re.compile(r"^(#+) \[[0-9a-f]+\] (.*)$")
 _METRICS = re.compile(r"\s+▸\S* · desc:.*$")
-_MATCH = re.compile(r"^\W*match\s+\[ap:([A-Za-z0-9]{6})\]\s*[·:\-–—]?\s*(.*)$", re.I)
+_MATCH = re.compile(r"^\W*match\s+\[ap:([A-Za-z0-9]+)\]\s*[·:\-–—]?\s*(.*)$", re.I)
 _NONE = re.compile(r"^\W*none\b\s*[·:\-–—]?\s*(.*)$", re.I)
 _TAGS = re.compile(r"(?:\s+#[\w-]+)+\s*$")
 _RESULT_TITLE = re.compile(r"^(?:\[ap:([A-Za-z0-9]{6})\]\s*)?((?:📦\s*)*)(🍴 Result|🚜 Forklift) · (.+)$")
@@ -618,61 +615,14 @@ def find_prompt(question, *, index_path, answer_path, programs, recent, no_chine
     ]) + "\n"
 
 
-def find_agent_choice(value=None, *, no_chinese=False) -> str:
-    """The finder: an explicit registered quick agent, else OC_VIEW_FIND_AGENT, else quick-ds41go-flash. An unknown
-    name warns and uses the next default, never refuses; under the no-Chinese rule a Chinese-provider choice warns
-    and becomes a non-Chinese one (the env agent when allowed, else quick-haiku55-high)."""
-    import oc_view_research as research
-    explicit, env = (value or "").strip(), (os.environ.get(FIND_AGENT_ENV) or "").strip()
-    default = NO_CHINESE_FIND_AGENT if no_chinese else DEFAULT_FIND_AGENT
-    if explicit and research._registered_quick(explicit):
-        agent = explicit
-    elif explicit:
-        agent = env if research._registered_quick(env) else default
-        print(f"⚠️  find agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
-    elif env and research._registered_quick(env):
-        agent = env
-    else:
-        if env:
-            print(f"⚠️  find agent {env!r} is not a registered quick agent; using {default}", file=sys.stderr)
-        agent = default
-    if no_chinese and not research.non_chinese_agent(agent):
-        safe = env if research.non_chinese_agent(env) else NO_CHINESE_FIND_AGENT
-        print(f"⚠️  find agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
-        agent = safe
-    return agent
-
-
 def launch_finder(agent, *, socket, title, log_path, allocated=None, no_chinese=False):
-    """Start the finder seat (launch stamp oc_view.find · MGR_TOOL.finder). A start refused before any session exists
-    (quota 429/402, a 5xx, OpenCode unreachable) falls back once along START_FALLBACK; no launch whose model is not
-    allow-listed starts under the no-Chinese rule. Returns (session id, launch facts)."""
+    """One finder start; the shared lifecycle owns all waiting, nudging and fallback decisions."""
     import oc_view_research as research
-    seen = {}
-
-    def start(launch):
-        if no_chinese and not research.non_chinese_model(launch["model"]):
-            raise SystemExit(f"{launch['agent']} ({launch['model']}) is not allowed under the no-Chinese rule; not started")
-        def note(sid):
-            seen["sid"] = sid
-            if allocated:
-                allocated(sid)
-        return research._start_one(launch, socket=socket, title=title, log_path=log_path, allocated=note,
-                                   launcher="oc_view.find", default_row="MGR_TOOL.finder")
-
     launch = research.research_launch(agent)
-    try:
-        sid = start(launch)
-    except (SystemExit, Exception) as error:
-        fallback = START_FALLBACK.get(agent)
-        if seen.get("sid") or not fallback or not research._start_refusal(error) or not research._registered_quick(fallback):
-            raise
-        print(f"⚠️  {agent} refused at start ({crop(error, 160)}); falling back once to {fallback}", file=sys.stderr)
-        launch = research.research_launch(fallback)
-        sid = start(launch)
-        launch["fallback"] = True
-    launch.update(requested=agent, noChinese=bool(no_chinese))
-    launch.setdefault("fallback", False)
+    if no_chinese and not research.non_chinese_model(launch["model"]):
+        raise research.ResearchError(f"{agent} is not allowed under the no-Chinese rule; not started.")
+    sid = research._start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated,
+                              launcher="oc_view.find", default_row="MGR_TOOL.finder")
     return sid, launch
 
 
@@ -729,15 +679,15 @@ def find_key(question, *, since=None, agent=None, no_chinese=False) -> str:
 
 def reusable(key, *, now=None) -> dict | None:
     """The newest same-key run still searching, or answered within the hour (a failure is never reused). Called
-    under the key's lock, which every start holds: a run without its finder's session there is a start that died."""
+    under the key's lock. A claim is live even before its session id is known; age never proves its turn ended."""
     now = time.time() if now is None else now
     best = None
     for path in (STATE / "runs").glob("find-*.json"):
         run = _load(path)
         if not run or run.get("key") != key:
             continue
-        searching = (run.get("state") not in TERMINAL and run.get("sessionId")
-                     and now - (run.get("startedAt") or 0) < 3 * 3600)
+        searching = (run.get("state") not in TERMINAL and
+                     (run.get("sessionId") or (run.get("seats") or {}).get("finder")))
         fresh = run.get("state") == "ready" and now - (run.get("finishedAt") or 0) < REUSE_SECONDS
         if (searching or fresh) and (best is None or (run.get("startedAt") or 0) > (best.get("startedAt") or 0)):
             best = run
@@ -760,7 +710,7 @@ def sweep(*, now=None, force=False) -> int:
     for path in (STATE / "runs").glob("find-*.json"):
         run = _load(path) or {}
         clock = run.get("finishedAt") or run.get("startedAt") or path.stat().st_mtime
-        if now - clock < KEEP_SECONDS or (run.get("state") not in TERMINAL and now - clock < 2 * KEEP_SECONDS):
+        if now - clock < KEEP_SECONDS or run.get("state") not in TERMINAL:
             continue
         with contextlib.suppress(OSError):
             path.unlink()
@@ -813,10 +763,10 @@ async def build_index(wf, *, since=None, refresh=False, now=None) -> tuple[list[
 #   id=oc-view-find@start_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One search: builds and writes the index (program_index's programs and result_index's fork result pages, merged) and the fixed prompt (find_prompt), captures the untagged 🔎 Boom find socket in the caller's Manager-Session Dock (result_parent) and starts the programless finder seat (launch_finder: quick-ds41go-flash by default, one start fallback, the no-Chinese rule), recording each step on the receipt; seat chatter goes to the run's log.,
+#   comment=Build and save the program and fork-result index once then claim a finder through the shared boom lifecycle. Its helpers ladder uses posture and the company-facing order; each fallback has its own child socket and answer path. Record native identity before delivery and retain the existing keyed search receipt.,
 # ]
 async def start_find(run, *, refresh=False) -> dict:
-    """Index, socket and seat for a new receipt; any failure is recorded on the receipt, never raised."""
+    """Build the index once, then claim and start through the shared lifecycle; retain any failure on the receipt."""
     from oc_seal import SealClient
     from oc_view_run import result_parent
     scratch = Path(run["scratch"])
@@ -833,23 +783,10 @@ async def start_find(run, *, refresh=False) -> dict:
             save_run(run, state="starting", indexPath=str(index_path), answerPath=str(answer_path), logPath=str(log_path),
                      index={"programs": len(entries) - results, "results": results, "recent": recent, "notes": notes,
                             "sources": sources, "from": min(dated) if dated else None, "to": max(dated) if dated else None})
-            prompt = find_prompt(run["question"], index_path=index_path, answer_path=answer_path,
-                                 programs=len(entries) - results, recent=recent, no_chinese=run.get("noChinese"),
-                                 results=results)
             parent = await result_parent(wf, run)
-            reply = await wf.call("anchor", "point.capture", {"parent_handle": parent,
-                                  "name": "🔎 Boom find · " + crop(run["question"], 80), "content": prompt, "ap_id": "auto"})
-            captured = json.loads(reply) if isinstance(reply, str) else reply
-            socket = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
-            if captured.get("success") is False or not _AP.fullmatch(str(socket or "")):
-                raise RuntimeError(f"the finder's socket capture returned no AP-ID: {crop(json.dumps(captured), 200)}")
-            save_run(run, socket=socket)
-        sid, launch = await asyncio.to_thread(
-            launch_finder, run["agent"], socket=socket, title="Boom find · " + crop(run["question"], 60),
-            log_path=str(log_path), allocated=lambda sid: save_run(run, sessionId=sid),
-            no_chinese=run.get("noChinese"))
-        import oc_view_research as research
-        return save_run(run, state="searching", sessionId=sid, investigator=research.investigator_of(launch))
+            save_run(run, finderParent=parent)
+            await _finder_lifecycle(run, wf=wf, start_only=True)
+        return save_run(run, state="searching")
     except (SystemExit, Exception) as error:  # noqa: BLE001
         return save_run(run, state="failed", finishedAt=time.time(), error=crop(error, 400))
 
@@ -870,44 +807,55 @@ def parse_answer(text) -> tuple[list[tuple[str, str]], str | None]:
     return matches, none
 
 
-def wait_seat(run, seconds) -> int:
-    """0 the finder's turn ended · 2 still searching after `seconds` · anything else a failure exit (a wait that
-    raises is exit 1, its words in the log)."""
-    import oc_seat as seat
+async def _finder_lifecycle(run, *, wf, seconds=WAIT_DEFAULT, start_only=False):
+    """One finder lifecycle observation; a pending result is re-armed through the existing --wait-on receipt."""
     import oc_view_research as research
-    if seconds <= 0:
-        return 2
-    try:
-        return research._quiet_call(run["logPath"], seat.wait_any, run["sessionId"], int(seconds))
-    except (SystemExit, Exception) as error:  # noqa: BLE001
-        with contextlib.suppress(OSError), open(run["logPath"], "a", encoding="utf-8") as log:
-            log.write(f"\n❌ wait: {error}\n")
-        return 1
+    if not (run.get("seats") or {}).get("finder") and all(run.get(k) for k in ("sessionId", "socket", "answerPath")):
+        agent = (run.get("investigator") or {}).get("agent") or run.get("agent") or DEFAULT_FIND_AGENT
+        run.setdefault("seats", {})["finder"] = [{
+            "rung": 0, **research.research_launch(agent), "session": run["sessionId"], "socket": run["socket"],
+            "deliverable": run["answerPath"], "startedAt": run.get("startedAt") or time.time(),
+            "end": None, "nudged": False, "reasons": []}]
+        run.setdefault("seatChoices", {})["finder"] = [agent]
 
+    async def progress(**changes):
+        rows = (changes.get("seats") or run.get("seats") or {}).get("finder") or []
+        if rows:
+            row = rows[-1]
+            changes.update(sessionId=row["session"], socket=row["socket"], answerPath=row["deliverable"],
+                           investigator={**research.investigator_of({
+                               **row, "requested": rows[0]["agent"], "fallback": row["rung"] > 0,
+                               "noChinese": run.get("noChinese")}), "end": row["end"], "reasons": row["reasons"]})
+        save_run(run, **changes)
 
-def log_problem(path) -> str | None:
-    """The finder log's last ❌ line (an API error the seat's turn ended on, say), for the failure message."""
-    try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
-    except (OSError, TypeError):
-        return None
-    return next((crop(line, 240) for line in reversed(lines) if line.lstrip().startswith("❌")), None)
+    async def prepare(row, parent):
+        suffix = f"-{row['rung'] + 1}" if row["rung"] else ""
+        row["deliverable"] = str(Path(run["scratch"]) / f"answer{suffix}.txt")
+        prompt = find_prompt(run["question"], index_path=run["indexPath"], answer_path=row["deliverable"],
+                             programs=run["index"]["programs"], recent=run["index"]["recent"],
+                             results=run["index"].get("results", 0), no_chinese=run.get("noChinese"))
+        row["socket"] = await research._capture_socket(wf, parent or run["finderParent"],
+                                                       "🔎 Boom find · " + crop(run["question"], 80), prompt)
 
+    def start(row, allocated):
+        return launch_finder(row["agent"], socket=row["socket"], title="Boom find · " + crop(run["question"], 60),
+                             log_path=run["logPath"], allocated=allocated, no_chinese=run.get("noChinese"))[0]
 
-def collect(run) -> dict:
-    """The finder's answer file → the receipt's matches, each carrying its index entry; a missing answer fails."""
-    answer = Path(run["answerPath"])
-    text = answer.read_text(encoding="utf-8", errors="replace") if answer.is_file() else ""
-    matches, none = parse_answer(text)
-    if not matches and none is None:
-        why = ("an answer it did not phrase as match or none lines" if text.strip() else
-               "an empty answer file" if answer.is_file() else "no answer file")
-        problem = log_problem(run.get("logPath"))
-        return save_run(run, state="failed", finishedAt=time.time(),
-                        error=f"The finder ended with {why}" + (f" ({problem})" if problem else "")
-                        + f"; its socket {run.get('socket')} and log {run.get('logPath')} say what happened.")
+    async def check(row):
+        matches, none = parse_answer(Path(row["deliverable"]).read_text(encoding="utf-8"))
+        if not matches and none is None:
+            raise research.ResearchError("The answer file contains no match or none lines.")
+        return matches, none
+
+    result = await research.seat_lifecycle(run, "finder", prepare=prepare, start=start, check=check,
+                                          wf=wf, log=run["logPath"], progress=progress,
+                                          seconds=int(seconds), rearm=False, start_only=start_only)
+    if result is None or start_only:
+        return result
+    row, (matches, none) = result
     entries = {e["core"]: e for e in (_load(Path(run["scratch"]) / "program-index.json") or {}).get("entries", [])}
     return save_run(run, state="ready", finishedAt=time.time(), none=None if matches else none,
+                    incomplete=row["end"]["phase"] != "done",
                     matches=[{"core": core, "reason": reason, "entry": entries.get(core)} for core, reason in matches])
 
 
@@ -958,7 +906,7 @@ def render_find(run, *, reused=False, now=None) -> list[str]:
     who = run.get("investigator") or {}
     finder = f"{who.get('model') or who.get('agent')}" + (f" ({who['agent']})" if who.get("agent") and who.get("model") else "")
     if who.get("fallback") and who.get("requested"):
-        finder += f", after {who['requested']} refused to start"
+        finder += f", after {who['requested']} ended without a usable answer"
     took = f"{int((run.get('finishedAt') or now) - (run.get('startedAt') or now))} s"
     count = (f"{len(matches)} possible matches" if len(matches) > 1 else "1 match" if matches else "no program clearly matches")
     scope = (f"{index.get('programs', '?')} programs" + (f" and {index['results']} fork results" if index.get("results") else "")
@@ -966,6 +914,9 @@ def render_find(run, *, reused=False, now=None) -> list[str]:
     lines = [f"FIND · “{crop(run['question'], 120)}” · {count} · {scope}" + (f" · --since {run['since']}" if run.get("since") else "")
              + f" · {finder} · {took}" + (f" · answered {datetime.fromtimestamp(run['finishedAt'], EASTERN).strftime('%H:%M')}, reused (--refresh searches again)" if reused else "")]
     lines += [f"note: {n}" for n in index.get("notes") or []]
+    if run.get("incomplete"):
+        lines.append(f"Finder incomplete · {(who.get('end') or {}).get('category') or (who.get('end') or {}).get('phase')}"
+                     + (" · " + "; ".join(who["reasons"]) if who.get("reasons") else ""))
     for number, match in enumerate(matches, 1):
         lines += match_lines(number, match, now=now)
     if not matches:
@@ -985,24 +936,29 @@ def wait_on_line(run, seconds, manager: dict | None = None) -> str:
 def finish(run, wait, *, reused=False) -> int:
     """Wait and collect: raw 0 answered / 2 searching / 1 failed; a proven Manager's pending notification is clean.
     Its foreground wait still stops at MANAGER_FOREGROUND_S and prints the exact background re-arm."""
-    if run.get("state") not in TERMINAL and not run.get("sessionId"):
-        run = save_run(run, state="failed", finishedAt=time.time(), error="The search stopped before its finder started.")
     if run.get("state") not in TERMINAL:
         from oc_view_now import MANAGER_FOREGROUND_S, manager_call
         manager = manager_call(wait)
         if manager and manager["foreground"]:
             wait = MANAGER_FOREGROUND_S
-        code = wait_seat(run, wait)
-        if code == 2:
+        async def observe():
+            from oc_seal import SealClient
+            async with SealClient() as wf:
+                return await _finder_lifecycle(run, wf=wf, seconds=wait)
+        try:
+            with _locked("key-" + run["key"]):
+                run = load_run(run["runId"]) or run
+                result = run if run.get("state") in TERMINAL else asyncio.run(observe())
+        except (SystemExit, Exception) as error:
+            result = save_run(run, state="failed", finishedAt=time.time(), error=str(error) or type(error).__name__)
+        if result is None:
             print(wait_on_line(run, wait, manager))
             from oc_doorbell import normal_code
             return normal_code(2, manager is not None)
-        run = collect(run) if code == 0 else save_run(
-            run, state="failed", finishedAt=time.time(),
-            error=f"The finder could not be collected (seat wait exit {code}); its socket {run.get('socket')} and log {run.get('logPath')}.")
+        run = result
     if run.get("state") == "failed":
         print(f"FIND · “{crop(run['question'], 120)}” · failed: {run.get('error')}")
-        print("   Search again with --refresh (and --find-agent quick-ds41-flash if OpenCode Go is at capacity).")
+        print("   Search again with --refresh, or choose an explicit --find-agent.")
         return 1
     print("\n".join(render_find(run, reused=reused)))
     return 0
@@ -1012,7 +968,7 @@ def finish(run, wait, *, reused=False) -> int:
 #   id=oc-view-find@run_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Find reuses joins or starts one keyed search and prints matches or its exact wait-on re-arm; a proven Manager's pending notification ends cleanly while other callers retain exit 2 and real search errors stay non-zero. Finder choice no-Chinese scope and foreground wait cap remain unchanged.,
+#   comment=Reuse join or start one keyed search, with a claimed finder lifecycle and the helpers ladder. Print usable matches including typed incomplete results, or the exact wait-on re-arm for running or unknown. Preserve Manager notification codes and the existing foreground wait cap.,
 # ]
 def run_find(args) -> int:
     """`oc.sh view --find QUESTION` (or `--wait-on find-…`): reuse, join or start one search, then wait and print."""
@@ -1028,7 +984,7 @@ def run_find(args) -> int:
             return 2
         return max(finish(run, wait) for run in runs)
     no_chinese = research.no_chinese_requested(args.no_chinese)
-    agent = find_agent_choice(args.find_agent, no_chinese=no_chinese)
+    agent = args.find_agent or (os.environ.get(FIND_AGENT_ENV) or "").strip() or None
     key = find_key(args.find, since=args.since, agent=agent, no_chinese=no_chinese)
     with _locked("key-" + key):
         run = None if args.refresh else reusable(key)

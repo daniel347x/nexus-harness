@@ -338,6 +338,9 @@ class FakeWorkflowy:
         if verb == "delete":
             return json.dumps({"success": True})
         if verb == "archives.list":
+            if (params or {}).get("detail") == "full":
+                return json.dumps({"success": True, "files": [
+                    {"file": "prog-ROOT-earlier-record-003.json", "state": "dormant"}]})
             return "📦 Archive folder\nprog-ROOT-earlier-record-003.json · dormant · dormant · name: x"
         raise AssertionError(verb)
 

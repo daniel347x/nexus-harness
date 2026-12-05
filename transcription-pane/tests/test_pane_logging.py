@@ -28,6 +28,7 @@ class PaneLoggingTests(unittest.TestCase):
 
     def test_departed_list_request_logs_one_line_and_no_store_failure(self):
         handler = object.__new__(server.Handler)
+        handler.headers = {}
         handler.command = 'GET'
         output = StringIO()
         with patch.object(handler, '_claude_origin'), \
@@ -41,3 +42,54 @@ class PaneLoggingTests(unittest.TestCase):
         self.assertEqual((record['rows'], record['outcome'], record['client_gone']), (0, 'client left', True))
         self.assertEqual((record['host_ms'], record['waited_ms']), (0, 0))
         self.assertGreaterEqual(record['app_ms'], 0)
+
+    def _stub_reader(self):
+        return type('R', (), {k: None for k in ('sessions', 'events', 'subagents', 'context', 'artifact', 'snapshot')})()
+
+    def test_delivered_list_answer_logs_client_gone_false_after_post_send_fin(self):
+        handler = object.__new__(server.Handler)
+        handler.headers = {'X-Pane-Tab': 'fin-check'}
+        handler.command = 'GET'
+        handler.server = type('S', (), {'claude_reader': self._stub_reader()})()
+        connected = {'ok': True}
+        sent = []
+        output = StringIO()
+
+        def fake_send(code, body, *args, **kwargs):
+            sent.append((code, body))
+            connected['ok'] = False  # fast loopback client sends HTTP/1.0 FIN immediately after receiving the reply
+
+        with patch.object(handler, '_claude_origin'), \
+                patch.object(handler, '_history_connected', side_effect=lambda: connected['ok']), \
+                patch.object(handler, '_claude_history_read', return_value={'sessions': [{'id': '1'}], 'delta': True}), \
+                patch.object(handler, '_send', side_effect=fake_send), \
+                patch.object(server.sys, 'stderr', output):
+            handler._claude_route('/api/claude/sessions', 'role=Manager&since=abc.1')
+        self.assertEqual(len(sent), 1)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0].removeprefix('claude list '))
+        self.assertEqual((record['rows'], record['outcome'], record['client_gone']), (1, 'answered', False))
+
+    def test_client_departed_before_send_skips_send_and_logs_client_gone_true(self):
+        handler = object.__new__(server.Handler)
+        handler.headers = {'X-Pane-Tab': 'pre-send-gone'}
+        handler.command = 'GET'
+        handler.server = type('S', (), {'claude_reader': self._stub_reader()})()
+        connected = {'ok': True}
+        output = StringIO()
+
+        def fake_read(*args, **kwargs):
+            connected['ok'] = False  # client left after read, before response send
+            return {'sessions': [{'id': '1'}], 'delta': True}
+
+        with patch.object(handler, '_claude_origin'), \
+                patch.object(handler, '_history_connected', side_effect=lambda: connected['ok']), \
+                patch.object(handler, '_claude_history_read', side_effect=fake_read), \
+                patch.object(handler, '_send', side_effect=AssertionError('must not send to departed client')), \
+                patch.object(server.sys, 'stderr', output):
+            handler._claude_route('/api/claude/sessions', 'role=Manager&since=abc.1')
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0].removeprefix('claude list '))
+        self.assertEqual((record['outcome'], record['client_gone']), ('client left', True))

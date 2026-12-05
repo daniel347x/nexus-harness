@@ -44,9 +44,10 @@ def popup(title: str, text: str) -> None:
 #   id=oc-restart@worker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Detached restart caller: default retains the fleet-idle wait, then runs the guarded restart; warm polls check_running_managers until no OpenCode Manager turn runs (the caller's included; an unreadable service keeps polling), within --timeout, then runs the SIGTERM-only restart once. Both restarts hand running shells to the new server where OpenCode offers the PTY handoff; the popup reports the outcome and the path line (handoff or not, and why), and says plainly when another restart held the lock.,
+#   comment=Detached restart caller: default retains the fleet-idle wait, then runs restart_oc_server.sh --json; warm polls check_running_managers until no OpenCode Manager turn runs (the caller's included; an unreadable service keeps polling), within --timeout, then runs the SIGTERM-only restart once with --json. Decides clean, degraded (no Workflowy), lock-held (not_run) and failed popups from the Contract C receipt outcome rather than matching restart prose; preserves the path line in the popup tail.,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
+    from oc_receipt import split_receipt
     t0 = time.time()
     time.sleep(3)
     if warm:
@@ -77,21 +78,23 @@ def worker(timeout: int, warm: bool = False) -> None:
         time.sleep(2)
     if not warm:
         time.sleep(2)
-    r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh"), *(['--warm'] if warm else [])],
+    r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh"), *(['--warm'] if warm else []), "--json"],
                        capture_output=True, text=True)
-    out = (r.stdout + r.stderr).strip()
+    stdout_text, receipt = split_receipt(r.stdout)
+    out = (stdout_text + r.stderr).strip()
     print(out, flush=True)
     # Whether running shells were handed over: the path line sits above the READY tail, so it is shown first.
     path = [line for line in out.splitlines() if line.startswith(("Restart path:", "Warm path:"))]
     tail = "\n".join(path[-1:] + out.splitlines()[-8:])
-    if r.returncode != 0 and "another restart is running (lock held)" in out:
+    outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+    if outcome == "not_run":
         popup("OpenCode restart: NOT RUN, another restart holds the lock",
               f"Another OpenCode restart was already running, so this one did not run.\n\n{tail}")
-    elif r.returncode == 0 and "READY WITHOUT WORKFLOWY MCP" in out:
+    elif r.returncode == 0 and outcome == "degraded":
         popup("OpenCode restart: DONE, NO WORKFLOWY",
               f"OpenCode restarted and its agents can be reached, but Workflowy MCP is not connected (its daemon was "
               f"unreachable). Start the daemon, then restart again.\n\n{tail}")
-    elif r.returncode == 0:
+    elif r.returncode == 0 and outcome == "ok":
         popup("OpenCode restart: DONE", f"OpenCode restarted and is ready.\n\n{tail}")
     else:
         popup("OpenCode restart: FAILED", f"The restart script failed (exit {r.returncode}).\n\n{tail}")
