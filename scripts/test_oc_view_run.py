@@ -333,7 +333,10 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
     payload = scry(rows)
     assert len(json.dumps(payload).encode("utf-8")) > 1024 * 1024
     peer = Peer(sse=True)
-    peer.reader = lambda request: payload
+    # The root's live-only scry, then its metadata-only archive-inclusive peek (nothing archived under it).
+    peer.reader = lambda request: (payload if request["params"]["arguments"]["verb"] == "scry" else
+                                   {"success": True, "rows": [{"uuid": row["id"], "parent_id": row["parent_id"],
+                                                               "name": row["name"]} for row in rows[1:]]})
     monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
     original_post = oc_common.WorkflowyHTTP._post
     fresh_posts = []
@@ -367,10 +370,43 @@ def test_complete_large_sse_inventory_uses_existing_http_transport(cache, monkey
     assert gathered["coverage"]["status"] == "complete"
     assert body in gathered["text"]
     assert "The newest report ends here." in gathered["text"]
-    assert len(peer.requests) == 1  # No parse-loss recovery loop or per-report rereads.
+    assert len(peer.requests) == 2  # The scry and the peek: no parse-loss recovery loop or per-report rereads.
     assert fresh_posts[:3] == ["initialize", "notifications/initialized", "tools/call"]
-    assert peer.effects == [("node", "scry", {"root_handle": "[ap:PROG01]" if entry_point == "standalone" else HANDLE,
-                                            "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
+    handle = "[ap:PROG01]" if entry_point == "standalone" else HANDLE
+    assert peer.effects == [("node", "scry", {"root_handle": handle, "size_limit": 0, "allow_anchor_dock": True,
+                                              "include_archives": False}),
+                            ("anchor", "dock.peek", {"dock_handle": handle, "recursive": True, "descend_policy": "all",
+                                                     "include_completed": True, "include_archives": True,
+                                                     "detail": "full"})]
+    assert "Archived subtrees" not in gathered["text"]
+
+
+def test_a_lost_workflowy_reply_is_on_the_receipt_and_under_the_running_build(cache):
+    """Dan's headless rule: silence is logged, never acted on. Each lost reply the owner's client re-sends lands on the
+    receipt (readRetries, the newest READ_RETRIES_KEPT) and under a running build in oc.sh view; none, no key."""
+    run = requested(cache, json_mode=True)
+    wf = R._watch_replies(SimpleNamespace(), cache, run)
+    event = {"call": "node scry", "handle": HANDLE, "attempt": 1, "sentAt": 10_000.0, "lostAt": 13_600.0,
+             "error": "timed out"}
+    wf.on_lost_reply(event)
+    assert cache.load_run(run["runId"])["readRetries"] == [event]
+    for attempt in range(2, R.READ_RETRIES_KEPT + 3):
+        wf.on_lost_reply({**event, "attempt": attempt})
+    stored = cache.load_run(run["runId"])
+    assert [retry["attempt"] for retry in stored["readRetries"]] == list(range(3, R.READ_RETRIES_KEPT + 3))
+    gathering = {**stored, "state": "gathering"}
+    assert R.update_wire(gathering)["readRetries"][-1]["sentAt"] == 10_000_000
+    assert "readRetries" not in R.update_wire({**gathering, "readRetries": []})
+    from oc_view_now import clock as wall
+    lines = S.summary_lines({"status": "unavailable", "error": "No account is available yet.", "update": gathering})
+    head = next(index for index, line in enumerate(lines) if line.startswith("↻ Account update"))
+    assert lines[head + 1:head + 5] == [
+        f"   ⚠️ {R.READ_RETRIES_KEPT} Workflowy replies lost and re-sent (no answer within the client's socket timeout); "
+        "newest last:",
+        *(f"      node scry {HANDLE} · attempt {attempt} · sent {wall(10_000_000)} · lost {wall(13_600_000)}"
+          for attempt in range(R.READ_RETRIES_KEPT, R.READ_RETRIES_KEPT + 3))]
+    finished = S.summary_lines({"status": "unavailable", "error": "x", "update": {**stored, "state": "ready"}})
+    assert not any("Workflowy repl" in line for line in finished)
 
 
 def test_cache_display_precedes_quota_gather_and_writer(cache, monkeypatch):

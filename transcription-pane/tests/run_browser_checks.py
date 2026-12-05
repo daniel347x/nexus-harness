@@ -3,6 +3,9 @@
 HTTP supplies real same-origin postMessage semantics (unlike file://).
 No production pane, native host, credentials or browser profile is used.
 Native-dialog phone fixtures use real frames and retain their completion-marker requirement.
+Browser and Node are one pair: Windows chrome.exe and node.exe by default (the canonical /mnt/e run), or a Linux
+headless Chromium and Node named by absolute --chrome/--node paths or the OC_BROWSER_CHROME/OC_BROWSER_NODE settings,
+never found on PATH; each binary gets its paths in its own form. provenance.json in the receipt names the pair and trees.
 """
 import argparse
 import functools
@@ -281,24 +284,71 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
             pass
 
 
+WINDOWS_CHROME = '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe'
+WINDOWS_NODE = '/mnt/c/Program Files/nodejs/node.exe'
+
+
+def windows_path(path):
+    """A WSL path as the default Windows chrome.exe and node.exe read it."""
+    return str(path).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+
+
+def add_browser_options(parser):
+    """--chrome and --node: an explicit pair, defaulting to the settings, then to Windows chrome.exe and node.exe."""
+    parser.add_argument('--chrome', default=os.environ.get('OC_BROWSER_CHROME') or WINDOWS_CHROME,
+                        help='Browser by absolute path (setting OC_BROWSER_CHROME); default: Windows chrome.exe')
+    parser.add_argument('--node', default=os.environ.get('OC_BROWSER_NODE') or WINDOWS_NODE,
+                        help='Node for the CDP drivers by absolute path (setting OC_BROWSER_NODE); default: Windows node.exe')
+
+
+# @beacon[
+#   id=opc-pane-tests@browser_pair,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Checks the explicit browser/node pair (absolute paths only and never a PATH lookup; both Windows .exe or both Linux) and returns the path form both binaries read: Windows E:/ for the default pair and native Linux paths otherwise.,
+# ]
+def browser_pair(parser, args):
+    """Refuse a PATH name or a mixed pair; return the path form for the scripts, receipt, profile and browser path."""
+    named = (('--chrome/OC_BROWSER_CHROME', args.chrome), ('--node/OC_BROWSER_NODE', args.node))
+    for name, value in named:
+        if not os.path.isabs(value):
+            parser.error(f'{name} needs an absolute path, never a PATH lookup: {value}')
+    windows = args.chrome.lower().endswith('.exe')
+    if windows != args.node.lower().endswith('.exe'):
+        parser.error(f'--chrome and --node must be one pair, both Windows .exe or both Linux: {args.chrome} · {args.node}')
+    if not windows:
+        for name, value in named:
+            if not (os.path.isfile(value) and os.access(value, os.X_OK)):
+                parser.error(f'{name} is not an executable file: {value}')
+    return windows_path if windows else str
+
+
+def write_provenance(receipt, args, repo, runner):
+    """Name the browser, node and served asset trees beside browser.json, whose rows stay unchanged."""
+    (receipt / 'provenance.json').write_text(json.dumps(dict(
+        runner=runner, browser=args.chrome, node=args.node, assets=str(repo), nexus_md=str(nexus_md_root())), indent=2) + '\n')
+
+
 # @beacon[
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt-dir', type=Path, required=True)
-    parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
+    add_browser_options(parser)
     parser.add_argument('--real-time-markdown', action='store_true',
-                        help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
+                        help='Run Markdown via the selected Node/Chrome over CDP without virtual time for real timing receipts')
     parser.add_argument('--suite', action='append', choices=SUITES + EVIDENCE_SUITES + tuple(MEASUREMENT_SUITES),
                         help='Run only this suite (repeatable); default: regression suites, without opt-in measurements')
     args = parser.parse_args()
+    native = browser_pair(parser, args)
     suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
     receipt = receipt_dir(args.receipt_dir)
+    write_provenance(receipt, args, repo, Path(__file__).name)
     sweep_profiles()
     check_nexus_md()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(FixtureFiles, directory=str(repo)))
@@ -310,11 +360,10 @@ def main():
             fixture = FIXTURE_ALIASES.get(suite, MEASUREMENT_SUITES.get(suite, BASELINE_SUITES.get(suite, suite + '.html')))
             with chrome_profile('chrome-pane-check-') as profile:
                 if suite in DEVICE_SUITES:
-                    windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
-                    process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                        windows(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
+                    process = subprocess.run([args.node,
+                        native(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
-                        windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=150)
+                        native(receipt), native(profile), native(args.chrome), suite], capture_output=True, timeout=150)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
                     _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
@@ -327,14 +376,13 @@ def main():
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
                 if suite in CDP_DRIVERS or suite == 'message-markdown' and args.real_time_markdown or suite in CDP_SUITES:
-                    windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
                     driver = CDP_DRIVERS.get(suite) or ('run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs')
                     observer_ms = CDP_OBSERVER_MS.get(suite, 30000)
                     try:
-                        process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                            windows(repo / 'transcription-pane/tests' / driver),
+                        process = subprocess.run([args.node,
+                            native(repo / 'transcription-pane/tests' / driver),
                             f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
-                            windows(receipt), windows(profile), windows(args.chrome), suite,
+                            native(receipt), native(profile), native(args.chrome), suite,
                             str(observer_ms)], capture_output=True, timeout=observer_ms / 1000 + 15)
                     except subprocess.TimeoutExpired as error:
                         if suite not in MEASUREMENT_SUITES:
@@ -368,7 +416,7 @@ def main():
                     continue
                 process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
                     '--no-default-browser-check', f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
-                    '--user-data-dir=' + str(profile).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/'), '--dump-dom',
+                    '--user-data-dir=' + native(profile), '--dump-dom',
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}'],
                     capture_output=True, timeout=45)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
