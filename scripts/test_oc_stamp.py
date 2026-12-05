@@ -251,9 +251,10 @@ def test_audit_family_from_containers(containers, family):
     ("CONSOLIDATION AUDITOR", None, "AUDIT_CONSOL.single"),
     ("READINESS_READER", "AUDIT_IMPL", "AUDIT_SPEC.readiness"),
     ("PIECE_CHECKER", "AUDIT_SPEC", "AUDIT_IMPL.piece_check"),
-    ("GENERAL AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.single"),     # any other auditor: its family's .single
-    ("GENERAL AUDITOR", "AUDIT_REMED", "AUDIT_REMED"),
+    ("GENERAL AUDITOR", "AUDIT_IMPL", None),                     # unknown role words stay None (no substring guess)
+    ("GENERAL AUDITOR", "AUDIT_REMED", None),
     ("GENERAL AUDITOR", None, None),
+    ("AUDIT_IMPL.single", None, "AUDIT_IMPL.single"),            # direct codebook row code accepted directly
     ("IMPLEMENTER", "AUDIT_IMPL", "IMPL.primary"),               # a container never changes a non-auditor's row
 ])
 def test_role_row_for_auditors(role, family, row):

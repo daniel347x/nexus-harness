@@ -18,8 +18,14 @@ _OPEN = re.compile(r"\b(?:open|re-opened|reopened)\b", re.I)
 _ACTIONS = ("curated", "re-opened", "reopened", "re-visited", "discharged")
 _GROUP_FIELD = re.compile(r"^group\s*=(.*)$", re.I | re.S)
 _HOLD_WORD = re.compile(r"^[*_`]*hold\b[*_`]*\s*(?:[·,:;—–-]\s*)?", re.I)
+LEDGER_TAG_RE = re.compile(r"(?:^|\s)#prog-ledger(?:--[\w-]+)?(?=\s|$)")
 
 HELD, NEEDS_FATE, FATED, UNFATED = "held", "needs fate", "fated", "unfated"
+
+
+def has_ledger_tag(name: str | None) -> bool:
+    """True when a Workflowy node name carries the typed `#prog-ledger` tag (or one of its postfixes)."""
+    return bool(LEDGER_TAG_RE.search(name or ""))
 
 
 # ----------------------------------------------------------------------------- reading

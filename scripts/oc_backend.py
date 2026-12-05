@@ -117,13 +117,15 @@ _AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 class SeatError(Exception):
     """A loud refusal or failure with its exit code (see EXIT CODES). `lost` marks an IPC call whose outcome is unknown
     (the request may have reached the host): query the receipt, never repeat it. `code` / `error` preserve the host's
-    or local adapter's canonical Contract C error object."""
+    or local adapter's canonical Contract C error object; optional `backend` lets callers identify backend-pinned
+    refusals without matching error prose."""
 
     def __init__(self, message: str, exit_code: int = EXIT_ERROR, *, lost: bool = False,
-                 code: str | None = None, error: dict | None = None):
+                 code: str | None = None, error: dict | None = None, backend: str | None = None):
         super().__init__(message)
         self.exit_code = exit_code
         self.lost = lost
+        self.backend = backend
         from claude_headless.errors import OPERATION_FAILED, error_object
         if isinstance(error, dict):
             self.error = error_object(error.get("code") or code or OPERATION_FAILED,
@@ -139,6 +141,13 @@ class SeatError(Exception):
             self.code = None
             self.extra = {}
             self.error = None
+
+
+class ClaudeOnlyBackendError(SeatError):
+    """An agent pinned to `backend: claude-code` refused when the Claude backend switch sends anthropic/* to OpenCode."""
+
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR):
+        super().__init__(message, exit_code, code="claude_only_backend", backend="claude")
 
 
 class _ReaderGap(Exception):
@@ -312,7 +321,8 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
     else:
         fields = agent_front_matter(str(agent_or_model))
         if not fields["model"]:
-            raise SeatError(f"❌ agent {agent_or_model} has no `model:` line: route it by the model you pass (--model)")
+            raise SeatError(f"❌ agent {agent_or_model} has no `model:` line: route it by the model you pass (--model)",
+                            code="missing_model")
         parts = model_parts(fields["model"])
         provider, model = parts["provider"], parts["model"]
         pinned = (fields["backend"] or "").lower() or None
@@ -329,14 +339,16 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
                         f"(supported: {', '.join(sorted(known)) or 'none'})")
     if provider != "anthropic":
         if pinned in ("claude-code", "claude"):
-            raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file")
+            raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file",
+                            code="backend_mismatch", backend="claude")
         return "opencode"
     settings = load_settings() if settings is None else settings
     if settings["claude_backend"] == "opencode":
         if pinned in ("claude-code", "claude"):
-            raise SeatError(f"❌ {label} exists only in Claude Code (`backend: claude-code`), but "
-                            f"{settings['claude_backend_source']} sends anthropic/* to OpenCode. Use the cast row's "
-                            "fallback or an -or twin, or clear the switch.", EXIT_ERROR)
+            raise ClaudeOnlyBackendError(
+                f"❌ {label} exists only in Claude Code (`backend: claude-code`), but "
+                f"{settings['claude_backend_source']} sends anthropic/* to OpenCode. Use the cast row's "
+                "fallback or an -or twin, or clear the switch.", EXIT_ERROR)
         key = (label, settings["claude_backend_source"])
         if announce and key not in _announced:
             _announced.add(key)

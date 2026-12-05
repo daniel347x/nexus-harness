@@ -27,7 +27,7 @@ class PaneUiReadTests(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return path
 
-    def test_manager_session_label_from_first_human_message_with_suffix(self):
+    def test_manager_session_label_comes_from_typed_metadata_never_user_prose(self):
         self.write(SESSION, [
             record(1, content=[{"type": "text", "text": "<system-reminder>Manager-Session-1</system-reminder>"}]),
             record(2, 1, content="You are Manager-Session-212-a. Read your socket."),
@@ -35,36 +35,30 @@ class PaneUiReadTests(unittest.TestCase):
         ])
         rows = self.reader.sessions()["sessions"]
         self.reader.label_sessions(rows)
-        self.assertEqual(rows[0]["sessionLabel"], "Manager-Session-212-a")
+        self.assertNotIn("sessionLabel", rows[0])
         self.assertEqual(rows[0]["uuid"], SESSION)  # the UUID stays available
 
-    def test_word_suffix_is_not_a_session_letter_and_no_label_invents_nothing(self):
-        self.write(SESSION, [record(1, content="Manager-Session-41-and more"), record(2, 1, content="plain")])
+    def test_session_label_returns_none_without_parsing_transcript_prose(self):
+        path = self.write(SESSION, [record(1, content="Manager-Session-41-and more"), record(2, 1, content="plain")])
         self.write("00000000-0000-4000-8000-000000000002",
                    [{**record(1, content="no number here"), "sessionId": "00000000-0000-4000-8000-000000000002"}])
+        self.assertIsNone(self.reader.session_label("native", path))
         rows = self.reader.sessions()["sessions"]
         self.reader.label_sessions(rows)
         labels = {row["uuid"]: row.get("sessionLabel") for row in rows}
-        self.assertEqual(labels[SESSION], "Manager-Session-41")
+        self.assertIsNone(labels[SESSION])
         self.assertIsNone(labels["00000000-0000-4000-8000-000000000002"])
 
-    def test_tool_results_and_meta_are_not_the_launch_message(self):
-        self.write(SESSION, [
-            record(1, content=[{"type": "tool_result", "tool_use_id": "x", "content": "Manager-Session-5"}]),
-            record(2, 1, content="Manager-Session-6 meta", isMeta=True),
-            record(3, 2, content="Manager-Session-7"),
-        ])
-        rows = self.reader.sessions()["sessions"]
-        self.reader.label_sessions(rows)
-        self.assertEqual(rows[0]["sessionLabel"], "Manager-Session-7")
-
-    def test_host_rows_resolve_their_native_transcript_and_subagents_are_skipped(self):
+    def test_host_rows_use_typed_manager_session_and_skip_subagents(self):
         self.write(HOST_UUID, [{**record(1, content="Manager-Session-300"), "sessionId": HOST_UUID}])
-        host = {"source": "host", "uuid": HOST_UUID, "cwd": "/fixture", "sessionRef": "x" * 32}
-        child = {"source": "native", "role": "subagent", "parentUuid": HOST_UUID, "uuid": HOST_UUID}
+        host_typed = {"source": "host", "uuid": HOST_UUID, "cwd": "/fixture", "managerSession": "301"}
+        host_prose_only = {"source": "host", "uuid": HOST_UUID, "cwd": "/fixture"}
+        child = {"source": "native", "role": "subagent", "parentUuid": HOST_UUID, "uuid": HOST_UUID,
+                 "managerSession": "301"}
         missing = {"source": "host", "uuid": "00000000-0000-4000-8000-0000000000bb", "cwd": "/fixture"}
-        self.reader.label_sessions([host, child, missing])
-        self.assertEqual(host["sessionLabel"], "Manager-Session-300")
+        self.reader.label_sessions([host_typed, host_prose_only, child, missing])
+        self.assertEqual(host_typed["sessionLabel"], "Manager-Session-301")
+        self.assertNotIn("sessionLabel", host_prose_only)
         self.assertNotIn("sessionLabel", child)
         self.assertNotIn("sessionLabel", missing)
 

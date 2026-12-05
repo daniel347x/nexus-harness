@@ -584,3 +584,45 @@ def test_the_boom_pointer_reads_items_held_and_need_a_fate():
 
     info = asyncio.run(V.load_program(WF(), "[ap:PROG01]", compact=True, pointers=False))
     assert "Ledger [ap:LEDGR1]: 3 items, 2 held, 1 need a fate" in info["pointers"]
+
+
+def test_the_boom_ledger_lookup_uses_state_pointer_and_tag_never_title():
+    import oc_view as V
+    note = ledger({1: "open", 2: "done"}, "- BR-01 · curated · M · d · hold · until X\n")
+
+    class WF:
+        def __init__(self, kids, notes):
+            self._kids, self._notes = kids, notes
+
+        async def read_note(self, handle):
+            return self._notes[handle]
+
+        async def children(self, handle):
+            return self._kids
+
+    # 1) Retitled child with #prog-ledger tag is found.
+    wf_tag = WF(
+        [{"uuid": "led-u1", "name": "[ap:LEDGR1] Renamed backlog #prog-ledger"}],
+        {"[ap:PROG01]": ("[ap:PROG01] Program", ""), "led-u1": ("[ap:LEDGR1] Renamed backlog #prog-ledger", note)},
+    )
+    info_tag = asyncio.run(V.load_program(wf_tag, "[ap:PROG01]", compact=True, pointers=False))
+    assert "Ledger [ap:LEDGR1]: 2 items, 1 held, 0 need a fate" in info_tag["pointers"]
+
+    # 2) ConductorState `ledger:` pointer wins even when retitled and untagged.
+    wf_ptr = WF(
+        [{"uuid": "cs-u1", "name": "[ap:CS0001] ⚙️ ConductorState · Prog"},
+         {"uuid": "led-u2", "name": "[ap:LEDGR2] Renamed backlog"}],
+        {"[ap:PROG01]": ("[ap:PROG01] Program", "state: [ap:CS0001]\n"),
+         "cs-u1": ("[ap:CS0001] ⚙️ ConductorState · Prog", "ledger: [ap:LEDGR2]\n"),
+         "led-u2": ("[ap:LEDGR2] Renamed backlog", note)},
+    )
+    info_ptr = asyncio.run(V.load_program(wf_ptr, "[ap:PROG01]", compact=True, pointers=False))
+    assert "Ledger [ap:LEDGR2]: 2 items, 1 held, 0 need a fate" in info_ptr["pointers"]
+
+    # 3) Untagged child merely titled "Ledger" is never picked.
+    wf_title = WF(
+        [{"uuid": "led-u3", "name": "[ap:LEDGR3] Ledger"}],
+        {"[ap:PROG01]": ("[ap:PROG01] Program", ""), "led-u3": ("[ap:LEDGR3] Ledger", note)},
+    )
+    info_title = asyncio.run(V.load_program(wf_title, "[ap:PROG01]", compact=True, pointers=False))
+    assert not any(p.startswith("Ledger ") for p in info_title["pointers"])

@@ -551,8 +551,10 @@ def test_start_seat_reads_the_session_from_the_launch_line(monkeypatch):
 
 
 def test_the_optimizers_own_passes_are_support_in_the_digest():
-    assert O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · WALLCLOCK OPTIMIZER · since"})
-    assert O.is_pass_session({"title": "x"}, {"record": {"labels": {"stamp_v": 1, "row": "ANALYST.wallclock"}}})
+    # Title wording alone never classifies a pass session; typed launch stamp row does (even when retitled).
+    assert not O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · WALLCLOCK OPTIMIZER · since"})
+    assert O.is_pass_session({"title": "Renamed session"}, {"record": {"labels": {"stamp_v": 1, "row": "ANALYST.wallclock"}}})
+    assert O.is_pass_session({"title": "Renamed session", "row": "ANALYST.wallclock"})
     assert not O.is_pass_session({"title": "▸ ⚡ quick worker · [ap:SOCKET] · IMPLEMENTER"})
     s = session("p", "WALL-CLOCK OPTIMIZER", [(0, 30)])
     assert O.critical_path([s], {}, 0, 60 * MIN)["primary_sessions"] == []
@@ -977,7 +979,8 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
     assert "digest_since" not in start_env
     assert start_env["agent"] == "quick-opus55-xhigh" and start_env["parent"] == "[ap:ROOTAA]"
     assert start_env["name"] == "⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · 08:00 UTC · quick-opus55-xhigh"
-    assert O.is_pass_session({"title": start_env["name"]})
+    assert O.is_pass_session({"row": O.ROW, "title": start_env["name"]})
+    assert not O.is_pass_session({"title": start_env["name"]})
     prompt = start_env["content"]
     assert prompt.startswith("session_role: WALLCLOCK_OPTIMIZER\n")
     for line in (

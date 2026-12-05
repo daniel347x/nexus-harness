@@ -242,7 +242,7 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
 from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
 from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
-from oc_ledger import counts as ledger_counts  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
+from oc_ledger import counts as ledger_counts, has_ledger_tag  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
 from workflowy_invocation import (  # noqa: E402
     REPLY_TOO_LARGE,
     TransportFailure,
@@ -1158,6 +1158,7 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             # MasterSpec §9.2: the root's state pointer, else the one child titled ⚙️ ConductorState ·
             cs, _, _, cs_error = (None, None, None, None) if quick else state_node(
                 {"id": program, "note": root_note}, [{**k, "id": k.get("uuid"), "parent_id": program} for k in kids])
+            cs_note = ""
             if cs_error:
                 info["state_lines"].append(f"ConductorState: {cs_error}")
             elif cs:
@@ -1167,11 +1168,29 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             elif not quick:
                 info["state_lines"].append("ConductorState: not found among direct children")
             if compact:
-                led = next((k for k in kids if "ledger" in (k.get("name") or "").lower()), None)
-                if led:
-                    _, led_note = await wf.read_note(led["uuid"])
+                led_handle, led_name = None, ""
+                m_led = re.search(r"^\s*ledger\s*:\s*(.+?)\s*$", cs_note, flags=re.M)
+                if m_led:
+                    raw_ptr = m_led.group(1).split("#", 1)[0].strip().strip("\"'`")
+                    if raw_ptr and raw_ptr.lower() not in ("null", "none", "~", "[]"):
+                        ap_m = AP_RE.search(raw_ptr)
+                        led_handle = ap_m.group(0) if ap_m else raw_ptr
+                        for k in kids:
+                            k_uuid = k.get("uuid") or ""
+                            k_name = k.get("name") or ""
+                            if (led_handle.startswith("[ap:") and led_handle in k_name) or (
+                                    k_uuid and k_uuid.startswith(led_handle)):
+                                led_handle, led_name = k_uuid, k_name
+                                break
+                if not led_handle:
+                    led = next((k for k in kids if has_ledger_tag(k.get("name"))), None)
+                    if led:
+                        led_handle, led_name = led["uuid"], led.get("name") or ""
+                if led_handle:
+                    read_name, led_note = await wf.read_note(led_handle)
                     total, held, need = ledger_counts(led_note)
-                    info["pointers"].append(f"Ledger {_handle_of(led['uuid'][:8], led.get('name') or '')}: "
+                    shown = _handle_of(led_handle[:8], led_name or read_name or "")
+                    info["pointers"].append(f"Ledger {shown}: "
                                             f"{total} items, {held} held, {need} need a fate")
         except Exception as e:  # noqa: BLE001
             info["state_lines"].append(f"ConductorState: lookup failed ({str(e)[:120]})")

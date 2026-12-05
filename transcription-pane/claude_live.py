@@ -948,6 +948,10 @@ def host_row_fields(record, placed=None) -> dict:
         fields['socket'] = record['socket']
     if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
         fields['managerSession'] = labels['manager_session']
+    from engine.meta.rules import fork_boundary_epoch
+    fork_at = fork_boundary_epoch(record)
+    if fork_at is not None:
+        fields['forkAt'] = fork_at
     if isinstance(record.get('label'), str) and record['label'].strip():
         fields['sessionLabel'] = fields['title']
     elif (fields['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
@@ -1827,14 +1831,10 @@ class ClaudeFacade:
             return value if type(value) is int and 1 <= value <= 999 else None
 
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        # Field by field: Meta's number where it has one, else the labels' (a title's only when neither gives one).
+        # Field by field: Meta's number where it has one, else the typed launch labels (never parsed from title).
         n = number(placed.get('conductor_n'))
         if n is None:
             n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
-            if n is None and title and core and not fork:
-                prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
-                if prefix and number(int(prefix.group(1))):
-                    n, lineage['numberSource'] = int(prefix.group(1)), 'title'
         if n is not None:
             lineage['conductorN'] = n
         parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
@@ -2051,7 +2051,7 @@ class ClaudeFacade:
             'lifecycle': summary.get('lifecycle', self._lifecycle(summary)),
             'historySeam': {'policy': 'independent-provenance',
                 'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-        for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor'):
+        for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor', 'forkAt'):
             if key in summary:
                 row[key] = summary[key]
         for key in ('reconnectBlocked', 'lastContext'):
@@ -3318,7 +3318,10 @@ class ClaudeFacade:
             # Thinking levels come from the session's own native transcript records; an
             # unreadable or missing transcript only leaves the levels out (display only).
             try:
-                turns = self.history.host_turn_ledger(state.get('native_uuid'), state.get('cwd')) if scope == 'main' else None
+                from engine.meta.rules import fork_boundary_epoch
+                turns = (self.history.host_turn_ledger(
+                    state.get('native_uuid'), state.get('cwd'), fork_at=fork_boundary_epoch(state))
+                    if scope == 'main' else None)
             except (ReaderError, OSError):
                 turns = None
             numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))

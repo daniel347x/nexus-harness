@@ -87,11 +87,9 @@ def _union(spans: list[list[int]]) -> list[list[int]]:
 
 def primary_socket(session: dict) -> bool:
     """Whether the session's own socket is one of the program's primary sockets: its title line (the session's read of
-    it, oc_telemetry's socket_title) carries #prog-result, or Program Core's title parser reads it as a leg's RESULT."""
-    from engine.meta.rules import parse_title
+    it, oc_telemetry's socket_title) carries the typed #prog-result tag."""
     title = str(session.get("socket_title") or "")
-    return bool(PRIMARY_SOCKET_TAG.search(title)) or (parse_title(title)["leg"] is not None
-                                                       and bool(re.search(r"\bRESULT\b", title)))
+    return bool(PRIMARY_SOCKET_TAG.search(title))
 
 
 # @beacon[
@@ -326,7 +324,7 @@ def _prune(folder: Path) -> None:
 #   id=oc-optimizer@digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (OpenCode, Claude and Neon/Antigravity, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their row ANALYST.wallclock or their title, never a primary worker), reads Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
+#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (OpenCode, Claude and Neon/Antigravity, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their launch stamp row ANALYST.wallclock, never a primary worker), reads Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
 # ]
 def digest(program: str, since: int | None = None, until: int | None = None, out: Path | None = None,
            use_cache: bool = True) -> tuple[Path, dict]:
@@ -375,7 +373,6 @@ META_READ_S = 60                      # Program Core's index read, bounded
 WORKFLOWY_READ_S = 60                 # the root, its children, Working notes and the StageConfiguration, bounded
 SEAT_START_S = 600                    # oc_seat.sh quick --no-wait returns once the seat has its first message
 SEAT_SCRIPT = HERE / "oc_seat.sh"
-WALLCLOCK_TITLE = re.compile(r"wall-?clock[ _]optimizer", re.I)
 WORKING_NOTES = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
 HOT_LIST = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?(?:🏎️?\s*Wall-clock hot list|🔥\s*Test hot list)\b", re.I)
 AP_IN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -383,11 +380,17 @@ SID = re.compile(r"\b(ses_[0-9A-Za-z]{10,40}|(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-
 
 
 def is_pass_session(session: dict, target: dict | None = None) -> bool:
-    """A session that is one of the optimizer's own passes: its title says so, or its launch row is ANALYST.wallclock."""
-    if WALLCLOCK_TITLE.search(str(session.get("title") or "")) or WALLCLOCK_TITLE.search(str((target or {}).get("title") or "")):
-        return True
+    """A session that is one of the optimizer's own passes: its typed launch row is ANALYST.wallclock."""
     import oc_stamp
-    return ((oc_stamp.read_launch_stamp((target or {}).get("record")) or {}).get("row")) == ROW
+    for source in (session, target, (session or {}).get("record") if isinstance(session, dict) else None,
+                   (target or {}).get("record") if isinstance(target, dict) else None):
+        if not isinstance(source, dict):
+            continue
+        if source.get("row") == ROW:
+            return True
+        if (oc_stamp.read_launch_stamp(source) or {}).get("row") == ROW:
+            return True
+    return False
 
 
 def _now() -> float:

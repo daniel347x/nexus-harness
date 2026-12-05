@@ -268,13 +268,15 @@ def test_the_reported_mismatch_closes():
     meta, feeds, _clock = build(children=[{"id": "sock00", "name": socket_name("SOCK00", "audit", 1, "done"),
                                            "created": T0}])
     feeds["claude"].put(card(C1, title=f"{PROG}-001 · Demo"))
-    assert meta.step(T0)["errors"] == []                    # first seen: SOCK00 from its title, no leg.changed
+    feeds["records"].sockets["[ap:SOCK00]"] = {"id": "sock00", "name": socket_name("SOCK00", "audit", 1, "done"),
+                                               "note": "## Result\nDone."}
+    assert meta.step(T0)["errors"] == []                    # first seen: SOCK00 indexed unnoted, no leg.changed
     feeds["records"].roots[PROG]["children"] = [
         {"id": "sock00", "name": socket_name("SOCK00", "audit", 1, "done"), "created": T0},
         {"id": "sock01", "name": socket_name("SOCK01", "build", 1), "created": T0 + 10},
         {"id": "sock02", "name": socket_name("SOCK02", "build", 2), "created": T0 + 20}]
     feeds["journal"].append({"kind": "create", "outcome": "accepted", "target": "sock01", "parent": "root-uuid"})
-    assert meta.step(T0 + 30)["errors"] == []               # the two new legs, announced dispatched
+    assert meta.step(T0 + 30)["errors"] == []               # SOCK00 rehydrated done; two new legs announced dispatched
     feeds["records"].sockets["[ap:SOCK01]"] = {"id": "sock01", "name": socket_name("SOCK01", "build", 1),
                                                "note": "## Result\nDone."}
     assert meta.step(T0 + 40)["errors"] == []               # SOCK01 rehydrated: done, no leg.changed

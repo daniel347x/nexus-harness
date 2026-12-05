@@ -256,10 +256,8 @@ def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
 
 
 def is_conductor(session: dict, numbers: dict) -> bool:
-    from oc_running import CONDUCTOR_RE
-    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-    return (session["id"] in numbers or md.get("kind") == "conductor" or session.get("agent") == "conductor"
-            or bool(CONDUCTOR_RE.match(str(session.get("title") or ""))) and md.get("kind") not in ("seat", "helper"))
+    from engine.meta.rules import is_conductor_session
+    return is_conductor_session(session, numbers)
 
 
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:

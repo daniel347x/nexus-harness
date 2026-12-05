@@ -612,11 +612,15 @@ def test_a_silent_host_makes_a_claude_row_unknown_and_refuses_an_opencode_launch
     assert "UNKNOWN whether it still runs" in out and env.wf.note == note
 
 
-def test_a_title_already_on_the_host_is_out_of_sync(env):
-    env.host.records[eid_of(5)] = live(5, labels={"title": f"{PROG}-002 · stray", "kind": "conductor"},
-                                       role="conductor")
+def test_a_typed_conductor_already_on_the_host_is_out_of_sync(env):
+    env.host.records[eid_of(5)] = live(
+        5, program=PROG, labels={"title": "Retitled stray", "kind": "conductor", "program_core": "PROG01", "registry_n": 2},
+        role="conductor")
     code, _ = refused()
     assert "Claude host are OUT OF SYNC" in str(code) and not env.wf.edits
+    # A title-only stray without typed program/registry_n does not match.
+    stray = live(5, program=None, labels={"title": f"{PROG}-002 · stray", "kind": "conductor"}, role="conductor")
+    assert not oc_launch.conductor_matches_row(stray, program=PROG, n=2, claude=True)
 
 
 def quick_root(env):
@@ -645,18 +649,24 @@ def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env
     assert "ADOPTING reserved row -001" in out and "already carries" not in out
 
 
-@pytest.mark.parametrize("where", ["claude", "opencode", "opencode-untitled-kind"])
-def test_a_real_conductor_carrying_the_prefix_still_refuses(env, where):
+@pytest.mark.parametrize("where", ["claude", "opencode", "claude-retitled"])
+def test_a_real_conductor_carrying_the_typed_row_still_refuses(env, where):
     quick_root(env)
-    if where == "claude":
-        env.host.records[eid_of(5)] = live(5, labels={"title": f"{PROG}-001 · stray", "kind": "conductor"},
-                                           role="conductor")
-    else:                                          # an old OpenCode Conductor carries no metadata: the title decides
-        meta = {"kind": "conductor", "program": PROG, "conductor_n": 1} if where == "opencode" else {}
-        env.sessions = [{"id": "ses_c1", "title": f"{PROG}-001 · stray", "metadata": meta}]
+    if where in ("claude", "claude-retitled"):
+        title = "Completely renamed" if where == "claude-retitled" else f"{PROG}-001 · stray"
+        env.host.records[eid_of(5)] = live(
+            5, program=PROG, labels={"title": title, "kind": "conductor", "program_core": "PROG01", "registry_n": 1},
+            role="conductor")
+    else:
+        env.sessions = [{"id": "ses_c1", "title": "Renamed conductor",
+                         "metadata": {"kind": "conductor", "program": PROG, "conductor_n": 1}}]
     note = env.wf.note
     code, out = refused(seeded=True, resume=False, quick=True, variant="high")
-    assert "OUT OF SYNC" in str(code) and "already carries" in out and env.wf.note == note and not env.wf.edits
+    want = "already carries" if where == "opencode" else "labelled as row -001's Conductor"
+    assert "OUT OF SYNC" in str(code) and want in out and env.wf.note == note and not env.wf.edits
+    # Title-only OpenCode session without typed metadata does not falsely clash.
+    assert not oc_launch.conductor_matches_row({"id": "ses_old", "title": f"{PROG}-001 · stray", "metadata": {}},
+                                               program=PROG, n=1, claude=False)
 
 
 def test_conductor_like_counts_conductors_and_unlabelled_sessions_only():

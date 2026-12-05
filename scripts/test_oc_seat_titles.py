@@ -317,10 +317,10 @@ def test_own_dispatch_role_is_not_tied_to_two_space_yaml_formatting(indent):
     assert oc_seat.title_role("Task", note) == "PROMPT AUTHOR"
 
 
-def test_legacy_prompt_socket_shape_does_not_mistake_target_strictness_for_its_role():
-    assert oc_seat.title_role("✍️ Prompt · for strictness pass · N05", "") == "PROMPT AUTHOR"
-    assert oc_seat.title_role("⚡ QUICK · strictness pass · UnitSpec N05", "dispatch:\n  role: SPEC_AUTHOR\n") == "STRICTNESS"
-    assert oc_seat.title_role("⚖️ DISPATCHED · RESULT · stage 0 · N06a", "") == "IMPLEMENTER"
+def test_title_role_reads_structured_note_fields_never_socket_titles():
+    assert oc_seat.title_role("✍️ Prompt · for strictness pass · N05", "") is None
+    assert oc_seat.title_role("⚡ QUICK · strictness pass · UnitSpec N05", "dispatch:\n  role: SPEC_AUTHOR\n") == "SPEC AUTHOR"
+    assert oc_seat.title_role("⚖️ DISPATCHED · RESULT · stage 0 · N06a", "") is None
     assert oc_seat.title_role("ordinary job", "session_role: PROSE_WORKER\n") == "PROSE WORKER"
     assert oc_seat.title_role("ordinary job", "dispatch:\n  role: WHOLE_SESSION_AUDITOR\n") == "WHOLE UNIT AUDITOR"
 
@@ -558,6 +558,7 @@ def test_a_quick_job_never_reads_a_manual(monkeypatch):
 # Relay series additions: existing test bodies above remain unchanged.
 @pytest.mark.parametrize("path", ["quick", "quick-claude"])
 def test_relay_header_to_real_start_title_and_ledger_role(runtime, path):
+    import oc_stamp
     from usage_db_sources import role
     actual = []
     runtime["name"] = "⏳ Unit · S1 Leg 1"
@@ -566,5 +567,6 @@ def test_relay_header_to_real_start_title_and_ledger_role(runtime, path):
         start_path(runtime, path)
         title = runtime["titles"][-1]
         assert f"[ap:SOCKET] · {identifier.replace('_', ' ')} · " in title
-        actual.append(role({"title": title, "metadata": {"quick": True}})[0])
-    assert actual == ["step down implementer", "step up implementer", "implementer"]
+        row = oc_stamp.role_row(identifier)
+        actual.append(role({"title": "Retitled", "metadata": {"quick": True, "stamp_v": 1, "row": row}}, row=row)[0])
+    assert actual == ["implementer", "step up implementer", "implementer"]

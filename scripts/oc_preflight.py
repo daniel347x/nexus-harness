@@ -508,7 +508,9 @@ def claude_route(agent: str) -> tuple[str, str]:
         return oc_backend.backend_for(agent), ""
     except oc_backend.SeatError as e:
         text = str(e).lstrip("❌ ").splitlines()[0]
-        return ("error", text[:220]) if "exists only in Claude Code" in text else ("opencode", text)
+        if isinstance(e, oc_backend.ClaudeOnlyBackendError) or getattr(e, "backend", None) == "claude":
+            return "error", text[:220]
+        return "opencode", text
 
 
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool) -> None:

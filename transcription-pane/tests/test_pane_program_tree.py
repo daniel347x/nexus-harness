@@ -59,9 +59,13 @@ class Lineage(unittest.TestCase):
         # oc_quick's worker before its Conductor (older launch): no number; the title prefix [ap:CORE] has none either.
         early = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': True, 'title': f'[ap:{CORE}] ▸ ⚡ quick worker · t'}))
         self.assertNotIn('conductorN', early)
-        # A number lost from the labels is read from the title prefix, and says so.
+        # A number absent from Meta and typed labels is never guessed from the title prefix.
         titled = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'title': f'[ap:{CORE}]-003 ▸ ⚡ quick worker · t'}))
-        self.assertEqual((titled['conductorN'], titled['numberSource']), (3, 'title'))
+        self.assertNotIn('conductorN', titled)
+        self.assertNotIn('numberSource', titled)
+        # Retitling a labelled seat never loses its typed Conductor number.
+        retitled = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'conductor_n': 3, 'title': 'Renamed worker'}))
+        self.assertEqual(retitled['conductorN'], 3)
 
     def test_a_conductor_fork_sits_beneath_its_base_by_its_stamped_number_never_in_a_slot(self):
         """A Conductor's fork of itself ([ap:CCKOJZ] §9.4): host role worker, labels kind fork, fork_source conductor.
@@ -134,7 +138,8 @@ def oc_session(sid, title, metadata=None, parent=None, created=NOW - 3600, **ext
 
 
 SESSIONS = [
-    oc_session('ses_cond0000001', '[ap:PGBMNF]-021 · Sample Signal Lab'),                    # title-only Conductor
+    oc_session('ses_cond0000001', '[ap:PGBMNF]-021 · Sample Signal Lab',
+               {'kind': 'conductor', 'program': '[ap:PGBMNF]', 'conductor_n': 21}),
     oc_session('ses_child000001', 'Build batch (@quick subagent)', parent='ses_cond0000001'),   # its subagent worker
     oc_session('ses_helper00001', f'[ap:{CORE}]-001 ▸ ⚡ quick helper · [ap:WB93JF]',
                {'kind': 'helper', 'quick': True, 'program': f'[ap:{CORE}]', 'parent_seat': LEAD,
@@ -154,16 +159,22 @@ class ProgramRows(unittest.TestCase):
         for size in (350, 5000):
             title = '[ap:LONG01]-001 · ' + ('A long program name 雪 — ' * size)[:size] + ' complete tail 雪'
             self.assertGreater(len(title), 300)
-            for metadata in (None, {'kind': 'conductor', 'program': '[ap:LONG01]', 'conductor_n': 1}):
-                with self.subTest(size=size, metadata=metadata):
-                    stored = oc_session('ses_longcond001', title, metadata, agent='a' * 100,
-                                        model={'providerID': 'p', 'id': 'm' * 250}, outcome='o' * 60)
-                    row = opencode_programs.opencode_row(stored, {stored['id']: stored})
-                    self.assertEqual((row['kind'], row['program'], row['title']), ('conductor', 'LONG01', title))
-                    self.assertEqual(program_rows([stored], set(), NOW)[0]['title'], title)
-                    self.assertEqual(stored['title'], title, 'never rewrite the stored source')
-                    self.assertEqual((len(row['agent']), len(row['model']), len(row['outcome'])), (80, 200, 40),
-                                     'unrelated display-field limits are unchanged')
+            metadata = {'kind': 'conductor', 'program': '[ap:LONG01]', 'conductor_n': 1}
+            with self.subTest(size=size):
+                stored = oc_session('ses_longcond001', title, metadata, agent='a' * 100,
+                                    model={'providerID': 'p', 'id': 'm' * 250}, outcome='o' * 60)
+                row = opencode_programs.opencode_row(stored, {stored['id']: stored})
+                self.assertEqual((row['kind'], row['program'], row['title']), ('conductor', 'LONG01', title))
+                self.assertEqual(program_rows([stored], set(), NOW)[0]['title'], title)
+                self.assertEqual(stored['title'], title, 'never rewrite the stored source')
+                self.assertEqual((len(row['agent']), len(row['model']), len(row['outcome'])), (80, 200, 40),
+                                 'unrelated display-field limits are unchanged')
+            # Without typed metadata, title syntax alone never places a Conductor.
+            unstamped = oc_session('ses_longcond002', title, None)
+            row = opencode_programs.opencode_row(unstamped, {unstamped['id']: unstamped})
+            self.assertNotIn('program', row)
+            self.assertNotIn('conductorN', row)
+            self.assertEqual(row['title'], title)
 
     def test_a_conductor_fork_is_a_seat_row_beneath_its_base_never_a_conductor(self):
         base = oc_session('ses_cfbase00001', f'[ap:{CORE}]-002 · program',
@@ -180,13 +191,11 @@ class ProgramRows(unittest.TestCase):
         self.assertNotIn('numberSource', row)
         self.assertEqual(opencode_programs.opencode_row(base, by_id)['kind'], 'conductor')
         self.assertNotIn('conductorFork', opencode_programs.opencode_row(base, by_id))
-        # The title alone (no launch metadata) says the same; the role words are still SEAT_TITLE's group 4.
-        match = opencode_programs.SEAT_TITLE.match(fork['title'])
-        self.assertEqual(match.group(1, 2, 3, 4), (CORE, '002', None, 'Conductor fork'))
-        self.assertIsNone(opencode_programs.CONDUCTOR_TITLE.match(fork['title']))
+        # Without launch metadata, title syntax alone never attributes a Conductor fork.
         bare = opencode_programs.opencode_row({**fork, 'metadata': None}, by_id)
-        self.assertEqual((bare['kind'], bare['program'], bare['conductorN'], bare['numberSource'], bare['conductorFork']),
-                         ('seat', CORE, 2, 'title', True))
+        self.assertNotIn('program', bare)
+        self.assertNotIn('conductorN', bare)
+        self.assertNotIn('conductorFork', bare)
         # Launch metadata still saying conductor (copied from its base) never makes it a second Conductor.
         copied = opencode_programs.opencode_row({**fork, 'metadata': {**md, 'kind': 'conductor'}}, by_id)
         self.assertEqual((copied['kind'], copied['conductorId'], copied['conductorFork']), ('seat', 'ses_cfbase00001', True))
@@ -196,7 +205,13 @@ class ProgramRows(unittest.TestCase):
         self.assertEqual(set(rows), {'ses_cond0000001', 'ses_child000001', 'ses_helper00001', 'ses_seat0000001',
                                      'ses_newcond0001', 'ses_manager0001', 'ses_old00000001'})
         old = rows['ses_cond0000001']
-        self.assertEqual((old['kind'], old['program'], old['conductorN'], old['numberSource']), ('conductor', 'PGBMNF', 21, 'title'))
+        self.assertEqual((old['kind'], old['program'], old['conductorN']), ('conductor', 'PGBMNF', 21))
+        self.assertNotIn('numberSource', old)
+        # Unstamped title-only sessions stay unattributed (never parsed from title).
+        title_only = oc_session('ses_titleonly01', '[ap:PGBMNF]-021 · Title only')
+        unplaced = opencode_programs.opencode_row(title_only, {title_only['id']: title_only})
+        self.assertNotIn('program', unplaced)
+        self.assertNotIn('conductorN', unplaced)
         self.assertEqual((rows['ses_child000001']['kind'], rows['ses_child000001']['parentId']), ('subagent', 'ses_cond0000001'))
         helper = rows['ses_helper00001']
         self.assertEqual((helper['kind'], helper['parentSeat'], helper['conductorId'], helper['conductorN']), ('helper', LEAD, COND, 1))
@@ -327,21 +342,21 @@ class Reader(unittest.TestCase):
 
 
 class ForkLabels(unittest.TestCase):
-    def test_only_a_forks_own_launch_labels_and_message_forms_count(self):
+    def test_only_a_forks_own_launch_labels_count(self):
         forked = opencode_programs._forked
         self.assertTrue(forked({'kind': 'seat', 'seat_base': 'sb-1cac6454e703', 'warm_sid': 'ses_w'}))
         self.assertTrue(forked({'kind': 'seat', 'quick': True, 'fork': True, 'forked_from': 'ses_m'}))
         self.assertFalse(forked({'kind': 'seat', 'quick': True}))                 # a fresh quick worker
         self.assertFalse(forked({'kind': 'warm', 'seat_base': 'sb-1cac6454e703'}))  # a parked base is not a fork
         self.assertFalse(forked(None))
-        prompt = opencode_programs._fork_launch_prompt('ses_seat0000001')
-        self.assertTrue(prompt.search('You are a LEAD SEAT (session ses_seat0000001), forked from seat base sb-abc for program [ap:UHZREM]. Everything above'))
-        self.assertTrue(prompt.search('You are a HELPER (session ses_seat0000001), forked from seat base sb-abc for program [ap:UHZREM].'))
-        self.assertTrue(prompt.search('You are no longer the Manager. You are a QUICK WORKER (session ses_seat0000001) for program [ap:UHZREM], forked from a Manager session'))
-        # A fresh seat that says it has no base, a fresh quick worker's prompt, and an ancestor's copied launch never match.
-        self.assertFalse(prompt.search('You are a LEAD SEAT (session ses_seat0000001) in program [ap:UHZREM], started fresh: there is no seat base'))
-        self.assertFalse(prompt.search('You are a QUICK WORKER (session ses_seat0000001). Your socket is [ap:X]: its note is your prompt.'))
-        self.assertFalse(prompt.search('You are a LEAD SEAT (session ses_ancestor00001), forked from seat base sb-abc for program [ap:UHZREM].'))
+        # _own_first splits copied fork messages strictly by typed metadata + session creation time, never prompt text.
+        ms = lambda s: int(s * 1000)
+        created = NOW - 600
+        msgs = [{'type': 'user', 'time': {'created': ms(NOW - 1200)}, 'text': 'copied'},
+                {'type': 'user', 'time': {'created': ms(created + 5)}, 'text': 'Reworded first fork turn'}]
+        fork_sess = {'id': 'ses_seat0000001', 'time': {'created': ms(created)},
+                     'metadata': {'kind': 'seat', 'seat_base': 'sb-abc'}}
+        self.assertEqual(OpenCodePrograms._own_first('ses_seat0000001', msgs, fork_sess), created + 5)
 
 
 class TurnTimes(unittest.TestCase):

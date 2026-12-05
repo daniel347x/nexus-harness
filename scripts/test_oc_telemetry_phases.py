@@ -120,7 +120,7 @@ def test_real_cut2b_seq2359_timestamp_geometry():
 
 
 class FakeInventory:
-    sessions = [dict(sid="ses_author", backend="opencode", title="PROMPT AUTHOR", agent="sol", created=0),
+    sessions = [dict(sid="ses_author", backend="opencode", title="Retitled author", row="PROMPT_AUTHOR", agent="sol", created=0),
                 dict(sid="ses_helper", backend="opencode", title="helper", kind="helper", agent="sol", created=0),
                 dict(sid="cc-native", backend="claude", title="Claude", agent="opus", created=0)]
 

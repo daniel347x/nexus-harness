@@ -220,14 +220,15 @@ def note(*, forklift=False, bell="auto"):
 
 
 @pytest.mark.parametrize("forklift", [False, True])
-def test_the_opening_note_begins_with_the_fork_sentence_every_reader_keys_on(forklift):
+def test_the_opening_note_begins_with_the_fork_sentence_and_readers_use_typed_metadata(forklift):
     text = note(forklift=forklift)
     assert text.startswith(f"You are a FORK (session {NEW}) of {MGR}, ")
-    assert oc_claude_usage.FORK_MESSAGE.match(text).groups() == (NEW[3:], MGR[3:])
-    steps = [{"k": "user", "text": "Dan: fork yourself"}, {"k": "assistant", "text": "copied"},
-             {"k": "user", "text": text}, {"k": "assistant", "text": "own work"}]
-    assert oc_telemetry.own_steps({"sid": NEW}, steps) == steps[2:]
-    assert oc_telemetry.own_steps({"sid": MGR}, steps) == steps
+    assert not hasattr(oc_claude_usage, "FORK_MESSAGE")
+    assert oc_claude_usage.fork_base({"forked_from": MGR}) == MGR[3:]
+    steps = [{"k": "user", "t": 50_000, "text": "Dan: fork yourself"}, {"k": "assistant", "t": 60_000, "text": "copied"},
+             {"k": "user", "t": 100_000, "text": "Reworded fork opening"}, {"k": "assistant", "t": 110_000, "text": "own work"}]
+    assert oc_telemetry.own_steps({"sid": NEW, "kind": "fork", "forked_from": MGR, "created": 100_000}, steps) == steps[2:]
+    assert oc_telemetry.own_steps({"sid": MGR, "created": 50_000}, steps) == steps
 
 
 @pytest.mark.parametrize("forklift", [False, True])
@@ -752,7 +753,8 @@ def test_the_one_call_forks_a_titled_labelled_quick_fork_worker_and_a_forklift(f
         assert kw["prompt"] == oc_seat.fork_first_message(oc_seat.manager_fork_prompt(
             sid=fork.eid, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"],
             title="X", tool_use_id="toolu_1", forklift=forklift, bell="auto"), FIRST_PACKET, fork.eid)
-        assert oc_claude_usage.FORK_MESSAGE.match(kw["prompt"]).groups() == (fork.eid[3:], MGR[3:])
+        assert kw["prompt"].startswith(f"You are a FORK (session {fork.eid}) of {MGR}, ")
+        assert oc_claude_usage.fork_base({"labels": labels}) == MGR[3:]
         assert kw["prompt"].endswith("===== END OF HELD-BACK READS =====")
         assert labels["fork_packet"] == PACKET_LABEL
         assert validate_labels(labels)["fork_packet"] == PACKET_LABEL
@@ -880,9 +882,10 @@ def test_a_session_dock_row_is_one_exact_uncompleted_name():
 def test_the_receipt_is_captured_in_the_newest_session_dock_with_one_stub_line(wf, capsys, forklift):
     assert oc_seat.fork_receipt(title="X", sid=NEW, forklift=forklift, session="219") == RCPT
     kind, who = ("🚜 Forklift", "forklift") if forklift else ("🍴 Result", "quick fork worker")
+    kind_tag = oc_seat.FORKLIFT_TAG if forklift else oc_seat.FORK_RESULT_TAG
     assert captures(wf) == [{"parent_handle": "u-219", "name": f"{kind} · X",
                              "content": f'Created by {who} "X" ({NEW}).', "ap_id": "auto",
-                             "tags": ["sift-programs--expand"]}]
+                             "tags": ["sift-programs--expand", kind_tag]}]
     assert capsys.readouterr().out == ""
 
 
@@ -1552,9 +1555,11 @@ def test_report_with_no_human_appends_the_boom_report_as_written(tmp_path, monke
 
 
 @pytest.mark.parametrize("launched,name,renamed", [
-    ([], "[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand", None),
-    ([{"id": "cc-c"}], "[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand", "🚜 Forklift · Use both"),
-    ([{"id": "cc-c"}], "[ap:RCPT01] 🚜 Forklift · Use both", None)])
+    ([], "[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand #prog-fork-result", None),
+    ([{"id": "cc-c"}], "[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand #prog-fork-result", "🚜 Forklift · Use both"),
+    ([{"id": "cc-c"}], "[ap:RCPT01] Custom title #sift-programs--expand #prog-fork-result", "🚜 Forklift · Use both"),
+    ([{"id": "cc-c"}], "[ap:RCPT01] 🍴 Result · Use both #sift-programs--expand", None),
+    ([{"id": "cc-c"}], "[ap:RCPT01] 🚜 Forklift · Use both #prog-forklift", None)])
 def test_report_retitles_a_result_page_once_its_fork_launched(tmp_path, monkeypatch, capsys, launched, name, renamed):
     log, asked = [], []
     monkeypatch.setattr(oc_seat, "WorkflowyHTTP", lambda: ReportWorkflowy(log, name))
@@ -1566,6 +1571,11 @@ def test_report_retitles_a_result_page_once_its_fork_launched(tmp_path, monkeypa
     assert asked == [NEW]
     edits = [params for verb, params in log if verb == "edit"]
     assert edits == ([{"node_handle": RCPT, "name": renamed, "replace_emoji": True}] if renamed else [])
+    tag_batches = [params for verb, params in log if verb == "batch"]
+    assert tag_batches == ([{"operations": [
+        {"handle": RCPT, "operation": "remove", "tags": [oc_seat.FORK_RESULT_TAG]},
+        {"handle": RCPT, "operation": "add", "tags": [oc_seat.FORKLIFT_TAG]},
+    ]}] if renamed else [])
     assert capsys.readouterr().out.startswith(f"{RCPT}\nROUTE: PROCEED")
 
 

@@ -280,9 +280,9 @@ def test_session_lines_carry_row_label_agent_or_model_liveness_and_the_title_fal
         "- cc-00000025-0000-4000-8000-000000000000 · CONDUCTOR Conductor · claude-opus-5-5#xhigh · live idle · -025")
     assert lines["ses_w40"] == "- ses_w40 · IMPL.primary builds something new · quick-sol61-xhigh · live idle · socket [ap:SOCK40]"
     assert lines["ses_read"] == "- ses_read · RESEARCH.measure measures or counts · quick-opus55-max · live idle"
-    assert lines["ses_title"] == "- ses_title · implementer (from title) · gpt-6.1-sol#high · live idle"
+    assert lines["ses_title"] == "- ses_title · unknown · gpt-6.1-sol#high · live idle"
     unknown = member("ses_x", created=NOW, title="no role here", status=None)
-    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · unknown (from title) · gpt-6.1-sol#xhigh · live"]
+    assert V.session_lines([unknown], [])["lines"] == ["- ses_x · unknown · gpt-6.1-sol#xhigh · live"]
     busy = member("cc-1", created=NOW, claude={"phase": "running", "reasons": ["turn open"]})
     waiting = member("cc-2", created=NOW, claude={"phase": "running", "reasons": ["claude: 2 background task(s)"]})
     states = {line.split(" · ", 1)[0][2:]: line.rsplit(" · ", 1)[1] for line in V.session_lines([busy, waiting], [])["lines"]}
@@ -299,9 +299,9 @@ def test_registry_conductors_missing_from_the_snapshot_are_trimmed_and_the_datab
     db.commit()
     db.close()
     assert V.session_lines([], registry, usage_db=path)["lines"] == [
-        "- ses_gone · Conductor (from title) · gpt-6.1-sol#xhigh · trimmed · -003"]
+        "- ses_gone · Conductor · gpt-6.1-sol#xhigh · trimmed · -003"]
     assert V.session_lines([], registry, usage_db=tmp_path / "missing.sqlite")["lines"] == [
-        "- ses_gone · Conductor (from title) · model unknown · trimmed · -003"]
+        "- ses_gone · Conductor · model unknown · trimmed · -003"]
 
 
 def decision(number, core, title, text):

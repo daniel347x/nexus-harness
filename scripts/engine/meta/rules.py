@@ -14,13 +14,13 @@ The authority table (§4), and the function that decides each row:
 | its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
 | its status and activity | sealed from the lifecycle; paused from the root's ``program_pause`` record while no unpause, later seal, resume or real work has ended it (U03, [ap:2UPBBM] §5.2; a record that cannot be read: UNKNOWN); running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``pause_record``, ``pause_now``, ``worked_at``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
-| a session's Conductor number | its own tenure, its stamp's ``conductor_n``, its stamped Conductor's tenure, a Conductor title | ``conductor_number`` |
-| a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
+| a session's Conductor number | its own tenure, its stamp's ``conductor_n``/``registry_n``, its stamped Conductor's tenure | ``conductor_number`` |
+| a session's program | the ownership ladder: registry binding, launch stamp, parent link | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's role, else title or agent words | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
-| its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork and forklift stamps | ``place`` |
-| its socket, line and leg | the launch stamp's socket (unstamped history: its first prompt's, derived); the line its start stamped, then each follow-up's send stamp (M2), else the socket's title through one parser | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line``, ``parse_title`` |
-| a leg's status | the socket's newest marker heading (``oc_socket_wait.landed``'s rule) and its title words | ``leg_status`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
+| its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork, forklift and boom stamps | ``place`` |
+| its socket, line and leg | the launch stamp's socket; the line its start stamped, then each follow-up's send stamp (M2) | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line`` |
+| a leg's status | the socket's newest marker heading through ``oc_landing.read_landing`` | ``leg_status`` |
 | a socket's landing marks | its newest marker line and its landed section's ``For the human →`` pointer | ``socket_marks`` |
 | a root's records a ring reads | the root note's ``quick_state``; the 📇 card's Result part | ``quick_records``, ``card_records`` |
 | what a program waits on, its milestones, its stop | typed records first (the card record's typed waits, milestones and stop, written only by ``ProgramCards``; the keeper's hand-in at view time), then ``quick_state``, then the card's Result, each source with its coverage (unknown is never empty); a wait without a decision id keyed by the one legacy key grammar; ended only by a positive record (U04, [ap:06TT8A] §6) | ``program_records``, ``finish_records``, ``open_waits``, ``wait_key``, ``wait_anchor``, ``reanchor`` |
@@ -43,6 +43,7 @@ sends, starts or stops anything (spec §9).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import html
 import json
@@ -51,10 +52,11 @@ import re
 
 from oc_binding import row_binding, row_session_id
 
-CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
-SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
-MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
+_DISPLAY_CONDUCTOR_PREFIX = re.compile(r"^\s*\[ap:[A-Z0-9]+\]-\d{3}\b(?!\s*▸)", re.I)
+_MANAGER_NUMBER = re.compile(r"0*(\d+)(-[a-z])?", re.I)
+BOOM_ROWS = frozenset(("MGR_TOOL.boom", "MGR_TOOL.finder"))
+BOOM_LAUNCHERS = ("oc_view.", "oc_view_find.")
 
 
 def brief(value, width=90):
@@ -90,43 +92,156 @@ def socket_core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
-# The derived rung for unstamped history (ruling [ap:72T3YU]): a seat prompt's own sentence first, "read S and follow
-# it exactly" (an optional "· entry …" between; S an [ap:] handle, or a fan-out candidate's node UUID: the snapshot's
-# socket_of, moved in), whatever pages it names before; then its worker clause and socket ("then read [ap:S]"), or
-# "socket … [ap:S]", or "read [ap:S]"; the clause is never taken for the socket.
-PROMPT_SOCKET = (re.compile(r"\bread\s+(\[ap:[A-Z0-9]+\]|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
-                            r"(?:\s*·[^\[\n]*?)?\s+and follow it exactly", re.I),
-                 re.compile(r"\bthen\s+read\s+(\[ap:[A-Z0-9]+\])", re.I),
-                 re.compile(r"\bsocket\b[^\n\[]{0,100}(\[ap:[A-Z0-9]+\])", re.I),
-                 re.compile(r"\bread\s+(\[ap:[A-Z0-9]+\])", re.I))
-
-
 # @beacon[
 #   id=engine-meta@session_socket,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's socket by §4's row (its socket, line and leg): its launch stamp's socket as written (an [ap:] handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names (PROMPT_SOCKET: "read S … and follow it exactly" with S an [ap:] handle or a node's UUID, then "then read [ap:S]", "socket … [ap:S]", "read [ap:S]"), marked derived. → (handle or None, derived). The boom's worker accounts and the snapshot read it over the session and messages they hold (oc_view_reports, oc_sessions).,
+#   comment=A session's socket by §4's row (its socket, line and leg): reads only the typed launch stamp / metadata / record socket (an [ap:] handle, or a node's UUID or 8-hex prefix); never parses prompt prose. → (handle or None, False).,
 # ]
 def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
-    """A session's socket (§4 "its socket, line and leg"): its launch stamp's ``socket`` as written (an ``[ap:…]``
-    handle, or a node's UUID or 8-hex prefix); for unstamped history only, the socket its first prompt names, marked
-    derived. → (the handle or None, derived)."""
-    stamped = program_handle(metadata(session).get("socket"))
-    if stamped:
-        return stamped, False
-    text = str(first_prompt or "")
-    for pattern in PROMPT_SOCKET:
-        found = pattern.search(text)
-        if found:
-            return program_handle(found[1]), True
+    """A session's socket (§4 "its socket, line and leg"): its typed launch stamp / metadata / record ``socket``
+    as written (an ``[ap:…]`` handle, or a node's UUID or 8-hex prefix); None when unstamped (never guessed from
+    prompt words). → (the handle or None, False)."""
+    if not isinstance(session, dict):
+        return None, False
+    md = metadata(session)
+    labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+    for candidate in (md.get("socket"), labels.get("socket"), session.get("socket")):
+        stamped = program_handle(candidate)
+        if stamped:
+            return stamped, False
     return None, False
 
 
-def title_program(session):
-    if session.get("parentID"):
+# @beacon[
+#   id=engine-meta@is_conductor_session,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one typed Conductor check across OpenCode sessions and Claude host records: registry binding (when given), else kind/role conductor or top-level conductor agent, excluding Conductor forks (fork_source conductor) and seat/helper/warm/fork kinds; never parses titles.,
+# ]
+def is_conductor_session(session: dict, numbers=None) -> bool:
+    """Whether ``session`` (OpenCode session or Claude host record) is a Conductor, from typed facts alone."""
+    if not isinstance(session, dict):
+        return False
+    sid = session.get("id") or session.get("execution_id")
+    if numbers and sid in numbers:
+        return True
+    md = metadata(session)
+    labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+    kind = md.get("kind") or labels.get("kind")
+    fork_source = md.get("fork_source") or labels.get("fork_source")
+    if fork_source == "conductor" or kind in ("seat", "helper", "warm", "fork"):
+        return False
+    if kind == "conductor" or session.get("role") == "conductor":
+        return True
+    return not session.get("parentID") and session.get("agent") == "conductor"
+
+
+# @beacon[
+#   id=engine-meta@is_boom_session,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one typed boom-session check: metadata/label kind boom, or launch stamp row in MGR_TOOL.boom/finder, or launch stamp launcher prefix oc_view. or oc_view_find.; never parses titles.,
+# ]
+def is_boom_session(session: dict) -> bool:
+    """Whether ``session`` is a boom reading/finding session, from typed metadata or launch stamp alone."""
+    if not isinstance(session, dict):
+        return False
+    md = metadata(session)
+    labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+    if md.get("kind") == "boom" or labels.get("kind") == "boom":
+        return True
+    import oc_stamp
+    stamp = oc_stamp.read_launch_stamp(session) or {}
+    row = stamp.get("row") or md.get("row") or labels.get("row")
+    if isinstance(row, str) and row in BOOM_ROWS:
+        return True
+    launcher = stamp.get("launcher") or md.get("launcher") or labels.get("launcher") or ""
+    return isinstance(launcher, str) and launcher.startswith(BOOM_LAUNCHERS)
+
+
+# @beacon[
+#   id=engine-meta@fork_origin,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one typed fork-origin reader across Claude host records and OpenCode sessions: returns the base session id (forked_from, fork_session_id, seat_base, warm_sid) for a non-warm fork, else None.,
+# ]
+def fork_origin(source) -> str | None:
+    """The typed base session id a Claude record or OpenCode session was forked from, else None (warm bases: None)."""
+    if not isinstance(source, dict):
         return None
-    m = SEAT_RE.match(str(session.get("title") or "")) or CONDUCTOR_RE.match(str(session.get("title") or ""))
-    return program_handle(m.group(1)) if m else None
+    md = metadata(source)
+    labels = source.get("labels") if isinstance(source.get("labels"), dict) else {}
+    if md.get("kind") == "warm" or labels.get("kind") == "warm" or source.get("kind") == "warm":
+        return None
+    for value in (source.get("forked_from"), source.get("fork_session_id"),
+                  labels.get("forked_from"), labels.get("seat_base"),
+                  md.get("forked_from"), md.get("seat_base"), md.get("warm_sid")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _parse_iso_epoch(value) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc).timestamp() if dt.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+# @beacon[
+#   id=engine-meta@fork_boundary_epoch,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one typed fork-boundary timestamp reader (epoch seconds): for a Claude record or OpenCode session whose typed launch fields mark it as a fork (fork_origin, kind fork or fork=True, never kind warm), returns its launch/creation timestamp (first_launched_at, fork_boundary_at, or OpenCode time.created/1000); None for non-forks or unstamped sessions.,
+# ]
+def fork_boundary_epoch(source) -> float | None:
+    """Epoch seconds at which a forked session's own history begins, from typed fork metadata alone; else None."""
+    if not isinstance(source, dict):
+        return None
+    md = metadata(source)
+    labels = source.get("labels") if isinstance(source.get("labels"), dict) else {}
+    if md.get("kind") == "warm" or labels.get("kind") == "warm" or source.get("kind") == "warm":
+        return None
+    is_fork = (bool(fork_origin(source)) or md.get("kind") == "fork" or labels.get("kind") == "fork"
+               or source.get("kind") == "fork" or md.get("fork") is True or labels.get("fork") is True)
+    if not is_fork:
+        return None
+    launched = source.get("first_launched_at")
+    if isinstance(launched, (int, float)) and not isinstance(launched, bool) and launched > 0:
+        return float(launched)
+    boundary = _parse_iso_epoch(source.get("fork_boundary_at"))
+    if boundary is not None:
+        return boundary
+    times = source.get("time") if isinstance(source.get("time"), dict) else {}
+    created = times.get("created")
+    if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0:
+        return float(created) / 1000.0
+    return None
+
+
+# @beacon[
+#   id=engine-meta@session_manager_number,
+#   slice_labels=opc-engine,opc-basic,
+#   kind=ast,
+#   comment=The one typed Manager-Session number reader: reads manager_session from session metadata, host labels, or the record itself and normalizes leading zeros and optional sub-session letter (e.g. '226' or '226-a'); never parses titles or prose.,
+# ]
+def session_manager_number(source) -> str | None:
+    """Normalized typed Manager-Session number (`'226'` or `'226-a'`) from metadata/labels, or None."""
+    if not isinstance(source, dict):
+        return None
+    md = metadata(source)
+    labels = source.get("labels") if isinstance(source.get("labels"), dict) else {}
+    for candidate in (md.get("manager_session"), labels.get("manager_session"), source.get("manager_session")):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        m = _MANAGER_NUMBER.fullmatch(str(candidate).strip())
+        if m:
+            return str(int(m[1])) + (m[2] or "").lower()
+    return None
 
 
 @dataclass(frozen=True)
@@ -141,7 +256,7 @@ class Owner:
 #   id=engine-meta@RunningOwners,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running; its callers import it here, the old name gone): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager, the title (flagged), the fork source and the manager_session stamp; disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
+#   comment=Meta's ownership ladder (spec VXED27 §4-§5 M1, moved in from oc_running; its callers import it here, the old name gone): a session's program or Manager from the registry binding, then the launch stamp's program, then the parent link (parentID, parent_seat, conductor_sid, conductor), the native Manager agent/role, the fork source and the manager_session stamp (no title ownership fallback); disagreements become a problem on the Owner, never a silent pick; label() is the one Program/Group header.,
 # ]
 class RunningOwners:
     def __init__(self, sessions, roots=None):
@@ -150,11 +265,15 @@ class RunningOwners:
         self.roots = {self.aliases[handle]: facts for handle, facts in (roots or {}).items()}
         self.program_names = {}
         for s in self.by_id.values():
-            title = str(s.get("title") or "")
-            m = CONDUCTOR_RE.match(title) if not s.get("parentID") else None
-            if m:
-                handle = program_handle(m.group(1))
-                self.program_names.setdefault(self.aliases.get(handle, handle), title[m.end():].lstrip(" ·"))
+            if not is_conductor_session(s):
+                continue
+            handle = program_handle(metadata(s).get("program"))
+            if handle:
+                title = str(s.get("title") or "")
+                prefix = _DISPLAY_CONDUCTOR_PREFIX.match(title)
+                display = title[prefix.end():].lstrip(" ·") if prefix else title.strip()
+                if display:
+                    self.program_names.setdefault(self.aliases.get(handle, handle), display)
         self.bindings = {}
         for handle, facts in self.roots.items():
             for sid in facts.get("registry", []):
@@ -173,8 +292,6 @@ class RunningOwners:
         candidates = self.bindings.get(sid, set())
         explicit = program_handle(md.get("program"))
         explicit = self.aliases.get(explicit, explicit)
-        hint = title_program(s)
-        hint = self.aliases.get(hint, hint)
         problems = []
         if s.get("metadata") is not None and not isinstance(s.get("metadata"), dict):
             problems.append("malformed metadata")
@@ -214,22 +331,16 @@ class RunningOwners:
                 o = linked[0]
                 result = Owner(o.kind, o.identity, o.evidence)
             elif not identities:
-                manager = MANAGER_RE.match(str(s.get("title") or ""))
-                # A Manager title on a quick fork is just a label; its explicit source
-                # is considered below. Native Manager sessions are keyed by their SID.
+                # Native Manager sessions are keyed by their SID via agent/role alone (never title words).
                 # Not a second Manager test: this keys display ownership; place reads is_manager (the one test).
-                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or manager):
+                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or s.get("role") == "Manager"):
                     result = Owner("manager", sid, "parent")
-                elif hint:
-                    result = Owner("program", hint, "title")
                 elif md.get("quick") and isinstance(md.get("forked_from"), str):
                     source = self.owner(md["forked_from"], (*path, sid))
                     if source.kind == "manager":
                         result = Owner("manager", source.identity, "fork source")
-                if result.kind == "unknown" and re.fullmatch(r"\d+(?:-[a-z])?", str(md.get("manager_session") or "")):
-                    result = Owner("manager-label", str(md["manager_session"]).zfill(3), "metadata stamp")
-            if hint and result.kind == "program" and hint != result.identity:
-                problems.append("title/program conflict")
+                if result.kind == "unknown" and (num := session_manager_number(s)):
+                    result = Owner("manager-label", num.zfill(3) if num.isdigit() else num, "metadata stamp")
         result = Owner(result.kind, result.identity, result.evidence,
                        "; ".join(dict.fromkeys([result.problem, *problems])).strip("; "))
         self.cache[sid] = result
@@ -282,8 +393,10 @@ class RunningOwners:
             return text + (" (metadata ownership; name unverified)" if evidenced else " (title-derived, unverified)")
         if owner.kind == "manager":
             s = self.by_id.get(owner.identity, {})
-            m = MANAGER_RE.match(str(s.get("title") or ""))
-            return f"Manager-Session-{m.group(1).zfill(3)}" if m else f"Manager {owner.identity}"
+            num = session_manager_number(s)
+            if num:
+                return f"Manager-Session-{num.zfill(3) if num.isdigit() else num}"
+            return f"Manager {owner.identity}"
         if owner.kind == "manager-label":
             return f"Manager-Session-{owner.identity} (metadata stamp)"
         return "Unknown ownership"
@@ -407,12 +520,12 @@ class ViewEntries:
                         numbered.setdefault(p, metadata(s).get("conductor_n"))
             for s in e.members:
                 md = metadata(s)
-                match = CONDUCTOR_RE.match(str(s.get("title") or "")) if not s.get("parentID") else None
-                # The label first: a Conductor's fork (kind fork) keeps its base's agent, never its role.
-                if s["id"] in bindings or (not s.get("parentID") and md.get("kind") not in ("seat", "helper", "warm", "fork")
-                                           and (match or s.get("agent") == "conductor")):
+                # Typed Conductor identity only: registry binding, kind/role conductor, or top-level conductor agent.
+                if is_conductor_session(s, bindings):
                     e.conductors.append(s)
-                    n = numbered.get(s["id"]) or (match.group(2) if match else None)
+                    n = numbered.get(s["id"])
+                    if n is None:
+                        n = md.get("conductor_n") if md.get("conductor_n") is not None else md.get("registry_n")
                     try:
                         e.numbers[s["id"]] = int(n)
                     except (TypeError, ValueError):
@@ -639,15 +752,17 @@ def started_by(session, launched_by=None) -> str | None:
 #   id=engine-meta@conductor_number,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The registry number of a session's Conductor (spec VXED27 §4 its Conductors in order, read for one session; §5 M13: the App's tree nests by it): its own tenure when the registry binds it (a program's Conductor), else the number its start stamped (conductor_n), else the tenure of the Conductor its start named, else a Conductor title's own [ap:P]-NNN. Pure over the facts and the program's tenures; None when none is known, never a guess from times.,
+#   comment=The registry number of a session's Conductor (spec VXED27 §4 its Conductors in order, read for one session; §5 M13: the App's tree nests by it): its own tenure when the registry binds it (a program's Conductor), else the number its start stamped (conductor_n or registry_n), else the tenure of the Conductor its start named; never parsed from titles. Pure over the facts and the program's tenures; None when none is known, never a guess from times.,
 # ]
 def conductor_number(session, tenures=(), conductor=None) -> int | None:
     """The number of this session's Conductor: its own registry tenure (``tenures``, its program's), else its start's
-    stamped ``conductor_n``, else the tenure of ``conductor`` (the Conductor its start named), else its own Conductor
-    title's number (``[ap:P]-NNN``); None when none is known."""
+    stamped ``conductor_n`` / ``registry_n``, else the tenure of ``conductor`` (the Conductor its start named);
+    None when none is known (never parsed from title words)."""
     bound = {t.get("session"): t.get("number") for t in tenures or () if t.get("session")}
-    for value in (bound.get(session.get("id")), metadata(session).get("conductor_n"), bound.get(conductor),
-                  parse_title(session.get("title")).get("number")):
+    md = metadata(session)
+    labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+    for value in (bound.get(session.get("id")), md.get("conductor_n"), md.get("registry_n"),
+                  labels.get("registry_n"), labels.get("conductor_n"), bound.get(conductor)):
         try:
             number = int(value)
         except (TypeError, ValueError):
@@ -764,83 +879,35 @@ def role_block(row) -> str:
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
 
-# The role words of a session or socket title (moved in from oc_telemetry, which imports them): (role, pattern), first
-# match wins, authors and helpers before the roles they serve.
-ROLE_RULES = (
-    ("CONDUCTOR", re.compile(r"\bCONDUCTOR\b")),
-    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b")),
-    ("PROMPT AUTHOR", re.compile(r"\bPROMPT AUTHOR\b")),
-    ("CONSOLIDATOR", re.compile(r"\bCONSOLIDATOR\b")),
-    ("RECON", re.compile(r"\bRECON\b")),
-    ("SERIES AUTHOR", re.compile(r"\bSERIES AUTHOR\b")),
-    ("TEST AUTHOR", re.compile(r"\bTEST AUTHOR\b")),
-    ("READINESS READER", re.compile(r"\bREADINESS READER\b")),
-    ("PIECE CHECKER", re.compile(r"\bPIECE CHECKER\b")),
-    ("STEP DOWN IMPLEMENTER", re.compile(r"\bSTEP DOWN IMPLEMENTER\b")),
-    ("STEP UP IMPLEMENTER", re.compile(r"\bSTEP UP IMPLEMENTER\b")),
-    ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
-    ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
-    ("STRICTNESS PASS", re.compile(r"\bSTRICTNESS\b|\bstrictness pass\b")),
-    ("FINDINGS AUDITOR", re.compile(r"\bFINDINGS AUDITOR\b|· Findings ·|\bAudit \d|\bspec audit\b|\bpost-revision audit\b")),
-    ("ADJUDICATOR", re.compile(r"\bADJUDICATOR\b")),
-)
-# Mixed-case and role words the uppercase rules miss, used only when ROLE_RULES misses (so an existing first match,
-# CONSOLIDATOR before "spec author", is unchanged). A quick worker's role is this word; none stays unclassified.
-ROLE_WORDS = (
-    ("CONDUCTOR", re.compile(r"\bconductor\b", re.I)),
-    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b", re.I)),
-    ("PROMPT AUTHOR", re.compile(r"\bprompt author\b", re.I)),
-    ("SERIES AUTHOR", re.compile(r"\bseries author\b", re.I)),
-    ("TEST AUTHOR", re.compile(r"\btest author\b", re.I)),
-    ("READINESS READER", re.compile(r"\breadiness reader\b", re.I)),
-    ("PIECE CHECKER", re.compile(r"\bpiece checker\b", re.I)),
-    ("SPEC AUTHOR", re.compile(r"\bspec author\b", re.I)),
-    ("CONSOLIDATOR", re.compile(r"\bconsolidator\b", re.I)),
-    ("CONSOLIDATION AUDITOR", re.compile(r"\bconsolidation auditor\b", re.I)),
-    ("RECON", re.compile(r"\brecon\b", re.I)),
-    ("TEST ANALYST", re.compile(r"\btest analyst\b", re.I)),
-    ("NAVIGATOR", re.compile(r"\bnavigator\b", re.I)),
-    ("PLANNER", re.compile(r"\bplanner\b", re.I)),
-    ("FOCUSED AUDITOR", re.compile(r"\bfocused auditor\b", re.I)),
-    ("WHOLE-UNIT AUDITOR", re.compile(r"\bwhole-?unit auditor\b", re.I)),
-    ("FINDINGS AUDITOR", re.compile(r"\bfindings auditor\b|· Findings ·|\baudit \d|\bspec audit\b|\bpost-revision audit\b", re.I)),
-    ("ADJUDICATOR", re.compile(r"\badjudicat", re.I)),
-    ("IMPLEMENTER", re.compile(r"\bimplementer\b", re.I)),
-    ("STRICTNESS PASS", re.compile(r"\bstrictness(?: pass)?\b", re.I)),
-)
-
-
-def title_role(title) -> str | None:
-    """The role word in a session or socket title (``ROLE_RULES``, then ``ROLE_WORDS``), or None. No role word is not
-    an implementer."""
-    text = str(title or "")
-    for role, rx in ROLE_RULES:
-        if rx.search(text):
-            return role
-    for role, rx in ROLE_WORDS:
-        if rx.search(text):
-            return role
-    return None
+# Canonical structured role names accepted in typed `session_role:` / `seat_role` labels (never matched in titles).
+ROLE_NAMES: frozenset[str] = frozenset((
+    "CONDUCTOR", "HELPER", "PROMPT AUTHOR", "CONSOLIDATOR", "CONSOLIDATION AUDITOR", "RECON", "SERIES AUTHOR",
+    "TEST AUTHOR", "READINESS READER", "PIECE CHECKER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER",
+    "IMPLEMENTER", "SPEC AUTHOR", "STRICTNESS PASS", "STRICTNESS", "TEST ANALYST", "NAVIGATOR", "PLANNER",
+    "FOCUSED AUDITOR", "WHOLE-UNIT AUDITOR", "WHOLE UNIT AUDITOR", "FINDINGS AUDITOR", "ADJUDICATOR",
+))
 
 
 def label_role(value) -> str | None:
-    """A socket's ``session_role:`` value (up to three words, e.g. 'IMPLEMENTER · agent …' captured as IMPLEMENTER) →
-    a role name: the longest leading run of words that names a role exactly, else None."""
+    """A socket's ``session_role:`` or typed ``seat_role`` value → canonical role name: the longest leading run
+    of words that names a known structured role exactly, else None."""
     words = str(value or "").replace("_", " ").upper().split()
-    names = {role for role, _rx in ROLE_RULES} | {role for role, _rx in ROLE_WORDS} | {"STRICTNESS"}
     for n in range(len(words), 0, -1):
         v = " ".join(words[:n])
-        if v in names:
-            return "STRICTNESS PASS" if v == "STRICTNESS" else v
+        if v in ROLE_NAMES:
+            if v == "STRICTNESS":
+                return "STRICTNESS PASS"
+            if v == "WHOLE UNIT AUDITOR":
+                return "WHOLE-UNIT AUDITOR"
+            return v
     return None
 
 
 # The ledger's own words for a seat (usage_db_sources.role's readings, and the allocator's ladder words) that the
 # codebook's word tables (oc_stamp.ROLE_ROWS, AUDIT_ROLES) do not hold, each → the row it reads as. "quick worker" is
-# a quick seat whose launch named no role (its title's slot says QUICK or WORKER); every reader before Meta read it as
-# doing the work (posture's W1 groups, the allocator's Stage 1 blocks), so it reads as the IMPL family. An auditor whose
-# family no container names reads as "AUDIT.‹position›" (oc_stamp.role_row's None: the family is unknown, the position
-# is not).
+# a quick seat whose launch named no role; every reader before Meta read it as doing the work (posture's W1 groups,
+# the allocator's Stage 1 blocks), so it reads as the IMPL family. An auditor whose family no container names reads
+# as "AUDIT.‹position›" (oc_stamp.role_row's None: the family is unknown, the position is not).
 LEDGER_ROWS: dict[str, str] = {
     "conductor": "CONDUCTOR", "conductor fork": "CONDUCTOR.fork", "manager": "MANAGER",
     "helper": "HELPER", "quick helper": "HELPER", "subagent": "HELPER",
@@ -857,9 +924,9 @@ AGENT_ROWS: dict[str, str] = {"conductor": "CONDUCTOR", **{agent: "MANAGER" for 
 
 
 def word_row(word) -> str | None:
-    """The row one role word reads as, or None: the ledger's own words (``LEDGER_ROWS``), then the codebook's
-    (``oc_stamp.role_row``: ``ROLE_ROWS``, and ``AUDIT_ROLES`` where the role fixes its family), then an auditor of no
-    known family by its position (``AUDIT.findings``)."""
+    """The row one structured role word reads as, or None: the ledger's own words (``LEDGER_ROWS``), then the
+    codebook's (``oc_stamp.role_row``: ``ROLE_ROWS``, and ``AUDIT_ROLES`` where the role fixes its family), then
+    an exact ``AUDIT_ROLES`` auditor of no known family by its position (``AUDIT.findings``)."""
     import oc_stamp
     key = " ".join(str(word or "").replace("_", " ").casefold().split())
     if not key or key == "unknown":
@@ -870,8 +937,8 @@ def word_row(word) -> str | None:
     if found:
         return found
     spaced = re.sub(r"[\s-]+", " ", key)
-    if spaced in oc_stamp.AUDIT_ROLES or "auditor" in spaced:
-        return "AUDIT." + oc_stamp.AUDIT_ROLES.get(spaced, (None, "single"))[1]
+    if spaced in oc_stamp.AUDIT_ROLES:
+        return "AUDIT." + oc_stamp.AUDIT_ROLES[spaced][1]
     return None
 
 
@@ -879,20 +946,19 @@ def word_row(word) -> str | None:
 #   id=engine-meta@role_reading,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the one derived reading every role reader's no-row path takes: the ledger's seat_role through word_row (LEDGER_ROWS, then oc_stamp.ROLE_ROWS / AUDIT_ROLES), title or agent words only where the ledger holds neither, else unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
 # ]
 def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
     """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read
-    row) as given; with none, one derived reading (ruling [ap:72T3YU] item 3): the ledger's ``seat_role`` through
-    ``word_row``; title or agent words only where the ledger holds neither (no word, or ``unknown``); what still has
-    none reads ``unknown``. → (the row, derived)."""
+    row) as given; with none, the ledger's typed ``seat_role`` through ``word_row``, else ``AGENT_ROWS`` for the
+    session's typed ``agent``; never guesses from ``title``. What still has none reads ``unknown``. → (the row, derived)."""
     code = str(row or "").strip()
     if code:
         return code, False
     held = " ".join(str(seat_role or "").split())
     if held and held.casefold() != "unknown":
         return word_row(held) or "unknown", True
-    found = AGENT_ROWS.get(str(agent or "").strip().casefold()) or word_row(title_role(title))
+    found = AGENT_ROWS.get(str(agent or "").strip().casefold())
     return found or "unknown", True
 
 
@@ -906,58 +972,28 @@ def program_of_row(stamp_program, root, kind=None) -> str | None:
     return None
 
 
-_TITLE_LEG = re.compile(r"·\s*Leg\s+(\d+)\b", re.I)
-_TITLE_STATUS = re.compile(r"·\s*(done|continues|partial|failed|superseded|running|dispatched)\s*(?:·|$|#)", re.I)
-_TITLE_HEAD = re.compile(r"^\s*(?:\S*\s*)?(?:DISPATCHED\s*·\s*)?(?:RESULT\s*·\s*)?(?:⚡\s*)?(?:QUICK\s*·\s*)?", re.I)
-
-
-def parse_title(title: str | None) -> dict:
-    """One title read one way (§4 *its socket, line and leg*; the parser four regex copies become in M1a):
-    ``{program, number, seat, line, leg, status}``: a Conductor's ``[ap:P]-NNN`` (program, number), a seat's
-    ``[ap:P] ▸`` (program, seat), a socket's ``· Leg N ·`` with the line its words before it name, and the status word
-    a socket's title carries (``done · continues · partial · failed · superseded``)."""
-    text = " ".join(str(title or "").split())
-    out = {"program": None, "number": None, "seat": False, "line": None, "leg": None, "status": None}
-    m = CONDUCTOR_RE.match(text)
-    if m:
-        out["program"], out["number"] = program_handle(m.group(1)), int(m.group(2))
-    else:
-        m = SEAT_RE.match(text)
-        if m:
-            out["program"], out["seat"] = program_handle(m.group(1)), True
-    leg = _TITLE_LEG.search(text)
-    if leg:
-        out["leg"] = int(leg.group(1))
-        parts = [p.strip() for p in re.sub(r"\[ap:[A-Z0-9]+\]", "", text[:leg.start()], flags=re.I).split("·")]
-        words = [p for p in parts if p and not re.fullmatch(r"(?:\W+\s*)?(?:DISPATCHED|RESULT|QUICK)?", p, re.I)]
-        out["line"] = words[-1] if words else None
-    status = _TITLE_STATUS.search(text)
-    if status:
-        out["status"] = status.group(1).lower()
-    return out
-
-
 LEG_STATES = ("dispatched", "running", "done", "continues", "partial", "failed", "superseded")
 
 
+# @beacon[
+#   id=engine-meta@leg_status,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=A leg's status and its newest marker heading (§4) through the shared oc_landing.read_landing reader (no title-word status fallback): Result → done, PARTIAL → partial, none (including a later Continuation) → running once a session started, dispatched before. → (status, heading).,
+# ]
 def leg_status(note: str | None, title: str | None = None, *, started: bool = False) -> tuple[str, str | None]:
-    """A leg's status and its newest marker heading (§4): a socket whose newest marker heading is a ``## Result`` is
-    done (``continues`` when its title says so), a ``## PARTIAL`` partial, a later ``## Continuation`` cancels a landing
-    (oc_socket_wait.landed's rule, read through it); else ``running`` once a session started, ``dispatched`` before.
+    """A leg's status and its newest marker heading (§4) through ``oc_landing.read_landing``: a socket whose newest
+    marker heading is ``## Result`` is ``done``, ``## PARTIAL`` is ``partial``, a later ``## Continuation`` cancels
+    a landing; else ``running`` once a session started, ``dispatched`` before. Title words are never parsed.
     → (status, heading)."""
-    from oc_socket_wait import landed
-    found = landed(note or "")
-    words = parse_title(title).get("status")
-    if found:
-        kind, index = found
-        heading = (note or "").splitlines()[index].strip()
-        if kind == "PARTIAL":
+    from oc_landing import read_landing
+    found = read_landing(note or "")
+    if found.state != "none" and found.line is not None:
+        lines = (note or "").splitlines()
+        heading = lines[found.line].strip() if 0 <= found.line < len(lines) else ""
+        if found.state == "partial":
             return "partial", heading
-        if words in ("continues", "failed", "superseded"):
-            return words, heading
         return "done", heading
-    if words == "superseded":
-        return "superseded", None
     return ("running" if started else "dispatched"), None
 
 
@@ -984,14 +1020,15 @@ def _ap_in(value) -> str | None:
 #   id=engine-meta@socket_marks,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A socket note's landing marks (R7 of [ap:2QSGA4], what unit 1's ring compared): landed (Result, PARTIAL or None, oc_socket_wait.landed's rule: a later Continuation cancels), marker (the newest marker line as ‹line›:‹heading›, so a second landing on one socket is told apart) and human (the landed Result section's own For the human → pointer, never a prompt example, an older Result or a fenced record).,
+#   comment=A socket note's landing marks (R7 of [ap:2QSGA4], what unit 1's ring compared) via oc_landing.read_landing: landed (Result, PARTIAL or None; a later Continuation cancels), marker (the newest marker line as ‹line›:‹heading›, so a second landing on one socket is told apart) and human (the landed Result section's own For the human → pointer, never a prompt example, an older Result or a fenced record).,
 # ]
 def socket_marks(note: str | None) -> dict:
-    from oc_socket_wait import landed
-    found = landed(note or "")
-    if not found:
+    from oc_landing import read_landing
+    found = read_landing(note or "")
+    if found.state == "none" or found.line is None:
         return {"landed": None, "marker": None, "human": None}
-    kind, at = found
+    kind = "Result" if found.state == "result" else "PARTIAL"
+    at = found.line
     lines = (note or "").splitlines()
     marker = f"{at}:{lines[at].strip()}" if 0 <= at < len(lines) else f"{at}:"
     return {"landed": kind, "marker": marker, "human": _section_human(lines, at) if kind == "Result" else None}
@@ -1950,6 +1987,6 @@ def place(session: dict, owner: Owner, holds: str | None = None) -> str:
         if session.get("parentID"):
             return "SUB_SESSION"
         return "QUICK_JOB"
-    if md.get("kind") == "boom" or str(session.get("title") or "").lower().startswith("boom"):
+    if is_boom_session(session):
         return "BOOM"
     return "UNPLACED"

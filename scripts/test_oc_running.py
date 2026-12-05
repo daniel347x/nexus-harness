@@ -39,7 +39,7 @@ class Ownership(unittest.TestCase):
         self.assertEqual(owners.owner("full").evidence, "registry")
 
     def test_manager_native_lead_and_top_level_helper_with_null_program(self):
-        sessions = [session("manager", "Manager-Session-169", agent="manager"),
+        sessions = [session("manager", "Manager-Session-169", agent="manager", md={"manager_session": "169"}),
                     session("lead", "Investigate boom", parent="manager", agent="manager-quick"),
                     session("helper", md={"kind": "helper", "program": None, "socket": "[ap:SOCKET]", "parent_seat": "lead"})]
         o = RunningOwners(sessions)
@@ -89,7 +89,8 @@ class Ownership(unittest.TestCase):
         self.assertEqual(owners.program_names, {"[ap:PROG01]": "Real name"})
 
     def test_seat_helper_native_descendant_and_legacy_conductor_link(self):
-        sessions = [session("c", "[ap:PROG01]-002 · Work", agent="conductor"),
+        sessions = [session("c", "[ap:PROG01]-002 · Work", agent="conductor",
+                            md={"kind": "conductor", "program": "[ap:PROG01]", "conductor_n": 2}),
                     session("seat", md={"program": "PROG01", "kind": "seat", "conductor_sid": "c"}),
                     session("helper", md={"kind": "helper", "parent_seat": "seat"}),
                     session("nested", parent="helper"), session("legacy", md={"conductor": "c"})]
@@ -122,8 +123,8 @@ class Ownership(unittest.TestCase):
         self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 6)
 
     def test_conflicting_parents_and_duplicate_registry_do_not_guess(self):
-        sessions = [session("a", "Manager-Session-169", agent="manager"),
-                    session("b", "[ap:PROG01]-001"),
+        sessions = [session("a", "Manager-Session-169", agent="manager", md={"manager_session": "169"}),
+                    session("b", "[ap:PROG01]-001", md={"program": "[ap:PROG01]", "kind": "conductor"}),
                     session("child", parent="a", md={"parent_seat": "b"}), session("bound")]
         o = RunningOwners(sessions, {"[ap:PROG01]": facts("bound"), "[ap:OTHER1]": facts("bound")})
         self.assertEqual(o.owner("child").kind, "unknown")
@@ -137,10 +138,10 @@ class Ownership(unittest.TestCase):
                     session("irrelevant", "[ap:OLD001]-001")]
         self.assertEqual(RunningOwners(sessions).candidates(["c"]), ["[ap:PROG01]"])
 
-    def test_title_only_heading_is_group_not_certified_program(self):
+    def test_title_only_heading_is_unknown_not_a_program(self):
         owners = RunningOwners([session("c", "[ap:PROG01]-001 · A name")])
-        self.assertTrue(owners.label(owners.owner("c")).startswith("Group [ap:PROG01]"))
-        self.assertIn("unverified", owners.label(owners.owner("c")))
+        self.assertEqual(owners.owner("c").kind, "unknown")
+        self.assertEqual(owners.label(owners.owner("c")), "Unknown ownership")
 
     def test_verified_uuid_and_ap_alias_are_one_program_not_a_registry_conflict(self):
         uuid = "12345678-1234-1234-1234-123456789012"
@@ -153,7 +154,8 @@ class Ownership(unittest.TestCase):
 
 class Output(unittest.TestCase):
     def test_idle_parent_and_both_active_do_not_duplicate_or_claim_waiting(self):
-        sessions = [session("m", "Manager-Session-169", agent="manager"), session("child", parent="m")]
+        sessions = [session("m", "Manager-Session-169", agent="manager", md={"manager_session": "169"}),
+                    session("child", parent="m")]
         one = R.render_running({"child": {"type": "running"}}, sessions)
         self.assertIn("1 active sessions", one)
         self.assertEqual(sum(line.startswith("  ") for line in one.splitlines()), 1)
@@ -218,7 +220,8 @@ class Lean(unittest.TestCase):
 
     def test_shared_program_header_grammar_registry_metadata_title(self):
         title = RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")])
-        self.assertEqual(title.label(title.owner("c")), "Group [ap:PROG01] · A name (title-derived, unverified)")
+        self.assertEqual(title.owner("c").kind, "unknown")
+        self.assertEqual(title.label(title.owner("c")), "Unknown ownership")
         meta = RunningOwners([session("seat", md={"program": "PROG01"})])
         self.assertEqual(meta.label(meta.owner("seat")),
                          "Program [ap:PROG01] · name unavailable (metadata ownership; name unverified)")
@@ -234,7 +237,7 @@ class Lean(unittest.TestCase):
         self.assertIn(label, R.render_running({"c": {"type": "running"}}, sessions, roots))
 
     def test_render_running_groups_independent_manager_jobs_separately(self):
-        sessions = [session("m", "Manager-Session-169", agent="manager"),
+        sessions = [session("m", "Manager-Session-169", agent="manager", md={"manager_session": "169"}),
                     session("j1", "Job one", parent="m", agent="manager-quick"),
                     session("j2", "Job two", parent="m", agent="manager-quick")]
         out = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions)
@@ -259,7 +262,7 @@ class Lean(unittest.TestCase):
         self.assertIn("ownership UNKNOWN", out)
 
     def test_active_warm_is_retained_but_not_a_recent_job(self):
-        rows = [session("c", "[ap:PROG01]-001", agent="conductor"),
+        rows = [session("c", "[ap:PROG01]-001", agent="conductor", md={"program": "PROG01", "kind": "conductor"}),
                 session("warm", md={"program": "PROG01", "kind": "warm"})]
         out = R.render_running({"c": {}, "warm": {}}, rows)
         self.assertIn("2 active sessions", out)
@@ -269,15 +272,17 @@ class Lean(unittest.TestCase):
         self.assertIn("  warm ·", R.render_running({"warm": {}}, rows[1:]))
 
     def test_lean_entry_recent_live_else_current_conductor_plus_two_workers(self):
-        sessions = [session("c1", "[ap:PROG01]-001 · A name", agent="conductor"),
-                    session("c2", "[ap:PROG01]-002 · A name", agent="conductor"),
+        sessions = [session("c1", "[ap:PROG01]-001 · A name", agent="conductor",
+                            md={"program": "PROG01", "kind": "conductor", "conductor_n": 1}),
+                    session("c2", "[ap:PROG01]-002 · A name", agent="conductor",
+                            md={"program": "PROG01", "kind": "conductor", "conductor_n": 2}),
                     *[session(f"w{i}", parent="c2") for i in range(4)]]
         newest = session("wx", parent="c1")
         newest["time"] = {"updated": 99}
         sessions.append(newest)
         view = ViewEntries(sessions)
         program = view.groups[("program", "[ap:PROG01]")]
-        self.assertTrue(R.render_lean_entry(view, program, True, {})[0].startswith("Group [ap:PROG01]"))
+        self.assertTrue(R.render_lean_entry(view, program, True, {})[0].startswith("Program [ap:PROG01]"))
         # No live session: the current conductor plus the entry's newest up to two workers
         # program-wide (wx sits under the older conductor c1).
         self.assertEqual(self.rows(R.render_lean_entry(view, program, True, {})), ["c2", "wx", "w0"])
@@ -309,7 +314,8 @@ class Reads(unittest.TestCase):
         return code, buf.getvalue(), get, listing, roots
 
     def test_all_directory_inventory_short_deadline_and_no_workflowy(self):
-        code, out, get, listing, roots = self.run_mode({"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001")], True)
+        code, out, get, listing, roots = self.run_mode(
+            {"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})], True)
         self.assertEqual(code, 0)
         get.assert_called_once_with("/api/session/active", timeout=R.ACTIVE_SECONDS)
         self.assertEqual(listing.call_args.args, ("/api/session",))
@@ -320,7 +326,7 @@ class Reads(unittest.TestCase):
 
     def test_database_inventory_needs_no_server_listing(self):
         code, out, _, listing, _ = self.run_mode({"c": {"type": "running"}}, [], True,
-                                                 db=[session("c", "[ap:PROG01]-001")])
+                                                 db=[session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})])
         self.assertEqual(code, 0)
         listing.assert_not_called()
         self.assertIn("[ap:PROG01]", out)
@@ -335,7 +341,7 @@ class Reads(unittest.TestCase):
 
     def test_default_no_workflowy_and_verification_is_opt_in(self):
         active = {"c": {"type": "running"}}
-        sessions = [session("c", "[ap:PROG01]-001")]
+        sessions = [session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})]
         _, _, _, _, roots = self.run_mode(active, sessions)
         roots.assert_not_called()
         _, _, _, _, roots = self.run_mode(active, sessions, verify_programs=True)

@@ -39,7 +39,7 @@ class SidebarRoles(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = FleetHost([
-            host_record(MANAGER, cwd=MANAGERS, started_at=3000.0),
+            labelled(host_record(MANAGER, cwd=MANAGERS, started_at=3000.0), manager_session='183'),
             labelled(host_record(QUICK, role='worker', cwd=QUICKS, started_at=2900.0),
                      title='[ap:X] ▸ ⚡ quick worker · task', kind='seat', quick=True, manager_session='183'),
             labelled(host_record(CONDUCTOR, role='conductor', cwd=HOME, started_at=2800.0),
@@ -95,9 +95,9 @@ class SidebarRoles(unittest.TestCase):
         twin = rows[('native', QUICK)]
         self.assertEqual((twin['displayRole'], twin['roleSource'], twin['hostTwin']), ('quick-worker', 'host-twin', True))
         self.assertNotIn('sessionLabel', twin)
-        self.assertEqual((rows[('native', OLD_MANAGER)]['displayRole'], rows[('native', OLD_MANAGER)]['roleSource']),
-                         ('manager', 'folder'))
-        self.assertEqual(rows[('native', OLD_MANAGER)]['sessionLabel'], 'Manager-Session-183')
+        # A native transcript with no host record does not infer Manager-Session-N from user prose.
+        self.assertNotIn('sessionLabel', rows[('native', OLD_MANAGER)])
+        self.assertNotIn('displayRole', rows[('native', OLD_MANAGER)])
         self.assertNotIn('displayRole', rows[('native', PROBE)])  # manager-sessions probes are not Managers
         self.assertEqual(folder_role('/x/quick-worker'), 'quick-worker')
         self.assertEqual(folder_role('E:\\repos\\manager-sessions', True), 'manager')

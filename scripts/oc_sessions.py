@@ -120,8 +120,6 @@ SNAPSHOT_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"  # 📸 OpenCode SNAPSHOT
 SNAPSHOT_PREFIX = "📸 Snapshot ·"                       # program-monitoring snapshots (legacy names match too)
 SHELF_SNAPSHOT_PREFIX = "📸 Shelf Snapshot ·"            # shelf snapshots (mode 'shelves'; Dan, Manager-Session-075)
 PROGRAM_SNAPSHOT_PREFIX = "📸 Program Snapshot ·"        # --program snapshots (mode 'scoped'; Dan, Manager-Session-132): never replace the full one
-SEAT_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})\s*▸\s*(seat|warm|helper)\b", re.I)
-CONDUCTOR_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})(?!\s*▸)\b")
 SUBAGENT_SUFFIX_RE = re.compile(r"\s*\(@[\w.\-]+ subagent\)\s*$")
 RECENT_UNATTRIBUTED_S = 24 * 3600
 MAX_UNATTRIBUTED_LISTED = 10
@@ -373,8 +371,9 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
     placed = {n.sid: n for p in programs.values() for top in p.nodes() for n in _postorder(top)}
     for s in sessions:
         node = placed.get(s["id"])
-        kind = node.kind if node else (s.get("metadata") or {}).get("kind")
-        if kind in SEAT_KINDS or SEAT_TITLE_RE.match(s.get("title") or ""):
+        md = s.get("metadata") or {}
+        kind = node.kind if node else md.get("kind")
+        if kind in SEAT_KINDS or kind == "fork" or md.get("fork") or md.get("seat_base") or md.get("warm_sid"):
             s.update(_account_session(s))
     unattributed = [s for s in sessions if s["id"] not in placed]
     progs = [p for p in programs.values() if p.nodes() or p.handle in wants]
@@ -411,7 +410,7 @@ def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[
 #   id=oc_sessions@lay_out,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's members (Meta's) laid out by each session's own links, display only: the registry's tenures as conductors (a top-level member titled [ap:P]-NNN at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program under the conductor their conductor_n / conductor_sid / title number names (a helper its Conductor leads directly too), a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
+#   comment=One program's members (Meta's) laid out by each session's own links and typed metadata, display only: the registry's tenures as conductors (else a top-level conductor-typed member carrying conductor_n at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program in metadata under the conductor their conductor_n / conductor_sid names (a helper its Conductor leads directly too), a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
 # ]
 def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict] | None = None) -> None:
     """Fill ``p.conductors`` and ``p.orphans`` from Meta's members (the OpenCode list's session dicts) and tenures
@@ -425,11 +424,20 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
         sid, n = t.get("session"), int(t.get("number") or 0)
         if sid in mine and sid not in nodes and n not in p.conductors:
             nodes[sid] = p.conductors[n] = Node(mine[sid], "conductor")
-    for s in ordered:                                                             # … then a top-level conductor title
-        m = CONDUCTOR_TITLE_RE.match(s.get("title") or "")
-        if m and m.group(1) == p.core and s["id"] not in nodes and not s.get("parentID") \
-                and int(m.group(2)) not in p.conductors:
-            nodes[s["id"]] = p.conductors[int(m.group(2))] = Node(s, "conductor")
+    for s in ordered:                                                             # … then typed conductor metadata
+        md = s.get("metadata") or {}
+        if s["id"] in nodes or s.get("parentID") or _md_core(md.get("program")) != p.core:
+            continue
+        if md.get("fork_source") == "conductor" or md.get("kind") in ("seat", "helper", "warm", "fork"):
+            continue
+        if md.get("kind") != "conductor" and s.get("agent") != "conductor":
+            continue
+        try:
+            n = int(md.get("conductor_n"))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 999 and n not in p.conductors:
+            nodes[s["id"]] = p.conductors[n] = Node(s, "conductor")
     cond_of = {node.sid: n for n, node in p.conductors.items()}
 
     def root_conductor(s: dict) -> str | None:
@@ -448,21 +456,20 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
     for s in workers:
         (nodes.get(s["parentID"]) or nodes[root_conductor(s)]).children.append(nodes[s["id"]])
 
-    # 3 · seats and warms: top-level members naming the program (metadata or `[ap:PROG]-NNN ▸ seat|warm` title)
+    # 3 · seats and warms: top-level members naming the program in metadata
     for s in ordered:
         if s["id"] in nodes or s.get("parentID"):
             continue
         md = s.get("metadata") or {}
-        m = SEAT_TITLE_RE.match(s.get("title") or "")
-        if not (_md_core(md.get("program")) or m):
-            continue                                   # named by no stamp or title: a link places it (4), or 5
-        kind = str(md.get("kind") or (m.group(3).lower() if m else "seat"))
+        if not _md_core(md.get("program")):
+            continue                                   # named by no stamp: a link places it (4), or 5
+        kind = str(md.get("kind") or "seat")
         kind = kind if kind in KIND_EMOJI else "seat"
         # Cached helpers are top-level forks too: left for step 4 so their work rolls up under the lead, just like
         # fresh helpers with parentID; never attached twice. A helper its Conductor leads directly stays here (under it).
         if kind == "helper" and md.get("parent_seat") in linked and md.get("parent_seat") not in cond_of:
             continue
-        n = md.get("conductor_n") or (int(m.group(2)) if m else None)
+        n = md.get("conductor_n")
         if not n and md.get("conductor_sid") in cond_of:
             n = cond_of[md["conductor_sid"]]
         if not n and md.get("conductor") in cond_of:            # oc_ask --parent (pre-055 key)
