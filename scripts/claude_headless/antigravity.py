@@ -149,11 +149,38 @@ def host_id(value):
     return sid
 
 
+def _is_current_turn_result(record, result):
+    """Per-turn delivery scope matching Delivery.is_current_turn: earlier turns remain visible history."""
+    current = record.get('last_input_uuid')
+    if not current:
+        return True
+    if result.get('input_uuid'):
+        return result['input_uuid'] == current
+    before = record.get('current_turn_before_step')
+    if type(before) is int and before >= 0 and type(result.get('native_step_index')) is int:
+        return result['native_step_index'] > before
+    return True
+
+
+def _validate_result_boundary(boundary, execution_id, message_uuid):
+    """Validate an optional per-input Result attribution boundary stored on the receipt."""
+    if boundary is None:
+        return None
+    if not isinstance(boundary, dict):
+        raise ValueError('result_boundary must be a JSON object')
+    keys = ('execution_id', 'socket', 'message_uuid', 'marker')
+    if set(boundary) != set(keys) or not all(isinstance(boundary.get(k), str) and boundary[k] for k in keys):
+        raise ValueError('result_boundary must contain nonempty execution_id, socket, message_uuid and marker')
+    if boundary['execution_id'] != execution_id or boundary['message_uuid'] != message_uuid:
+        raise ValueError('result_boundary must match this execution and message UUID')
+    return copy.deepcopy(boundary)
+
+
 # @beacon[
 #   id=opc@agy_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Keep one six-value native oracle: a gone owner is done only on positive settled facts and otherwise needs attention regardless of its historical own turn; pending observation never fabricates completion.,
+#   comment=Keep one six-value native oracle with per-turn delivery scoping (earlier-turn compacted results stay visible history without latching attention): a gone owner is done only on positive settled facts and otherwise needs attention regardless of its historical own turn; pending observation never fabricates completion.,
 # ]
 def phase(record, delivery):
     """One native oracle: a gone owner's stored turn is history, never live work."""
@@ -163,7 +190,7 @@ def phase(record, delivery):
         return 'attention'
     if record.get('native_model_mismatch'):
         return 'attention'
-    bad = [r for r in delivery['results'] if r.get('required') and
+    bad = [r for r in delivery['results'] if r.get('required') and _is_current_turn_result(record, r) and
            r['state'] in ('incomplete', 'unknown', 'compacted')]
     if bad:
         return 'attention'
@@ -228,6 +255,7 @@ def work_status(record, report):
     if record.get('owner') == 'gone' and status == 'attention':
         reasons.append(GONE_UNSETTLED_REASON)
     reasons.extend(row['reason'] for row in report['results'] if row.get('required') and
+                   _is_current_turn_result(record, row) and
                    row['state'] in ('incomplete', 'unknown', 'compacted'))
     return {'phase': status, 'terminal_error': error, 'reasons': reasons,
             'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
@@ -396,7 +424,7 @@ def mcp_preload_outcome(record):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; bind session/new identity in frame order; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
+#   comment=Own one ACP writer and exact turn-bounded immutable receipts on channels or legacy pipes with optional only_if_idle typed SendBusy gating and per-input result boundaries; bind session/new identity in frame order; close a positively logged failed MCP preload before first input (terminating a channels O_RDWR frontend after session/close) with typed never-written facts; commit frames and offsets, reconcile late replies without replay, retain structured errors and exit evidence, and preserve warm ownership.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -886,49 +914,118 @@ class Native:
                 future.set_exception(RuntimeError('native process exited; uncertain input is not replayed'))
         self.pending.clear()
 
+    def idle_blocker(self, *, include_tasks=False):
+        """Shared idle gate for only_if_idle send and bounded close; mirrors Claude host's SendBusy reasons plus not_ready."""
+        if (self.record.get('state') != 'ready' or not self.record.get('setup_complete') or
+                not (self.record.get('choices') or {}).get('verified') or
+                (self.process is not None and self.process.returncode is not None)):
+            return ('not_ready', 'native frontend is not ready')
+        if self.record.get('own_turn') != 'idle' or self.record.get('active_response'):
+            return ('own_turn', 'the native session is working on its own turn')
+        if self.record.get('pending_inputs'):
+            return ('pending_input', 'an earlier input is still unresolved')
+        if self.record.get('wake_pending') is True:
+            return ('wake_due', 'a background task wake-up turn is due')
+        if self.record.get('native_retry_active'):
+            return ('retry', 'native retry unsettled')
+        if include_tasks:
+            tasks = self.record.get('tasks') or {}
+            if tasks.get('items') or self.record.get('fully_idle') is False:
+                return ('wake_due', 'background work is still running')
+        return None
+
     def reconcile_receipts(self):
+        """Reconcile input receipts strictly inside each receipt's own turn; consumed identity and completed receipts are immutable."""
         rows = self.transcript.rows()
+        receipts = sorted(
+            (r for r in self.store.agy_records('receipt', self.sid) if r['generation'] == self.record['generation']),
+            key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
         pending = []
-        for receipt in self.store.agy_records('receipt', self.sid):
-            if receipt['generation'] != self.record['generation']:
-                continue
-            expected = '<USER_REQUEST>\n' + receipt['submitted'] + '\n</USER_REQUEST>'
-            matches = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
-                       and row['step_index'] > receipt['native_before_step']
-                       and any(text == receipt['submitted'] or text.startswith(expected)
-                               for text in row['content_texts'])]
-            if len(matches) == 1:
-                receipt.update(consumed=True, consumption_cursor=matches[0]['cursor'],
-                               consumption_step=matches[0]['step_index'])
-            elif len(matches) > 1:
-                receipt.update(consumption_unknown='multiple native explicit inputs match this receipt')
+        for idx, receipt in enumerate(receipts):
+            if receipt.get('completed'):
+                continue  # Completed receipts (consumed + responded) are immutable once behind the boundary.
+            snapshot = copy.deepcopy(receipt)
+            if not receipt.get('consumed'):
+                lower = receipt.get('native_before_step', -1)
+                upper = None
+                if idx + 1 < len(receipts):
+                    nxt = receipts[idx + 1]
+                    if type(nxt.get('consumption_step')) is int:
+                        upper = nxt['consumption_step'] - 1
+                    if type(nxt.get('native_before_step')) is int and nxt['native_before_step'] > lower:
+                        upper = nxt['native_before_step'] if upper is None else min(upper, nxt['native_before_step'])
+                expected = '<USER_REQUEST>\n' + receipt['submitted'] + '\n</USER_REQUEST>'
+                matches = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
+                           and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)
+                           and any(text == receipt['submitted'] or text.startswith(expected)
+                                   for text in row['content_texts'])]
+                if len(matches) == 1:
+                    receipt.update(consumed=True, consumption_cursor=matches[0]['cursor'],
+                                   consumption_step=matches[0]['step_index'])
+                    receipt.pop('consumption_unknown', None)
+                elif len(matches) > 1:
+                    receipt.update(consumption_unknown='multiple native explicit inputs match this receipt')
             receipt['completed'] = bool(receipt.get('consumed') and receipt.get('responded'))
+            if receipt['completed']:
+                receipt['status'] = 'completed'
+            elif receipt.get('consumption_unknown'):
+                receipt['status'] = 'consumption_unknown'
+            elif receipt.get('consumed') and receipt.get('status') in ('accepted', 'admitted'):
+                receipt['status'] = 'consumed'
             if not receipt['completed']:
                 pending.append(receipt['message_uuid'])
-            self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
+            if receipt != snapshot:
+                self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
         self.record['pending_inputs'] = pending
         self.save()
 
-    async def send(self, generation, message_uuid, original, submitted, stamp=None):
-        from .host import validate_stamp
+    async def send(self, generation, message_uuid, original, submitted, stamp=None,
+                   only_if_idle=False, result_boundary=None):
+        from .host import SendBusy, validate_stamp
         if type(generation) is not int or generation != self.record['generation']:
             raise ValueError('Antigravity generation does not match')
         if str(uuid.UUID(message_uuid)) != message_uuid:
             raise ValueError('message_uuid must be a canonical preallocated UUID')
         if not isinstance(original, str) or not isinstance(submitted, str) or not submitted:
             raise ValueError('original and nonempty submitted input must be exact text')
+        if type(only_if_idle) is not bool:
+            raise ValueError('only_if_idle must be a boolean')
+        boundary = _validate_result_boundary(result_boundary, self.record['execution_id'], message_uuid)
         async with self.command_lock:
             previous = self.store.agy_get('receipt', self.sid, message_uuid)
             if previous:
                 if previous['original'] != original or previous['submitted'] != submitted:
                     raise ValueError('same message UUID has different exact input')
+                if boundary is not None and previous.get('result_boundary') != boundary:
+                    raise ValueError('same message UUID has different result boundary')
                 return previous
             if self.record.get('owner') != 'owned':
                 raise RuntimeError('native ownership is uncertain; no input was sent')
             if self.record.get('durability') != 'verified':
                 raise RuntimeError('native logging durability is unknown; no durable input can be admitted')
+            if self.record.get('state') == 'closing':
+                if only_if_idle:
+                    raise SendBusy('not_ready', 'native frontend is closing')
+                raise RuntimeError('native frontend is closing; no input was sent')
+            if only_if_idle:
+                blocker = self.idle_blocker()
+                if blocker is not None:
+                    raise SendBusy(*blocker)
             if self.record.get('pending_inputs'):
                 raise RuntimeError('another exact input is unresolved; inspect its receipt')
+            if boundary is None:
+                raw_label = (self.record.get('labels') or {}).get('result_boundary')
+                if isinstance(raw_label, str):
+                    try:
+                        parsed_label = json.loads(raw_label)
+                        if (isinstance(parsed_label, dict)
+                                and parsed_label.get('execution_id') == self.record['execution_id']
+                                and parsed_label.get('message_uuid') == message_uuid):
+                            boundary = _validate_result_boundary(
+                                parsed_label, self.record['execution_id'], message_uuid)
+                    except (ValueError, TypeError):
+                        boundary = None
+            before_step = self.transcript.source().get('last_step', -1)
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
                        'message_uuid': message_uuid, 'generation': generation,
                        'original': original, 'submitted': submitted,
@@ -937,11 +1034,16 @@ class Native:
                        'accepted': True, 'admitted': False, 'write_intent': True,
                        'written': False, 'consumed': False, 'responded': False, 'completed': False,
                        'status': 'accepted', 'accepted_at': time.time(),
-                       'native_before_step': self.transcript.source().get('last_step', -1)}
+                       'native_before_step': before_step}
+            if only_if_idle:
+                receipt['only_if_idle'] = True
+            if boundary is not None:
+                receipt['result_boundary'] = boundary
             with self.store.batch():
                 self.store.agy_put('receipt', self.sid, receipt, message_uuid)
                 self.record.update(pending_inputs=[message_uuid], last_input_uuid=message_uuid,
-                                   last_input_at=receipt['accepted_at'])
+                                   last_input_at=receipt['accepted_at'],
+                                   current_turn_before_step=before_step)
                 self.save()
             await self.durable()
             task = asyncio.create_task(self.prompt(message_uuid))
@@ -1051,7 +1153,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same checked ACP owner; retract only a retained-stream-disproved identity mismatch during reconstruction, and serve stored-only cards and inputs without another lifecycle oracle.,
+#   comment=Launch and reattach the same checked ACP owner; retract only a retained-stream-disproved identity mismatch during reconstruction; serve stored-only cards, inputs, committed assistant turn replies, bounded close, and recurring-send capability without another lifecycle oracle.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -1096,8 +1198,9 @@ class Runtime:
                       for key, ids in self.warm.items()}
         return {'antigravity': 1, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
+                'antigravity_send_only_if_idle': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs'],
+                                          'changes', 'select', 'inputs', 'turn_reply', 'close'],
                 'antigravity_native_lifecycle': 'fresh only; public resume, load and fork are not implemented',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -1215,11 +1318,20 @@ class Runtime:
         if session and session.last_hook_reference:
             continuity = session.transcript.observe(session.last_hook_reference)
             session.delivery.reconcile(session.transcript.rows(), continuity)
+            if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
+                   and call.get('native_status') == 'completed'
+                   for call in self.store.agy_records('call', sid)):
+                self.missing_hooks(session, 0)
             session.reconcile_receipts()
             record = session.record
         delivery = session.delivery if session else Delivery(self.store, record)
         answer = copy.deepcopy(record)
         answer.pop('system_prompt', None)
+        last_mid = record.get('last_input_uuid')
+        if last_mid:
+            last_receipt = self.store.agy_get('receipt', sid, last_mid)
+            if last_receipt and isinstance(last_receipt.get('result_boundary'), dict):
+                answer['last_input_result_boundary'] = copy.deepcopy(last_receipt['result_boundary'])
         answer['delivery'] = delivery.report()
         projected = work_status(record, answer['delivery'])
         # terminal_error's accepted additive correction is the only new state field shape.
@@ -1525,24 +1637,190 @@ class Runtime:
             overwrite = updated
         return '{"decision":"auto_approve","overwrite":' + overwrite + '}'
 
+    # @beacon[
+    #   id=opc@agy_turn_reply,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Read-only assistant reply readback for a completed turn from committed Store PLANNER_RESPONSE rows only (never reads ~/.gemini, never mutates receipts or replays prompts); bounded strictly to the requested turn so old turns stay readable after newer turns run.,
+    # ]
+    def turn_reply(self, execution_id, message_uuid=None):
+        """Return one completed turn's assistant text from committed Store PLANNER_RESPONSE rows only."""
+        sid = host_id(execution_id)
+        record = self.store.agy_get('execution', sid)
+        if record is None:
+            return None
+        mid = message_uuid if message_uuid is not None else record.get('last_input_uuid')
+        if mid is None:
+            return None
+        if not isinstance(mid, str) or str(uuid.UUID(mid)) != mid:
+            raise ValueError('message_uuid must be a canonical UUID')
+        receipt = self.store.agy_get('receipt', sid, mid)
+        if receipt is None:
+            return None
+        generation = receipt['generation']
+        start_step = receipt.get('consumption_step')
+        if not receipt.get('completed') or not receipt.get('consumed') or not receipt.get('responded') or type(start_step) is not int:
+            return {
+                'execution_id': record['execution_id'], 'generation': generation, 'message_uuid': mid,
+                'completed': False, 'status': receipt.get('status'),
+                'stop_reason': (receipt.get('response') or {}).get('stopReason') if isinstance(receipt.get('response'), dict) else None,
+                'consumption_step': start_step if type(start_step) is int else None,
+                'end_step': None, 'text': None, 'texts': [], 'steps': [],
+                'source': 'committed native PLANNER_RESPONSE rows',
+            }
+        receipts = sorted(
+            (r for r in self.store.agy_records('receipt', sid) if r['generation'] == generation),
+            key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
+        positions = {r['message_uuid']: idx for idx, r in enumerate(receipts)}
+        end_step = None
+        pos = positions.get(mid)
+        if pos is not None and pos + 1 < len(receipts):
+            nxt = receipts[pos + 1]
+            if type(nxt.get('consumption_step')) is int:
+                end_step = nxt['consumption_step']
+            elif type(nxt.get('native_before_step')) is int and nxt['native_before_step'] >= start_step:
+                end_step = nxt['native_before_step'] + 1
+        native_rows = sorted(
+            (entry['normalized'] for entry in self.store.agy_records('native', sid)
+             if entry['generation'] == generation),
+            key=lambda row: row['step_index'])
+        planner_rows = [
+            row for row in native_rows
+            if row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and row.get('status') == 'DONE'
+            and row['step_index'] > start_step and (end_step is None or row['step_index'] < end_step)
+        ]
+        steps = []
+        for row in planner_rows:
+            texts = [text for text in row.get('content_texts', []) if isinstance(text, str) and text]
+            if texts:
+                steps.append({'step_index': row['step_index'], 'cursor': row['cursor'],
+                              'model': row.get('model'), 'texts': texts})
+        all_texts = [text for step in steps for text in step['texts']]
+        final_text = '\n'.join(steps[-1]['texts']) if steps else ''
+        return {
+            'execution_id': record['execution_id'], 'generation': generation, 'message_uuid': mid,
+            'completed': True, 'status': receipt.get('status'),
+            'stop_reason': (receipt.get('response') or {}).get('stopReason') if isinstance(receipt.get('response'), dict) else None,
+            'consumption_step': start_step,
+            'end_step': steps[-1]['step_index'] if steps else None,
+            'text': final_text, 'texts': all_texts, 'steps': steps,
+            'source': 'committed native PLANNER_RESPONSE rows',
+        }
+
+    # @beacon[
+    #   id=opc@agy_close,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Bounded operator-facing close around Native.close: only_if_idle-guarded by default (raising typed SendBusy before any write), requiring explicit operator authority to force close without idle gating; awaits exit under a finite timeout and reports closed=true only when owner is gone with checked process absence and unheld owner lock.,
+    # ]
+    async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
+                    authority=None, timeout=30.0):
+        """Bounded close around Native.close; leaves pipes unchanged and never replaces an unknown owner."""
+        from .host import SendBusy
+        sid = host_id(execution_id)
+        if type(only_if_idle) is not bool or type(force) is not bool:
+            raise ValueError('only_if_idle and force must be booleans')
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('timeout must be a positive finite number')
+        if (not only_if_idle or force) and (not isinstance(authority, str) or not authority.strip()):
+            raise ValueError('closing without only_if_idle requires a nonempty operator authority')
+        record = self.store.agy_get('execution', sid)
+        if record is None:
+            raise ValueError('no such Antigravity execution')
+        if generation is not None and (type(generation) is not int or generation != record['generation']):
+            raise ValueError('Antigravity generation does not match')
+        session = self.sessions.get(sid)
+        if session is None:
+            if record.get('owner') == 'gone':
+                evidence = record.get('owner_evidence') or {}
+                closed = bool(evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+                return {'execution_id': record['execution_id'], 'generation': record['generation'],
+                        'closed': closed, 'timed_out': False, 'already_gone': True,
+                        'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
+                        'state': self.state(record['execution_id'])}
+            raise RuntimeError('native owner is not attached to this host; inspect and settle manually, '
+                               'never replace an unknown owner')
+        async with session.command_lock:
+            if session.record.get('owner') == 'gone':
+                self.sessions.pop(sid, None)
+                evidence = session.record.get('owner_evidence') or {}
+                closed = bool(evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+                return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
+                        'closed': closed, 'timed_out': False, 'already_gone': True,
+                        'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
+                        'state': self.state(session.record['execution_id'])}
+            if session.record.get('owner') != 'owned':
+                raise RuntimeError('native ownership is uncertain; cannot close')
+            if only_if_idle and not force:
+                blocker = session.idle_blocker(include_tasks=True)
+                if blocker is not None:
+                    raise SendBusy(*blocker)
+            session.record.update(state='closing', close_requested_at=time.time(),
+                                  close_authority=authority.strip() if isinstance(authority, str) and authority.strip() else None)
+            session.save()
+            try:
+                await asyncio.wait_for(session.close(), timeout=timeout)
+            except TimeoutError:
+                session.record['close_timed_out'] = True
+                session.save()
+                return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
+                        'closed': False, 'timed_out': True, 'already_gone': False,
+                        'owner': session.record.get('owner'),
+                        'owner_evidence': copy.deepcopy(session.record.get('owner_evidence') or {}),
+                        'state': self.state(session.record['execution_id'])}
+            evidence = session.record.get('owner_evidence') or {}
+            closed = bool(session.record.get('owner') == 'gone' and evidence.get('process_absent') is True
+                          and evidence.get('lock_held') is False)
+            if session.record.get('owner') == 'gone':
+                self.sessions.pop(sid, None)
+            if closed:
+                session.record['state'] = 'closed'
+                session.save()
+            return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
+                    'closed': closed, 'timed_out': False, 'already_gone': False,
+                    'owner': session.record.get('owner'), 'owner_evidence': copy.deepcopy(evidence),
+                    'state': self.state(session.record['execution_id'])}
+
     def missing_hooks(self, session, cursor):
+        rows = session.transcript.rows()
         for call in self.store.agy_records('call', session.sid):
             native = {'name': call.get('tool_name'), 'args': call.get('tool_args')}
-            if (workflowy_call(native) and call.get('native_status') in ('completed', 'failed') and
-                    not call.get('post_hook') and not call.get('missing_hook_recorded')):
-                session.delivery.failure({'conversationId': session.record['native_session_id'],
-                    'toolCall': {'id': call['tool_call_id'], **native}},
-                    'completed Workflowy call has no PostToolUse hook; whole result delivery is unverified', cursor)
-                call['missing_hook_recorded'] = True
-                self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+            if not workflowy_call(native) or call.get('post_hook') or call.get('native_verified_without_post_hook'):
+                continue
+            status = call.get('native_status')
+            if status == 'failed':
+                if not call.get('missing_hook_recorded'):
+                    err_text = (call.get('native_update') or {}).get('rawOutput')
+                    session.delivery.failure(
+                        {'conversationId': session.record['native_session_id'],
+                         'toolCall': {'id': call['tool_call_id'], **native},
+                         'error': err_text if isinstance(err_text, str) and err_text else 'failed'},
+                        'failed Workflowy call had no PostToolUse hook; no result delivery required', cursor)
+                    call['missing_hook_recorded'] = True
+                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+            elif status == 'completed':
+                if rows and session.delivery.verify_without_post_hook(
+                        call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
+                    call['native_verified_without_post_hook'] = True
+                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                elif not call.get('missing_hook_recorded'):
+                    failure = session.delivery.failure(
+                        {'conversationId': session.record['native_session_id'],
+                         'toolCall': {'id': call['tool_call_id'], **native}},
+                        'completed Workflowy call has no PostToolUse hook; whole result delivery is unverified', cursor)
+                    call['missing_hook_recorded'] = True
+                    call['missing_hook_result_id'] = failure['result_id']
+                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
 
     async def dispatch(self, operation, **params):
         if operation == 'launch':
             return await self.launch(**params)
         if operation == 'state':
             return self.state(**params)
-        if operation in ('changes', 'select', 'inputs'):
+        if operation in ('changes', 'select', 'inputs', 'turn_reply'):
             return getattr(self, operation)(**params)
+        if operation == 'close':
+            return await self.close(**params)
         if operation == 'list':
             selected = params.get('execution_ids')
             socket = params.get('socket')
@@ -1559,6 +1837,9 @@ class Runtime:
                 previous = self.store.agy_get('receipt', sid, params['message_uuid'])
                 if (previous and previous['generation'] == params.get('generation') and
                         previous['original'] == params['original'] and previous['submitted'] == params['submitted']):
+                    boundary = params.get('result_boundary')
+                    if boundary is not None and previous.get('result_boundary') != boundary:
+                        raise ValueError('same message UUID has different result boundary')
                     return previous
                 raise RuntimeError('native owner is unavailable; no replacement or uncertain input replay')
             return await session.send(**params)

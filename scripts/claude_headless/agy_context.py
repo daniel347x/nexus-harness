@@ -37,7 +37,7 @@ def positive_count(value, *, zero=True):
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Retain exact native bytes including generic errors and positively sealed async starts, keep ordinary RUNNING rows pending, preserve strict prefix hashes and qualify only completed model usage without settling background work.,
+#   comment=Retain exact native bytes including generic errors/invalids, parallel tool batches flushed in completion order, and positively sealed async starts; keep ordinary RUNNING rows pending, preserve strict prefix hashes, record committed prefix intactness on suffix step gaps, and qualify only completed model usage without settling background work.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
@@ -61,17 +61,23 @@ class Transcript:
             'generation': self.generation, 'offset': 0, 'prefix_sha256': digest(b''),
             'native_session_id': self.record.get('native_session_id')}
 
-    def unavailable(self, reason, source=None):
+    def unavailable(self, reason, source=None, *, committed_prefix_intact=False, committed_last_step=None):
         current = dict(source or self.source(), ok=False, pending=False, prefix_ok=False, reason=reason)
         if any(fragment in reason for fragment in (
                 'prefix continuity', 'file was replaced', 'repeat or reorder', 'capture differs', 'step gap')):
             current['continuity_lost'] = True
+        if committed_prefix_intact and type(committed_last_step) is int:
+            current['committed_prefix_intact'] = True
+            current['committed_last_step'] = committed_last_step
+        else:
+            current.pop('committed_prefix_intact', None)
+            current.pop('committed_last_step', None)
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
     def rows(self):
-        return [entry['normalized'] for entry in self.store.agy_records('native', self.sid)
-                if entry['generation'] == self.generation]
+        return sorted((entry['normalized'] for entry in self.store.agy_records('native', self.sid)
+                       if entry['generation'] == self.generation), key=lambda row: row['step_index'])
 
     def background_task(self, row):
         """Recognize only the native async-start header for this exact conversation and step."""
@@ -122,7 +128,7 @@ class Transcript:
                     not isinstance(candidate.get('type'), str) or
                     not isinstance(candidate.get('source'), str) or
                     (candidate.get('status') not in ('DONE', 'RUNNING') and not (
-                        candidate.get('status') == 'ERROR' and candidate['type'] == 'GENERIC')) or
+                        candidate.get('status') in ('ERROR', 'INVALID') and candidate['type'] == 'GENERIC')) or
                     any(candidate.get(key) is True for key in
                         ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
                 return None
@@ -186,22 +192,103 @@ class Transcript:
         parsed, position, pending_reason = [], offset, None
         old_rows = self.rows()
         last_step = old_rows[-1]['step_index'] if old_rows else -1
+        committed_last_step = last_step
         epoch = self.record.get('context_epoch', 0)
+
+        def build_entry(row, line, row_pos, row_end, current_epoch, settlement=None):
+            step = row['step_index']
+            kind, origin, status = row['type'], row['source'], row['status']
+            cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
+            normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
+                          'status': status, 'content_texts': content_texts(row.get('content')),
+                          'model': row.get('model')}
+            if kind == 'CHECKPOINT':
+                current_epoch += 1
+            entry = {'generation': self.generation, 'native_session_id': native,
+                     'context_epoch': current_epoch, 'normalized': normalized,
+                     'status': status, 'created_at': row.get('created_at'),
+                     'arrival_at': arrival, 'offset': row_pos, 'end': row_end,
+                     'input_tokens': row.get('input_tokens'),
+                     'cache_read_tokens': row.get('cache_read_tokens'),
+                     'output_tokens': row.get('output_tokens')}
+            if settlement is not None:
+                entry['background_settlement'] = settlement
+            if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
+                expected = self.record['choices'].get('native_model_id')
+                if expected and row.get('model') != expected:
+                    self.record['native_model_mismatch'] = {
+                        'expected': expected, 'actual': row.get('model'), 'cursor': cursor,
+                        'reason': 'native invocation model differs from this generation applied readback'}
+                else:
+                    self.record.pop('native_model_mismatch', None)
+            return entry, current_epoch
+
         try:
             lines = suffix.splitlines(keepends=True)
-            for index, line in enumerate(lines):
+            index = 0
+            while index < len(lines):
+                line = lines[index]
                 next_position = position + len(line)
                 row = json.loads(line.decode('utf-8'))
                 if not isinstance(row, dict) or type(row.get('step_index')) is not int:
                     raise ValueError('native record lacks an integer step identity')
                 step = row['step_index']
-                if step <= last_step:
-                    raise ValueError('native complete records repeat or reorder a step')
-                if step != last_step + 1:
-                    raise ValueError('native complete prefix has a step gap')
                 kind, origin = row.get('type'), row.get('source')
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
+                if step <= last_step:
+                    raise ValueError('native complete records repeat or reorder a step')
+                if step != last_step + 1:
+                    if kind != 'GENERIC':
+                        raise ValueError('native complete prefix has a step gap')
+                    # Parallel tool batches flush completed GENERIC steps in completion order
+                    # (e.g. an immediate INVALID schema rejection before a sibling tool finishes).
+                    # Accept a complete, duplicate-free permutation of [last_step+1..last_step+k];
+                    # pause pending if still mid-batch at EOF; fail on a true gap before non-GENERIC.
+                    batch, seen_steps = [], set()
+                    scan_idx, scan_pos = index, position
+                    batch_complete, batch_pending = False, None
+                    while scan_idx < len(lines):
+                        scan_line = lines[scan_idx]
+                        scan_end = scan_pos + len(scan_line)
+                        cand = json.loads(scan_line.decode('utf-8'))
+                        if not isinstance(cand, dict) or type(cand.get('step_index')) is not int:
+                            raise ValueError('native record lacks an integer step identity')
+                        cand_kind, cand_origin = cand.get('type'), cand.get('source')
+                        if not isinstance(cand_kind, str) or not isinstance(cand_origin, str):
+                            raise ValueError('native record lacks type or source provenance')
+                        if cand_kind != 'GENERIC':
+                            raise ValueError('native complete prefix has a step gap')
+                        cand_step = cand['step_index']
+                        if cand_step <= last_step or cand_step in seen_steps:
+                            raise ValueError('native complete records repeat or reorder a step')
+                        if any(cand.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
+                            raise ValueError('native record explicitly marks incomplete or cropped content')
+                        cand_status = cand.get('status')
+                        if cand_status == 'RUNNING':
+                            batch_pending = 'native parallel step pending: RUNNING at step ' + str(cand_step)
+                            break
+                        if cand_status not in ('DONE', 'ERROR', 'INVALID'):
+                            raise ValueError('native record has an unsupported completion status')
+                        seen_steps.add(cand_step)
+                        batch.append((cand, scan_line, scan_pos, scan_end))
+                        scan_pos, scan_idx = scan_end, scan_idx + 1
+                        if seen_steps == set(range(last_step + 1, last_step + 1 + len(batch))):
+                            batch_complete = True
+                            break
+                    if batch_pending is not None:
+                        pending_reason = batch_pending
+                        break
+                    if not batch_complete:
+                        pending_reason = 'native parallel step pending before step ' + str(step)
+                        break
+                    for row_cand, row_line, row_pos, row_end in sorted(batch, key=lambda item: item[0]['step_index']):
+                        entry, epoch = build_entry(row_cand, row_line, row_pos, row_end, epoch)
+                        parsed.append(entry)
+                    last_step += len(batch)
+                    position = scan_pos
+                    index = scan_idx
+                    continue
                 status = row.get('status')
                 settlement = None
                 if status == 'RUNNING':
@@ -209,37 +296,18 @@ class Transcript:
                     if settlement is None:
                         pending_reason = 'native record is pending: RUNNING at step ' + str(step)
                         break  # Later ordinary rows cannot bridge a mutable gap.
-                elif status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
+                elif status != 'DONE' and not (status in ('ERROR', 'INVALID') and kind == 'GENERIC'):
                     raise ValueError('native record has an unsupported completion status')
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
                     raise ValueError('native record explicitly marks incomplete or cropped content')
-                cursor = f'{self.generation}:{position}:{next_position}:{digest(line)}'
-                normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
-                              'status': status, 'content_texts': content_texts(row.get('content')),
-                              'model': row.get('model')}
-                if kind == 'CHECKPOINT':
-                    epoch += 1
-                entry = {'generation': self.generation, 'native_session_id': native,
-                         'context_epoch': epoch, 'normalized': normalized,
-                         'status': row['status'], 'created_at': row.get('created_at'),
-                         'arrival_at': arrival, 'offset': position, 'end': next_position,
-                         'input_tokens': row.get('input_tokens'),
-                         'cache_read_tokens': row.get('cache_read_tokens'),
-                         'output_tokens': row.get('output_tokens')}
-                if settlement is not None:
-                    entry['background_settlement'] = settlement
-                if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
-                    expected = self.record['choices'].get('native_model_id')
-                    if expected and row.get('model') != expected:
-                        self.record['native_model_mismatch'] = {
-                            'expected': expected, 'actual': row.get('model'), 'cursor': cursor,
-                            'reason': 'native invocation model differs from this generation applied readback'}
-                    else:
-                        self.record.pop('native_model_mismatch', None)
+                entry, epoch = build_entry(row, line, position, next_position, epoch, settlement=settlement)
                 parsed.append(entry)
                 last_step, position = step, next_position
+                index += 1
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
-            return self.unavailable(str(error), source)
+            intact = 'step gap' in str(error) and (bool(old_rows) or offset == 0)
+            return self.unavailable(str(error), source, committed_prefix_intact=intact,
+                                    committed_last_step=committed_last_step if intact else None)
         # Only the contiguous settled prefix becomes immutable evidence. An
         # ordinary RUNNING row can still change in place, including its length.
         # A positively sealed async start admits the original RUNNING bytes,

@@ -1699,7 +1699,7 @@ quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
 `call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
 complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
 `context_target` is advisory. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
-text and optional stamp. `state`, `list`, `receipt` and `context` read that same record. Health advertises
+text, optional stamp, and optional `only_if_idle: false` (under the same command lock, after duplicate lookup and before any write, raising typed `SendBusy` with `not_ready`/`own_turn`/`pending_input`/`wake_due`/`retry`; health `antigravity_send_only_if_idle: 1`) plus optional per-input `result_boundary`. `state`, `list`, `receipt`, `context` and read-only `turn_reply` (committed `PLANNER_RESPONSE` rows, never `~/.gemini`) read that same record; bounded `close` (idle-guarded by default or operator-`authority` forced) wraps `Native.close` without rewriting it; receipts are turn-bounded and immutable once consumed/completed, delivery is scoped per turn, and `oc_agy.collection` reads per-input boundaries while refusing `result_required: false` explicitly ([ap:17JJDA], [ap:S55VM8]). Health advertises
 `antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
 not `native_session_id`, `cc-UUID` or `opencode_session_id`.
 

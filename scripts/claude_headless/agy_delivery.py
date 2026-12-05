@@ -121,7 +121,7 @@ def retained_reference(payload):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own per-call originals plans and proofs from the completed native prefix; create=False provides the same stored report without filesystem work, while normal owners keep private artifacts and pending observation remains distinct from failure and residency.,
+#   comment=Own per-call originals plans and proofs from the completed native prefix with per-turn delivery scoping (earlier turns stay visible history without latching attention on later compaction), intact-prefix preservation of proven deliveries on suffix step gaps, and native-transcript inline verification when a PostToolUse hook is missed; create=False provides the same stored report without filesystem work.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
@@ -137,18 +137,83 @@ class Delivery:
     def put(self, result):
         self.store.agy_put('result', self.sid, result, result['result_id'])
 
+    def is_current_turn(self, result):
+        """Judge required delivery and observation for the current input's turn; earlier turns remain visible history."""
+        current = self.record.get('last_input_uuid')
+        if not current:
+            return True
+        if result.get('input_uuid'):
+            return result['input_uuid'] == current
+        before = self.record.get('current_turn_before_step')
+        if type(before) is int and before >= 0 and type(result.get('native_step_index')) is int:
+            return result['native_step_index'] > before
+        return True
+
     def failure(self, payload, reason, cursor):
         call = payload.get('toolCall') or {}
+        err = original_error(payload)
         key = sha(canonical([self.record.get('native_session_id'), call.get('id'), cursor]).encode())
         result = {'result_id': 'unresolved-' + key, 'native_session_id': payload.get('conversationId'),
                   'tool_call_id': call.get('id'), 'tool_name': call.get('name'),
-                  'original_error': original_error(payload), 'route': 'unresolved',
-                  'state': 'incomplete', 'reason': reason, 'required': workflowy_call(call),
+                  'original_error': err, 'route': 'unresolved',
+                  'state': 'incomplete', 'reason': reason,
+                  'required': workflowy_call(call) and err['state'] != 'error',
                   'completion_cursor': cursor, 'source_bytes': None, 'source_sha256': None,
                   'context_epoch': self.record.get('context_epoch', 0),
-                  'generation': self.record['generation'], 'residency': 'unknown'}
+                  'generation': self.record['generation'], 'residency': 'unknown',
+                  'input_uuid': self.record.get('last_input_uuid')}
         self.put(result)
         return result
+
+    def verify_without_post_hook(self, call, rows, cursor, *, existing_result_id=None):
+        """Verify an unhooked completed inline Workflowy call from committed native rows; never claims truncated reads."""
+        native_update = call.get('native_update') or {}
+        raw_output = native_update.get('rawOutput')
+        if not isinstance(raw_output, str):
+            return False
+        try:
+            if retained_reference({'result': raw_output}) is not None:
+                return False  # Truncated output without PostToolUse was never injected; keep it unverified.
+        except ValueError:
+            return False
+        boundary = next((row for row in rows if row['type'] == 'GENERIC' and row['source'] == 'MODEL'
+                         and row.get('status') == 'DONE'
+                         and any(raw_output in value for value in row['content_texts'])), None)
+        if boundary is None:
+            return False
+        step = boundary['step_index']
+        invocation = next((row for row in rows if row['step_index'] > step
+                           and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'
+                           and row.get('status') == 'DONE'), None)
+        if invocation is None:
+            return False
+        raw = raw_output.encode('utf-8')
+        digest = sha(raw)
+        native = self.record.get('native_session_id')
+        source_key = [native, call['tool_call_id'], digest]
+        rid = existing_result_id or ('result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key))))
+        folder = private_dir(self.root / rid)
+        artifact = folder / 'original.bin'
+        immutable(artifact, raw)
+        checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in rows)
+        prior = self.store.agy_get('result', self.sid, rid) or {}
+        input_uuid = prior.get('input_uuid') or self.record.get('last_input_uuid')
+        result = {
+            **prior, 'result_id': rid, 'source_key': source_key, 'native_session_id': native,
+            'tool_call_id': call['tool_call_id'], 'tool_name': call.get('tool_name'),
+            'tool_args': call.get('tool_args'), 'original_error': {'state': 'unknown', 'native_error': ''},
+            'source_bytes': len(raw), 'source_sha256': digest, 'artifact_path': str(artifact),
+            'native_reference': None, 'native_step_index': step, 'completion_cursor': cursor,
+            'context_epoch': self.record.get('context_epoch', 0), 'generation': self.record['generation'],
+            'route': 'inline', 'required': True, 'input_uuid': input_uuid,
+            'verified_without_post_hook': True,
+            'delivered_at_invocation': {key: invocation[key] for key in ('cursor', 'step_index', 'model')},
+            'state': 'compacted' if checkpoint else 'delivered',
+            'residency': 'summary only' if checkpoint else 'full original observed',
+            'reason': ('native checkpoint changed inline result residency' if checkpoint else
+                       'native inline boundary and subsequent invocation verified without PostToolUse hook')}
+        self.put(result)
+        return True
 
     def retain(self, payload, cursor):
         """Retain exact original bytes and identity before returning any pointer."""
@@ -195,6 +260,7 @@ class Delivery:
             'transcript_reference': payload.get('transcriptPath'),
             'native_step_index': payload.get('stepIdx'), 'completion_cursor': cursor,
             'context_epoch': self.record.get('context_epoch', 0), 'generation': self.record['generation'],
+            'input_uuid': self.record.get('last_input_uuid'),
             'state': 'retained', 'residency': 'not yet observed',
             'route': 'injected' if reference and is_workflowy else 'native preview' if reference else 'inline',
             'required': is_workflowy and original_error(payload)['state'] != 'error',
@@ -342,6 +408,17 @@ class Delivery:
                 if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
                     continue  # Pending work is not a disposition of a known failure.
                 if not continuity.get('ok') and not pending:
+                    delivered_at = result.get('delivered_at_invocation')
+                    proof = result.get('proof') or {}
+                    intact_step = continuity.get('committed_last_step')
+                    if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                            and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                            and delivered_at['step_index'] <= intact_step
+                            and proof.get('accepted') is True and proof.get('delivered') is True
+                            and result.get('state') == 'delivered'):
+                        result.update(residency='historical delivery retained; later native suffix unavailable')
+                        self.put(result)
+                        continue
                     result.update(state='unknown', residency='unknown',
                                   reason='native source continuity unavailable: ' + continuity.get('reason', 'unknown'))
                     self.put(result)
@@ -446,6 +523,21 @@ class Delivery:
             if pending and result['state'] in ('incomplete', 'unknown', 'compacted'):
                 continue
             if not continuity.get('ok') and not pending:
+                delivered_at = result.get('delivered_at_invocation')
+                intact_step = continuity.get('committed_last_step')
+                if (continuity.get('committed_prefix_intact') and type(intact_step) is int
+                        and isinstance(delivered_at, dict) and type(delivered_at.get('step_index')) is int
+                        and delivered_at['step_index'] <= intact_step
+                        and result.get('state') == 'delivered'):
+                    try:
+                        raw = Path(result['artifact_path']).read_bytes()
+                        intact_file = len(raw) == result['source_bytes'] and sha(raw) == result['source_sha256']
+                    except (OSError, KeyError):
+                        intact_file = False
+                    if intact_file:
+                        result.update(residency='historical delivery retained; later native suffix unavailable')
+                        self.put(result)
+                        continue
                 result.update(state='unknown', residency='unknown',
                               reason='inline native source continuity is unavailable: ' +
                               continuity.get('reason', 'unknown'))
@@ -487,10 +579,10 @@ class Delivery:
         """
         results = [{key: value for key, value in result.items() if key not in
                     ('tool_args', 'pointer', 'manifest')} for result in self.results()]
-        incomplete = [r['result_id'] for r in results if r.get('required') and
+        incomplete = [r['result_id'] for r in results if r.get('required') and self.is_current_turn(r) and
                        (r['state'] != 'delivered' or r.get('observation_pending'))]
         source = self.store.agy_get('source', self.sid, self.record['generation']) or {}
-        observation_pending = bool(any(r.get('observation_pending') for r in results) or
+        observation_pending = bool(any(r.get('observation_pending') for r in results if self.is_current_turn(r)) or
                                    source.get('pending') and source.get('prefix_ok') and
                                    not source.get('continuity_lost'))
         coverage = self.record.get('hook_coverage') or {}
@@ -507,8 +599,8 @@ class Delivery:
                        latest_batch is not None and result.get('batch_id') == latest_batch]
             keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
                     'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
-                     'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation',
-                     'observation_pending', 'observation_reason')
+                     'required', 'batch_id', 'context_epoch', 'generation', 'input_uuid',
+                     'delivered_at_invocation', 'observation_pending', 'observation_reason')
             compact_results = []
             for result in results:
                 item = {key: result[key] for key in keys if key in result}

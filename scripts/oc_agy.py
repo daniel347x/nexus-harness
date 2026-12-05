@@ -32,6 +32,14 @@ def supported(host) -> bool:
     return bool((host.health or {}).get("antigravity_interface"))
 
 
+def supports_only_if_idle(host) -> bool:
+    return bool((host.health or {}).get("antigravity_send_only_if_idle"))
+
+
+def supports_operation(host, operation: str) -> bool:
+    return operation in ((host.health or {}).get("antigravity_operations") or ())
+
+
 def call(host, operation: str, **params):
     """The one section 1.4 method, with no transport-only parameters in the payload."""
     return host.call("antigravity", operation=operation, **params)
@@ -83,6 +91,8 @@ def receipt_state(receipt: dict) -> str:
     """Native consumption is separate from durable admission and an eventual response."""
     if receipt.get("completed"):
         return "completed"
+    if receipt.get("consumption_unknown"):
+        return "consumption_unknown"
     if receipt.get("consumed"):
         return "consumed"
     return str(receipt.get("status") or "unknown")
@@ -113,13 +123,21 @@ class McpPreloadFailed(SeatError):
 #   id=oc-agy@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Submit the one recorded input UUID through the existing host ABI. After a possible write query that exact receipt and never repeat Send.,
+#   comment=Submit one recorded input UUID through the existing host ABI with optional only_if_idle SendBusy gating and per-input result_boundary; after a possible write query that exact receipt and never repeat Send.,
 # ]
-def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp=None) -> dict:
+def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp=None, *,
+            only_if_idle: bool = False, result_boundary: dict | None = None) -> dict:
     """Durable admission is not native consumption; a lost reply is receipt-only recovery."""
+    extra = {}
+    if stamp is not None:
+        extra["stamp"] = stamp
+    if only_if_idle:
+        extra["only_if_idle"] = True
+    if result_boundary is not None:
+        extra["result_boundary"] = result_boundary
     try:
         receipt = call(host, "send", execution_id=eid, generation=generation, message_uuid=message_uuid,
-                       original=text, submitted=text, **({"stamp": stamp} if stamp is not None else {}))
+                       original=text, submitted=text, **extra)
     except SeatError as error:
         if not error.lost:
             raise
@@ -131,6 +149,23 @@ def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp
             raise SeatError(f"❓ {eid}: first input {message_uuid} has an unknown Send outcome. Send was NOT repeated; "
                             "finish_first_input reconciles this same id and UUID.", EXIT_UNKNOWN, lost=True) from None
     return matched_receipt(receipt, eid, message_uuid, text)
+
+
+def turn_reply(host, eid: str, message_uuid: str | None = None) -> dict | None:
+    """Read-only assistant reply text for a completed turn from committed host Store rows (never ~/.gemini)."""
+    extra = {"message_uuid": message_uuid} if message_uuid is not None else {}
+    return call(host, "turn_reply", execution_id=eid, **extra)
+
+
+def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool = True,
+          force: bool = False, authority: str | None = None, timeout: float = 30.0) -> dict:
+    """Bounded close around Native.close; idle-guarded by default, requiring operator authority to force."""
+    params = {"execution_id": eid, "only_if_idle": only_if_idle, "force": force, "timeout": timeout}
+    if generation is not None:
+        params["generation"] = generation
+    if authority is not None:
+        params["authority"] = authority
+    return call(host, "close", **params)
 
 
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
@@ -352,14 +387,38 @@ def result_instructions(boundary: dict) -> str:
             "this execution and first input; it adds no task or write permission.")
 
 
+def _result_not_required(record: dict) -> bool:
+    value = (record.get("labels") or {}).get("result_required")
+    return value is False or (isinstance(value, str) and value.strip().lower() == "false")
+
+
+def _live_work(record: dict | None) -> bool:
+    """True while an owned native session is still running a turn or background work with no terminal error."""
+    if not isinstance(record, dict):
+        return False
+    if record.get("owner") != "owned" or record.get("terminal_error") or record.get("start_failure"):
+        return False
+    tasks = record.get("tasks")
+    items = tasks.get("items") if isinstance(tasks, dict) else None
+    return bool(
+        record.get("own_turn") == "running" or record.get("active_response")
+        or record.get("wake_pending") is True or record.get("fully_idle") is False
+        or (isinstance(items, list) and items)
+    )
+
+
 # @beacon[
 #   id=oc-agy@collection,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Qualify native done with required delivery and a landed socket Result attributed to the exact execution and first input stored at launch; prior reports and unrelated note edits cannot complete the current assignment.,
+#   comment=Qualify native done with required delivery and a landed socket Result attributed to the target input's per-input receipt boundary (or launch label for one-shot); explicitly refuse sessions carrying result_required=false rather than reporting boundary unavailable.,
 # ]
-def collection(record: dict, *, read=None) -> tuple[int, str]:
-    """Native done additionally needs this assignment's attributed Result, never an older socket marker."""
+def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple[int, str]:
+    """Native done additionally needs this input's attributed Result; result_required=false sessions are refused explicitly."""
+    if _result_not_required(record):
+        return EXIT_ERROR, (
+            "This session sets result_required=false and is not collected through one-shot socket collection; "
+            "inspect its receipts or turn reply instead.")
     delivery = record.get("delivery")
     if delivery is None:
         return EXIT_UNKNOWN, "Required delivery coverage is unavailable."
@@ -367,15 +426,27 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
         return EXIT_UNKNOWN, "Required delivery status is unavailable."
     if delivery["required_incomplete"]:
         return EXIT_ATTENTION, "Required tool delivery is incomplete; inspect the retained delivery report."
-    socket = record.get("socket")
+    target_mid = (receipt.get("message_uuid") if isinstance(receipt, dict) else None) or record.get("last_input_uuid")
+    boundary = None
+    if isinstance(receipt, dict) and isinstance(receipt.get("result_boundary"), dict):
+        boundary = receipt["result_boundary"]
+    elif (isinstance(record.get("last_input_result_boundary"), dict)
+          and record["last_input_result_boundary"].get("message_uuid") == target_mid):
+        boundary = record["last_input_result_boundary"]
+    else:
+        raw = (record.get("labels") or {}).get("result_boundary")
+        if isinstance(raw, str):
+            try:
+                boundary = json.loads(raw)
+            except ValueError:
+                boundary = None
+    socket = (boundary.get("socket") if isinstance(boundary, dict) and boundary.get("socket") else None) or record.get("socket")
     if not socket:
         return EXIT_ATTENTION, "The quick worker has no recorded socket."
     try:
-        raw = (record.get("labels") or {}).get("result_boundary")
-        boundary = json.loads(raw) if isinstance(raw, str) else None
-        expected = result_boundary(record["execution_id"], socket, record["last_input_uuid"])
-        if boundary != expected or not record["last_input_uuid"]:
-            raise ValueError("The launch boundary does not match this execution and input.")
+        expected = result_boundary(record["execution_id"], socket, target_mid)
+        if boundary != expected or not target_mid:
+            raise ValueError("The input Result boundary does not match this execution and input.")
     except (KeyError, TypeError, ValueError):
         return EXIT_UNKNOWN, "The current execution/input Result boundary is unavailable; old reports remain history."
     import oc_socket_wait
@@ -398,7 +469,7 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observe the host phase and existing attributed Result collection with unchanged outcomes; emit one bounded final settlement and retained detail pointers instead of delivery inventories on polling laps. Attention never certifies owner release and viewer expiry never stops native work.,
+#   comment=Observe the host phase and attributed Result collection with unchanged outcomes; keep waiting while an owned turn or background work is still live even if attention was recorded mid-turn, emitting one bounded final settlement and retained detail pointers. Attention never certifies owner release and viewer expiry never stops native work.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None, terminal=None) -> int:
@@ -426,8 +497,9 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             return EXIT_ERROR
         if phase == "done":
             code, text = collection(record)
-            out(f"{'✅' if code == 0 else '❓' if code == EXIT_UNKNOWN else '⚠️'} {eid} "
-                f"{'done' if code == 0 else 'UNKNOWN' if code == EXIT_UNKNOWN else 'NEEDS ATTENTION'}")
+            icon = "✅" if code == 0 else "❌" if code == EXIT_ERROR else "❓" if code == EXIT_UNKNOWN else "⚠️"
+            label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
+            out(f"{icon} {eid} {label}")
             out(text[-tail:] if code == 0 else _wait_scalar(text))
             for line in wait_summary(record, socket_collection=(
                     "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
@@ -436,6 +508,16 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
                 result_text.append(text)
             return code
         if phase == "attention":
+            if _live_work(record) and max_s > 0:
+                if clock() - start < max_s:
+                    sleep(max(0, min(poll, max_s - (clock() - start))))
+                    continue
+                for line in wait_summary(record, socket_collection="not checked; native running (attention recorded)"):
+                    out(line)
+                out(f"⏳ Still running (attention recorded while turn runs): {eid or execution_id}"
+                    f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
+                    "Native work was not stopped.")
+                return EXIT_RUNNING
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
             for line in wait_summary(record, socket_collection="not checked; native attention"):
                 out(line)
