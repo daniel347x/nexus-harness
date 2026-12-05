@@ -485,6 +485,9 @@ class Native:
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stdout', raw, error)
+                    if self.on_channels:
+                        self.process.pause()
+                        return  # Keep the uncommitted suffix in its native-owned file.
                     continue
                 buffer.extend(raw)
                 while b'\n' in buffer:
@@ -549,6 +552,9 @@ class Native:
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stderr', raw, error)
+                    if self.on_channels:
+                        self.process.pause()
+                        return
         except Exception as error:
             self.record.update(durability='unknown', protocol_unknown_reason='native stderr retention failed: ' +
                                type(error).__name__)

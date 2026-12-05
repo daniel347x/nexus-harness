@@ -302,6 +302,76 @@ def test_unwritten_input_is_qualified_and_never_requeued(tmp_path, possible):
     asyncio.run(scenario())
 
 
+def test_workflowy_association_restores_without_new_effect_or_writer(tmp_path):
+    async def scenario():
+        rig = WarmHarness(tmp_path)
+        await rig.start()
+        try:
+            _, first = await rig.launch()
+            first.capability = {'protocol': 1, 'instance_id': 'same fixture daemon'}
+            first.record['workflowy_invocation_probe'] = first.capability
+            first.save()
+            bound = dict(execution_id=first.record['execution_id'], generation=1, binding=first.binding)
+            payload = {'hookEventName': 'PreToolUse', 'conversationId': first.record['native_session_id'],
+                       'toolCall': {'id': 'one native call', 'name': 'mcp_workflowy_node',
+                                    'args': {'verb': 'read', 'params': {'node_handle': '[ap:FIXTURE]'}}},
+                       'stepIdx': 1}
+            answer = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                            raw=json.dumps(payload), instance_id='one hook process')
+            calls = copy.deepcopy(rig.host.store.agy_records('call', first.sid))
+            before = Path(first.record['run_dir'], 'stdin.bin').read_bytes()
+            await rig.depart()
+            await rig.replace()
+            second = rig.host.antigravity.sessions[first.sid]
+            invocation = calls[0]['invocation']
+            restored = second.invocations.calls[(None, 'one native call')]
+            assert restored['invocation_id'] == invocation['invocation_id']
+            assert restored['signature'] == tuple(invocation['signature'])
+            assert second.capability == first.capability
+            again = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                          raw=json.dumps(payload), instance_id='one hook process')
+            assert again == answer
+            assert rig.host.store.agy_records('call', first.sid) == calls
+            rig.host.reconstruct(copy.deepcopy(second.record))
+            assert rig.host.antigravity.sessions[first.sid] is second
+            assert len(second.tasks) == 4 and second.writes.empty()
+            assert Path(first.record['run_dir'], 'stdin.bin').read_bytes() == before
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_channel_projection_failure_keeps_the_committed_offset(tmp_path, monkeypatch):
+    async def scenario():
+        rig = WarmHarness(tmp_path)
+        await rig.start()
+        try:
+            _, first = await rig.launch()
+            committed = copy.deepcopy(first.record['acp_offsets'])
+            original = rig.host.store.agy_put
+
+            def fail(kind, sid, body, key=''):
+                if kind == 'call':
+                    raise OSError('A synthetic projection failure.')
+                return original(kind, sid, body, key)
+            monkeypatch.setattr(rig.host.store, 'agy_put', fail)
+            update = {'method': 'session/update', 'params': {
+                'sessionId': first.record['native_session_id'],
+                'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'failed projection',
+                           'name': 'fixture tool', 'status': 'completed'}}}
+            with Path(first.record['run_dir'], 'stdout.bin').open('ab') as file:
+                file.write((json.dumps(update) + '\n').encode())
+            await until(lambda: first.record.get('durability') == 'unknown')
+            stored = rig.host.store.agy_get('execution', first.sid)
+            assert stored['acp_offsets'] == committed and first.process.paused
+            assert not rig.host.store.agy_get('call', first.sid, 'failed projection')
+            assert rig.host.antigravity.state(first.record['execution_id'])['phase'] == 'unknown'
+            monkeypatch.setattr(rig.host.store, 'agy_put', original)
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
 def wait_sync(predicate):
     deadline = time.monotonic() + 20
     while not predicate():
@@ -351,13 +421,16 @@ def test_actual_host_process_departure_and_successor_keep_same_native(tmp_path, 
         assert processes[-1].wait(timeout=15) == (0 if sig == signal.SIGTERM else -signal.SIGKILL)
         assert witness(native) == record['process_witness']
         before = Path(record['run_dir'], 'stdin.bin').read_bytes()
+        # Let the original prompt reach a hook while the host is absent. Its
+        # original hook snapshot must wait for the same bound endpoint.
+        (tmp_path / 'continue').write_text('Continue the original prompt through the gap.')
+        wait_sync(lambda: any((tmp_path / 'brain').glob('*/.system_generated/logs/transcript_full.jsonl')))
         client = start()
         adopted = client.call('antigravity', operation='state', execution_id=eid)
         assert (adopted['pid'], adopted['native_session_id'], adopted['generation']) == (
             record['pid'], record['native_session_id'], record['generation'])
         assert adopted['owner'] == 'owned'
         assert Path(record['run_dir'], 'stdin.bin').read_bytes() == before
-        (tmp_path / 'continue').write_text('Continue the original prompt.')
         wait_sync(lambda: client.call('antigravity', operation='receipt',
                                       execution_id=eid, message_uuid=mid).get('completed'))
         final = client.call('antigravity', operation='state', execution_id=eid)
