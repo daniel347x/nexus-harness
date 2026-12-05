@@ -91,11 +91,12 @@ def keeper_rings(s, program, world, now, *, target=COND):
     return real.rings
 
 
-def advance(s, now):
-    """One pass of the keeper's batch duty (the primary adopted; nothing read back)."""
+def advance(s, now, *, desk=None):
+    """One pass of the keeper's batch duty (the primary adopted; nothing read back). No ``desk``: the default offer,
+    which the suite's OC_ENGINE_SENDS=off keeps from ever starting a real Desk."""
     return batch.advance(s, "inbox", now=now, primary=lambda seats: seats.holder("primary"),
                          reader=lambda conversation, message_id: ("not yet", ""), relay=lambda **line: (1, "-"),
-                         log=lambda *a, **k: None, publisher=lambda: None)
+                         log=lambda *a, **k: None, publisher=lambda: None, desk=desk)
 
 
 def sent_to_primary(backend):
@@ -109,8 +110,12 @@ def test_the_shipped_table_holds_dans_ruling_and_says_it_in_words():
     assert table.window == 15 * 60 and table.path == policy.TABLE_PATH
     words = policy.render(table)
     assert words.splitlines()[0] == "**At once**, straight to the primary:"
-    for line in ("- a finish, HALT, question, death or turn that ended on an error of a program Dan is waiting on "
-                 "(`oc.sh standing wait-on`), or of a critical one",
+    for line in ("- a finish, HALT, death or turn that ended on an error of a program Dan is waiting on "
+                 "(`oc.sh standing wait-on`), or of a critical one; its question goes at once to the Desk first, and "
+                 "to the primary if the Desk does not take it",
+                 "- a message the inbox holds from a program Dan is waiting on, or a critical one (its question, or a "
+                 "HALT it states only in words): at once to the Desk first, and to the primary if the Desk does not "
+                 "take it",
                  "- a message addressed to Dan (opening MESSAGE FOR DAN or For Dan), and an RTM question · halt",
                  "- the allocator's money warnings (paid overage possible, a banked click needed, spend near a limit "
                  "Dan set) and its runaway spike",
@@ -356,15 +361,24 @@ def test_the_inbox_hold_reads_the_table_with_the_programs_class(engine, monkeypa
     urgent = admitted("Please restart the daemon: this one is for Dan himself, said mid-message.")
     held = ia.hold(plain, "asks a small grant", now=at("07:01"))
     assert (held["delivery"], held["urgent"], held["due"]) == ("batch", False, at("07:16"))
-    for n in (waited, crit):                         # its HALT or question: at once, whatever the inbox's flag
-        assert ia.hold(n, "a HALT or question", now=at("07:02"))["urgent"]
-    ia._print_hold(ia.hold(urgent, "addressed to Dan", urgent=True, now=at("07:03")))   # free text: the model's call
+    for n in (waited, crit):        # its HALT or question: at once, whatever the inbox's flag, to the Desk first
+        got = ia.hold(n, "a HALT or question", now=at("07:02"))
+        assert got["urgent"] and got["desk_first"]
+        ia._print_hold(got)
+    asked = ia.hold(urgent, "addressed to Dan", urgent=True, now=at("07:03"))   # free text: the model's call
+    assert asked["urgent"] and not asked["desk_first"]
+    ia._print_hold(asked)
     out = capsys.readouterr().out
+    assert "📥2 at once, to the Desk first: the batch goes out now" in out
     assert "📥4 straight to the primary: the batch goes out now" in out
     items = ia.load()["items"]
     assert [items[str(n)]["state"] for n in (plain, waited, crit, urgent)] == ["held", "urgent", "urgent", "urgent"]
+    assert [items[str(n)]["delivery_kind"] for n in (plain, waited, crit, urgent)] == ["hold", "hold", "hold", "urgent"]
     assert [e["delivery"] for e in ia.read_log(journal=False) if e["event"] in ("held", "urgent")] == [
         "batch", "at once", "at once", "at once"]
+    log = ia.render_log(ia.read_log(journal=False))
+    assert f"⚡ {waited} at once, to the Desk first · a HALT or question" in log
+    assert f"⚡ {urgent} straight to the primary · addressed to Dan" in log
 
 
 def test_a_class_recorded_where_a_message_entered_outranks_the_inbox_flag(engine, capsys):
@@ -393,18 +407,20 @@ def test_the_check_ins_finding_is_batch_and_its_urgent_one_at_once(engine):
 
 # ---------------------------------------------------------------------------------------------- the rings, by event
 
-@pytest.mark.parametrize("turn, change, event", [
-    ("done", {"state": "done", "result": "[ap:RES001]", "landed": "Result", "heading": "9:## Result"}, "socket.landed"),
-    ("done", {"state": "halted", "question": "May I deploy?"}, "seat.halted"),
-    ("done", {"landed": "PARTIAL", "heading": "12:## PARTIAL", "result": "[ap:RES001]"}, "seat.halted"),
-    ("done", {"question": "Which schema?"}, "seat.halted"),
-    ("gone", {}, "seat.gone"),
+@pytest.mark.parametrize("turn, change, event, ring_kind", [
+    ("done", {"state": "done", "result": "[ap:RES001]", "landed": "Result", "heading": "9:## Result"}, "socket.landed",
+     "finished"),
+    ("done", {"state": "halted", "question": "May I deploy?"}, "seat.halted", "halt"),
+    ("done", {"landed": "PARTIAL", "heading": "12:## PARTIAL", "result": "[ap:RES001]"}, "seat.halted", "partial"),
+    ("done", {"question": "Which schema?"}, "seat.halted", "question"),
+    ("gone", {}, "seat.gone", "gone"),
 ], ids=["finish", "HALT", "PARTIAL", "question", "death"])
 @pytest.mark.parametrize("program_class", ["waited on", "critical", None])
 def test_a_rings_class_is_the_tables_for_its_event_and_its_programs_class(engine, monkeypatch, turn, change, event,
-                                                                         program_class):
+                                                                         ring_kind, program_class):
     """The keeper's real Switchboard step decides the event; the table its class: a program Dan waits on, or a
-    critical one, goes at once (an urgent item the next pass sends), any other in the batch."""
+    critical one, goes at once (an urgent item the next pass sends), any other in the batch. The item records the
+    ring's own kind beside its event (`ring_kind`): only a question's is offered to the Desk before the primary."""
     s, backend = engine
     program = "[ap:PROG01]"
     if program_class == "waited on":
@@ -418,6 +434,8 @@ def test_a_rings_class_is_the_tables_for_its_event_and_its_programs_class(engine
     assert got["delivery"] == expected and journal(s.store)[-1] == (event, "resume")
     item = ia.load()["items"][str(got["n"])]
     assert item["state"] == ("urgent" if expected == "at once" else "held") and item["kinds"] == [event]
+    assert (item["ring_kind"], item["delivery_kind"]) == (ring_kind, event)
+    assert batch._desk_first(item) is (ring_kind == "question")
     step = advance(s, at("07:54") + 1)
     if expected == "at once":
         assert step.startswith("B0001 composed (1 item)")                    # the keeper's next pass: urgent
@@ -507,7 +525,8 @@ def test_symptom_3_a_finish_dan_waits_on_reaches_the_primary_at_once_and_ends_hi
     assert policy.waits(s.store) == []
     log = ia.render_log(ia.read_log(journal=False))
     assert "⏳ [ap:EU5RD2]: Dan's wait on it ends: its finish went at once (📥1)" in log
-    assert "⏳ [ap:EU5RD2]: Dan is waiting on it: its finish, HALT, question, death or error stop goes at once" in log
+    assert ("⏳ [ap:EU5RD2]: Dan is waiting on it: its finish, HALT, death or error stop goes at once, its question to "
+            "the Desk first") in log
 
 
 def test_symptom_3_a_finish_nobody_waits_on_reaches_the_primary_within_fifteen_minutes_whatever_claude_reads(
@@ -577,6 +596,80 @@ def test_i0ost4_a_finish_after_a_question_reaches_the_primary_at_once_though_onl
     assert later.rings == [] and journal(s.store)[-1] == ("seat.rested", "ask")
     rested = [e for e in s.store.events() if e["kind"] == "seat.rested"][-1]
     assert rested["said"] == "rested after a question (oc.sh ask)" and rested["delivery"] == "log only"
+
+
+# ---------------------------------------------------------------------------------------------- B0390: the Desk first
+
+@pytest.mark.parametrize("taken", [True, False], ids=["the Desk takes it", "the Desk cannot start"])
+def test_b0390_a_waited_on_programs_question_reaches_the_desk_before_the_primary(engine, taken):
+    """B0390.1, 4 December ([ap:C7XHYT]): [ap:CFTJBQ]'s Conductor asked, in plain words, whether it may own a bounded
+    design. Dan was waiting on the program, so the inbox's `hold` made it urgent (row 6), and the at-once copy reached
+    Dan before the Desk was offered it; Desk-138 answered seven minutes later. Dan's rule: a question reaches the Desk
+    before him. Now the inbox's own `hold` records the row's kind, the batch is offered to the Desk with no copy, a
+    question the Desk takes never reaches the primary, and one it does not take reaches it at once, as composed."""
+    from test_engine_batch import RUN, Desk
+    import json
+    s, backend = engine
+    program = "[ap:CFTJBQ]"
+    policy.wait_on(s.store, program, by="cc-2de64229")
+    n = admitted("May we own a bounded design at the MCI boundary? Recommendation: yes.",
+                 sender=f"Conductor -004 of {program}", program=program, now=at("19:57"))
+    got = ia.hold(n, "Own a bounded design at the MCI boundary? It recommends yes.", now=at("19:58"))
+    assert (got["delivery"], got["urgent"], got["desk_first"]) == ("at once", True, True)
+    item = ia.load()["items"][str(n)]
+    assert (item["state"], item["delivery_kind"], item.get("kinds")) == ("urgent", "hold", None)   # free text
+    assert advance(s, at("19:58") + 1) == "B0001 composed (1 item)"
+    offered, seen = [], []
+
+    def runner(path):
+        offered.append(json.loads(open(path, encoding="utf-8").read()))
+        seen.append(len(sent_to_primary(backend)))
+        return Desk(accept=["B0001.1"])(path) if taken else (3, "", "No quota right now.")
+    said = advance(s, at("19:58") + 2, desk=runner)
+    assert seen == [0]                                   # the Desk is offered it before anything reaches the primary
+    entry, = offered[0]["items"]
+    assert (entry["ref"], entry["inbox_n"], entry["urgent"], entry["primary_copy"], entry["sender"]) == (
+        "B0001.1", n, True, False, f"Conductor -004 of {program}")
+    if taken:
+        assert said == f"B0001 with the Desk: all 1 item ({RUN}), none for the primary"
+        assert sent_to_primary(backend) == [] and ia.load()["items"][str(n)]["state"] == "desk"
+    else:
+        assert said == "B0001 sent to Manager-Session-341 (delivered)"
+        sent, = sent_to_primary(backend)
+        assert sent["when"] == "now" and sent["message"].count("⚡ Urgent B0001 · 1 item") == 1
+        assert "with the Desk" not in sent["message"] and ia.load()["items"][str(n)]["state"] == "urgent"
+    assert f"⚡ {n} at once, to the Desk first · Own a bounded design" in ia.render_log(ia.read_log(journal=False))
+
+
+@pytest.mark.parametrize("change, ring_kind", [({"question": "Which schema?"}, "question"),
+                                               ({"state": "halted", "question": "May I deploy?"}, "halt")],
+                         ids=["question", "HALT"])
+def test_a_waited_on_programs_rung_question_goes_to_the_desk_first_and_its_halt_copy_first(engine, change, ring_kind):
+    """The watch's own structured question (R2): rung at once for a program Dan waits on, offered to the Desk before
+    the primary; its recorded HALT keeps the copy first, whatever the Desk then does."""
+    from test_engine_batch import RUN, Desk
+    s, backend = engine
+    program = "[ap:PROG01]"
+    policy.wait_on(s.store, program)
+    world = World().turn("waiting")
+    world.turn("done", "2:launch", CLAUDE["launch"], **change)
+    (got,) = keeper_rings(s, program, world, at("07:54"))
+    item = ia.load()["items"][str(got["n"])]
+    assert (got["delivery"], item["state"], item["ring_kind"], item["delivery_kind"]) == (
+        "at once", "urgent", ring_kind, "seat.halted")
+    assert advance(s, at("07:54") + 1).startswith("B0001 composed (1 item)")
+    desk = Desk(accept=["B0001.1"])
+    said = advance(s, at("07:54") + 2, desk=desk)
+    offered, = desk.calls[0]["items"]
+    if ring_kind == "question":
+        assert said == f"B0001 with the Desk: all 1 item ({RUN}), none for the primary"
+        assert sent_to_primary(backend) == [] and offered["primary_copy"] is False
+    else:
+        assert said == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: 1 with "
+                        f"the Desk ({RUN})")
+        copy, = sent_to_primary(backend)
+        assert copy["when"] == "now" and f"{program} halted: May I deploy?" in copy["message"]
+        assert offered["primary_copy"] is True
 
 
 # ---------------------------------------------------------------------------------------------- the mark
@@ -768,5 +861,5 @@ def test_the_managers_listing_shows_the_mark_in_one_line(engine):
     state = inbox_state()
     state["standing"] = {"roles": {}, "keeper": None, "coverage": None, "waits": policy.waits(s.store)}
     lines = [line for line in oc_managers.render(state).splitlines() if line.startswith("Dan waits on:")]
-    assert lines == ["Dan waits on: [ap:EU5RD2] (since 2026-11-30 07:30 UTC) — each one's finish, HALT, question, "
-                     "death or error stop reaches the primary at once"]
+    assert lines == ["Dan waits on: [ap:EU5RD2] (since 2026-11-30 07:30 UTC) — each one's finish, HALT, death or error "
+                     "stop reaches the primary at once, and its question goes to the Desk first"]
