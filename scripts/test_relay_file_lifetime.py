@@ -44,6 +44,7 @@ def test_registration_deduplicates_and_existing_cleanup_reads_it(tmp_path, monke
     rows = D.listed_roots(runtime.notes[lists[0]["uuid"]])
     root = R.series_records_root(state)
     assert [row["path"] for row in rows] == [str(root)]
+    assert rows[0]["release"] == "at seal"
     assert D.release_status(rows[0])[0] == "due"
     root.mkdir(parents=True)
     (root / "observation.json").write_text("{}", encoding="utf-8")
@@ -77,7 +78,7 @@ def test_failed_registration_leaves_arming_successful(tmp_path, monkeypatch, cap
     assert state["series"] == "[ap:SERIES]"
     output = capsys.readouterr().out
     assert str(R.series_records_root(state)) in output
-    assert "at the program's seal" in output and "by hand" in output
+    assert " · at seal" in output and "by hand" in output
 
 
 def test_registration_creates_an_absent_list(tmp_path, monkeypatch):

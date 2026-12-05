@@ -363,7 +363,8 @@ Optional lists:
   authored class where needed; capture at Working notes before the baton cites it.
 - `tethers`: `{handle, line}`, only the receipts the Conductor says are owed.
 - `development_artifacts`: `{root, needs, release}` with literal absolute paths;
-  preserve other workers' list entries.
+  `release` is exactly `at seal`, `keep`, `YYYY-MM-DD`, or `handed on to [ap:CORE]`;
+  unreadable releases stay kept. Preserve other workers' list entries.
 - Report `deliverables`, `evidence`, `direct_worker_steers`, `allocator_lines`:
   the existing account's supplied lists, not an inferred work summary.
 

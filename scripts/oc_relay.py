@@ -2367,14 +2367,14 @@ def development_artifact_lists(runtime: Runtime, program: str) -> list:
 #   id=oc-relay@register_series_artifacts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Registers the exact series scratch root on the receiving program's Development artifacts list at arming for existing seal cleanup; deduplicates paths and reports a failed write without stopping arming.,
+#   comment=Registers the exact series scratch root with the fixed at seal release field on the receiving program's Development artifacts list at arming; deduplicates paths and reports a failed write without stopping arming.,
 # ]
 def register_series_artifacts(state: dict, runtime: Runtime) -> None:
-    """List the series files for the program's seal; failure leaves arming successful."""
+    """List the series files with release at seal; failure leaves arming successful."""
     import oc_dev_artifacts as artifacts
     root = series_records_root(state)
     row = (f"{root} · relay series {state['series']} records: staged runs, phase artifacts "
-           "and evidence files that published locators name · at the program's seal")
+           "and evidence files that published locators name · at seal")
     try:
         lists = development_artifact_lists(runtime, state["program"])
         if len(lists) > 1:

@@ -91,8 +91,8 @@ nothing. The selected file may be large; only the requested value is printed.
 
 Every new arming, in any format, refuses a scratch root inside a Git work tree
 before saving or running anything. It registers `SCRATCH/relay/CORE/` on the
-receiving program's `🧹 Development artifacts` list, released at that program's
-seal. A failed list write does not stop arming: the printed exact row is added
+receiving program's `🧹 Development artifacts` list with the release field `at seal`.
+A failed list write does not stop arming: the printed exact row is added
 by hand. The existing seal cleanup deletes listed released roots; the relay adds
 no retention timer or deletion service.
 
