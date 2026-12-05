@@ -256,8 +256,11 @@ class Keeper:
         self.ready, self.waiting = why is None, why
         return self.ready
 
-    def _housekeeping(self, now: float) -> list[str]:
-        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now), self.meta.housekeeping(now)]
+    def _housekeeping(self, now: float) -> dict:
+        """Keep Meta's per-part errors on the heartbeat while the other hourly work continues."""
+        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now)]
+        meta = self.meta.housekeeping(now)
+        said.extend(meta["did"])
         old = now - 7 * 86400
         with self.store.write("engine") as tx:
             done = tx.execute("DELETE FROM engine_once WHERE outcome IS NOT NULL AND outcome_at < ?", (old,)).rowcount
@@ -266,7 +269,7 @@ class Keeper:
             said.append(f"{done} settled once-only record(s) older than 7 days pruned")
         if dropped:
             said.append(f"{dropped} journal event(s) older than {JOURNAL_DAYS} days pruned")
-        return said
+        return {"did": said, "errors": meta["errors"]}
 
     # ------------------------------------------------------------------ hidden
 

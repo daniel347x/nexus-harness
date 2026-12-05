@@ -130,10 +130,11 @@ class Meta:
     the keeper's (the Switchboard's watches), so Meta never reads another module's tables; ``waits(program) → list |
     None`` is the Docket's current waits for a program (U04 [ap:06TT8A] §5: None, no Docket; the keeper passes none in
     U04), merged into ``records.waits`` at view time; ``library`` is the folder the diary and shape files go under
-    (default: the Library's ``engine/programs``)."""
+    (default: the Library's ``engine/programs``); ``snapshot() → (path, nodes)`` supplies the hourly local-cache read
+    in tests (default: the backfill's ``records.read_snapshot``)."""
 
     def __init__(self, store: Store, seats=None, *, feeds: dict | None = None, watched=None, open_work=None,
-                 waits=None, library=None, clock=time.time):
+                 waits=None, library=None, snapshot=None, clock=time.time):
         self.store = store
         self.seats = seats
         self._feeds = dict(feeds) if feeds is not None else None
@@ -141,6 +142,7 @@ class Meta:
         self.open_work = open_work
         self.waits = waits
         self.library = library
+        self.snapshot = snapshot
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
 
@@ -269,17 +271,12 @@ class Meta:
         self._pending, self._silent_now = {}, None
         with self.store.write("meta") as tx:
             if inferred:
-                # A put that raises after some inserts must not leave half a typing batch or roll back the index.
-                tx.execute("SAVEPOINT record_kinds")
                 try:
                     record_kinds.put(tx, list(inferred.values()))
                 except Exception as error:  # noqa: BLE001 — the journal stays so the next pass reads it again
-                    tx.execute("ROLLBACK TO record_kinds")
                     typing_failed = True
                     report["errors"].append(f"record kinds put: {type(error).__name__}: "
                                             f"{' '.join(str(error).split())[:200]}")
-                finally:
-                    tx.execute("RELEASE record_kinds")
             if typing_failed:
                 moved.pop("workflowy", None)
             index.put_sessions(tx, list(plan.sessions.values()))
@@ -312,12 +309,39 @@ class Meta:
                 report["errors"].append(f"export: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
         return report
 
-    def housekeeping(self, now: float | None = None) -> str:
-        """The keeper's hourly prune: sessions archived or ended over 30 days ago, of no live program (§6)."""
-        if not index.present(self.store):
-            return ""
-        pruned = index.prune(self.store, self.clock() if now is None else now)
-        return f"meta: {pruned} old session row(s) pruned" if pruned else ""
+    def housekeeping(self, now: float | None = None) -> dict:
+        """Hourly session prune and first-sight kinds plus carrier counts from one local snapshot, never Workflowy.
+
+        Nested records and pages outside tracked programs are inferred here until birth stamps exist. Each part's
+        error is named separately; neither an unread snapshot nor a typing failure stops the keeper's other work.
+        """
+        now = self.clock() if now is None else now
+        report = {"did": [], "errors": []}
+        try:
+            pruned = index.prune(self.store, now) if index.present(self.store) else 0
+            if pruned:
+                report["did"].append(f"meta: {pruned} old session row(s) pruned")
+        except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
+            report["errors"].append(f"meta prune: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        try:
+            _, nodes = (self.snapshot or record_kinds.read_snapshot)()
+        except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
+            report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+            return report
+        try:
+            said = record_kinds.backfill_kinds(self.store, snapshot=nodes, archives=False, source="inferred")
+            report["errors"].extend(f"meta record kinds: {line}" for line in said["errors"])
+            if said["inserted"]:
+                report["did"].append(f"meta: {said['inserted']} new record kind(s) inferred")
+        except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
+            report["errors"].append(f"meta record kinds: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        try:
+            count = record_kinds.reconcile_carriers(self.store, nodes, now=now)
+            if count:
+                report["did"].append(f"meta: {count} record carrier count(s) reconciled")
+        except Exception as error:  # noqa: BLE001 — a carrier change or unread count never stops the keeper
+            report["errors"].append(f"meta carriers: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        return report
 
     # @beacon[
     #   id=engine-meta@backfill,

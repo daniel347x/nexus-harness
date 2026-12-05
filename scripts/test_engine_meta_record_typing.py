@@ -107,7 +107,7 @@ def test_a_typing_failure_is_named_without_stopping_the_pass_and_is_read_again(p
         return classify(node, *a, **kw)
 
     def broken_put(tx, batch):
-        put(tx, batch[:1])  # even a failure after one insert must not leak a half-written typing batch
+        put(tx, batch[:1])  # a first judgment that reached the store is kept; the retry inserts only absent APs
         raise RuntimeError("cannot put record rows")
 
     with monkeypatch.context() as patch:
@@ -118,7 +118,7 @@ def test_a_typing_failure_is_named_without_stopping_the_pass_and_is_read_again(p
     assert meta.session(W1).program == P and index.leg(meta.store, "[ap:BAD001]") is not None
     assert any(event["kind"] == "seat.started" and event["session"] == W1 for event in meta.store.events())
     assert index.cursors(meta.store)["workflowy"]["cursor"] == cursor
-    assert [row["ap"] for row in rows(meta)] == (["[ap:GOOD01]"] if part == "classify" else [])
+    assert [row["ap"] for row in rows(meta)] == (["[ap:GOOD01]"] if part == "classify" else ["[ap:BAD001]"])
     assert meta.step(T0 + 10)["errors"] == []
     assert [row["ap"] for row in rows(meta)] == ["[ap:BAD001]", "[ap:GOOD01]"]
     assert index.cursors(meta.store)["workflowy"]["cursor"] != cursor
@@ -172,3 +172,117 @@ def test_carrier_reconcile_updates_only_live_placement_and_uses_the_shared_looku
         assert records.reconcile_carriers(store, {"one": cache[0]}, now=T0 + 3600) == 3
         final = {row["ap"]: dict(row) for row in store.read("SELECT * FROM meta_records")}
         assert (final["[ap:DOUBLE]"]["carriers"], final["[ap:DOUBLE]"]["node"]) == (0, None)
+
+
+def test_hourly_housekeeping_shares_one_snapshot_for_nested_and_outside_records(monkeypatch):
+    from test_engine_keeper import keeper, memory_feeds
+    from test_engine_seats import wired
+    import oc_archive_cut
+
+    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
+    nodes = [{"id": "root", "name": f"{P} Demo #prog-root"},
+             {"id": "folder", "name": "📁 Working notes", "parent_id": "root"},
+             {"id": "nested", "name": "[ap:NESTED] Supporting words", "parent_id": "folder"},
+             {"id": "unknown", "name": "[ap:UNKNOWN] Unplaceable", "parent_id": "root"},
+             {"id": "page", "name": "[ap:PAGE] Outside every program"},
+             {"id": "copy-a", "name": "[ap:COPIED] 🗣️ For the human #prog-human", "parent_id": "folder"},
+             {"id": "copy-b", "name": "[ap:COPIED] 🗣️ For the human #prog-human", "parent_id": "folder"}]
+    reads, calls = [], []
+    backfill, reconcile = records.backfill_kinds, records.reconcile_carriers
+
+    def snapshot():
+        reads.append(True)
+        return None, nodes
+
+    def inferred(store, **kw):
+        assert kw == {"snapshot": nodes, "archives": False, "source": "inferred"}
+        assert kw["snapshot"] is nodes
+        calls.append("infer")
+        return backfill(store, **kw)
+
+    def carriers(store, received, **kw):
+        assert received is nodes
+        calls.append("carriers")
+        return reconcile(store, received, **kw)
+
+    monkeypatch.setattr(records, "backfill_kinds", inferred)
+    monkeypatch.setattr(records, "reconcile_carriers", carriers)
+    seats, _ = wired()
+    k = keeper(seats, meta={"feeds": memory_feeds(), "snapshot": snapshot})
+    first = k.run_pass(T0)
+    assert "housekeeping" not in first["errors"] and reads == [True] and calls == ["infer", "carriers"]
+    assert records.record(seats.store, "nested")["kind"] == "note"
+    assert records.record(seats.store, "nested")["program"] == P
+    assert records.record(seats.store, "page")["kind"] == "page"
+    assert records.record(seats.store, "page")["program"] is None
+    assert records.record(seats.store, "unknown")["kind"] == "unknown"
+    assert {row["source"] for row in records.records(seats.store)} == {"inferred"}
+    assert (records.record(seats.store, "copied")["carriers"], records.record(seats.store, "copied")["node"]) == (2, None)
+    before = {row["ap"]: row for row in records.records(seats.store)}
+    nodes[2]["name"] += " #prog-decision"  # neither kinds nor unknowns are guessed again on the next hourly pass
+    nodes[3]["name"] += " #prog-human"
+    nodes.pop()
+    k.run_pass(T0 + 3599)
+    assert reads == [True] and calls == ["infer", "carriers"]
+    again = k.run_pass(T0 + 3600)
+    assert "housekeeping" not in again["errors"] and reads == [True, True]
+    assert records.record(seats.store, "nested")["kind"] == before["[ap:NESTED]"]["kind"]
+    assert records.record(seats.store, "unknown")["kind"] == "unknown"
+    copied = records.record(seats.store, "copied")
+    assert (copied["carriers"], copied["node"], copied["seen_at"]) == (1, "copy-a", T0 + 3600)
+
+
+@pytest.mark.parametrize("part", ["snapshot", "infer", "carriers"])
+def test_hourly_failures_are_named_on_the_heartbeat_and_other_work_runs(part, monkeypatch):
+    from test_engine_keeper import keeper, memory_feeds
+    from test_engine_seats import wired
+    from test_engine_records import typed
+    import oc_archive_cut
+
+    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
+    seats, _ = wired()
+    records.ensure(seats.store)
+    with seats.store.write("meta") as tx:
+        records.put(tx, [typed(node="old")])
+    nodes = [{"id": "new", "name": "[ap:RECORD] The carrier moved"}]
+    seen = []
+
+    def snapshot():
+        seen.append("snapshot")
+        if part == "snapshot":
+            raise OSError("snapshot unreadable")
+        return None, nodes
+
+    infer, reconcile = records.backfill_kinds, records.reconcile_carriers
+
+    def typing(store, **kw):
+        seen.append("infer")
+        if part == "infer":
+            raise RuntimeError("typing failed")
+        return infer(store, **kw)
+
+    def carriers(store, received, **kw):
+        seen.append("carriers")
+        if part == "carriers":
+            raise RuntimeError("carrier read failed")
+        return reconcile(store, received, **kw)
+
+    monkeypatch.setattr(records, "backfill_kinds", typing)
+    monkeypatch.setattr(records, "reconcile_carriers", carriers)
+    k = keeper(seats, meta={"feeds": memory_feeds(), "snapshot": snapshot})
+    with seats.store.once("old:settled") as act:
+        act.intend({})
+        act.done("delivered", {})
+    with seats.store.write("engine") as tx:
+        tx.execute("UPDATE engine_once SET outcome_at=?", (T0 - 8 * 86400,))
+    report = k.run_pass(T0)
+    label = {"snapshot": "meta snapshot", "infer": "meta record kinds", "carriers": "meta carriers"}[part]
+    assert any(line.startswith(label + ": ") for line in report["errors"]["housekeeping"])
+    assert k.heartbeat()["ended_at"] is not None
+    assert k.heartbeat()["errors"]["housekeeping"] == report["errors"]["housekeeping"]
+    assert not seats.store.read("SELECT 1 FROM engine_once WHERE key='old:settled'")
+    assert seen == (["snapshot"] if part == "snapshot" else ["snapshot", "infer", "carriers"])
+    if part == "infer":
+        assert records.record(seats.store, "record")["node"] == "new"
+    elif part == "snapshot":
+        assert records.record(seats.store, "record")["node"] == "old"

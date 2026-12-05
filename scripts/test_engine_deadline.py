@@ -227,7 +227,8 @@ def a_keeper(s, journal: MemoryJournal, *, deadline=DEADLINE, workflowy_total=WO
     """The keeper with its own Meta (the production records adapter, through the synthetic daemon; the Catalog and
     OpenCode in memory), its own Switchboard (the production mirror door) and its own Seats on a fake backend."""
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": journal, "records": WorkflowyRecords()}
-    world = {"meta": {"feeds": feeds}, "ready": lambda: None, "gone": lambda session: False,
+    world = {"meta": {"feeds": feeds, "snapshot": lambda: (None, [])},
+             "ready": lambda: None, "gone": lambda session: False,
              "seats": {"recover": {"alive": lambda session: (True, "alive", None), "wall": lambda *a: None}}, **world}
     return Keeper(s.store, s, boot_at=None, world=world, deadline=deadline, workflowy_total=workflowy_total)
 
