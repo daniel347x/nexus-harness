@@ -4598,8 +4598,10 @@ phone and the desktop alike: `oc.sh view`'s NOW list laid out as blocks, never p
 
 **⋯ → ⚖️ Desk decisions** (right after Boom) opens a sheet over the whole View frame, on the phone and the desktop
 alike: every ruling of the Manager memory's Desk (spec [ap:UPUFQU] §2.5, §8), every outcome and state, newest first.
-Read-only: nothing in it changes a ruling.
-- **From the conversation:** a Desk message is a compact sender line and one line per ruling, with its title, program
+Reading the history writes nothing. Its one action, **Generate report**, starts a report and records only the card's
+`report` link field; it never changes the ruling's decision, outcome or state.
+- **From the conversation:** a Desk message is a compact sender line and a title of up to three whole-word lines per ruling
+  (ellipsis when needed, the full title in its tooltip), with its program
   and **View ↗**. Its cobalt-blue to burnt-orange background and orange edge distinguish it from an ordinary green user
   message; Starred uses the same palette. **ℹ️** means information; **✋** appears only on an active card for Dan to decide. One tap opens that
   exact ruling alone in this sheet, highlighted, on the desktop and in `/m`. A `DR-YYYYMMDD-NNN` id
@@ -4614,6 +4616,9 @@ Read-only: nothing in it changes a ruling.
   same blue-orange palette, with sibling **View ↗** links that open one ruling without jumping. Notes, replies and holds
   keep their existing actions. Starred's **⚖️ Desk** choice narrows its existing starred or noted pool; it never adds an
   unstarred, unnoted item. The star/notes split uses the same presentation predicate seam, with no store change.
+- **Routing, not delivery:** **✋** waits on Dan, **ℹ️** reached the Manager with no decision needed, and **☑️** was decided
+  without being sent there. **Sent to you** filters by that routing, not delivery; the card's sent line is the delivery
+  record. An orange ring around **ℹ️** in View or the conversation means worth your attention, still no decision needed.
 - **Filters:** the window (**Hour · 6 h · Day · Week · All · One**, by when the Desk ruled; six hours on every normal opening). **One** has a
   `DR-YYYYMMDD-NNN` field and **Open** for reading an individual ruling by hand. Then the outcome chips with
   their counts (**Settled · Going ahead · Decided · Card for Dan · To the Manager · Parked · Returned**; none pressed is
@@ -4636,6 +4641,13 @@ Read-only: nothing in it changes a ruling.
   **Evidence and gate** holds what was waiting, the gate's three answers, and every grill note with its basis, its own
   level badge (*L3 → L1* when a source's words were found at L1), *load-bearing*, **✓ verified**, when the words were
   said, and *not current* for stale ones. A ruling whose record carries no such data shows nothing level-related.
+- **Reports:** under the question, **💡 What is being asked** opens the report's plain-words lead from `lead.json`,
+  closed by default; a report without a usable lead has no fold. The top right offers **Report ↗** in a new tab
+  (**Report ready** without an address), a quiet **⏳** while writing, or **Generate report** for any card without one.
+  Generate report starts it without confirmation, then refreshes the card as **↻** does; a refusal stays in the quiet
+  line under the question. That line also says when writing started or why it did not start.
+- **Reading a report's finish:** there is no completion poller. Use **↻** for the next reading; a report that has landed
+  then shows its link and lead. The command equivalent is `oc.sh desk history --id DR-… --json`.
 - **Links:** 📄 or a handle in a ruling's text closes the sheet and opens it in View as a fresh root (*tapped in Desk
   decisions*); drafts, the Send target and the conversation are never touched. Escape or Close closes the sheet; it
   keeps its filters, readings and open folds.
@@ -4648,11 +4660,14 @@ Read-only: nothing in it changes a ruling.
   `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md` at HEAD (a file that does not read is listed as unreadable, never fatal).
   An id lists only its dated folder and parses only its matching file. The rulings come back as parsed, only each one's steer printout (`sent.receipt`) replaced by its length. A selection's
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
-  unusable. Nothing is written or stored.
-- **Activation:** the guarded pane restart (the route), then a page reload on the desktop and `/m`; before the restart the
-  sheet says it needs the pane server restarted once. `oc.sh desk history` itself works as soon as it is on `main`.
-  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `tests/test_desk_history.py` (the pane runner),
-  `--suite desk-history` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
+  unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
+  `oc.sh desk explain DR-… --json` through the same `DeskHistory` owner and changing only the `report` field.
+- **Activation:** loading the **Generate report** route needs one guarded pane-server restart; until it is loaded, the
+  card says “Generate report needs the pane server restarted once”. Reload the desktop page and `/m` for the icons,
+  filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
+  Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `desk-explain.test.cjs`, `desk-attention.test.cjs`,
+  `tests/test_desk_history.py` and `tests/test_desk_explain_route.py` (the pane runner),
+  `--suite desk-history` and `--suite desk-explain` (the plain host, View's sheet on the phone at 390/375 px and the desktop), and
   `scripts/test_mem_desk.py` for the CLI. Compact-message checks: `desk-message.test.cjs`, `handle-links.test.cjs` and
   `--suite desk-conversation` (actual desktop conversation, phone Chat and cold View links, with named screenshots).
 
