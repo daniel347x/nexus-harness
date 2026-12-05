@@ -160,17 +160,23 @@ class SlowHostSelectionTests(unittest.TestCase):
 
 
 class LivePollTests(unittest.TestCase):
-    def test_live_poll_asks_the_host_for_live_records_and_still_filters_terminal_ones(self):
+    def test_live_poll_uses_the_follower_snapshot_and_filters_terminal_rows(self):
         host = seeded(SlowClock(), rows=2)
         reader = live.ClaudeFacade(ClaudeReader([]), CheckedClient(host))
-        for flag, sent in ((True, [{'summary': True, 'live': True}]),
-                           (False, [{'summary': True, 'window_days': 7}, {'summary': True, 'window_days': 90}])):
+        reader.claude_list.autostart = False
+        reader.claude_list.request_view('live')
+        reader.claude_list.follow()
+        self.assertFalse(any(m == 'list' and p.get('live') for m, p in host.calls))
+        for flag in (True, False):
             host.calls.clear()
             reader.sessions(live=flag)
-            self.assertEqual([p for m, p in host.calls if m == 'list'],
-                             [{**p, 'paged': True, 'cursor': None} for p in sent])
+            self.assertEqual(host.calls, [])
         # A host that ignores `live` (today's) answers its ended records too: the pane's rule still drops them.
         host.record.update(state='exited', owner='gone', exit_code=0)
+        now = reader.clock() + 11
+        reader.clock = reader.claude_list.clock = lambda: now
+        reader.claude_list.request_view('all')
+        reader.claude_list.follow()
         self.assertEqual(reader.sessions(live=True)['sessions'], [])
         self.assertEqual(len(reader.sessions(view='all')['sessions']), 1)
 

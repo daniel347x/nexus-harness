@@ -508,7 +508,8 @@ def test_cursors_of_different_views_pin_all_their_row_refs_during_lru_pressure(s
 
 def test_a_new_model_window_rebuilds_rows_using_the_known_window_fallback(setup):
     reader = row(1, last_completed_model_call={'generation': 1, 'model': 'fixture-model',
-                 'usage': {'input_tokens': 100}, 'measured_at': NOW}, context_windows={})
+                 'usage': {'input_tokens': 100, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0},
+                 'measured_at': NOW}, context_windows={})
     source = row(2)
     facade, host, clock = setup([reader, source])
     rows, first = full(facade)

@@ -294,6 +294,9 @@ class StreamingTests(unittest.TestCase):
         self.assertTrue(any('partial-final-identity-conflict' in e['reason'] for e in context['exclusions']))
         self.host.record['generation'] = 2
         self.host.frame('assistant', [{'type': 'thinking', 'thinking': 'new generation'}], 'new', message_id='fixture-message')
+        now = self.reader.clock() + 11
+        self.reader.clock = self.reader.claude_list.clock = lambda: now
+        self.reader.claude_list.follow()
         row = self.reader.sessions()['sessions'][0]
         page = self.reader.events(sessionRef=row['sessionRef'], scopeRef=row['scopes'][0]['scopeRef'])
         self.assertEqual([e['generation'] for e in page['events']], [1, 1, 2])

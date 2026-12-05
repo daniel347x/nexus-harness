@@ -28,6 +28,7 @@ class PaneLoggingTests(unittest.TestCase):
 
     def test_departed_list_request_logs_one_line_and_no_store_failure(self):
         handler = object.__new__(server.Handler)
+        handler.headers = {}
         handler.command = 'GET'
         output = StringIO()
         with patch.object(handler, '_claude_origin'), \

@@ -837,6 +837,7 @@ class ClaudeList:
 #   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. No list answer calls the host builds a row or takes history_lock.,
     # ]
     def answer(self, view, *, since=None, cursor=None, workspace=None, execution=None):
+        row_deadline = time.monotonic() + 12 if execution is not None else None
         if since is not None:
             match = re.fullmatch(r'([A-Za-z0-9_-]+)\.([0-9]+)', since)
             if match is None:
@@ -862,7 +863,7 @@ class ClaudeList:
                 with self.condition:
                     lookup = self.lookups.setdefault(execution, _ListLookup())
                     self.condition.notify_all()
-                if not lookup.event.wait(12):
+                if not lookup.event.wait(max(0, row_deadline - time.monotonic())):
                     raise ReaderError(502, 'read-failure', 'the App did not answer the Claude row read in 12 s')
                 if lookup.error is not None:
                     raise lookup.error

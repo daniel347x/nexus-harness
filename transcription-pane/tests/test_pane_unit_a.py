@@ -46,16 +46,16 @@ class InventoryHasNoRecordCap(unittest.TestCase):
         self.assertTrue(all(r['targetRef'] for r in host_rows))
         self.assertLessEqual(pages, count // claude_live.HOST_INVENTORY_PAGE + 2)
         lists = [p for m, p in host.calls if m == 'list']
-        self.assertEqual(lists[0], {'summary': True, 'window_days': 7, 'paged': True, 'cursor': None})
+        self.assertEqual(lists[0], {'summary': True, 'role': 'Manager', 'paged': True, 'cursor': None})
         self.assertTrue(all(p.get('summary') and not p.get('all') and
-                            any(key in p for key in ('window_days', 'execution_ids', 'programs')) for p in lists))
+                            any(key in p for key in ('role', 'window_days', 'execution_ids', 'programs')) for p in lists))
 
     def test_two_readers_page_their_own_inventories_without_knocking_each_other_out(self):
         # Seen live after the restart: the open pane's 10-second refresh made another reader's next page 409.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         host = FleetHost([host_record('%08x-0000-4000-8000-%012x' % (n, n), role='worker', started_at=1000.0 + n)
-                          for n in range(1, 201)])
+                          for n in range(1, claude_live.HOST_INVENTORY_PAGE + 7)])
         facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': temp.name}]), host)
         first = facade.sessions()
         second = facade.sessions()                         # another tab starts its own scan meanwhile
@@ -65,7 +65,7 @@ class InventoryHasNoRecordCap(unittest.TestCase):
             page = facade.sessions(cursor=cursor)
             seen.update(r['executionId'] for r in page['sessions'] if r.get('source') == 'host')
             cursor = page['nextCursor']
-        self.assertEqual(len(seen), 200)
+        self.assertEqual(len(seen), claude_live.HOST_INVENTORY_PAGE + 6)
         self.assertTrue(facade.sessions(cursor=second['nextCursor'])['sessions'])
 
 

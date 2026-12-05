@@ -164,7 +164,13 @@ class LiveTests(unittest.TestCase):
 
     def request(self, route, method='GET', data=None, headers=None):
         if urlsplit(route).path == '/api/claude/sessions' and 'cursor' not in parse_qs(urlsplit(route).query):
-            self.list_clock[0] += 11
+            if hasattr(self, 'list_clock'):
+                self.list_clock[0] += 11
+            else:
+                # RowsPaneTests reuses this HTTP helper with its own setup.
+                now = self.reader.clock() + 11
+                self.reader.clock = self.reader.claude_list.clock = lambda: now
+                self.reader.claude_list.autostart = False
             query = parse_qs(urlsplit(route).query)
             view = 'Manager' if query.get('role') == ['Manager'] else 'live' if query.get('live') == ['1'] else query.get('view', ['week'])[0]
             self.reader.claude_list.request_view(view)
