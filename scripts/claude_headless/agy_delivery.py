@@ -42,11 +42,16 @@ def workflowy_call(call):
 
 
 def original_error(payload):
-    """Absence is unknown; an empty native error string is an observed non-error."""
+    """Keep the native field without claiming an opaque Workflowy operation succeeded.
+
+    Empty native error proves runtime success only. Workflowy upstream error
+    provenance remains unknown unless supplied; its returned bytes are unchanged.
+    """
     error = payload.get('error')
     if 'error' not in payload or not isinstance(error, str):
         return {'state': 'unknown', 'native_error': None}
-    return {'state': 'error' if error else 'not_error', 'native_error': error}
+    state = 'error' if error else 'unknown' if workflowy_call(payload.get('toolCall') or {}) else 'not_error'
+    return {'state': state, 'native_error': error}
 
 
 _BANNER = re.compile(
@@ -79,6 +84,12 @@ def retained_reference(payload):
         if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
                 r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
             match = _BANNER.match(text, notice.end())
+        if match is None:
+            paragraph = re.search(r'\r?\n\r?\n', text)
+            prefix = text[:paragraph.end()] if paragraph else ''
+            if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
+                    re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
+                match = _BANNER.match(text, paragraph.end())
     if match is None:
         if text.startswith("The tool's output was truncated") or (
                 'truncated' in text[:300].lower() and 'file://' in text[:600]):
@@ -256,6 +267,12 @@ class Delivery:
                               continuity.get('reason', 'source unavailable'))
                 self.put(result)
             return {}
+        if 'last_step' in continuity and continuity['last_step'] != after:
+            for result in eligible:
+                result.update(state='unknown', residency='unknown',
+                              reason='PreInvocation step watermark does not match the continuous native prefix')
+                self.put(result)
+            return {}
         from .agy_result_codec import render_chunks
         messages = []
         for result in eligible:
@@ -381,6 +398,12 @@ class Delivery:
                 batch.update(state='delivered')
             elif states and all(state in ('accepted', 'delivered') for state in states):
                 batch.update(state='accepted')
+            elif 'compacted' in states:
+                batch.update(state='compacted', reason='native checkpoint changed required batch residency')
+            elif 'unknown' in states:
+                batch.update(state='unknown', reason='at least one result has uncertain native delivery')
+            elif 'incomplete' in states:
+                batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
             self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
         self.reconcile_inline(rows, continuity)
 
@@ -409,16 +432,54 @@ class Delivery:
                               residency='summary only' if checkpoint else 'full original observed')
                 self.put(result)
 
-    def report(self):
-        """Agent and operator visibility includes every unresolved result, not an empty healthy list."""
+    def report(self, *, compact=False):
+        """Every unresolved result remains visible; compact status is not a result-data cap.
+
+        The model-facing view carries all incomplete results and the latest
+        boundary or batch, plus whole-history state counts. Full range receipts
+        stay in the operator view and Store. This avoids recursively returning
+        large proof arrays through the context MCP result, whose native output
+        behavior is intentionally unchanged.
+        """
         results = [{key: value for key, value in result.items() if key not in
                     ('tool_args', 'pointer', 'manifest')} for result in self.results()]
         incomplete = [r['result_id'] for r in results if r.get('required') and
                       r['state'] not in ('delivered',)]
         coverage = self.record.get('hook_coverage') or {}
         coverage_known = coverage.get('state') == 'observed' and not coverage.get('missing')
+        counts = {}
+        for result in results:
+            counts[result['state']] = counts.get(result['state'], 0) + 1
+        total = len(results)
+        if compact and results:
+            newest = max(results, key=lambda r: r.get('completion_cursor', -1))
+            latest_batch = newest.get('batch_id')
+            results = [result for result in results if result['result_id'] == newest['result_id'] or
+                       result['result_id'] in incomplete or
+                       latest_batch is not None and result.get('batch_id') == latest_batch]
+            keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
+                    'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
+                    'required', 'batch_id', 'context_epoch', 'generation', 'delivered_at_invocation')
+            compact_results = []
+            for result in results:
+                item = {key: result[key] for key in keys if key in result}
+                proof = result.get('proof')
+                if proof:
+                    item['proof'] = {key: proof.get(key) for key in (
+                        'accepted', 'delivered', 'reason', 'next_invocation', 'intervening_checkpoint',
+                        'reconstructed_bytes', 'reconstructed_sha256')}
+                    ranges = proof.get('range_occurrences') or []
+                    cursors = [cursor for entry in ranges for cursor in entry.get('cursors', [])]
+                    item['proof'].update(range_count=len(ranges),
+                                         exact_once_ranges=sum(entry.get('count') == 1 for entry in ranges),
+                                         first_range_cursor=cursors[0] if cursors else None,
+                                         last_range_cursor=cursors[-1] if cursors else None)
+                compact_results.append(item)
+            results = compact_results
         return {'results': results, 'required_incomplete': incomplete,
                 'complete': not incomplete and coverage_known,
                 'hook_coverage_known': coverage_known,
                 'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
+                'total_results': total, 'states': counts,
+                'view': 'all incomplete results and the latest boundary or batch' if compact else 'complete operator inventory',
                 'source': 'native boundary receipts, not hook stdout'}

@@ -98,6 +98,10 @@ def test_commit_boundaries_and_multiple_results(tmp_path, recording_pure):
         owner.emitted('callback one', sha(canonical(response).encode()), 1000)
         assert all(r['state'] == 'emitted' for r in owner.results())
         assert all(not r.get('delivered_at_invocation') for r in owner.results())
+        store.db.close()
+        store = Store(root)
+        owner = Delivery(store, record)
+        assert all(r['state'] == 'emitted' for r in owner.results())
         # A late completion is not added to the previous boundary.
         owner.retain(post(tmp_path, record, b'late', call='call late', step=4), 13)
         assert owner.prepare(callback, 'callback one', continuity={'ok': True}, watermark=99) == response
@@ -108,6 +112,12 @@ def test_commit_boundaries_and_multiple_results(tmp_path, recording_pure):
         owner.reconcile([], {'ok': True})
         assert all(r['state'] == 'accepted' for r in owner.results())
         assert not owner.report()['complete']
+        store.db.close()
+        store = Store(root)
+        owner = Delivery(store, record)
+        assert all(r['state'] == 'accepted' for r in owner.results())
+        assert owner.prepare({**callback, 'initialNumSteps': 6, 'invocationNum': 3},
+                             'empty recovery boundary', continuity={'ok': True}, watermark=99) == {}
         proof.update(state='delivered', delivered=True, next_invocation={'cursor': 'native proof',
                      'step_index': 20, 'model': 'gemini-4-neon-xhigh'}, reason='recording fake consumed boundary')
         owner.reconcile([], {'ok': True})
@@ -125,12 +135,46 @@ def test_commit_boundaries_and_multiple_results(tmp_path, recording_pure):
         store.db.close()
 
 
-def test_reference_notice_missing_original_error_and_foreign_paths(tmp_path):
+def test_compact_agent_report_keeps_all_incomplete_and_latest_batch(tmp_path, recording_pure):
     store = Store(tmp_path / 'store')
     record = record_at(tmp_path)
     try:
         owner = Delivery(store, record)
-        payload = post(tmp_path, record, notice='Note: Tool arguments were modified: params.\n\n')
+        owner.retain(post(tmp_path, record), 1)
+        owner.retain(post(tmp_path, record, b'bravo', call='call bravo', step=3), 2)
+        first, second = owner.results()
+        first.update(state='delivered', batch_id='older batch', proof={
+            'accepted': True, 'delivered': True, 'range_occurrences': [
+                {'index': i, 'start': i, 'end': i + 1, 'count': 1, 'cursors': ['range ' + str(i)]}
+                for i in range(1000)]})
+        owner.put(first)
+        second.update(state='incomplete', reason='missing last range')
+        second['proof'] = {'accepted': False, 'delivered': False, 'reason': 'missing ranges',
+                           'range_occurrences': [{'index': i, 'count': 0, 'cursors': []} for i in range(1000)]}
+        owner.put(second)
+        report = owner.report(compact=True)
+        assert report['total_results'] == 2 and report['states'] == {'delivered': 1, 'incomplete': 1}
+        assert [r['result_id'] for r in report['results']] == [second['result_id']]
+        assert report['required_incomplete'] == [second['result_id']]
+        assert not report['complete']
+        assert report['results'][0]['proof']['range_count'] == 1000
+        assert 'range_occurrences' not in report['results'][0]['proof']
+        assert len(json.dumps(report).encode()) < 6000  # A fixture observation, not a production output limit.
+        assert len(owner.report()['results']) == 2
+        assert len(owner.report()['results'][0]['proof']['range_occurrences']) == 1000
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('notice', [
+    'Note: Tool arguments were modified: params.\n\n',
+    'Notice: Tool arguments were modified by PreToolUse.\nChanged keys:\n- params\n\n'])
+def test_reference_notice_missing_original_error_and_foreign_paths(tmp_path, notice):
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        payload = post(tmp_path, record, notice=notice)
         assert retained_reference(payload)[0].read_bytes() == b'alpha'
         assert not workflowy_call({'name': 'mcp_diagnostic_get_fixture', 'args': {}})
         assert workflowy_call({'name': 'call_mcp_tool', 'args': {'ServerName': 'workflowy', 'ToolName': 'node'}})
@@ -139,6 +183,12 @@ def test_reference_notice_missing_original_error_and_foreign_paths(tmp_path):
         payload['result'] = 'small complete error text'
         owner.retain(payload, 1)
         assert owner.results()[0]['original_error'] == {'state': 'unknown', 'native_error': None}
+        empty_error = copy.deepcopy(payload)
+        empty_error['toolCall']['id'] = 'runtime success without upstream status'
+        empty_error['error'] = ''
+        empty_error['result'] = '{"success":false,"operation":"node.read","error":{"code":"missing_parameter"}}'
+        owner.retain(empty_error, 2)
+        assert owner.results()[-1]['original_error'] == {'state': 'unknown', 'native_error': ''}
         bad = post(tmp_path, record, call='missing source', step=3)
         retained_reference(bad)[0].unlink()
         assert owner.retain(bad, 2) == {}
@@ -151,6 +201,76 @@ def test_reference_notice_missing_original_error_and_foreign_paths(tmp_path):
         foreign['conversationId'] = 'another native identity'
         assert owner.retain(foreign, 4) == {}
         assert owner.results()[-1]['state'] == 'incomplete'
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('fault', ['cross-result reorder', 'shared cursor ambiguity', 'interposed invocation'])
+def test_batch_proof_cannot_hide_cross_result_boundary_faults(tmp_path, recording_pure, monkeypatch, fault):
+    """Recording pure proofs isolate P1's extra batch-order and common-invocation obligations."""
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        owner.retain(post(tmp_path, record, b'bravo', call='call bravo', step=3), 2)
+        owner.prepare({'initialNumSteps': 4, 'invocationNum': 1}, 'batch under test',
+                      continuity={'ok': True}, watermark=2)
+        positions = {'call alpha': 'alpha input', 'call bravo': 'bravo input'}
+        if fault == 'shared cursor ambiguity':
+            positions = {'call alpha': 'shared input', 'call bravo': 'shared input'}
+        consuming = {'cursor': 'consuming model', 'step_index': 9, 'model': 'gemini-4-neon-xhigh'}
+
+        def proof(origin, chunks, rows, after_step):
+            invocation = dict(consuming)
+            if fault == 'interposed invocation' and origin['tool_call_id'] == 'call alpha':
+                invocation.update(cursor='interposed model', step_index=5)
+            return {'state': 'delivered', 'accepted': True, 'delivered': True, 'reason': 'recording fake proof',
+                    'range_occurrences': [{'index': 0, 'start': 0, 'end': origin['source_bytes'], 'count': 1,
+                                           'cursors': [positions[origin['tool_call_id']]]}],
+                    'native_order': [0], 'next_invocation': invocation, 'intervening_checkpoint': None,
+                    'reconstructed_bytes': origin['source_bytes'], 'reconstructed_sha256': origin['source_sha256']}
+
+        monkeypatch.setattr(sys.modules['claude_headless.agy_delivery_evidence'], 'verify_native_delivery', proof)
+        order = ['bravo input', 'alpha input'] if fault == 'cross-result reorder' else [
+            'shared input'] if fault == 'shared cursor ambiguity' else ['alpha input', 'bravo input']
+        rows = [{'cursor': cursor, 'step_index': index, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+                 'content_texts': ['recording fake native data'], 'model': None}
+                for index, cursor in enumerate(order, 4)]
+        if fault == 'interposed invocation':
+            rows[1]['step_index'] = 6
+            rows.insert(1, {'cursor': 'interposed model', 'step_index': 5, 'type': 'PLANNER_RESPONSE',
+                            'source': 'MODEL', 'content_texts': [], 'model': consuming['model']})
+        rows.append({'cursor': consuming['cursor'], 'step_index': 9, 'type': 'PLANNER_RESPONSE',
+                     'source': 'MODEL', 'content_texts': [], 'model': consuming['model']})
+        owner.reconcile(rows, {'ok': True})
+        wanted = 'unknown' if fault == 'shared cursor ambiguity' else 'incomplete'
+        assert all(result['state'] == wanted for result in owner.results())
+        assert not owner.report()['complete']
+        assert owner.report()['required_incomplete']
+    finally:
+        store.db.close()
+
+
+def test_accepted_ranges_then_checkpoint_without_invocation_are_compacted(tmp_path, recording_pure):
+    _, proof = recording_pure
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'checkpoint boundary',
+                      continuity={'ok': True, 'last_step': 2}, watermark=1)
+        proof.update(state='compacted', accepted=True, delivered=False, next_invocation=None,
+                     intervening_checkpoint={'cursor': 'native checkpoint', 'step_index': 4},
+                     reason='accepted ranges were replaced by a native checkpoint before a consuming invocation')
+        owner.reconcile([{'cursor': 'native checkpoint', 'step_index': 4, 'type': 'CHECKPOINT',
+                          'source': 'SYSTEM', 'content_texts': [], 'model': None}], {'ok': True})
+        result = owner.results()[0]
+        assert result['state'] == 'compacted' and result['proof']['accepted']
+        assert not result['proof']['delivered'] and not result.get('delivered_at_invocation')
+        assert store.agy_get('batch', record['host_uuid'], 'checkpoint boundary')['state'] == 'compacted'
+        assert not owner.report()['complete']
     finally:
         store.db.close()
 

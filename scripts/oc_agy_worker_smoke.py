@@ -37,6 +37,10 @@ def validate_manifest(value):
             raise ValueError('smoke manifest paths must be absolute: ' + key)
     if not Path(value['file']).is_relative_to(Path(value['scratch_root'])):
         raise ValueError('assigned smoke file is outside its declared scratch root')
+    if value.get('file_effect', {}).get('path') != value['file']:
+        raise ValueError('smoke file must match the exact prepared file_effect.path')
+    if not value.get('worker_agent') or value.get('agent') != value['worker_agent']:
+        raise ValueError('smoke agent must match the exact prepared worker_agent')
     if not isinstance(value['operation'], str) or not re.fullmatch(r'[A-Za-z0-9._-]+', value['operation']):
         raise ValueError('smoke operation must be a filename-safe operation identifier')
     return value
@@ -81,7 +85,7 @@ def run(manifest_path, *, invoke=None):
     if state['execution_id'] is None:
         if any(item['name'] == 'quick' for item in state['commands']):
             raise RuntimeError('a smoke launch may already have happened; recover its exact id from retained command logs')
-        args = ['quick', '--agent', manifest.get('agent', 'quick-neon-xhigh'), '--socket', manifest['socket'],
+        args = ['quick', '--agent', manifest['agent'], '--socket', manifest['socket'],
                 '--program', manifest['program'], '--no-wait']
         maps = manifest.get('maps', [])
         if maps:
