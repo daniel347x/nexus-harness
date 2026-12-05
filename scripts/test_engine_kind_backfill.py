@@ -108,6 +108,40 @@ def test_different_carriers_are_never_selected_even_when_their_names_match(corpu
         assert len(report["duplicates"]) == 2
 
 
+@pytest.mark.parametrize("archived,ap", [(False, "ZNYSBM"), (True, "IJ563O")])
+def test_agreeing_copies_keep_the_kind_and_earliest_rule_without_selecting_a_uuid(corpus, archived, ap):
+    snapshot, archives = corpus
+    copies = [node("copy-one", f"[ap:{ap}] 📨 Steer · the same message #prog-steer", "cut" if archived else "root"),
+              node("copy-two", f"[ap:{ap}] 📨 Steer · the same message", "cut" if archived else "root")]
+    if archived:
+        write(archives / "copies.json", {"nodes": copies})
+    else:
+        data = json.loads(snapshot.read_text())
+        data["nodes_export"]["nodes"].extend(copies)
+        write(snapshot, data)
+    with Store.memory() as store:
+        records.backfill_kinds(store, snapshot=snapshot, archives=archives)
+        row = records.record(store, ap)
+        assert row["kind"] == "steer" and row["rule"] == "tag"
+        assert row["program"] == ("[ap:RECOVERED]" if archived else "[ap:PROGRAM]")
+        assert row["carriers"] == (0 if archived else 2) and row["node"] is None
+
+
+def test_same_kind_but_conflicting_programs_still_has_no_chosen_owner(corpus):
+    snapshot, archives = corpus
+    data = json.loads(snapshot.read_text())
+    data["nodes_export"]["nodes"].extend([
+        node("other-root", "[ap:OTHER] Another program #prog-root"),
+        node("one", "[ap:CONFLICT] 📨 Steer · one", "root"),
+        node("two", "[ap:CONFLICT] 📨 Steer · two", "other-root"),
+    ])
+    write(snapshot, data)
+    with Store.memory() as store:
+        records.backfill_kinds(store, snapshot=snapshot, archives=archives)
+        row = records.record(store, "conflict")
+        assert (row["kind"], row["program"], row["rule"], row["node"]) == ("unknown", None, None, None)
+
+
 def test_archives_can_be_disabled_and_source_is_provenance_only(corpus):
     snapshot, _ = corpus
     with Store.memory() as store:

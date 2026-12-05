@@ -62,6 +62,7 @@ WORKING = {"id": "working", "name": "📁 Working notes"}
     ("⚙️ ConductorState · v2", "conductor_state"),
     ("🗄️ ConductorState archive · v1", "log"),
     ("⚙️ ConductorState history · v1", "log"),
+    ("🗃 ConductorState history · Conductor -002 · v4–v17", "log"),
     ("🗃️ Conductor sessions · 001–010", "log"),
     ("📜 State history · previous", "log"),
     ("Conductor log · run 3", "log"),
@@ -78,6 +79,7 @@ WORKING = {"id": "working", "name": "📁 Working notes"}
     ("📁 Implementation · records", "scope"),
     ("📁 Consensus · review", "audit"),
     ("📁 Findings Audit · review", "audit"),
+    ("📁 Spec-set audit 1 · Wave 3 · FOUNDATION · split", "audit"),
     ("🗣️ For the human · piece A", "human"),
     ("🖼️ HTML report · the result", "human"),
     ("📒 Ledger", "ledger"),
@@ -156,4 +158,30 @@ def test_a_saved_baton_is_not_the_current_conductor_state_from_its_yaml_key():
     # verbatim snapshot carrying that YAML key.
     assert classify(saved, [current, ROOT]) == {
         "kind": "unknown", "family": "unknown", "program": "[ap:PROGRAM]", "rule": None,
+    }
+
+
+@pytest.mark.parametrize("note,kind", [
+    ("```yaml\ngate_record:\n  artifact: Verdict\n  target_version: ‹each handle: the rev you read›\n```", "verdict"),
+    ("For the human → [ap:HUMAN]\n\ngate_record:\n  artifact: Result\n  target_version: ‹bad: YAML›\n", "socket"),
+    ("A preamble.\n\ngate_record: {artifact: Verdict, verdict: GO}\n", "verdict"),
+    ("```yaml\ngate_record:\n  artifact: 'Audit verdict' # a typed field\n  other: [broken\n```", "verdict"),
+    ("```yaml\ngate_record:\n  detail:\n    artifact: Verdict\n```", "unknown"),
+    ("```python\ngate_record:\n  artifact: Verdict\n```", "unknown"),
+    ("The words artifact: Verdict are only prose.", "unknown"),
+    ("```yaml\ngate_record:\n  artifact: Result (prompt author)\n```", "unknown"),
+    ("gate_record:\n  artifact: Decision\n\n```yaml\ngate_record:\n  artifact: Consolidation\n```", "consolidation"),
+])
+def test_gate_artifact_is_scoped_but_independent_of_unrelated_yaml(note, kind):
+    answer = classify({"name": "[ap:FACT] Unusual artifact", "note": note}, [ROOT])
+    assert answer["kind"] == kind
+    assert answer["rule"] == ("gate" if kind != "unknown" else None)
+
+
+def test_an_audit_dock_is_not_its_prompt_example_of_a_verdict():
+    node = {"name": "[ap:4ASKNJ] 📁 Spec-set audit 1 · Wave 3 · FOUNDATION · split",
+            "note": "Write one verdict child, with this note:\n```yaml\ngate_record:\n"
+                    "  artifact: Verdict\n  target_version: ‹each handle: the rev you read›\n```"}
+    assert classify(node, [ROOT]) == {
+        "kind": "audit", "family": "work", "program": "[ap:PROGRAM]", "rule": "title",
     }

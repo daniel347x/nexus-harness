@@ -16,6 +16,7 @@ from anchor_ids import leading_ap, own_ap
 
 
 LIST_PATH = Path(__file__).resolve().parents[3] / "config/record_kinds.toml"
+RULE_ORDER = ("tag", "title", "gate", "note_key", "position")
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ _TITLE_RULES = tuple((re.compile(pattern), kind) for pattern, kind in (
     (r"^⚖\s*(?:GO|NO-GO|AMEND)\b", "verdict"),
     (r"^(?:⚖|⚡)\s*(?:DISPATCHED|RESULT|QUICK|HELPER)\b", "socket"),
     (r"^📇\s*Card\b", "card"),
-    (r"^(?:⚙|🗄|📜|🗂)?\s*(?:ConductorState|State)\s+(?:history|archive)\b", "log"),
+    (r"^(?:⚙|🗄|🗃|📜|🗂)?\s*(?:ConductorState|State)\s+(?:history|archive)\b", "log"),
     (r"^⚙\s*ConductorState\b", "conductor_state"),
     (r"^📒\s*Ledger\b", "ledger"),
     (r"^🗃\s*Conductor sessions\b", "log"),
@@ -83,7 +84,7 @@ _TITLE_RULES = tuple((re.compile(pattern), kind) for pattern, kind in (
      "note"),
     (r"^📁\s*Working notes\b", "note"),
     (r"^📁\s*(?:Implementation|Unit|Wave|Series|Line)\b", "scope"),
-    (r"^📁\s*(?:(?:\w+\s+)?[Aa]udit|Consensus)\b", "audit"),
+    (r"^📁\s*(?:(?:[\w-]+\s+)?[Aa]udit|Consensus)\b", "audit"),
     (r"^(?:🧹|🧾|📝|🔎|✍|📨\s*Merge note|📊)", "note"),
     (r"^(?:\S+\s*)?Author notes\b", "note"),
 ))
@@ -93,7 +94,7 @@ _KEY_KINDS = {"conductor_log": "log", "conductor_run": "log", "conductor_return"
               "relay_record": "log", "conductor_report": "report", "dispatch": "socket",
               "resolved_dispatch": "socket", "stage_configuration": "spec"}
 _TAGS = re.compile(r"(?:^|\s)#([\w-]+)(?=\s|$)")
-_FENCE = re.compile(r"^(`{3,}|~{3,})(yaml|yml)?[ \t]*\n(.*?)^\1[ \t]*$", re.M | re.S)
+_FENCE_LINE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 
 
 def title_of(node) -> str:
@@ -110,17 +111,83 @@ def tags_of(node) -> list[str]:
     return list(dict.fromkeys(str(tag).lstrip("#").split("--", 1)[0] for tag in values))
 
 
+def _note_blocks(note):
+    """YAML fences and unfenced text in source order; other code is not a fact."""
+    blocks, plain, body = [], [], []
+    marker, language, offset, start = None, "", 0, 0
+    for line in note.splitlines(keepends=True):
+        fence = _FENCE_LINE.match(line.rstrip("\r\n"))
+        blank = " " * (len(line) - 1) + "\n" if line.endswith("\n") else " " * len(line)
+        if marker is None:
+            if fence:
+                marker, language = fence[1], fence[2].strip().lower()
+                start, body = offset + len(line), []
+                plain.append(blank)
+            else:
+                plain.append(line)
+        else:
+            if fence and not fence[2].strip() and fence[1][0] == marker[0] and len(fence[1]) >= len(marker):
+                if language in ("", "yaml", "yml"):
+                    blocks.append((start, "".join(body)))
+                marker, body = None, []
+            else:
+                body.append(line)
+            plain.append(blank)
+        offset += len(line)
+    return blocks, "".join(plain)
+
+
+def _lexical_gates(text):
+    """Exact artifact scalars in the gate namespace, independent of sibling YAML."""
+    import yaml
+    gate_indent = child_indent = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" \t"))
+        gate = re.match(r"^[ \t]*gate_record:[ \t]*(.*)$", line.rstrip("\r\n"))
+        if gate:
+            gate_indent, child_indent = indent, None
+            # Flow mappings are typed facts too, including after unfenced prose.
+            if gate[1].startswith("{"):
+                try:
+                    value = yaml.safe_load(gate[1])
+                except yaml.YAMLError:
+                    value = None
+                if isinstance(value, dict):
+                    artifact = str(value.get("artifact") or "").strip().lower()
+                    if artifact in _GATE_KINDS:
+                        yield offset, _GATE_KINDS[artifact]
+        elif stripped and not stripped.startswith("#") and gate_indent is not None:
+            if indent <= gate_indent:
+                gate_indent = child_indent = None
+            else:
+                child_indent = indent if child_indent is None else child_indent
+                field = re.match(r"^[ \t]*artifact:[ \t]*(.*)$", line.rstrip("\r\n"))
+                if field and indent == child_indent:
+                    try:
+                        value = yaml.safe_load(field[1])
+                    except yaml.YAMLError:
+                        value = None
+                    artifact = str(value or "").strip().lower()
+                    if artifact in _GATE_KINDS:
+                        yield offset, _GATE_KINDS[artifact]
+        offset += len(line)
+
+
 def _note_votes(note) -> dict:
-    """Only actual YAML mappings count, not an ``artifact`` word in prose or code."""
+    """Gate artifact facts and the note's first YAML mapping key, never arbitrary prose."""
     import yaml
     note = str(note or "")
     votes = {}
-    blocks = [match[3] for match in _FENCE.finditer(note)]
+    blocks, plain = _note_blocks(note)
+    gates = list(_lexical_gates(plain))
     # Leading bare YAML is used by quick sockets and historical records too.
     if re.match(r"\s*[a-z_]+:", note):
-        blocks.insert(0, note)
+        blocks.insert(0, (0, note))
     first_key = None
-    for block in blocks:
+    for start, block in blocks:
+        gates.extend((start + at, kind) for at, kind in _lexical_gates(block))
         try:
             value = yaml.safe_load(block)
         except yaml.YAMLError:
@@ -135,7 +202,9 @@ def _note_votes(note) -> dict:
             gate = value if "artifact" in value else {}
         artifact = str(gate.get("artifact") or "").strip().lower()
         if artifact in _GATE_KINDS:
-            votes["gate"] = _GATE_KINDS[artifact]
+            gates.append((start, _GATE_KINDS[artifact]))
+    if gates:
+        votes["gate"] = max(gates, key=lambda pair: pair[0])[1]
     if first_key in _KEY_KINDS:
         votes["note_key"] = _KEY_KINDS[first_key]
     return votes
@@ -167,7 +236,7 @@ def evidence(node, catalog=None) -> dict:
 #   id=engine-meta-kinds@classify,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Classify one first-seen record from its cache facts: tag then exact title then gate and first YAML key then position else unknown; nearest program root supplies ownership and explicit evidence survives outside live roots.,
+#   comment=Classify one first-seen record in the shared fixed rule order: tag exact title gate first YAML key then position else unknown; gate facts do not require valid sibling YAML and explicit evidence survives outside live roots.,
 # ]
 def classify(node, ancestors=(), *, catalog=None) -> dict:
     """Return ``{kind, family, program, rule}``; ``ancestors`` are nearest first.
@@ -180,7 +249,7 @@ def classify(node, ancestors=(), *, catalog=None) -> dict:
     root = next((row for row in (node, *ancestors) if "prog-root" in tags_of(row)), None)
     program = own_ap(root.get("name")) if root is not None else None
     votes = evidence(node, catalog)
-    rule = next((key for key in ("tag", "title", "gate", "note_key") if key in votes), None)
+    rule = next((key for key in RULE_ORDER if key in votes), None)
     kind = votes[rule] if rule else None
     if kind is None:
         if root is None:

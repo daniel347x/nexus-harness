@@ -17,7 +17,7 @@ import time
 
 from anchor_ids import canonical_ap, own_ap
 from ..store import StoreError
-from .kinds import classify, evidence, load_kinds, tags_of, title_of
+from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
 
 
 SCHEMA_NAME = "meta.records"
@@ -249,14 +249,15 @@ def _epoch(value):
 #   id=engine-meta-records@backfill_kinds,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Type absent APs once from a snapshot path or already-read nodes and optional export archives using the shared classifier and cut ledger provenance; source is provenance only and a dry run makes no schema or write call.,
+#   comment=Type absent APs once from a snapshot or already-read nodes and optional archives; agreeing carriers keep their kind and program with the earliest deciding rule but no chosen UUID; source is provenance only and dry runs never write.,
 # ]
 def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False) -> dict:
     """One corpus pass, with a complete report and no source mutations.
 
-    Repeated exports of one UUID are one carrier. Distinct observations of that
-    UUID may agree on a judgment; disagreement never chooses a version. Existing
-    typed APs are skipped before classification, including stored unknowns.
+    Repeated exports of one UUID are one carrier. Agreeing observations keep the
+    kind and program with the earliest rule in RULE_ORDER, never a chosen UUID.
+    Disagreement stays unknown. Existing APs are skipped before classification,
+    including stored unknowns.
     """
     started, now = time.monotonic(), time.time()
     catalog = load_kinds()
@@ -337,7 +338,7 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
             chain = list(_ancestors(row, nodes))
             answer = classify(row, chain, catalog=catalog)
             in_program = any("prog-root" in tags_of(item) for item in (row, *chain))
-            if not in_program and answer["rule"] in ("tag", "title", "gate", "note_key"):
+            if not in_program and answer["rule"] in RULE_ORDER[:4]:
                 outside = True
                 for parent in (row, *chain):
                     owners = hints.get(parent["id"], set())
@@ -355,9 +356,10 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
                 if any(value != votes["tag"] for key, value in votes.items() if key != "tag"):
                     report["tag_findings"].append({"ap": ap, "uuid": row["id"], "name": row["name"],
                                                    "source": origin, "votes": votes})
-        signatures = {(d["kind"], d["program"], d["rule"]) for d in decisions}
+        signatures = {(d["kind"], d["program"]) for d in decisions}
         if len(signatures) == 1:
-            kind, program, rule = signatures.pop()
+            kind, program = signatures.pop()
+            rule = next((r for r in RULE_ORDER if any(d["rule"] == r for d in decisions)), None)
         else:
             kind, program, rule = "unknown", None, None
         family = catalog.records[kind]["family"]
