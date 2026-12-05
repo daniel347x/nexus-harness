@@ -96,16 +96,29 @@
       f.failSnapshot=false;
     } else if(which==='diagnostics'){
       const words='Private fixture words must never enter the investigation copy.';
-      type(words);f.quota=1;await f.api.send();
-      const button=node('composer-problem')?.querySelector('button');
-      check('Leg 7: the visible failure owns a Copy diagnostics control',button?.textContent==='Copy diagnostics');
+      const id=shownId(),posts=f.requests.filter(row=>row.method==='POST').length;
+      f.failSnapshot=true;type(words);
+      const panel=node('composer-problem'),button=panel?.querySelector('button');
+      check('Leg 7: the visible failure owns a Copy diagnostics control',
+        !panel.hidden&&panel.getClientRects().length>0&&button?.textContent==='Copy diagnostics'&&
+        button.getClientRects().length>0&&frame.contentWindow.getComputedStyle(button).visibility==='visible');
+      const traceBeforeCopy=JSON.stringify(combo().diagnostics());
       f.pressing=true;button.click();f.pressing=false;await sleep(20);
-      check('Leg 7: failure Copy starts in the tap and includes compact Finish and storage evidence',
-        f.copyCalls.at(-1).duringPress&&f.copied.includes('Finish trace v2')&&f.copied.includes('lastFailedWrite')&&
-        f.copied.includes('pane_m_v1:send:')&&f.copied.includes('totalBytes')&&f.copied.includes('Phone Send journals'));
+      const divider='\n\nStorage diagnostics (UTF-16 key and value byte estimate; no stored values):\n';
+      const [traceText,storageText]=f.copied.split(divider),trace=JSON.parse(traceText),evidence=JSON.parse(storageText);
+      check('Leg 7: failure Copy starts in the tap and includes compact current core and size-only storage evidence',
+        f.copyCalls.at(-1).duringPress&&panel.querySelector('.pane-copy-feedback').textContent==='Copied'&&
+        JSON.stringify(trace)===traceBeforeCopy&&trace.some(row=>row.event==='type'&&row.pill===id)&&
+        evidence.lastFailedWrite.kind==='composer snapshot'&&evidence.lastFailedWrite.key==='pane_composer_v1'&&
+        evidence.lastFailedWrite.error==='Fixture composer snapshot is full'&&!!evidence.lastFailedWrite.at&&
+        evidence.recentFailedWrites.some(row=>row.key==='pane_composer_v1'&&row.error==='Fixture composer snapshot is full')&&
+        evidence.storage.complete===true&&Number.isFinite(evidence.storage.totalBytes)&&evidence.storage.totalBytes>0&&
+        Object.values(evidence.storage.kinds).every(row=>Number.isFinite(row.keys)&&Number.isFinite(row.bytes)&&Object.keys(row).length===2));
       check('Leg 7: failure diagnostics omit words and credentials and do not send or edit',
-        !f.copied.includes(words)&&!f.copied.includes('offline-not-a-key')&&new TextEncoder().encode(f.copied).length<12000&&
-        node('draft').value===words&&f.sends.length===0);
+        !f.copied.includes(words)&&!f.copied.includes('offline-not-a-key')&&!f.copied.includes('refine_openrouter_api_key')&&
+        !f.copied.includes('A complete raw record line for copying.')&&new TextEncoder().encode(f.copied).length<12000&&
+        node('draft').value===words&&shownId()===id&&pill(id).text===words&&pill(id).undo===null&&pill(id).sendId===null&&
+        f.sends.length===0&&f.chunks===0&&f.refines.length===0&&f.requests.filter(row=>row.method==='POST').length===posts);
     } else if(which==='dismiss'){
       const key=f.badKeys[1],raw=f.storage.get(key),settled={...JSON.parse(raw),state:'settled',handledAck:true,
         receipt:{durable:true,acknowledged:true,status:'acknowledged'}};
