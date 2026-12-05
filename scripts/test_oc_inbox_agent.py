@@ -202,8 +202,10 @@ def test_the_model_choice_warns_on_an_unknown_name_and_leaves_the_ladder_to_pick
     assert inbox.agent_for("kimi", "quick-anything") == ("quick-anything", None)
 
 
-def test_the_seat_start_reads_an_opencode_or_claude_id(monkeypatch):
+@pytest.mark.parametrize("session", ["ses_2f1aBcD000", "cc-11111111-2222-4333-8444-555555555555"])
+def test_the_seat_start_reads_an_opencode_or_claude_id(monkeypatch, session):
     import subprocess
+    import oc_receipt
 
     class Done:
         def __init__(self, out):
@@ -212,13 +214,18 @@ def test_the_seat_start_reads_an_opencode_or_claude_id(monkeypatch):
 
     def run(command, **kwargs):
         calls.append(command)
-        return Done("⚡ QUICK WORKER ses_2f1aBcD000 · quick-grok47sub-high (xai/grok-4.7 · high) · socket [ap:INBX01]\n")
+        receipt = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=session, socket="[ap:INBX01]", agent="quick-grok47sub-high",
+            allocation="created", ignited=True))
+        return Done(
+            f"⚡ QUICK WORKER {session} · quick-grok47sub-high (xai/grok-4.7 · high) · socket [ap:INBX01]\n{receipt}\n"
+        )
     monkeypatch.setattr(subprocess, "run", run)
     role = load_roles().role("inbox")
     assert handover.RealStarter().start(role, "[ap:INBX01]", "Inbox-001", "quick-grok47sub-high",
-                                        explicit=True) == "ses_2f1aBcD000"
+                                        explicit=True) == session
     assert calls[0][:2] == ["bash", str(inbox.OC_SH)] and "MGR_TOOL.inbox" in calls[0]
-    assert "Inbox-001" in calls[0] and "0.3" in calls[0]
+    assert "Inbox-001" in calls[0] and "0.3" in calls[0] and "--json" in calls[0]
 
 
 # ------------------------------------------------------------------------------------ items

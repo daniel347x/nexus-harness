@@ -225,13 +225,18 @@ def test_the_real_starter_recognizes_both_runtime_receipts(monkeypatch, session)
     import subprocess
     from types import SimpleNamespace
 
+    import oc_receipt
     from engine.seats import load
     from engine.seats.handover import RealStarter
 
     def run(command, **kw):
         assert command[2:6] == ["seat", "quick", "--agent", "quick-sol62-high"]
+        assert "--json" in command
         assert kw["env"]["OC_SEAT_POSTURE"] == "off"
-        return SimpleNamespace(stdout=f"⚡ QUICK WORKER {session}\n", stderr="", returncode=0)
+        receipt = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=session, socket="[ap:PAGE01]", agent="quick-sol62-high",
+            allocation="created", ignited=True))
+        return SimpleNamespace(stdout=f"⚡ QUICK WORKER {session}\n{receipt}\n", stderr="", returncode=0)
 
     monkeypatch.setattr(subprocess, "run", run)
     assert RealStarter().start(load().role("allocator"), "[ap:PAGE01]", "Allocator-001", "quick-sol62-high",
