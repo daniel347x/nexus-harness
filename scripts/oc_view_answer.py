@@ -597,7 +597,7 @@ def answerer_line(answerer) -> str:
 
 async def _capture_socket(wf, parent, name, content) -> str:
     reply = await wf.call("anchor", "point.capture", {"parent_handle": parent, "name": name, "content": content,
-                                                      "ap_id": "auto"})
+                                                      "ap_id": "auto", "record_kind": "socket"})
     captured = json.loads(reply) if isinstance(reply, str) else reply
     handle = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
     if captured.get("success") is False or not _HANDLE.fullmatch(str(handle or "")):

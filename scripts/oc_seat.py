@@ -2871,12 +2871,12 @@ async def receipt_dock(wf, session: str, deliberate: bool) -> str | None:
 #   id=oc-seat@fork_receipt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pre-create a Manager fork's result AP (🍴 Result or, with the forklift hint, 🚜 Forklift · title, ap_id auto, tagged sift-programs--expand so it joins the programs lens, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
+#   comment=Pre-create a Manager fork's socket-kind result AP (🍴 Result or, with the forklift hint, 🚜 Forklift · title, ap_id auto, tagged sift-programs--expand so it joins the programs lens, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
 # ]
 def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str | None:
     """The fork's result Anchor Point, made before its first message names it → its AP-ID, or None after one ⚠️ line
     (no certain session Dock, a Workflowy error, or FORK_RECEIPT_WAIT_S passed): the fork then creates its own.
-    Tagged RESULT_TAG, like every Manager-direct quick socket."""
+    Tagged RESULT_TAG and stamped socket, like every Manager-direct quick socket."""
     async def create() -> str:
         async with WorkflowyHTTP() as wf:
             dock = await receipt_dock(wf, session, deliberate=bool(_SESSION_OVERRIDE))
@@ -2884,7 +2884,8 @@ def fork_receipt(*, title: str, sid: str, forklift: bool, session: str) -> str |
                 raise LookupError(f"no certain Manager-Session-{session} Dock in the cache")
             reply = note_json(await wf.call("anchor", "point.capture", {
                 "parent_handle": dock, "name": fork_receipt_name(title, forklift),
-                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": [RESULT_TAG]})) or {}
+                "content": fork_receipt_stub(title, sid, forklift), "ap_id": "auto", "tags": [RESULT_TAG],
+                "record_kind": "socket"})) or {}
             ap = (reply.get("detail") or {}).get("ap_id") or reply.get("ap_id")
             if reply.get("success") is False or not re.fullmatch(r"\[ap:[A-Z0-9]+\]", str(ap or "")):
                 raise RuntimeError(f"the capture returned no AP-ID: {json.dumps(reply)[:160]}")
@@ -2918,12 +2919,12 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@cmd_report,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked human child unless --no-human, append below the receipt stub, retitle a launched forklift, and print the final message only after acknowledged writes. The doorbell still reads that message.,
+#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked child as record_kind human unless --no-human, append below the receipt stub, retitle a launched forklift, and print the final message only after acknowledged writes. The doorbell still reads that message.,
 # ]
 def cmd_report(a: argparse.Namespace) -> int:
     """Write the fork's records in order. A failed append names the existing child for repair, never recaptures it.
     The retitle comes last and never fails the report: a ⚠️ line on stderr. --human-file and --report-file each
-    also take '-' for stdin (one stdin source per command). Only surrounding newlines are trimmed, as before."""
+    also take '-' for stdin (one stdin source per command). The child is kind human; trim only surrounding newlines."""
     no_human = getattr(a, "no_human", False)
     if not no_human and not getattr(a, "human_file", None):
         raise SystemExit("Give --human-file ‹plain human account›, or --no-human for a boom-only result.")
@@ -2954,7 +2955,7 @@ def cmd_report(a: argparse.Namespace) -> int:
             else:
                 captured = await wf.call("anchor", "point.capture", {
                     "parent_handle": a.receipt, "name": f"🗣️ For the human · {a.title}", "tags": ["prog-human"],
-                    "ap_id": "auto", "content": f"{human}\n\nFull record → {a.receipt}",
+                    "ap_id": "auto", "content": f"{human}\n\nFull record → {a.receipt}", "record_kind": "human",
                 })
                 ack = note_json(captured) or {}
                 ap = (ack.get("detail") or {}).get("ap_id") or ack.get("ap_id")

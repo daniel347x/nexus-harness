@@ -496,11 +496,12 @@ async def archive_registry(wf, args, reply, core: str) -> None:
 # ----------------------------------------------------------------------------- writes
 
 
-async def capture(wf, parent: str, name: str, note: str) -> tuple[str, str]:
-    """→ (handle, '') or ('', error text). An exception means the reply was lost: Refusal('uncertain')."""
+async def capture(wf, parent: str, name: str, note: str, *, record_kind: str = "log") -> tuple[str, str]:
+    """Capture a log-kind Seal or the caller's kind → (handle, error). A lost reply raises Refusal('uncertain')."""
     try:
         reply = await wf.call("anchor", "point.capture",
-                              {"parent_handle": parent, "name": name, "content": note, "ap_id": "auto"})
+                              {"parent_handle": parent, "name": name, "content": note, "ap_id": "auto",
+                               "record_kind": record_kind})
     except Exception as error:  # noqa: BLE001
         raise Refusal(write_class(str(error), lost=True),
                       f"Workflowy's reply to the seal capture was lost ({str(error)[:160]}); the next press looks "

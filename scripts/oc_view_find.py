@@ -813,7 +813,7 @@ async def build_index(wf, *, since=None, refresh=False, now=None) -> tuple[list[
 #   id=oc-view-find@start_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One search: builds and writes the index (program_index's programs and result_index's fork result pages, merged) and the fixed prompt (find_prompt), captures the untagged 🔎 Boom find socket in the caller's Manager-Session Dock (result_parent) and starts the programless finder seat (launch_finder: quick-ds41go-flash by default, one start fallback, the no-Chinese rule), recording each step on the receipt; seat chatter goes to the run's log.,
+#   comment=One search: builds and writes the index (program_index's programs and result_index's fork result pages, merged) and the fixed prompt (find_prompt), captures the untagged 🔎 Boom find page as record_kind socket in the caller's Manager-Session Dock (result_parent) and starts the programless finder seat (launch_finder: quick-ds41go-flash by default, one start fallback, the no-Chinese rule), recording each step on the receipt; seat chatter goes to the run's log.,
 # ]
 async def start_find(run, *, refresh=False) -> dict:
     """Index, socket and seat for a new receipt; any failure is recorded on the receipt, never raised."""
@@ -838,7 +838,8 @@ async def start_find(run, *, refresh=False) -> dict:
                                  results=results)
             parent = await result_parent(wf, run)
             reply = await wf.call("anchor", "point.capture", {"parent_handle": parent,
-                                  "name": "🔎 Boom find · " + crop(run["question"], 80), "content": prompt, "ap_id": "auto"})
+                                  "name": "🔎 Boom find · " + crop(run["question"], 80), "content": prompt, "ap_id": "auto",
+                                  "record_kind": "socket"})
             captured = json.loads(reply) if isinstance(reply, str) else reply
             socket = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
             if captured.get("success") is False or not _AP.fullmatch(str(socket or "")):

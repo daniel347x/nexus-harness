@@ -1374,7 +1374,7 @@ def _existing_inputs(run: dict) -> dict:
 #   id=oc-view-research@gather_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Starts or recollects one programless gatherer and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule; in tool mode a Grok seat refused in its first reply (out of credits at a wall) with no manifest gets the same one fallback. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
+#   comment=Starts or recollects one programless gatherer, creating its page as record_kind socket, and returns its rendered manifest native usage and investigator provenance. Keeps the one Grok start fallback to GLM or Haiku under the no-Chinese rule; in tool mode a Grok seat refused in its first reply (out of credits at a wall) with no manifest gets the same one fallback. Tool mode renders by identity and keeps usable evidence from a confirmed native cutoff with Research incomplete; a cutoff with no usable evidence still fails.,
 # ]
 async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf=None, progress=None,
                           target=None) -> dict:
@@ -1418,7 +1418,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
             reply = await wf.call("anchor", "point.capture", {
                 "parent_handle": run.get("gathererParent") or run["result"],
                 "name": "🔬 Boom research · " + str(run.get("title") or "program"),
-                "content": prepared["prompt"], "ap_id": "auto"})
+                "content": prepared["prompt"], "ap_id": "auto", "record_kind": "socket"})
             captured = json.loads(reply) if isinstance(reply, str) else reply
             socket = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
             if captured.get("success") is False or not re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", str(socket or "")):
@@ -1523,7 +1523,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling guard's one trim-to-N turn: a child socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead. In tool mode (run["tools"]) the turn covers the whole hand-off (packet selection and outside material, text plus outsideText) in the gatherer's own words (gather, never answer; trim, window or summarize in its dossier; measure again with view_run --measure) and re-renders through render_handoff with the packet the owner froze (research-input.json).,
+#   comment=The ceiling guard's one trim-to-N turn: a child of record_kind socket under the gatherer's socket with per-item rendered sizes, a follow-up to the same seat, then the re-rendered manifest; any failure raises so the owner drops oldest-first instead. In tool mode (run["tools"]) the turn covers the whole hand-off (packet selection and outside material, text plus outsideText) in the gatherer's own words (gather, never answer; trim, window or summarize in its dossier; measure again with view_run --measure) and re-renders through render_handoff with the packet the owner froze (research-input.json).,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
     """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
@@ -1565,7 +1565,7 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
     try:
         reply = await wf.call("anchor", "point.capture", {
             "parent_handle": socket, "name": "✂️ Boom trim · " + str(run.get("title") or "program"),
-            "content": content, "ap_id": "auto"})
+            "content": content, "ap_id": "auto", "record_kind": "socket"})
         captured = json.loads(reply) if isinstance(reply, str) else reply
         child = (captured.get("detail") or {}).get("ap_id") or captured.get("ap_id")
         if not child:

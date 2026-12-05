@@ -882,7 +882,7 @@ def test_the_receipt_is_captured_in_the_newest_session_dock_with_one_stub_line(w
     kind, who = ("🚜 Forklift", "forklift") if forklift else ("🍴 Result", "quick fork worker")
     assert captures(wf) == [{"parent_handle": "u-219", "name": f"{kind} · X",
                              "content": f'Created by {who} "X" ({NEW}).', "ap_id": "auto",
-                             "tags": ["sift-programs--expand"]}]
+                              "tags": ["sift-programs--expand"], "record_kind": "socket"}]
     assert capsys.readouterr().out == ""
 
 
@@ -1023,7 +1023,7 @@ def test_report_cli_writes_the_child_then_appends_under_the_stub(
             operations.append((family, verb))
             if verb == "point.capture":
                 assert params == {"parent_handle": RCPT, "name": "🗣️ For the human · Use both",
-                                  "tags": ["prog-human"], "ap_id": "auto",
+                                  "tags": ["prog-human"], "ap_id": "auto", "record_kind": "human",
                                   "content": f"The change is ready.\n\nFull record → {RCPT}"}
                 return '{"success": false}' if failure == "capture" else json.dumps(
                     {"success": True, "detail": {"ap_id": child}})

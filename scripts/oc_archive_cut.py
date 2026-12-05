@@ -780,7 +780,7 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Moves each ripe frozen root, one governed node.move at a time, after its per-move recheck (read_move_evidence: the §6.2 facts asked again); creates or resumes the earlier-record Dock beside the root and its Working-notes lane only for a move the recheck allows; no confirmed moves means no cut receipt or pending export. The receipt names every moved frozen root for the archive step's verify.,
+#   comment=Moves each ripe frozen root, one governed node.move at a time, after its per-move recheck (read_move_evidence: the §6.2 facts asked again); creates or resumes the scope-kind earlier-record Dock beside the root and its note-kind Working-notes lane with ap_id auto only for a move the recheck allows; no confirmed moves means no cut receipt or pending export. The receipt names every moved frozen root for the archive step's verify.,
 # ]
 async def apply_cut(wf, root, parent, plan, print_next=True):
     """Sequential confirmed moves, each after its recheck of the §6.2 facts.
@@ -804,7 +804,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
                         "their window (MasterSpec [ap:NMAS6N] §6), this program's earlier record, part of its "
                         "history ([ap:IABDLR]).")
                 ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
-                    "parent_handle": parent["id"], "local": True,
+                    "parent_handle": parent["id"], "local": True, "record_kind": "scope",
                     "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
                 uuid = created_id(ack)
                 if not uuid:
@@ -814,7 +814,8 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
             else:
                 print(f"Resuming earlier-record Dock: {label(dock)}", flush=True)
             if not dock.get("ap_id"):
-                ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock["uuid"], "ap_id": "auto"})
+                ack = await jcall(wf, "anchor", "point.assign_id", {"node_handle": dock["uuid"], "ap_id": "auto",
+                                                                  "record_kind": "scope"})
                 ap = ack.get("ap_id") or (ack.get("detail") or {}).get("ap_id")
                 dock["ap_id"] = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else dock["uuid"]
             print(f"Earlier record: {dock['ap_id']}", flush=True)
@@ -824,7 +825,8 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
             children = (await peek(wf, dock["uuid"]))["rows"]
             earlier = next((r["uuid"] for r in children if title(r) == EARLIER_WORKING), None)
             if earlier is None:
-                ack = await jcall(wf, "node", "etch", {"parent_handle": dock["uuid"], "nodes": [{"name": EARLIER_WORKING}]})
+                ack = await jcall(wf, "node", "etch", {"parent_handle": dock["uuid"], "record_kind": "note",
+                    "nodes": [{"name": EARLIER_WORKING, "ap_id": "auto"}]})
                 earlier = created_id(ack)
                 if not earlier:
                     raise RuntimeError(f"etch returned no UUID: {ack}")

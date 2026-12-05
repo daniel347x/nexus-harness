@@ -142,7 +142,7 @@ class CheckRuntime:
     def children(self, handle):
         return copy.deepcopy(self.child_rows.get(handle, []))
 
-    def capture(self, parent, name, note):
+    def capture(self, parent, name, note, *, record_kind="note"):
         assert parent == self.series
         if name.startswith("🔎 Piece check"):
             self._die("before capture")

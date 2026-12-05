@@ -1681,7 +1681,7 @@ def render_batch(batch_id: str, *, state_dir=None) -> str:
 #   id=oc-inbox-agent@publish,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Publishes the day's inbox log page in Workflowy as an authored digest (render_digest: counts, every failure by name, log.jsonl's path and fingerprint) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The full history stays on disk. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: log.jsonl stays the record.,
+#   comment=Publishes the day's inbox log page as record_kind log in Workflowy, an authored digest (render_digest: counts, every failure by name, log.jsonl's path and fingerprint) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The full history stays on disk. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: log.jsonl stays the record.,
 # ]
 def publish(day: str | None = None, *, state_dir=None) -> str:
     state = load(state_dir)
@@ -1709,7 +1709,7 @@ def publish(day: str | None = None, *, state_dir=None) -> str:
                     return handle, None
                 why = " ".join(str(j.get("error") or j.get("message") or "the edit was refused").split())[:200]
             reply_text = await wf.call("anchor", "point.capture", {"parent_handle": page, "name": f"📜 Inbox log · {day}",
-                                                                  "content": body, "ap_id": "auto"})
+                                                                  "content": body, "ap_id": "auto", "record_kind": "log"})
             j = note_json(reply_text)
             found = (find_yaml_key(j, "uuid") or find_yaml_key(j, "node_id") or find_yaml_key(j, "ap_id")) if j else None
             if isinstance(found, str) and re.fullmatch(r"[A-Z0-9]{4,8}", found):

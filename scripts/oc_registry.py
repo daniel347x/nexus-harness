@@ -587,7 +587,7 @@ async def _archive(wf, program, note):
         archive = (f"{ARCHIVE_KEY}:\n  schema_version: 1\n"
                    f"  program: {json.dumps(program)}\n  sessions: []")
         reply = note_json(await wf.call("anchor", "point.capture", {
-            "parent_handle": program, "name": ARCHIVE_TITLE, "content": archive, "ap_id": "auto"}))
+            "parent_handle": program, "name": ARCHIVE_TITLE, "content": archive, "ap_id": "auto", "record_kind": "log"}))
         detail = (reply or {}).get("detail") or {}
         handle = detail.get("ap_id") or (reply or {}).get("ap_id") or (detail.get("root_node_ids") or [None])[0]
         if not reply or reply.get("success") is False or not handle:
@@ -620,10 +620,10 @@ def _latest(parts):
 #   id=oc-registry@close_part,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§9.1: closes the open part of a program's Conductor sessions archive and starts the next. The next part names every earlier part (created once with point.capture, or adopted when an interrupted start already made it), the root's pointer moves to it, then the closed part is frozen (mark_quietly, basis write_once, its basis_ref the next part); on a daemon without node.freeze it is closed anyway, with one line saying so. A closed part is never written again.,
+#   comment=§9.1: closes the open part of a program's Conductor sessions archive and starts the next as record_kind log. The next part names every earlier part (created once with point.capture, or adopted when an interrupted start already made it), the root's pointer moves to it, then the closed part is frozen (mark_quietly, basis write_once, its basis_ref the next part); on a daemon without node.freeze it is closed anyway, with one line saying so. A closed part is never written again.,
 # ]
 async def close_part(wf, program, parts):
-    """→ (parts with the new open part last, {'part', 'next', 'frozen', 'note'}) for the part just closed."""
+    """Start a log-kind part → (parts with it last, {'part', 'next', 'frozen', 'note'}) for the closed part."""
     from oc_common import note_json
     from oc_freeze import mark_quietly
     closing, earlier, place = str(parts[-1][0]), [str(handle) for handle, _ in parts], len(parts) + 1
@@ -648,7 +648,7 @@ async def close_part(wf, program, parts):
         handle, text = found[0]
     else:
         reply = note_json(await wf.call("anchor", "point.capture", {
-            "parent_handle": program, "name": name, "content": content, "ap_id": "auto"}))
+            "parent_handle": program, "name": name, "content": content, "ap_id": "auto", "record_kind": "log"}))
         detail = (reply or {}).get("detail") or {}
         handle = detail.get("ap_id") or (reply or {}).get("ap_id") or (detail.get("root_node_ids") or [None])[0]
         if not reply or reply.get("success") is False or not handle:

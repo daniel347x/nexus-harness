@@ -246,14 +246,16 @@ def full_launch(tmp_path, monkeypatch):
         if verb == "dock.create":
             events.append("root")
             assert params == {"name": "PROGRAM · full test", "parent_handle": "[ap:DOCK01]", "local": True,
-                              "extra_tags": oc_quick.ROOT_TAGS}
+                              "extra_tags": oc_quick.ROOT_TAGS, "record_kind": "program"}
             return {"detail": {"root_node_ids": ["root-uuid"]}}
         if verb == "point.assign_id":
+            assert params["ap_id"] == "auto" and params["record_kind"] == "program"
             events.append("ap")
             return {"ap_id": "[ap:ROOT01]"}
         if verb == "point.capture":
             captures.append(params)
             which = "job" if len(captures) == 1 else "brief"
+            assert params["ap_id"] == "auto" and params["record_kind"] == ("spec" if which == "job" else "brief")
             events.append(which)
             return {"ap_id": "[ap:JOB001]" if which == "job" else "[ap:BRIEF1]"}
         assert (family, verb) == ("node", "edit")

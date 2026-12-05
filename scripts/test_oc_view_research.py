@@ -122,7 +122,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
     assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:MGRDOC]",
                                                      "name": "🔬 Boom research · Gapless handoff",
-                                                     "content": wf.prompt, "ap_id": "auto"})]
+                                                      "content": wf.prompt, "ap_id": "auto", "record_kind": "socket"})]
     assert result["sessionId"] == "ses_ACTUAL_NATIVE_ID"
     assert result["usage"] == usage
     assert "sealed" not in result["usage"]
