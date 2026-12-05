@@ -2106,10 +2106,13 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
   socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
   root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
-  (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
-  `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
-  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
-  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one
+  JSON per program in `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads
+  the program's newest session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by
+  `start` in that file, reads busy or waiting now (a native pass: while its host socket is unreleased), unless it is
+  released: a native pass whose host knows its owner gone and which never reached SessionStart, or one named by
+  `release`, the operator's word (recorded even when the host reads it owned, and said so; `status` names it with its
+  time and reason). A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.

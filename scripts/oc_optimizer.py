@@ -4,6 +4,7 @@
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh optimizer start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]
     bash …/oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 3h|none [--why-file F]
     bash …/oc.sh optimizer skip "[ap:ROOT]" --until 2026-12-05T03:00Z|4h|done --why-file F   ·   --clear
+    bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
     bash …/oc.sh optimizer status ["[ap:ROOT]"] [--json]
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
     bash …/oc.sh optimizer sweep [--dry-run] · fleet [--dry-run] · install [--dry-run]
@@ -12,10 +13,12 @@ The wall-clock optimizer (design [ap:G6ZET3]; manual [ap:3XGMY1]) is a frontier 
 hours to find any way the program could finish sooner. `start` is the one command: it refuses while a pass runs (exit
 2), builds the digest, picks the seat from the `wallclock_optimizers` ladder (exit 3 when no rung is open), writes the
 socket and its prompt, starts the seat --no-wait and prints the background wait. The pass ends with `done`, which says
-when the next is due; `skip` is the Conductor's recorded exception; `status` says what is due where. `sweep` is the
-oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it
-reminds an overdue program's Conductor, tells the inbox after two unanswered reminders, and starts `fleet`, the
-once-over across programs, every six hours while two or more programs run. It starts nothing inside a program.
+when the next is due; `skip` is the Conductor's recorded exception; `release` is the operator's word that a pass which
+cannot settle holds its slot no longer (a native pass the host shows never ran is released without it); `status` says
+what is due where. `sweep` is the oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the
+Manager's or the Desk's word): it reminds an overdue program's Conductor, tells the inbox after two unanswered
+reminders, and starts `fleet`, the once-over across programs, every six hours while two or more programs run. It starts
+nothing inside a program.
 
 The digest (§3) is where a program's hours went, in one file, built by script so the frontier pass reads instead of
 gathers: the critical path (when no primary worker was working, and what else ran then), per-session time with the
@@ -448,14 +451,29 @@ def pass_sessions(st: dict) -> list[str]:
     return list(dict.fromkeys(s.get("session") for s in starts if isinstance(s, dict) and s.get("session")))
 
 
+def never_started(record: dict) -> str | None:
+    """Why a native pass provably never ran, or None. The host knows its owner gone (no live process: an observed exit,
+    or no process witness and no owner lock; known only on a durability-verified record, as oc_agy.socket_occupied
+    reads ownership) and its hook counts show SessionStart exactly 0: it never reached its first turn. A missing or
+    non-integer count, any other owner or an unverified record is unknown, and the pass stays occupied."""
+    coverage = record.get("hook_coverage")
+    counts = coverage.get("counts") if isinstance(coverage, dict) else None
+    session_start = counts.get("SessionStart") if isinstance(counts, dict) else None
+    if (record.get("owner") == "gone" and record.get("durability") == "verified"
+            and type(session_start) is int and session_start == 0):
+        return "owner gone, never reached SessionStart"
+    return None
+
+
 # @beacon[
 #   id=oc-optimizer@native_pass,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Read a recorded native optimizer pass through the existing host adapter until Meta supports that backend. Reuse its socket occupancy owner so attention or unavailable release never hides a live pass; start no recovery or replacement.,
+#   comment=Read a recorded native optimizer pass through the existing host adapter until Meta supports that backend. Reuse its socket occupancy owner so attention or unavailable release never hides a live pass; the one exception is a pass that provably never ran (never_started: the host knows its owner gone and SessionStart is 0), released with its reason. Start no recovery or replacement.,
 # ]
 def native_pass(session: str) -> dict | None:
-    """A native pass's host observation, or None for a session owned by Meta's existing backends."""
+    """A native pass's host observation, or None for a session owned by Meta's existing backends. `released` says why
+    a socket the adapter still reads occupied holds no slot: the pass never ran (never_started)."""
     import oc_agy
     import oc_backend
     if not oc_backend.is_agy_handle(session):
@@ -468,9 +486,11 @@ def native_pass(session: str) -> dict | None:
     if record is None:
         return {**row, "error": "native host has no matched record; release is unknown"}
     occupied = oc_agy.socket_occupied(record)
+    released = never_started(record) if occupied else None
     phase = record.get("phase") or "unknown"
-    return {**row, "started": record.get("created_at"), "at": record.get("updated_at"),
-            "state": phase, "occupied": occupied}
+    return {**row, "started": record.get("created_at"), "at": record.get("updated_at"), "state": phase,
+            "owner": record.get("owner"), "occupied": occupied and not released,
+            **({"released": released} if released else {})}
 
 
 def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
@@ -523,14 +543,26 @@ def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
 #   id=oc-optimizer@pass_timing,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass; finished records never become due. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence.,
+#   comment=Share pass timing between status and the doorbell: a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
-    """→ {state, due_at, last, why, running}: state is running · finished · skipped · none · due · later · unknown.
-    `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state file's, else
-    Program Core's."""
+    """→ {state, due_at, last, why, running, released, hot_list}: state is running · finished · skipped · none · due ·
+    later · unknown. `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state
+    file's, else Program Core's. `released`: the passes that hold no slot though their reading would, one the host
+    shows never ran ({session, by: host, why}; native_pass) or one the operator released ({session, by: operator, at,
+    why, read}; cmd_release). `hot_list`: the newest finished pass's ({handle, done_at, session}), kept when a newer
+    start never finished."""
     passes = facts.get("passes") or []
-    running = next((p for p in passes if p.get("state") in RUNNING_STATES or p.get("occupied")), None)
+    releases = st.get("releases") if isinstance(st.get("releases"), dict) else {}
+    released = []
+    for p in passes:
+        if isinstance(releases.get(p["sid"]), dict):
+            released.append({**releases[p["sid"]], "session": p["sid"], "by": "operator"})
+        elif p.get("released"):
+            released.append({"session": p["sid"], "by": "host", "why": p["released"]})
+    free = {r["session"] for r in released}
+    running = next((p for p in passes if p["sid"] not in free
+                    and (p.get("state") in RUNNING_STATES or p.get("occupied"))), None)
     start, done = st.get("last_start") or {}, st.get("last_done") or {}
     newest = passes[0] if passes else None
     last = None
@@ -545,7 +577,9 @@ def pass_timing(st: dict, facts: dict, now: float) -> dict:
     finished = bool(done) and (done.get("at") or 0) >= ((last or {}).get("started") or 0)
     if finished:
         last = {**(last or {}), "ended": done.get("at"), "hot_list": done.get("hot_list")}
-    out = {"last": last, "running": running and running["sid"]}
+    hot = ({"handle": done["hot_list"], "done_at": done.get("at"), "session": done.get("session")}
+           if done.get("hot_list") else None)
+    out = {"last": last, "running": running and running["sid"], "released": released, "hot_list": hot}
     if running:
         return {**out, "state": "running", "due_at": None,
                 "why": f"pass {running['sid']} is {running['state']}"
@@ -956,6 +990,52 @@ def cmd_skip(program: str, until: str | None, why: str | None, clear: bool) -> i
     return 0
 
 
+# @beacon[
+#   id=oc-optimizer@cmd_release,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F: the operator's recorded word that one pass this program's state file recorded holds its slot no longer (a seat that cannot settle, as a native pass that died with none of the idle facts its host needs). Reads the pass now; when the host reads it owned (or Program Core busy or waiting) it says so plainly and records the release all the same, so a new pass may run beside it. Writes only the program's state file; status names the release, its time, its reason and that reading.,
+# ]
+def cmd_release(program: str, session: str, why: str | None) -> int:
+    now = _now()
+    session, why = (session or "").strip(), (why or "").strip()
+    if not session or not why:
+        print("❌ release needs --session ‹the pass's session id› and --why-file F (the reason status shows)")
+        return 2
+    st = load_state(program)
+    known = pass_sessions(st)
+    if session not in known:
+        print(f"❌ {session} is not a pass {program}'s state file recorded ("
+              + (f"its starts: {', '.join(known)}" if known else "it records no start") + "); nothing recorded")
+        return 2
+    facts = program_facts(program, known=known)
+    row = next((p for p in facts.get("passes") or [] if p.get("sid") == session), None)
+    native = bool(row) and "owner" in row
+    if row and row.get("error"):
+        read = f"the host could not be read ({row['error']})"
+    elif native:
+        read = (f"the host read owner {row.get('owner') or 'unknown'} · phase {row.get('state') or 'unknown'}"
+                + (f" · {row['released']}" if row.get("released") else " · socket occupied" if row.get("occupied")
+                   else ""))
+    elif row and not facts.get("error"):
+        read = f"Program Core read it {row.get('state') or 'unknown'}"
+    else:
+        read = f"no reading of it now ({facts.get('error') or 'Program Core lists no such session'})"
+    if native and row.get("owner") == "owned":
+        print(f"⚠️ the host reads {session} owned now: its native process may still be live, and a new pass may run "
+              "beside it. Released on your word all the same.")
+    elif row and not native and row.get("state") in RUNNING_STATES:
+        print(f"⚠️ Program Core reads {session} {row['state']} now: it may still be working, and a new pass may run "
+              "beside it. Released on your word all the same.")
+    releases = st.get("releases") if isinstance(st.get("releases"), dict) else {}
+    st["releases"] = {sid: record for sid, record in {**releases, session: {"at": now, "why": why, "read": read}}.items()
+                      if sid in known}
+    save_state(program, st)
+    print(f"✅ {program}: pass {session} released at {_iso(now)} ({why[:160]}). It no longer counts as running, so "
+          f"the next pass may start. At release, {read}. Add one line to your next DECISION (or quick_state's notes).")
+    return 0
+
+
 def running_programs() -> tuple[list[str], str | None]:
     """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why). Leftover sessions
     can make a finished program read running here, so every consumer (sweep's doorbell and its active count, status,
@@ -979,6 +1059,17 @@ def program_status(program: str, now: float) -> dict:
             "last_done": st.get("last_done"), "error": facts.get("error")}
 
 
+def hot_list_text(timing: dict) -> str | None:
+    """The newest finished pass's hot list as status and the once-over's brief print it: the last pass's own when that
+    pass finished, else labelled with the done that recorded it (a newer start never finished); None when none did."""
+    last, hot = timing.get("last") or {}, timing.get("hot_list") or {}
+    if last.get("hot_list"):
+        return f"hot list {last['hot_list']}"
+    if hot.get("handle"):
+        return f"hot list {hot['handle']} from the pass done at {_iso(hot.get('done_at')) or '—'}"
+    return None
+
+
 def render_status(row: dict, now: float) -> list[str]:
     t, last = row["timing"], row["timing"].get("last") or {}
     when = {"due": lambda: f"DUE since {_iso(t['due_at'])} ({_span(now - t['due_at'])} ago)",
@@ -989,14 +1080,19 @@ def render_status(row: dict, now: float) -> list[str]:
     status = row.get("status") or "?"
     if row.get("declared") in FINISHED and row.get("declared") != status:
         status = f"{row['declared']} by its record (Program Core reads {status})"
+    hot = f" · {text}" if (text := hot_list_text(t)) else ""
     out = [f"{row['program']} · {(_title(row.get('name') or '') or '—')[:70]} · {row.get('kind') or '?'} · "
            f"{status} · {when}",
            f"   why: {t['why']}",
            "   last pass: " + (f"{last.get('session') or '—'} started {_iso(last.get('started')) or '—'}"
-                               f" · ended {_iso(last.get('ended')) or '—'}" + (f" · hot list {last['hot_list']}"
-                                                                             if last.get("hot_list") else "")
+                               f" · ended {_iso(last.get('ended')) or '—'}" + hot
                                + (" (from Program Core: no state file)" if last.get("source") == "program core" else "")
-                               if last else "none")]
+                               if last else "none" + hot)]
+    for r in t.get("released") or []:
+        out.append(f"   released: {r.get('session')} · " + (
+            f"by the operator at {_iso(r.get('at')) or '—'}: {str(r.get('why') or '—')[:160]}"
+            + (f" (at release, {r['read']})" if r.get("read") else "")
+            if r.get("by") == "operator" else str(r.get("why") or "—")))
     rem = row.get("reminders") or {}
     if rem.get("sent"):
         out.append(f"   reminders this period: {len(rem['sent'])} (last {_iso(rem['sent'][-1])})"
@@ -1010,7 +1106,7 @@ def render_status(row: dict, now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session), when the next is due (pass_timing; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent and a running pass; then the fleet once-over's newest run and report. Writes nothing.,
+#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session) with the newest finished pass's hot list (labelled with its done when a newer start never finished), when the next is due (pass_timing; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent, a running pass and each released one with why (never ran, or the operator's release: its time and reason); then the fleet once-over's newest run and report. Writes nothing.,
 # ]
 def cmd_status(program: str | None, as_json: bool = False) -> int:
     now = _now()
@@ -1309,7 +1405,7 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
         lines.append(f"- {row['program']} · {(_title(row.get('name') or '') or '—')[:100]} · {row.get('kind') or '?'} · "
                      f"pass {t['state']}" + (f" (due {_iso(t['due_at'])})" if t.get("due_at") else "")
                      + f" · last pass {last.get('session') or 'none'}"
-                     + (f" · hot list {last['hot_list']}" if last.get("hot_list") else " · no hot list on record"))
+                     + f" · {hot_list_text(t) or 'no hot list on record'}")
     lines += ["", "## Where to look",
               f"1. Each program's 🏎️ Wall-clock hot list: its YAML header (schema wallclock-hotlist/1: lines, minutes, "
               "next_check) and its top items.",
@@ -1325,7 +1421,8 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
 
 
 def _fleet_busy(session: str) -> bool:
-    """Whether the previous pass is still occupied: the native host owner, otherwise Program Core."""
+    """Whether the previous pass is still occupied: the native host owner (released only for a pass that provably
+    never ran, as native_pass reads it), otherwise Program Core."""
     def ask() -> bool:
         if native := native_pass(session):
             return native["occupied"]
@@ -1559,6 +1656,11 @@ def main(argv: list[str] | None = None) -> int:
     sk.add_argument("--until", help="a UTC time (2026-12-05T03:00Z), a duration (4h), or done")
     sk.add_argument("--why-file", help="the reason, also one line of your next DECISION; - reads stdin")
     sk.add_argument("--clear", action="store_true", help="remove the skip")
+    rl = sub.add_parser("release", help="the operator's recorded word: a pass this program started holds its slot no "
+                                        "longer (a seat that cannot settle, as a native pass that died)")
+    rl.add_argument("program")
+    rl.add_argument("--session", required=True, help="the pass's session id, as status prints it")
+    rl.add_argument("--why-file", help="the reason, which status shows; - reads stdin")
     st = sub.add_parser("status", help="each program's last pass, next due, skip and reminders; the fleet's newest run")
     st.add_argument("program", nargs="?")
     st.add_argument("--json", action="store_true")
@@ -1590,6 +1692,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_done(_handle(args.program), args.hot_list, args.next, _read_text(args.why_file))
     if args.verb == "skip":
         return cmd_skip(_handle(args.program), args.until, _read_text(args.why_file), args.clear)
+    if args.verb == "release":
+        return cmd_release(_handle(args.program), args.session, _read_text(args.why_file))
     if args.verb == "status":
         return cmd_status(_handle(args.program) if args.program else None, args.json)
     if args.verb == "sweep":
