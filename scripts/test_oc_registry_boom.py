@@ -123,7 +123,11 @@ class GatherWF:
     async def call(self, family, verb, params):
         self.calls.append((family, verb, copy.deepcopy(params)))
         if (family, verb) == ("node", "scry") and params.get("root_handle") == PROGRAM:
+            assert params["include_archives"] is False  # the root is read live-only; archived subtrees are named
             return json.dumps(scry(self.packet))
+        if (family, verb) == ("anchor", "dock.peek") and params.get("dock_handle") == PROGRAM:
+            return json.dumps({"rows": [{"uuid": row["id"], "parent_id": row["parent_id"], "name": row["name"]}
+                                        for row in self.packet[1:]]})
         raise AssertionError((family, verb, params))
 
     async def read_note(self, handle):
@@ -270,7 +274,7 @@ def test_gather_takes_the_archive_child_from_its_own_scry_with_no_second_read():
     assert sum(item["class"] == "report" for item in result["items"]) == COUNT
     assert "REPORT BODY 1\n" in result["text"]       # a closed Conductor's report is still evidence
     assert wf.reads == []                            # the fixture's note came with the one scry
-    assert [call[1] for call in wf.calls] == ["scry"]
+    assert [call[1] for call in wf.calls] == ["scry", "dock.peek"]
     assert oc_registry.ARCHIVE_TITLE not in result["text"]
 
 

@@ -568,6 +568,42 @@ def test_stream_ended_cap_counts_consecutive_losses_only(monkeypatch, capable_pe
     assert not I.transport_loss(error.value) and not I.not_sent(error.value)  # final, whoever classifies it
 
 
+@pytest.mark.parametrize('broken_observer', [False, True])
+def test_a_lost_reply_reaches_the_observer_and_the_retry_is_unchanged(monkeypatch, broken_observer):
+    """Visibility only (Dan's headless rule): each lost reply about to be re-sent reaches the client's on_lost_reply
+    with its call, handle, attempt and clocks; a refusal before sending is no lost reply; the sends and waits are the
+    same as with no observer, and an observer that fails never stops the call."""
+    script, sent, events, waits = [], [], [], []
+    class Client:
+        _invocation_capable = True
+        _session_generation = 0
+        def on_lost_reply(self, event):
+            events.append(event)
+            if broken_observer:
+                raise OSError('receipt not writable')
+        async def _wait_connected(self):
+            pass
+        async def _reopen(self, generation=None):
+            pass
+        async def _send_tool(self, family, args):
+            sent.append(args)
+            step = script.pop(0)
+            if step == 'lost':
+                raise TimeoutError('timed out')
+            if step == 'refused':
+                raise ConnectionRefusedError('daemon restarting')
+            return result({'success': True})
+    async def sleep(delay):
+        waits.append(delay)
+    monkeypatch.setattr(I.asyncio, 'sleep', sleep)
+    script[:] = ['lost', 'refused', 'lost', 'ok']
+    asyncio.run(I.call_with_recovery(Client(), 'node', 'scry', {'root_handle': '2e98e700', 'size_limit': 0}))
+    assert script == [] and len(sent) == 4 and waits == [1, 2, 4]
+    assert [(event['call'], event['handle'], event['attempt']) for event in events] == [
+        ('node scry', '2e98e700', 1), ('node scry', '2e98e700', 3)]
+    assert all(event['sentAt'] <= event['lostAt'] and event['error'] == 'timed out' for event in events)
+
+
 @pytest.mark.parametrize('lightweight', [False, True])
 def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
     monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')

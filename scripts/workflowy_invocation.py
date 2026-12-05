@@ -424,6 +424,22 @@ def _stream_ended(exc):
     return any("sse stream ended" in str(item).lower() for item in _leaves(exc))
 
 
+def _report_lost_reply(client, family, verb, params, attempt, sent_at, exc):
+    """Tell the client's optional ``on_lost_reply`` observer that this call's reply was lost and it will be re-sent:
+    {call, handle, attempt (the send that was lost, 1-based), sentAt, lostAt, error}. Visibility only (Dan's headless
+    rule: silence is logged, never acted on): it never changes the retry, and an observer's own failure is ignored."""
+    observer = getattr(client, "on_lost_reply", None)
+    if not callable(observer):
+        return
+    handle = next((params[key] for key in ("root_handle", "node_handle", "dock_handle", "parent_handle")
+                   if isinstance(params, dict) and isinstance(params.get(key), str)), None)
+    try:
+        observer({"call": f"{family} {verb}", "handle": handle, "attempt": attempt, "sentAt": sent_at,
+                  "lostAt": time.time(), "error": str(exc)[:300]})
+    except Exception:  # noqa: BLE001 — a record that cannot be written never stops the call
+        pass
+
+
 # @beacon[
 #   id=workflowy-invocation@connect_with_retry,
 #   slice_labels=opc-basic,
@@ -461,7 +477,7 @@ async def connect_with_retry(open_once, *, client=None, until=None):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both adapters keep one key and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. A client carrying a keeper pass's PassDeadline is the one exception to in-flight work: refused at once while the pass is tripped, else the whole call (waits, sends, pauses, reconnects) ends by its window with WorkflowyUnreachable, outcome unknown when a write may have been sent.,
+#   comment=Both adapters keep one key and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. A client carrying a keeper pass's PassDeadline is the one exception to in-flight work: refused at once while the pass is tripped, else the whole call (waits, sends, pauses, reconnects) ends by its window with WorkflowyUnreachable, outcome unknown when a write may have been sent. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer (call, handle, attempt, sent and lost times), visibility only, the retry unchanged.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
     """One key across session rejection/loss; bound added recovery, never framing.
@@ -470,13 +486,15 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
     possible send or turn sticky recover intent back into invoke. A reply too
     large to read raises ReplyTooLarge instead of reconnecting forever. A client
     made inside a keeper pass (its ``_deadline``) is bounded whole by the pass's
-    deadline instead: WorkflowyUnreachable, never an answer.
+    deadline instead: WorkflowyUnreachable, never an answer. A lost reply that
+    will be re-sent is reported to the client's ``on_lost_reply`` observer, if it
+    has one (_report_lost_reply), and the retry goes on exactly as before.
     """
     key = invocation_id or mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
     client.last_invocation_id = key
     client.last_result = None
-    intent, delay, ended = "invoke", 1, 0
+    intent, delay, ended, attempts, sent_at = "invoke", 1, 0, 0, None
     read_safe = verb in READ_SAFE.get(family, set())
     deadline, what, sent = getattr(client, "_deadline", None), f"{family} {verb}", False
     until = deadline.begin(what) if deadline is not None else None
@@ -507,6 +525,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
         keyed = client._invocation_capable
         if intent == "recover" and not keyed and not read_safe:
             raise OutcomeUnknown(key, "The reply was lost and this daemon cannot recover invocation receipts; read back before retry.")
+        attempts, sent_at = attempts + 1, time.time()
         try:
             send = client._send_tool(family, arguments(verb, params, key if keyed else None, intent))
             if deadline is not None:   # no answer by the window: abandoned, and sent as far as anyone knows
@@ -536,6 +555,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                         intent = "recover"
                     elif not read_safe:
                         raise OutcomeUnknown(key, f"Workflowy reply lost ({exc}); read back before retry, not blindly resend.") from exc
+                    _report_lost_reply(client, family, verb, params, attempts, sent_at, exc)
                 await pause(delay)
                 delay = min(delay * 2, 30)
                 check_observation_budget()
