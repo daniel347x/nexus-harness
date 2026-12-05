@@ -278,7 +278,9 @@
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
-    const waitSend=()=>until(()=>!api.state.sending,'send settle');
+    // The legacy control flag does not own a composer Send. Once an unheld
+    // action is released, wait for its real jobs and acknowledgement as well.
+    const waitSend=async()=>{await until(()=>!api.state.sending,'send settle');await w.opcComposer.get().settled();};
     const coreState=()=>w.opcComposer.get().state(),shownId=()=>coreState().shown.main,pillNamed=text=>Object.values(coreState().pills).find(pill=>pill.text===text);
     const intentForSend=post=>fx.ops.get(post?.operationId)?.intent;
     const lastSendIntent=()=>intentForSend(fx.sendPosts.at(-1));
