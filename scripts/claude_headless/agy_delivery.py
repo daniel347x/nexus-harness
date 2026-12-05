@@ -42,11 +42,16 @@ def workflowy_call(call):
 
 
 def original_error(payload):
-    """Absence is unknown; an empty native error string is an observed non-error."""
+    """Keep the native field without claiming an opaque Workflowy operation succeeded.
+
+    Empty native error proves runtime success only. Workflowy upstream error
+    provenance remains unknown unless supplied; its returned bytes are unchanged.
+    """
     error = payload.get('error')
     if 'error' not in payload or not isinstance(error, str):
         return {'state': 'unknown', 'native_error': None}
-    return {'state': 'error' if error else 'not_error', 'native_error': error}
+    state = 'error' if error else 'unknown' if workflowy_call(payload.get('toolCall') or {}) else 'not_error'
+    return {'state': state, 'native_error': error}
 
 
 _BANNER = re.compile(
@@ -393,6 +398,12 @@ class Delivery:
                 batch.update(state='delivered')
             elif states and all(state in ('accepted', 'delivered') for state in states):
                 batch.update(state='accepted')
+            elif 'compacted' in states:
+                batch.update(state='compacted', reason='native checkpoint changed required batch residency')
+            elif 'unknown' in states:
+                batch.update(state='unknown', reason='at least one result has uncertain native delivery')
+            elif 'incomplete' in states:
+                batch.update(state='incomplete', reason='at least one result has incomplete native delivery')
             self.store.agy_put('batch', self.sid, batch, batch['batch_id'])
         self.reconcile_inline(rows, continuity)
 

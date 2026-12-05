@@ -8,7 +8,8 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get('AGY_SCRIPTS', str(Path(__file__).resolve().parent)))
-from claude_context_mcp import MessageReader, MAX_LINE_BYTES, _error, _text_result  # noqa: E402
+from claude_context_mcp import (  # noqa: E402
+    MessageReader, MAX_LINE_BYTES, _PROTOCOLS, _PROTOCOL_FALLBACK, _error, _text_result)
 from claude_headless.agy_hooks import binding_from_env  # noqa: E402
 from claude_headless.client import Client  # noqa: E402
 
@@ -26,8 +27,11 @@ def handle(message, bound, socket, *, call=None):
         return None
     identity, method = message.get('id'), message.get('method')
     if method == 'initialize':
+        params = message.get('params')
+        requested = params.get('protocolVersion') if isinstance(params, dict) else None
         return {'jsonrpc': '2.0', 'id': identity, 'result': {
-            'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
+            'protocolVersion': requested if requested in _PROTOCOLS else _PROTOCOL_FALLBACK,
+            'capabilities': {'tools': {}},
             'serverInfo': {'name': 'antigravity-context', 'version': '1'}}}
     if method == 'ping':
         return {'jsonrpc': '2.0', 'id': identity, 'result': {}}

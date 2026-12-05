@@ -97,6 +97,64 @@ for line in sys.stdin:
     emit({"jsonrpc": "2.0", "id": frame["id"], "result": answer})
 '''
 
+# Exact bytes of the actual prepared manifest supplied under [ap:QLSWKP].
+# Only file-effect and evidence paths are remapped by the offline test below.
+PREPARED_SMOKE_MANIFEST = b'''{
+  "schema_version": 1,
+  "operation": "MOU3W0-phase1-smoke-001",
+  "program": "[ap:MOU3W0]",
+  "socket": "[ap:81VSJI]",
+  "worker_agent": "quick-neon-xhigh",
+  "agent": "quick-neon-xhigh",
+  "specification": "[ap:YZLENT] rev 1",
+  "build_authority": "[ap:KS22J0]",
+  "large_source": "[ap:PXLF5W]",
+  "read_pair_once": true,
+  "read_pair": [
+    {
+      "label": "Real Workflowy source window",
+      "server": "workflowy",
+      "tool": "node",
+      "verb": "read",
+      "params": {
+        "node_handle": "[ap:PXLF5W]",
+        "offset": 1,
+        "limit": 627,
+        "max_lines": 0,
+        "with_line_numbers": false
+      }
+    },
+    {
+      "label": "Synthetic returned tool data",
+      "server": "workflowy",
+      "tool": "node",
+      "verb": "read",
+      "params": {
+        "node_handle": "[ap:4DSKJ1]",
+        "max_lines": 0,
+        "with_line_numbers": false
+      }
+    }
+  ],
+  "synthetic_source_state": "Prepared; P1 must fill and pin the exact corpus before native release.",
+  "fixture_parent": "[ap:LFCJ3Q]",
+  "fixture_child_name": "neon-phase1-smoke-proof",
+  "fixture_child_limit": 1,
+  "scratch_root": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/mou3w0-phase1-build/smoke",
+  "file": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/mou3w0-phase1-build/smoke/task.txt",
+  "file_effect": {
+    "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/mou3w0-phase1-build/smoke/task.txt",
+    "expected_prefix": "Neon Phase 1 smoke completed.",
+    "required_operation": "MOU3W0-phase1-smoke-001"
+  },
+  "evidence_root": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/mou3w0-phase1-build/evidence/integration",
+  "native_account": "Existing Google AI Ultra login, one account and low concurrency",
+  "release_state": "Prepared, not launched",
+  "release_owner": "Conductor after integration, affected checks and guarded host activation",
+  "notes": "This manifest records the approved effects. It starts nothing and grants no shared host restart to a worker."
+}
+'''
+
 
 async def until(predicate):
     # This is an offline fixture observer budget, never a native worker deadline.
@@ -476,9 +534,17 @@ def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_pa
     execution = 'agy-' + str(uuid.uuid4())
     evidence = tmp_path / 'evidence'
     manifest = tmp_path / 'manifest.json'
-    manifest.write_text(json.dumps({'operation': 'fixture-smoke', 'program': '[ap:PROG]', 'socket': '[ap:SOCKET]',
-        'scratch_root': str(tmp_path), 'evidence_root': str(evidence), 'file': str(tmp_path / 'task.txt'),
-        'fixture_parent': '[ap:FIXTURE]', 'large_source': '[ap:LARGE]'}))
+    assert hashlib.sha256(PREPARED_SMOKE_MANIFEST).hexdigest() == (
+        'ec64629cef390fc7df4f83b3e808fe607793a59a8292b2f007d5151eddd46bd1')
+    prepared = json.loads(PREPARED_SMOKE_MANIFEST)
+    private = copy.deepcopy(prepared)
+    private['scratch_root'] = str(tmp_path)
+    private['file'] = str(tmp_path / 'task.txt')
+    private['file_effect']['path'] = private['file']
+    private['evidence_root'] = str(evidence)
+    assert private['read_pair_once'] and private['read_pair'] == prepared['read_pair']
+    assert private['file_effect']['expected_prefix'] == prepared['file_effect']['expected_prefix']
+    manifest.write_text(json.dumps(private))
     commands = []
 
     def invoke(argv, **kwargs):
@@ -491,7 +557,7 @@ def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_pa
     assert [command[3] for command in commands].count('quick') == 1
     assert all(command[:3] == ['bash', str(oc_agy_worker_smoke.SCRIPTS / 'oc.sh'), 'seat'] for command in commands)
     assert [command[3] for command in commands] == ['quick', 'info', 'socket', 'wait', 'info', 'socket', 'wait']
-    state = json.loads((evidence / 'fixture-smoke-driver.json').read_text())
+    state = json.loads((evidence / 'MOU3W0-phase1-smoke-001-driver.json').read_text())
     assert state['execution_id'] == execution and state['last_wait_exit'] == 2
     assert all(Path(command['stdout']).is_file() for command in state['commands'])
 

@@ -183,6 +183,12 @@ def test_reference_notice_missing_original_error_and_foreign_paths(tmp_path, not
         payload['result'] = 'small complete error text'
         owner.retain(payload, 1)
         assert owner.results()[0]['original_error'] == {'state': 'unknown', 'native_error': None}
+        empty_error = copy.deepcopy(payload)
+        empty_error['toolCall']['id'] = 'runtime success without upstream status'
+        empty_error['error'] = ''
+        empty_error['result'] = '{"success":false,"operation":"node.read","error":{"code":"missing_parameter"}}'
+        owner.retain(empty_error, 2)
+        assert owner.results()[-1]['original_error'] == {'state': 'unknown', 'native_error': ''}
         bad = post(tmp_path, record, call='missing source', step=3)
         retained_reference(bad)[0].unlink()
         assert owner.retain(bad, 2) == {}
@@ -242,6 +248,29 @@ def test_batch_proof_cannot_hide_cross_result_boundary_faults(tmp_path, recordin
         assert all(result['state'] == wanted for result in owner.results())
         assert not owner.report()['complete']
         assert owner.report()['required_incomplete']
+    finally:
+        store.db.close()
+
+
+def test_accepted_ranges_then_checkpoint_without_invocation_are_compacted(tmp_path, recording_pure):
+    _, proof = recording_pure
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'checkpoint boundary',
+                      continuity={'ok': True, 'last_step': 2}, watermark=1)
+        proof.update(state='compacted', accepted=True, delivered=False, next_invocation=None,
+                     intervening_checkpoint={'cursor': 'native checkpoint', 'step_index': 4},
+                     reason='accepted ranges were replaced by a native checkpoint before a consuming invocation')
+        owner.reconcile([{'cursor': 'native checkpoint', 'step_index': 4, 'type': 'CHECKPOINT',
+                          'source': 'SYSTEM', 'content_texts': [], 'model': None}], {'ok': True})
+        result = owner.results()[0]
+        assert result['state'] == 'compacted' and result['proof']['accepted']
+        assert not result['proof']['delivered'] and not result.get('delivered_at_invocation')
+        assert store.agy_get('batch', record['host_uuid'], 'checkpoint boundary')['state'] == 'compacted'
+        assert not owner.report()['complete']
     finally:
         store.db.close()
 

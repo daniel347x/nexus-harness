@@ -158,6 +158,9 @@ def test_checkpoint_changes_epoch_and_never_claims_old_residency(tmp_path):
 def test_context_adapter_empty_schema_and_private_generation(tmp_path):
     seen = []
     bound = {'execution_id': 'agy-' + str(uuid.uuid4()), 'generation': 3, 'binding': 'secret fixture token'}
+    initialized = agy_context_mcp.handle({'id': 0, 'method': 'initialize',
+                                        'params': {'protocolVersion': '2025-03-26'}}, bound, '/unused')
+    assert initialized['result']['protocolVersion'] == '2025-03-26'
 
     def call(method, **params):
         seen.append((method, params))
