@@ -464,7 +464,7 @@
     }
     view.shownPill = p?.id;
     const made = pills(r.box).filter(p => p.role === 'block' && !p.meta?.chosen), group = made.map(p => p.id).join('|');
-    if (made.length > 1 && group !== view.sheetGroup) {
+    if (!view.picking && made.length > 1 && group !== view.sheetGroup) {
       view.sheetGroup = group; showPicker(r, made);
     }
     if (view.help && (changedPill || beforeStep !== helpStep())) closeHelp();
@@ -588,8 +588,11 @@
     const finish = () => { closeHelp(); sheet.remove(); if (view) { view.picker = null; view.box.focus(); paint(); } };
     ok.addEventListener('click', () => {
       let first = null;
-      made.forEach((p, i) => { composer().annotate(p.id, { ticked: ticks[i].checked, chosen: true }); if (ticks[i].checked && !first) first = p; });
-      if (first) composer().tapPill(first.id);
+      if (view) view.picking = true;
+      try {
+        made.forEach((p, i) => { composer().annotate(p.id, { ticked: ticks[i].checked, chosen: true }); if (ticks[i].checked && !first) first = p; });
+        if (first) composer().tapPill(first.id);
+      } finally { if (view) view.picking = false; }
       finish();
     });
     cancel.addEventListener('click', () => { const p = instruction(r.box); if (p) composer().tapPill(p.id); finish(); });

@@ -4477,6 +4477,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           return error ? 'Composer words remain on this page, but could not be saved for reload: '+error : p ? composer.status(p.id) : '';
         },
         notice:(message,error)=>addedSay(which,message,error)});
+      composer.subscribe(()=>{ if (!controls.microphone.title.includes('ElevenLabs')) controls.microphone.title+=' · ElevenLabs Scribe'; });
       const refine=after=>{
         setAddedMenu(which);
         const running=refiningPill(which);
