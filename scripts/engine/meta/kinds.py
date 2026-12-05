@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from oc_archive_inventory import leading_ap
+from anchor_ids import leading_ap, own_ap
 
 
 LIST_PATH = Path(__file__).resolve().parents[3] / "config/record_kinds.toml"
@@ -178,8 +178,7 @@ def classify(node, ancestors=(), *, catalog=None) -> dict:
     catalog = catalog or load_kinds()
     ancestors = list(ancestors)
     root = next((row for row in (node, *ancestors) if "prog-root" in tags_of(row)), None)
-    match = leading_ap(str(root.get("name") or "")) if root is not None else None
-    program = f"[ap:{match[1].upper()}]" if match else None
+    program = own_ap(root.get("name")) if root is not None else None
     votes = evidence(node, catalog)
     rule = next((key for key in ("tag", "title", "gate", "note_key") if key in votes), None)
     kind = votes[rule] if rule else None
