@@ -102,17 +102,26 @@ class Reports:
         else:
             ident = ("ABC123", "DEF456", "GHI789", "JKL012")[len(self.pages)]
             self.pages.append((ident, "🖼️ HTML report · " + name_path.read_text().strip()))
+        import oc_receipt
         folder = Path(self.cfg["nexus_data"]) / "reports/2026/12" / ident
+        start_argv = ["bash", "/fixture/oc_seat.sh", "quick", "--agent", "quick-original",
+                      "--socket", f"[ap:{ident}]", "--row", "RESEARCH.explain", "--no-wait"]
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", socket=f"[ap:{ident}]",
+            report={"id": f"[ap:{ident}]", "folder": str(folder), "start": start_argv}))
         return 0, (f"🖼️ report [ap:{ident}] · A report · being written\nfolder   {folder}\n"
                    f"start    bash /fixture/oc_seat.sh quick --agent quick-original "
-                   f'--socket "[ap:{ident}]" --row RESEARCH.explain --no-wait\n'), ""
+                   f'--socket "[ap:{ident}]" --row RESEARCH.explain --no-wait\n{rec}\n'), ""
 
     def start(self, argv):
+        import oc_receipt
         self.starts.append(list(argv))
         socket = argv[argv.index("--socket") + 1]
         sid = f"ses_report{len(self.starts)}"
         self.sessions.setdefault(socket, []).insert(0, sid)
-        return 0, f"⚡ QUICK WORKER {sid} · quick-writer · socket {socket}\n", ""
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=sid, socket=socket, agent="quick-writer", allocation="created", ignited=True))
+        return 0, f"⚡ QUICK WORKER {sid} · quick-writer · socket {socket}\n{rec}\n", ""
 
     def install(self, monkeypatch):
         for name in ("door", "start", "dock_pages", "socket_sessions", "first_input"):
@@ -393,7 +402,11 @@ def test_cli_start_receipts_are_not_acceptance_and_silent_starts_are_reconciled(
             return 1, "", ""
         if kind != "silent_none":
             runtime.sessions["[ap:ABC123]"] = ["cc-created"]
-        return (1, "⚡ QUICK WORKER cc-created · fixture\n", "A send reply was lost.") if kind == "printed_exit_one" else (1, "", "")
+        import oc_receipt
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "failed", session="cc-created", socket="[ap:ABC123]", allocation="created", ignited=False,
+            error={"code": "operation_failed", "message": "A send reply was lost."}))
+        return (1, f"⚡ QUICK WORKER cc-created · fixture\n{rec}\n", "A send reply was lost.") if kind == "printed_exit_one" else (1, "", "")
     monkeypatch.setattr(oc_desk, "explain_start", start, raising=False)
     def lookup(socket):
         if kind == "silent_unreadable" and runtime.starts:
@@ -440,7 +453,10 @@ def test_cli_again_records_only_a_new_session(cfg, draft, runtime, capsys, monke
     def start(argv):
         runtime.starts.append(argv)
         runtime.sessions["[ap:ABC123]"] = ["cc-new", "cc-old"]
-        return 0, "⚡ QUICK WORKER cc-new · fixture\n" if printed else "", ""
+        import oc_receipt
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session="cc-new", socket="[ap:ABC123]", allocation="created", ignited=True))
+        return 0, f"⚡ QUICK WORKER cc-new · fixture\n{rec}\n" if printed else "", ""
     monkeypatch.setattr(oc_desk, "explain_start", start, raising=False)
     def confirm(sid):
         runtime.inputs.append(sid)

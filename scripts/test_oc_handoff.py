@@ -835,10 +835,14 @@ def test_successful_existing_owner_receipt_adds_no_native_availability_gate(tmp_
     monkeypatch.setattr(owner, "_handoff_native_evidence", unavailable)
     journal = SimpleNamespace(program="[ap:PROG]", plan={
         "input": {"session_number": 3}, "session": {"number": 3, "opencode_session_id": "ses_conductor"}})
+    import oc_receipt
+    rec_line = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session="ses_successor4", agent="conductor", root="[ap:PROG]", row=4,
+        allocation="created", ignited=True, bound=True))
     receipt = {"number": 4, "raw_exit": 2, "child_finished": True, "output_path": str(tmp_path / "owner.log"),
                "output": "CREATED ses_successor4\nIGNITION prompt → 200  msg_input\n"
                          "✅ bound: row -004.opencode_session_id = ses_successor4\n"
-                         "⚠️ predecessor archival is incomplete\n"}
+                         "⚠️ predecessor archival is incomplete\n" + rec_line + "\n"}
     result = asyncio.run(owner.reconcile_handoff(journal=journal, receipt=receipt))
     assert result["status"] == "bound" and not result["predecessor_archived"]
     assert result["native_evidence"]["owner_receipt"] is True
@@ -853,15 +857,26 @@ def test_production_self_resume_adapter_keeps_its_exact_command_and_raw_result(t
     journal.initialize()
     journal.data["successor"] = {"status": "in progress", "phase": "intent", "number": 4}
     journal.save()
+    import oc_receipt
+    dry_rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "dry_run", agent="conductor", root="[ap:PROG]", row=4,
+        predecessor={"row": 3, "session": "cc-conductor"}))
+    launch_rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok" if raw_exit == 0 else "failed", session="ses_successor4", agent="conductor",
+        root="[ap:PROG]", row=4, allocation="created", ignited=False, bound=False))
     script = tmp_path / "owner.sh"
     script.write_text(
         "#!/usr/bin/env bash\n"
         "printf '%s\\n' \"$@\" > \"" + str(tmp_path / "argv.txt") + "\"\n"
         "case \" $* \" in\n"
-        "  *' --dry-run '*) echo '  SELF-RESUME: predecessor row -003 (cc-conductor) is the caller; it will be marked stopped'; exit 0;;\n"
+        "  *' --dry-run '*)\n"
+        "    echo '  SELF-RESUME: predecessor row -003 (cc-conductor) is the caller; it will be marked stopped'\n"
+        "    printf '%s\\n' '" + dry_rec + "'\n"
+        "    exit 0;;\n"
         "esac\n"
         "echo 'CREATED ses_successor4'\n"
         "echo 'The existing owner reports an exact phase, not an inferred absence.'\n"
+        "printf '%s\\n' '" + launch_rec + "'\n"
         "exit " + str(raw_exit) + "\n")
     runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path / "journal")
     runtime.launcher = str(script)

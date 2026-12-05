@@ -113,6 +113,7 @@ import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate f
 import conductor_handoff_facts  # noqa: E402 — the optional typed hand-over facts appendix (U1 P4, §6.10)
 import gpt62_launch_guard  # noqa: E402 — Dan's resolved-model ruling for new Conductors
 from oc_card import resume_card
+import oc_receipt
 from oc_seal_status import sealed_now
 from oc_registry import move_closed_rows, read_registry, sessions_block, write_state_pointer
 
@@ -603,7 +604,7 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest.,
+#   comment=Seat either Conductor backend with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -619,11 +620,47 @@ async def run(args: argparse.Namespace) -> int:
     ignition in the same first message; omitted, the ignition's bytes are unchanged.
     A seeded launch accepts only oc.sh quick's quick or job seed, before any write; this command creates no birth card
     or star. Resume and self-resume retain their existing admission."""
+    want_json = bool(getattr(args, "json", False))
+    rec: dict = {"agent": CONDUCTOR_AGENT}
+    try:
+        rc = await _run_launch(args, rec)
+    except SystemExit as exc:
+        if not want_json:
+            raise
+        code = exc.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr, flush=True)
+            rc, msg = 1, code
+        elif isinstance(code, int):
+            rc, msg = code, "" if code == 0 else f"exit {code}"
+        else:
+            rc, msg = (0, "") if code is None else (1, str(code))
+        outcome = rec.pop("outcome", None) or (
+            "ok" if rc == 0 else ("unknown" if rc == oc_backend.EXIT_UNKNOWN else "failed")
+        )
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", msg)
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+        return rc
+    if want_json:
+        outcome = rec.pop("outcome", None) or (
+            "ok" if rc == 0 else ("unknown" if rc == oc_backend.EXIT_UNKNOWN else "failed")
+        )
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", f"exit {rc}")
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+    return rc
+
+
+async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
     handoff_incomplete = False
     core = ap_core(program)
     if not core:
         raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
+    rec["root"] = f"[ap:{core.upper()}]"
     if args.self_resume:
         args.resume = True  # a self-resume is always a resume
     if not (args.seeded or args.resume):
@@ -703,6 +740,7 @@ async def run(args: argparse.Namespace) -> int:
             if not bound:
                 raise SystemExit("--self-resume: no registry row has a bound session id — there is no predecessor to resume from")
             me = await self_resume_predecessor(program, rows)
+            rec["predecessor"] = {"row": int(me.get("number") or 0), "session": row_session_id(me)}
             if row_backend(me) == "claude":
                 try:
                     me_record = oc_claude.status(row_session_id(me))["record"]
@@ -742,7 +780,10 @@ async def run(args: argparse.Namespace) -> int:
         try:
             backend = oc_backend.backend_for(args.model) if "/" in args.model else "opencode"
         except oc_backend.SeatError as e:
-            raise SystemExit(oc_backend.report(e, sys.stdout)) from None
+            code = oc_backend.report(e, sys.stdout)
+            rec["outcome"] = "unknown" if (e.lost or code == oc_backend.EXIT_UNKNOWN) else "failed"
+            rec["error"] = oc_receipt.make_error(e)
+            raise SystemExit(code) from None
         choice = composed = host = None
         records: dict | None = None
         earlier, earlier_problems = None, []   # this reservation's Conductor, started by an earlier attempt (adopted)
@@ -770,7 +811,10 @@ async def run(args: argparse.Namespace) -> int:
                         raise
                     print(f"⚠️  pending: a real launch would refuse now: {e}")
             except oc_backend.SeatError as e:
-                raise SystemExit(oc_backend.report(e, sys.stdout)) from None
+                code = oc_backend.report(e, sys.stdout)
+                rec["outcome"] = "unknown" if (e.lost or code == oc_backend.EXIT_UNKNOWN) else "failed"
+                rec["error"] = oc_receipt.make_error(e)
+                raise SystemExit(code) from None
             oc_backend.composition_warnings(composed)
             provider, model_id = "anthropic", choice["model"]
             args.variant = choice["effort"]
@@ -828,6 +872,7 @@ async def run(args: argparse.Namespace) -> int:
             n = rn
         else:
             n = (max(numbers) + 1) if numbers else 1
+        rec["row"] = int(n)
         title_prefix = f"[ap:{core}]-{n:03d}"
         short = args.name or program_short_name(root_name, program)
         title = f"{title_prefix} · {short}"
@@ -972,6 +1017,7 @@ async def run(args: argparse.Namespace) -> int:
         if args.dry_run:
             print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
             print(RULE)
+            rec["outcome"] = "dry_run"
             return 0
 
         # ---- 2. reserve the row (or adopt the existing reservation)
@@ -1006,6 +1052,7 @@ async def run(args: argparse.Namespace) -> int:
             # ---- 3–4 already done by an earlier attempt (earlier_conductor checked the labels, model, level and the
             # accepted ignition); only the binding is owed.
             sid = adopting["execution_id"]
+            rec.update(session=sid, allocation="adopted", ignited=True)
             mid = f"message {adopting.get('last_input_uuid') or '(sent by the earlier attempt)'}"
             delivery, landed = "accepted by an earlier attempt", True
             try:
@@ -1024,6 +1071,7 @@ async def run(args: argparse.Namespace) -> int:
 
             def verify_launch(execution_id: str, record: dict) -> None:
                 launched["record"] = record
+                rec.update(session=execution_id, allocation="created", ignited=False)
                 lab = record.get("labels") or {}
                 print(f"CREATED {execution_id}  title label: {lab.get('title')!r} · Claude Code on Max", flush=True)
                 wrong = [what for what, ok in (
@@ -1047,15 +1095,22 @@ async def run(args: argparse.Namespace) -> int:
                                           execution_id=eid, host=host, on_id=verify_launch, stamp=ignition_stamp())
             except oc_backend.SeatError as e:
                 code = oc_backend.report(e, sys.stdout)
+                rec["error"] = oc_receipt.make_error(e)
+                rec["bound"] = False
                 if "record" not in launched:
+                    rec.update(outcome="unknown" if e.lost else "failed", session=None, allocation=None,
+                               ignited=None if e.lost else False)
                     print(f"   row -{n:03d} stays reserved with no session bound ("
                           + (f"the launch outcome is UNKNOWN: inspect {eid} first" if e.lost else "nothing started")
                           + ") — reconcile by hand (do not re-run blindly)")
                     return code or 1
+                rec.update(outcome="unknown" if e.lost else "failed", session=eid, allocation="created",
+                           ignited=None if e.lost else False)
                 print(f"   {eid} exists; row -{n:03d} stays reserved with no session bound — inspect it before anything "
                       "else (do not re-run blindly)")
                 return 2
             sid = eid
+            rec.update(session=sid, allocation="created", ignited=True)
             mid = f"message {started['message_uuid']}"
             delivery = "acknowledged" if started["acknowledged"] else "accepted"
             take_digest("delivered" if started["acknowledged"] else "pending", started["message_uuid"])
@@ -1072,10 +1127,14 @@ async def run(args: argparse.Namespace) -> int:
                                                                                    target=args.target,
                                                                                    launcher=conductor_launcher(args)))
             if code != 200 or not isinstance(created, dict) or not created.get("id"):
-                print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
+                msg = f"POST /api/session → {code}: {str(created)[:300]}"
+                print(f"❌ {msg}")
                 print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
+                rec.update(outcome="failed", allocation=None, ignited=False, bound=False,
+                           error=oc_receipt.make_error("operation_failed", msg))
                 return 1
             sid = created["id"]
+            rec.update(session=sid, allocation="created", ignited=False)
             print(f"CREATED {sid}  title: {created.get('title')!r}")
 
             def readback() -> tuple[bool, bool, dict]:
@@ -1094,8 +1153,11 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"PATCH → {code}")
                 title_ok, model_ok, got = readback()
             if not (title_ok and model_ok):
-                print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, model {got.get('model')!r}) — not "
+                msg = (f"NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, "
+                       f"model {got.get('model')!r})")
+                print(f"❌ {msg} — not "
                       f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
+                rec.update(outcome="failed", bound=False, error=oc_receipt.make_error("operation_failed", msg))
                 return 2
             print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
@@ -1104,10 +1166,14 @@ async def run(args: argparse.Namespace) -> int:
             mid = item.get("id") if isinstance(item, dict) else None
             print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
             if code != 200 or not mid:
+                msg = f"ignition not accepted (HTTP {code})"
                 print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
+                rec.update(outcome="failed", ignited=False, bound=False,
+                           error=oc_receipt.make_error("operation_failed", msg))
                 return 1
             delivery, detail = confirm_prompt(sid, mid)
             landed = delivery != "missing"
+            rec["ignited"] = True if landed else None
             take_digest(delivery, mid)            # delivered or pending: taken; missing: still queued
             _ok, st_now = oc_status()
             st = st_now.get(sid, "idle")
@@ -1127,6 +1193,8 @@ async def run(args: argparse.Namespace) -> int:
         bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
         if not bound:
             state = row_bind_state(note_final, n, sid)[0] if note_final else "unknown"
+            rec.update(outcome="failed", bound=None if state == "unknown" else False,
+                       error=oc_receipt.make_error("operation_failed", f"bind failed: {why}"))
             print(f"❌ bind FAILED: row -{n:03d}.{bind_field} is not {sid}: {why}")
             if state == "other":
                 print("   inspect the root note: nothing more is written")
@@ -1144,6 +1212,7 @@ async def run(args: argparse.Namespace) -> int:
                       f"     {compose('').split(chr(10), 1)[-1].strip()}\n"
                       "   (a re-run refuses as OUT OF SYNC: this session already carries the row's title)")
             return 1
+        rec["bound"] = True
         print(f"✅ bound: row -{n:03d}.{bind_field} = {sid}")
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
@@ -1162,6 +1231,10 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"✅ predecessor row -{me_n:03d} stopped · handed off to -{n:03d} · archived at {moved['archive']}")
             except Exception as error:
                 handoff_incomplete = True
+                rec["error"] = oc_receipt.make_error(
+                    "operation_failed",
+                    f"predecessor row -{me_n:03d} archival is incomplete: {transport_problem(error)}",
+                )
                 print(f"⚠️ successor {sid} is bound, but predecessor row -{me_n:03d} archival is incomplete: "
                       f"{transport_problem(error)}; finish with oc.sh registry close {shlex.quote(program)} "
                       f"--number {me_n}; do not launch another successor")
@@ -1179,6 +1252,7 @@ async def run(args: argparse.Namespace) -> int:
     watched = inbox_watch(sid, program, args)   # while the inbox agent covers, its bell rings for this program
     print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else watched or seat_wake_line(sid, NO_NOTICE))
     print(RULE)
+    rec["outcome"] = "failed" if handoff_incomplete else "ok"
     return 2 if handoff_incomplete else 0
 
 
@@ -1204,7 +1278,7 @@ def inbox_watch(sid: str, program: str, args) -> str | None:
     return oc_inbox_agent.watch_line(result) if result.get("registered") else None
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="seat a Conductor session: reserve registry row → create → verify → ignite → bind")
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
     mode = ap.add_mutually_exclusive_group(required=False)
@@ -1240,9 +1314,11 @@ def main() -> None:
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
     ap.add_argument("--dry-run", action="store_true", help="print row, edit, title, ignition and model; write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    ap.add_argument("--json", action="store_true",
+                    help="emit one compact Contract C JSON receipt as the last line of stdout")
     from oc_allocator_queue import queue_flags
     queue_flags(ap, keep=True)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     sys.exit(asyncio.run(run(args)))
 
 

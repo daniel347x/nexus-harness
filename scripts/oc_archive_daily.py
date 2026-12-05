@@ -54,6 +54,7 @@ import oc_freeze_sweep
 from oc_archive_inventory import InventoryIncomplete
 from oc_common import quick_policy
 from oc_archive_sealed import archive_batch
+import oc_receipt
 from oc_seal import SealClient as Workflowy
 import oc_seal_status
 
@@ -444,7 +445,7 @@ def export_line(row):
 #   id=oc-archive-daily@daily,
 #   slice_labels=opc-basic,opc-archive,opc-history,
 #   kind=ast,
-#   comment=Run the batch through the existing seal HTTP client so large seal child reads stay complete; share it across the unchanged sweep, cut, quiescence and archive paths.,
+#   comment=Run the batch through the existing seal HTTP client so large seal child reads stay complete; share it across the unchanged sweep, cut, quiescence and archive paths, and under --json emit one trailing Contract C receipt carrying report.path.,
 # ]
 async def daily(args):
     """Use the seal's stdlib transport for the whole batch, without the SDK's 16 MiB SSE event cap."""
@@ -473,6 +474,9 @@ async def daily(args):
     held = alerts.held_summary(report)
     print(f"📦 {mode}{len(report['programs'])} programs planned · {mib(cut_bytes)} cut · {archived} pieces archived · "
           f"{report['sealed_summary']}{held + ' · ' if held else ''}report {path}", flush=True)
+    if getattr(args, "json", False):
+        outcome = "ok" if (args.apply or getattr(args, "sweep_apply", False)) else "dry_run"
+        oc_receipt.emit_receipt(outcome, report={"path": str(path.resolve())})
     return 0
 
 
@@ -480,7 +484,7 @@ async def daily(args):
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the post-cut freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run.,
+#   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the post-cut freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run, and --json emits one trailing Contract C receipt carrying report.path or failure/lock status.,
 # ]
 def main(argv=None):
     """Run the archive preview or apply it under the existing cut lock."""
@@ -496,6 +500,8 @@ def main(argv=None):
     mode.add_argument("--sealed-only", action="store_true", help="only quick seals and sealed program archives")
     parser.add_argument("--limit", type=int, metavar="N", help="at most N quick seals and N sealed head exports")
     parser.add_argument("--min-mib", type=float, default=1.0, help="smallest cut worth a piece, in MiB (default 1)")
+    parser.add_argument("--json", action="store_true",
+                        help="emit one compact Contract C JSON receipt as the last line of stdout")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
@@ -507,11 +513,16 @@ def main(argv=None):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print("archive_daily: another archive run holds the lock; nothing done", file=sys.stderr)
+                msg = "another archive run holds the lock; nothing done"
+                print(f"archive_daily: {msg}", file=sys.stderr, flush=True)
+                if args.json:
+                    oc_receipt.emit_receipt("not_run", error=oc_receipt.make_error("operation_failed", msg))
                 return 2
             return asyncio.run(daily(args))
     except (ValueError, RuntimeError, KeyError, OSError) as error:
-        print(f"archive_daily: {error}", file=sys.stderr)
+        print(f"archive_daily: {error}", file=sys.stderr, flush=True)
+        if args.json:
+            oc_receipt.emit_receipt("failed", error=oc_receipt.make_error(error))
         return 1
 
 

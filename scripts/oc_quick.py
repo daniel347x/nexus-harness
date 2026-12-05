@@ -407,16 +407,23 @@ def launch_output(out: str) -> tuple[str, str | None]:
     return shown, watched
 
 
-def printed_sid(out: str) -> str | None:
-    """The Conductor's id from oc_launch's output (`sid: ses_…`, `sid: cc-…`, or `sid: agy-…`)."""
-    m = re.search(r"^\s*sid:\s*(ses_\S+|(?:cc|agy)-[0-9a-f-]{36})", out, flags=re.M)
-    return m.group(1) if m else None
+def launch_result(stdout: str) -> tuple[str | None, str | None, str, dict | None]:
+    """Decode oc_launch --json stdout via the shared receipt reader -> (confirmed_sid, created_sid, display_stdout, receipt).
 
-
-def created_sid(out: str) -> str | None:
-    """The Conductor oc_launch created, bound or not (`CREATED cc-…` / `CREATED agy-…` / `CREATED ses_…`)."""
-    m = re.search(r"^CREATED\s+(ses_\S+|(?:cc|agy)-[0-9a-f-]{36})", out, flags=re.M)
-    return m.group(1) if m else None
+    Confirmation requires session, bound=True and ignited=True on the owner's receipt; an unconfirmed created/adopted
+    Conductor is reported separately from session + allocation. The child receipt line is stripped from display_stdout."""
+    import oc_receipt
+    display, receipt = oc_receipt.split_receipt(stdout or "")
+    if not isinstance(receipt, dict):
+        return None, None, display, None
+    session = receipt.get("session")
+    if not isinstance(session, str) or not session:
+        return None, None, display, receipt
+    if receipt.get("bound") is True and receipt.get("ignited") is True:
+        return session, None, display, receipt
+    if receipt.get("allocation") in ("created", "adopted"):
+        return None, session, display, receipt
+    return None, None, display, receipt
 
 
 def relaunch_command(root: str, model: str, variant: str, authority: str, title: str,
@@ -561,9 +568,9 @@ async def write_root(root: str, note: str, *, full: bool = False):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, and preserve root/card/job order and the final wake line.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
 # ]
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Launch one quick or job-seeded full program, including a registered native quick worker.
     Keep its Purpose card and birth star, never a Board row.
 
@@ -619,9 +626,44 @@ def main() -> int:
                                       "(default scripts/.oc_config.json)")
     ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
     ap.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
+    ap.add_argument("--json", action="store_true",
+                    help="emit one compact Contract C JSON receipt as the last line of stdout")
     from oc_allocator_queue import queue_flags
     queue_flags(ap)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    want_json = bool(a.json)
+    rec: dict = {"agent": "conductor"}
+    try:
+        rc = _run_quick(ap, a, rec)
+    except SystemExit as exc:
+        if not want_json:
+            raise
+        import oc_receipt
+        code = exc.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr, flush=True)
+            rc, msg = 1, code
+        elif isinstance(code, int):
+            rc, msg = code, "" if code == 0 else f"exit {code}"
+        else:
+            rc, msg = (0, "") if code is None else (1, str(code))
+        outcome = rec.pop("outcome", None) or ("ok" if rc == 0 else "failed")
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", msg)
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+        return rc
+    if want_json:
+        import oc_receipt
+        outcome = rec.pop("outcome", None) or ("ok" if rc == 0 else "failed")
+        err = rec.pop("error", None)
+        if rc != 0 and err is None:
+            err = oc_receipt.make_error("operation_failed", f"exit {rc}")
+        oc_receipt.emit_receipt(outcome, error=err, **rec)
+    return rc
+
+
+def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
     # ---- local checks
     if a.full:
@@ -760,6 +802,7 @@ def main() -> int:
             print("Board row: the Manager adds it (a full program)")
         print("DRY RUN — nothing written, no session created.")
         print(RULE)
+        rec["outcome"] = "dry_run"
         return 0
 
     if oc_backend.backend_for(a.model) == "antigravity":
@@ -767,6 +810,7 @@ def main() -> int:
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
+    rec["root"] = root
     if any(getattr(a, f"queue_{field}") is not None for field in ("class", "care", "note", "hold")):
         from oc_allocator_queue import event
         asyncio.run(event(root, a, words=a.title))
@@ -802,13 +846,16 @@ def main() -> int:
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
     asyncio.run(write_root(root, note, **({"full": True} if a.full else {})))
     if worker_limit:
+        import oc_receipt
+        rec.update(outcome="failed", bound=False, ignited=False,
+                   error=oc_receipt.make_error("operation_failed", record or "Kimi Code worker refused"))
         print(f"QUICK PROGRAM SEEDED · {root} · {job}: Kimi worker refused; no Conductor started.")
         return oc_kimi_seats.LIMIT_EXIT
 
     # ---- 5. the Conductor
     cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded"] + (
            [] if a.full else ["--quick"]) + ["--model", a.model, "--variant", a.variant, "--authority", a.authority,
-           "--name", a.title if a.full else f"⚡ {a.title}"]
+           "--name", a.title if a.full else f"⚡ {a.title}", "--json"]
     if a.brief_handle:
         cmd += ["--brief", a.brief_handle]
     if a.allow_gpt62:
@@ -816,11 +863,10 @@ def main() -> int:
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded{' --quick' if not a.full else ''} "
           f"--model {a.model} --variant {a.variant}" + (f" --brief {a.brief_handle}" if a.brief_handle else ""), flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    out = (proc.stdout or "") + (proc.stderr or "")
+    conductor, created, launch_stdout, child_receipt = launch_result(proc.stdout or "")
+    out = launch_stdout + (proc.stderr or "")
     shown, watched = launch_output(out)
     print(shown)
-    conductor = printed_sid(out)
-    created = None if conductor else created_sid(out)
 
     print(RULE)
     print(f"{'FULL' if a.full else 'QUICK'} PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
@@ -843,8 +889,26 @@ def main() -> int:
     if conductor or created:
         print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
-    return 0 if (proc.returncode == 0 and conductor) else (
-        oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1)
+    if isinstance(child_receipt, dict):
+        rec.update(
+            session=child_receipt.get("session"),
+            agent=child_receipt.get("agent") or "conductor",
+            root=child_receipt.get("root") or root,
+            row=child_receipt.get("row"),
+            allocation=child_receipt.get("allocation"),
+            ignited=child_receipt.get("ignited"),
+            bound=child_receipt.get("bound"),
+            predecessor=child_receipt.get("predecessor"),
+        )
+    if proc.returncode == 0 and conductor:
+        rec["outcome"] = "ok"
+        return 0
+    import oc_receipt
+    child_outcome = child_receipt.get("outcome") if isinstance(child_receipt, dict) else None
+    rec["outcome"] = child_outcome if child_outcome in ("failed", "unknown") else "failed"
+    rec["error"] = ((child_receipt.get("error") if isinstance(child_receipt, dict) else None)
+                    or oc_receipt.make_error("operation_failed", f"oc_launch exited {proc.returncode}"))
+    return oc_kimi_seats.LIMIT_EXIT if proc.returncode == oc_kimi_seats.LIMIT_EXIT else 1
 
 
 if __name__ == "__main__":

@@ -195,9 +195,12 @@ def test_neon_native_quick_alias_takes_over_short_frontier_families(agents):
 
 def test_native_launch_id_is_retained_for_the_optimizer_wait(monkeypatch):
     from types import SimpleNamespace
+    import oc_receipt
     sid = "agy-12345678-1234-4234-8234-123456789abc"
+    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True))
     monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
-        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n", stderr=""))
+        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n{rec}\n", stderr=""))
     got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
     assert got == sid and code == 0
     assert f"wait {sid}" in O.wait_line(got)
@@ -523,18 +526,28 @@ def test_full_program_socket_beneath_working_notes_with_an_older_hot_list(start_
 
 
 def test_start_seat_reads_the_session_from_the_launch_line(monkeypatch):
+    import oc_receipt
+    sid = "cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-opus55-xhigh", root="[ap:ROOTAA]",
+        allocation="created", ignited=True))
+
     class Done:
         returncode = 0
         stdout = ("🎛️ posture 22:00 UTC · worker claude cold\n"
-                  "🚀 QUICK WORKER cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee · quick-opus55-xhigh (…) · socket [ap:SOCKET]\n"
-                  "🛎️ wait cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
+                  f"🚀 QUICK WORKER {sid} · quick-opus55-xhigh (…) · socket [ap:SOCKET]\n"
+                  f"🛎️ wait {sid}\n{rec}\n")
         stderr = ""
     seen = {}
     monkeypatch.setattr(O.subprocess, "run", lambda cmd, **kw: seen.setdefault("cmd", cmd) and Done())
-    sid, _out, code = O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]")
-    assert sid == "cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" and code == 0
+    got, _out, code = O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]")
+    assert got == sid and code == 0
     assert seen["cmd"][2:] == ["quick", "--agent", "quick-opus55-xhigh", "--socket", "[ap:SOCKET]", "--program",
-                               "[ap:ROOTAA]", "--row", "ANALYST.wallclock", "--no-wait"]
+                               "[ap:ROOTAA]", "--row", "ANALYST.wallclock", "--no-wait", "--json"]
+    # Prose-only output without a Contract C receipt never falls back to prose parsing.
+    monkeypatch.setattr(O.subprocess, "run", lambda cmd, **kw: type("P", (), {
+        "returncode": 0, "stdout": f"🚀 QUICK WORKER {sid} · quick-opus55-xhigh\n", "stderr": ""})())
+    assert O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]")[0] is None
 
 
 def test_the_optimizers_own_passes_are_support_in_the_digest():
@@ -706,7 +719,8 @@ def test_fleet_starts_its_seat_by_room_through_oc_seat_quick(fleet_env, state):
         "running", "ses_fleetfleetfleet01", "[ap:FLEETS]", "quick-sol61-xhigh", "chatgpt")
     assert (Path(result["folder"]) / "brief.md").read_text().startswith("Once-over FO-")
     assert O.seat_command("quick-sol61-xhigh", "[ap:FLEETS]", None)[2:] == [
-        "quick", "--agent", "quick-sol61-xhigh", "--socket", "[ap:FLEETS]", "--row", "ANALYST.wallclock", "--no-wait"]
+        "quick", "--agent", "quick-sol61-xhigh", "--socket", "[ap:FLEETS]", "--row", "ANALYST.wallclock",
+        "--no-wait", "--json"]
 
 
 @pytest.mark.parametrize("bands, agent", [

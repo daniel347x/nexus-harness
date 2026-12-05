@@ -881,20 +881,21 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
 
 
 def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
-    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait, with --program for a
+    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait --json, with --program for a
     program's pass and without it for the once-over, which belongs to no program."""
     return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
-            *(["--program", program] if program else []), "--row", ROW, "--no-wait"]
+            *(["--program", program] if program else []), "--row", ROW, "--no-wait", "--json"]
 
 
 def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
-    """oc_seat.sh quick … --row ANALYST.wallclock --no-wait → (its session id, its output, its exit code)."""
+    """oc_seat.sh quick … --row ANALYST.wallclock --no-wait --json → (its session id, its output, its exit code)."""
+    from oc_receipt import split_receipt
     done = subprocess.run(seat_command(agent, socket, program), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
-    out = (done.stdout or "") + (done.stderr or "")
-    launch = next((line for line in out.splitlines() if line.lstrip().startswith("🚀")), "")
-    found = SID.search(launch) or SID.search(out)
-    return (found[1] if found else None), out, done.returncode
+    display, receipt = split_receipt(done.stdout or "")
+    out = display + (done.stderr or "")
+    session = receipt.get("session") if isinstance(receipt, dict) else None
+    return (session if isinstance(session, str) and session else None), out, done.returncode
 
 
 def wait_line(sid: str) -> str:

@@ -64,21 +64,32 @@ SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/sr
 # packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
 REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
-CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""; LOCAL_BIN=""; WANT_BIN=0
+CHECK_ONLY=0; ROLLBACK=0; FORCE=0; JSON_RECEIPT=0; TARGET=""; LOCAL_BIN=""; WANT_BIN=0
 for a in "$@"; do
   if [ "$WANT_BIN" = 1 ]; then LOCAL_BIN="$a"; WANT_BIN=0; continue; fi
   case "$a" in
     --check) CHECK_ONLY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --force) FORCE=1 ;;
+    --json) JSON_RECEIPT=1 ;;
     --binary) WANT_BIN=1 ;;
     --binary=*) LOCAL_BIN="${a#--binary=}" ;;
     -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     v*|[0-9]*) TARGET="${a#v}" ;;
-    *) echo "unknown argument: $a"; exit 2 ;;
+    *) echo "unknown argument: $a" >&2; [ "$JSON_RECEIPT" = 1 ] && python3 "$REPO/scripts/oc_receipt.py" emit --outcome failed --error-message "unknown argument: $a"; exit 2 ;;
   esac
 done
-[ "$WANT_BIN" = 1 ] && { echo "--binary needs a path"; exit 2; }
+
+emit_receipt() {
+  [ "$JSON_RECEIPT" = 1 ] || return 0
+  local outcome="$1" fails="${2:-}" errmsg="${3:-}"
+  local args=(--outcome "$outcome")
+  [ -n "$fails" ] && args+=(--checks-failed "$fails")
+  [ -n "$errmsg" ] && args+=(--error-message "$errmsg")
+  python3 "$REPO/scripts/oc_receipt.py" emit "${args[@]}"
+}
+
+[ "$WANT_BIN" = 1 ] && { echo "--binary needs a path" >&2; emit_receipt failed "" "--binary needs a path"; exit 2; }
 
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ✅ %s\n' "$*"; }
@@ -87,11 +98,11 @@ note() { printf '  ⚠️  %s\n' "$*"; }
 FAILS=0
 
 current="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -1)"   # prints "opencode vX.Y.Z"
-[ -n "$current" ] || { say "cannot run $BIN --version"; exit 1; }
+[ -n "$current" ] || { say "cannot run $BIN --version"; emit_receipt failed "" "cannot run $BIN --version"; exit 1; }
 major="${current%%.*}"
 
 busy_check() {
-  python3 "$REPO/scripts/opencode_server.py" --check-managers || exit 3
+  python3 "$REPO/scripts/opencode_server.py" --check-managers || { emit_receipt failed "" "running OpenCode Manager blocked upgrade"; exit 3; }
 }
 
 # Put version $1 at $BIN: OpenCode's own installer, or (--binary) the given file once it reports that version,
@@ -124,16 +135,22 @@ restart_and_smoke() {
 
 # ───────────────────────────── rollback ─────────────────────────────
 if [ "$ROLLBACK" = 1 ]; then
-  [ -s "$HISTORY" ] || { say "no upgrade history at $HISTORY — nothing to roll back to"; exit 1; }
+  [ -s "$HISTORY" ] || { say "no upgrade history at $HISTORY — nothing to roll back to"; emit_receipt failed "" "no upgrade history at $HISTORY"; exit 1; }
   prev="$(awk -F'\t' -v m="$major" '$4=="upgrade" && $3 ~ "^"m"\\." && $2 ~ "^"m"\\." {p=$2} END{print p}' "$HISTORY")"
-  [ -n "$prev" ] || { say "no earlier $major.x version in $HISTORY — a rollback never crosses a major version"; exit 1; }
+  [ -n "$prev" ] || { say "no earlier $major.x version in $HISTORY — a rollback never crosses a major version"; emit_receipt failed "" "no earlier $major.x version in $HISTORY"; exit 1; }
   say "Rolling back: $current → $prev"
   busy_check
   mkdir -p "$STATE"
-  install_binary "$prev" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $prev failed"; exit 1; }
+  install_binary "$prev" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $prev failed"; emit_receipt failed "" "installing $prev failed"; exit 1; }
   printf '%s\t%s\t%s\trollback\n' "$(date -Is)" "$current" "$prev" >> "$HISTORY"
   restart_and_smoke "$prev"
-  [ "$FAILS" = 0 ] && say "✅ rolled back to $prev" || say "⚠️ rolled back, but $FAILS smoke check(s) failed"
+  if [ "$FAILS" = 0 ]; then
+    say "✅ rolled back to $prev"
+    emit_receipt ok 0 ""
+  else
+    say "⚠️ rolled back, but $FAILS smoke check(s) failed"
+    emit_receipt failed "$FAILS" "$FAILS smoke check(s) failed"
+  fi
   exit $(( FAILS > 0 ))
 fi
 
@@ -141,11 +158,13 @@ fi
 if [ -z "$TARGET" ]; then   # this major's versions are git tags (vX.Y.Z); the GitHub releases list may hold another line
   TARGET="$(git ls-remote --tags "$UPSTREAM" "v$major.*" 2>/dev/null | awk '{print $2}' | sed 's#refs/tags/v##; s#\^{}##' \
     | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -uV | tail -1)"
-  [ -n "$TARGET" ] || { say "could not read the newest $major.x tag from $UPSTREAM; pass a VERSION"; exit 1; }
+  [ -n "$TARGET" ] || { say "could not read the newest $major.x tag from $UPSTREAM; pass a VERSION"; emit_receipt failed "" "could not read the newest $major.x tag from $UPSTREAM"; exit 1; }
 fi
 say "OpenCode: running $current · target $TARGET"
 if [ "$TARGET" = "$current" ] && [ "$CHECK_ONLY" = 0 ]; then
-  say "Already on $current. (Use --check to re-run the contract check.)"; exit 0
+  say "Already on $current. (Use --check to re-run the contract check.)"
+  emit_receipt ok "" ""
+  exit 0
 fi
 
 # ───────────────────────────── source clone ─────────────────────────────
@@ -186,7 +205,7 @@ ensure_clone() {
   echo "$dir"
 }
 say ""; say "── source clone ──"
-NEW="$(ensure_clone "$TARGET")" || exit 1
+NEW="$(ensure_clone "$TARGET")" || { emit_receipt failed "" "source clone failed for v$TARGET"; exit 1; }
 say "  target source: $NEW"
 OLD="$SRC_ROOT/opencode-v$current"; [ -d "$OLD/packages/core/src" ] || OLD=""
 
@@ -306,19 +325,20 @@ if [ "$FAILS" -gt 0 ]; then
   say "❌ $FAILS contract check(s) failed for v$TARGET."
   if [ "$CHECK_ONLY" = 1 ] || [ "$FORCE" = 0 ]; then
     say "   Not upgrading. Read the failing file(s) in $P, adjust our plugin/config, or re-run with --force."
+    emit_receipt failed "$FAILS" "$FAILS contract check(s) failed for v$TARGET"
     exit 4
   fi
   say "   --force given: continuing anyway."
 else
   say "✅ contract holds for v$TARGET."
 fi
-[ "$CHECK_ONLY" = 1 ] && { say "(--check: nothing changed.)"; exit 0; }
+[ "$CHECK_ONLY" = 1 ] && { say "(--check: nothing changed.)"; emit_receipt ok 0 ""; exit 0; }
 
 # ───────────────────────────── upgrade ─────────────────────────────
 busy_check
 mkdir -p "$STATE"
 say ""; say "── upgrade $current → $TARGET ──"
-install_binary "$TARGET" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $TARGET failed; nothing restarted (log: $STATE/upgrade.log)"; exit 1; }
+install_binary "$TARGET" || { tail -20 "$STATE/upgrade.log"; say "❌ installing $TARGET failed; nothing restarted (log: $STATE/upgrade.log)"; emit_receipt failed "" "installing $TARGET failed"; exit 1; }
 say "  upgraded (installer log: $STATE/upgrade.log)"
 printf '%s\t%s\t%s\tupgrade\n' "$(date -Is)" "$current" "$TARGET" >> "$HISTORY"
 FAILS=0
@@ -331,4 +351,9 @@ else
 fi
 say "   Roll back: bash $REPO/scripts/oc_upgrade.sh --rollback   (→ $current)"
 say "   Manager: update [ap:JCTC02] (the source clone, now $NEW) if this version is kept."
+if [ "$FAILS" = 0 ]; then
+  emit_receipt ok 0 ""
+else
+  emit_receipt failed "$FAILS" "$FAILS smoke check(s) failed"
+fi
 exit $(( FAILS > 0 ))

@@ -86,7 +86,7 @@ def run(manifest_path, *, invoke=None):
         if any(item['name'] == 'quick' for item in state['commands']):
             raise RuntimeError('a smoke launch may already have happened; recover its exact id from retained command logs')
         args = ['quick', '--agent', manifest['agent'], '--socket', manifest['socket'],
-                '--program', manifest['program'], '--no-wait']
+                '--program', manifest['program'], '--no-wait', '--json']
         maps = manifest.get('maps', [])
         if maps:
             for handle in maps:
@@ -94,10 +94,12 @@ def run(manifest_path, *, invoke=None):
         else:
             args.append('--no-map')
         result = command(args, 'quick')
-        identities = set(EXECUTION.findall(result.stdout.decode('utf-8', 'replace')))
-        if result.returncode != 0 or len(identities) != 1:
+        from oc_receipt import read_receipt
+        receipt = read_receipt(result.stdout.decode('utf-8', 'replace'))
+        session = receipt.get('session') if isinstance(receipt, dict) else None
+        if result.returncode != 0 or not isinstance(session, str) or not EXECUTION.fullmatch(session):
             raise RuntimeError('ordinary quick did not return one unambiguous Antigravity host id; inspect retained logs')
-        state['execution_id'] = identities.pop()
+        state['execution_id'] = session
         write_json(state_path, state)
     execution = state['execution_id']
     command(['info', execution], 'info')

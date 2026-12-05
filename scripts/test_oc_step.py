@@ -316,8 +316,11 @@ def test_native_runtime_uses_existing_launcher_and_recovers_stamped_send(tmp_pat
             return 0
 
     async def create(*words, **kwargs):
+        import oc_receipt
         called.append(words)
-        kwargs["stdout"].write("🚀 WORKER ses_created · existing owner\n".encode())
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session="ses_created", socket="[ap:PAGE]", allocation="created", ignited=True))
+        kwargs["stdout"].write(f"🚀 WORKER ses_created · existing owner\n{rec}\n".encode())
         return Child()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
@@ -325,7 +328,7 @@ def test_native_runtime_uses_existing_launcher_and_recovers_stamped_send(tmp_pat
     result = asyncio.run(owner.start(compiled, journal=journal, job={"key": "main"}))
     assert result["target"] == "ses_created" and result["status"] == "running"
     assert called[0][:4] == ("bash", owner.launcher, "seat", "dispatch")
-    assert "--no-wait" in called[0] and journal.process_log.read_text()
+    assert "--no-wait" in called[0] and "--json" in called[0] and journal.process_log.read_text()
     monkeypatch.setattr(oc_client, "oc_messages", lambda target: [
         {"id": "msg_exact", "type": "user", "metadata": {"stamp": {"socket": "[ap:PAGE]"}}}])
     monkeypatch.setattr(oc_client, "oc_inbox", lambda target: [])

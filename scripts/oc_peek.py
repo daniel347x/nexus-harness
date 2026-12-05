@@ -51,6 +51,7 @@ from oc_claude_view import (
 )
 from oc_claude_view import archived_sessions, conversation, CopyUnavailable
 from oc_client import msg_tools, tool_output_text
+import oc_receipt
 from workflowy_read import split_node_read
 from oc_common import (
     AP_RE,
@@ -545,12 +546,25 @@ def parse_since(spec: str) -> float:
 # ----------------------------------------------------------------------------- main
 
 
+def window_tools(msgs: list[dict], indices: list[int]) -> list[dict]:
+    """Selected peek window's tool rows carrying raw tool-part state before display formatting."""
+    rows: list[dict] = []
+    for idx in indices:
+        if idx < 0 or idx >= len(msgs):
+            continue
+        for p in items(msgs[idx]):
+            if p.get("type") == "tool":
+                st = (p.get("state") or {}).get("status", "?")
+                rows.append({"name": str(p.get("name") or "?"), "state": str(st)})
+    return rows
+
+
 # @beacon[
 #   id=auto-beacon@run-8u1a,
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session, a cc- prefix for its candidates and a program for its sessions with their helpers. Unavailable OpenCode and unreadable selections do not hide readable copies.,
+#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session, a cc- prefix for its candidates and a program for its sessions with their helpers. Unavailable OpenCode and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -560,6 +574,8 @@ async def run(args: argparse.Namespace) -> int:
         args.index = True
     tools = args.tools or ("io" if args.at is not None else "names")
     crop_n = None if args.full else args.crop
+    is_window_mode = args.at is not None or args.turns is not None or args.since is not None
+    observed_tools: list[dict] | None = None
 
     if args.sid and args.sid.startswith(('claude:', 'opencode:')):
         args.sid = args.sid.split(':', 1)[1]
@@ -617,35 +633,59 @@ async def run(args: argparse.Namespace) -> int:
         print(RULE)
         if not msgs:
             print("(no messages)")
+            if is_window_mode and observed_tools is None:
+                observed_tools = []
             continue
         if args.index:
             render_index(msgs)
         elif args.grep is not None:
             render_grep(msgs, args.grep, args.regex)
         elif args.at is not None:
+            if observed_tools is None:
+                observed_tools = []
             lo, hi = max(0, args.at - args.before), min(len(msgs) - 1, args.at + args.after)
             if args.at >= len(msgs):
                 print(f"#{args.at} is beyond the last message (#{len(msgs) - 1})")
                 continue
             print(f"window #{lo}..#{hi} around #{args.at}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
-            render_window(msgs, list(range(lo, hi + 1)), tools, crop_n)
+            idxs = list(range(lo, hi + 1))
+            observed_tools.extend(window_tools(msgs, idxs))
+            render_window(msgs, idxs, tools, crop_n)
         elif args.turns is not None:
+            if observed_tools is None:
+                observed_tools = []
             n = max(1, args.turns)
             idxs = list(range(max(0, len(msgs) - n), len(msgs)))
             print(f"last {len(idxs)} message(s) #{idxs[0]}..#{idxs[-1]}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
+            observed_tools.extend(window_tools(msgs, idxs))
             render_window(msgs, idxs, tools, crop_n)
         elif args.since is not None:
+            if observed_tools is None:
+                observed_tools = []
             cutoff = (time.time() - parse_since(args.since)) * 1000
             idxs = [i for i, m in enumerate(msgs) if msg_created(m) >= cutoff]
             if not idxs:
                 print(f"no messages in the last {args.since}")
                 continue
             print(f"{len(idxs)} message(s) in the last {args.since}: #{idxs[0]}..#{idxs[-1]}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
+            observed_tools.extend(window_tools(msgs, idxs))
             render_window(msgs, idxs, tools, crop_n)
+    if getattr(args, "json", False):
+        subject_sid = targets[0]["id"] if len(targets) == 1 else None
+        subject_agent = targets[0].get("agent") if len(targets) == 1 else None
+        subject_root = args.program if args.program else None
+        oc_receipt.emit_receipt(
+            "failed" if failed else "ok",
+            session=subject_sid,
+            agent=subject_agent,
+            root=subject_root,
+            tools=observed_tools,
+            error=oc_receipt.make_error("operation_failed", "one or more session copies were unreadable") if failed else None,
+        )
     return 1 if failed else 0
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_… or Claude Code cc-…)")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its live Conductor by default")
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
@@ -665,17 +705,41 @@ def main() -> None:
     ap.add_argument("--wait-steer", metavar="STEER_AP", help="foreground wait for the reply to this recorded Conductor steer "
                     "and its live DECISION or quick_state.record (give its program and --deadline); never sends")
     ap.add_argument("--deadline", type=utc_deadline, help="with --wait-steer: the original absolute UTC deadline")
-    args = ap.parse_args()
+    ap.add_argument("--json", action="store_true",
+                    help="emit one compact Contract C JSON receipt as the last line of stdout")
+    args = ap.parse_args(argv)
     if args.wait_steer is not None or args.deadline is not None:
         if not args.program or not args.wait_steer or args.deadline is None:
             ap.error("--wait-steer needs the program root, the recorded Steer AP and --deadline")
         if args.worker or args.sid or args.index or any(v is not None for v in
                                                        (args.grep, args.at, args.turns, args.since)):
             ap.error("--wait-steer follows the recorded Conductor; omit other peek selectors and modes")
-        sys.exit(wait_steer(args.program, args.wait_steer, args.deadline))
+        rc = wait_steer(args.program, args.wait_steer, args.deadline)
+        if args.json:
+            outcome = "ok" if rc == 0 else ("unknown" if rc == EXIT_RUNNING else "failed")
+            oc_receipt.emit_receipt(outcome, root=args.program,
+                                    error=None if rc == 0 else oc_receipt.make_error("operation_failed", f"wait-steer exit {rc}"))
+        sys.exit(rc)
     if not args.program and not args.sid:
         ap.error("give a program handle or --sid")
-    sys.exit(asyncio.run(run(args)))
+    try:
+        rc = asyncio.run(run(args))
+    except SystemExit as exc:
+        if not args.json:
+            raise
+        code = exc.code
+        if isinstance(code, str):
+            print(code, file=sys.stderr, flush=True)
+            rc, msg = 1, code
+        elif isinstance(code, int):
+            rc, msg = code, "" if code == 0 else f"exit {code}"
+        else:
+            rc, msg = (0, "") if code is None else (1, str(code))
+        if rc != 0:
+            oc_receipt.emit_receipt("failed", root=args.program if args.program else None,
+                                    error=oc_receipt.make_error("operation_failed", msg))
+        sys.exit(rc)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

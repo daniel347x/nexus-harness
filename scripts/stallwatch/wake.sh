@@ -18,8 +18,8 @@ echo "$V" | grep -a -E "^RUNNING"
 echo "step-open lines: $(echo "$V" | grep -a -c -E 'provider phase open|step open') · observer: $(curl -s --max-time 10 http://127.0.0.1:4097/_proxy/status | python3 -I -c 'import json,sys; o=json.load(sys.stdin).get("observation",{}); print(o.get("worker_state"), o.get("coverage"), "pid", o.get("proxy_pid"))')"
 echo "load: $(tail -1 "$DIR/load_minute.log" 2>/dev/null || echo 'no load log')"
 RUN=$(echo "$V" | grep -a -E "^\s+ses_[0-9a-z]+ · running · " | grep -a -vE "anthropic/|deepseek|openrouter" | grep -a -oE "^\s+ses_[0-9a-z]+" | tr -d " ")
-mkdir -p /tmp/sw; rm -f /tmp/sw/*.txt
-for s in $RUN; do ( bash "$OC" peek --sid "$s" --turns 1 --crop 80 > "/tmp/sw/$s.txt" 2>&1 ) & done; wait
+mkdir -p /tmp/sw; rm -f /tmp/sw/*.txt /tmp/sw/*.err
+for s in $RUN; do ( bash "$OC" peek --sid "$s" --turns 1 --crop 80 --json > "/tmp/sw/$s.txt" 2>"/tmp/sw/$s.err" ) & done; wait
 NOW=$(date +%s)
 for s in $RUN; do
   F=/tmp/sw/$s.txt
@@ -27,10 +27,10 @@ for s in $RUN; do
   STATUS=$(grep -a -m1 -oE "status=[a-z]+" "$F")
   M=$(grep -a -E "^#[0-9]+ " "$F" | tail -1)
   T=$(echo "$M" | awk '{print $2}')
-  TOOLS=$(grep -a -oE "▸ tool [a-z_]+ \[[a-z]+\]" "$F" | sed 's/▸ tool //' | tr '\n' ' ')
+  IFS=$'\t' read -r TOOLS_OBS TOOLS_ACTIVE TOOLS < <(python3 "$HERE/../oc_receipt.py" peek-tools --file "$F" --tsv)
   AGE=""; if [ -n "$T" ]; then TS=$(date -d "today $T" +%s); [ "$TS" -gt "$NOW" ] && TS=$((TS-86400)); AGE=$((NOW-TS)); fi
   FLAG=""
-  if [ -n "$AGE" ] && [ "$AGE" -ge 600 ] && ! echo "$TOOLS" | grep -qE "\[(running|pending)\]"; then FLAG="  <<< STALL SIGNATURE"; fi
+  if [ -n "$AGE" ] && [ "$AGE" -ge 600 ] && [ "$TOOLS_OBS" = "1" ] && [ "$TOOLS_ACTIVE" = "0" ]; then FLAG="  <<< STALL SIGNATURE"; fi
   echo "$s ${STATUS} last msg ${T} (${AGE}s) tools: ${TOOLS:-none} · ${TITLE#▶ }${FLAG}"
 done
 date

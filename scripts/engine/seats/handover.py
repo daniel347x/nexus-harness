@@ -169,16 +169,18 @@ class RealStarter:
         import os
         from pathlib import Path
         import subprocess
+        from oc_receipt import read_receipt
         oc_sh = Path(__file__).resolve().parents[2] / "oc.sh"
         command = ["bash", str(oc_sh), "seat", "quick", "--agent", agent, "--socket", page, "--row", role.row,
-                   "--title", title, "--target", str(role.target), "--no-wait"]
+                   "--title", title, "--target", str(role.target), "--no-wait", "--json"]
         env = None if explicit else {**os.environ, "OC_SEAT_POSTURE": "off"}   # the ladder already read the posture
         done = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False, env=env)
-        found = re.search(r"QUICK WORKER (cc-[0-9a-f-]{36}|ses_[0-9A-Za-z]+)", done.stdout)
-        if done.returncode != 0 or not found:
+        receipt = read_receipt(done.stdout)
+        session = receipt.get("session") if isinstance(receipt, dict) else None
+        if done.returncode != 0 or not isinstance(session, str) or not session:
             tail = " ".join((done.stderr or done.stdout or "").split())[-300:]
             raise RuntimeError(f"the seat start failed (exit {done.returncode}): {tail}; nothing was registered")
-        return found.group(1)
+        return session
 
 
 def _run(coro):

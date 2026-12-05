@@ -768,18 +768,30 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared probe and installer. One mode at most (--check, --activate, --warm, --check-managers or none): --help prints the usage and an unknown or second mode exits 2, before the lock or anything else runs. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config. The guarded restart (no flag) refuses while any session is busy; warm refuses only running OpenCode Managers and leaves the proxy untouched. Both then replace the service through replace_service, which hands every running shell to the new server where the old one offers a PTY handoff and otherwise takes today's path, saying in one line which path ran; after the READY checks one line says whether the new server listed the handed shells. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
+#   comment=Shared probe and installer. One mode at most (--check, --activate, --warm, --check-managers or none), plus optional --json for a trailing Contract C command receipt (ok, dry_run, degraded, not_run or failed); --help prints the usage and an unknown or second mode exits 2, before the lock or anything else runs. A probe whose only failures are plugins not in this repo moves those files aside and probes again; our plugins and config diagnostics still refuse. Activate reloads only changed config. The guarded restart (no flag) refuses while any session is busy; warm refuses only running OpenCode Managers and leaves the proxy untouched. Both then replace the service through replace_service, which hands every running shell to the new server where the old one offers a PTY handoff and otherwise takes today's path, saying in one line which path ran; after the READY checks one line says whether the new server listed the handed shells. After a config reload and after every restart it runs the strand sweep once, so idle sessions whose background shells it ended are woken.,
 # ]
-def main() -> int:
+def _receipt_mod():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import oc_receipt
+    return oc_receipt
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     for flag in ('--check', '--activate', '--warm', '--check-managers'):
         mode.add_argument(flag, action='store_true', help='see above')
-    args = parser.parse_args()  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
-    check_only, activate, warm = args.check, args.activate, args.warm
+    parser.add_argument('--json', action='store_true',
+                        help='emit one compact Contract C JSON receipt as the last line of stdout')
+    args = parser.parse_args(argv)  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
+    check_only, activate, warm, want_json = args.check, args.activate, args.warm, args.json
     if args.check_managers:
         check_running_managers()
+        if want_json:
+            _receipt_mod().emit_receipt('ok')
         return 0
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -819,6 +831,8 @@ def main() -> int:
     print(f'Config check: the candidate config loads cleanly with all {len(repo_agents())} repo agents '
           '(throwaway server, own homes).', flush=True)
     if check_only:
+        if want_json:
+            _receipt_mod().emit_receipt('dry_run')
         return 0
 
     if activate:
@@ -838,6 +852,8 @@ def main() -> int:
         print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades, service '
               'environment changes, and the process-wide mcp-fetch-timeout fetch wrapper. Proxy code needs only a '
               'proxy restart.', flush=True)
+        if want_json:
+            _receipt_mod().emit_receipt('ok')
         return 0
 
     old_pid = service_pid(registered=True) if warm else service_pid()
@@ -877,6 +893,8 @@ def main() -> int:
             print(f'\nREADY WITHOUT WORKFLOWY MCP: OpenCode is up (pid {pid}) and its agents can be reached, but '
                   f'Workflowy MCP is {states.get("workflowy") or "absent"} because {gate[2]} was not reachable. Start '
                   'the daemon on Windows, then restart OpenCode again.', flush=True)
+            if want_json:
+                _receipt_mod().emit_receipt('degraded')
             return 0
         raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /api/mcp; do not infer '
                            'daemon readiness from HTTP 200.')
@@ -891,15 +909,30 @@ def main() -> int:
     print('MCP connected is separate from browser-tab registration; verify tabs with system.broker.status when needed.', flush=True)
     print('\nREADY. Attach from PowerShell (plain `opencode` attaches to the service):')
     print('wsl bash -lc "opencode"')
+    if want_json:
+        _receipt_mod().emit_receipt('ok')
     return 0
 
 
-if __name__ == '__main__':
+def cli_main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else list(argv)
+    want_json = '--json' in raw
     try:
-        sys.exit(main())
+        return main(argv)
     except BlockingIOError:
-        print('RESTART FAILED / NOT READY: another restart is running (lock held)', file=sys.stderr, flush=True)
-        sys.exit(1)
+        msg = 'another restart is running (lock held)'
+        print(f'RESTART FAILED / NOT READY: {msg}', file=sys.stderr, flush=True)
+        if want_json:
+            rec = _receipt_mod()
+            rec.emit_receipt('not_run', error=rec.make_error('operation_failed', msg))
+        return 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)
-        sys.exit(1)
+        if want_json:
+            rec = _receipt_mod()
+            rec.emit_receipt('failed', error=rec.make_error(e))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(cli_main())

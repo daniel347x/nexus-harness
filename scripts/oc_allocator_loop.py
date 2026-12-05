@@ -3196,9 +3196,10 @@ def started_root(action):
         return None
     if action.get("program"):
         return action["program"]
-    root = re.search(r"(?m)^\s*(?:✅ root AP-ID:|root)\s*(\[ap:[A-Z0-9]+\])",
-                     action.get("result", {}).get("stdout", ""))
-    return root[1] if root else None
+    from oc_receipt import read_receipt
+    receipt = read_receipt(action.get("result", {}).get("stdout", ""))
+    root = receipt.get("root") if isinstance(receipt, dict) else None
+    return root if isinstance(root, str) and root else None
 
 
 # @beacon[
@@ -4814,6 +4815,9 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             arguments = list(p["start"])
             after = allocation_fields(row)
             ident = semantic_action("start", p["key"], after, arguments)
+            run_arguments = (arguments + ["--json"]
+                             if arguments and arguments[0] in ("quick", "launch") and "--json" not in arguments
+                             else arguments)
             if saved.get("start_attempted") or ident == previous_ids.get(p["key"]):
                 row.update(state="waiting", lines=0, seats={}, role_seats={})
                 row["why"] += "; a previous start was attempted; it is never resent"
@@ -4822,7 +4826,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                 continue
             action = {"id": ident + ":dry", "kind": "start", "key": p["key"], "words": p["words"],
                       "program": p.get("program"),
-                      "at": now, "arguments": arguments + ([] if "--dry-run" in arguments else ["--dry-run"]),
+                      "at": now, "arguments": run_arguments + ([] if "--dry-run" in run_arguments else ["--dry-run"]),
                       "text": "", "after": after, "attempted": False, "dry_run": True}
             record_action(record, path, action, execute=True)
             result = action.get("result", {})
@@ -4832,7 +4836,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                                                 result.get("error") or "unknown result").strip())
                 row["state"] = "waiting"
                 continue
-            real = {**action, "id": ident, "arguments": arguments, "dry_run": False,
+            real = {**action, "id": ident, "arguments": run_arguments, "dry_run": False,
                     "attempted": can_act(state, p), "real_attempt": can_act(state, p)}
             real.pop("result", None)
             record_action(record, path, real, execute=real["attempted"])
