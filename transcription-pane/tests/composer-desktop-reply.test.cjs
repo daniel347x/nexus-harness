@@ -247,3 +247,27 @@ test('desktop Reply adopts an accepted reconnected state.claudeTarget for the sa
   assert.equal(drift.core.state().pills[drift.id].phase, 'failed');
   assert.match(drift.core.state().pills[drift.id].note, /desktop envelope mismatch/);
 });
+
+test('desktop wireReplyAdmission repaints renderTarget while a core Reply owns sendingNow and exposes coreSending', async () => {
+  const f = fixture('claude');
+  let finishSend, repaints = [];
+  f.ctx.claudeRequest = async (url, body) => {
+    await new Promise(r => { finishSend = r; });
+    return { schemaVersion: 1, backend: 'claude', executionId: f.target.executionId, generation: f.target.generation,
+      receipt: { execution_id: f.target.executionId, generation: f.target.generation, message_uuid: body.messageUuid,
+        original: body.original, submitted: body.submitted, durable: true, acknowledged: true, uncertain: false } };
+  };
+  const baseRender = f.ctx.renderTarget;
+  f.ctx.renderTarget = () => {
+    repaints.push(vm.runInContext('typeof coreSending === "function" ? coreSending() : null', f.ctx));
+    baseRender();
+  };
+  f.ctx.wireReplyAdmission();
+  f.core.send(f.id);
+  for (let i = 0; i < 10 && !finishSend; i++) await new Promise(r => setImmediate(r));
+  assert.ok(finishSend, 'Reply Send entered transport');
+  assert.equal(repaints.at(-1), true, 'renderTarget saw coreSending()===true when Reply entered sendingNow');
+  finishSend();
+  await f.core.settled();
+  assert.equal(repaints.at(-1), false, 'renderTarget saw coreSending()===false after Reply settled');
+});

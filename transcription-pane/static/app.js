@@ -1228,11 +1228,12 @@ function deliverCoreReply(context) {
   return transport.send(context);
 }
 let desktopSendCompletion = null, replyAdmissionWired = false;
+function coreSending() { return !!globalThis.opcComposer?.get?.().state?.().sendingNow; }
 // @beacon[
 //   id=opc-pane@wireReplyAdmission,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track their in-flight completion and any unresolved durable main Send (pendingConversationSend or openCodeManagerApi().pending) so the core keeps a later Reply Waiting until delivery or release settles on the ordinary renderTarget repaint; a first message also releases when its checked release clears state.sending. No main words owner transport or timer changes; no reverse-order gate is added.,
+//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track their in-flight completion and any unresolved durable main Send (pendingConversationSend or openCodeManagerApi().pending) so the core keeps a later Reply Waiting until delivery or release settles on the ordinary renderTarget repaint; a first message also releases when its checked release clears state.sending. Also repaint renderTarget whenever the core's sendingNow flips so Send and Refine-and-Send stay disabled while a core Reply owns the page Send slot. No main words owner transport or timer changes.,
 // ]
 function wireReplyAdmission() {
   if (replyAdmissionWired) return;
@@ -1255,7 +1256,8 @@ function wireReplyAdmission() {
     return result;
   };
   replyAdmissionWired = true;
-  opcComposer.get().registerAdmission(() => {
+  const c = opcComposer.get();
+  c.registerAdmission(() => {
     if (desktopSendCompletion) return desktopSendCompletion;
     let prior = null;
     try {
@@ -1265,6 +1267,11 @@ function wireReplyAdmission() {
           ? pendingConversationSend(state.claudeTarget) : null;
     } catch (_) { prior = null; }
     return prior ? new Promise(wake => replySendWaiters.add(wake)) : null;
+  });
+  let coreWasSending = !!c.state().sendingNow;
+  c.subscribe(s => {
+    const busy = !!s.sendingNow;
+    if (busy !== coreWasSending) { coreWasSending = busy; if (typeof renderTarget === 'function') renderTarget(); }
   });
 }
 
@@ -1342,7 +1349,7 @@ function renderTarget() {
   if (native && state.ocManagerTarget) {
     const t=state.ocManagerTarget, api=openCodeManagerApi(); let pending=null;
     try { pending=api.pending(t); } catch (e) { state.ocManagerError=e.message; }
-    $('send-btn').disabled=!!(state.sending || state.refineAbort || (!choosing && state.targetValidationAbort) || pending);
+    $('send-btn').disabled=!!(state.sending || coreSending() || state.refineAbort || (!choosing && state.targetValidationAbort) || pending);
     if ($('refine-send-btn')) $('refine-send-btn').disabled=$('send-btn').disabled;  // Refine and Send is a Send: available when Send is
     if (!state.refineAbort) $('refine-btn').disabled=!!state.targetValidationAbort && ls.get(K.nativeNoContext,'false') !== 'true';
     $('native-context-choice').hidden=false; $('native-no-context').checked=ls.get(K.nativeNoContext,'false') === 'true';
@@ -1354,7 +1361,7 @@ function renderTarget() {
     else if (state.ctx?.backend !== 'opencode') $('ctx-info').textContent='— · refresh OpenCode main conversation context';
     renderClaudeManager(); renderNewManager(); paintDetailsSummary(); return;
   }
-  $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
+  $('send-btn').disabled = !!(!!state.sending || coreSending() || !!state.refineAbort ||
    (native && ((!choosing && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudeTargetError || (pendingConversationSend() && !reconnectableManager()))) || !!state.pendingTarget?.failed || !!state.claudeJournalError || !!state.claudeControlSending)));
   if ($('refine-send-btn')) $('refine-send-btn').disabled = $('send-btn').disabled;  // Refine and Send is a Send: available when Send is
   if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.pendingTarget) && ls.get(K.nativeNoContext, 'false') !== 'true';
