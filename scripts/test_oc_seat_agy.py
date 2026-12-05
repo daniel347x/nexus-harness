@@ -302,6 +302,16 @@ def test_exact_explicit_prefix_routing_and_no_fuzzy_native_uuid(host):
         oc_agy.resolve_id(eid[:12], host)
 
 
+def test_prefix_wait_transport_gap_is_unknown_not_missing_or_no_host(host, monkeypatch, capsys):
+    eid = launch()
+    def unavailable(**kw):
+        raise oc_backend.SeatError("The native host cannot be read", 8)
+    monkeypatch.setattr(oc_agy, "connect", unavailable)
+    assert oc_seat.main(["wait", eid[:12], "--max", "0"]) == 5
+    assert f"{oc_doorbell.SEAT} wait {eid[:12]} --max 3000" in capsys.readouterr().out
+    assert len(host.writes) == 1
+
+
 def test_deferred_public_operations_keep_old_identity_and_send_nothing(host, capsys):
     eid = launch()
     calls = list(host.calls)

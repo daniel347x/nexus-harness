@@ -5916,7 +5916,13 @@ def cmd_wait(a) -> int:
     agy = bool(a.sid) and oc_backend.is_agy_handle(a.sid)
     sid = None if a.socket else a.sid if claude or agy else resolve_sid(a.sid)
     if agy and not oc_agy.exact_id(sid):
-        sid = oc_agy.resolve_id(sid, oc_agy.connect(wait=False))
+        try:
+            sid = oc_agy.resolve_id(sid, oc_agy.connect(wait=False))
+        except oc_backend.SeatError as error:
+            print(str(error), flush=True)
+            code = (oc_backend.EXIT_UNKNOWN if error.exit_code in (oc_backend.EXIT_UNKNOWN, oc_backend.EXIT_NO_HOST)
+                    else oc_backend.EXIT_ERROR)
+            return rang(a.sid, code)
     caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
     if note:
         print(note, flush=True)
