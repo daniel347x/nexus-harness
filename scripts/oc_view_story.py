@@ -1,7 +1,8 @@
 """Read-only, hint-independent story evidence and the boom's live message appendix.
 
 ``gather_program`` is a background collector, not an instant cache probe. It uses
-one complete archive-inclusive cached scry and the existing inventory adapter,
+one complete live-only cached scry of the root (archived subtrees under it named,
+never read back in full) and the existing inventory adapter,
 then follows durable references absent from that inventory. ``select_sources``
 is its pure, fixtureable selection/measurement/cut owner. Bodies are self notes,
 never implicit report subtrees; selected windows do not overlap.
@@ -1337,6 +1338,29 @@ async def _earlier_records(wf, root, known=()):
     return rows, records, notes, missing
 
 
+def _left_out_archives(reply, live):
+    """The archived subtrees a live-only read of the program left out, each one deliberate omission
+    {id, handle, class, reason}: from one metadata-only, archive-inclusive peek of the root (`reply`; no note is read,
+    so nothing archived for size comes back in full), an archived node (its 📦 mark) whose parent is live. An archived
+    root's read is archive-served whole, so it leaves nothing out."""
+    omissions = []
+    for row in reply.get("rows") or [] if isinstance(reply, dict) else []:
+        identifier = row.get("uuid") or row.get("id")
+        if not identifier or identifier in live or row.get("parent_id") not in live:
+            continue
+        normalized = inventory_row({**row, "id": identifier, "note": None})
+        if not normalized["title"].startswith("📦"):
+            continue
+        nodes = int(row.get("descendant_count") or 0) + 1
+        size = row.get("subtree_bytes")
+        omissions.append({"id": identifier, "handle": normalized.get("ap_id") or identifier, "class": "archived subtree",
+                          "reason": f"{normalized['title']}: archived under the program ({nodes} node{'s' if nodes != 1 else ''}"
+                                    + (f", {_toc_size(size)} bytes" if isinstance(size, int) else "")
+                                    + "), so left out of this packet as it is out of Workflowy; read it by handle (an "
+                                      "archived handle answers from its archive)"})
+    return omissions
+
+
 def _packet_items(packet):
     if not isinstance(packet, dict):
         return []
@@ -1711,7 +1735,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated archive-inclusive cached scry plus missing durable references; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated live-only cached scry of the root (an archived root is archive-served whole) plus missing durable references; archived subtrees under a live root are never read back in full (Conversation view's units archived for size made the archive-inclusive read 161M characters): one metadata-only archive-inclusive peek names each as a deliberate omission (coverage omissions, the packet's Source qualifications), so a program with none keeps its packet byte for byte; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
@@ -1731,6 +1755,12 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     The registry is the shared full projection: the root's live rows plus its
     untagged Conductor sessions archive fixture, read from this same scry when the
     root names it, so historical reports, Briefs and Conductor numbers stay whole.
+    The root's scry is live-only: an archive planted under a live root (a unit
+    "archived whole for size") is not read back in full on every gather. One
+    metadata-only, archive-inclusive peek finds each such subtree, and the packet
+    names it as a deliberate omission the gatherer can read by handle; a program
+    with none gets the same packet as before. An archived root (a sealed program)
+    is archive-served whole by the same live-only scry.
     """
     if wf is None:
         from oc_seal import SealClient
@@ -1738,12 +1768,22 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             return await gather_program(program, wf=client, card=card, sessions=sessions, previous_cut=previous_cut,
                                         packet=packet, regather=regather, delta=delta, current=current,
                                         changes_cut=changes_cut, earlier_records=earlier_records)
-    missing, rows = [], []
+    missing, rows, left_out, archive_notes = [], [], [], []
     try:
         reply = _json_reply(await wf.call("node", "scry", {"root_handle": program, "size_limit": 0,
-                                                          "allow_anchor_dock": True, "include_archives": True}))
+                                                          "allow_anchor_dock": True, "include_archives": False}))
         inventory = inventory_from_scry(reply)
         rows = without_answers(inventory["rows"])  # the boom's 🧾 Answer nodes are never program records
+        try:
+            peek = _json_reply(await wf.call("anchor", "dock.peek", {"dock_handle": program, "recursive": True,
+                                "descend_policy": "all", "include_completed": True, "include_archives": True,
+                                "detail": "full"}))
+            if not isinstance(peek, dict) or not isinstance(peek.get("rows"), list):
+                raise RuntimeError("no structured rows")
+            left_out = _left_out_archives(peek, {row["id"] for row in inventory["rows"]})
+        except Exception as error:  # noqa: BLE001 — the live packet stands; only the naming is unknown
+            archive_notes.append(f"Archived subtrees under the program: not checked ({error}); any there are left out "
+                                 "of this packet unnamed.")
     except Exception as error:
         missing.append({"handle": program, "class": "program", "reason": f"Complete cached program inventory unavailable: {error}", "pending": True})
         # A useful root/card/current view can survive a source gap. It is not
@@ -1797,6 +1837,10 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions)
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
+    if left_out:  # the archived subtrees the live-only read left out, named (Source qualifications: Deliberate omission)
+        result["coverage"]["omissions"].extend(left_out)
+        result["coverage"]["trimmed"] = True
+    result["qualifications"].extend(archive_notes)
     result["gatheringAction"] = _apply_packet(result, packet, regather)
     if earlier_records:
         result["earlierRecords"] = earlier

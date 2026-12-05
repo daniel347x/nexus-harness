@@ -397,12 +397,17 @@ def update_wire(run, *, json_mode=False):
     doorbell = ({"kind": "socket", "target": result,
                  "argv": ["seat", "wait", "--socket", result, "--max", "3000"], "requiresCallerWait": True}
                 if result else None)
-    return {"runId": run["runId"], "kind": "full" if run.get("kind") == "probe" else run.get("kind"),
+    wire = {"runId": run["runId"], "kind": "full" if run.get("kind") == "probe" else run.get("kind"),
             "state": run.get("state"), "result": result, "sessionId": run.get("sessionId"),
             "startedAt": wire_time(run.get("startedAt"), seconds=True),
             "finishedAt": wire_time(run.get("finishedAt"), seconds=True),
             "nextAutomaticAt": wire_time(run.get("nextAutomaticAt"), seconds=True),
             "doorbell": doorbell, "usage": run.get("usage") or {}, "error": run.get("error")}
+    if run.get("readRetries"):  # lost Workflowy replies the owner re-sent (_watch_replies); absent otherwise
+        wire["readRetries"] = [{**retry, "sentAt": wire_time(retry.get("sentAt"), seconds=True),
+                                "lostAt": wire_time(retry.get("lostAt"), seconds=True)}
+                               for retry in run["readRetries"] if isinstance(retry, dict)]
+    return wire
 
 
 def _packet_metadata(cache):
@@ -1205,6 +1210,23 @@ def _save_run(cache, run, **changes):
     run.update(latest)
 
 
+READ_RETRIES_KEPT = 50  # the newest lost replies kept on a receipt; each normally follows an hour of silence
+
+
+def _watch_replies(wf, cache, run):
+    """Record each lost Workflowy reply of this run's client on its receipt (readRetries: call, handle, attempt, sentAt,
+    lostAt, error; the newest READ_RETRIES_KEPT), so a gather waiting on a lost reply shows in `oc.sh view` and the
+    receipt instead of an hour of silence. Visibility only: workflowy_invocation's retry and the client's socket
+    timeout are unchanged. A client that takes no observer is left as it is."""
+    def record(event):
+        _save_run(cache, run, readRetries=[*(run.get("readRetries") or []), dict(event)][-READ_RETRIES_KEPT:])
+    try:
+        wf.on_lost_reply = record
+    except AttributeError:
+        pass
+    return wf
+
+
 def _actual_tokens(account):
     usage = (account or {}).get("usage") or {}
     values = [usage.get(k) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
@@ -1292,7 +1314,7 @@ def _entry_after(run, previous, account, bundle, base=None):
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The recoverable detached owner supplies the sealed standing writer and its bound quota check only for actual new work. A question keeps the host-routed answerer. The fresh-socket client, failed-attempt hour, local publication and wait markers are unchanged.,
+#   comment=The recoverable detached owner supplies the sealed standing writer and its bound quota check only for actual new work. A question keeps the host-routed answerer. The fresh-socket client, failed-attempt hour, local publication and wait markers are unchanged; every lost Workflowy reply its client re-sends is recorded on the receipt (readRetries, _watch_replies) for oc.sh view.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time,
                 answerer=None, sources=None):
@@ -1324,10 +1346,10 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
                 if wf is None:
                     from oc_seal import SealClient
                     async with SealClient() as client:
-                        return await _execute(cache, run, client, gather or gather_program, researcher, writer,
-                                              quota or quota_check, current_material, build_prompt, clock,
-                                              answerer=answerer, sources=sources, bind_quota=quota is None)
-                return await _execute(cache, run, wf, gather or gather_program, researcher, writer,
+                        return await _execute(cache, run, _watch_replies(client, cache, run), gather or gather_program,
+                                              researcher, writer, quota or quota_check, current_material, build_prompt,
+                                              clock, answerer=answerer, sources=sources, bind_quota=quota is None)
+                return await _execute(cache, run, _watch_replies(wf, cache, run), gather or gather_program, researcher, writer,
                                       quota or quota_check, current_material, build_prompt, clock,
                                       answerer=answerer, sources=sources, bind_quota=quota is None)
     except BlockingIOError:

@@ -80,19 +80,35 @@ def scry(rows):
             "node_count": len(rows), "export_root_children_status": "complete"}
 
 
+LIVE_SCRY = {"size_limit": 0, "allow_anchor_dock": True, "include_archives": False}
+ARCHIVE_PEEK = {"recursive": True, "descend_policy": "all", "include_completed": True, "include_archives": True,
+                "detail": "full"}
+
+
+def peek(rows, archived=()):
+    """The root's metadata-only, archive-inclusive peek: every node below the root, no notes, plus `archived` rows."""
+    return {"success": True, "rows": [{"uuid": row["id"], "parent_id": row.get("parent_id"), "name": row["name"],
+                                       "title": row["name"].split(" #")[0], "descendant_count": row.get("descendant_count", 0),
+                                       "subtree_bytes": row.get("subtree_bytes", len(row["name"]) + len(row.get("note") or ""))}
+                                      for row in [*rows[1:], *archived]]}
+
+
 class FakeWF:
-    def __init__(self, rows, external=(), *, reply=None, failures=None):
+    def __init__(self, rows, external=(), *, reply=None, failures=None, archived=()):
         self.rows = rows
         self.reply = scry(rows) if reply is None else reply
         self.external = {row["ap_id"] if row.get("ap_id") else row["name"].split()[0]: row for row in external}
         self.external.update({rows[0]["name"].split()[0]: rows[0]})
         self.calls = []
         self.failures = failures or {}
+        self.archived = list(archived)
 
     async def call(self, family, verb, params):
         self.calls.append((family, verb, params))
         if family == "node" and verb == "scry":
             return json.dumps(self.reply)
+        if family == "anchor" and verb == "dock.peek" and params.get("recursive"):
+            return json.dumps(peek(self.rows, self.archived))
         if family == "node" and verb == "ancestors":
             row = self.external[params["node_handle"]]
             return json.dumps({"rows": [{key: value for key, value in row.items() if key != "note"}]})
@@ -565,7 +581,8 @@ def test_background_gather_is_one_complete_cached_program_read_with_no_unchanged
     result, wf = gather(rows)
     assert result["program"] == uid(1)
     assert result["gatheringAction"] == "regather"
-    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
+    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", **LIVE_SCRY}),
+                        ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", **ARCHIVE_PEEK})]
     assert len([item for item in result["items"] if item["class"] == "report"]) == 12
     assert result["watermark"]["modifiedAt"] is not None
 
@@ -751,7 +768,56 @@ def test_delta_gather_reuses_complete_cached_inventory_not_live_gets_for_old_rep
     rows[4]["note"] += "New old-report continuation.\n"
     delta, wf = gather(rows, previous_cut=first["cut"], delta=True)
     assert [item["conductor"] for item in delta["items"] if item["class"] == "report"] == [1]
-    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", "size_limit": 0, "allow_anchor_dock": True, "include_archives": True})]
+    assert wf.calls == [("node", "scry", {"root_handle": "[ap:PROG01]", **LIVE_SCRY}),
+                        ("anchor", "dock.peek", {"dock_handle": "[ap:PROG01]", **ARCHIVE_PEEK})]
+
+
+def archived_unit(number=900, *, parent=1, descendants=155, size=22_826_942):
+    """An archived subtree's root as the archive-inclusive peek lists it (its 📦 mark), under a live parent."""
+    return {**node(number, "UNIT23", "📦 📁 Unit U23 · Selection, descriptor and view intent", parent=parent,
+                   tags=["frozen"]), "descendant_count": descendants, "subtree_bytes": size}
+
+
+def test_an_archived_subtree_under_a_live_root_is_named_never_read_back():
+    """Conversation view's units archived for size made the archive-inclusive root read 161M characters: the root is
+    read live-only, and each archived subtree under it is one deliberate omission the gatherer can read by handle."""
+    rows, _ = program(3)
+    unit = archived_unit()
+    inner = {**archived_unit(901, parent=900, descendants=0, size=1_200_000), "name": "[ap:INSIDE] 📦 ⚖️ RESULT · inside"}
+    bare = {**archived_unit(903, size=3_367_262, descendants=140), "name": "📦 📁 Unit U31 · One context service"}
+    fresh = node(902, "FRESH1", "Created between the scry and the peek")  # not archived: never named
+    wf = FakeWF(rows, archived=[unit, inner, bare, fresh])
+    result, _ = gather(rows, wf=wf)
+    assert [call[:2] for call in wf.calls] == [("node", "scry"), ("anchor", "dock.peek")]
+    assert wf.calls[0][2]["include_archives"] is False
+    omissions = [item for item in result["coverage"]["omissions"] if item["class"] == "archived subtree"]
+    assert [item["handle"] for item in omissions] == ["[ap:UNIT23]", uid(903)]  # an AP-ID, else the UUID
+    assert "156 nodes, 22.83M bytes" in omissions[0]["reason"] and "read it by handle" in omissions[0]["reason"]
+    assert result["coverage"]["trimmed"] is True
+    assert "Deliberate omission: [ap:UNIT23] · archived subtree · 📦 📁 Unit U23" in result["text"]
+    assert f"Deliberate omission: {uid(903)} · archived subtree · 📦 📁 Unit U31 · One context service: archived " \
+           "under the program (141 nodes, 3.37M bytes)" in result["text"]
+    assert "RESULT · inside" not in result["text"] and "Created between" not in result["text"]
+
+
+def test_a_program_with_nothing_archived_under_it_keeps_its_packet_and_an_unread_peek_is_said():
+    rows, _ = program(3)
+    plain, _ = gather(rows)
+    assert not plain["coverage"]["omissions"] and "Source qualifications" not in plain["text"]
+    assert "archived" not in plain["text"].lower()
+
+    class Unpeekable(FakeWF):
+        async def call(self, family, verb, params):
+            if family == "anchor" and verb == "dock.peek":
+                self.calls.append((family, verb, params))
+                raise RuntimeError("daemon restarting")
+            return await super().call(family, verb, params)
+
+    unread, _ = gather(rows, wf=Unpeekable(rows))
+    assert unread["coverage"]["status"] == "complete" and not unread["coverage"]["omissions"]
+    assert ("Archived subtrees under the program: not checked (daemon restarting); any there are left out of this "
+            "packet unnamed.") in unread["text"]
+    assert unread["items"] == plain["items"]
 
 
 def test_full_estimate_remains_large_when_a_due_delta_is_small():
@@ -1264,7 +1330,9 @@ def test_earlier_records_false_keeps_the_packet_byte_for_byte_and_reads_nothing_
     explicit, explicit_wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old], old[:1]), earlier_records=False)
     assert explicit["text"] == plain["text"] and explicit["items"] == plain["items"]
     assert explicit["cut"] == plain["cut"] and "earlierRecords" not in explicit and "earlierRecords" not in plain
-    assert explicit_wf.calls == plain_wf.calls == [("node", "scry", explicit_wf.calls[0][2])]
+    assert explicit_wf.calls == plain_wf.calls == [("node", "scry", explicit_wf.calls[0][2]),
+                                                   ("anchor", "dock.peek", explicit_wf.calls[1][2])]
+    assert explicit_wf.calls[0][2]["include_archives"] is False and explicit_wf.calls[1][2]["include_archives"]
 
 
 def test_earlier_records_by_the_cut_ledger_join_the_packet_as_the_program_s_own_archived_history():

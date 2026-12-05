@@ -1,7 +1,10 @@
 """Shared Windows-accessible scratch, outside every companion checkout/worktree.
 
-OC_SCRATCH overrides the root. Receipts survive; fixtures clean their temporary
-children, and Chrome profiles are disposable even when a suite/shot fails.
+OC_SCRATCH overrides the root and is read first, so a tree outside __repos (an ext4
+worktree, a frozen git-archive extract) runs when it is set; with neither OC_SCRATCH
+nor a __repos ancestor the runners stop with a plain error naming OC_SCRATCH.
+Receipts survive; fixtures clean their temporary children, and Chrome profiles are
+disposable even when a suite/shot fails.
 """
 from contextlib import contextmanager
 import os
@@ -12,19 +15,32 @@ import tempfile
 import time
 
 
-# Find the shared __repos ancestor, not this checkout's parent (which can be oc-worktrees).
-DEFAULT_ROOT = next(p for p in Path(__file__).resolve().parents if p.name == '__repos') / 'oc-scratch' / 'opencode-companion'
+def default_root():
+    """The shared __repos ancestor's scratch, not this checkout's parent (which can be oc-worktrees)."""
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if parent.name == '__repos':
+            return parent / 'oc-scratch' / 'opencode-companion'
+    raise SystemExit(f'No scratch root: OC_SCRATCH is not set and {here} has no __repos ancestor. '
+                     'Set OC_SCRATCH to a scratch folder, such as the shared __repos/oc-scratch/opencode-companion.')
+
+
+def __getattr__(name):
+    """DEFAULT_ROOT stays importable, found only when asked for: importing never searches for __repos."""
+    if name == 'DEFAULT_ROOT':
+        return default_root()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 # @beacon[
 #   id=opc-pane-tests@scratch_root,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One external Windows-accessible scratch root shared by checkouts and worktrees; OC_SCRATCH overrides it.,
+#   comment=One external scratch root shared by checkouts and worktrees: OC_SCRATCH is read first (so ext4 worktrees and frozen extracts run) and only then the __repos ancestor; with neither it stops with a plain error naming OC_SCRATCH.,
 # ]
 def scratch_root():
-    """Create and return __repos/oc-scratch/opencode-companion, or OC_SCRATCH."""
-    root = Path(os.environ.get('OC_SCRATCH') or DEFAULT_ROOT).expanduser().resolve()
+    """Create and return OC_SCRATCH (read first), or else __repos/oc-scratch/opencode-companion."""
+    root = Path(os.environ.get('OC_SCRATCH') or default_root()).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     return root
 

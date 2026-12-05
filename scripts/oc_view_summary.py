@@ -741,6 +741,24 @@ def _tool_header(result: dict) -> list[str]:
     return lines
 
 
+def lost_reply_lines(retries, shown=3) -> list[str]:
+    """A running build's lost Workflowy replies (its receipt's readRetries, wire clocks), the newest `shown`: each was
+    silence until the client's socket timeout, then re-sent; nothing here is acted on."""
+    from oc_view_now import clock
+    retries = [retry for retry in retries or [] if isinstance(retry, dict)]
+    if not retries:
+        return []
+    lines = [f"   ⚠️ {len(retries)} Workflowy repl{'y' if len(retries) == 1 else 'ies'} lost and re-sent (no answer within "
+             "the client's socket timeout); newest last:"]
+    for retry in retries[-shown:]:
+        lines.append("      " + " · ".join(part for part in (
+            " ".join(str(part) for part in (retry.get("call"), retry.get("handle")) if part),
+            f"attempt {retry['attempt']}" if retry.get("attempt") else None,
+            f"sent {clock(retry['sentAt'])}" if retry.get("sentAt") else None,
+            f"lost {clock(retry['lostAt'])}" if retry.get("lostAt") else None) if part))
+    return lines
+
+
 def summary_lines(result: dict) -> list[str]:
     """Readable display with real account provenance, blank lines and a caller-owned socket wait when available.
     A tool answer opens with its 🧰 header, or a confirmed stop notice above any previous answer."""
@@ -789,6 +807,7 @@ def summary_lines(result: dict) -> list[str]:
     if update:
         if update.get("state") not in ("ready", "failed"):
             lines.append(f"↻ Account update {update['runId']} · {update['state']}; the account above remains available.")
+            lines.extend(lost_reply_lines(update.get("readRetries")))
         if update.get("error") and not answer_stopped:
             retry = clock(update["nextAutomaticAt"]) if update.get("nextAutomaticAt") else "unknown"
             lines.append(f"   Update failed: {update['error']} · next automatic eligibility {retry}; --refresh retries now.")

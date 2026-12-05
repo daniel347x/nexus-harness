@@ -319,7 +319,7 @@ def program_key(program) -> str:
 #   id=engine-seats@wait_on,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Dan is waiting on a program: the Manager's mark (oc.sh standing wait-on "[ap:PROG]"; --clear clears it), one row per program in seats_waits; while it stands the program's class is "waited on", so its finish, HALT, question, death or error stop (seat.failed) reaches the primary at once. The ring that sends its finish at once clears it (oc_inbox_agent.ring), by itself.,
+#   comment=Dan is waiting on a program: the Manager's mark (oc.sh standing wait-on "[ap:PROG]"; --clear clears it), one row per program in seats_waits; while it stands the program's class is "waited on", so its finish, HALT, death or error stop (seat.failed) reaches the primary at once, and its question at once to the Desk first (engine.seats.batch._desk_first: what the Desk does not take reaches the primary at once). The ring that sends its finish at once clears it (oc_inbox_agent.ring), by itself.,
 # ]
 def wait_on(store, program, *, by: str | None = None, now: float | None = None) -> dict:
     """Set the mark (again: a new since) → the mark."""

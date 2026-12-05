@@ -1,7 +1,7 @@
 """Run only the NAMED actual-markup suites (run_browser_checks.py's fixtures, flags and pass rule), never all of SUITES.
 
 Each suite gets its own disposable Chrome profile under the shared scratch root and the same ephemeral loopback fixture server;
-no production pane, host or credentials.
+no production pane, host or credentials. Browser and Node are run_browser_checks.py's one explicit pair (--chrome/--node).
 Usage: python3 transcription-pane/tests/run_browser_suite.py --receipt-dir ../oc-scratch/opencode-companion/receipts/a3-browser tool-inspector phone-viewer
 """
 import argparse
@@ -17,22 +17,25 @@ import time
 
 from run_browser_checks import SUITES, CDP_SUITES, CDP_DRIVERS, DEVICE_SUITES, NATIVE_DIALOG_SUITES, FixtureFiles, check_nexus_md
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
+from run_browser_checks import add_browser_options, browser_pair, write_provenance
 
 
 # @beacon[
 #   id=opc-pane-tests@run_browser_suite.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP selection and native-dialog phone fixtures retain their true completion-marker requirement. Sweeps day-old crash leftovers.,
+#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP selection and native-dialog phone fixtures retain their true completion-marker requirement. Sweeps day-old crash leftovers. Uses the main runner's explicit browser/node pair and provenance.json.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suites', nargs='+', choices=SUITES)
     parser.add_argument('--receipt-dir', type=Path, required=True)
-    parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
+    add_browser_options(parser)
     args = parser.parse_args()
+    native = browser_pair(parser, args)
     repo = Path(__file__).resolve().parents[2]
     receipt = receipt_dir(args.receipt_dir)
+    write_provenance(receipt, args, repo, Path(__file__).name)
     sweep_profiles()
     if {'glimpse-view', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop', 'glimpse-lightbox-live',
         'glimpse-lightbox-compare'} & set(args.suites):
@@ -45,11 +48,10 @@ def main():
         for suite in args.suites:
             with chrome_profile('chrome-pane-check-') as profile:
                 if suite in DEVICE_SUITES:
-                    windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
-                    process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                        windows(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
+                    process = subprocess.run([args.node,
+                        native(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
-                        windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=150)
+                        native(receipt), native(profile), native(args.chrome), suite], capture_output=True, timeout=150)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
                     checks = json.loads(checks_file.read_text()) if checks_file.is_file() else {}
@@ -60,12 +62,11 @@ def main():
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
                 if suite in CDP_SUITES or suite in CDP_DRIVERS:
-                    windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
                     driver = CDP_DRIVERS.get(suite) or 'run_tap_browser.cjs'
-                    process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
-                        windows(repo / 'transcription-pane/tests' / driver),
+                    process = subprocess.run([args.node,
+                        native(repo / 'transcription-pane/tests' / driver),
                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
-                        windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=45)
+                        native(receipt), native(profile), native(args.chrome), suite], capture_output=True, timeout=45)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
                     _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
@@ -84,7 +85,7 @@ def main():
                     continue
                 process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
                     '--no-default-browser-check', '--virtual-time-budget=16000', '--window-size=1400,1000',
-                    '--user-data-dir=' + str(profile).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/'), '--dump-dom',
+                    '--user-data-dir=' + native(profile), '--dump-dom',
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html'],
                     capture_output=True, timeout=45)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
