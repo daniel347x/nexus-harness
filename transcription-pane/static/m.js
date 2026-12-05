@@ -1471,12 +1471,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     return null;
   }
+  // @beacon[
+  //   id=opc-pane@observePhoneManagerState,
+  //   slice_labels=opc-pane,opc-composer,
+  //   kind=ast,
+  //   comment=Read the selected Manager's existing state route and apply it only to that still-current binding. A same-selection generation renewal must not be overwritten by an earlier response. Captured Refine and Send work keep their independent targets; no queue gate transport rule or new request is added.,
+  // ]
   async function observeState() {
     const t=state.target, revision=state.selectionRevision; if (!t) return;
     if (backendOf(t) === 'opencode') return observeOpenCodeState(t,revision);
     try {
       const data=envelope(await request('/api/claude/state?'+query(t)),t);
-      if (revision !== state.selectionRevision || state.target?.targetRef !== t.targetRef) return;
+      if (revision !== state.selectionRevision || !sameManagerTarget(t)) return;
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('not a host Manager');
       state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
     } catch (e) {
