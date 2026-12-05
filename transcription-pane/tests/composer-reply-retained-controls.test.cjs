@@ -151,3 +151,57 @@ test('Reply blank summary keeps the existing empty Send and unticked disabled ch
   assert.equal(f.q('.opc-note-save').disabled, true);
   assert.equal(f.q('.opc-reply-tick').querySelector('input').checked, false);
 });
+
+test('Reply a real writer refusal keeps exact source and a red reason while user Cancel stays neutral', async () => {
+  const refused = open({beforeWriter: () => {throw new Error('a Claude account switch is in progress');}});
+  refused.input('Keep the refused instruction.');
+  refused.q('.opc-note-save').click(); await refused.c.settled();
+  assert.ok(Object.values(refused.c.state().pills).some(p => p.text === 'Keep the refused instruction.'));
+  assert.match(refused.q('.opc-note-status').textContent, /a Claude account switch is in progress/);
+  assert.equal(refused.q('.opc-note-status').dataset.error, 'true');
+  assert.equal(refused.state.sends.length, 0);
+  let release;
+  const cancelled = open({beforeWriter: () => new Promise(resolve => {release = resolve;})});
+  cancelled.input('Keep the cancelled instruction.');
+  cancelled.q('.opc-note-save').click(); await settle();
+  cancelled.q('.opc-structure-cancel').click(); release(); await cancelled.c.settled();
+  assert.ok(Object.values(cancelled.c.state().pills).some(p => p.text === 'Keep the cancelled instruction.'));
+  assert.equal(cancelled.q('.opc-note-status').dataset.error, 'false');
+  assert.equal(cancelled.state.sends.length, 0);
+});
+
+test('Reply Plus opens an empty new instruction with both writers and never overwrites an accounted source', async () => {
+  const f = open(); f.input(source);
+  const first = f.c.state().shown['reply:' + key];
+  f.q('.opc-note-save').click(); await f.c.settled();
+  f.q('.opc-note-picker-list').children.forEach(row => {row.querySelector('input').checked = true;});
+  f.q('.opc-note-picker-ok').click();
+  const blocks = f.c.state().order['reply:' + key].filter(id => f.c.state().pills[id].role === 'block');
+  f.q('.dr-add').click();
+  const next = f.c.state().shown['reply:' + key];
+  assert.notEqual(next, first);
+  assert.equal(f.c.state().pills[next].role, 'instruction');
+  assert.equal(f.q('textarea').value, '');
+  assert.equal(f.q('.opc-note-save').textContent, '✍️ Short');
+  assert.equal(f.q('.opc-reply-full').hidden, false);
+  assert.equal(f.c.state().pills[first].text, source);
+  for (const id of blocks) assert.ok(f.c.state().pills[id]);
+  f.input('Second instruction only.');
+  f.q('.opc-reply-full').click(); await f.c.settled();
+  assert.equal(f.state.writers.length, 2);
+  assert.ok(f.state.writers[1].user.includes('<existing-note>\nSecond instruction only.\n</existing-note>'));
+  assert.ok(!f.state.writers[1].user.includes('<existing-note>\n' + source));
+  assert.equal(f.c.state().pills[first].text, source);
+  assert.equal(f.state.sends.length, 0);
+});
+
+test('Reply whole-text Refine leaves its caret at the result end rather than the old start position', async () => {
+  for (const answer of ['The whole cleaned text.', 'raw whole words']) {
+    const f = open({refineText: answer});
+    const box = f.input('raw whole words'); box.focus(); box.setSelectionRange(0, 0);
+    f.q('.opc-note-refine').click(); await f.c.settled();
+    assert.equal(box.value, answer);
+    assert.equal(box.selectionStart, box.value.length);
+    assert.equal(box.selectionEnd, box.value.length);
+  }
+});

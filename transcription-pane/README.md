@@ -3828,7 +3828,10 @@ desktop page and `/m`.
    Unselected summary blocks stay available even before you add words to them.
    RA&S refines changed pills, using the selected passage only in the box in front.
    Completed unchanged cleanup is reused; later edits make it dirty again.
-   A dropped result keeps current words, not a parked alternate.
+    A dropped result keeps current words, not a parked alternate.
+    **＋** opens an empty instruction for another Short/Full request without overwriting
+    an earlier source or block. That earlier instruction stays until its own accounted
+    submission is acknowledged.
 
 **Words said meanwhile have their own pill.** Starting a writer freezes its instruction
 and advances the same box, cutting the recorder first. Later chunks and typing go to that

@@ -15,7 +15,11 @@
   const boxOf = key => 'reply:' + key;
   const state = () => composer().state();
   const pills = box => (state().order[box] || []).map(id => state().pills[id]).filter(Boolean);
-  const instruction = box => pills(box).find(p => p.role === 'instruction');
+   const instruction = box => {
+     const list = pills(box), current = state().pills[state().shown[box]];
+     return current?.role === 'instruction' ? current
+       : list.find(p => p.role === 'instruction' && p.phase === 'waiting') || list.filter(p => p.role === 'instruction').at(-1);
+   };
   const shown = box => state().pills[state().shown[box]];
   const running = box => pills(box).some(p => p.work.length);
   const headingOf = text => String(text || '').replace(/^\s*#{1,6}[ \t]+/, '').split('\n')[0];
@@ -353,7 +357,7 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Reply Send flushes recording and stamps section prefixes from the destination captured at this tap. Core work joins chosen read pills only after their jobs settle and uses one retained-id Send slot. Failed submissions retry the same words id and destination. No main-draft staging; the explicit deferred non-Manager desktop handoff is the only transfer exception.,
+   //   comment=Reply Send flushes recording and stamps section prefixes from the destination captured at this tap. Core work joins chosen read pills after their jobs settle and uses one retained-id Send slot. Failed submissions retry the same words id and destination. The existing reasoning refusal names the visible Delete pill control. No main-draft staging; the explicit deferred non-Manager desktop handoff is the only transfer exception.,
   // ]
   function send(r, refineFirst = false, mode = 'whole') {
     const c = composer(), choice = choiceOf(r);
@@ -364,7 +368,7 @@
     if (!list.length) return said(r, 'Nothing to send yet: open a block and say what you want about it.');
     if (list.some(p => p.meta?.kind !== 'words' && (writerReasoning(p.meta?.summary || '') ||
       p.meta?.cleanedVersion === (p.version || 0) && writerReasoning(p.text)))) {
-      return said(r, 'Not sent: a pill contains the writer’s reasoning. Copy any of your words you want to keep, then Drop that pill and try Short or Full again.', true);
+      return said(r, 'Not sent: a pill contains the writer’s reasoning. Copy any of your words you want to keep, then use Delete pill and try Short or Full again.', true);
     }
     for (const p of list) {
       if (!p.meta?.submitted) c.annotate(p.id, { prefix: p.meta?.kind === 'words' || !p.meta?.summary ? '' : section(r, { summary: p.meta.summary, text: '' }, choice.target) });

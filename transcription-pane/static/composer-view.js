@@ -22,7 +22,7 @@
   //   id=opc-pane@mountComposerBox,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=One textarea strip recorder controls and derived status view for any composer box. Per-pill selection positions contain numbers only; a background Refine selects its actual applied passage on return without copying words. A closed acknowledged view clears only its old words. Cancel reads this box's waiting Send or writer after it advances. Hardware opening and the shared tap owner stay. No text store queue or second recorder.,
+   //   comment=One textarea strip recorder controls and derived status view for any composer box. Numeric per-pill positions preserve a background passage selection; a completed whole-text Refine leaves an end caret even when it changes nothing. A closed acknowledged view clears only its old words. Cancel reads this box's waiting Send or writer after it advances. Hardware opening and shared tap ownership stay. No text store queue or second recorder.,
   // ]
   function mount(options) {
     const c = options.composer, box = options.box, textarea = options.textarea;
@@ -116,7 +116,10 @@
           const head = p.work[0], chunk = head?.kind === 'chunk' && head.stage === 'cleaning' && head.region;
           if (doc.activeElement === textarea && a === b && b === before.length) from = to = p.text.length;
           else if (chunk && p.text.startsWith(before) && doc.activeElement !== textarea) { from = head.region.start; to = head.region.end; }
-          else if (previousJob?.id !== head?.id && previousJob?.region) {
+           else if (previousJob?.kind === 'refine' && previousJob.id !== head?.id && previousJob.region &&
+               !previousJob.region.usingSelection && previousJob.region.start === 0 && previousJob.region.end === before.length && !p.note) {
+             from = to = p.text.length;
+           } else if (previousJob?.id !== head?.id && previousJob?.region) {
             const { start, end } = previousJob.region, delta = p.text.length - before.length;
             const map = pos => pos <= start ? pos : pos >= end ? pos + delta : start + Math.max(0, end - start + delta);
             from = Math.min(p.text.length, map(a)); to = Math.min(p.text.length, map(b));
@@ -130,6 +133,11 @@
         textarea.value = '';
         textarea.setSelectionRange(0, 0);
         resized = true;
+      }
+      if (!resized && p && visible === p.id && previousJob?.kind === 'refine' &&
+          previousJob.id !== p.work[0]?.id && previousJob.region && !previousJob.region.usingSelection &&
+          previousJob.region.start === 0 && previousJob.region.end === p.text.length && !p.note) {
+        textarea.setSelectionRange(p.text.length, p.text.length);
       }
       textarea.readOnly = !s.owner || !!frozen;
       if (p) {
@@ -195,7 +203,7 @@
       if (options.keyboardButton) options.keyboardButton.hidden = mode !== 'off';
       visible = p?.id || null;
       const head = p?.work[0];
-      previousJob = head && ['chunk', 'refine'].includes(head.kind) ? { id: head.id, region: head.region } : null;
+      previousJob = head && ['chunk', 'refine'].includes(head.kind) ? { id: head.id, kind: head.kind, region: head.region } : null;
       // Geometry callbacks must see the completed strip/status/control paint.
       if (resized) options.resized?.();
     }

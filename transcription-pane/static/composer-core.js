@@ -272,7 +272,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Note writers use one Undo and unchanged-text apply; ordinary writing queues cuts on its shown frozen pill while through closes and Sends only after success. Reopening a waiting Reply writer shows a fresh pill for later words while its captured instruction stays frozen. Closing preserves unchosen summary blocks even before Dan adds words. Desktop admission keeps Sends Waiting without an id until an earlier legacy main Send settles. Empty Save and recoverable confirmed Delete share the Send slot. Changed Boom handle or cast choices mint a new operation id; unchanged retries retain it. Reply joins acknowledgement isolation cleanup stops and named reload/storage gaps remain.,
+   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus shows an empty instruction without overwriting older source; a running writer still advances to separate meanwhile words. Note writing queues dictated cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their existing owners. No automatic reload work or alternate words store.,
   // ]
   function reduce(state, e, { sendId, sendBlocked = false } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
@@ -344,9 +344,15 @@
         const box = e.box || front(s), cur = pillOf(s.shown[box]);
         if (!kindOf(s, box).multi) return no('This box holds one text; it has no ＋.');
         const buffered = front(s) === box && r.mode === 'recording' && (r.audio || r.heard.trim());
-        if (cur && cur.phase === 'writing' && !cur.text.trim() && !cur.work.length && cur.role !== 'instruction' && !buffered) return no('The box already shows an empty pill.');
+        if (s.boxes[box].kind !== 'reply' && cur && cur.phase === 'writing' && !cur.text.trim() && !cur.work.length && cur.role !== 'instruction' && !buffered) return no('The box already shows an empty pill.');
         if (front(s) === box) beforeFrontChange(ctx, '＋');
-        showFresh(ctx, box); break;
+        if (s.boxes[box].kind === 'reply') {
+          const empty = s.order[box].map(id => s.pills[id]).find(p => p.role === 'instruction' &&
+            p.phase === 'writing' && !p.text.trim() && !p.work.length);
+          if (empty) show(ctx, box, empty.id);
+          else s.pills[showFresh(ctx, box)].role = 'instruction';
+        } else showFresh(ctx, box);
+        break;
       }
       case 'tapPill': {
         const p = pillOf(e.pill); if (!p || !s.order[p.box].includes(p.id)) return no('That pill is not in a strip.');
