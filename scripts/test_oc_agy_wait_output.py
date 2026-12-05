@@ -1,0 +1,219 @@
+"""Synthetic ordinary wait presentation checks; no native owner or service is touched."""
+import json
+
+import pytest
+
+import oc_agy
+import oc_backend
+import oc_seat
+import oc_socket_wait
+
+
+EID = "agy-11111111-1111-4111-8111-111111111111"
+MID = "22222222-2222-4222-8222-222222222222"
+NATIVE = "33333333-3333-4333-8333-333333333333"
+SOCKET = "[ap:WAIT01]"
+RUN = "/retained/antigravity/11111111-1111-4111-8111-111111111111"
+
+
+class Host:
+    health = {"antigravity_interface": 1}
+
+    def __init__(self, record):
+        self.record, self.calls = record, []
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        assert method == "antigravity"
+        if params == {"operation": "context", "execution_id": EID, "generation": 7}:
+            return {"ok": False, "reason": "No qualified context reading", "delivery": self.record["delivery"]}
+        assert params == {"operation": "state", "execution_id": EID}
+        return self.record
+
+
+def record(phase="done", count=160):
+    boundary = oc_agy.result_boundary(EID, SOCKET, MID)
+    # A few megabytes of retained proof data, including content that must not be
+    # rendered even for a sampled result. Shared objects keep the fixture cheap.
+    proof = {"accepted": True, "delivered": True,
+             "next_invocation": {"cursor": "native:500", "step_index": 500, "model": "gemini-4-neon"},
+             "range_occurrences": [{"index": n, "count": 1, "cursors": ["PRIVATE RANGE " * 100]}
+                                   for n in range(32)],
+             "native_order": ["PRIVATE FRAME " * 100]}
+    results = [{"result_id": f"result-{n}", "tool_call_id": f"call-{n}",
+                "native_session_id": NATIVE, "state": "delivered", "required": True,
+                "source_bytes": 323239, "source_sha256": "a" * 64,
+                "residency": "full original observed", "reason": "Exact native boundary observed",
+                "artifact_path": f"{RUN}/results/result-{n}/original.bin",
+                "manifest_path": f"{RUN}/results/result-{n}/manifest.json", "proof": proof,
+                "tool_args": {"content": "PRIVATE TOOL DATA"},
+                "source_text": "PRIVATE SOURCE CONTENT"} for n in range(count)]
+    return {"execution_id": EID, "native_session_id": NATIVE, "generation": 7,
+            "socket": SOCKET, "last_input_uuid": MID, "labels": {"result_boundary": json.dumps(boundary)},
+            "run_dir": RUN, "phase": phase, "reasons": [], "owner": "owned", "durability": "verified",
+            "own_turn": "idle", "tasks": {"coverage": "complete", "items": []},
+            "wake_pending": False, "fully_idle": True, "active_response": None, "pending_inputs": [],
+            "delivery": {"required_incomplete": False, "complete": True,
+                         "hook_coverage_known": True, "observation_pending": False,
+                         "total_results": count, "states": {"delivered": count},
+                         "incomplete_result_ids": [], "results": results}}
+
+
+def landed(monkeypatch, body="Current assignment report."):
+    marker = oc_agy.result_boundary(EID, SOCKET, MID)["marker"]
+    note = f"Task\n\n## Result\n{marker}\n{body}\n"
+    monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: note)
+    return note
+
+
+def test_large_delivery_wait_is_bounded_and_keeps_settlement_and_detail_routes(monkeypatch):
+    row = record()
+    landed(monkeypatch)
+    out = []
+    host = Host(row)
+    assert oc_agy.wait(EID, host=host, out=out.append, max_s=0) == 0
+    text = "\n".join(out)
+    assert len(text.encode()) < 12000
+    assert all(value in text for value in (EID, NATIVE, "generation 7", SOCKET, MID, RUN,
+                                           "160", "delivered", "required_incomplete: false",
+                                           "socket collection: collected", "details omitted",
+                                           f"info {EID}", "Current assignment report."))
+    assert all(value not in text for value in ("PRIVATE RANGE", "PRIVATE FRAME", "PRIVATE TOOL DATA",
+                                               "PRIVATE SOURCE CONTENT", "range_occurrences", "native_order"))
+    assert [params["operation"] for _, params in host.calls] == ["state"]
+    # No presentation mutation of the native facts or source/proof records.
+    assert row["delivery"]["results"][0]["proof"]["range_occurrences"][0]["count"] == 1
+
+
+@pytest.mark.parametrize("phase, code", [("attention", 4), ("unknown", 5), ("running", 2),
+                                        ("waiting", 2), ("starting", 2)])
+def test_non_success_output_is_bounded_and_preserves_host_phase_and_terminal_facts(phase, code):
+    row = record(phase)
+    reasons = ["Native qualifier " + str(n) + ": " + "Long diagnostic text " * 1000 for n in range(50)]
+    row["reasons"] = reasons
+    row["owner"], row["own_turn"], row["wake_pending"] = "unknown", "running", True
+    row["tasks"] = {"coverage": "unknown", "items": [{"id": "PRIVATE TASK " * 1000}]}
+    row["pending_inputs"] = [MID] * 500
+    out, terminal = [], {}
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0, terminal=terminal) == code
+    text = "\n".join(out)
+    assert len(text.encode()) < 12000
+    assert f"host phase {phase}" in text and "owner unknown" in text and "own turn running" in text
+    assert "wake pending true" in text and "tasks 1 (coverage unknown)" in text and "pending inputs 500" in text
+    assert "47 more reasons omitted" in text and "[truncated; inspect details]" in text
+    assert "socket collection: not checked" in text and f"info {EID}" in text and RUN in text
+    assert "PRIVATE TASK" not in text and "PRIVATE RANGE" not in text
+    if phase == "attention":
+        assert "NEEDS ATTENTION" in text
+        assert terminal["reason"] == "; ".join(reasons)  # Internal caller contract is not a display.
+    else:
+        assert "Native work was not stopped." in text and f"wait {EID} --max 0" in text
+        assert ("UNKNOWN" in text) == (phase == "unknown")
+        assert terminal == {}
+
+
+@pytest.mark.parametrize("state", ["retained", "prepared", "emitted", "accepted", "incomplete",
+                                  "unknown", "compacted", "failed", "delivered"])
+def test_required_incomplete_late_in_inventory_is_prioritized_without_false_collection(monkeypatch, state):
+    row = record()
+    delivery = row["delivery"]
+    result = delivery["results"][80]
+    result.update(state=state, reason="Required original is not currently proven delivered",
+                  residency="summary only", observation_pending=True)
+    delivery.update(required_incomplete=True, complete=False, observation_pending=True,
+                    incomplete_result_ids=["result-80"] * 5000,
+                    observation_reason="A completed prefix is still pending native observation")
+    def forbidden(_):
+        raise AssertionError("Required incomplete delivery cannot collect a socket Result")
+    monkeypatch.setattr(oc_socket_wait, "read_socket", forbidden)
+    out = []
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0) == 4
+    text = "\n".join(out)
+    assert len(text.encode()) < 12000 and "NEEDS ATTENTION" in text
+    assert "required_incomplete: true" in text and "required incomplete count 5000" in text
+    assert f"state {state}" in text and "result_id result-80" in text
+    assert "residency summary only" in text and "observation pending true" in text
+    assert "Required original is not currently proven delivered" in text
+    assert "socket collection: not collected" in text and f"{RUN}/results/result-80/original.bin" in text
+    assert "PRIVATE RANGE" not in text and "PRIVATE SOURCE CONTENT" not in text
+
+
+@pytest.mark.parametrize("delivery", [None, {}, {"results": [], "required_incomplete": None}])
+def test_unavailable_required_coverage_is_unknown_not_a_healthy_empty_inventory(delivery):
+    row = record()
+    row["delivery"] = delivery
+    out = []
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0) == 5
+    text = "\n".join(out)
+    assert "UNKNOWN" in text and "socket collection: not collected" in text and RUN in text
+    assert "coverage is unavailable" in text or "status is unavailable" in text
+    assert "required_incomplete: false" not in text
+
+
+def test_changed_delivery_on_many_polling_laps_does_not_accumulate_reports():
+    row = record("running")
+    out, now = [], [0]
+    def progress(seconds):
+        assert out == []  # The summary is emitted once, not one bounded report per lap.
+        now[0] += seconds
+        row["delivery"]["results"][-1]["reason"] = f"Observation at lap {now[0]}"
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=50, poll=1,
+                       clock=lambda: now[0], sleep=progress) == 2
+    text = "\n".join(out)
+    assert len(text.encode()) < 12000 and text.count("native settlement:") == 1
+    assert now[0] == 50 and "Observation at lap 50" in text
+
+
+def test_result_text_and_explicit_tail_keep_the_full_collection_contract(monkeypatch):
+    row = record(count=0)
+    body = "Result body " * 5000 + "Final words."
+    landed(monkeypatch, body)
+    collected, out = [], []
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0, tail=12,
+                       result_text=collected) == 0
+    assert len(collected) == 1 and body in collected[0]
+    assert out[1] == collected[0][-12:] and "Result body" not in "\n".join(out)
+    assert "socket collection: collected" in "\n".join(out)
+
+
+def test_explicit_info_remains_a_detailed_inspection_not_another_compact_store():
+    row = record(count=1)
+    out = []
+    assert oc_agy.info(EID, host=Host(row), out=out.append) is row
+    text = "\n".join(out)
+    assert "range_occurrences" in text and "PRIVATE RANGE" in text
+    assert f"{RUN}/results/result-0/original.bin" in text
+
+
+def test_host_gap_missing_and_handover_keep_existing_numeric_outcomes(monkeypatch):
+    def unavailable(**kw):
+        raise oc_backend.SeatError("Native host is unavailable", 5)
+    monkeypatch.setattr(oc_agy, "connect", unavailable)
+    out = []
+    assert oc_agy.wait(EID, max_s=0, out=out.append) == 5
+    assert "UNKNOWN" in "\n".join(out) and "done" not in "\n".join(out)
+    assert oc_agy.wait(EID, host=Host(None), max_s=0, out=out.append) == 1
+    host = Host(record())
+    assert oc_agy.wait(EID, host=host, superseded=lambda: "HANDED OVER", out=out.append) == 9
+    assert not host.calls and out[-1] == "HANDED OVER"
+
+
+@pytest.mark.parametrize("backend, sid, code", [
+    ("agy", EID, 4), ("claude", "cc-11111111-1111-4111-8111-111111111111", 5),
+    ("opencode", "ses_other", 2)])
+def test_wait_any_backend_isolation_and_optional_collection_arguments(monkeypatch, backend, sid, code):
+    result_text, terminal = [], {}
+    superseded = lambda: None
+    calls = []
+    def chosen(actual_sid, max_s, **kw):
+        calls.append((actual_sid, max_s, kw))
+        return code
+    def forbidden(*a, **kw):
+        raise AssertionError("Wait entered a different backend")
+    monkeypatch.setattr(oc_agy, "wait", chosen if backend == "agy" else forbidden)
+    monkeypatch.setattr(oc_seat.oc_claude, "wait", chosen if backend == "claude" else forbidden)
+    monkeypatch.setattr(oc_seat, "do_wait", chosen if backend == "opencode" else forbidden)
+    assert oc_seat.wait_any(sid, 17, superseded=superseded, tail=19,
+                            result_text=result_text, terminal=terminal) == code
+    assert calls == [(sid, 17, {"superseded": superseded, "tail": 19,
+                               "result_text": result_text, "terminal": terminal})]

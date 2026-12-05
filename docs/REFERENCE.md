@@ -1146,8 +1146,13 @@ or `seat wait --socket "[ap:JOB]"`. CAST lists the host-only alias, whose machin
 `config/native-quick-workers.json`, not an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
 conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
-Info and wait retain delivery state, source/call identities and proof/residency qualifications; a pointer is not
-delivery. Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
+Ordinary wait prints one final bounded settlement: exact host/native ids, generation, work qualifiers, socket
+collection, delivery counts and at most three result samples (required unresolved results first), with retained run,
+sample artifact/manifest paths and the explicit `seat info agy-UUID` inspection command. Long diagnostic scalars are
+labelled truncated; range/frame arrays and tool/source content are not printed. `--tail` still controls the collected
+Result excerpt. `info` is the detailed inspection route and can be large; redirect it to a file when inspecting a
+long history. Delivery proof/residency qualifications remain visible; a pointer is not delivery.
+Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
 Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
