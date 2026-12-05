@@ -129,7 +129,7 @@ def program(report, handle):
 def test_native_family_is_visible_without_fabricated_quota(tmp_path):
     conn = f3_ledger(tmp_path / "native.db")
     try:
-        report = build(conn)
+        report = build(conn, replay=False, cards={})
     finally:
         conn.close()
     neon = family(report, "neon")

@@ -875,7 +875,8 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     calls = read_spend(conn, now - SPEND_WINDOW, until)
     spend = aggregate_spend(calls, now=now, family_points=primary_family_points(logins))
     families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
-    for native in native_quick_workers().values():
+    # Current launch capability is not a historical meter observation.
+    for native in (() if replay else native_quick_workers().values()):
         family = native.get("family")
         if family and native.get("quota_note") and not any(row["family"] == family for row in families):
             families.append({"family": family, "band": None, "decided_by": None, "windows": [],
