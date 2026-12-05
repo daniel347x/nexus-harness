@@ -6,12 +6,13 @@
 // draft or the Send target. A handle opened from it goes to the host's opener. Today's host is View's full-frame sheet
 // (glimpse.js, on the desktop and the phone alike); a later pane mounts the very same component.
 // The data model is the CLI's JSON envelope as it comes (no printed text is read, no status is rebuilt here); this file
-// lays it out as blocks: a list grouped by Running / Needs you / Finished, then one program's card, summary, Conductors'
-// latest words and busy sessions, every block with its own honest age (the snapshot's asOf apart from the summary's at).
+// lays it out as blocks: a list grouped by Running / Needs you / Paused / Finished, then one program's card, summary,
+// Conductors' latest words and busy sessions, every block with its own honest age (the snapshot's asOf apart from the
+// summary's at). ⏸ means a program Dan has paused and nothing else (U03 [ap:2UPBBM] §5.5); Needs you is ✋.
 const opcBoom = (() => {
   const SCHEMA = 1, WINDOW = '48h', TICK_MS = 15000;
-  const GROUPS = [['running', '▶', 'Running'], ['needs_you', '⏸', 'Needs you'], ['finished', '✓', 'Finished']];
-  const GLYPH = {running: '▶', needs_you: '⏸', finished: '✓'};
+  const GROUPS = [['running', '▶', 'Running'], ['needs_you', '✋', 'Needs you'], ['paused', '⏸', 'Paused'], ['finished', '✓', 'Finished']];
+  const GLYPH = {running: '▶', needs_you: '✋', paused: '⏸', finished: '✓'};
   const SOURCES = {opencode: 'OpenCode', claude: 'Claude Code'};
 
   // ---- time: wire stamps are Unix milliseconds (null = unknown); "now" is the pane server's clock, carried across by
@@ -254,7 +255,10 @@ const opcBoom = (() => {
       const c = payload.counts || {}, unsure = missingSources(payload).length || payload.status === 'partial' ? '?' : '';
       const n = k => (Number.isSafeInteger(c[k]) ? c[k] : '?');
       const line = el('div', 'boom-counts');
-      line.append(el('span', 'boom-count', '▶ ' + n('running') + unsure + ' running'), el('span', 'boom-count', '⏸ ' + n('needs_you') + ' need you'),
+      // the envelope carries counts.paused only when a program is paused (oc_view_now): read as counts.paused || 0
+      const paused = Number.isSafeInteger(c.paused) ? c.paused : 0;
+      line.append(el('span', 'boom-count', '▶ ' + n('running') + unsure + ' running'), el('span', 'boom-count', '✋ ' + n('needs_you') + ' need you'),
+        ...(paused > 0 ? [el('span', 'boom-count', '⏸ ' + paused + ' paused')] : []),
         el('span', 'boom-count', '✓ ' + n('finished') + ' finished'), el('span', 'boom-count', n('jobs') + ' jobs (' + n('runningJobs') + unsure + ' running)'));
       return line;
     }

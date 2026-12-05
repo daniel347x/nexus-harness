@@ -10,6 +10,11 @@ it: a pane killed while a child runs leaves no orphan retrying a daemon that nev
 running when the pane stopped is looked at again ten minutes later (the script looks before it writes, so a retry
 never doubles a seal).
 
+A ⏸ Pause or ▶ Unpause press (U03 [ap:2UPBBM] §6.9) is an entry too, one program at a time and never a batch (there
+is no bulk Pause): the worker runs the pause record's one writer, `oc.sh pause ‹core› --by Dan --via app:… --json`
+(`--undo` to unpause), whose reply is the seal's envelope with the same refusal classes, so every rule below holds for
+it (an `uncertain` write is looked at again, never re-sent blind: the script finds the asked state and answers no-op).
+
 Classes, as the queue sees them (the script's refusal classes):
 - account (WFB, blocked writes, a rate limit, an unexpected 403): everything pauses until Dan presses Resume;
   nothing is re-sent by itself.
@@ -48,6 +53,8 @@ LOCKED_AFTER = 60.0           # "Still sealing elsewhere": back of the queue, th
 KEEP_FINISHED = 400           # finished entries kept for their rows and toasts
 VIAS = ('app:phone', 'app:desktop')
 OUTCOMES = ('auto', 'completed', 'stopped')
+ACTIONS = ('seal', 'release', 'release_revoke', 'pause', 'unpause')
+SINGLE = ('pause', 'unpause')  # Dan's ⏸ / ▶ on one program's ⋯: one item, never a batch (U03: no bulk Pause)
 
 
 class QueueError(Exception):
@@ -130,7 +137,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release and Revoke release (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal or release --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, path=None, lock=None, *, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -188,11 +195,14 @@ class SealQueue:
     # ------------------------------------------------------------------ requests
 
     def submit(self, items, *, via, batch=False, action='seal'):
-        """Queue Seal, Release or Revoke release; → the new entries. Seal items also take outcome and clear_star."""
+        """Queue Seal, Release, Revoke release, Pause or Unpause; → the new entries. Seal items also take outcome and
+        clear_star. Pause and Unpause are Dan's press on one program's ⋯: exactly one item and never a batch."""
         if via not in VIAS:
             raise QueueError(f'via must be one of {VIAS}')
-        if action not in ('seal', 'release', 'release_revoke'):
-            raise QueueError('action must be seal, release or release_revoke')
+        if action not in ACTIONS:
+            raise QueueError('action must be seal, release, release_revoke, pause or unpause')
+        if action in SINGLE and (batch or len(items) != 1):
+            raise QueueError(f'{action} takes one program at a time, never a batch (no bulk Pause)')
         batch_id = uuid.uuid4().hex[:10] if batch else None
         new = []
         for item in items:
@@ -291,6 +301,9 @@ class SealQueue:
         return self._change(change)
 
     def argv(self, entry):
+        if entry['action'] in SINGLE:   # the pause record's one writer (U03 §5.3); Dan's press, its door
+            return ['bash', str(OC_SH), 'pause', entry['core'], '--by', 'Dan', '--via', entry['via'], '--json'] + (
+                ['--undo'] if entry['action'] == 'unpause' else [])
         if entry['action'] in ('release', 'release_revoke'):
             return ['bash', str(OC_SH), 'release', entry['core'], '--via', entry['via'], '--json',
                     '--by', 'Dan', '--reason', 'pressed Release in the Manager App'] + (

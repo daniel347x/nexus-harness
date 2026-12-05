@@ -110,7 +110,8 @@
       showcase:{},
       bookmarks:{}, sessionNotes:{}, sessionNotesAvailable:null,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false,
-        progress:new Map(),progressNextPoll:0,progressBusy:false},
+        progress:new Map(),progressNextPoll:0,progressBusy:false,
+        pauses:new Map()}, // U03: Program Core's pauses in force, core → {since, by, via, why, underlying}, from the cards answer
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
@@ -1172,7 +1173,7 @@
       if(saved){void list();void ocList();}
       inventory();void loadProgramCards(true);
     }
-    const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
+    const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',paused:'Paused',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
     // Every periodic card read is local-only; a fresh Workflowy read exists only in openProgramCards(core).
     async function loadProgramCards(afterWrite=false) {
       const cards=state.cards;if(cards.available===false)return;
@@ -1182,6 +1183,7 @@
         const data=await json('/api/program-cards',{},Infinity);
         if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
         cards.available=true;sealUpdate(data.seals); // the seal facts and queue ride this same answer; stars don't gate them
+        pauseUpdate(data.pauses); // so do Program Core's pauses (U03): rows, the Running strip and the phone read them
         if(revision!==state.starRevision || state.starWrites)return;
         cards.data=data;cards.cores=new Set(data.card_cores || []);
         for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
@@ -1348,6 +1350,13 @@
         })();
       } else if(!state.cards.data)void loadProgramCards();
     }
+    // A paused card's status (U03 §6.9): Paused · since Dec 5 · by Dan (+ · its question waits); the server's reason if
+    // the pauses block has not caught up with its group.
+    function pausedCardStatus(program) {
+      const pause=pauseOf(program.core);
+      if(!pause || typeof pause.since!=='number')return 'Paused · '+program.reason;
+      return 'Paused · since '+sealDay(pause.since*1000)+' · by '+(pause.by || 'Dan')+(pause.underlying==='halted'?' · its question waits':'');
+    }
     function paintProgramCards(force=false) {
       const cards=state.cards,popup=cards.popup,overlay=$('program-cards-overlay');if(!popup || !overlay)return;
       const selection=view?.getSelection?.(),selecting=selection && !selection.isCollapsed && overlay.contains(selection.anchorNode);
@@ -1357,7 +1366,7 @@
       const readOnly=popup.readOnly || !!state.archive,groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
       const seals=state.seals.data,shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error,readOnly,
         cards.undo.map(u=>u.length),cards.undoBusy,
-        seals?[seals.sealed,seals.reopened,seals.queue?.paused,seals.queue?.entries,[...state.seals.pending]]:null]); // not the queue's as_of
+        seals?[seals.sealed,seals.reopened,seals.queue?.paused,seals.queue?.entries,[...state.seals.pending]]:null,[...cards.pauses]]); // not the queue's as_of
       const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
       if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
       const oldTop=body.scrollTop,edge=body.getBoundingClientRect().top;
@@ -1399,12 +1408,13 @@
         if(group.key!=='single')section.append(element('h2',CARD_GROUP_NAMES[group.key]+' · '+group.programs.length));
         const grid=element('div',undefined,'program-cards-grid');
         for(const program of group.programs) {
-          const collapsed=!popup.core && ['forgettable','unjudged'].includes(group.key) && !popup.expanded.has(program.core);
+          const collapsed=!popup.core && ['paused','forgettable','unjudged'].includes(group.key) && !popup.expanded.has(program.core);
           const card=element('article',undefined,'program-card');card.dataset.core=program.core;card.dataset.group=program.group;card.classList.toggle('collapsed',collapsed);
           const head=element('div',undefined,'program-card-head');
           const name=cardButton((collapsed?'▸ ':'')+program.title,'program-card-name',()=>{if(popup.expanded.has(program.core))popup.expanded.delete(program.core);else popup.expanded.add(program.core);paintProgramCards(true);});
           name.setAttribute('aria-expanded',String(!collapsed));name.title=program.root;head.append(name);card.append(head);
-          card.append(element('div',readOnly?'Current card · not an archived snapshot':CARD_GROUP_NAMES[program.group]+' · '+program.reason+(program.starred===false?' · Not starred':''),'program-card-status'));
+          card.append(element('div',readOnly?'Current card · not an archived snapshot':(program.group==='paused'?pausedCardStatus(program):
+            CARD_GROUP_NAMES[program.group]+' · '+program.reason)+(program.starred===false?' · Not starred':''),'program-card-status'));
           const sealLine=sealControl(program.core,'line',program);if(sealLine)card.append(sealLine);
           const content=element('div',undefined,'program-card-content');
           const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
@@ -1472,6 +1482,34 @@
     const UNKEEP_TITLE='Remove only the Keep mark, leaving its star and program records unchanged. Normal card grouping and automatic quick-program sealing rules apply again.';
     const RELEASE_TITLE="For full programs, let finished, already-frozen pages leave Workflowy at the daily archive after a two-day grace; unfinished and pinned pages stay, and later work cancels the release. For quick programs, Release moves no pages at the daily archive: they leave whole when sealed. Keep, not Release, prevents automatic sealing of a done quick program. A manual archive cut can still use a quick program's release.";
     const REVOKE_RELEASE_TITLE='Undo the last Release recorded here for pages that have not moved. Later work may already have cancelled it; this is an app receipt, not a fresh release status check.';
+    // Dan's ⏸ (U03 [ap:2UPBBM] §6.9): one press each, no confirmation; the writer refuses in the same words.
+    const PAUSE_TITLE='Set this program aside: it is never sealed by age or offered for seal, and nothing it waits on you for is closed. Release still works on a full program; your own Seal ends the pause.';
+    const UNPAUSE_TITLE='Lift the pause: it starts nothing; the program reads as it did before.';
+    const PAUSE_BUSY_TITLE='Working now: pause it once its work stops';
+    const PAUSE_ARCHIVED_TITLE='Its record has left Workflowy: new work is a new program';
+    // Program Core's pauses in force ride the ten-second cards answer as `pauses` (pane_program_cards.snapshot): the one
+    // source of every ⏸ here. Nothing in the browser decides a pause; a missing or malformed block reads as none.
+    function pauseUpdate(block) {
+      state.cards.pauses=new Map(block && typeof block==='object' && !Array.isArray(block)?Object.entries(block).filter(([,p])=>p && typeof p==='object'):[]);
+    }
+    const pauseOf=core=>state.cards.pauses?.get(core) || null;
+    // quick or full, for a paused program's ⋯ (no Release on a paused quick one): the status scan's record, else the
+    // card's, else the Programs tree's launch stamp; null when none says.
+    function programKind(core,program=state.cards.byCore.get(core)) {
+      const kind=state.seals.scanRows.get(core)?.kind || program?.kind || state.tree?.programs.find(p=>p.core===core)?.kind;
+      return kind==='quick' || kind==='full'?kind:null;
+    }
+    // The row's own activity: a member of the program busy now (the busy count Programs and Running already show).
+    const programBusy=core=>activityOf('p:'+core).kids.busy>0;
+    // ⏸ paused · since Dec 5 (+ · its question waits), Program Core's words (U03 §5.5), in its own span on the row line.
+    function pauseMarker(pause) {
+      const at=typeof pause.since==='number' && Number.isFinite(pause.since)?pause.since*1000:null,day=at?sealDay(at):'?',halted=pause.underlying==='halted';
+      const marker=element('span','⏸ paused · since '+day+(halted?' · its question waits':''),'program-pause-marker');
+      marker.title=['Paused by '+(pause.by || 'Dan')+' since '+day+(pause.via?' (via '+pause.via+')':''),pause.why?'Why: '+pause.why:null,
+        halted?'Its question waits on its card and comes back to Needs you when you unpause.':null,
+        'Never sealed by age or offered for seal. ▶ Unpause is in ⋯.'].filter(Boolean).join('\n');
+      return marker;
+    }
     const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
     // A status's "as of": 14:20 today, else Oct 14 14:20 (clock without the seconds).
     const asOf=seconds=>{const at=clock(seconds);return at.length===8?at.slice(0,5):at;};
@@ -1492,11 +1530,11 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. The seal marker keeps its exact text with the lock in a dedicated inline span for surface-local placement. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
+    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. U03 ⏸: an unsealed, unpaused program's ⋯ ends with ⏸ Pause (disabled, with the writer's words, while a member is busy or its record has left Workflowy); a paused one (Program Core's pauses from the cards answer) offers ▶ Unpause first, then Keep, its own 🔒 Seal and, for a full program only, Release and Revoke release, never Seal and accept; one press each through the seal queue, no confirmation. Its row line carries ⏸ paused · since … in its own span and its card no seal buttons. The seal marker keeps its exact text with the lock in a dedicated inline span for surface-local placement. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Seal and Release need the live list and a running queue; Keep below uses only the existing stars owner.
-      const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;
+      const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue,pause=pauseOf(core);
       const archivedAt=state.archive?.units.find(u=>u.program===core)?.sealedAt; // 📦 History's own record of the seal (seconds)
       // The status scan's row (an unsealed program) or its hourly seal-note row (a sealed one).
       const row=seals.scanRows.get(core),note=facts?.sealed?seals.notes.get(core):null;
@@ -1513,7 +1551,7 @@
           ()=>changeProgramCards('keep',[core]),kept?UNKEEP_TITLE:KEEP_TITLE);
         button.disabled=state.cards.pending.has(core);button.setAttribute('aria-pressed',String(kept));keep.push(button);
       }
-      if(!facts && !(place==='line' && archivedAt))return place==='line'?null:keep;
+      if(!facts && !(place==='line' && (archivedAt || pause)))return place==='line'?null:keep;
       const seal=(outcome,clear=false)=>()=>sealPost({action:'seal',via,items:[{core,outcome,clear_star:clear}]},[core]);
       if(place==='menu') {
         if(!live || facts.active)return keep;
@@ -1525,13 +1563,22 @@
             'Reopen this program: it can be resumed again, and its conversations no longer trim'+(star?'. The ★ its seal cleared comes back.':''))];
         }
         if(row?.finish)return [...keep,press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
-        return [...keep,press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
-          press('📤 Release','program-release',()=>sealPost({action:'release',via,items:[{core}]},[core]),RELEASE_TITLE),
-          facts.release?press('↩ Revoke release','program-release-revoke',()=>sealPost({action:'release_revoke',via,items:[{core}]},[core]),REVOKE_RELEASE_TITLE):null,
-          cardDone(program) || row?.finished?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its record says finished'):null].filter(Boolean);
+        const sealItem=press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on');
+        const release=[press('📤 Release','program-release',()=>sealPost({action:'release',via,items:[{core}]},[core]),RELEASE_TITLE),
+          facts.release?press('↩ Revoke release','program-release-revoke',()=>sealPost({action:'release_revoke',via,items:[{core}]},[core]),REVOKE_RELEASE_TITLE):null];
+        // Paused (U03): ▶ Unpause first; Dan's own Seal still works and ends the pause; Release only for a full program
+        // (a quick one sheds nothing before its seal); never Seal and accept, never an offer.
+        if(pause)return [press('▶ Unpause','program-unpause',()=>sealPost({action:'unpause',via,items:[{core}]},[core]),UNPAUSE_TITLE),
+          ...keep,sealItem,...(programKind(core,program)==='full'?release:[])].filter(Boolean);
+        const pauseItem=press('⏸ Pause','program-pause',()=>sealPost({action:'pause',via,items:[{core}]},[core]),PAUSE_TITLE);
+        const refused=programBusy(core)?PAUSE_BUSY_TITLE:row?.archived?PAUSE_ARCHIVED_TITLE:null; // the writer's own refusals
+        if(refused){pauseItem.disabled=true;pauseItem.title=refused;}
+        return [...keep,sealItem,...release,
+          cardDone(program) || row?.finished?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its record says finished'):null,
+          pauseItem].filter(Boolean);
       }
       if(place==='card') {
-        if(!live || facts.active || facts.sealed)return [];
+        if(!live || facts.active || facts.sealed || pause)return []; // a paused card offers no seal buttons (U03)
         if(program?.owed?.items?.length)return [press('Accept it','program-card-accept',seal('completed',true),'Seal it as completed and clear its star'),
           press('Just stop it','program-card-stop',seal('stopped',true),'Seal it as stopped and clear its star')];
         return [press('Seal & clear','program-card-seal',seal('auto',true),'Seal it (completed when its card says done with nothing owed, else stopped) and clear its star')];
@@ -1547,6 +1594,7 @@
         line.append(marker);
         if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. ★ keeps its conversations.','program-seal-note'));
       }
+      if(pause && !facts?.sealed)line.append(pauseMarker(pause)); // U03: beside where a seal marker sits
       if(facts?.sealed?note?.root_archived:row?.archived)line.append(element('span','🗄️ record archived','program-seal-archived'));
       const status=inList && state.sealStatus?.get(core);
       if(status) {
@@ -1561,16 +1609,20 @@
       const active=live && facts.active;
       if(active) {
         const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen',
-          releasing=active.action==='release',revoking=active.action==='release_revoke';
-        row.append(element('span',active.state==='running'?(reopen?'Unsealing…':releasing?'Releasing…':revoking?'Revoking release…':'Sealing…'):
-          (reopen?'Unseal queued':releasing?'Release queued':revoking?'Revoke release queued':'Queued'),'program-seal-state'));
+          releasing=active.action==='release',revoking=active.action==='release_revoke',
+          pausing=active.action==='pause',unpausing=active.action==='unpause';
+        row.append(element('span',active.state==='running'?(reopen?'Unsealing…':releasing?'Releasing…':revoking?'Revoking release…':
+          pausing?'Pausing…':unpausing?'Unpausing…':'Sealing…'):
+          (reopen?'Unseal queued':releasing?'Release queued':revoking?'Revoke release queued':
+            pausing?'Pause queued':unpausing?'Unpause queued':'Queued'),'program-seal-state'));
         if(active.message)row.append(element('span',active.message,'program-seal-message'));
         if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
         line.append(row);
       }
       for(const e of live?facts.problems:[]) {
         const row=element('span',undefined,'program-seal-refusal');
-        row.append(element('span',e.message || (e.state==='uncertain'?'Couldn’t confirm the seal.':'The seal was refused.'),'program-seal-message'),
+        const what=e.action==='pause' || e.action==='unpause'?'pause':'seal';
+        row.append(element('span',e.message || (e.state==='uncertain'?'Couldn’t confirm the '+what+'.':'The '+what+' was refused.'),'program-seal-message'),
           press('✕','program-seal-dismiss',()=>sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
         line.append(row);
       }
@@ -1584,7 +1636,8 @@
         const data=await json('/api/program-seal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,...body})},Infinity);
         if(data?.schemaVersion!==1)throw Error('invalid seal schema');
         sealUpdate(data);return data;
-      } catch(e) {notice((body.action==='release' || body.action==='release_revoke'?'Release':'Seal')+' request was not saved: '+e.message,true);return null;}
+      } catch(e) {notice((body.action==='release' || body.action==='release_revoke'?'Release':body.action==='pause'?'Pause':
+        body.action==='unpause'?'Unpause':'Seal')+' request was not saved: '+e.message,true);return null;}
       finally {for(const core of cores)seals.pending.delete(core);sealRepaint();}
     }
     function sealRepaint() {paintProgramCards(true);inventory();}
@@ -1633,7 +1686,7 @@
     //   id=opc-pane@sealGroup,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One seal filter's membership: ⏳ Not finished and 🔓 Finished, not sealed take every unsealed program the app knows (live program rows plus scan rows, whatever the time window; a live or busy member makes it Running), 🔓 hiding ★ programs unless shown; 🔒 Sealed takes the index's sealed programs in the live list and counts the rest as elsewhere, which sealHead offers to reach through Everything live (in 📦 History, the loaded units with sealedAt). Scan-only programs draw as scanProgramRow; each row's status word, as of and Owed go to state.sealStatus.,
+    //   comment=One seal filter's membership: ⏳ Not finished and 🔓 Finished, not sealed take every unsealed program the app knows (live program rows plus scan rows, whatever the time window; a live or busy member makes it Running; Program Core's pause from the cards answer makes it Paused, in ⏳ with its marker and never in 🔓, U03), 🔓 hiding ★ programs unless shown; 🔒 Sealed takes the index's sealed programs in the live list and counts the rest as elsewhere, which sealHead offers to reach through Everything live (in 📦 History, the loaded units with sealedAt). Scan-only programs draw as scanProgramRow; each row's status word, as of and Owed go to state.sealStatus.,
     // ]
     function sealGroup(filter,tree) {
       const seals=state.seals,sealed=seals.data?.sealed || {},live=new Map(tree.programs.map(p=>[p.core,p])),status=new Map();state.sealStatus=status;
@@ -1646,11 +1699,12 @@
         if(!state.archive)group.elsewhere=[...cores].filter(core=>!live.has(core)).length;
       } else for(const core of new Set([...live.keys(),...seals.scanRows.keys()])) {
         if(Object.hasOwn(sealed,core))continue;
-        const p=live.get(core),row=seals.scanRows.get(core),running=!!p && (p.live || p.active);
-        const word=running?'Running':row?.word || 'Status unknown';
+        const p=live.get(core),row=seals.scanRows.get(core),running=!!p && (p.live || p.active),paused=!!pauseOf(core);
+        // Program Core's pause (the cards answer, ten seconds fresh) outranks the half-hourly scan's word: never Finished
+        const word=paused?'Paused':running?'Running':row?.word || 'Status unknown';
         if((word==='Finished')!==(filter==='seal:finished'))continue;
         if(filter==='seal:finished' && !seals.showStarred && Object.hasOwn(state.stars,'program:'+core)){group.hidden++;continue;}
-        status.set(core,{status:running?word:row?.status || word,asOf:running?null:row?.as_of || null,owed:Array.isArray(row?.owed)?row.owed:[]});
+        status.set(core,{status:paused || running?word:row?.status || word,asOf:paused || running?null:row?.as_of || null,owed:Array.isArray(row?.owed)?row.owed:[]});
         if(p)group.programs.push(p);else group.scanOnly.push(row);
       }
       group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
@@ -1798,7 +1852,8 @@
     // What each bulk action would do for the ticked programs, from the facts the row's own ⋯ reads: ★ and 📌 from the
     // marks; Seal for every program its ⋯ offers a seal (Finish for a seal missing its index line, Seal again for a
     // lost seal record), none already queued or sealing; Seal and accept only where its ⋯ offers it (cardDone, or the
-    // status scan says finished). Release uses the same unsealed, not-queued set, excluding a half-written seal.
+    // status scan says finished), never for a paused program. Release uses the same unsealed, not-queued set, excluding a
+    // half-written seal and a paused quick program (U03: its ⋯ offers none). There is no bulk Pause.
     // Keep / Remove Keep use the card's existing active-star mark, independently of seal facts.
     function bulkPlan() {
       const seals=state.seals,live=!state.archive && !!seals.data?.queue;
@@ -1815,8 +1870,9 @@
         if(facts.sealed){if(seals.notes.get(core)?.state==='lost')plan.seal.push({core,outcome:'stopped'});continue;}
         if(row?.finish){plan.seal.push({core,outcome:'auto'});continue;}
         plan.seal.push({core,outcome:'stopped'});
-        plan.release.push({core});if(facts.release)plan.release_revoke.push({core});
-        if(cardDone(state.cards.byCore.get(core)) || row?.finished)plan.accept.push({core,outcome:'completed'});
+        const paused=!!pauseOf(core); // Dan's ⏸ (U03): never offered for seal; a quick one sheds nothing before its seal
+        if(!paused || programKind(core)==='full'){plan.release.push({core});if(facts.release)plan.release_revoke.push({core});}
+        if(!paused && (cardDone(state.cards.byCore.get(core)) || row?.finished))plan.accept.push({core,outcome:'completed'});
       }
       return plan;
     }
