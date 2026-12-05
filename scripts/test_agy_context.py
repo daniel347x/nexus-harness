@@ -1,0 +1,163 @@
+"""P1 bound context and source-continuity checks; no native inference or account access."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import uuid
+
+import pytest
+
+from claude_headless.agy_context import Transcript, context_report
+from claude_headless.agy_delivery import Delivery
+from claude_headless.store import Store, private_dir
+import agy_context_mcp
+
+
+def record_at(tmp_path, *, generation=1, native=None):
+    sid = str(uuid.uuid4())
+    native = native or str(uuid.uuid4())
+    run = private_dir(tmp_path / 'runs' / sid)
+    return {'host_uuid': sid, 'execution_id': 'agy-' + sid, 'generation': generation,
+            'native_session_id': native, 'run_dir': str(run), 'model': 'gemini-4-neon',
+            'effort': 'xhigh', 'owner': 'owned', 'durability': 'verified',
+            'context_epoch': 0, 'choices': {'verified': True, 'native_model_id': 'gemini-4-neon-xhigh'},
+            'reported_window': 1048576, 'reported_window_cursor': 'fixture usage update',
+            'context_target': .90}
+
+
+def model_row(step=1, **changes):
+    return {'step_index': step, 'status': 'DONE', 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+            'model': 'gemini-4-neon-xhigh', 'input_tokens': 100, 'cache_read_tokens': 20,
+            'output_tokens': 7, 'created_at': '2026-12-05T06:00:00Z', 'content': 'fixture answer', **changes}
+
+
+def source_at(tmp_path, record, rows):
+    root = tmp_path / 'native' / record['native_session_id']
+    path = root / '.system_generated/logs/transcript_full.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b''.join((json.dumps(row, ensure_ascii=False) + '\n').encode() for row in rows))
+    return {'conversationId': record['native_session_id'], 'artifactDirectoryPath': str(root),
+            'transcriptPath': str(path), 'modelName': 'gemini-4-neon-xhigh'}
+
+
+def test_bound_context_and_delivery_visibility(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        a, b = record_at(tmp_path), record_at(tmp_path, generation=2)
+        for record in (a, b):
+            store.agy_put('execution', record['host_uuid'], record)
+        delivery = Delivery(store, a)
+        before = context_report(store, a, delivery, now=1000)
+        assert before['occupancy'] is None and not before['ok']
+        assert before['delivery']['results'] == []
+        payload = source_at(tmp_path, a, [model_row()])
+        source = Transcript(store, a).observe(payload, arrival=900)
+        assert source['ok']
+        report = context_report(store, a, delivery, now=1000)
+        assert report['ok'] and report['occupancy'] == 120
+        assert report['output_tokens'] == 7 and report['occupancy'] != 127
+        assert report['reported_window'] == 1048576
+        assert report['planning_reference']['tokens'] == 498303
+        assert report['advisory']['target_tokens'] == int(498303 * .90)
+        assert report['age_seconds'] == 100
+        assert report['source_timestamp'] == '2026-12-05T06:00:00Z'
+        assert report['clock']['utc'] != report['source_timestamp']
+        assert report['clock']['new_york'].endswith('-05:00')
+        assert report['effective_compaction_threshold'] is None
+        assert context_report(store, b, Delivery(store, b))['occupancy'] is None
+        assert report['generation'] == 1 and report['native_session_id'] == a['native_session_id']
+        delivery.failure({'conversationId': a['native_session_id'],
+                          'toolCall': {'name': 'mcp_workflowy_node', 'id': 'call missing'}},
+                         'missing native original', 1)
+        pending = context_report(store, a, delivery)
+        assert not pending['delivery']['complete']
+        assert pending['delivery']['results'][0]['state'] == 'incomplete'
+        assert pending['delivery']['required_incomplete']
+        a.pop('reported_window')
+        assert context_report(store, a, delivery)['reported_window'] is None
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('fault', ['partial', 'prefix', 'replacement', 'foreign', 'cropped',
+                                   'model', 'negative', 'missing usage', 'old generation'])
+def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        payload = source_at(tmp_path, record, [model_row()])
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['ok']
+        path = Path(payload['transcriptPath'])
+        if fault == 'partial':
+            with path.open('ab') as file:
+                file.write(b'{"step_index":2')
+        elif fault == 'prefix':
+            path.write_bytes(path.read_bytes().replace(b'fixture answer', b'changed answer'))
+        elif fault == 'replacement':
+            other = path.with_suffix('.new')
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+        elif fault == 'foreign':
+            payload['conversationId'] = str(uuid.uuid4())
+        elif fault == 'cropped':
+            payload['transcriptPath'] = str(path.with_name('transcript.jsonl'))
+        elif fault in ('model', 'negative', 'missing usage'):
+            row = model_row(2)
+            if fault == 'model':
+                row['model'] = 'another native model'
+            elif fault == 'negative':
+                row['input_tokens'] = -1
+            else:
+                row.pop('cache_read_tokens')
+            with path.open('ab') as file:
+                file.write((json.dumps(row) + '\n').encode())
+        elif fault == 'old generation':
+            record['generation'] = 2
+            observer = Transcript(store, record)
+            # A new generation has no copied native usage, even with the same native id.
+            assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+            return
+        observer.observe(payload)
+        result = context_report(store, record, Delivery(store, record))
+        assert result['ok'] is False and result['occupancy'] is None
+        assert result['reason'] and result['input_tokens'] is None
+    finally:
+        store.db.close()
+
+
+def test_checkpoint_changes_epoch_and_never_claims_old_residency(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        payload = source_at(tmp_path, record, [model_row(), {
+            'step_index': 2, 'status': 'DONE', 'source': 'SYSTEM', 'type': 'CHECKPOINT',
+            'content': 'native summary'}])
+        source = Transcript(store, record).observe(payload)
+        assert source['ok'] and record['context_epoch'] == 1
+        result = context_report(store, record, Delivery(store, record))
+        assert result['occupancy'] is None and 'epoch' in result['reason']
+    finally:
+        store.db.close()
+
+
+def test_context_adapter_empty_schema_and_private_generation(tmp_path):
+    seen = []
+    bound = {'execution_id': 'agy-' + str(uuid.uuid4()), 'generation': 3, 'binding': 'secret fixture token'}
+
+    def call(method, **params):
+        seen.append((method, params))
+        return {'ok': False, 'reason': 'first invocation unavailable', 'delivery': {'results': []}}
+
+    tools = agy_context_mcp.handle({'id': 1, 'method': 'tools/list'}, bound, '/unused')
+    assert tools['result']['tools'][0]['inputSchema'] == {
+        'type': 'object', 'properties': {}, 'additionalProperties': False}
+    good = {'id': 2, 'method': 'tools/call', 'params': {'name': 'context_status', 'arguments': {}}}
+    answer = agy_context_mcp.handle(good, bound, '/unused', call=call)
+    assert seen == [('antigravity', {'operation': 'context', **bound})]
+    assert answer['result']['structuredContent']['delivery']['results'] == []
+    for args in ({'session': 'another'}, {'threshold': .2}, None, [], 'anything'):
+        bad = copy.deepcopy(good)
+        bad['params']['arguments'] = args
+        assert 'error' in agy_context_mcp.handle(bad, bound, '/unused', call=call)
+    assert len(seen) == 1

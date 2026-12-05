@@ -1,0 +1,359 @@
+"""Existing-host ACP integration with a private local peer; no real model or Workflowy call."""
+import asyncio
+import copy
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+import pytest
+
+from claude_headless.antigravity import (
+    HOOK_EVENTS, NATIVE_RUNTIME, OVERRIDES, PREAMBLE, QUICK_SOURCE, Runtime,
+    compose_quick_worker_prompt, phase)
+from claude_headless.client import Client, HostError
+from claude_headless.host import Host
+from claude_headless.seat_prompt import SEPARATOR
+from claude_headless.store import Store
+from test_agy_context import model_row, record_at, source_at
+
+
+PEER = r'''
+import json, os, pathlib, subprocess, sys, uuid
+native = str(uuid.uuid4())
+root = pathlib.Path(os.environ["AGY_TEST_BRAIN"]) / native
+transcript = root / ".system_generated/logs/transcript_full.jsonl"
+transcript.parent.mkdir(parents=True)
+step = 0
+values = {"model": "gemini-4-neon", "thought_level": "high"}
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+def options():
+    return [{"id": key, "currentValue": value, "options": [
+        {"value": item} for item in (["gemini-4-neon"] if key == "model" else ["high", "xhigh"])]}
+        for key, value in values.items()]
+def row(kind, source, content, **fields):
+    global step
+    item = dict(step_index=step, status="DONE", type=kind, source=source, content=content, **fields)
+    with transcript.open("ab") as out:
+        out.write((json.dumps(item, ensure_ascii=False) + "\n").encode())
+    step += 1
+def hook(event, **fields):
+    payload = dict(hookEventName=event, conversationId=native,
+                   artifactDirectoryPath=str(root), transcriptPath=str(transcript),
+                   modelName="gemini-4-neon-xhigh", **fields)
+    result = subprocess.run([sys.executable, "-B", os.environ["AGY_TEST_HOOK"]],
+                            input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        sys.stderr.write(result.stderr.decode())
+        sys.stderr.flush()
+    return json.loads(result.stdout or b"{}")
+for line in sys.stdin:
+    frame = json.loads(line)
+    method, params = frame.get("method"), frame.get("params", {})
+    if method == "initialize":
+        answer = {"protocolVersion": 1, "agentInfo": {"version": "local peer"},
+                  "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}}
+    elif method == "session/new":
+        answer = {"sessionId": native, "configOptions": options()}
+    elif method == "session/set_config_option":
+        values[params["configId"]] = params["value"]
+        answer = {"configOptions": options()} if not os.environ.get("AGY_TEST_ACK_ONLY") else {}
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": native, "update": {"sessionUpdate": "config_option_update", "configOptions": options()}}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text != "lost reply":
+            row("USER_INPUT", "SYSTEM_SDK" if text == "SDK only" else "USER_EXPLICIT",
+                "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>")
+        hook("SessionStart")
+        hook("PreInvocation", initialNumSteps=step, invocationNum=0)
+        row("PLANNER_RESPONSE", "MODEL", "fixture answer", model="gemini-4-neon-xhigh",
+            input_tokens=100, cache_read_tokens=20, output_tokens=7,
+            created_at="2026-12-05T06:00:00Z")
+        hook("PostInvocation", initialNumSteps=step - 1, invocationNum=0)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": native, "update": {"sessionUpdate": "usage_update", "used": 127, "size": 1048576}}})
+        hook("Stop", executionNum=0, fullyIdle=text != "background", terminationReason="NO_TOOL_CALL", error="")
+        if text == "lost reply":
+            continue
+        answer = {"stopReason": "end_turn"}
+    elif method == "session/close":
+        answer = {}
+    else:
+        answer = {}
+    emit({"jsonrpc": "2.0", "id": frame["id"], "result": answer})
+'''
+
+
+async def until(predicate):
+    # This is an offline fixture observer budget, never a native worker deadline.
+    async with asyncio.timeout(15):
+        while not predicate():
+            await asyncio.sleep(.01)
+
+
+class Harness:
+    def __init__(self, tmp_path, *, ack_only=False):
+        self.tmp_path, self.ack_only = tmp_path, ack_only
+        self.peer = tmp_path / 'peer.py'
+        self.peer.write_text(PEER)
+        self.host = Host(tmp_path / 'host', tmp_path / 'host.sock',
+                         launch_builder=lambda **kwargs: None, auth_check=lambda: {},
+                         agy_launch_builder=self.builder)
+        self.serving = None
+        self.client = Client(self.host.socket_path)
+
+    def builder(self, record, binding):
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
+                   AGY_CONTEXT_EXECUTION_ID=record['execution_id'], AGY_CONTEXT_GENERATION=str(record['generation']),
+                   AGY_CONTEXT_BINDING=binding, AGY_CONTEXT_HOST_SOCKET=str(self.host.socket_path),
+                   AGY_SCRIPTS=str(Path(__file__).resolve().parent),
+                   AGY_TEST_BRAIN=str(self.tmp_path / 'brain'),
+                   AGY_TEST_HOOK=str(Path(record['run_dir']) / 'hook.py'))
+        if self.ack_only:
+            env['AGY_TEST_ACK_ONLY'] = '1'
+        return {'argv': [sys.executable, '-u', str(self.peer)], 'env': env, 'mcp_servers': [],
+                'safe': {'binary_path': str(self.peer), 'binary_sha256': hashlib.sha256(self.peer.read_bytes()).hexdigest(),
+                         'transport': 'pipes', 'channels_off_reason': 'private fake peer ordinary pipes'}}
+
+    async def start(self):
+        self.serving = asyncio.create_task(self.host.serve())
+        await until(lambda: self.host.socket_path.exists())
+
+    async def launch(self, **changes):
+        facts = {'host_uuid': str(uuid.uuid4()), 'model': 'gemini-4-neon', 'effort': 'xhigh',
+                 'system_prompt': 'complete fixture append', 'doctrine_source': str(QUICK_SOURCE),
+                 'agent': 'quick-neon-xhigh', 'program': '[ap:PROG]', 'socket': '[ap:SOCKET]',
+                 'parent': None, 'labels': {'kind': 'seat', 'quick': True}, 'context_target': .90, **changes}
+        record = await self.client.acall('antigravity', operation='launch', **facts)
+        session = self.host.antigravity.sessions[record['host_uuid']]
+        await session.ready.wait()
+        return facts, session
+
+    async def finish(self):
+        for session in self.host.antigravity.sessions.values():
+            if session.process is not None and session.process.returncode is None:
+                if session.record.get('native_session_id'):
+                    await session.close()
+                else:
+                    session.process.stdin.close()
+                    await session.process.wait()
+        self.serving.cancel()
+        await asyncio.gather(self.serving, return_exceptions=True)
+        self.host.store.db.close()
+        os.close(self.host.host_lock)
+
+
+def test_complete_append_and_private_hooks(tmp_path):
+    composed = compose_quick_worker_prompt('quick-neon-xhigh', strict=True)
+    raw = QUICK_SOURCE.read_bytes()
+    expected = raw.decode()
+    for name, anchor, replacement in OVERRIDES:
+        assert expected.count(anchor) == 1
+        expected = expected.replace(anchor, replacement, 1)
+    assert composed['text'] == SEPARATOR.join((PREAMBLE.strip(), expected.strip(), NATIVE_RUNTIME.strip())) + '\n'
+    assert composed['sources'] == [{'path': str(QUICK_SOURCE), 'sha256': hashlib.sha256(raw).hexdigest()}]
+    assert composed['prompt_sha256'] == hashlib.sha256(composed['text'].encode()).hexdigest()
+    assert not composed['warnings'] and not composed['drifted']
+    assert 'Claude Code never compacts' not in composed['text']
+    assert 'mcp_context_context_status' in composed['text'] and 'tool data' in composed['text']
+    drifted = tmp_path / 'doctrine.md'
+    drifted.write_bytes(raw.replace(OVERRIDES[0][1].encode(), b'Changed native mechanics anchor.'))
+    warning = compose_quick_worker_prompt('quick-neon-xhigh', source=drifted)
+    assert warning['drifted'] == ['native-workdir'] and warning['warnings']
+    with pytest.raises(ValueError, match='DOCTRINE DRIFT'):
+        compose_quick_worker_prompt('quick-neon-xhigh', source=drifted, strict=True)
+
+    async def scenario():
+        rig = Harness(tmp_path / 'runtime')
+        await rig.start()
+        try:
+            _, a = await rig.launch(system_prompt=composed['text'])
+            _, b = await rig.launch(system_prompt=composed['text'])
+            assert a.record['cwd'] != b.record['cwd'] and a.record['cwd'] != str(QUICK_SOURCE.parent)
+            for session in (a, b):
+                path = Path(session.record['cwd']) / '.agents/hooks.json'
+                hooks = json.loads(path.read_text())['engine-room']
+                assert set(hooks) == set(HOOK_EVENTS)
+                assert all(len(handlers) == 1 for handlers in hooks.values())
+                assert session.binding not in path.read_text()
+                assert Path(session.record['run_dir'], 'system-prompt.txt').read_text() == composed['text']
+                control = next(row for row in rig.host.store.agy_records('control', session.sid)
+                               if row.get('method') == 'session/new')
+                assert control['request']['params']['_meta']['antigravity']['systemPrompt']['append'] == composed['text']
+                assert control['request']['params']['cwd'] == session.record['cwd']
+        finally:
+            await rig.finish()
+    (tmp_path / 'runtime').mkdir()
+    asyncio.run(scenario())
+
+
+def test_choices_and_first_use_scope(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            facts, session = await rig.launch()
+            choices = session.record['choices']
+            assert choices['verified'] and choices['applied_effort'] == 'xhigh'
+            before = len(rig.host.store.agy_records('control', session.sid))
+            await session.ensure_choices(choices['readback'])
+            assert len(rig.host.store.agy_records('control', session.sid)) == before + 2
+            again = await rig.client.acall('antigravity', operation='launch', **facts)
+            assert again['host_uuid'] == session.sid and len(rig.host.antigravity.sessions) == 1
+            with pytest.raises(HostError, match='changed launch facts'):
+                await rig.client.acall('antigravity', operation='launch', **{**facts, 'effort': 'high'})
+            for operation in ('resume', 'load', 'fork'):
+                answer = await rig.client.acall('antigravity', operation=operation,
+                                               execution_id=session.record['execution_id'])
+                assert not answer['implemented']
+                assert answer['record']['native_session_id'] == session.record['native_session_id']
+            assert len(rig.host.antigravity.sessions) == 1
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_setter_ack_is_not_applied_readback(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path, ack_only=True)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            assert not session.record['choices']['verified']
+            assert 'readback' in session.record['terminal_error']
+            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'attention'
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_input_receipts_tasks_and_injected_data(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            execution = session.record['execution_id']
+            mid = str(uuid.uuid4())
+            facts = {'execution_id': execution, 'generation': 1, 'message_uuid': mid,
+                     'original': 'original background', 'submitted': 'background', 'stamp': {'v': 1, 'kind': 'fixture'}}
+            receipt = await rig.client.acall('antigravity', operation='send', **facts)
+            assert receipt['accepted'] and receipt['write_intent'] and receipt['original'] == 'original background'
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
+            done = await rig.client.acall('antigravity', operation='receipt', execution_id=execution, message_uuid=mid)
+            assert done['written'] and done['consumed'] and done['responded']
+            assert session.record['own_turn'] == 'idle'
+            assert rig.host.antigravity.state(execution)['phase'] == 'waiting'
+            before = Path(session.record['run_dir'], 'stdin.bin').read_bytes()
+            duplicate = await rig.client.acall('antigravity', operation='send', **facts)
+            assert duplicate == done
+            assert Path(session.record['run_dir'], 'stdin.bin').read_bytes() == before
+            with pytest.raises(HostError, match='different exact input'):
+                await rig.client.acall('antigravity', operation='send', **{**facts, 'submitted': 'changed'})
+            report = await rig.client.acall('antigravity', operation='context', execution_id=execution, generation=1)
+            assert report['occupancy'] == 120 and report['output_tokens'] == 7
+            assert report['native_session_id'] != session.sid
+            bound = {'execution_id': execution, 'generation': 1, 'binding': session.binding}
+            with pytest.raises(HostError, match='binding'):
+                await rig.client.acall('antigravity', operation='context', **{**bound, 'binding': 'x' * 48})
+            with pytest.raises(HostError, match='generation'):
+                await rig.client.acall('antigravity', operation='context', **{**bound, 'generation': 2})
+            # An actual native Stop supplies the later empty task/wake evidence.
+            payload = {**session.last_hook_reference, 'hookEventName': 'Stop', 'executionNum': 1,
+                       'fullyIdle': True, 'terminationReason': 'NO_TOOL_CALL', 'error': ''}
+            answer = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                           raw=json.dumps(payload), instance_id='completion fixture callback')
+            assert json.loads(answer['response_text']) == {}
+            assert rig.host.antigravity.state(execution)['phase'] == 'done'
+            # A second fresh worker accepts only SDK data, never an explicit-input witness.
+            _, injected = await rig.launch()
+            second_mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=injected.record['execution_id'],
+                                  generation=1, message_uuid=second_mid, original='SDK only', submitted='SDK only')
+            await until(lambda: rig.host.store.agy_get('receipt', injected.sid, second_mid).get('responded'))
+            unacknowledged = rig.host.store.agy_get('receipt', injected.sid, second_mid)
+            assert not unacknowledged['consumed'] and not unacknowledged['completed']
+            assert rig.host.antigravity.state(injected.record['execution_id'])['phase'] == 'unknown'
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_lost_native_reply_is_never_replayed(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            facts = {'execution_id': session.record['execution_id'], 'generation': 1,
+                     'message_uuid': str(uuid.uuid4()), 'original': 'lost reply', 'submitted': 'lost reply'}
+            await rig.client.acall('antigravity', operation='send', **facts)
+            await until(lambda: session.record.get('fully_idle') is True)
+            before = Path(session.record['run_dir'], 'stdin.bin').read_bytes()
+            again = await rig.client.acall('antigravity', operation='send', **facts)
+            assert not again['completed'] and not again['responded']
+            assert Path(session.record['run_dir'], 'stdin.bin').read_bytes() == before
+            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'running'
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_existing_host_and_backend_isolation(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            health = await rig.client.acall('health')
+            assert health['antigravity'] == 1 and health['seat_interface'] == 1
+            assert rig.host.store.sessions() == [] and rig.host.store.cached_sessions() == []
+            assert list(rig.host.store.records_by_key()) == []
+            assert session.sid not in rig.host.sessions
+            assert not any(key in session.record for key in ('native_uuid', 'opencode_session_id', 'account'))
+            assert await rig.client.acall('list', all=True) == []
+            rows = await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]')
+            assert [row['execution_id'] for row in rows] == [session.record['execution_id']]
+            assert await rig.client.acall('antigravity', operation='state',
+                                          execution_id='agy-' + str(uuid.uuid4())) is None
+            with pytest.raises(HostError):
+                await rig.client.acall('antigravity', operation='state', execution_id=session.record['native_session_id'])
+            # Any accidental shared reconstruct call is backend-routed, never Claude-shaped.
+            snapshot = copy.deepcopy(session.record)
+            rig.host.reconstruct(snapshot)
+            assert rig.host.store.agy_get('execution', session.sid)['owner'] == 'unknown'
+            assert rig.host.store.sessions() == []
+            session.save()
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_no_extra_operating_policy(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch(context_target=.01)
+            assert session.record['setup_complete']  # An advisory target never refuses useful work.
+            mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=session.record['execution_id'],
+                                  generation=1, message_uuid=mid, original='ordinary work', submitted='ordinary work')
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
+            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'done'
+            assert session.record['context_target'] == .01
+            assert not hasattr(session, 'turn_deadline')
+            assert not hasattr(session, 'quota_reserve')
+            assert 'resume' not in health_operations(rig.host)
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def health_operations(host):
+    return host.antigravity.health()['antigravity_operations']
