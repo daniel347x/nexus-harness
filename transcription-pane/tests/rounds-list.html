@@ -641,14 +641,14 @@
     check('phone B: a tap on the note or its link never jumps; the link opens in a new tab '+JSON.stringify(opened),!sheet.hidden&&flashes()===0&&opened.length===1&&opened[0][0]==='https://example.com/docs');
     n39.querySelector('.opc-item-note-edit').click();await sleep(30);
     check('phone B: ✎ opens the Edit Note window on that note, over the sheet, never jumping',!!editor()&&editor().querySelector('textarea').value===NOTE39&&!sheet.hidden&&flashes()===0);
-    const posts=PS.posts.length;typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(40);
+    const posts=PS.posts.length,replyNoteCore=w.opcComposer.get();typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await replyNoteCore.settled();await sleep(40);
     check('phone B: Save posts that reply\'s note once and the row shows it at once; the sheet still open',
       PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).text==='edited from the list'&&typeof PS.posts.at(-1).base==='string'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&noteText(rowNote(li('P39')))==='edited from the list'&&
       !sheet.hidden);
     add39.click();await sleep(30);
     check('phone B: 📝 opens the Edit Note window, empty, titled for Dan\'s message '+JSON.stringify(editor()?.querySelector('.opc-note-title')?.textContent),
       !!editor()&&editor().querySelector('textarea').value===''&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You · P Manager'&&!sheet.hidden);
-    typeNote('his message noted');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved 📝');await sleep(40);
+    typeNote('his message noted');const ownNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await ownNoteCore.settled();await sleep(40);
     check('phone B: Save shows the note under his row and the 📝 leaves',PS.posts.at(-1).key===PR[39].you.star.key&&noteText(rowNote(mine('P39')))==='his message noted'&&
       !shownNode(mine('P39').querySelector(':scope > .round-note-add')));
     const r36=show(list,li('P36')),s36=r36.querySelector('.round-star');await sleep(20);const x36=s36.getBoundingClientRect();
@@ -742,7 +742,7 @@
     big().querySelector('.opc-whole-star').click();await until(()=>PS.stars[PR[35].reply.star.key],'P35 starred');await sleep(30);
     check('phone C: the reader\'s ☆ stars it (its ref posted) and its 📝 appears',PS.posts.at(-1).ref===PR[35].reply.star.ref&&big().querySelector('.opc-whole-star').textContent==='★'&&
       shownNode(big().querySelector('.opc-whole-note-add')));
-    big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved in the reader');await sleep(40);
+    big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');const readerNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await readerNoteCore.settled();await sleep(40);
     record('phone C: 📝 → Save closes the full view and shows the note under the row in the list',!big()&&el('stars').hidden&&!sheet.hidden&&
       noteText(rowNote(li('P35')))==='noted in the reader');
     big()?.querySelector('.opc-stars-expanded-close').click();await sleep(20);

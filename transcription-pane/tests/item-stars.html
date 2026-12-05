@@ -772,7 +772,7 @@
       await choose(keys.noted,'.opc-stars-menu-note');
       const opened=!!editor()&&editor().querySelector('textarea').value==='A note to edit'&&questions.length===0&&item(keys.noted).dataset.open!=='true';
       editor().querySelector('textarea').value='Edited from the menu';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
-      editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'menu note saved');await sleep(20);
+      const menuNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await menuNoteCore.settled();await sleep(20);
       record(prefix+': Edit note opens the Edit Note window on the closed entry with no question; Save keeps it closed with its new note',
         opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).text==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
       await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-cancel').click();await sleep(10);
@@ -1083,7 +1083,7 @@
     check('phone: the list repainting under the window leaves its text alone',starsNote(item(bKey))==='background edit'&&
       w.opcNoteEditor.text()==='ask about flaky tests\nand the retry count'&&d.activeElement===editor()?.querySelector('textarea'));
     delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(10);
-    const notePosts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
+    const notePosts=PS.posts.length,noteCoreBeforeSave=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await noteCoreBeforeSave.settled();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
     const shownNote=item(userKey).querySelector('.opc-stars-note');
     check('phone: Save posts the note once, multi-line, and the entry shows it whole on two lines ['+JSON.stringify(shownNote.textContent)+']',PS.posts.length===notePosts+1&&
       PS.posts.at(-1).text==='ask about flaky tests\nand the retry count'&&typeof PS.posts.at(-1).operationId==='string'&&!('note' in PS.posts.at(-1))&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
@@ -1117,7 +1117,7 @@
         starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions > button').join('|')==='Show ↗|Note|☆ Star|⋯|▴');
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
-    editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
+    const retainedNoteCore=w.opcComposer.get();editor().querySelector('.opc-note-save').click();await retainedNoteCore.settled();await sleep(20);
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).text==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
