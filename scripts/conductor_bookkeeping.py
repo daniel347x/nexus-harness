@@ -956,18 +956,18 @@ class _Tree:
         self._typed_cache[node["id"]] = record
         return record
 
-    # @beacon[
-    #   id=conductor-bookkeeping@gate_edges,
-    #   slice_labels=opc-basic,
-    #   kind=ast,
-    #   comment=One tolerant reader for a record's typed ruling edges — the gate's `on` under the string key or the True key an unquoted `on:` decodes to, and its `target` as a handle string, a handle-plus-title string or an {ap: …} mapping — shared by lineage and the acceptance test so every caller reads `on` the same way.,
-    # ]
     def gate_on(self, gate):
         """A record's typed ruling `on`: under the string key, or under the True
         key an unquoted `on:` decodes to (Chain 3 WO-1 item 1)."""
         on = gate.get("on")
         return gate[True] if on is None and True in gate else on
 
+    # @beacon[
+    #   id=conductor-bookkeeping@gate_edges,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One tolerant reader for a record's typed ruling edges — the gate's `on` under the string key or the True key an unquoted `on:` decodes to, and its `target` as a handle string, a handle-plus-title string or an {ap: …} mapping — shared by lineage and the acceptance test so every caller reads `on` the same way.,
+    # ]
     def gate_edges(self, gate):
         """A record's typed ruling edges (Chain 3 WO-1 item 1): its `on` (see
         gate_on) and its `target`. Values pass through resolve_edge, which reads
@@ -1033,6 +1033,14 @@ class _Tree:
         # row, never a scope. [ap:VL689Q] host/§3.
         return node["id"] == self.root["id"] or bool(SCOPE_TITLE.match(node["title"]))
 
+    def exit_decision(self, node):
+        """The certification/exit title forms — `unit CERTIFIED`, or a DECISION
+        titling the scope's exit (exit · bound reached · abandon · re-charter ·
+        sizing) — the one predicate the exit-witness test and the
+        implementation-side row test share (Chain 3 R2(a) of [ap:QYUU9B])."""
+        return bool(re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)",
+                              node["title"]))
+
     def authoring(self, node):
         """Spec-class authoring lineage is never execution activity. Typed facts
         decide first: a decision whose dispatch names SPEC_AUTHOR, or whose
@@ -1086,6 +1094,21 @@ class _Tree:
                 return list(reversed(path))
             node = self.index.rows.get(self.vparent.get(node["id"]))
         raise BookkeepingError("The assignment scope is outside this program.", code="history_unreadable")
+
+    def unit_scope(self, node):
+        """The node's own unit-level scope: itself when its title names a unit,
+        else the nearest ancestor that does; None when no ancestor does. The
+        owed barrier's enclosing reach stops there — a chain's owed FINAL holds
+        its own unit (the next whole-unit or closure audit at the unit, the
+        next chain), never a wave or the program root (Chain 3 R3 of
+        [ap:QYUU9B]; the §5 classifier calls no program-scope row advanced
+        past a chain's owed FINAL, and the planned check stays no stricter)."""
+        current = node
+        while current is not None:
+            if re.match(r"^[^A-Za-z]*Unit\b", current["title"]):
+                return current
+            current = self.index.rows.get(self.vparent.get(current["id"]))
+        return None
 
     def administrative(self, node):
         if str(self.gate(node).get("artifact", "")).lower() in ("result", "consolidation", "decision", "verdict"):
@@ -1201,12 +1224,67 @@ class _Tree:
         read's outcomes, including its malformed and one-record-only failures."""
         return _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
 
+    def implementation_side(self, node):
+        """A DECISION whose own consequence is implementation-side for its
+        scope ([ap:VL689Q] §3) is an activity row, never a consolidation's
+        review lineage, however its ruling `on` chains (Chain 3 R2 of
+        [ap:QYUU9B]): a certification or exit decision — the scope's exit
+        witness, via exit_decision — whose typed target is absent or names a
+        node that is not a consolidation; and a reopen whose typed target
+        names a node that is not a consolidation (a leading-edge reopen of a
+        certification names the scope; a reopen of an account targets only a
+        consolidation, [ap:IABDLR] §6, so it stays lineage)."""
+        if "DECISION" not in node["title"]:
+            return False
+        gate = self.gate(node)
+        decision = str(gate.get("decision") or "")
+        if self.exit_decision(node) or re.match(r"\s*(?:CERTIFIED|EXIT)\b", decision, re.I):
+            target = gate.get("target")
+            other = self.resolve_edge(target) if target is not None else None
+            return other is None or not self.consolidation(other)
+        if re.search(r"\breopen\b", node["title"], re.I) or re.match(r"\s*REOPEN\b", decision, re.I):
+            target = gate.get("target")
+            other = self.resolve_edge(target) if target is not None else None
+            return other is not None and not self.consolidation(other)
+        return False
+
+    def fidelity_verdict(self, node, consolidation):
+        """Whether a verdict record is one of a consolidation's own fidelity
+        verdicts ([ap:IABDLR] §1(a)): a verdict whose own typed target names
+        the consolidation, or which sits inside an audit dock whose dispatch
+        target names it — so the DECISION whose `on` names it (the
+        adjudication) reads as the FINAL's review lineage, not as activity
+        beside it (Chain 3 R1 of [ap:QYUU9B]). The verdict's own row class is
+        unchanged: it is never a consolidation and never a row here."""
+        gate = self.gate(node)
+        artifact = str(gate.get("artifact", "")).upper()
+        if artifact and artifact != "VERDICT":
+            return False
+        if not artifact and "verdict" not in gate:
+            return False
+        for edge in self.gate_edges(gate):
+            other = self.resolve_edge(edge)
+            if other is not None and other["id"] == consolidation["id"]:
+                return True
+        parent = self.index.rows.get(self.vparent.get(node["id"]))
+        if parent is not None and self.audit_row(parent):
+            other = self.resolve_edge(self.dispatch(parent).get("target"))
+            return other is not None and other["id"] == consolidation["id"]
+        return False
+
     def lineage(self, node, consolidation, seen=()):
         gate = self.gate(node)
         dispatch = self.dispatch(node)
         review = bool(re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I) or
                       dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
         if not review or node["id"] in seen:
+            return False
+        # A decision whose own consequence is implementation-side for its
+        # scope — a certification or exit, or a reopen targeting a
+        # non-consolidation (implementation_side, Chain 3 R2 of [ap:QYUU9B])
+        # — is an activity row, never review lineage, whatever its ruling
+        # edges name.
+        if self.implementation_side(node):
             return False
         # A dispatch target is account lineage only for a decision whose whole
         # named consequence is the account itself. When the decision's ruling
@@ -1216,14 +1294,23 @@ class _Tree:
         # (the dispatch target and the canonical title locator `on [ap:…]`)
         # cannot launder it into this exemption. The ruling edges are read
         # tolerantly (gate_edges): the gate's `on` under the string key or the
-        # True key an unquoted `on:` decodes to, and its `target`. [ap:IABDLR]
-        # §1, Chain 3 WO-1 item 1.
+        # True key an unquoted `on:` decodes to, and its `target`. Three kinds
+        # of edge never count as outside: a consolidation; one of this
+        # consolidation's own fidelity verdicts — §1(a) names the DECISION
+        # whose `on` is the FINAL or one of those verdicts as review lineage,
+        # and the verdict is read through its own typed target or its audit
+        # dock's dispatch target (fidelity_verdict, Chain 3 R1); and an
+        # implementation-side decision, whose citation is an authority, not a
+        # consequence (implementation_side, Chain 3 R2 — the account revision
+        # whose `on` names the re-certification stays lineage).
         ruling = []
         for edge in self.gate_edges(gate):
             other = self.resolve_edge(edge)
             if other is not None:
                 ruling.append(other)
         mixed = any(not self.consolidation(other) and
+                    not self.fidelity_verdict(other, consolidation) and
+                    not self.implementation_side(other) and
                     not self.lineage(other, consolidation, (*seen, node["id"]))
                     for other in ruling)
         targets = list(self.gate_edges(gate))
@@ -1331,7 +1418,7 @@ class _History:
         and the same target-inside check applies to that child (Chain 3 WO-2
         item 1). [ap:IABDLR] §5, [ap:VL689Q] §6."""
         name, gate = node["title"], self.t.gate(node)
-        if re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)", name):
+        if self.t.exit_decision(node):
             return True
         if gate.get("verdict") != "GO" and not re.search(r"\bGO\b.*\bfocused\b|\bfocused\b.*\bGO\b", name, re.I):
             if self.t.audit_row(node):
@@ -1553,7 +1640,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff also bars a planned dispatch at its enclosing scopes; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, never at an earlier sibling chain, a wave or the program root; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1629,10 +1716,18 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
         in_scope = t.below(path[-1], scope)
         if kind == "owed":
             # §5's owed barrier also reaches a planned dispatch at the owed
-            # scope's enclosing scopes — the next whole-unit or closure audit at
-            # the unit is dispatched past a chain's owed FINAL — while a pending
-            # PREFIX holds back only its own scope and its children.
-            in_scope = in_scope or t.below(scope, path[-1])
+            # scope's own unit — the unit's next whole-unit or closure audit,
+            # a planned row at the unit — and never above it: not at an
+            # earlier sibling chain (never dispatched past the handoff — the
+            # classifier's chronology, held by the later-sibling rule below
+            # since a625ae39), not at a wave or the program root. The §5
+            # classifier calls no program-scope row advanced past a chain's
+            # owed FINAL, and the planned check stays no stricter (UnitSpec
+            # §6.5; Chain 3 R3 of [ap:QYUU9B]). A pending PREFIX holds back
+            # only its own scope and its children.
+            unit = t.unit_scope(scope)
+            if unit is not None:
+                in_scope = in_scope or path[-1]["id"] == unit["id"]
         # A planned advance past an owed predecessor is blocked, not reclassified
         # as already-invalid history until an actual dispatch exists past it.
         for ancestor in path[:-1]:
