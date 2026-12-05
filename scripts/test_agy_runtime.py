@@ -836,7 +836,9 @@ def test_native_launch_reuses_broker_binding_without_parent_or_api_identity(tmp_
     record = record_at(tmp_path)
     record['host_socket'] = str(tmp_path / 'host.sock')
     config = antigravity.build_launch(record, 'this generation binding')
-    assert config['argv'] == [str(binary), 'acp', '--process-per-session', '--dangerously-skip-permissions']
+    assert config['argv'] == [str(binary), 'acp', '--process-per-session', '--dangerously-skip-permissions',
+                              '--log-file', str(Path(record['run_dir']) / 'native-acp.log')]
+    assert config['safe']['native_log_path'] == config['argv'][-1]
     assert config['env']['AGY_CONTEXT_EXECUTION_ID'] == record['execution_id']
     assert config['env']['AGY_CONTEXT_BINDING'] == 'this generation binding'
     for name in ('OPENCODE_SESSION_ID', 'CC_CONTEXT_BINDING', 'GEMINI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI'):

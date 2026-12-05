@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import sys
@@ -296,7 +297,7 @@ def _redacted(frame):
 
 
 def build_launch(record, binding):
-    """Official binary, existing in-process broker authentication, session-local snapshots."""
+    """Official binary, existing authentication and a private per-launch native diagnostic log."""
     from .launch import _PARENT_SESSION_ENV_NAMES, _resolve_bearer, resolve_workflowy_endpoint
     env = dict(os.environ)
     removed = []
@@ -326,21 +327,79 @@ def build_launch(record, binding):
          # These values come from the owned process environment, not hook JSON or argv.
          'env': []}]
     binary = Path(CLI)
-    return {'argv': [CLI, 'acp', '--process-per-session', '--dangerously-skip-permissions'],
+    native_log = str(Path(record['run_dir']) / 'native-acp.log')
+    return {'argv': [CLI, 'acp', '--process-per-session', '--dangerously-skip-permissions',
+                     '--log-file', native_log],
             'env': env, 'mcp_servers': servers, 'workflowy_url': url, 'workflowy_bearer': bearer,
             'safe': {'binary_path': str(binary.resolve()), 'binary_sha256': sha(binary.read_bytes()),
                      'removed_env_names': sorted(removed), 'transport': 'channels',
-                     'auto_compact_request': '100%'}}
+                      'auto_compact_request': '100%', 'native_log_path': native_log}}
+
+
+# @beacon[
+#   id=opc@agy_mcp_preload_outcome,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Read the fresh owner's private front and worker logs after session/new; bind the exact preload deadline failure to its front PID and native session without claiming a positive tool catalog or waiting on time.,
+# ]
+def mcp_preload_outcome(record):
+    """A narrow native failure witness, not a positive MCP readiness certificate.
+
+    The supported --log-file option gives the front its own path and the worker
+    path plus .PID. The front binds that worker to this native session. The
+    native warning write completes before its session/new reply. Missing or
+    changed diagnostic formats stay unavailable, never a new launch restriction.
+    """
+    result = {'state': 'unavailable', 'catalog_verified': False,
+              'reason': 'This native ACP build exposes no positive tool-catalog receipt'}
+    path = (record.get('launch') or {}).get('native_log_path')
+    if not path:
+        return result
+    path = Path(path)
+    if path != Path(record['run_dir']) / 'native-acp.log':
+        return {**result, 'reason': 'Native preload log is not this generation private path'}
+    try:
+        front = path.read_bytes()
+        text = front.decode('utf-8')
+        starts = re.findall(r'Starting ACP front \(pid (\d+),', text)
+        if not starts or int(starts[-1]) != record.get('pid'):
+            return {**result, 'reason': 'Native preload log has no matching frontend PID'}
+        served = re.findall(r'front: session ' + re.escape(record['native_session_id']) +
+                            r' served by worker (\d+)', text)
+        if not served:
+            return {**result, 'reason': 'Native preload log has no matching session to worker binding'}
+        workers = re.findall(r'front: started worker ' + re.escape(served[-1]) + r' \(pid (\d+)\)', text)
+        if not workers:
+            return {**result, 'reason': 'Native preload log has no bound worker PID'}
+        worker_pid = int(workers[-1])
+        worker_path = Path(str(path) + '.' + str(worker_pid))
+        raw = worker_path.read_bytes()
+        failure = re.search(
+            rb'(?m)^W\d{4} [^\r\n]* session_handlers\.go:\d+\] '
+            rb"Failed to preload the session's MCP servers: context deadline exceeded\r?$", raw)
+        result.update(state='failed' if failure else 'no failure observed',
+                      front_pid=record['pid'], worker_pid=worker_pid,
+                      native_session_id=record['native_session_id'],
+                      front_log=str(path), front_bytes=len(front), front_sha256=sha(front),
+                      worker_log=str(worker_path), worker_bytes=len(raw), worker_sha256=sha(raw),
+                      observed_at=time.time())
+        if failure:
+            result.update(reason="Native MCP preload failed: context deadline exceeded",
+                          failure_offset=failure.start(), failure_bytes=len(failure.group()),
+                          failure_sha256=sha(failure.group()))
+        return result
+    except (OSError, UnicodeError, ValueError) as error:
+        return {**result, 'reason': 'Native preload log unavailable: ' + type(error).__name__}
 
 
 # @beacon[
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer on channels or legacy pipes; commit frames, offsets and structured terminal errors, reconcile late replies without replay, and retain process and lock evidence after exit without rewriting historical turn facts.,
+#   comment=Own one ACP writer and exact receipts on channels or legacy pipes; close a positively logged failed MCP preload before first input, retain typed never-written facts, and preserve normal projection and warm ownership.,
 # ]
 class Native:
-    """One ACP writer and independent raw drains under the existing Host owner."""
+    """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
     def __init__(self, runtime, record, binding, lock_fd):
         self.runtime, self.host, self.store = runtime, runtime.host, runtime.store
         self.record, self.sid, self.binding, self.lock_fd = record, record['host_uuid'], binding, lock_fd
@@ -385,7 +444,7 @@ class Native:
             await self.host.syncer.durable()
 
     async def setup(self):
-        """Record the spawned channels, initialize, bind and verify choices before admitting prompts."""
+        """Bind the native session, close a logged preload failure, then verify choices before any prompt."""
         try:
             self.record.update(state='starting')
             self.save()
@@ -453,6 +512,24 @@ class Native:
             self.record.update(native_session_id=native)
             self.record['native_tier'] = (new.get('_meta') or {}).get('antigravity', {}).get('tier')
             self.save()
+            self.record['mcp_preload'] = mcp_preload_outcome(self.record)
+            if self.record['mcp_preload']['state'] == 'failed':
+                # ready remains unset, so even an already accepted exact input
+                # has not reached the only native prompt writer.
+                self.record.update(state='closing failed start', terminal_error=terminal_error(
+                    'Native MCP preload failed before first input: context deadline exceeded'))
+                self.record['start_failure'] = {
+                    'code': 'mcp_preload_failed', 'never_written': True, 'closed': False,
+                    'native_session_id': native, 'reason': self.record['mcp_preload']['reason']}
+                self.save()
+                await self.close()
+                evidence = self.record.get('owner_evidence') or {}
+                self.record['start_failure']['closed'] = (
+                    self.record.get('owner') == 'gone' and evidence.get('process_absent') is True
+                    and evidence.get('lock_held') is False)
+                self.record['state'] = 'setup failed'
+                self.save()
+                return
             await self.ensure_choices(new)
             if config.get('workflowy_url'):
                 try:
@@ -863,6 +940,10 @@ class Native:
         receipt = self.store.agy_get('receipt', self.sid, mid)
         if not self.record.get('setup_complete') or self.record.get('owner') != 'owned':
             receipt.update(status='not admitted', reason=self.record.get('terminal_error', 'native setup unavailable'))
+            failure = self.record.get('start_failure')
+            if failure and failure.get('code') == 'mcp_preload_failed':
+                receipt.update(status='never written', admitted=False, written=False, possible_write=False,
+                               write_intent=False, start_failure=copy.deepcopy(failure))
             self.store.agy_put('receipt', self.sid, receipt, mid)
             return
         receipt.update(admitted=True, status='admitted')
