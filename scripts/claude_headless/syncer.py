@@ -1894,11 +1894,8 @@ class Syncer:
             self.wakes_back += 1
 
     def _tick(self):
-        """Keep both backends' live channel readers; retire only files no owner reads any more.
-
-        Every 250 ms also checks the existing stall watch. A retired read past
-        what is known durable is owed its sync first, in the background.
-        """
+        """Every 250 ms on the loop's thread: the stall watch, and retiring files no session reads any more (one
+        read past what is known durable is owed its sync first, in the background)."""
         if self.state != 'running':
             return
         now = time.monotonic()
@@ -1907,8 +1904,7 @@ class Syncer:
         if (self.waiters or self.store.commit_seq > self.durable_seq) and now - self.last_cycle > STALL_SECONDS:
             return self._fall_back(f'no completed cycle for {STALL_SECONDS:g} s with work waiting')
         live = set()
-        native = getattr(getattr(self.host, 'antigravity', None), 'sessions', {})
-        for session in (*self.host.sessions.values(), *native.values()):
+        for session in self.host.sessions.values():
             process = session.process
             live.update((id(getattr(process, 'stdout', None)), id(getattr(process, 'stderr', None))))
         noted = self.records.live           # clarification 137(5): the filter's notes on sessions this core let go of

@@ -2,8 +2,7 @@
 
 One native process and one writer perform the whole task. This is not a daemon,
 raw-model loop, Claude-frame projector or replacement effects ledger. Public
-native resume/load/fork remain later work. Observer attachment preserves the
-same live ACP frontend, generation, binding and delivery owner.
+native resume/load/fork and full warm adoption remain later work.
 """
 from __future__ import annotations
 
@@ -32,7 +31,8 @@ from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
 CLI = '/home/daniel347x/.local/bin/agy'
 SCRIPTS = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop')
-CHANNELS_PROTOCOL = 1
+PIPES_REASON = ('The bounded official FIFO check received initialize and close replies, but close did not '
+                'end the O_RDWR FIFO frontend; ordinary pipes are used and warm adoption is unclaimed')
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -247,15 +247,15 @@ def build_launch(record, binding):
     return {'argv': [CLI, 'acp', '--process-per-session', '--dangerously-skip-permissions'],
             'env': env, 'mcp_servers': servers, 'workflowy_url': url, 'workflowy_bearer': bearer,
             'safe': {'binary_path': str(binary.resolve()), 'binary_sha256': sha(binary.read_bytes()),
-                     'removed_env_names': sorted(removed), 'transport': 'channels',
-                     'auto_compact_request': '100%'}}
+                     'removed_env_names': sorted(removed), 'transport': 'pipes',
+                     'channels_off_reason': PIPES_REASON, 'auto_compact_request': '100%'}}
 
 
 # @beacon[
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one official ACP writer on existing kernel channels or legacy pipes; atomically project complete raw frames and offsets, reconcile late prompt replies after same-owner attachment, and fence writes without replaying uncertain input or delivery.,
+#   comment=Own one official ACP process and input writer inside the existing host, using the production Syncer.durable fence before native writes, with independent raw drains, whole append setup, applied choice readback, exact input receipts and hook-supplied observation; no Claude frame projection or semantic replay.,
 # ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
@@ -272,20 +272,6 @@ class Native:
         self.capability, self.last_hook_reference = {}, None
         self.command_lock = asyncio.Lock()
         self.on_channels = False
-        self.adopted = False
-        self.catchup = {name: asyncio.Event() for name in ('stdout', 'stderr')}
-
-    async def start_io(self):
-        """Start the existing writer and drains, on either a fresh or attached process."""
-        if self.on_channels:
-            self.process.start()
-            await self.process.connect()
-            self.backlog = {name: getattr(self.process, name).size() for name in self.catchup}
-            for name, event in self.catchup.items():
-                if self.backlog[name] <= self.record.get('acp_offsets', {}).get(name, 0):
-                    event.set()
-        self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
-                      asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
     def save(self):
         self.store.agy_put('execution', self.sid, self.record)
@@ -310,7 +296,7 @@ class Native:
                 config = await config
             self.config = config
             self.record['launch'] = config.get('safe', {})
-            transport = config.get('safe', {}).get('transport', 'channels')
+            self.record['channels_off_reason'] = config.get('safe', {}).get('channels_off_reason', PIPES_REASON)
             snapshot = {'argv': config['argv'], 'cwd': self.record['cwd'],
                         'mcp_servers': _redacted({'params': {
                             'mcpServers': config.get('mcp_servers', [])}})['params']['mcpServers'],
@@ -323,27 +309,15 @@ class Native:
             self.record['snapshots'].append({'path': str(config_path),
                                             'sha256': self.record['native_config_sha256']})
             self.save()
-            await self.durable()
-            spawn = dict(run_dir=self.record['run_dir'], cwd=self.record['cwd'],
-                         env=config['env'], lock_fd=self.lock_fd)
-            if transport == 'channels':
-                try:
-                    self.process = channels.spawn(config['argv'], **spawn)
-                    self.on_channels = True
-                except channels.SetupError as error:
-                    # Only a proved pre-spawn preparation failure may take pipes.
-                    self.record['channels_off_reason'] = 'channel preparation failed before spawn: ' + type(error).__name__
-            if self.process is None:
-                self.process = await channels.spawn_pipes(config['argv'], **spawn)
-                self.record.setdefault('channels_off_reason', config.get('safe', {}).get(
-                    'channels_off_reason', 'this frontend uses legacy pipes'))
+            self.process = await channels.spawn_pipes(
+                config['argv'], run_dir=self.record['run_dir'], cwd=self.record['cwd'],
+                env=config['env'], lock_fd=self.lock_fd)
             from .host import witness
             self.record.update(pid=self.process.pid, process_witness=witness(self.process.pid),
-                               state='initializing', transport='channels' if self.on_channels else 'pipes')
-            if self.on_channels:
-                self.record.update(channels=CHANNELS_PROTOCOL, acp_offsets={'stdout': 0, 'stderr': 0})
+                               state='initializing')
             self.save()
-            await self.start_io()
+            self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
+                          asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
             initialized = await self.rpc('initialize', {
                 'protocolVersion': 1,
                 'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
@@ -468,7 +442,7 @@ class Native:
 
     async def stdout(self):
         buffer = bytearray()
-        offset = self.record.get('acp_offsets', {}).get('stdout', 0)
+        offset = 0
         retention_failed = False
         try:
             while raw := await self.process.stdout.read(65536):
@@ -476,56 +450,37 @@ class Native:
                     self.record['unretained_stdout_bytes'] = self.record.get('unretained_stdout_bytes', 0) + len(raw)
                     continue
                 try:
-                    if self.on_channels:
-                        # ACP commits are inline raw syncs even when the shared
-                        # host groups its SQLite commits. Never append native output.
-                        os.fsync(self.process.stdout.fd)
-                    else:
-                        _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
+                    _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stdout', raw, error)
-                    if self.on_channels:
-                        self.process.pause()
-                        return  # Keep the uncommitted suffix in its native-owned file.
                     continue
                 buffer.extend(raw)
                 while b'\n' in buffer:
                     line, _, remainder = buffer.partition(b'\n')
                     buffer[:] = remainder
                     length = len(line) + 1
-                    with self.store.batch():
-                        cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
-                        try:
-                            frame = json.loads(line.decode('utf-8'))
-                            if not isinstance(frame, dict):
-                                raise ValueError('ACP frame is not an object')
-                        except (ValueError, UnicodeError) as error:
-                            self.record['protocol_unknown_reason'] = type(error).__name__ + ': ' + str(error)
-                        else:
-                            self.project(frame, cursor)
-                        if self.on_channels:
-                            self.record['acp_offsets']['stdout'] = offset + length
-                        self.save()
+                    cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
                     offset += length
-                    if self.on_channels:
-                        self.process.stdout.checkpoint = offset
-                if self.on_channels and self.process.stdout.offset >= self.backlog['stdout']:
-                    self.catchup['stdout'].set()
+                    try:
+                        frame = json.loads(line.decode('utf-8'))
+                        if not isinstance(frame, dict):
+                            raise ValueError('ACP frame is not an object')
+                        self.project(frame, cursor)
+                    except Exception as error:
+                        self.record['protocol_unknown_reason'] = type(error).__name__ + ': ' + str(error)
+                        try:
+                            self.save()
+                        except OSError:
+                            self.record['durability'] = 'unknown'
             if buffer:
                 self.event('unterminated ACP frame', {'offset': offset, 'bytes': len(buffer)})
                 self.record['protocol_unknown_reason'] = 'native stdout ended with an incomplete ACP frame'
                 self.save()
         except Exception as error:
-            if self.on_channels:
-                self.record.clear()
-                self.record.update(self.store.agy_get('execution', self.sid))
-                self.process.pause()
             self.record.update(durability='unknown', protocol_unknown_reason='native stdout retention failed: ' +
                                type(error).__name__)
             self.save()
-        finally:
-            self.catchup['stdout'].set()
 
     async def stderr(self):
         retention_failed = False
@@ -535,32 +490,15 @@ class Native:
                     self.record['unretained_stderr_bytes'] = self.record.get('unretained_stderr_bytes', 0) + len(raw)
                     continue
                 try:
-                    if self.on_channels:
-                        os.fsync(self.process.stderr.fd)
-                        offset = self.record['acp_offsets']['stderr']
-                    else:
-                        offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
-                    with self.store.batch():
-                        self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
-                        if self.on_channels:
-                            self.record['acp_offsets']['stderr'] = offset + len(raw)
-                            self.save()
-                    if self.on_channels:
-                        self.process.stderr.checkpoint = offset + len(raw)
-                        if self.process.stderr.offset >= self.backlog['stderr']:
-                            self.catchup['stderr'].set()
+                    offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
+                    self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
                 except OSError as error:
                     retention_failed = True
                     self.retention_failure('stderr', raw, error)
-                    if self.on_channels:
-                        self.process.pause()
-                        return
         except Exception as error:
             self.record.update(durability='unknown', protocol_unknown_reason='native stderr retention failed: ' +
                                type(error).__name__)
             self.save()
-        finally:
-            self.catchup['stderr'].set()
 
     def retention_failure(self, stream, raw, error):
         """Keep draining a pipe when storage fails; no lost suffix becomes complete evidence."""
@@ -617,19 +555,13 @@ class Native:
     def project(self, frame, cursor):
         """ACP events are native facts, never Claude frames or input acknowledgements."""
         identity = frame.get('id')
-        control = (self.store.agy_get('control', self.sid, identity)
-                   if isinstance(identity, (str, int)) else None)
-        if control and ('result' in frame or 'error' in frame):
-            if control.get('status') == 'responded':
-                return  # An already committed response is not another native completion.
+        if isinstance(identity, (str, int)) and identity in self.pending and ('result' in frame or 'error' in frame):
             control = self.store.agy_get('control', self.sid, identity)
             control.update(response=frame, response_cursor=cursor, response_at=time.time(), status='responded')
             self.store.agy_put('control', self.sid, control, identity)
             self.record['last_rpc_cursor'] = cursor
-            if control.get('method') == 'session/prompt':
-                self.prompt_response(identity, frame, cursor)
-            future = self.pending.pop(identity, None)
-            if future is not None and not future.done():
+            future = self.pending.pop(identity)
+            if not future.done():
                 if 'error' in frame:
                     future.set_exception(RuntimeError(canonical(frame['error'])))
                 else:
@@ -695,9 +627,7 @@ class Native:
         # Exit and full output retention are separate facts. No next owner can
         # inherit an unobserved suffix as though it had been projected.
         await asyncio.gather(*self.tasks[1:3], return_exceptions=True)
-        self.record.update(exit_code=None if getattr(self.process, 'exit_code_unknown', False) else code,
-                           exit_code_unknown=getattr(self.process, 'exit_code_unknown', False),
-                           exited_at=time.time(), owner='gone')
+        self.record.update(exit_code=code, exited_at=time.time(), owner='gone')
         if not self.record.get('setup_complete') or self.record.get('pending_inputs'):
             self.record['protocol_unknown_reason'] = 'native frontend exited with unresolved setup or input facts'
         self.save()
@@ -785,48 +715,38 @@ class Native:
         self.record['prompt_hook_baseline'] = dict(self.record['hook_coverage']['counts'])
         self.save()
         try:
-            await self.rpc('session/prompt', {
+            result = await self.rpc('session/prompt', {
                 'sessionId': self.record['native_session_id'],
                 'prompt': [{'type': 'text', 'text': receipt['submitted']}]}, rpc_id=receipt['rpc_id'])
+            receipt = self.store.agy_get('receipt', self.sid, mid)
+            receipt.update(responded=True, response=result, response_at=time.time(), status='responded')
+            self.store.agy_put('receipt', self.sid, receipt, mid)
+            self.record.update(active_response=None, final_response=result if result.get('stopReason') == 'end_turn' else None)
+            if result.get('stopReason') not in ('end_turn',):
+                self.record['terminal_error'] = 'native prompt ended without a positive final response: ' + canonical(result)
+            if self.last_hook_reference:
+                source = self.transcript.observe(self.last_hook_reference)
+                self.delivery.reconcile(self.transcript.rows(), source)
+            # The ACP response is an independent observation. If a hook never
+            # ran, do not require that failed hook to report its own absence.
+            self.runtime.missing_hooks(self, self.event('prompt response boundary', {'message_uuid': mid}))
+            baseline = self.record.get('prompt_hook_baseline') or {}
+            counts = self.record['hook_coverage']['counts']
+            missing = [event for event in ('PreInvocation', 'PostInvocation', 'Stop')
+                       if counts.get(event, 0) <= baseline.get(event, 0)]
+            if not counts.get('SessionStart'):
+                missing.append('SessionStart')
+            if missing:
+                self.record['hook_coverage'].update(state='incomplete', missing=missing)
+                if 'Stop' in missing:
+                    self.record.update(own_turn='unknown',
+                        protocol_unknown_reason='native prompt response has no current Stop hook witness')
+            self.reconcile_receipts()
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.record.update(active_response=None, terminal_error=type(error).__name__ + ': ' + str(error))
         self.save()
-
-    def prompt_response(self, identity, frame, cursor):
-        """Commit a correlated prompt response, including after the awaiting observer left."""
-        receipt = next((row for row in self.store.agy_records('receipt', self.sid)
-                        if row.get('rpc_id') == identity and row['generation'] == self.record['generation']), None)
-        if receipt is None:
-            self.record['protocol_unknown_reason'] = 'native prompt response has no exact input receipt'
-            return
-        result = frame.get('result')
-        receipt.update(responded=True, response=result, response_at=time.time(), response_cursor=cursor,
-                       status='responded')
-        if 'error' in frame:
-            receipt['response_error'] = frame['error']
-        self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
-        positive = isinstance(result, dict) and result.get('stopReason') == 'end_turn'
-        self.record.update(active_response=None, final_response=result if positive else None)
-        if not positive:
-            self.record['terminal_error'] = 'native prompt ended without a positive final response: ' + canonical(frame)
-        if self.last_hook_reference:
-            source = self.transcript.observe(self.last_hook_reference)
-            self.delivery.reconcile(self.transcript.rows(), source)
-        self.runtime.missing_hooks(self, cursor)
-        baseline = self.record.get('prompt_hook_baseline') or {}
-        counts = self.record['hook_coverage']['counts']
-        missing = [event for event in ('PreInvocation', 'PostInvocation', 'Stop')
-                   if counts.get(event, 0) <= baseline.get(event, 0)]
-        if not counts.get('SessionStart'):
-            missing.append('SessionStart')
-        if missing:
-            self.record['hook_coverage'].update(state='incomplete', missing=missing)
-            if 'Stop' in missing:
-                self.record.update(own_turn='unknown',
-                    protocol_unknown_reason='native prompt response has no current Stop hook witness')
-        self.reconcile_receipts()
 
     async def close(self):
         """Explicit internal lifecycle close for the owned frontend, never a semantic retry."""
@@ -843,22 +763,15 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same ACP owner through the existing host and channel witness; restore committed raw offsets, hook references and Workflowy associations without a new frontend, input replay or delivery reinsertion; legacy pipes remain qualified.,
+#   comment=Attach fresh ACP workers to the existing host socket, Store, owner locks and serve lifecycle, fencing hook responses with the production Syncer.durable interface; retain separate host and native identities, exact Send receipts, one hook/injection owner and truthful phase without Claude account or Catalog walks.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
-        self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
 
     async def start(self):
-        for session in self.sessions.values():
-            if session.adopted:
-                await session.start_io()
-                # A finite suffix already present at attachment is projected
-                # before this host binds; ongoing native work is not awaited.
-                await asyncio.gather(*(event.wait() for event in session.catchup.values()))
-                session.ready.set()
+        return None
 
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
@@ -869,35 +782,16 @@ class Runtime:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for session in self.sessions.values():
-            if session.on_channels:
-                # Local observer descriptors only; never native EOF, close RPC or a signal.
-                process = session.process
-                if process.pidfd is not None:
-                    process.loop.remove_reader(process.pidfd)
-                    os.close(process.pidfd)
-                    process.pidfd = None
-                process.close_readers()
-                process.stdin.close()
-            if session.lock_fd is not None:
-                os.close(session.lock_fd)
-                session.lock_fd = None
 
     def health(self):
-        continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
-                      for key, ids in self.warm.items()}
         return {'antigravity': 1, 'antigravity_interface': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context'],
                 'antigravity_native_lifecycle': 'fresh only; public resume, load and fork are not implemented',
-                'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
-                'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
+                'antigravity_transport': 'pipes', 'antigravity_warm_adoption': False}
 
     def reconstruct(self, record):
-        """Attach only the witnessed same frontend; preserve uncertain owners without replay."""
+        """Never replay an input or spawn a replacement after a host observer gap."""
         from .host import owner_lock, witness
-        sid = record['host_uuid']
-        if sid in self.sessions and record.get('channels') is not None:
-            return  # Reconstruction cannot install a second writer in this host.
         alive = bool(record.get('process_witness') and witness(record.get('pid')) == record['process_witness'])
         held = False
         path = Path(record['run_dir']) / 'owner.lock'
@@ -908,55 +802,10 @@ class Runtime:
                 held = True
             else:
                 os.close(fd)
-        category = 'uncertain'
-        if record.get('channels') is None:
-            record.update(owner='unknown' if alive or held else 'gone',
-                          ownership_reason='legacy pipe frontend is not warm adoptable',
-                          state='observer gap')
-            category = 'pipe'
-        else:
-            process = None
-            try:
-                if type(record['channels']) is not int or record['channels'] != CHANNELS_PROTOCOL:
-                    raise ValueError('unknown ACP channels protocol')
-                if alive != held:
-                    raise ValueError('native process witness and inherited owner lock disagree')
-                offsets = record['acp_offsets']
-                if any(type(offsets.get(name)) is not int or offsets[name] < 0 for name in ('stdout', 'stderr')):
-                    raise ValueError('committed ACP offsets are unavailable')
-                process = channels.attach(record['pid'], run_dir=record['run_dir'], proof=record['process_witness'],
-                                          stdout_offset=offsets['stdout'], stderr_offset=offsets['stderr'])
-                session = Native(self, record, None, None)
-                session.process, session.on_channels, session.adopted = process, True, True
-                session.last_hook_reference = record.get('last_hook_reference')
-                session.capability = record.get('workflowy_invocation_probe') or {}
-                session.invocations.restore([
-                    {'workflowy_invocation': row['invocation']} for row in self.store.agy_records('call', sid)
-                    if row.get('invocation')], [])
-                with self.store.batch():
-                    for receipt in self.store.agy_records('receipt', sid):
-                        if receipt['generation'] != record['generation'] or receipt.get('responded'):
-                            continue
-                        control = self.store.agy_get('control', sid, receipt.get('rpc_id')) or {}
-                        if not receipt.get('written'):
-                            receipt.update(status='uncertain' if control.get('possible_write') else 'not written',
-                                reason='observer changed; the exact input is retained and is never automatically replayed')
-                            self.store.agy_put('receipt', sid, receipt, receipt['message_uuid'])
-                            if not receipt.get('consumed') and record.get('active_response') == receipt.get('rpc_id'):
-                                record.update(active_response=None, own_turn='unknown')
-                    record.update(owner='owned' if alive else 'gone')
-                    record.pop('ownership_reason', None)
-                    if not record.get('setup_complete'):
-                        record['protocol_unknown_reason'] = 'observer attached during incomplete native setup; setup is not replayed'
-                    session.save()
-                self.sessions[sid] = session
-                category = 'adopted' if alive else 'ended'
-            except Exception as error:
-                if process is not None:
-                    process.close_readers()
-                record.update(owner='unknown', ownership_reason='same-owner attachment is unverified: ' + str(error))
-        self.store.agy_put('execution', sid, record)
-        self.warm[category].append(record['execution_id'])
+        record.update(owner='unknown' if alive or held else 'gone',
+                      ownership_reason='frontend owner not adopted; no second writer or native attachment is claimed',
+                      state='observer gap', active_response=None)
+        self.store.agy_put('execution', record['host_uuid'], record)
 
     def state(self, execution_id):
         sid = host_id(execution_id)
@@ -1107,7 +956,6 @@ class Runtime:
             if session.record.get('native_session_id'):
                 session.last_hook_reference = {name: payload.get(name) for name in
                     ('conversationId', 'transcriptPath', 'artifactDirectoryPath', 'modelName')}
-                session.record['last_hook_reference'] = session.last_hook_reference
                 source = session.transcript.observe(payload)
                 session.delivery.reconcile(session.transcript.rows(), source)
                 session.reconcile_receipts()

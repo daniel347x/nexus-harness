@@ -45,10 +45,8 @@ def handle(message, bound, socket, *, call=None):
             params.get('name') != 'context_status' or params.get('arguments', {}) != {}):
         return _error(identity, -32602, 'context_status takes no arguments; execution and generation are host bound')
     try:
-        if call is not None:
-            report = call('antigravity', operation='context', **bound)
-        else:
-            report = Client(socket).call('antigravity', operation='context', connect_wait=True, **bound)
+        invoke = call or Client(socket).call
+        report = invoke('antigravity', operation='context', **bound)
         text = json.dumps(report, ensure_ascii=False)
         return {'jsonrpc': '2.0', 'id': identity,
                 'result': _text_result(text, is_error=not report.get('ok', False), structured=report)}
@@ -60,7 +58,7 @@ def handle(message, bound, socket, *, call=None):
 #   id=opc@agy_context_mcp_main,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Expose only no-argument context_status with the original private frontend binding; wait before host connection across a warm gap without replaying a possible request or inheriting a caller-selected identity.,
+#   comment=Expose only no-argument context_status over the existing MCP framing and host IPC; snapshot the private execution and generation environment at startup and never inherit a caller-selected identity.,
 # ]
 def main():
     try:

@@ -1697,24 +1697,6 @@ owns native work/task/wake state; job collection also requires its socket Result
 delivery. Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
 
-Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
-**same live ACP process**, native conversation, generation, private context binding and applied choices;
-it does not call native resume/load/fork, set choices again or send another prompt. The inherited owner
-lock and exact PID/start/boot plus stdio file identities must agree. Complete ACP frames and their
-projected state commit with `acp_offsets`; a partial UTF-8/frame suffix remains unread until complete.
-The successor restores hook transcript references, Workflowy invocation associations and the existing
-per-call delivery records. Accepted ranges and historical consuming invocations remain evidence, not
-new input or permission to inject again. A late response reconciles its original input receipt.
-
-Hooks and bound context calls wait before connecting across the host gap; a possibly written request
-is never retried. Missing replies, unwritten input and partial or uncertain insertion retain their actual
-qualification without replay. `health.antigravity_warm` reports this start's adopted, ended, legacy pipe
-and uncertain identities; `health.warm` also includes them for the existing restart outcome. Unknown
-channel protocols or witness/file disagreement leave the owner
-untouched and unknown. Existing pipe generations cannot be converted in place: they retain their pipe
-qualification, and a host departure can interrupt them. Source installation alone is not live survival
-proof; the bounded warm extension's record is [ap:RFGYOT].
-
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:
