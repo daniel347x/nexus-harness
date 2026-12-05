@@ -599,9 +599,9 @@ health reply; Everything live also makes this optional health read, while the fa
 stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
-recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
-arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
+The Manager lists (desktop and phone) and the editor's target recovery ask the host for `role=Manager`
+only. The existing held-row mirror supplies Programs selections when the host supports changes;
+other inventory reads retain their own host calls and caller-owned row dictionaries.
 Manager projection and host-row labels never take the conversation's `history_lock`.
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
@@ -610,8 +610,8 @@ An already labelled or non-Manager host row never locates a native transcript fo
 The Programs inventory's existing poll skips a tick while that inventory is in flight.
 A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
 there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
-The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
-(`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
+The list reads retain the browser's existing 12 s observation budget. Aborting that HTTP request
+does not cancel native execution; this change adds no timeout policy.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
