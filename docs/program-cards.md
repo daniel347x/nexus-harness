@@ -104,7 +104,7 @@ into a new program verdict.
 ## Module usage
 
 ```python
-from program_cards import ProgramCards, group, GROUPS, GROUP_TITLES
+from program_cards import ProgramCards, group, pauses, GROUPS, GROUP_TITLES
 
 cards = ProgramCards()  # defaults from oc_history_settings.load(): mark_path('cards'), mark_lock('cards')
 # Optional folder/lock_dir override those defaults; clock/warn are injectable.
@@ -136,7 +136,8 @@ cards.resume('ABC123')  # accepted resume/relaunch; local only, absent card: no-
 cards.resume('ABC123', halted_only=True)  # confirmed Conductor steer; current halt checked under the same lock
 from engine.meta import rules  # Program Core: the lifecycle is its one reading
 life = rules.lifecycle(oc_seal_ledger.read().get('ABC123'), request=(card or {}).get('seal_request'))
-key, reason = group(card, live=True, quiet_since=None, sealed=life, mark=None)
+key, reason = group(card, live=True, quiet_since=None, sealed=life, mark=None,
+                    pause=pauses(['ABC123']).get('ABC123'))  # Program Core's pause, or None
 ```
 
 `wf` is the existing async Workflowy client (`call`, `read_note`), not a second
@@ -244,13 +245,23 @@ no polling, process management, liveness probe or independent timeout.
 
 ## One group rule
 
-`group(card, *, live, quiet_since, sealed, mark) -> (group, reason)`.
-Stable keys, in display order: **needs_you · running · forgettable · unjudged**.
-Titles: **Needs you · Running · Finished and forgettable · Not yet judged**.
+`group(card, *, live, quiet_since, sealed, mark, pause=None) -> (group, reason)`.
+Stable keys, in display order: **needs_you · running · paused · forgettable · unjudged**.
+Titles: **Needs you · Running · Paused · Finished and forgettable · Not yet judged**.
 `sealed` is the program's lifecycle, Program Core's one reading (`engine.meta.rules.lifecycle`
 over the seal index line and the card's Seal part); a bare outcome (`completed`, `stopped`, None)
 still reads, with no request. The card's current Result is Program Core's `result_now` (a resume
 after it supersedes it), never a copy here.
+
+`pause` is Dan's ⏸ as Program Core answers it (`meta.program(p).pause`), never read from the root
+note; every caller passes it (the pane's cards answer, `oc.sh starred`, NOW and find), from
+`pauses(cores)`: one read of Program Core's index (`overview()`), then `program(p)` for the programs
+it reads paused; Program Core unreadable gives `{}`, so no pause is shown. A pause in force puts the
+program in **paused**, reason `paused since Dec 5` (while its card's current Result is a halt,
+` · halted · ‹question›`: the question waits on its card and is back in Needs you at the unpause),
+whatever its card, liveness, Owed or Keep say; only a seal, stopped or completed, outranks it. A
+pause Program Core cannot read (`{'unknown': why}`) is never read paused or unpaused: unjudged.
+Without a pause the rule below is unchanged.
 
 No card and a synced quick `done` without a Result (unless resumed after that
 done observation) fall back to unjudged after applicable Owed/Keep/seal rules.
@@ -321,8 +332,12 @@ confirmation dialog or stale-cache refusal.
 - `GET /api/program-cards`:
   `{schemaVersion, as_of, groups: [{key, programs: [{core, title, kind, group,
   reason, live, sealed, mark, purpose, progress, result, reports, owed, card, root,
-  from_workflowy_at}]}], reports: {CORE: [items]}}`. All favorites, including tucked-away
-  ones; the report index includes all loaded local cards, starred or not; local-only.
+  from_workflowy_at}]}], reports: {CORE: [items]}, pauses: {CORE: {since, by, via, why,
+  underlying}}}`. All favorites, including tucked-away
+  ones; the report index includes all loaded local cards, starred or not; local-only. `pauses`
+  holds each pause in force, Program Core's answer (`underlying`: the status it would read
+  unpaused); the rows, the Running strip and the phone read their ⏸ marker and ⋯ from it and
+  decide nothing themselves.
 - `GET /api/program-cards/progress?cores=A,B,…`: the listed programs' progress
   lines from local cards, `{schemaVersion: 1, as_of, progress: {CORE: {text, at,
   by}}, reports: {CORE: [items]}}`; each map omits a missing part. At most 64 cores; a bad
@@ -372,6 +387,6 @@ Result with its HTML report's line; with the done rule on, a done Result with ne
 refused (exit 1, nothing written) with the teaching message.
 Resume/steer lifecycle hooks call `resume`; no Workflowy write is needed.
 `starred` asks the pane for groups when available, otherwise uses the existing
-running inventory as liveness input. `--clear` with no cores selects only
-forgettable; explicit cores clear those stars. `--sync` heals all favorites in
+running inventory as liveness input and `pauses` for Program Core's pause. `--clear` with no
+cores selects only forgettable, so never a paused program; explicit cores clear those stars. `--sync` heals all favorites in
 the caller's bounded throwaway process. Neither CLI duplicates this rule.
