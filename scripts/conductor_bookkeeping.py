@@ -1407,7 +1407,12 @@ class _History:
     virtual placement model (archived records included: the archive cut moves only frozen
     pages), carries #frozen, read from the inventory's own name parse of the same snapshot —
     it is read, never judged again ([ap:9I6ZUZ]; [ap:4KJOJA] §3): every finding raised while
-    judging inside it is a history_note, at any scope kind, and its owed handoff that execution
+    judging inside it is a history_note, at any scope kind — a SELECT's read-level findings
+    included, labelled by the account's own scope's frozen state (reads() raises the frame to
+    self.frozen or self.is_frozen(scope), restored before it returns), so the frozen scope's
+    accepted SELECT FINAL that scope()'s child loop or validate_consolidation's SELECT branch
+    reads again from an open parent frame is a note there too, never judged twice (WorkOrder
+    [ap:PXZX3O] item 1; [ap:GWJB6N]/F1) — and its owed handoff that execution
     has already advanced past lifts the owed barrier, its note naming the scope for the Ledger
     (U17 [ap:PWI0GY]; DR-20261205-111); with nothing dispatched past it, the barrier stands.
     What stays judged: the leading edge of every open scope exactly as before, a parent's
@@ -1536,32 +1541,48 @@ class _History:
         return finals[-1] if finals else None
 
     def reads(self, node, scope, stack=()):
-        gate = self.t.consolidation(node) or {}
-        if gate.get("form") != "SELECT":
-            return [self.t.leaf(node)]
-        if node["id"] in stack:
-            self.invalid(scope, "A SELECT names a SELECT or has a cycle.")
-            return []
-        reads = gate.get("reads") or []
-        if len(reads) > 2 or not reads:
-            self.invalid(scope, "A SELECT must transmit all of at most two leaves.")
-        out = []
-        for item in reads:
-            ref = {"ap": item, "how": "note"} if isinstance(item, str) else copy.deepcopy(item)
-            try:
-                leaf = self.t.resolve(ref.get("ap"))
-                other = self.t.consolidation(leaf)
-                if not (self.t.result(leaf) or self.t.accepted(leaf)) or other and other.get("form") == "SELECT":
-                    self.invalid(scope, "A SELECT names a non-leaf or another SELECT.")
-                if self.t.leaf(leaf)["how"] == "subtree" and ref.get("how", "note") != "subtree":
-                    self.invalid(scope, "A SELECT loses a leaf's report-detail subtree.")
-                out.append(ref)
-            except BookkeepingError as error:
-                self.invalid(scope, str(error))
-        if gate.get("grandfathered") and gate.get("kind") == "PREFIX":
-            for item in gate.get("sources", []):
-                out.append(copy.deepcopy(item) if isinstance(item, dict) else {"ap": item, "how": "note"})
-        return out
+        # A SELECT's read-level findings are judged in the account's own frame: the
+        # frozen flag rises to the account's own scope's frozen state —
+        # self.frozen or self.is_frozen(scope) — and is restored before the return.
+        # The two re-read sites (scope()'s child loop, validate_consolidation's SELECT
+        # branch) pass the child scope as `scope`; every other caller passes the scope
+        # whose frame is already running, so this changes nothing for them. A frozen
+        # scope's accepted SELECT FINAL judged again from an open parent therefore
+        # reports its findings as history_note exactly as its own frame did, never a
+        # second refusal over finished, frozen history (WorkOrder [ap:PXZX3O] item 1;
+        # [ap:GWJB6N]/F1; [ap:9I6ZUZ]). An unfrozen scope's account keeps today's
+        # label: history_invalid at an open scope, the sealed rule ([ap:7HAQOY])
+        # untouched.
+        keep, self.frozen = self.frozen, self.frozen or self.is_frozen(scope)
+        try:
+            gate = self.t.consolidation(node) or {}
+            if gate.get("form") != "SELECT":
+                return [self.t.leaf(node)]
+            if node["id"] in stack:
+                self.invalid(scope, "A SELECT names a SELECT or has a cycle.")
+                return []
+            reads = gate.get("reads") or []
+            if len(reads) > 2 or not reads:
+                self.invalid(scope, "A SELECT must transmit all of at most two leaves.")
+            out = []
+            for item in reads:
+                ref = {"ap": item, "how": "note"} if isinstance(item, str) else copy.deepcopy(item)
+                try:
+                    leaf = self.t.resolve(ref.get("ap"))
+                    other = self.t.consolidation(leaf)
+                    if not (self.t.result(leaf) or self.t.accepted(leaf)) or other and other.get("form") == "SELECT":
+                        self.invalid(scope, "A SELECT names a non-leaf or another SELECT.")
+                    if self.t.leaf(leaf)["how"] == "subtree" and ref.get("how", "note") != "subtree":
+                        self.invalid(scope, "A SELECT loses a leaf's report-detail subtree.")
+                    out.append(ref)
+                except BookkeepingError as error:
+                    self.invalid(scope, str(error))
+            if gate.get("grandfathered") and gate.get("kind") == "PREFIX":
+                for item in gate.get("sources", []):
+                    out.append(copy.deepcopy(item) if isinstance(item, dict) else {"ap": item, "how": "note"})
+            return out
+        finally:
+            self.frozen = keep
 
     def validate_consolidation(self, node, scope, rows):
         gate = self.t.consolidation(node) or {}
@@ -1780,7 +1801,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its frozen SELECT FINAL read again from an open parent frame (scope()'s child loop, validate_consolidation's SELECT branch) keeps the note label there too, reads() labelling by the account's own scope's frozen state, so finished history is never judged twice, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.

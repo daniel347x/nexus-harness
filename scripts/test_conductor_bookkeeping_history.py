@@ -3310,3 +3310,130 @@ def test_once_frozen_broken_absorption_chain_inside_a_frozen_scope_is_a_note():
     assert [(d["code"], d["scope"], d["message"]) for d in unfrozen["diagnostics"]] == \
         [("history_invalid", "[ap:UNIT]", "History handle [ap:GONE] resolves to 0 nodes.")], \
         unfrozen["diagnostics"]
+# --- piece 7 round 2: a frozen scope's SELECT FINAL is never judged from an open frame ---
+# WorkOrder [ap:PXZX3O] item 1, discharging the focused review's F1 ([ap:GWJB6N]): reads()
+# labels its findings as if the frame were the account's own scope's frozen state —
+# self.frozen or self.is_frozen(scope) — restored before it returns. The two re-read sites
+# (scope()'s child loop, validate_consolidation's SELECT branch) pass the child scope as
+# `scope`, so a frozen chain's accepted SELECT FINAL judged again from an open parent
+# reports its read-level findings as history_note exactly as the chain's own frame did,
+# never a second refusal over finished history ([ap:9I6ZUZ]); an unfrozen scope's account
+# keeps today's label — history_invalid at an open scope, the sealed rule ([ap:7HAQOY])
+# untouched. Reference shapes: the review's p7probes.py select_child (E5a–E5d) and
+# p7probe_e5e.py (E5e), read only.
+
+SELECT_READS_NOTE = "A SELECT must transmit all of at most two leaves."
+REPORT_DETAIL_NOTE = "A SELECT loses a leaf's report-detail subtree."
+DEAD_HANDLE_NOTE = "History handle [ap:GONE] resolves to 0 nodes."
+NORMALIZED_NOTE = "A SELECT omits, chooses or reorders a normalized leaf."
+
+
+def frozen_select_chain(reads, n_results=3, chain_tag=" #frozen"):
+    """PROG › open Unit 1 › Chain 1 (#frozen by default) holding RESULT rows, a focused GO
+    verdict node as its exit witness, and an accepted SELECT FINAL covering them whose
+    `reads` is `reads` — the review's probe select_child shape (p7probes.py E5a–E5d)."""
+    rows = [f"[ap:CR{i}]" for i in range(1, n_results + 1)]
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1" + chain_tag, "[ap:UNIT]"),
+             *[result(r, "[ap:CHAIN]") for r in rows],
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", rows, kind="FINAL", form="SELECT", reads=reads)]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+
+
+def test_once_frozen_r2_frozen_chain_three_reads_read_from_open_unit_are_notes():
+    # (a) The child-loop site: a frozen chain's accepted SELECT FINAL names three leaves.
+    # Its own frame records the finding as a history_note; the open unit's re-read of the
+    # same FINAL (scope()'s child loop) must not raise it again as history_invalid.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:CR2]", "[ap:CR3]"]),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", SELECT_READS_NOTE),
+         ("history_note", "[ap:CHAIN]", SELECT_READS_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_frozen_chain_dead_read_handle_from_open_unit_is_a_note():
+    # (b) The child-loop site with a read handle that resolves to nothing: the chain's own
+    # frame notes the dead handle and the normalized-leaf mismatch it causes; the open
+    # unit's re-read must note the dead handle too, never refuse over it.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:GONE]"], n_results=1),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", DEAD_HANDLE_NOTE),
+         ("history_note", "[ap:CHAIN]", NORMALIZED_NOTE),
+         ("history_note", "[ap:CHAIN]", DEAD_HANDLE_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_select_branch_site_reports_notes_for_the_frozen_chain():
+    # (c) The SELECT-branch site (probe E5e): an open unit closed by its own accepted
+    # SELECT FINAL whose covers names the frozen chain and the unit's CERTIFIED exit
+    # witness; the chain's SELECT reads its leaf as how: note although the leaf has a
+    # report-detail child. The chain's own frame notes the subtree loss; the unit's two
+    # re-reads (the expected loop and scope()'s child loop) must be notes as well, so no
+    # history_invalid names the frozen chain. The unit's own SELECT reads the same leaf
+    # as how: subtree and stays clean.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]", children=True),
+             node("[ap:CRD]", "register detail", "[ap:CR1]"),
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]"], kind="FINAL", form="SELECT",
+                           reads=[{"ap": "[ap:CR1]", "how": "note"}]),
+             accept("[ap:CFINAL]", "[ap:CHAIN]"),
+             node("[ap:UEXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             sealed_patch_gate(
+                 consolidation("[ap:UFINAL]", "[ap:UNIT]", ["[ap:CHAIN]", "[ap:UEXIT]"], kind="FINAL",
+                               form="SELECT", reads=[{"ap": "[ap:CR1]", "how": "subtree"}]),
+                 evidence=["[ap:UEXIT]"]),
+             accept("[ap:UFINAL]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes},
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    codes = [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]]
+    assert not any(code == "history_invalid" and scope == "[ap:CHAIN]" for code, scope, _m in codes), codes
+    assert codes == [("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE),
+                     ("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE),
+                     ("history_note", "[ap:CHAIN]", REPORT_DETAIL_NOTE)], codes
+
+
+def test_once_frozen_r2_control_the_same_chain_unfrozen_still_refuses():
+    # Control: the identical three-reads SELECT with no #frozen tag anywhere refuses
+    # today, from both frames, and must keep refusing — the fix quieted nothing here.
+    B = engine()
+    got = B.derive_inputs(frozen_select_chain(["[ap:CR1]", "[ap:CR2]", "[ap:CR3]"], chain_tag=""),
+                          assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:CHAIN]", SELECT_READS_NOTE),
+         ("history_invalid", "[ap:CHAIN]", SELECT_READS_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_r2_control_clean_frozen_chain_contributes_its_two_leaves():
+    # Control: a frozen chain whose SELECT is clean (exactly two reads) is read, not
+    # judged: valid and permitted, no diagnostics anywhere, and its two leaves stand in
+    # the derived inputs of the walk at the open parent's working chain unchanged (the
+    # parent's scope cache carries them up; the owed-final test's tree shape).
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]"),
+             result("[ap:CR2]", "[ap:CHAIN]"),
+             node("[ap:EXIT]", "⚖️ GO · focused r1", "[ap:CHAIN]", {"artifact": "Verdict", "verdict": "GO"}),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]", "[ap:CR2]"], kind="FINAL", form="SELECT",
+                           reads=["[ap:CR1]", "[ap:CR2]"]),
+             accept("[ap:CFINAL]", "[ap:CHAIN]"),
+             node("[ap:OWN]", "📁 Chain 2", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert got["diagnostics"] == [], got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:CR1]", "[ap:CR2]"], got["inputs"]
+    assert [i["how"] for i in got["inputs"]] == ["note", "note"], got["inputs"]
