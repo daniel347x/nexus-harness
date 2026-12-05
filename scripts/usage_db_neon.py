@@ -32,7 +32,7 @@ def _session(host, record):
 #   id=usage-db-neon@ingest_neon,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Backfill every recoverable completed Neon planner call before the build cutoff into the existing ledger, deduplicated by native conversation and step; pass scalar launch metadata to the shared classifier and report partial sources without importing messages tools credentials or guessed billing accounts.,
+#   comment=Backfill recoverable Neon planner calls and separately marked checkpoint token records before the build cutoff, deduplicated by native conversation and step; checkpoint model effort and price stay unknown, planners alone feed quota calibration, and shared ownership plus partial-source diagnostics import no native content.,
 # ]
 def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=None):
     """The caller owns the ledger transaction; first and later builds reconcile all retained Neon history."""
@@ -40,7 +40,8 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
         return {"status": "unavailable", "reason": "The native host database is missing", "calls": 0}, []
     options = {} if cache_dir is None else {"cache_dir": cache_dir}
     try:
-        calls, evidence = read_history(path=host_db, partial=True, include_executions=True, **options)
+        calls, evidence = read_history(path=host_db, partial=True, include_executions=True,
+                                       include_checkpoints=True, **options)
     except Exception as error:
         # A broken new source does not prevent the existing Claude/OpenCode call build.
         return {"status": "unavailable", "reason": f"Neon history read failed ({type(error).__name__})", "calls": 0}, []
@@ -61,15 +62,18 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
         host, record = owner
         session = sessions.setdefault(host, _session(host, record))
         fresh, cached, output = call["tokens"]
+        checkpoint = call.get("kind") == "checkpoint"
         # An implicit cache has no separately reported cache-creation class.
         # Native output already includes thinking, so reasoning remains unknown.
         changed += upsert_call(db, {
             "id": f"antigravity:{call['native']}:{call['step']}", "session_id": session["id"],
             "timestamp": call["at"], "step_index": call["step"], "provider": "antigravity",
-            "model": record.get("model") or "gemini-4-neon", "thinking_level": record.get("effort"),
+            "model": None if checkpoint else record.get("model") or "gemini-4-neon",
+            "thinking_level": None if checkpoint else record.get("effort"),
             "input_uncached": fresh, "cache_read": cached, "cache_write": 0, "output": output,
             "reasoning": None, "context_tokens": fresh + cached, "usage_known": 1,
             "source": "antigravity", "response_id": f"{call['native']}:{call['step']}",
+            "finish": "checkpoint" if checkpoint else None,
             "billing_account": None, "billing_evidence": "Native account identity was not recorded",
         })
         upsert_session(db, {"id": session["id"], "backend": "antigravity", "provider": "antigravity",
@@ -77,6 +81,8 @@ def ingest_neon(db, host_db=HOST_DB, since=0, until=float("inf"), *, cache_dir=N
     errors = evidence.get("source_errors") or []
     return {
         "status": "partial" if errors or ambiguous else "ok", "calls": len(selected),
+        "planner_calls": sum(call.get("kind") != "checkpoint" for call in selected),
+        "checkpoint_records": sum(call.get("kind") == "checkpoint" for call in selected),
         "changed_calls": changed, "sessions": len(sessions), "backfill": "all retained calls before until",
         "requested_since": since, "until": until, "source_errors": errors,
         "ambiguous_native_conversations": sorted(ambiguous),

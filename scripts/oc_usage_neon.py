@@ -24,6 +24,8 @@ SOURCE = "estimated · native transcripts referenced by the host, corroborated b
 # Provisional Ultra $200 calibration, not a provider allowance: [ap:XFNFQR], [ap:5SXHJJ].
 WINDOWS = (("5h", "rolling_5h", 18000, 330.0), ("weekly", "weekly", 604800, 1139.0))
 PRICES = (3.0, 0.15, 15.0)  # USD per million fresh input, cache read, output (thinking included).
+CALIBRATION_FILE = "neon-manual-calibration.json"
+MANUAL_STALE_AFTER = 15 * 60
 NOTES = [
     "Estimate, not Google's quota meter: Ultra $200 provisional API-value allowances are $330 per 5 hours "
     "and $1,139 weekly; fresh / cache read / output prices are $3 / $0.15 / $15 per million tokens.",
@@ -48,22 +50,26 @@ def _moment(value):
     return None
 
 
-def _call(row, native):
+def _call(row, native, *, include_checkpoints=False):
     """Extract only invocation identity, time and disjoint counts; never retain content."""
-    if row.get("type") != "PLANNER_RESPONSE" or row.get("source") != "MODEL":
+    checkpoint = row.get("type") == "CHECKPOINT" and row.get("source") == "SYSTEM"
+    if checkpoint and not include_checkpoints:
+        return None
+    if not checkpoint and (row.get("type") != "PLANNER_RESPONSE" or row.get("source") != "MODEL"):
         return None
     if row.get("status") == "RUNNING":
         return None
     if any(row.get(key) is True for key in ("partial", "truncated", "content_truncated", "is_truncated")):
         raise api.ProviderError("Neon invocation explicitly reports incomplete data")
-    if row.get("status") != "DONE" or row.get("model") not in MODELS:
+    if row.get("status") != "DONE" or (not checkpoint and row.get("model") not in MODELS):
         raise api.ProviderError("Neon invocation has an unknown completion or model")
     step, stamp = row.get("step_index"), _moment(row.get("created_at"))
     counts = [row.get(key) for key in ("input_tokens", "cache_read_tokens", "output_tokens")]
     if (not isinstance(native, str) or not native or type(step) is not int or step < 0 or stamp is None
             or any(type(n) is not int or n < 0 for n in counts)):
         raise api.ProviderError("Neon invocation has missing or invalid identity, timestamp or token counts")
-    return {"native": native, "step": step, "at": stamp, "tokens": counts, "model": row["model"]}
+    return {"native": native, "step": step, "at": stamp, "tokens": counts,
+            "model": None if checkpoint else row["model"], **({"kind": "checkpoint"} if checkpoint else {})}
 
 
 def _merge(calls, row):
@@ -73,15 +79,16 @@ def _merge(calls, row):
     calls[key] = row
 
 
-def _transcript(path, native, cached):
+def _transcript(path, native, cached, *, include_checkpoints=False):
     """Read an exact hook-recorded file, reusing unchanged scalar-only parses."""
     path = Path(path)
     stat = path.stat()
     signature = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
     old = cached.get(str(path)) or {}
-    if old.get("signature") == signature and old.get("native") == native:
+    if (old.get("signature") == signature and old.get("native") == native
+            and (not include_checkpoints or "checkpoints" in old)):
         return old, True
-    calls = {}
+    calls, checkpoints = {}, {}
     with path.open("rb") as stream:
         # Snapshot the current byte extent; a later append belongs to the next read.
         raw = stream.read(stat.st_size)
@@ -100,19 +107,20 @@ def _transcript(path, native, cached):
         if row["type"] not in {"PLANNER_RESPONSE", "CHECKPOINT"} and any(
                 row.get(key) not in (None, 0) for key in ("input_tokens", "cache_read_tokens", "output_tokens")):
             raise api.ProviderError("Neon transcript contains an unrecognized usage-bearing record")
-        call = _call(row, native)
+        call = _call(row, native, include_checkpoints=include_checkpoints)
         if call is not None:
-            _merge(calls, call)
-    return {"signature": signature, "native": native, "calls": list(calls.values())}, False
+            _merge(checkpoints if call.get("kind") == "checkpoint" else calls, call)
+    return {"signature": signature, "native": native, "calls": list(calls.values()),
+            **({"checkpoints": list(checkpoints.values())} if include_checkpoints else {})}, False
 
 
 # @beacon[
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read hook-recorded Neon transcript paths and token scalars with native-session and step deduplication; strict meter reads reject missing or conflicting evidence while ledger recovery retains known calls with explicit source errors and optional launch metadata, never transcript content.,
+#   comment=Read hook-recorded native token scalars with conversation and step deduplication; strict meter reads include planners only while ledger recovery can also retain separately typed checkpoints with unknown model, launch metadata and explicit partial-source errors, never transcript content.,
 # ]
-def read_calls(path, cache, *, partial=False, include_executions=False):
+def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
     calls, stored, sources, executions, possible, errors, rejected = {}, {}, [], {}, set(), [], set()
 
@@ -154,16 +162,20 @@ def read_calls(path, cache, *, partial=False, include_executions=False):
         for host, encoded in db.execute(
                 "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
                 "'$.normalized.model', '$.status', '$.created_at', '$.input_tokens', "
-                "'$.cache_read_tokens', '$.output_tokens') FROM agy_records WHERE kind='native' "
-                "AND json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
-                "AND json_extract(body,'$.normalized.source')='MODEL'"):
-            native, step, model, status, created, fresh, cached, output = json.loads(encoded)
+                "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source') "
+                "FROM agy_records WHERE kind='native' AND "
+                "((json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
+                "AND json_extract(body,'$.normalized.source')='MODEL')" +
+                (" OR (json_extract(body,'$.normalized.type')='CHECKPOINT' "
+                 "AND json_extract(body,'$.normalized.source')='SYSTEM')" if include_checkpoints else "") + ")"):
+            native, step, model, status, created, fresh, cached, output, kind, origin = json.loads(encoded)
             try:
                 if host not in executions or native != executions[host]["native"]:
                     raise api.ProviderError("Neon invocation and execution identities disagree")
-                call = _call({"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": step,
+                call = _call({"type": kind, "source": origin, "step_index": step,
                               "model": model, "status": status, "created_at": created,
-                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native)
+                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native,
+                             include_checkpoints=include_checkpoints)
                 if call is not None:
                     possible.add(host)
                     _merge(stored, call)
@@ -176,10 +188,10 @@ def read_calls(path, cache, *, partial=False, include_executions=False):
     files, hits = {}, 0
     for host, native, source in sources:
         try:
-            parsed, hit = _transcript(source, native, cache)
+            parsed, hit = _transcript(source, native, cache, include_checkpoints=include_checkpoints)
             files[source] = parsed
             hits += int(hit)
-            for call in parsed["calls"]:
+            for call in parsed["calls"] + (parsed.get("checkpoints", []) if include_checkpoints else []):
                 try:
                     _merge(calls, call)
                 except api.ProviderError as error:
@@ -216,7 +228,8 @@ def read_calls(path, cache, *, partial=False, include_executions=False):
 #   kind=ast,
 #   comment=Share the scalar-only native file cache between the strict Neon estimate and token-ledger recovery; every read rechecks the host inventory and file identities, and incomplete recovery is returned with explicit errors rather than a fresh quota value.,
 # ]
-def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False, include_executions=False):
+def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False,
+                 include_executions=False, include_checkpoints=False):
     """Read token history and optional launch metadata without any native command or source write."""
     directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
     cache_path = directory / "neon-native-scalars.json"
@@ -226,7 +239,8 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
             cache = cache.get("files", {}) if cache.get("schema") == 1 and not force else {}
         except (OSError, ValueError, AttributeError):
             cache = {}
-        calls, evidence = read_calls(path or HOST_DB, cache, partial=partial, include_executions=include_executions)
+        calls, evidence = read_calls(path or HOST_DB, cache, partial=partial, include_executions=include_executions,
+                                    include_checkpoints=include_checkpoints)
         try:
             api._save(cache_path, {"schema": 1, "files": evidence["files"]})
         except OSError:
@@ -234,8 +248,80 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
         return calls, evidence
 
 
-def parse_neon(calls, now):
-    """Price native counts once and reconstruct explicitly assumed first-use windows."""
+def calibrate_reading(payload, calls):
+    """Fit allowances from one hand-recorded Gemini bucket; never invoke its native reader."""
+    if (not isinstance(payload, dict) or payload.get("bucket") != "Gemini Models"
+            or not isinstance(payload.get("taken_by"), str) or not payload["taken_by"]):
+        raise api.ProviderError("A manual Neon calibration needs the Gemini Models bucket and who took the reading")
+    observed = _moment(payload.get("taken_at"))
+    if observed is None or not isinstance(payload.get("windows"), dict):
+        raise api.ProviderError("A manual Neon calibration needs its observation time and windows")
+    fitted = {}
+    for identifier, _, seconds, _ in WINDOWS:
+        row = payload["windows"].get(identifier) or {}
+        if not isinstance(row, dict):
+            raise api.ProviderError("A manual Neon window must contain a fraction and reset")
+        remaining, reset = row.get("remaining_fraction"), _moment(row.get("resets_at"))
+        if (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining < 1
+                or reset is None or not reset - seconds <= observed < reset):
+            raise api.ProviderError(f"The manual {identifier} fraction or reset cannot calibrate an allowance")
+        members = [call for call in calls if reset - seconds <= call["at"] <= observed and call["model"] in MODELS]
+        counts = [sum(call["tokens"][i] for call in members) for i in range(3)]
+        value = sum(n * rate for n, rate in zip(counts, PRICES)) / 1_000_000
+        if not members or value <= 0:
+            raise api.ProviderError(f"No priced native calls are available inside the manual {identifier} window")
+        fitted[identifier] = {
+            "remaining_fraction": remaining, "used_fraction": 1 - remaining,
+            "resets_at": reset, "starts_at": reset - seconds, "api_value_usd": value,
+            "allowance_usd": value / (1 - remaining), "calls": len(members), "tokens": counts,
+        }
+    return {"schemaVersion": 1, "observations": 1, "bucket": "Gemini Models",
+            "taken_at": payload["taken_at"], "observed_at": observed, "taken_by": payload["taken_by"],
+            "source_record": payload.get("source_record"), "windows": fitted}
+
+
+def _calibration(directory):
+    path = directory / CALIBRATION_FILE
+    try:
+        result = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise api.ProviderError("The saved manual Neon calibration is unreadable") from None
+    if (not isinstance(result, dict) or result.get("schemaVersion") != 1
+            or result.get("observations") != 1 or result.get("bucket") != "Gemini Models"
+            or _moment(result.get("observed_at")) is None):
+        raise api.ProviderError("The saved manual Neon calibration has an unknown shape")
+    for identifier, _, _, _ in WINDOWS:
+        row = (result.get("windows") or {}).get(identifier) or {}
+        if (type(row.get("allowance_usd")) not in (int, float)
+                or not math.isfinite(row["allowance_usd"]) or row["allowance_usd"] <= 0
+                or _moment(row.get("resets_at")) is None):
+            raise api.ProviderError("The saved manual Neon calibration has an invalid window")
+    return result
+
+
+# @beacon[
+#   id=oc-usage-neon@import_manual_reading,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Import a hand-recorded Gemini Models fraction reset time and taker, fit n=1 allowances from known native calls in the exact reported windows, and save only the calibration; never run agy usage or schedule a quota read.,
+# ]
+def import_manual_reading(payload, *, cache_dir=api._CACHE_DEFAULT, path=None):
+    """A deliberate local input, not an automated native quota command."""
+    calls, _ = read_history(path=path, cache_dir=cache_dir)
+    result = calibrate_reading(payload, calls)
+    directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+    target = directory / CALIBRATION_FILE
+    with api._locked(target):
+        api._save(target, result)
+    return result
+
+
+def parse_neon(calls, now, calibration=None):
+    """Price native counts once using provisional or n=1 calibrated allowances and qualified resets."""
+    if calibration and calibration["observed_at"] > now:
+        raise api.ProviderError("The manual Neon calibration is after this reading's clock")
     priced = []
     for call in calls:
         if call["at"] > now:
@@ -243,21 +329,38 @@ def parse_neon(calls, now):
         usd = sum(n * rate for n, rate in zip(call["tokens"], PRICES)) / 1_000_000
         if usd > 0:
             priced.append((call["at"], usd, call["tokens"]))
-    windows, rates, totals = [], {}, {}
+    windows, rates, totals, reset_sources = [], {}, {}, {}
     for identifier, kind, seconds, allowance in WINDOWS:
-        start = None
-        for stamp, _, _ in priced:
-            if start is None or stamp >= start + seconds:
-                start = stamp
-        if start is None or now >= start + seconds:
+        reference = (calibration.get("windows") or {}).get(identifier) if calibration else None
+        start, reset, basis = None, None, "assumed first use"
+        if reference:
+            allowance = reference["allowance_usd"]
+            known_reset = reference["resets_at"]
+            if now < known_reset:
+                start, reset, basis = known_reset - seconds, known_reset, "Google hand reading"
+            elif identifier == "weekly":
+                reset = known_reset + (math.floor((now - known_reset) / seconds) + 1) * seconds
+                start, basis = reset - seconds, "inferred weekly cadence after the recorded reset"
+            else:
+                basis = "inferred first observed use after the recorded reset"
+        if start is None:
+            for stamp, _, _ in priced:
+                if reference and stamp < reference["resets_at"]:
+                    continue
+                if start is None or stamp >= start + seconds:
+                    start = stamp
+            reset = start + seconds if start is not None else None
+        if start is None or reset is None or now >= reset:
             raise api.ProviderError(f"No completed Neon calls in the current {identifier} window; room is unknown")
         members = [(stamp, usd, tokens) for stamp, usd, tokens in priced if stamp >= start]
+        if not members:
+            raise api.ProviderError(f"No completed Neon calls in the current {identifier} window; room is unknown")
         used = sum(usd for _, usd, _ in members)
         percent = used / allowance * 100
         windows.append({
             "id": identifier, "label": f"{identifier} (estimated)", "kind": kind, "seconds": seconds,
             "unit": "usd", "used": used, "limit": allowance, "remaining": max(0, allowance - used),
-            "percent_used": min(percent, 100), "resets_at": start + seconds,
+            "percent_used": min(percent, 100), "resets_at": reset,
             "reset_semantics": "timestamp", "scope": "account", "model": None,
         })
         rates[identifier] = {}
@@ -270,12 +373,31 @@ def parse_neon(calls, now):
                 "measured_over_hours": hours,
             }
         totals[identifier] = {"calls": len(members), "api_value_usd": used, "unclamped_percent": percent,
-                             "tokens": [sum(tokens[i] for _, _, tokens in members) for i in range(3)]}
+                              "tokens": [sum(tokens[i] for _, _, tokens in members) for i in range(3)]}
+        reset_sources[identifier] = basis
+    notes = list(NOTES)
+    data = {"estimated": True, "account_identity": "unknown",
+            "assumed_resets": any(value != "Google hand reading" for value in reset_sources.values()),
+            "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
+            "reset_sources": reset_sources}
+    if calibration:
+        age = max(0, now - calibration["observed_at"])
+        data.update(calibration_source=calibration.get("source_record"), calibration=calibration,
+                    manual_reading_age_seconds=age, manual_reading_stale=age > MANUAL_STALE_AFTER)
+        notes = [
+            f"Estimate calibrated to one Google hand reading at {calibration['taken_at']} (n=1), "
+            f"taken by {calibration['taken_by']}; only the Gemini Models bucket is used.",
+            "The saved fraction has its original observation clock, not this local evaluation time; "
+            + ("that manual quota observation is stale." if age > MANUAL_STALE_AFTER else
+               f"that manual quota observation is {age:.0f} seconds old."),
+            "Known reset times come from that reading; any cadence after them is inferred: "
+            + "; ".join(f"{key}: {value}" for key, value in reset_sources.items()) + ".",
+            "Allowances are fitted from our known calls divided by the reported used fraction. Outside-host "
+            "use makes that fitted allowance read low; unknown call-completion timing limits this one-point fit.",
+            *NOTES[2:],
+        ]
     return {"windows": windows, "balances": [], "plan": "Ultra $200 (assumed)",
-            "notes": list(NOTES), "provider_data": {
-                "estimated": True, "account_identity": "unknown", "assumed_resets": True,
-                "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
-            }}
+            "notes": notes, "provider_data": data}
 
 
 def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False, **_):
@@ -284,7 +406,8 @@ def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False
     account = api._account(label="host", active=None, binding="Account identity unknown; this host's Neon calls")
     try:
         calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
-        parsed = parse_neon(calls, current)
+        directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+        parsed = parse_neon(calls, current, _calibration(directory))
         parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
         reading = api._success(spec, account, parsed, current)
         reading["estimated"] = True
@@ -303,9 +426,11 @@ def render_neon(reading):
         return lines + [str(reading.get("error") or "Usage is unknown")]
     from oc_usage import when
     for window in reading["windows"]:
+        basis = ((reading.get("provider_data") or {}).get("reset_sources") or {}).get(window["id"])
+        reset_label = "recorded reset" if basis == "Google hand reading" else "inferred reset"
         lines.append(f"   {window['label']}: {api.fmt_percent(window['percent_used'])} used "
                      f"· ${window['used']:.2f} / ${window['limit']:g} API value "
-                     f"· assumed reset {when(window['resets_at'])}")
+                     f"· {reset_label} {when(window['resets_at'])}")
     return lines
 
 
@@ -313,7 +438,7 @@ def render_neon(reading):
 #   id=oc-usage-neon@neon_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read a basic local Neon quota estimate through the existing subscription seam using recorded native transcript references and provisional Ultra allowances; failures and empty windows are unknown, with no credential read native quota poll backend request or host mutation.,
+#   comment=Read the local Neon estimate on the existing subscription seam with provisional or hand-calibrated n=1 allowances and qualified recorded or inferred resets; preserve the manual reading's true age, fail unknown on bad sources, and never run a native quota command or alter a host.,
 # ]
 def neon_usage(**kwargs):
     return api.read_provider("neon", **kwargs)
@@ -333,6 +458,10 @@ api.register_provider({
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--import-reading", type=Path,
+                        help="import a hand-recorded Gemini Models reading; never invokes the native quota command")
     args = parser.parse_args()
+    if args.import_reading:
+        import_manual_reading(json.loads(args.import_reading.read_text()))
     result = neon_usage()
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(render_neon(result)))

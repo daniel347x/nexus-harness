@@ -153,3 +153,32 @@ def test_an_absent_native_source_does_not_break_other_build_sources(tmp_path):
     assert receipt["status"] == "unavailable" and sessions == []
     assert not (tmp_path / "missing-host.sqlite3").exists()
     db.close()
+
+
+def test_checkpoints_are_separate_unknown_price_records_and_do_not_enter_the_meter(sources):
+    from usage_db_report import aggregate
+    checkpoint = model_call(8, NOW - 5, type="CHECKPOINT", source="SYSTEM", model=None,
+                            input_tokens=15, cache_read_tokens=500, output_tokens=4)
+    with sources[2].open("a") as stream:
+        stream.write(json.dumps(checkpoint) + "\n")
+    receipt = load(sources)
+    assert receipt["planner_calls"] == 2 and receipt["checkpoint_records"] == 1 and receipt["calls"] == 3
+    row = dict(sources[4].execute("SELECT * FROM calls WHERE finish='checkpoint'").fetchone())
+    assert row["model"] is None and row["thinking_level"] is None and row["api_proxy_usd"] is None
+    assert (row["input_uncached"], row["cache_read"], row["output"]) == (15, 500, 4)
+    seed_prices(sources[4], catalog={})
+    price_calls(sources[4])
+    all_rows = [dict(r) for r in sources[4].execute("SELECT * FROM calls")]
+    unknown = next(r for r in aggregate(all_rows, axes=("model",)) if r["model"] == "unknown")
+    assert unknown["api_proxy_usd"] is None and unknown["api_proxy_priced_calls"] == 0
+    meter = neon._read_neon(path=sources[0], cache_dir=sources[6], now=NOW)
+    assert meter["ok"] and meter["provider_data"]["totals"]["5h"]["calls"] == 2
+
+
+def test_checkpoint_recovery_is_not_specific_to_one_conversation_or_one_step(sources):
+    for step in (10, 20):
+        with sources[2].open("a") as stream:
+            stream.write(json.dumps(model_call(step, NOW - 5, type="CHECKPOINT", source="SYSTEM", model=None)) + "\n")
+    receipt = load(sources)
+    assert receipt["checkpoint_records"] == 2 and receipt["planner_calls"] == 2
+    assert sources[4].execute("SELECT count(*) FROM calls WHERE finish='checkpoint' AND model IS NULL").fetchone()[0] == 2

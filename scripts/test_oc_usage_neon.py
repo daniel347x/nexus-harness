@@ -218,3 +218,67 @@ def test_neon_entry_point_never_uses_an_api_key_or_a_network_reader(source, monk
 
 def test_the_posture_reader_does_not_enrol_itself_in_ordinary_usage():
     assert "neon" not in neon.api.active_providers()
+
+
+def manual_reading(taken_at=NOW - 100):
+    return {"bucket": "Gemini Models", "taken_at": taken_at, "taken_by": "Synthetic Manager by hand",
+            "source_record": "[ap:VTIDRM]", "windows": {
+                "5h": {"remaining_fraction": .9, "resets_at": NOW + 3600},
+                "weekly": {"remaining_fraction": .98, "resets_at": NOW + 6 * 86400}}}
+
+
+def test_one_manual_reading_fits_allowances_and_uses_its_real_resets(source):
+    fitted = neon.import_manual_reading(manual_reading(), cache_dir=source[2])
+    assert fitted["observations"] == 1
+    assert fitted["windows"]["5h"]["allowance_usd"] == pytest.approx(48)
+    assert fitted["windows"]["weekly"]["allowance_usd"] == pytest.approx(240)
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"]
+    assert reading["windows"][0]["percent_used"] == pytest.approx(10)
+    assert reading["windows"][0]["resets_at"] == NOW + 3600
+    assert reading["provider_data"]["manual_reading_age_seconds"] == 100
+    assert reading["provider_data"]["assumed_resets"] is False
+    text = "\n".join(neon.render_neon(reading))
+    assert "n=1" in text and "recorded reset" in text and "$330" not in text
+
+
+def test_the_manual_fraction_keeps_its_age_while_the_local_estimate_remains_an_estimate(source):
+    neon.import_manual_reading(manual_reading(NOW - 3600), cache_dir=source[2])
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"]
+    assert reading["provider_data"]["manual_reading_stale"] is True
+    assert reading["provider_data"]["manual_reading_age_seconds"] == 3600
+    assert any("quota observation is stale" in note for note in reading["notes"])
+
+
+def test_the_real_window_excludes_earlier_calls_not_just_the_first_host_use():
+    calls = [neon._call(row(at=NOW - 4.5 * 3600), NATIVE), neon._call(row(step=2), NATIVE)]
+    fitted = neon.calibrate_reading(manual_reading(), calls)
+    assert fitted["windows"]["5h"]["calls"] == 1 and fitted["windows"]["weekly"]["calls"] == 2
+    assert fitted["windows"]["5h"]["api_value_usd"] == pytest.approx(4.8)
+
+
+def test_unreadable_calibration_never_silently_reverts_to_the_provisional_allowance(source):
+    neon.import_manual_reading(manual_reading(), cache_dir=source[2])
+    (source[2] / neon.CALIBRATION_FILE).write_text("{not json}")
+    reading = read(source)
+    assert not reading["ok"] and reading["windows"] == []
+
+
+@pytest.mark.parametrize("change", [
+    {"bucket": "Claude and GPT models"}, {"taken_at": None}, {"taken_by": None},
+    {"windows": {"5h": {"remaining_fraction": 1, "resets_at": NOW + 3600}}},
+])
+def test_a_manual_reading_must_identify_the_right_bucket_and_a_usable_anchor(change):
+    with pytest.raises(neon.api.ProviderError):
+        neon.calibrate_reading(manual_reading() | change, [neon._call(row(), NATIVE)])
+
+
+def test_resets_after_the_recorded_period_are_labelled_inferred():
+    initial = neon._call(row(), NATIVE)
+    fitted = neon.calibrate_reading(manual_reading(), [initial])
+    later = NOW + 6 * 86400 + 600
+    call = neon._call(row(step=2, at=later - 100), NATIVE)
+    reading = neon.parse_neon([initial, call], later, fitted)
+    assert reading["provider_data"]["assumed_resets"] is True
+    assert all("inferred" in value for value in reading["provider_data"]["reset_sources"].values())

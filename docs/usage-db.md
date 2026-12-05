@@ -99,7 +99,12 @@ the same subscription rather than drawing a second account.
 Neon uses `usage_db_neon.py` in the ordinary build. Each build backfills every
 recoverable completed planner call before its exclusive `until`, including calls
 older than the requested lookback. Stable call IDs are native conversation plus
-step; `session_id` is the separate `agy-` host execution. Program, parent, socket,
+step; `session_id` is the separate `agy-` host execution. Completed checkpoint
+token records are retained separately with `finish='checkpoint'`, unknown model
+and effort, and unknown price, never a zero-dollar charge. The build receipt
+separates planner calls from checkpoint records. Checkpoints never enter the
+posture meter's API value or its calibration ([ap:4WA4LT]).
+Program, parent, socket,
 agent and launch stamps join the existing shared session classifier, not a second
 ownership rule. The route is `antigravity`, model `gemini-4-neon`, with effort
 separate. Fresh input, cache read and output are native counts; output includes
@@ -118,8 +123,9 @@ reports and Tokens pane read these ordinary ledger rows on their next refresh.
 `oc.sh usage_neon [--json]` remains the basic quota estimate; ordinary
 `oc.sh usage` is not enrolled.
 
-Every Neon band and reading is labelled **estimated**. The provisional Ultra $200
-calibration is $330 API value per five hours and $1,139 weekly, with $3 fresh input,
+Every current Neon band and reading is labelled **estimated**. Without a manual
+calibration, the provisional Ultra $200 allowances are $330 API value per five hours
+and $1,139 weekly, with $3 fresh input,
 $0.15 cache read and $15 output per million tokens ([ap:XFNFQR]). First-use anchors
 are reconstructed from retained completed calls and reset times are assumed, not
 reported by Google. Existing posture pacing and worst-window weighting are unchanged.
@@ -132,6 +138,36 @@ is still pending. The native transcript format is undocumented, so format change
 must fail visibly. A sanctioned account quota fraction, reset and matching token
 interval would replace these provisional allowances and anchors. Details and the
 later audit handoff: [ap:NVRZK6].
+
+Import a reading taken **by hand** with
+`oc.sh usage_neon --import-reading /absolute/reading.json [--json]`. This command
+only reads the supplied local file and known token history; it never runs
+`agy usage`, and no schedule or poller is enrolled. The input names the Gemini
+Models bucket, remaining fractions, exact resets, time taken and taker:
+
+```json
+{
+  "bucket": "Gemini Models",
+  "taken_at": "2026-12-05T13:50:23Z",
+  "taken_by": "Manager-Session-362, by hand for Dan",
+  "source_record": "[ap:VTIDRM]",
+  "windows": {
+    "weekly": {"remaining_fraction": 0.97424, "resets_at": "2026-12-11T15:53:06Z"},
+    "5h": {"remaining_fraction": 0.93150, "resets_at": "2026-12-05T14:44:07Z"}
+  }
+}
+```
+
+The saved private `api-key-usage/neon-manual-calibration.json` records a one-point
+fit: known API value in each reported window divided by that window's used
+fraction. It replaces the provisional allowances and uses the reported resets.
+Weekly cadence or first observed use after those resets is labelled inferred,
+not another exact reading. The manual fraction keeps its original clock and is
+marked stale after 15 minutes; the current local estimate is never represented
+as a freshly read Google fraction. Outside-host traffic makes the fitted
+allowance read low, manual switches can mix accounts, and missing call-completion
+clocks limit membership at the observation boundary. The separate unused Claude
+and GPT bucket is not imported. The first anchor and its limits: [ap:VTIDRM].
 
 `oc.sh neon_statusline` is a passive recorder for the documented native
 `statusLine` stdin payload. It atomically writes only quota bucket fields,
