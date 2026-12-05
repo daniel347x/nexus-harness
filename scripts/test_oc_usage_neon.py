@@ -282,3 +282,86 @@ def test_resets_after_the_recorded_period_are_labelled_inferred():
     reading = neon.parse_neon([initial, call], later, fitted)
     assert reading["provider_data"]["assumed_resets"] is True
     assert all("inferred" in value for value in reading["provider_data"]["reset_sources"].values())
+
+
+def test_calls_within_bounded_future_skew_are_pending_not_unknown(source):
+    _, transcript, _ = source
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2, at=NOW + 45)) + "\n")
+    reading = read(source)
+    assert reading["ok"], reading.get("error")
+    assert not reading["stale"]
+    assert reading["windows"][0]["used"] == pytest.approx(4.8)
+    assert reading["provider_data"]["totals"]["5h"]["calls"] == 1
+    assert reading["provider_data"]["totals"]["weekly"]["calls"] == 1
+    assert reading["provider_data"]["pending_future_calls"] == 1
+    assert reading["provider_data"]["pending_future_skew_limit_seconds"] == neon.MAX_FUTURE_SKEW
+    assert reading["provider_data"]["pending_future_max_skew_seconds"] == pytest.approx(45.0)
+    assert any("pending" in note and "skew bound" in note for note in reading["notes"])
+    # Exact upper bound is still pending, never unknown; once the clock catches up, all calls count.
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=3, at=NOW + neon.MAX_FUTURE_SKEW)) + "\n")
+    at_bound = read(source)
+    assert at_bound["ok"] and at_bound["provider_data"]["pending_future_calls"] == 2
+    assert at_bound["provider_data"]["totals"]["5h"]["calls"] == 1
+    assert at_bound["provider_data"]["pending_future_max_skew_seconds"] == pytest.approx(neon.MAX_FUTURE_SKEW)
+    caught_up = neon.neon_usage(now=NOW + neon.MAX_FUTURE_SKEW, cache_dir=source[2])
+    assert caught_up["ok"] and caught_up["provider_data"]["pending_future_calls"] == 0
+    assert caught_up["provider_data"]["totals"]["5h"]["calls"] == 3
+    assert "pending_future_max_skew_seconds" not in caught_up["provider_data"]
+
+
+def test_calibrated_reading_preserves_pending_future_call_diagnostics(source):
+    _, transcript, cache = source
+    neon.import_manual_reading(manual_reading(), cache_dir=cache)
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2, at=NOW + 30)) + "\n")
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"]
+    assert reading["windows"][0]["percent_used"] == pytest.approx(10)
+    assert reading["provider_data"]["pending_future_calls"] == 1
+    assert any("pending" in note and "skew bound" in note for note in reading["notes"])
+
+
+def test_call_beyond_future_skew_bound_stays_unknown(source):
+    _, transcript, _ = source
+    assert read(source)["ok"]
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2, at=NOW + neon.MAX_FUTURE_SKEW + 1)) + "\n")
+    reading = read(source)
+    assert not reading["ok"] and reading["status"] == "unavailable"
+    assert reading["windows"] == [] and reading["observed_at"] is None
+    assert "future" in reading["error"]
+
+
+def test_only_pending_future_calls_in_current_window_never_becomes_cold():
+    call = neon._call(row(at=NOW + 15), NATIVE)
+    with pytest.raises(neon.api.ProviderError, match="room is unknown"):
+        neon.parse_neon([call], NOW)
+
+
+def test_manual_calibration_after_reading_clock_stays_unknown():
+    initial = neon._call(row(at=NOW - 3600), NATIVE)
+    fitted = neon.calibrate_reading(manual_reading(NOW - 100), [initial])
+    fitted["observed_at"] = NOW + 10
+    with pytest.raises(neon.api.ProviderError, match="after this reading's clock"):
+        neon.parse_neon([initial], NOW, fitted)
+
+
+def test_default_now_captures_clock_after_read_history(source, monkeypatch):
+    _, transcript, cache = source
+    real_read_history = neon.read_history
+    clock = [NOW]
+
+    def read_history_with_live_call(**kwargs):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps(row(step=2, at=NOW + 1.5)) + "\n")
+        clock[0] = NOW + 2.0
+        return real_read_history(**kwargs)
+
+    monkeypatch.setattr(neon, "read_history", read_history_with_live_call)
+    monkeypatch.setattr(neon.time, "time", lambda: clock[0])
+    reading = neon.neon_usage(cache_dir=cache)
+    assert reading["ok"] and reading["observed_at"] == NOW + 2.0
+    assert reading["provider_data"]["totals"]["5h"]["calls"] == 2
+    assert reading["provider_data"]["pending_future_calls"] == 0

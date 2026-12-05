@@ -10,7 +10,7 @@ const sources=[
 for(const [name,source,start,end] of sources)test(name+' abort names the App, not the Claude host',async()=>{
   const at=source.indexOf(start),body=source.slice(at,source.indexOf(end,at+start.length));
   let fire,signal;
-  const context={AbortController,reader:false,snapshot:()=>({limits:{pageBytes:Infinity}}),
+  const context={AbortController,reader:false,PANE_TAB_ID:'fixture-page',state:{page:'fixture-page'},snapshot:()=>({limits:{pageBytes:Infinity}}),
     setTimeout(fn,ms){assert.equal(ms,12000);fire=fn;return 1;},clearTimeout(){},
     fetch:async(url,options)=>new Promise((resolve,reject)=>{
       signal=options.signal;signal.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{name:'AbortError'})),{once:true});
@@ -26,7 +26,8 @@ test('phone Manager errors distinguish App slowness from a host gap and retain t
   const context={state:{managers:[]},ocApi:null,URLSearchParams,Date:class extends Date{static now(){return now;}},
     request:async()=>{if(error)throw new Error(error);return {sessions:[{executionId:'cc-fixture',role:'Manager'}],hasMore:false};},
     registered:row=>row.role==='Manager',renderList(){},notice:value=>notices.push(value),rememberClaudeNames(){},
-    backendOf:row=>row.backend,mid:row=>row.executionId,managerOrder:()=>0};
+    backendOf:row=>row.backend,mid:row=>row.executionId,managerOrder:()=>0,
+    clockTime:value=>typeof value==='number'?new Date(value*1000).toTimeString().slice(0,8):''};
   vm.runInNewContext(source.slice(at,source.indexOf('  // The exact manager state',at))+'\nglobalThis.load=phoneLoadManagers;',context);
   await context.load();assert.equal(context.state.managers.length,1);
   now=110000;error='Claude host not answering; retained history is independent';await context.load();

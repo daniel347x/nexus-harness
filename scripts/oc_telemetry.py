@@ -3937,18 +3937,19 @@ def pane_background_full(total: dict) -> str:
 # next run's message (none for the last), so `oc.sh telemetry --sid SID --phases --since … --until …` over that window
 # gives the same numbers (phase_window is the one selection; the window's own command travels with the numbers).
 
-GPT_MODEL_RX = re.compile(r"^openai/|(^|/)gpt", re.I)
-GPT_AGENT_RX = re.compile(r"\b(sol|astra|gpt)", re.I)
 PANE_PHASE_LABELS = (("wait", "wait"), ("thinking", "think"), ("writing", "write"), ("execution", "tools"))
 PANE_OTHER_SHOWN = 0.05      # idle/other join the row's phase line only from this share of the run's wall clock
 
 
 def is_gpt(s: dict) -> bool:
-    """An OpenCode session on a GPT model: its recorded model (openai/…, …gpt…), else its agent's name (Sol, Astra)."""
+    """An OpenCode session on a GPT model: its recorded model (via the shared model-family reader), else its agent file's model."""
     if s.get("backend") != "opencode":
         return False
+    from allocator_providers import agent_model_family, model_family_known
     model = s.get("model") or ""
-    return bool(GPT_MODEL_RX.search(model)) if model else bool(GPT_AGENT_RX.search(s.get("agent") or ""))
+    if model:
+        return model_family_known(model) == "gpt"
+    return agent_model_family(s.get("agent")) == "gpt"
 
 
 def pane_minutes(ms: int) -> str:

@@ -27,42 +27,11 @@ PUBLIC_MODELS = frozenset({
 })
 
 
+from allocator_providers import login_failure_category
+
+
 def _failure_category(error):
-    if not isinstance(error, dict):
-        return None
-    kind, status = error.get("type"), error.get("status")
-    if kind == "aborted":
-        return "cancelled"
-    if kind in ("provider.transport", "provider.timeout"):
-        return "transport"
-    response = error.get("response")
-    body = response.get("body") if isinstance(response, dict) else None
-    try:
-        envelope = json.loads(body) if isinstance(body, str) else None
-    except (ValueError, RecursionError):
-        envelope = None
-    item = envelope.get("error", envelope) if isinstance(envelope, dict) else None
-    code = item.get("code") if isinstance(item, dict) else item
-    if kind in ("provider.chatgpt-limit", "provider.rate-limit", "provider.quota") or status in (402, 429) or code in (
-        "subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded",
-    ):
-        return "quota"
-    if code == "invalid_grant":
-        return "grant_rejected"
-    if code in ("subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-                "chatpass_v2_invalid_authorization_context", "invalid_api_key"):
-        return "authentication_rejected"
-    if code == "subscription_sharing_user_not_eligible":
-        return "entitlement_rejected"
-    if status == 401:
-        return "http_401"
-    if status == 403:
-        return "http_403"
-    if kind == "provider.auth" and status is None:
-        # This is the shape of Integration.AuthorizationError, including refresh, but also of
-        # some provider auth errors. The persisted envelope does not retain their exact origin.
-        return "authorization_without_http"
-    return None
+    return login_failure_category(error)
 
 
 def _record(db, call_id, credential_id, category, at, model):

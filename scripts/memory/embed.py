@@ -131,6 +131,39 @@ class HostedClient:
         self.binding = str(account.get("binding") or "OpenCode saved credential").replace(
             self._key, "[redacted]")
 
+    _TOO_LARGE_CODES = frozenset({
+        "context_length_exceeded", "max_tokens_exceeded", "token_limit_exceeded",
+        "request_too_large", "payload_too_large",
+    })
+    _INPUT_REJECTED_CODES = frozenset({
+        "invalid_input", "invalid_input_type", "invalid_request_error", "invalid_value",
+    })
+
+    @classmethod
+    def _classify_http_error(cls, status: int, body: bytes) -> tuple[bool, bool]:
+        """Decide input_rejected and request_too_large from HTTP status and structured error.code/param only."""
+        if status == 413:
+            return False, True
+        if status != 400:
+            return False, False
+        try:
+            payload = json.loads(body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return False, False
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(err, dict):
+            return False, False
+        err_code = str(err.get("code") or "").strip().lower()
+        err_type = str(err.get("type") or "").strip().lower()
+        err_param = str(err.get("param") or "").strip().lower()
+        too_large = err_code in cls._TOO_LARGE_CODES or err_type in cls._TOO_LARGE_CODES
+        rejected = (not too_large) and (
+            err_param == "input"
+            or err_code in cls._INPUT_REJECTED_CODES
+            or err_type in cls._INPUT_REJECTED_CODES
+        )
+        return rejected, too_large
+
     def _once(self, payload):
         try:
             req = request.Request(URL, data=json.dumps(payload).encode("utf-8"), method="POST",
@@ -147,15 +180,11 @@ class HostedClient:
             return result
         except error.HTTPError as exc:
             code = exc.code
-            rejected = too_large = False
-            if code == 400:
-                try:
-                    detail = exc.read().decode("utf-8", errors="replace").lower()
-                    rejected = "input" in detail
-                    too_large = "token" in detail and any(
-                        word in detail for word in ("maximum", "limit", "too long", "exceed"))
-                except Exception:
-                    pass
+            try:
+                raw = exc.read()
+            except Exception:
+                raw = b""
+            rejected, too_large = self._classify_http_error(code, raw)
             raise EmbeddingError(str(code), status=code, input_rejected=rejected,
                                  request_too_large=too_large) from None
         except EmbeddingError:

@@ -68,10 +68,37 @@ function fixture(transport,{embedded=true,opencode,family,storage,bindingRead,li
       requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+presenterSource+'\n'+__u23Selection+'\n'+source,ctx);
+  // Expose the existing launch-open handler for its exact-row miss check; its body and selection owner are unchanged.
+  const exposed=source.replace('wire();return {list,browse,','wire();return {browseUuid,list,browse,');
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+presenterSource+'\n'+__u23Selection+'\n'+exposed,ctx);
   ctx.document=doc;
   const api=ctx.opcClaudeHistory.create(doc,{limits});return {api,ctx,el,requests,ocRequests,familyRequests,bindingRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
+test('launch-open on a cold UUID miss reads that one row, never walks the Programs list',async()=>{
+  const row={...session,source:'host',uuid:'11111111-1111-4111-8111-111111111111',executionId:'cc-11111111-1111-4111-8111-111111111111',role:'worker',generation:1};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],hasMore:false}):page([]));
+  await f.api.browseUuid(row.uuid);
+  const lists=f.requests.filter(([url])=>url.startsWith('/api/claude/sessions'));
+  assert.equal(lists.length,1);
+  assert.equal(new URL('http://fixture'+lists[0][0]).searchParams.get('uuid'),row.uuid);
+  assert.equal(f.api.state.session.executionId,row.executionId);
+});
+for(const resident of [false,true])test('Reconnect '+(resident?'with resident rows':'before the first rows')+' recovers targetRef by one exact row read',async()=>{
+  const uuid='11111111-1111-4111-8111-111111111111';
+  const row={...session,source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,state:'ready',lifecycle:'live',
+    capabilities:{nativeInput:true,controls:true},targetRef:'old-target',scopes:[{label:'main',scopeRef:'scope'}]};
+  const fresh={...row,targetRef:'fresh-target'};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[fresh],hasMore:false}):page(resident?[{...event(1),seq:0,rowId:'uuid-1'}]:[],
+    {targetRef:'fresh-target',leafRef:null,branches:[]}),
+    {bindingRead:()=>makeBindingReply({descriptor:fresh,epoch:'epoch'},{projection:'host',sessionKey:'claude:'+row.executionId,scope:'main'})});
+  await f.api.browse(row);
+  f.api.state.inventory=[];
+  await f.api.reconnect();
+  const lists=f.requests.filter(([url])=>url.startsWith('/api/claude/sessions'));
+  assert.equal(lists.length,1,JSON.stringify({renewal:f.api.conversationSnapshot().renewal,status:f.el('history-status').textContent}));
+  assert.equal(new URL('http://fixture'+lists[0][0]).searchParams.get('executionId'),row.executionId);
+  assert.equal(f.api.state.targetAction.target,'fresh-target','the existing editor handoff takes the exact row target, without reopening a resident view');
+});
 function assertRenewalObserved(f,before){
   const run=f.api.conversationSnapshot();
   if(Object.hasOwn(run,'renewal')){

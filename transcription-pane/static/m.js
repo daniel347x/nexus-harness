@@ -72,11 +72,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const key=row=>({names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
   }
-  // A Manager's last activity in seconds, from what the list already carries: a Claude row's host activity stamp,
-  // its transcript's last turn or its creation; an OpenCode row's update, idle or creation time. null = unknown.
+  // A Manager's last activity in seconds, from what the list already carries: a Claude row's host activity stamp
+  // or its creation; an OpenCode row's update, idle or creation time. Host lists carry no transcript turn facts.
   function lastActive(row) {
     const stamps=backendOf(row) === 'opencode' ? [row.updatedAt,row.idleAt,row.createdAt] :
-      [row.liveState?.last_activity_at,row.turnFacts?.lastAt,row.createdAt];
+      [row.liveState?.last_activity_at,row.createdAt];
     const known=stamps.filter(n=>typeof n === 'number' && Number.isFinite(n) && n > 0).map(n=>n > 100000000000 ? n/1000 : n);
     return known.length ? Math.max(...known) : null;
   }
@@ -102,7 +102,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const REFUSED = new Set([400,403,404,405,409,413]);
   const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(), bootDraft:null,
-    journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
+    journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, claudeListVersion:null, ocManagersNext:0, pollBusy:false, sending:false, checking:false,
     refineAbort:null, stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
@@ -742,6 +742,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       const transport = reader ? fetch : globalThis.fetch.bind(globalThis), options = {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:controller.signal,
         ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
+      if(body===undefined && url.startsWith('/api/claude/sessions'))
+        options.headers={'X-Pane-Tab':globalThis.opcPaneTabId ??= state.page}; // page-local diagnostics, never stored
       // All local preparation is done. Invocation (even if it throws synchronously) is
       // possibly posted, not evidence the host received it. Callee entry alone is not this witness.
       onTransport?.();
@@ -1227,39 +1229,62 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Complete the host Manager cursor chain and independently merge genuine OpenCode Managers in numbered-family order, preserving the selected exact identity and remembered Claude names. A failed read keeps the last rows with their as-of time and distinguishes an explicit host gap from App slowness. Refresh never wakes or chooses a successor; launch adoption and newer Manager choices keep their existing ownership.,
+    //   comment=Follow Claude Managers every three seconds by version after one complete full walk, merging executionIds and removals in numbered-family order. Full fallback pages never send since and an expired cursor waits for the next poll. Keep the held list and true host/refill/App-reader words; OpenCode retains its independent cadence and launch/selection ownership is unchanged.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
     state.listBusy=true;
     try {
-      const rows=new Map(); let cursor=null, claudeError=null;
+      const rows=new Map(),previousClaude=state.managers.filter(row=>backendOf(row)==='claude');let cursor=null, claudeError=null,last=null;
+      const first=!state.claudeListAt;
       try {
         do {
-          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',...(cursor ? {cursor} : {})}));
+          const data=await request('/api/claude/sessions?'+new URLSearchParams({role:'Manager',details:'0',native:'0',
+            ...(cursor ? {cursor} : state.claudeListVersion ? {since:state.claudeListVersion} : {})}));
           if (!Array.isArray(data.sessions)) throw new Error('Manager inventory missing');
-          for (const row of data.sessions) if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
-          renderList(); notice(data.status === 'discovering' ? 'Discovering Managers…' : '',false,'list-status');
+          last=data;
+          if(data.delta===true){
+            for(const row of state.managers)if(backendOf(row)==='claude')rows.set(mid(row),row);
+            for(const sid of data.removed || [])rows.delete(sid);
+          } else state.claudeListVersion=null;
+          for (const row of data.sessions) {
+            if (registered(row)) rows.set(row.executionId,{...row,backend:'claude'});
+            else if(row.executionId)rows.delete(row.executionId);
+          }
           cursor=data.hasMore ? data.nextCursor : null;
           if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
+          if(first && cursor){
+            state.managers=[...rows.values(),...state.managers.filter(row=>backendOf(row)==='opencode')].sort(managerOrder);renderList();
+          }
         } while (cursor);
-      } catch (e) { claudeError=e; }
+        state.claudeListVersion=typeof last?.version==='string'?last.version:null;
+      } catch (e) { claudeError=e;if(e.status===409)state.claudeListVersion=null; }
       if(claudeError) {
         const gap=/(?:Claude host(?: reader)? not answering|host unavailable|connection refused)/i.test(claudeError.message);
         if(gap)state.claudeListGapSince ??= Date.now();
         state.claudeListError=(gap?'Claude host not answering since '+new Date(state.claudeListGapSince).toTimeString().slice(0,8)+' (a restart takes about 10 s)':claudeError.message)+
           (state.claudeListAt?' · showing the list as of '+new Date(state.claudeListAt).toTimeString().slice(0,8):' · no earlier complete list read');
-      } else {state.claudeListError=null;state.claudeListGapSince=null;state.claudeListAt=Date.now();}
+      } else {
+        const host=last?.host,at=clockTime(host?.rowsAsOf);
+        state.claudeListError=host?.state==='not-answering'?
+          'Claude host not answering since '+clockTime(host.since)+' (a restart takes about 10 s) · showing the list as of '+at:
+          host?.state==='filling'?'re-reading the Claude list · showing the list as of '+at:
+          host?.state==='stalled'?"list as of "+at+" · the App's reader is behind":null;
+        state.claudeListGapSince=null;state.claudeListAt=typeof host?.rowsAsOf==='number'?host.rowsAsOf*1000:Date.now();
+      }
       if (!claudeError) rememberClaudeNames([...rows.values()]);
       // A Claude inventory failure must never hide first-class OpenCode Managers or drop the native cached/partial
       // rows: keep the last native list and continue with the independent OpenCode read.
-      if (claudeError) for (const t of state.managers) if (backendOf(t) === 'claude' && !rows.has(mid(t))) rows.set(mid(t),t);
+      if (claudeError) {
+        rows.clear();
+        for (const t of previousClaude) rows.set(mid(t),t);
+      }
       // Genuine OpenCode Managers: the same read-only programs inventory Programs shows, filtered by the server's
       // actual manager/manager-gpt authority (an unavailable read never removes the Claude Managers already listed).
       // Only its Manager rows (role=Manager, a few KB, not the whole multi-megabyte list) on this every-few-seconds
       // read; a pane server from before that query answers 400 and is read whole until its restart.
       let ocError=null;
-      if (ocApi) {
+      if (ocApi && Date.now()>=state.ocManagersNext) {
         try {
           let data;
           try { data=await ocApi.request('programs?role=Manager'); }
@@ -1268,7 +1293,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
             for (const row of data.sessions) if (ocKnown(row)) rows.set(row.id,{...row,backend:'opencode',sessionId:row.id});
           } else if (data.status === 'unavailable') ocError=data.error || 'OpenCode inventory unavailable';
         } catch (e) { ocError=e.message; }
-      }
+        state.ocManagersNext=Date.now()+(state.launch?.runtime==='opencode'?1000:ocError?2000:5000);
+      } else for(const row of state.managers)if(backendOf(row)==='opencode')rows.set(mid(row),row);
       state.managers=[...rows.values()].sort(managerOrder);
       renderList();
       if (state.selected) {
@@ -1294,16 +1320,17 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         }
       }
       const notes=[];
-      if (claudeError) notes.push(state.claudeListError);
+      if (state.claudeListError) notes.push(state.claudeListError);
       if (ocError) notes.push('OpenCode Managers unavailable: '+ocError);
-      if (notes.length) notice(notes.join(' · ')+' · retrying',true,'list-status');
+      if (notes.length) notice(notes.join(' · '),true,'list-status');
       else if (!state.managers.length) notice('No Managers found.',false,'list-status');
+      else notice(last?.status==='discovering'?'Discovering Managers…':'',false,'list-status');
       if (state.launch?.runtime === 'opencode') adoptOcLaunched();
       else if (state.launch?.phase === 'waiting') adoptLaunched(rows);
-      state.nextList=Date.now()+((state.launch?.phase === 'waiting' || state.launch?.runtime === 'opencode') ? 1000 : (claudeError || ocError) ? 2000 : 5000);
+      state.nextList=Date.now()+3000;
     } catch (e) {
       notice('Managers unavailable: '+e.message+' · retrying',true,'list-status');
-      state.nextList=e.outcome === 'changedBinding' ? 0 : Date.now()+2000;
+      state.nextList=Date.now()+3000;
     } finally { state.listBusy=false; }
   }
   // The exact manager state for one ses_ id, or null when the id is not an owned root Manager: the saved-target leg
@@ -1695,13 +1722,25 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     notice('Reconnecting to the same conversation'+(reason ? ': '+reason : '')+' …',false,'read-status');
     return chat.model.resync(String(reason || 'viewer'));
   }
+  // @beacon[
+  //   id=opc-pane@findClaudeSession,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+    //   comment=Read one host conversation by executionId or UUID, a subagent through its exact parent. A native-only UUID or an explicitly selected transcript source uses the existing exact binding route instead of an inventory walk; identity checks and parent-scoped subagent discovery are retained.,
+  // ]
   async function findClaudeSession(v) {
-    const rows=[]; let cursor=null, pages=0;
-    do {
-      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''));
-      if (!Array.isArray(data.sessions)) throw new Error('session list missing');
-      rows.push(...data.sessions); cursor=data.hasMore ? data.nextCursor : null;
-    } while (cursor && ++pages < 40);
+    const uuid=v.agentId?v.parentUuid:v.uuid;
+    const data=await request('/api/claude/sessions?'+new URLSearchParams(v.executionId && !v.agentId?{executionId:v.executionId}:{uuid}));
+    if (!Array.isArray(data.sessions)) throw new Error('session list missing');
+    const rows=data.sessions;
+    if(!rows.length || !v.executionId && !v.agentId && !v.anySource && v.source && v.source!=='host'){
+      const found=await conversationReader().resolveBinding({projection:'native',
+        sessionKey:'claude:cc-'+uuid+(v.agentId?'/agent-'+v.agentId:'')},{scope:'main'});
+      if(found.outcome==='missing')return null;
+      if(found.outcome!=='ok')throw new Error(found.error || 'native conversation unavailable');
+      return {...v,sessionRef:found.binding.sessionRef,scopes:[{scopeRef:found.binding.scopeRef,label:'main'}],
+        role:found.descriptor.roleFacts.role,roleSource:found.descriptor.roleFacts.provenance};
+    }
     const primary=rows.filter(r=>r?.role !== 'subagent' && Array.isArray(r.scopes));
     // anySource (a ★ item's conversation, known by its uuid alone): the host execution first, else its transcript.
     if (!v.agentId) return primary.filter(r=>v.executionId ? r.executionId === v.executionId : r.uuid === v.uuid && (v.anySource || r.source === v.source))

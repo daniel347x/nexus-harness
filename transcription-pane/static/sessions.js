@@ -57,7 +57,7 @@
   // Catching up is silent: its line coming and going under the rows moved the whole conversation every few
   // seconds. Only a conversation that has not caught up after this long shows it, the failure worth seeing.
   const CATCHING_UP_SHOW_MS = 30000;
-  // Quiet host information only, refreshed by the existing full inventory read, never a work gate.
+  // Quiet host information only, carried by the same list/delta answer, never a work gate.
   const HOST_LAG_BUSY_MS = 1000;
   // The facade's per-read damage witness (a top-level Boolean on the events page): the host's stored rows for this
   // execution could not be read, so the viewer shows what the raw log still yields. It is a quiet line of its own
@@ -66,6 +66,7 @@
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  const PANE_TAB_ID = globalThis.opcPaneTabId ??= id(); // diagnostics only, one id per page load, never stored
   // Tokens as the context line reads them: 294246 -> 294K, 1000000 -> 1M. Display only.
   const tokenCount = value => value >= 1000000 ? (Math.round(value / 100000) / 10) + 'M' : value >= 1000 ? Math.round(value / 1000) + 'K' : String(value);
   // Decimal MB, matching how Dan reads the raw stream sizes; source bytes only.
@@ -117,8 +118,9 @@
       // Selecting several programs (selectMode): ticked program cores, never DOM nodes, so a repaint keeps them.
       select:{on:false,cores:new Set(),drawn:new Set(),busy:'',batch:null,undo:null,host:null,bar:null,hostDrawn:new Set()},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
-      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
-      hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
+      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+3000,
+      listVersion:null, sidebarNextPoll:0,
+      hostActivity:new Map(), hostActivityFailure:null,
       scrollIntent:0, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
@@ -248,6 +250,7 @@
     async function pageTransport(url, options = {}, responseLimit = snapshot().limits.pageBytes) {
       let timedOut=false;
       const ctrl = new AbortController(), abort = () => ctrl.abort(), {budgetMs=12000,...fetchOptions}=options;
+      if(url.startsWith('/api/claude/sessions'))fetchOptions.headers={...fetchOptions.headers,'X-Pane-Tab':PANE_TAB_ID};
       options.signal?.addEventListener('abort',abort,{once:true});
       if (options.signal?.aborted) ctrl.abort();
       const timer=setTimeout(()=>{timedOut=true;abort();},budgetMs);
@@ -736,7 +739,7 @@
       const observed=state.hostActivity.get(row.executionId),same=observed?.row?.generation===row.generation?observed:null;
       const at=Math.max(state.inventoryAt || 0,same?.at || 0,selected,parent);
       if(same?.error && same.at>=Math.max(state.inventoryAt || 0,selected,parent))return same.error;
-      if(failed && at<=failed.at)return 'host read failed: '+failed.error;
+      if(failed && at<=failed.at)return failed.error;
       return !at?'loading current activity':Date.now()-at>OC_EVIDENCE_MS?'last observation stale; refreshing':null;
     }
     // @beacon[
@@ -2180,26 +2183,40 @@
     //   id=opc-pane@loadManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence (OpenCode's through programs?role=Manager, its Manager rows alone; a server without it is read whole), keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
+    //   comment=Desktop follows unwindowed Claude Manager summaries by version on the separate ten-second sidebar cycle; a full walk sends no since and publishes only when complete. OpenCode's Manager read remains independent. Both keep every numbered family including closed siblings; failed or superseded reads keep the last family without changing targeting.,
     // ]
     async function loadManagerFamily() {
       if(sidebarOnly || state.archive)return;
       const source=state.sourceGeneration,key='all';
-      if(state.familyLoad?.key===key || state.familyRead?.key===key && Date.now()-state.familyRead.at<10000)return;
+      if(state.familyLoad?.key===key)return; // the independent sidebar cycle owns the ten-second cadence
       const load={key};state.familyLoad=load;
       const current=()=>!state.archive && source===state.sourceGeneration;
       const previous=state.managerFamilyRows || {claude:[],opencode:[]};
       await Promise.all([
         (async()=>{try {
-          const rows=[],seen=new Set();let cursor=null;
+          const rows=[],seen=new Set();let cursor=null,version=null,delta=false;
           do {
-            const data=await json('/api/claude/sessions?details=0&native=0&role=Manager'+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
+            const data=await json('/api/claude/sessions?details=0&native=0&role=Manager'+
+              (cursor?'&cursor='+encodeURIComponent(cursor):state.familyVersion?'&since='+encodeURIComponent(state.familyVersion):''));envelope(data);
             if(!current())return;
             if(!Array.isArray(data.sessions) || data.hasMore && (!ref(data.nextCursor) || seen.has(data.nextCursor)))throw new Error('invalid Manager inventory');
+            delta=data.delta===true;
+            if(!delta)state.familyVersion=null; // a fallback full answer starts a walk, never since + cursor
             rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+            version=data.version;
+            if(delta) {
+              const held=new Map((state.managerFamilyRows?.claude || previous.claude).map(row=>[row.executionId,row]));
+              for(const sid of data.removed || [])held.delete(sid);
+              for(const row of rows)held.set(row.executionId,row);
+              rows.splice(0,rows.length,...held.values());
+            }
           } while(cursor);
-          if(current()){state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:rows.filter(isManagerRow)};inventory();}
-        } catch(_){/* Keep the last family summaries; ordinary inventory/activity still runs independently. */}})(),
+          if(current()){
+            state.familyVersion=typeof version==='string'?version:null;
+            const next=rows.filter(isManagerRow),changed=JSON.stringify(next)!==JSON.stringify(state.managerFamilyRows?.claude || previous.claude);
+            state.managerFamilyRows={...(state.managerFamilyRows || previous),claude:next};if(changed)inventory();
+          }
+        } catch(e){if(current() && e.code===409)state.familyVersion=null;/* Next ten-second cycle starts the walk; no immediate retry. */}})(),
         (async()=>{try {
           // Its Manager rows alone (role=Manager), never the whole list; a server without that query answers 400.
           let data;
@@ -5215,43 +5232,57 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the poll skips an in-flight inventory and failures wait ten seconds without a retry burst. Last-good rows stay with distinct App slowness or host-gap words and their as-of time. Cards, Manager-family and trimmed counts keep independent reads; first-page/coalesced painting, native history and old-server fallback stay unchanged.,
+    //   comment=Read the page-local Claude view once with first-page/coalesced painting, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle.,
     // ]
     async function list(withHistory=false) {
+      if(withHistory)return loadNativeHistory();
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
+      if(state.inventoryBusy)return;
       state.inventoryBusy=true;
-      void loadProgramCards();void loadManagerFamily();void loadTrimmed();const selectedView=setView();
+      // Bootstrap the independent sidebar cycle once. Later list/delta answers never start these reads.
+      if(!state.sidebarStarted){
+        state.sidebarStarted=true;state.sidebarNextPoll=Date.now()+10000;
+        void loadProgramCards();void loadManagerFamily();void loadTrimmed();
+      }
+      const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
-      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
+      let since=state.listView===selectedView?state.listVersion:null;
+      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,requestedAt=Date.now();let cursor=null,pages=0,status='',listWindowDays=null,last=null,delta=false;
       // A first load repaints the whole sidebar for what it has so far: its first page at once, then at most once every
       // LIST_PAINT_MS. A page that arrives sooner waits for one coalesced repaint (due), which only this walk, still
       // current and still walking, runs: the walk's end, failure or supersession drops it.
       let paintedAt=0,due=null;
       const paint=()=>{due=null;state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();paintedAt=Date.now();};
-      // A refresh matches each page against one key set (known) for the list it last read (knownOf), taken again only when
-      // another lane has replaced state.inventory since (live activity, a source switch): each page is still matched against
+      // A fallback full answer matches each page against one key set (known) for the list it last read (knownOf): each page is matched against
       // the list as it stands, including the sessions this walk's earlier pages added.
       const key=row=>(row.source || '')+':'+(row.executionId || row.uuid || row.sessionRef);let known=null,knownOf=null;
       try {
         do {
-          const route='/api/claude/sessions?details=0'+(withHistory?'':'&native=0')+(cursor?'&cursor='+encodeURIComponent(cursor):'');let data;
+          const route='/api/claude/sessions?details=0&native=0'+
+            (cursor?'&cursor='+encodeURIComponent(cursor):since?'&since='+encodeURIComponent(since):'');let data;
           try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal});}
           catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal});}
           if(generation!==state.listGeneration)return; envelope(data);
+          last=data;delta=data.delta===true;
+          // Foreign/expired versions and oversized deltas become full lists. Their next pages use only cursor.
+          if(!delta){since=null;state.listVersion=null;}
           // A page may hold any number of rows (the server chooses its page size; pageTransport's byte limit still applies).
           if(!Array.isArray(data.sessions) || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
           if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');
           for(const row of data.sessions) {
             if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           }
-          // A restart reissues store handles: activity must not wait for the history tail to adopt this one.
-          if(pages===0)state.hostStoreRef=data.sessions.find(row=>row.source==='host')?.storeRef || null;
           if(pages===0)paintHostLoad(data.hostLoad);
           if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
-          for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
+          if(first && !delta){
+            const observed=typeof data.host?.rowsAsOf==='number'?data.host.rowsAsOf*1000:requestedAt,note=listHostText(data.host);
+            for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at:observed});
+            state.hostActivityAt=observed;state.hostActivityFailure=note?{at:Date.now(),error:note}:null;
+          }
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           pages++;
+          if(delta)break; // deltas are one answer, never a paged walk
           // The first scan fills the list as it arrives; a refresh replaces it only when complete, but a session it has
           // not listed yet is added as soon as its page arrives (new sessions come first; a walk can take a minute, or
           // fail on a later page): nothing is removed or replaced until the walk completes.
@@ -5265,63 +5296,88 @@
             const fresh=data.sessions.filter(row=>!known.has(key(row)));
             if(fresh.length){state.inventory=[...state.inventory,...fresh];knownOf=state.inventory;for(const row of fresh)known.add(key(row));inventory();}
           }
-          // A deliberate native-history walk yields between pages; current activity has its own lane.
-          if(cursor)await new Promise(resolve=>setTimeout(resolve,withHistory?250:0));
+          if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
         due=null; // the complete list paints now, never a coalesced repaint after it
-        if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
-        else {state.hostActivityAt=at;state.hostActivityFailure=null;state.listHostGapSince=null;}
-        const ids=new Set(rows.map(row=>row.sessionRef));
-        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.inventoryAt=at;
-        state.listView=selectedView;inventory(); // the view this whole list was read for (🔒's count trusts only a whole Everything live)
-        message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
+        let changed=!delta || rows.length>0;
+        if(delta) {
+          const held=new Map(state.inventory.filter(row=>row.source==='host').map(row=>[row.executionId,row]));
+          for(const sid of last.removed || [])if(held.delete(sid))changed=true;
+          for(const row of rows)held.set(row.executionId,row);
+          state.inventory=[...held.values(),...state.nativeHistory];
+        } else {
+          const ids=new Set(rows.map(row=>row.sessionRef));
+          state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];
+        }
+        state.listWindowDays=listWindowDays;state.listPartial=false;
+        state.listVersion=typeof last?.version==='string'?last.version:null;state.listHostGapSince=null;
+        changed=observeHostList(last,state.inventory,requestedAt) || changed;
+        state.listView=selectedView;if(changed)inventory();
+        const note=listHostText(last?.host);
+        message('sessions-status',note || `${status} · ${state.inventory.length} sessions · host inventory; stored native history loads on request (${delta?'following changes':pages+' server page'+(pages===1?'':'s')})\n`+diagnostics.map(x=>x.status||x.error).join('\n'),!!note);
       } catch(e) {due=null;if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
-        if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
+        state.hostActivityFailure={at:Date.now(),error:'List read: '+String(e.message || e)};inventory();
+        if(e.code===409)state.listVersion=null; // only the ordinary next poll may restart an expired walk
         const gap=slowRead(e)==='host';
         if(gap)state.listHostGapSince ??= Date.now();
         const reason=gap?'Claude host not answering since '+clock(state.listHostGapSince/1000)+' (a restart takes about 10 s)':'List read: '+e.message;
         message('sessions-status',reason+(state.inventoryAt?' · showing the list as of '+clock(state.inventoryAt/1000):' · no earlier complete list read')+' · ⟳ starts a new scan.',true);}}
       if(generation===state.listGeneration){
-        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();}
+        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+3000;controls();}
     }
     // @beacon[
-    //   id=opc-pane@pollHostActivity,
-    //   slice_labels=opc-pane,
+    //   id=opc-pane@loadNativeHistory,
+    //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Claude activity every three visible seconds from transcript-free live=1 host summaries: no terminal history on this lane. A page may hold any number of rows. Publish each page/new work immediately, then mark disappeared live rows unknown. Failures stop running claims without fabricating idle; no transcript walk, target or control changes.,
+    //   comment=The deliberate native transcript scan is a separate source from the host store walk. One native scan at a time joins only its transcript rows into the current live list, so three-second host deltas keep running and a slow native answer never replaces fresher host facts. A source/view switch cancels the scan; no native retry or background scan is added.,
     // ]
-    async function pollHostActivity() {
-      const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
-      if(!ref(store) || state.hostActivityBusy)return;
-      state.hostActivityBusy=true;
-      const rows=[],seen=new Set(),at=Date.now(),source=state.sourceGeneration;let cursor=null,pages=0;
+    async function loadNativeHistory() {
+      if(state.archive || state.nativeScan)return;
+      const scan={abort:new AbortController(),source:state.sourceGeneration,view:state.view};state.nativeScan=scan;
+      const current=()=>state.nativeScan===scan && scan.source===state.sourceGeneration && !state.archive && scan.view===state.view;
+      const rows=[],seen=new Set();let cursor=null;
       try {
         do {
-          const data=await json('/api/claude/sessions?details=0&live=1&storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
-          if(source!==state.sourceGeneration)return; // the list's source changed (📦 History): never merge live rows into it
-          if(!Array.isArray(data.sessions) || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page'); // any number of rows, as list()
-          if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance');
-          for(const row of data.sessions)if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
-          rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
-          for(const row of data.sessions)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
-          const known=new Map(state.inventory.map(row=>[row.executionId || row.sessionRef,row]));
-          for(const row of data.sessions)known.set(row.executionId || row.sessionRef,row);
-          state.inventory=[...known.values()];if(pages===0 || !cursor)inventory();
-          pages++;
-          if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
+          const data=await json('/api/claude/sessions?details=0&native=1&view='+scan.view+
+            (cursor?'&cursor='+encodeURIComponent(cursor):''),{signal:scan.abort.signal});
+          if(!current())return;
+          envelope(data);
+          if(!Array.isArray(data.sessions) || data.hasMore && (!ref(data.nextCursor) || seen.has(data.nextCursor)))
+            throw new Error('invalid native inventory page');
+          rows.push(...data.sessions.filter(row=>row.source!=='host'));
+          cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+          if(cursor)await new Promise(resolve=>setTimeout(resolve,250));
         } while(cursor);
-        for(const row of rows)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
-        const present=new Set(rows.map(row=>row.executionId));
-        for(const row of state.inventory)if(row.source==='host' && !ended(row) && !present.has(row.executionId))
-          state.hostActivity.set(row.executionId,{row,at,error:'not in the current host inventory'});
-        state.hostActivityFailure=null;state.hostActivityAt=at;inventory();
-      } catch(e) {
-        // Keep the last host facts, but never silently pass them off as a current observation.
-        state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};inventory();
-      }
-      finally {state.hostActivityBusy=false;state.hostActivityNextPoll=Date.now()+3000;}
+        if(!current())return;
+        state.nativeHistory=rows;state.nativeHistoryLoaded=true;
+        state.inventory=[...state.inventory.filter(row=>row.source==='host'),...rows];inventory();
+      }catch(e){if(current())message('sessions-status','Stored native history: '+e.message+' · last rows retained',true);}
+      finally{if(state.nativeScan===scan)state.nativeScan=null;}
+    }
+    function listHostText(host) {
+      const at=clock(host?.rowsAsOf);
+      if(host?.state==='not-answering')return 'Claude host not answering since '+clock(host.since)+' (a restart takes about 10 s) · showing the list as of '+at;
+      if(host?.state==='filling')return 're-reading the Claude list · showing the list as of '+at;
+      if(host?.state==='stalled')return "list as of "+at+" · the App's reader is behind";
+      return '';
+    }
+    // @beacon[
+    //   id=opc-pane@observeHostList,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Adopt the follower observation from the list answer for every held host row, not just changed rows. A host gap/refill or the App's stalled reader makes running claims unknown with the contract's words; no activity request or guessed live fact.,
+    // ]
+    function observeHostList(data,rows,fallbackAt) {
+      const error=listHostText(data?.host),previous=state.hostActivityFailure?.error || '';
+      const at=typeof data?.host?.rowsAsOf==='number'?data.host.rowsAsOf*1000:fallbackAt;
+      state.hostActivityFailure=error?{at:Date.now(),error}:null;
+      state.hostActivityAt=at;state.inventoryAt=at;
+      const held=new Map();
+      for(const row of rows)if(row.source==='host')held.set(row.executionId,{row,at});
+      state.hostActivity=held;
+      return previous!==error;
     }
     // @beacon[
     //   id=opc-pane@setView,
@@ -5335,7 +5391,8 @@
       if(!['week','month','all'].includes(next))return Promise.resolve(false);
       if(state.archive)useSource(false); // back from 📦 History: the live list fills as its first pages arrive
       state.view=next;if($('sessions-view'))$('sessions-view').value=next;
-      state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
+      state.nativeScan?.abort.abort();state.nativeScan=null;
+      state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;state.listVersion=null;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.groupShown.clear();state.inventoryNextPoll=0;state.ocNextPoll=0;
       return Promise.all([list(),ocList()]);
@@ -5351,7 +5408,8 @@
       const liveUnits=state.archive?.liveUnits || new Set([
         ...(state.tree?.programs || []).map(p=>'program:'+p.core),
         ...state.inventory.map(starKey).filter(Boolean),...state.oc.rows.map(row=>'session:opencode:'+row.id)]);
-      state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
+      state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;state.listVersion=null;state.familyVersion=null;
+      state.nativeScan?.abort.abort();state.nativeScan=null;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.archive?.abort.abort();state.sourceGeneration++;
       Object.assign(state,{inventory:[],nativeHistory:[],nativeHistoryLoaded:false,listWindowDays:null,inventoryAt:0,listPartial:false,listView:null,
@@ -5788,7 +5846,7 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one Claude inventory read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer view choice; a navigation press made while the renewal is pending (⤒ First, a ribbon move, Load older or newer, Following off) is not fenced yet, so success still turns Following on (Ledger CV-316). Only ⟳ Reload reopens a loaded view fresh.,
+    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one executionId read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer view choice; a navigation press made while the renewal is pending (⤒ First, a ribbon move, Load older or newer, Following off) is not fenced yet, so success still turns Following on (Ledger CV-316). Only ⟳ Reload reopens a loaded view fresh.,
     // ]
     async function reconnect() {
       if(state.reconnecting)return;
@@ -5829,12 +5887,12 @@
           if(r.superseded)return;
           if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
           if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
-          // The inventory supplies only the editor's existing target handle, never conversation identity or scopes.
+          // One exact row supplies only the editor's target handle, never conversation identity or scopes.
+          let listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
           if(autoTargets(was,shownScope)) {
-            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            try{listed=await hostListRow({executionId:was.executionId}) || listed;}catch(_){/* retain the resident or previous target handle */}
             if(!selection.current(intent))return;
           }
-          const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
           const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
           const row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
             generation:r.binding.generation ?? was.generation,
@@ -5868,9 +5926,9 @@
           let scope=null;
           if(isOpenCode(was))row=openCodeSession(was);
           else {
-            try{await list();}catch(_){/* retain the resident or previous target handle */}
+            let listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
+            try{listed=await hostListRow({executionId:was.executionId}) || listed;}catch(_){/* retain the resident or previous target handle */}
             if(!selection.current(intent))return;
-            const listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
             const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
             row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
               generation:r.binding.generation ?? was.generation,
@@ -5922,14 +5980,26 @@
     //   id=opc-pane@browseUuid,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Launch-open adapter: allocate the view intent before one inventory read on a miss, then open only if that press is still current and the host row is not already shown. No late launch reply can override a newer choice.,
+    //   comment=Launch-open adapter: allocate the view intent before one UUID row read on a miss, then open only if that press is still current and the host row is not already shown. No whole-list walk or late launch reply can override a newer choice.,
     // ]
     async function browseUuid(uuid) {
       const intent=selection.begin('view');
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
-      if(!row){await list();if(!selection.current(intent))return;row=find();}
+      if(!row){row=await hostListRow({uuid});if(!selection.current(intent))return;}
       if(row && state.session?.sessionRef!==row.sessionRef)await browse(row,null,null,{intent});
+    }
+    // @beacon[
+    //   id=opc-pane@hostListRow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One exact host row for launch-open and Reconnect targetRef recovery. Uses the contract selector instead of asking the Programs view to walk; the caller retains its selection-intent and binding ownership.,
+    // ]
+    async function hostListRow(selector) {
+      const data=await json('/api/claude/sessions?'+new URLSearchParams({details:'0',native:'0',...selector}));envelope(data);
+      if(!Array.isArray(data.sessions))throw new Error('invalid session row answer');
+      return data.sessions.find(row=>row.source==='host' && role(row)!=='subagent' &&
+        (selector.executionId?row.executionId===selector.executionId:row.uuid===selector.uuid)) || null;
     }
     // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
     // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
@@ -7374,21 +7444,23 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock retries a pending model renewal instead of ordinary conversation paging, refreshes local cards on the sidebar's ten-second cadence with no extra timer, and the Running strip's progress lines (loadProgramProgress); the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). OpenCode activity is scheduled only while Programs is visible or the editor's Running strip has read this list within five seconds (runningItems). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes.,
+    //   comment=The existing poll clock follows Claude list changes on one three-second lane, with cards Manager-family and trimmed on a separate ten-second cycle. Conversation model renewal, Running progress, marks, OpenCode activity, glances and optional details retain their own owners and cadences; History reads no live sidebar data.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
-      if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(Date.now()>=state.sidebarNextPoll){
+        state.sidebarStarted=true;state.sidebarNextPoll=Date.now()+10000;
+        void loadProgramCards();void loadManagerFamily();void loadTrimmed();
+      }
       if(Date.now()>=state.cards.progressNextPoll)void loadProgramProgress();
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
         const live=!state.archive;
-        // The whole-list refresh runs beside the conversation poll, never in front of it.
+        // One list/delta read beside the conversation poll, never in front of it.
         if(live && !state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
-        if(live && !state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
          if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
          // The selected conversation and Send authority retain their own reads while Programs is hidden.
@@ -7542,7 +7614,7 @@
       if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
       if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
-      $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
+      $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollOpenCodeActivity(true);};
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
         // ★ Starred messages and tool calls: the pane at All (the phone's Programs page, /m's ★ view); shown once the server has them.

@@ -101,7 +101,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from allocator_providers import load_provider_data
+from allocator_providers import load_provider_data, normalize_window_identity
 from usage_db_prices import PEAK_CLOCKS, peak_clock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -572,30 +572,11 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
 
 
 def _claude_window_id(window: dict) -> str:
-    kind = str(window.get("kind") or "")
-    label = str(window.get("label") or "window")
-    if kind in ("weekly_all", "seven_day"):
-        return "weekly"
-    if kind == "five_hour":
-        return "5h"
-    if kind == "weekly_scoped":
-        model = re.sub(r"\s+weekly$", "", label, flags=re.IGNORECASE)
-        return "weekly:" + _slug(model)
-    return _slug(kind or label)
+    return normalize_window_identity("claude", window)["id"]
 
 
 def _chatgpt_window_id(window: dict) -> str:
-    label = str(window.get("label") or "window").strip()
-    lower = label.lower()
-    if lower == "weekly":
-        return "weekly"
-    if lower == "five-hour":
-        return "5h"
-    if lower.endswith(" weekly"):
-        return "weekly:" + _slug(label[:-7])
-    if lower.endswith(" five-hour"):
-        return "5h:" + _slug(label[:-10])
-    return _slug(label)
+    return normalize_window_identity("chatgpt", window)["id"]
 
 
 def _rows_from_legacy_chatgpt(payload: dict, source: str, sampled_at: float | None = None) -> list[dict]:
@@ -1500,8 +1481,10 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                 continue
             unit, used_percent, limit_value, resets_at, status, observed_at, raw_text = newest
             ledger = provider == "ledger"
-            raw = json.loads(raw_text or "{}") if ledger or provider == "claude" else {}
+            raw = json.loads(raw_text or "{}") if raw_text else {}
             data = raw.get("provider_data") or {}
+            raw_window = raw.get("window") if isinstance(raw.get("window"), dict) else {}
+            window_meta = normalize_window_identity(provider, {**raw_window, "id": raw_window.get("id") or window})
             if ledger:
                 peak = peak_for_reading({"provider": provider, "provider_data": data}, now)
             points = _series_points(conn, provider, account, window, since, until)
@@ -1526,6 +1509,8 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
             else:
                 pace = None
             row = {"provider": provider, "account": account, "window": window,
+                          "window_scope": window_meta["scope"], "window_kind": window_meta["kind"],
+                          "window_seconds": window_meta["seconds"],
                           "unit": str(unit or ""), "kind": "window",
                           "used_percent": _num(used_percent), "resets_at": _num(resets_at),
                           "observed_at": _num(raw.get("observed_at")) if ledger else _num(observed_at),

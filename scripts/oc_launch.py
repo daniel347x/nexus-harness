@@ -157,24 +157,13 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
     )
 
 
-# Model-id tokens the Conductor's core maps to a block. One hit stamps; none or several stamp nothing.
-_IGNITION_FAMILIES = (
-    ("deepseek", "DeepSeek"),
-    ("gemini", "Gemini"),
-    ("claude", "Claude"),
-    ("grok", "Grok"),
-    ("kimi", "Kimi"),
-    ("glm", "GLM"),
-    ("gpt", "GPT"),
-)
 _IGNITION_HARNESS = {"claude": "Claude Code", "opencode": "OpenCode"}
 
 
 def _ignition_family(model_id: str) -> str | None:
-    """The one family named by the model id, or None when it names none or more than one."""
-    low = model_id.lower()
-    hits = [name for token, name in _IGNITION_FAMILIES if token in low]
-    return hits[0] if len(hits) == 1 else None
+    """The one family named by the model id via the shared provider table, or None when zero or multiple match."""
+    from allocator_providers import ignition_family
+    return ignition_family(model_id)
 
 
 def _ignition_stamp(model: str | None, variant: str | None) -> str:

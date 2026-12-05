@@ -12,7 +12,7 @@ import time
 import unittest
 from datetime import datetime
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, parse_qs
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -144,7 +144,10 @@ class LiveTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.host = InertHost()
-        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.list_clock = [time.time()]
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                   clock=lambda: self.list_clock[0])
+        self.reader.claude_list.autostart = False
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -155,10 +158,23 @@ class LiveTests(unittest.TestCase):
 
     def tearDown(self):
         self.mailbox.stop()
+        self.reader.claude_list.close()
         self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
         self.temp.cleanup()
 
     def request(self, route, method='GET', data=None, headers=None):
+        if urlsplit(route).path == '/api/claude/sessions' and 'cursor' not in parse_qs(urlsplit(route).query):
+            if hasattr(self, 'list_clock'):
+                self.list_clock[0] += 11
+            else:
+                # RowsPaneTests reuses this HTTP helper with its own setup.
+                now = self.reader.clock() + 11
+                self.reader.clock = self.reader.claude_list.clock = lambda: now
+                self.reader.claude_list.autostart = False
+            query = parse_qs(urlsplit(route).query)
+            view = 'Manager' if query.get('role') == ['Manager'] else 'live' if query.get('live') == ['1'] else query.get('view', ['week'])[0]
+            self.reader.claude_list.request_view(view)
+            self.reader.claude_list.follow()
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         headers = dict(headers or {})
         if data is not None:
@@ -236,8 +252,9 @@ class LiveTests(unittest.TestCase):
         self.host.offline = True
         code, _, inventory = self.request('/api/claude/sessions')
         self.assertEqual(code, 200, inventory)
-        self.assertIsNone(inventory['listWindowDays'])
-        self.assertTrue(any(d.get('source') == 'host' for d in inventory['diagnostics']))
+        self.assertEqual(inventory['listWindowDays'], 7)
+        self.assertEqual(inventory['host']['state'], 'not-answering')
+        self.assertEqual(inventory['sessions'][0]['executionId'], EX)
 
     def test_inventory_row_carries_last_context_from_the_host_record_only(self):
         generation = self.host.record.get('generation')
@@ -277,6 +294,7 @@ class LiveTests(unittest.TestCase):
             return records if method == 'list' else original(method, **params)
 
         with patch.object(self.host, 'call', side_effect=call):
+            self.reader.claude_list.follow()
             first = self.reader.sessions()
             self.assertEqual(first.get('listWindowDays'), 7)
             self.assertEqual(len(first['sessions']), claude_live.HOST_INVENTORY_PAGE)
@@ -286,7 +304,11 @@ class LiveTests(unittest.TestCase):
             self.reader.sessions(cursor=second['nextCursor'])
             self.assertEqual(len(health_calls), 1)
             self.reader.sessions()
-            self.assertEqual(len(health_calls), 2, 'no retained setting cache between inventories')
+            self.assertEqual(len(health_calls), 1, 'full requests do not ask the host')
+            self.list_clock[0] += 11
+            self.reader.claude_list.request_view('week')
+            self.reader.claude_list.follow()
+            self.assertEqual(len(health_calls), 2, 'the follower refreshes health on its ten-second cadence')
 
     def test_u1_t16_live_state_projects_background_tasks_before_metadata_budget(self):
         task = {'task_id': 'a1', 'run_id': 'run1', 'task_type': 'local_agent', 'status': 'running',
@@ -1075,6 +1097,7 @@ class SubagentActivityTests(unittest.TestCase):
                     summary='Background command finished')
         for n, event in enumerate(h.events):
             event['time'] = 1792000000.0 + n  # the durable store's arrival time column
+        self.reader.claude_list.follow()
         inventory = self.reader.sessions()['sessions'][0]
         address = {'sessionRef': inventory['sessionRef'], 'scopeRef': inventory['scopes'][0]['scopeRef']}
         page = self.reader.events(**address)
@@ -1121,6 +1144,7 @@ class SubagentActivityTests(unittest.TestCase):
                'origin': {'kind': 'task-notification', 'producer': 'session-task', 'runId': 'run-bell'}})
         for n, event in enumerate(h.events):
             event['time'] = 1792000000.0 + n
+        self.reader.claude_list.follow()
         inventory = self.reader.sessions()['sessions'][0]
         page = self.reader.events(sessionRef=inventory['sessionRef'], scopeRef=inventory['scopes'][0]['scopeRef'])
         tasks = [e for e in page['events'] if e['kind'] == 'task']

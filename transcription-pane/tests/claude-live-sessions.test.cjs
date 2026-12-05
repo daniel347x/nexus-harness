@@ -104,7 +104,7 @@ function assertRenewalObserved(f,before){
   }else assert.equal(run.lastError?.outcome,'changedBinding','The actual refused read starts the base repair path');
 }
 
-test('failed inventory polls wait ten seconds, and the existing clock skips a pending inventory',async()=>{
+test('failed inventory polls wait three seconds, and the existing clock skips a pending inventory',async()=>{
   for(const failure of [409,502,'AbortError']) {
     let reads=0,release;
     const f=fixture(url=>{
@@ -117,10 +117,10 @@ test('failed inventory polls wait ten seconds, and the existing clock skips a pe
       return new Promise(resolve=>release=()=>resolve(env({sessions:[],status:'complete',hasMore:false})));
     },{sidebarOnly:true});
     f.setNow(100000);await f.api.list();
-    assert.equal(f.api.state.inventoryNextPoll,110000);
-    for(const now of [100500,101000,109999]){f.setNow(now);await f.api.poll();await f.flush();}
+    assert.equal(f.api.state.inventoryNextPoll,103000);
+    for(const now of [100500,101000,102999]){f.setNow(now);await f.api.poll();await f.flush();}
     assert.equal(reads,1,'no retry burst after '+failure);
-    f.setNow(110000);await f.api.poll();await f.flush();
+    f.setNow(103000);await f.api.poll();await f.flush();
     assert.equal(reads,2);assert.equal(f.api.state.inventoryBusy,true);
     for(const now of [120000,122000,130000]){f.setNow(now);await f.api.poll();await f.flush();}
     assert.equal(reads,2,'a slow inventory never stacks a second full-list poll');
@@ -1591,16 +1591,16 @@ test('a program row says how many of its sessions were trimmed into 📦 History
     assert.equal(status('KEPT01').title,undefined);
     assert.deepEqual(f.trimmedRequests,['/api/history/trimmed'],'one History read beside the list cycle');
     assert.ok(f.requests.every(([url])=>url.startsWith('/api/claude/')),'never inside the live inventory reads');
-    counts={TRIM01:4};f.setNow(1030000);await f.api.list();await f.flush();
+    counts={TRIM01:4};f.setNow(1030000);await f.api.poll();await f.flush();
     assert.equal(f.trimmedRequests.length,1,'at most once a minute');
-    f.setNow(1061000);await f.api.list();await f.flush();
+    f.setNow(1061000);await f.api.poll();await f.flush();
     assert.equal(f.trimmedRequests.length,2);assert.match(status('TRIM01').textContent,/ · 2 sessions \(4 trimmed into 📦 History\)$/);
   }
   // An older pane server without the route (404): no parenthetical, asked again only after five minutes.
   const g=fixture(sessionsOf(cond(1,'TRIM01',1)));g.setNow(1000000);await g.api.list();await g.flush();
   assert.doesNotMatch(g.el('sessions-list').textContent,/trimmed into/);
-  g.setNow(1120000);await g.api.list();await g.flush();assert.equal(g.trimmedRequests.length,1);
-  g.setNow(1301000);await g.api.list();await g.flush();assert.equal(g.trimmedRequests.length,2);
+  g.setNow(1120000);await g.api.poll();await g.flush();assert.equal(g.trimmedRequests.length,1);
+  g.setNow(1301000);await g.api.poll();await g.flush();assert.equal(g.trimmedRequests.length,2);
 });
 test('expanders: a program closes once it has ended, a click persists the choice, selecting a session opens its ancestors',async()=>{
   const c=cond(1,'AAAAAA',1),s=seat(2,{program:'AAAAAA',kind:'seat',quick:true,conductorN:1,title:'[ap:AAAAAA]-001 ▸ ⚡ quick worker · job'});
@@ -2569,7 +2569,7 @@ test('U1 an equal-size replacement native-child page rebuilds entries before ren
 
 // ---------------------------------------------------------------- U2: one placement, pinned Manager, lifted roots and home stubs
 const sidebarGroup=(f,label)=>f.el('sessions-list').children.find(g=>headingLabel(g.children[0])===label);
-test('finished Claude rows settle on the host cadence while a ten-minute native inventory refresh is still pending, desktop and phone',async()=>{
+test('host deltas keep running while a ten-minute native scan is pending, whose late answer never replaces live host rows',async()=>{
   for(const sidebarOnly of [false,true]) {
     const storeRef='host-store',newStoreRef='new-host-store',busy={primary_turn_open:true,pending_message_uuids:[],background_tasks:{}},idle={...busy,primary_turn_open:false};
     const quick=seat(900,{}, {storeRef,lineage:undefined,title:'finished quick',state:'ready',lifecycle:'pending',liveState:busy}),
@@ -2578,48 +2578,53 @@ test('finished Claude rows settle on the host cadence while a ten-minute native 
       running=seat(902,{}, {storeRef,lineage:undefined,title:'still running',state:'ready',lifecycle:'pending',liveState:busy}),
       pending=seat(906,{}, {storeRef,lineage:undefined,title:'Send unanswered',state:'ready',lifecycle:'pending',liveState:{...idle,pending_message_uuids:['input']}}),
       waiting=seat(903,{}, {storeRef,lineage:undefined,title:'still waiting',state:'ready',lifecycle:'pending',liveState:{...idle,background_tasks:{bell:{task_type:'local_bash'}}}});
-    const rows=[quick,conductor,manager,running,pending,waiting];let slow=false,release,hostReads=0;
+    const rows=[quick,conductor,manager,running,pending,waiting],native={...quick,source:'linux-history',executionId:null,sessionRef:'native-old',uuid:'native-old',liveState:null};
+    let release,hostReads=0;
     const f=fixture(url=>{
       if(!url.startsWith('/api/claude/sessions'))return;
       const q=new URLSearchParams(url.split('?')[1]);
-      if(q.get('storeRef')===newStoreRef){hostReads++;
-        // Exercise the complete host-only pagination; no native history is read here.
-        return q.get('cursor')==='host-page-2'?env({sessions:[running,pending,waiting],hasMore:false,status:'complete'}):
-          env({sessions:[{...quick,liveState:idle},{...conductor,liveState:idle},{...manager,liveState:idle}],hasMore:true,nextCursor:'host-page-2',status:'discovering'});
-      }
-      if(q.get('cursor')==='native-tail')return new Promise(resolve=>release=()=>resolve(env({sessions:[],hasMore:false,status:'complete'})));
-      return env({sessions:slow?rows.map(row=>({...row,storeRef:newStoreRef})):rows,hasMore:slow,nextCursor:slow?'native-tail':null,status:slow?'discovering':'complete'});
+      if(q.get('native')==='1')return new Promise(resolve=>release=()=>resolve(env({sessions:[...rows,native],hasMore:false,status:'complete'})));
+      hostReads++;
+      const changed=[{...quick,liveState:idle},{...conductor,liveState:idle},{...manager,liveState:idle}];
+      return env({sessions:q.has('since')?changed:rows,hasMore:false,status:'complete',version:'fixture.'+hostReads,
+        delta:q.has('since'),removed:[],host:{state:'ok',rowsAsOf:hostReads===1?100:hostReads===2?111:700}});
     },{sidebarOnly});
     f.setNow(100000);await f.api.list();assert.match(sidebarGroup(f,'Running now').textContent,/finished quick/);
-    slow=true;f.setNow(101000);const refresh=f.api.list();await f.flush();assert.equal(f.api.state.inventoryBusy,true);
+    f.setNow(101000);const refresh=f.api.list(true);await f.flush();assert.ok(f.api.state.nativeScan);
+    const duplicate=f.api.list(true);await duplicate;
     f.setNow(111000);await f.api.poll();await f.flush();await f.flush();
     const now=sidebarGroup(f,'Running now');assert.doesNotMatch(now.textContent,/finished quick|finished Manager|STATUS/);
-    assert.equal(hostReads,2);assert.equal(f.api.state.inventoryBusy,true,'activity must not wait for the history scan');
+    assert.equal(hostReads,2);assert.ok(f.api.state.nativeScan,'host deltas must not wait for the native scan');
     assert.match(now.textContent,/still running/);assert.match(now.textContent,/Send unanswered/);assert.match(now.textContent,/still waiting/);
     assert.equal(find(now,'session-item').filter(n=>n.classList.contains('active')).length,2);
     assert.equal(find(now,'waiting-flag').length,1);
     assert.equal(f.api.state.inventory.length,6,'activity updates never remove sessions from the inventory');
     assert.equal(f.requests.some(([url,opts])=>opts?.method==='POST' || !/^\/api\/claude\/(sessions|turns)/.test(url)),false);
-    // The old host snapshot arrives after ten minutes of native paging: it must not relight a finished turn.
+    f.setNow(700000);await f.api.poll();await f.flush();
+    assert.equal(hostReads,3);
+    // The native source's old host snapshot is ignored, never relighting a finished turn or aging fresher facts.
     f.setNow(701000);release();await refresh;
-    assert.equal(sidebarGroup(f,'Running now'),undefined,'a ten-minute-old observation is unknown, never relit by the old scan');
-    assert.match(f.el('sessions-list').textContent,/activity unknown/);
+    assert.doesNotMatch(sidebarGroup(f,'Running now').textContent,/finished quick|finished Manager|STATUS/);
+    assert.match(sidebarGroup(f,'Running now').textContent,/still running/);
+    assert.equal(f.api.state.hostActivityAt,700000);
+    assert.equal(f.api.state.inventory.length,7,'the native rows join rather than replacing current host rows');
+    assert.equal(f.requests.filter(([url])=>new URL('http://fixture'+url).searchParams.get('native')==='1').length,1,'one native scan at a time');
   }
 });
-test('host activity labels failed or missing observations unknown without claiming idle, pauses hidden, and never overlaps',async()=>{
+test('the since lane makes failed, not-answering, filling and stalled observations unknown, pauses hidden and never overlaps',async()=>{
   const storeRef='host-store',quick=seat(904,{}, {storeRef,lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:false}});
   let mode='busy',release,reads=0;
   const f=fixture(url=>{
     const q=new URLSearchParams(url.split('?')[1]);
-    if(q.get('storeRef')!==storeRef)return env({sessions:[quick],hasMore:false,status:'complete'});
     reads++;if(mode==='fail')throw new Error('offline');
-    if(mode==='hold')return new Promise(resolve=>release=()=>resolve(env({sessions:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false})));
-    return env({sessions:mode==='missing'?[]:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false,status:'complete'});
+    const answer=()=>env({sessions:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false,status:'complete',
+      delta:q.has('since'),removed:[],version:'fixture.'+reads,host:{state:mode==='busy' || mode==='hold'?'ok':mode,rowsAsOf:f.api.state.inventoryNextPoll/1000,since:100}});
+    if(mode==='hold')return new Promise(resolve=>release=()=>resolve(answer()));
+    return answer();
   },{sidebarOnly:true});
-  f.setNow(100000);await f.api.list();f.api.state.inventoryNextPoll=Infinity;
-  await f.api.poll();await f.flush();assert.ok(sidebarGroup(f,'Running now'));
-  for(const next of ['fail','missing']){mode=next;f.setNow(f.api.state.hostActivityNextPoll);await f.api.poll();await f.flush();assert.equal(sidebarGroup(f,'Running now'),undefined,next+' is not current running evidence');assert.match(f.el('sessions-list').textContent,/activity unknown/);}
-  mode='hold';f.setNow(f.api.state.hostActivityNextPoll);f.doc.hidden=true;const before=reads;
+  f.setNow(100000);f.api.state.inventoryNextPoll=100000;await f.api.list();assert.ok(sidebarGroup(f,'Running now'));
+  for(const next of ['fail','not-answering','filling','stalled']){mode=next;f.setNow(f.api.state.inventoryNextPoll);await f.api.poll();await f.flush();assert.equal(sidebarGroup(f,'Running now'),undefined,next+' is not current running evidence');assert.match(f.el('sessions-list').textContent,/activity unknown/);}
+  mode='hold';f.setNow(f.api.state.inventoryNextPoll);f.doc.hidden=true;const before=reads;
   await f.api.poll();assert.equal(reads,before);f.doc.hidden=false;
   await f.api.poll();await f.flush();await f.api.poll();assert.equal(reads,before+1);release();await f.flush();
   assert.ok(sidebarGroup(f,'Running now'));

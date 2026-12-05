@@ -1217,11 +1217,6 @@ class ClaudeReader:
                     self.label_paths.popitem(last=False)
         return found[0], found[1]
 
-    def created_for_uuid(self, uuid, cwd=None):
-        """A host session's creation time from its own native transcript, or None."""
-        sid, path = self._host_transcript(uuid, cwd)
-        return self.transcript_created(sid, path) if sid is not None else None
-
     # @beacon[
     #   id=opc-pane@ClaudeReader.label_sessions,
     #   slice_labels=opc-pane,

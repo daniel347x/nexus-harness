@@ -1177,6 +1177,8 @@ class LaunchRows:
 
 
 _launch_rows = LaunchRows()  # the programs pane's role line: launch rows read from the stamp and the usage ledger
+_claude_reader.list_launch_rows = _launch_rows
+_claude_list_log_lock, _claude_full_lists = threading.Lock(), {}
 
 
 class ToolError(Exception):
@@ -2612,13 +2614,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claude accounts, controls and viewer reads share their origin funnel with true App errors and independent Manager labels. Every list request logs its route, rows, observed host and App times, history wait, outcome and client departure; conversation locking and native execution stay unchanged.,
+    #   comment=Claude accounts controls and viewer reads share their origin funnel. Host lists come from ClaudeList snapshots with since and exact-row selectors; native rows keep their own display attachments. Timed list lines separate delta bytes App time host age and per-tab full-list counts; conversation locking and native execution stay unchanged.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
         started = time.monotonic()
         list_request, rows, outcome, client_gone = path == '/api/claude/sessions', 0, 'failed', False
         timing, timed_reader = {'host_ms': 0.0, 'waited_ms': 0.0}, None
+        result, args, body = {}, {}, b''
         try:
             self._claude_origin()
             if path in ('/api/claude/accounts', '/api/claude/account-renewal', '/api/claude/account-default',
@@ -2669,7 +2672,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": q["uuid"][0],
                                        "turnFacts": ledger.summary() if ledger else None})
             schemas = {
-                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live", "view"},
+                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live", "view",
+                                         "since", "executionId", "uuid"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq", "lean"},
                 "/api/claude/target": {"targetRef", "sessionRef", "scopeRef"},
@@ -2715,6 +2719,7 @@ class Handler(BaseHTTPRequestHandler):
             if list_request and isinstance(reader, ClaudeFacade):
                 timed_reader = reader
                 reader._operation.list_timing = timing
+                reader.list_launch_rows = getattr(self.server, "launch_rows", _launch_rows)
             if "view" in args and (args.get("role") == "Manager" or args.get("live") is True
                                    or not isinstance(reader, ClaudeFacade)):
                 # Only the facade's windowed inventory is view-bound: the Manager picker read,
@@ -2746,25 +2751,30 @@ class Handler(BaseHTTPRequestHandler):
                     # levels each session's turns recorded; never fails the page.
                     native_reader = reader.history if isinstance(reader, ClaudeFacade) else reader
                     try:
-                        if path == "/api/claude/sessions" and hasattr(native_reader, "label_sessions"):
-                            native_reader.label_sessions(result["sessions"])
+                        native_rows = [r for r in result["sessions"] if r.get("source") != "host"]
+                        if path == "/api/claude/sessions" and native_rows and hasattr(native_reader, "label_sessions"):
+                            native_reader.label_sessions(native_rows)
                         if path == "/api/claude/sessions" and getattr(reader, "names", None) is not None:
-                            claude_launch.apply_names(result["sessions"], reader.names.all())
+                            if native_rows:
+                                claude_launch.apply_names(native_rows, reader.names.all())
                     except Exception:  # noqa: BLE001
                         pass
                     try:
                         if hasattr(native_reader, "attach_turn_facts"):
                             # Activity/tree summaries must never scan every host transcript. The sidebar
                             # reads these cosmetic facts only for visible rows, through /claude/turns.
-                            turn_rows = [r for r in result["sessions"]
-                                if (details != "0" and args.get("role") != "Manager") or r.get("source") != "host"]
+                            turn_rows = [r for r in result["sessions"] if r.get("source") != "host"]
                             if turn_rows:
                                 native_reader.attach_turn_facts(turn_rows)
                     except Exception:  # noqa: BLE001
                         pass
                     if path == "/api/claude/sessions":
-                        # The programs pane's role line: each host row's launch row (LaunchRows), additive and read-only.
-                        result["sessions"] = getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "executionId")
+                        # Host launch rows were attached once by the follower, never per page.
+                        native_rows = [r for r in result["sessions"] if r.get("source") != "host"]
+                        if native_rows:
+                            attached = getattr(self.server, "launch_rows", _launch_rows).attach(native_rows, "executionId")
+                            replacements = {id(old): new for old, new in zip(native_rows, attached)}
+                            result["sessions"] = [replacements.get(id(r), r) for r in result["sessions"]]
                 if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
@@ -2817,7 +2827,16 @@ class Handler(BaseHTTPRequestHandler):
             return  # No answer is needed, and no host/history work was started for this viewer.
         except ReaderError as e:
             outcome = f'HTTP {e.code} {e.status}'
-            return self._json(e.code, envelope(status=e.status, error=str(e)))
+            extra = {}
+            if list_request and timed_reader is not None:
+                store = timed_reader.claude_list
+                extra['host'] = store.host_status(store.snapshot) if store.snapshot is not None else dict(store.host)
+            try:
+                return self._json(e.code, envelope(status=e.status, error=str(e), **extra))
+            except (BrokenPipeError, ConnectionResetError):
+                outcome, client_gone = 'client left', True
+                self.close_connection = True
+                return
         except ToolError as e:
             outcome = f'HTTP {e.code}'
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
@@ -2832,8 +2851,23 @@ class Handler(BaseHTTPRequestHandler):
             if list_request:
                 elapsed_ms = (time.monotonic() - started) * 1000
                 client_gone = client_gone or not self._history_connected()
+                tab = self.headers.get('X-Pane-Tab') or self.headers.get('X-Four-Tab') or 'unknown'
+                full = result.get('delta') is False and not any(k in args for k in ('cursor', 'executionId', 'uuid'))
+                with _claude_list_log_lock:
+                    if full:
+                        _claude_full_lists[tab] = _claude_full_lists.get(tab, 0) + 1
+                    full_count = _claude_full_lists.get(tab, 0)
+                host = result.get('host') or {}
+                as_of = host.get('rowsAsOf')
                 print('claude list ' + json.dumps({
                     'route': path + ('?' + query if query else ''), 'rows': rows,
+                    'view': args.get('role') or args.get('view', 'week'), 'since': args.get('since'),
+                    'tab': tab, 'delta': result.get('delta'), 'bytes': len(body),
+                    'full_lists': full_count, 'full_list': full,
+                    'host_state': host.get('state'),
+                    'host_age_ms': round(max(0, time.time() - as_of) * 1000, 1)
+                                   if type(as_of) in (int, float) else None,
+                    'observed_host_ms': host.get('tookMs'),
                     'host_ms': round(timing['host_ms'], 1),
                     'app_ms': round(max(0, elapsed_ms - timing['host_ms'] - timing['waited_ms']), 1),
                     'waited_ms': round(timing['waited_ms'], 1), 'outcome': outcome,

@@ -328,11 +328,14 @@
       else {
         const windows = Array.isArray(reading.windows) ? reading.windows : [];
         // Keep missing weekly windows visible as unknown, never as zero or another account's data.
-        const names = ['Weekly', 'Fable weekly'];
-        const matches = [/^(weekly|seven[- ]day)$/i, /fable/i];
+        // Match by structured window kind/scope (emitted by oc_usage / oc_subscriptions), never label prose.
+        const slots = [
+          ['Weekly', w => w.kind === 'weekly_all' || w.kind === 'seven_day' || (w.kind === 'weekly' && w.scope !== 'model')],
+          ['Fable weekly', w => w.kind === 'weekly_scoped' || (w.kind === 'weekly' && w.scope === 'model')],
+        ];
         const used = new Set();
-        names.forEach((name, i) => {
-          const index = windows.findIndex((w, n) => !used.has(n) && matches[i].test(String(w.label)));
+        slots.forEach(([name, pred]) => {
+          const index = windows.findIndex((w, n) => !used.has(n) && pred(w));
           if (index >= 0) used.add(index);
           quotaRow(name, index >= 0 ? windows[index] : {}, now, rows);
         });

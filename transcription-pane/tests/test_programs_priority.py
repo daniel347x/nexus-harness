@@ -9,6 +9,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from claude_live import ClaudeFacade
@@ -24,7 +25,9 @@ class ProgramsPriority(unittest.TestCase):
         self.history = ClaudeReader([{'id': 'fixture', 'root': self.temp.name}])
         self.host = InertHost()
         self.host.record['primary_turn_open'] = True
-        self.reader = ClaudeFacade(self.history, self.host)
+        self.list_clock = [1_800_000_000.0]
+        self.reader = ClaudeFacade(self.history, self.host, clock=lambda: self.list_clock[0])
+        self.reader.claude_list.autostart = False
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.http.claude_reader = self.reader
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
@@ -32,11 +35,18 @@ class ProgramsPriority(unittest.TestCase):
         self.addCleanup(self.close)
 
     def close(self):
+        self.reader.claude_list.close()
         self.http.shutdown()
         self.http.server_close()
         self.thread.join(5)
 
     def get(self, path, **headers):
+        query = parse_qs(urlsplit(path).query)
+        if urlsplit(path).path == '/api/claude/sessions' and not set(query) - {'native', 'details', 'live'} and all(
+                query.get(k, [v]) == [v] for k, v in (('native', '0'), ('details', '0'))):
+            self.list_clock[0] += 11
+            self.reader.claude_list.request_view('live' if query.get('live') == ['1'] else 'week')
+            self.reader.claude_list.follow()
         conn = http.client.HTTPConnection('127.0.0.1', self.http.server_port, timeout=3)
         conn.request('GET', path, headers=headers)
         response = conn.getresponse()
@@ -55,8 +65,10 @@ class ProgramsPriority(unittest.TestCase):
         self.assertNotIn('turnFacts', data['sessions'][0])
         native.assert_not_called()
         ledger.assert_not_called()
-        self.assertEqual([name for name, _ in self.host.calls], ['list', 'health', 'list'])
-        self.assertEqual([p['window_days'] for name, p in self.host.calls if name == 'list'], [7, 90])
+        self.assertEqual([name for name, _ in self.host.calls], ['health', 'list', 'list'])
+        lists = [p for name, p in self.host.calls if name == 'list']
+        self.assertEqual(lists[0]['role'], 'Manager')
+        self.assertEqual([p['window_days'] for p in lists if 'window_days' in p], [7])
 
     def test_host_outage_does_not_fall_back_to_an_expensive_history_scan(self):
         self.host.offline = True
@@ -79,7 +91,9 @@ class ProgramsPriority(unittest.TestCase):
     def test_activity_filters_terminal_history_before_paging_and_never_enters_native_history(self):
         ended = {**self.host.record, 'execution_id': 'cc-22222222-2222-4222-8222-222222222222',
                  'state': 'exited', 'owner': 'gone'}
-        with patch.object(self.reader, '_host_list', return_value=[ended, self.host.record]), \
+        original = self.host.call
+        with patch.object(self.host, 'call', side_effect=lambda method, **params:
+                          [ended, self.host.record] if method == 'list' else original(method, **params)), \
                 patch.object(self.history, 'sessions', side_effect=AssertionError('native history')):
             status, data = self.get('/api/claude/sessions?live=1&details=0')
         self.assertEqual(status, 200)
@@ -91,15 +105,14 @@ class ProgramsPriority(unittest.TestCase):
             return {'execution_id': 'cc-%08d-0000-4000-8000-000000000000' % n,
                     'native_uuid': '%08d-0000-4000-8000-000000000000' % n,
                     'generation': 1, 'role': role, 'state': 'ready', 'owner': 'owned',
-                    'createdAt': n, 'labels': {}, **fields}
+                    'first_launched_at': n, 'labels': {}, **fields}
         conductor = record(1, 'conductor', program='[ap:ACTIVE]', labels={'kind': 'conductor', 'registry_n': 1})
         lead = record(2, program='[ap:ACTIVE]', labels={'kind': 'seat', 'conductor_id': conductor['execution_id']})
         helper = record(3, 'helper', primary_turn_open=True, last_activity_at=500,
                         program='[ap:ACTIVE]', labels={'kind': 'helper', 'parent_seat': lead['execution_id']})
         recent = record(4, primary_turn_open=True, last_activity_at=600)
         history = [record(n, state='exited', owner='gone') for n in range(100, 200)]
-        with patch.object(self.reader, '_record_created', side_effect=lambda row: row['createdAt']):
-            ordered = self.reader._order_records(history + [conductor, lead, helper, recent])
+        ordered = self.reader._order_records(history + [conductor, lead, helper, recent])
         self.assertEqual([r['execution_id'] for r in ordered[:4]],
                          [r['execution_id'] for r in (recent, helper, lead, conductor)])
         self.assertEqual(ordered[4]['createdAt'], 199)

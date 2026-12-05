@@ -315,8 +315,9 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                     if row.get("type") != "assistant":
                         continue
                     msg = row.get("message") or {}
+                    from allocator_providers import model_family_known
                     model = msg.get("model") or ""
-                    if not model.startswith("claude-"):
+                    if model_family_known(model) != "claude":
                         diagnostics["non_claude_assistant_lines"] += 1
                         continue
                     at = timestamp(row.get("timestamp"))
