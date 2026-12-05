@@ -1401,14 +1401,17 @@ def _canonical_running_policy(policy):
 
 
 class _History:
-    """The §4 walk and §5 classifier; authored independence only changes delivery."""
+    """The §4 walk and §5 classifier; authored independence only changes delivery. The leading
+    edge refuses; sealed history is read, and what fails there is reported as history_note."""
     def __init__(self, tree, assignment, policy):
         self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
         self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
+        self.sealed = False  # True while checking an account behind its scope's leading edge
 
     def invalid(self, scope, message):
-        self.diagnostics.append({"code": "history_invalid", "scope": self.t.ref(scope), "message": message})
+        code = "history_note" if self.sealed else "history_invalid"
+        self.diagnostics.append({"code": code, "scope": self.t.ref(scope), "message": message})
 
     def coverage(self, node, scope, stack=()):
         if node["id"] in self.cover_cache:
@@ -1615,8 +1618,15 @@ class _History:
         rows = self.t.rows(scope)
         consolidations = [n for n in rows if self.t.consolidation(n)]
         accepted = [n for n in consolidations if self.t.accepted(n)]
+        outer, self.sealed = self.sealed, False
         for c in accepted:
+            # An account a later accepted account absorbs is behind the leading edge: sealed, never
+            # edited, an error there goes to the Ledger (CONSOLIDATION §3). Its own findings are
+            # reported, never a stop; its span is still checked, and refused, through the absorbing
+            # account's transitive coverage.
+            self.sealed = any(c["id"] in self.coverage(other, scope) for other in accepted if other is not c)
             self.validate_consolidation(c, scope, rows)
+        self.sealed = False
         prefixes = [n for n in accepted if (self.t.consolidation(n) or {}).get("kind") == "PREFIX"]
         # Successive frontiers are identified by transitive absorption, not node position.
         maximal = [n for n in prefixes if not any(n["id"] in self.coverage(other, scope)
@@ -1663,6 +1673,7 @@ class _History:
                                "leaves": copy.deepcopy(leaves)})
         self.scope_cache[scope["id"]] = leaves
         self.visiting.remove(scope["id"])
+        self.sealed = outer
         return leaves
 
 
@@ -1679,7 +1690,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses only at each scope's leading edge, an absorbed account's own findings are history_note; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.

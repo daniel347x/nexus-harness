@@ -2883,3 +2883,111 @@ def test_chain3r2leg2_an_owed_barrier_still_holds_a_later_sibling_unit():
                           {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
     assert got["history_status"] == "owed" and not got["permitted"], got
     assert got["diagnostics"] == [], got
+# --- E7PRVF item 2 (a): sealed accounts behind the leading edge -----------------
+# An accepted account that another accepted account at the same scope absorbs is
+# behind the leading edge: sealed history, never edited, an error there goes to the
+# Ledger (CONSOLIDATION §3). Its own findings are reported as history_note, never a
+# stop; its span is still checked, and refused, through the absorbing account's
+# transitive coverage. The leading-edge account's own findings keep refusing, and a
+# closed scope's FINAL still has to cover its scope. [ap:PBK29N] Desk-160
+# DR-20261205-028 item 2 (a); [ap:FF76ZT] §Handover for item 2.
+
+def sealed_prefix_tree(p1_rows, p2_rows, p3_rows=None):
+    """A leading-edge PREFIX chain over rows R1..R4, accounts and their acceptance
+    DECISIONs appended after the rows (house style): P1, then P2 absorbing P1,
+    then an optional P3 absorbing P2. covers.rows choose the shape per test."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", list(p1_rows)),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", list(p2_rows), absorbs=["[ap:P1]"]),
+             accept("[ap:P2]", "[ap:PROG]")]
+    if p3_rows is not None:
+        nodes += [consolidation("[ap:P3]", "[ap:PROG]", list(p3_rows), absorbs=["[ap:P2]"]),
+                  accept("[ap:P3]", "[ap:PROG]")]
+    nodes += [node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+
+
+def test_sealed_absorbed_prefix_own_skip_reads_valid():
+    # F5V4YD's shape ([ap:FF76ZT] §Handover for item 2): an absorbed PREFIX whose own
+    # span skips R2 that the absorbing, leading-edge PREFIX covers. On main the reader
+    # re-judges the absorbed account against today's rows and stops the program; with
+    # part (a) the sealed account's finding is a history_note and only the leading
+    # edge is validated. [ap:PBK29N] item 2 (a).
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R2]", "[ap:R3]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+    notes = [d for d in got["diagnostics"] if d["code"] == "history_note"]
+    assert any(d["message"] == "The covers span skips an activity row." and d["scope"] == "[ap:PROG]"
+               for d in notes), got["diagnostics"]
+    assert not any(d["code"] == "history_invalid" for d in got["diagnostics"]), got["diagnostics"]
+    # Derived inputs are exactly the leading-edge account's plus the next uncovered
+    # leaf (R4 lies beyond P2's named boundary); the sealed account adds nothing.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:P2]", "[ap:R4]"], got["inputs"]
+    assert got["frontier"][0]["prefix"] == "[ap:P2]"
+    assert set(got["frontier"][0]["covered"]) == {"[ap:R1]", "[ap:R2]", "[ap:R3]", "[ap:P1]"}
+
+
+def test_sealed_two_absorbed_prefixes_read_valid():
+    # F5V4YD's real shape: two absorbed PREFIXes each skipping the same row (G118XN,
+    # via MQDMBT and HZGI5N), repaired only at the leading edge. Both sealed findings
+    # come back as history_note; the program reads valid.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R3]", "[ap:R4]"],
+                              p3_rows=["[ap:R1]", "[ap:R2]", "[ap:R3]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+    notes = [d for d in got["diagnostics"] if d["code"] == "history_note"]
+    assert len(notes) == 2 and all(d["message"] == "The covers span skips an activity row."
+                                   for d in notes), got["diagnostics"]
+    assert not any(d["code"] == "history_invalid" for d in got["diagnostics"]), got["diagnostics"]
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:P3]"], got["inputs"]
+    assert got["frontier"][0]["prefix"] == "[ap:P3]"
+
+
+def test_sealed_leading_edge_and_absorbed_skip_still_refuse():
+    # A row no account speaks for keeps refusing: R2 is skipped by the absorbed PREFIX
+    # and by the leading-edge account too. Sealing changes nothing here.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R3]"], ["[ap:R1]", "[ap:R3]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "The covers span skips an activity row."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_own_skip_still_refuses():
+    # A clean absorbed PREFIX produces no findings at all; the leading-edge account's
+    # own skip (R3) refuses, and is never turned into a note.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]", "[ap:R2]"], ["[ap:R1]", "[ap:R4]"])
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "The covers span skips an activity row."
+               for d in got["diagnostics"]), got["diagnostics"]
+    assert not any(d["code"] == "history_note" for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_closed_scope_final_must_cover_its_scope():
+    # A closed scope's FINAL that skips an activity row of its own scope refuses,
+    # whatever later accounts may cover: the FINAL is its scope's leading edge.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:FINAL]", "[ap:UNIT]", ["[ap:R1]"], kind="FINAL"),
+             accept("[ap:FINAL]", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["message"] == "A FINAL does not cover the whole scope."
+               for d in got["diagnostics"]), got["diagnostics"]
