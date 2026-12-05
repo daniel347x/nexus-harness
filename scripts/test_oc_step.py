@@ -1555,6 +1555,23 @@ def test_an_unplaced_root_is_unreachable(monkeypatch, tmp_path):
     assert [row["id"] for row in asyncio.run(runtime.children("[ap:EARLY]"))] == ["[ap:PAST]"]
 
 
+def test_open_prefix_sizes_enumerates_units_through_the_scope_classifier():
+    """Ledger U1-A4-F9: open units are enumerated through the scope classifier
+    (the anchored kind word) — KAGHVA's phantom shapes, a helper socket and a
+    DECISION titled with Unit, are not open units, and a completed unit is not
+    one either; the real open unit is, with its null-byte reason row."""
+    tree = {"root": "[ap:PROG]", "nodes": [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "📁 Unit U1 · the real open unit", "[ap:PROG]"),
+        node("[ap:UNIT2]", "📁 Unit U2 · finished", "[ap:PROG]", completed=True),
+        node("[ap:HELPER]", "⚡ HELPER · Unit 2 spec · read-only", "[ap:PROG]"),
+        node("[ap:DEC]", "⚖️ DECISION · open Unit U03 · on [ap:HOST] · conductor", "[ap:PROG]")]}
+    sizes = B._open_prefix_sizes({"state": {"kind": "full"}, "tree": tree, "policy": {}})
+    assert [row["unit"] for row in sizes] == ["[ap:UNIT]"], sizes
+    assert sizes[0]["prefix"] is None and sizes[0]["bytes"] is None
+    assert sizes[0]["reason"] == "This open unit has no accepted PREFIX."
+
+
 def test_the_lane_container_is_never_a_moved_root(monkeypatch, tmp_path):
     """Through the production inventory: a program-lane moved root and a Working-notes root moved
     through the earlier lane are both placed; the lane itself is a container, never unplaced."""
