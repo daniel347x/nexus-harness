@@ -289,12 +289,12 @@ function phoneRules(server,{storage=new Storage(),dom=false}={}){
   const fetch=async(url,opts={})=>{ requests.push([String(url),opts.method || 'GET',opts.body ? JSON.parse(opts.body) : null]); return server.handle(url,opts); };
   const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,crypto:webcrypto,
     localStorage:storage,fetch,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){}};
-  const element=()=>({value:'',textContent:'',checked:false,hidden:false,disabled:false,readOnly:false,children:[],parentNode:null,
+  const element=()=>({_attrs:{},value:'',textContent:'',checked:false,hidden:false,disabled:false,readOnly:false,children:[],parentNode:null,
     get firstChild(){return this.children[0] || null;},get lastChild(){return this.children[this.children.length-1] || null;},
     style:{setProperty(){},removeProperty(){}},dataset:{},classList:{toggle(){},add(){},remove(){},contains(){return false;}},
     append(...nodes){this.children.push(...nodes);},appendChild(node){this.children.push(node);return node;},
     replaceChildren(...nodes){this.children=nodes;},insertBefore(node){this.children.push(node);return node;},remove(){},
-    setAttribute(){},getAttribute(){return null;},removeAttribute(){},toggleAttribute(){},
+    setAttribute(k,v){this._attrs[k]=String(v);},getAttribute(k){return Object.prototype.hasOwnProperty.call(this._attrs,k)?this._attrs[k]:null;},removeAttribute(k){delete this._attrs[k];},toggleAttribute(){},
      addEventListener(name,fn){this['on'+name]=fn;},removeEventListener(){},
      querySelector(selector){return selector.startsWith('.')?this.children.find(n=>String(n.className||'').split(' ').includes(selector.slice(1)))||null:null;},querySelectorAll(){return [];},
     setSelectionRange(){},blur(){},focus(){},scrollIntoView(){},closest(){return null;},
@@ -872,4 +872,65 @@ test('control evidence distinguishes applied, pending and a one-shot interrupt; 
   assert.equal(api.rules.noContext(),true);
   storage.setItem('pane_m_v1:no_context','false');
   assert.equal(api.rules.noContext(),false);
+});
+
+test('phone launch Start closes the box synchronously with aria-expanded=false, hands refused openings to a main pill, and stays open when crypto.randomUUID is unavailable', async () => {
+  const f = nativeLaunchBox();
+  f.mount('main', {textarea: 'draft'});
+  f.composer.type(f.composer.state().shown.main, 'Phone crisis draft.');
+  await f.api.openNewManager();
+  f.el('new-opening').checked = false;
+  f.composer.type(f.composer.state().shown.new, 'Hello, Manager-Session-356.');
+  assert.equal(f.el('new-form').hidden, false);
+  assert.equal(f.el('new').getAttribute('aria-expanded'), 'true');
+  const pending = f.api.launchManager();
+  assert.equal(f.el('new-form').hidden, true, 'accepted Start closes the form synchronously');
+  assert.equal(f.el('new').getAttribute('aria-expanded'), 'false', 'accepted Start updates aria-expanded synchronously');
+  await pending;
+  assert.equal(f.el('new-form').hidden, false, 'immediate refusal reopens the form');
+  assert.ok(f.composer.state().order.main.some(id => f.composer.state().pills[id]?.text === 'Hello, Manager-Session-356.'),
+    'immediate refusal hands the unsent opening to a Sendable main pill');
+  assert.equal(f.el('draft').value, 'Phone crisis draft.');
+
+  // Missing crypto.randomUUID launches nothing and keeps both forms and words open without throwing.
+  const prevCrypto = f.ctx.crypto;
+  f.ctx.crypto = {};
+  const beforeBodies = f.bodies.length;
+  f.el('new-name').value = 'Manager-Session-950';
+  f.el('sub-text').value = 'Original sub opening.';
+  await f.api.launchManager();
+  assert.equal(f.el('new-form').hidden, false, 'missing randomUUID keeps ＋ form open');
+  assert.equal(f.el('new-name').value, 'Manager-Session-950');
+  assert.equal(f.el('sub-text').value, 'Original sub opening.');
+  assert.equal(f.bodies.length, beforeBodies);
+  assert.equal(f.api.state.launch, null);
+  f.ctx.crypto = prevCrypto;
+});
+
+test('phoneLoadManagers passive inventory poll never downgrades a newer bound generation for the same Manager, while still advancing forward', async () => {
+  const base = fakePane();
+  const uuid = '11111111-1111-4111-8111-111111111111';
+  const rowBase = {
+    source: 'host', backend: 'claude', role: 'Manager', scope: 'main',
+    uuid, executionId: 'cc-' + uuid, targetRef: 'inert-target', title: 'Manager-Session-400',
+    lifecycle: 'live', capabilities: {send: true, nativeInput: true, controls: true, reconnect: true},
+  };
+  let listedGen = 1;
+  const response = (data, status = 200) => ({ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data});
+  const server = {...base, handle: async (url, options) => {
+    if (String(url).startsWith('/api/claude/sessions'))
+      return response({schemaVersion: 1, backend: 'claude', status: 'complete', hasMore: false, sessions: [{...rowBase, generation: listedGen}]});
+    return base.handle(url, options);
+  }};
+  const f = phoneRules(server, {dom: true});
+  f.api.state.selected = rowBase.executionId;
+  f.api.bindManager({...rowBase, generation: 2});
+  assert.equal(f.api.state.target.generation, 2);
+  await f.api.loadManagers();
+  assert.equal(f.api.state.claudeListError, null);
+  assert.equal(f.el('list-status').textContent, '');
+  assert.equal(f.api.state.target.generation, 2, 'stale generation 1 poll must not revert bound generation 2');
+  listedGen = 3;
+  await f.api.loadManagers();
+  assert.equal(f.api.state.target.generation, 3, 'newer generation 3 from inventory still advances forward');
 });

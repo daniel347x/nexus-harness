@@ -143,6 +143,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     async claudeReady(target,context) {
       let t=target;
       if (!registered(t)) throw new Error('Choose a listed Manager; words stay.');
+      const current=state.target?.executionId===t.executionId && state.target?.uuid===t.uuid ? state.target
+        : state.managers.find(row=>row.executionId===t.executionId && row.uuid===t.uuid);
+      if (current && Number(current.generation) >= Number(t.generation) &&
+          (current.generation !== t.generation || current.targetRef !== t.targetRef ||
+           current.lifecycle !== t.lifecycle || current.sessionRef !== t.sessionRef)) {
+        t={...t,targetRef:current.targetRef,generation:current.generation,lifecycle:current.lifecycle,
+          capabilities:current.capabilities,...(current.sessionRef ? {sessionRef:current.sessionRef} : {})};
+      }
       const witness={composer:context};
       if (reconnectable(t)) t=await reconnect(t,witness,context.text);
       const data=await stateThroughGap(t,()=>coreSendHolds(context));
@@ -993,7 +1001,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the genuine OpenCode Manager rows (kind manager / manager true, never a title) from GET /api/opencode/programs?role=Manager, the list's Manager rows alone (a server without it answers 400 and is read whole), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the genuine OpenCode Manager rows (kind manager / manager true, never a title) from GET /api/opencode/programs?role=Manager, the list's Manager rows alone (a server without it answers 400 and is read whole), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows without downgrading an already newer bound Claude generation on the same targetRef: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -1039,7 +1047,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
             if (backendOf(state.target) === 'opencode' && mid(state.target) === mid(row))
               state.target={...state.target,title:row.title || state.target.title};
             else bindOpenCode(row);
-          } else bindManager(row);
+          } else if (!(state.target && backendOf(state.target) === 'claude' &&
+              state.target.executionId === row.executionId && state.target.targetRef === row.targetRef &&
+              Number(state.target.generation) > Number(row.generation))) bindManager(row);
         } else if (OC_SID.test(state.selected) && ocApi) {
           // A saved OpenCode Manager must stay revalidatable by its full ses_ id, whatever the list window shows.
           const adopted=await revalidateOpenCodeManager(state.selected);
@@ -2922,8 +2932,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         const data=envelope(await request('/api/claude/state?'+query(live)),live);
         guard(witness,original);
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
-        // Ready: the selection takes its new generation; a bound Send to another Manager leaves the selection alone.
-        if (writable(live)) { if (state.selected === live.executionId) { state.target=live; renderState(data); state.nextList=0; } return live; }
+        // Ready: the selection takes its new generation; a bound Send to another Manager leaves the selection alone,
+        // while keeping the manager row fresh so any waiting pill for this execution adopts the reconnected identity.
+        if (writable(live)) {
+          const i=state.managers.findIndex(r=>r.executionId === live.executionId && r.uuid === live.uuid);
+          if (i >= 0) state.managers[i]={...state.managers[i],targetRef:live.targetRef,generation:live.generation,
+            lifecycle:live.lifecycle,capabilities:live.capabilities,...(live.sessionRef ? {sessionRef:live.sessionRef} : {})};
+          if (state.selected === live.executionId) { state.target=live; renderState(data); state.nextList=0; }
+          return live;
+        }
         notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · destination captured at Send',false,'status',true);
       } catch (e) {
         guard(witness,original);
@@ -3998,7 +4015,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Native Start uses the core's captured name runtime model effort and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep its words. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
+  //   comment=Native Start uses the core's captured name runtime model effort and retained UUID. Only positive launch acceptance plus an exact held opening returns acknowledgement to the core; uncertain or failed launches keep the form's words and an immediate refusal also hands its unsent opening to a Sendable main pill without touching the current draft. Existing adoption and selection rules stay. The opening later uses its retained id through the core Send slot.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
@@ -4040,6 +4057,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
     }
     if (launch.phase === 'failed' && state.launch === launch) {
+      if (launch.opening) openingNotSent(null,launch.opening,'the launch was refused');
       forgetNativeLaunch(launch); state.launch=null;
     } else if (state.launch === launch) saveNativeLaunch(launch);
     if (accepted && state.launch === launch) {
@@ -4054,7 +4072,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=OpenCode Start prepares and executes the captured launch with the core's retained operation id. Only a created exact receipt and held opening acknowledge the input pill. Failed or uncertain creation leaves its words on the core; query-only adoption later hands the opening and its separate retained Send id to the same page Send slot.,
+  //   comment=OpenCode Start prepares and executes the captured launch with the core's retained operation id. Only a created exact receipt and held opening acknowledge the input pill. Failed or uncertain creation leaves its words on the core and an immediate failure or refusal also hands its unsent opening to a Sendable main pill without touching the current draft; query-only adoption later hands the opening and its separate retained Send id to the same page Send slot.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -4107,6 +4125,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
         setForm(true);
+        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch failed');
         state.launch=null; renderNewManager();
         newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
         return false;
@@ -4116,6 +4135,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     } catch (e) {
       setForm(true);
       if (state.launch === launch || state.launch === pendingLaunch) {
+        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch did not finish');
         state.launch=null;
       } renderNewManager();
       newStatus('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
@@ -4395,10 +4415,16 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         {model:$('new-model').value.trim() || 'claude-opus-5-5',effort:$('new-effort').value || 'xhigh'})};
   }
   function submitLaunch(which, {refineFirst=false,afterBreak=false}={}) {
+    if (!globalThis.crypto?.randomUUID) {
+      const why='This browser cannot allocate a session UUID; nothing was launched.';
+      addedSay(which,why,true);
+      return Promise.resolve({reason:why});
+    }
     if (!composer.state().boxes[which]) composer.openBox(which,which,null);
     const pill=composer.state().shown[which], box=$(which+'-added'), to=captureLaunch(which);
     const out=composer.send(pill,{to,refineFirst,afterBreak,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd});
     if (out.refused) { addedSay(which,out.refused,true);return Promise.resolve({reason:out.refused}); }
+    if (!out.state.stack.includes(which)) (which==='sub' ? setSubForm : setNewForm)(false);
     const release=refineFirst ? holdScreenAwake() : ()=>{};
     return waitCorePill(pill).then(result=>{
       const s=composer.state(), failed=s.pills[pill], current=s.pills[s.shown[which]];
@@ -4429,7 +4455,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@mountLaunchComposers,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Mount reason and New Manager on the one core snapshot recorder and work list. Their existing inline work line also presents the shell's nonblocking snapshot error while a form is open. Launch owners receive captured choices and cleaned words; only held-opening acknowledgement removes input. Close cuts and returns recording to the front box without a private flow store lane or alternate text.,
+  //   comment=Mount reason and New Manager on the one core snapshot recorder and work list. Their existing inline work line also presents the shell's nonblocking snapshot error while a form is open. Closing synchronously hides the form and updates its toggle button's aria-expanded. Launch owners receive captured choices and cleaned words; only held-opening acknowledgement removes input. Close cuts and returns recording to the front box without a private flow store lane or alternate text.,
   // ]
   function mountLaunchComposers() {
     for (const which of Object.keys(ADDED)) {
@@ -4469,7 +4495,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     composer.subscribe(s=>{
       for (const which of Object.keys(ADDED)) {
         const form=$(which+'-form');
-        if (form && !form.hidden && !s.stack.includes(which)) form.hidden=true;
+        if (form && !form.hidden && !s.stack.includes(which)) {
+          form.hidden=true;
+          $(which==='sub' ? 'new-sub' : 'new')?.setAttribute('aria-expanded','false');
+        }
         paintAdded(which);
       }
     });
