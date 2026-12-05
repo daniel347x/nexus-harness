@@ -2,21 +2,35 @@
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
-// Manager-Session-244: the routine Refine and Send notes (reading context, refining, refined, accepted, waiting for the
-// acknowledgement, queued, delivered) popped a toast over the conversation Dan was reading. They now go only to the status
-// node and Status messages, and the text box itself shows a Send on its way (data-send-state="sending": light dashes along
-// its inner bottom edge) until the Manager's acknowledgement or a busy Manager's queued steer, then "delivered" (a green edge)
-// a moment, then nothing. Since 2026-11-18 nothing pops up at all (Dan: "there's never been a pop-up that's been useful"):
-// errors and anything Dan must act on go to Status messages too, and turn the ⋯ that holds it red until it is read. The
-// costly-thinking reminder (xhigh/max) is logged with the line it sits beneath. The draft's colour ring and its refining pulse
-// are never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the
+// Manager-Session-244: the routine Refine and Send notes popped a toast over the conversation Dan was reading. They now go
+// only to the status node and Status messages, and the text box itself shows a Send on its way (data-send-state="sending":
+// light dashes along its inner bottom edge) until the Manager's acknowledgement or a busy Manager's queued steer, then
+// "delivered" (a green edge) a moment, then nothing. The composer core freezes the pill a Send captured and moves the box at
+// once to a fresh writing pill: the box's ring is that shown pill's own colour, the sending pill keeps its colour, and a ring
+// change that is only the shown pill advancing is read by its real id and colour, never blamed on the cue. A Send's notice is
+// "Sending." and its exact acknowledgement "Delivered."; a failure keeps its words and saved send id on the failed pill and
+// says "Send failed or uncertain: … · words kept."; an explicit retry of that same pill reuses its id and body. Since
+// 2026-11-18 nothing pops up at all (Dan: "there's never been a pop-up that's been useful"): errors and anything Dan must act
+// on go to Status messages too, and turn the ⋯ that holds it red until it is read. The Refine's own progress is the box's one
+// line (#m-structure .m-structure-text); its completion stays in Status messages. The costly-thinking reminder (xhigh/max) is
+// logged with the line it sits beneath and stays on the current notice. The draft's colour ring and its refining pulse are
+// never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the
 // Claude host, OpenCode and the Refine provider are inert fixtures (each provider call held until answered). Any pop-up
 // (the held note rendered, or a toast element) is recorded by an observer on the status node: there must be none.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
   const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);
-    const s=window.ssFixture?.api?.state;if(s?.refineAbort){s.refineAbort.abort();await until(()=>!s.refineAbort&&!s.sending,'the stopped section’s Refine').catch(()=>{});}}};
+    // A section that stopped leaves no real Refine/chunk running: cancel every such pill on the frame composer (this
+    // script's own frame is the fixture page, not the phone). Nothing else is touched: no receipt is manufactured and no
+    // mock response is changed, so whatever was red stays red.
+    try{
+      const c=document.getElementById('phone')?.contentWindow?.opcComposer?.get(),s=c?.state();
+      for(const p of Object.values(s?.pills||{}))for(const job of p.work||[]){
+        if(['refine','chunk'].includes(job.kind)&&['running','cleaning'].includes(job.stage)) c.cancelRefine(p.id);
+      }
+    }catch(_){}
+  }};
   try{
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'ss'};await until(()=>window.deviceApplied==='ss','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
@@ -130,7 +144,21 @@
     new w.MutationObserver(()=>fx.states.push(box.dataset.sendState||'')).observe(box,{attributes:true,attributeFilter:['data-send-state']});
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
     const status=()=>el('status').textContent;
-    const settle=()=>until(()=>!api.state.refineAbort&&!api.state.sending,'Refine/Send settle');
+    const noticeText=()=>[...el('status').childNodes].filter(node=>!node.classList?.contains('m-think-warn')).map(node=>node.textContent).join('').trim();
+    // The one core owner of words, phases and the shown pill; the box is its view, never a second store.
+    const core=w.opcComposer.get(),snapshot=()=>core.state(),shownId=()=>snapshot().shown.main;
+    const pill=id=>snapshot().pills[id];
+    const chipOf=id=>d.querySelector('#m-drafts .dr-chip[data-id="'+id+'"]')||d.querySelector('.dr-chip[data-id="'+id+'"]');
+    // Refine settles on its own pill: the job leaves the pill's work list whether it applied, failed or was cancelled.
+    const refineJob=id=>(pill(id)?.work||[]).find(j=>j.kind==='refine'||j.kind==='chunk');
+    const settleRefine=id=>until(()=>!refineJob(id),'the Refine settles');
+    // A Send on its way: the core's sending slot and the box cue; only an exact acknowledgement ends it.
+    const onItsWay=()=>until(()=>!!snapshot().sendingNow&&box.dataset.sendState==='sending','the Send is on its way');
+    // The box's one visible progress line (composer-view paints #m-structure .m-structure-text).
+    const structureText=()=>el('structure').querySelector('.m-structure-text').textContent;
+    const structureShown=()=>el('structure').hidden===false;
+    const receiptPolls=()=>fx.requests.filter(([u])=>u.startsWith('/api/claude/receipt?')).length;
+    const pollCount=()=>fx.requests.filter(([u])=>u.startsWith('/api/claude/receipt?')||u.startsWith('/api/opencode/receipt')).length;
     const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
     const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
     const ras=async(mode='refine')=>{el('refine-menu').click();await until(()=>!el('refine-choices').hidden,'the Refine… choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
@@ -145,41 +173,46 @@
     const releaseSpace=()=>{const height=el('release').getBoundingClientRect().height;return height?height+(parseFloat(w.getComputedStyle(el('composer')).rowGap)||0):0;};
     const sameRing=(a,b)=>a.draft===b.draft&&a.color===b.color&&a.border===b.border&&a.shadow===b.shadow;
     const band=()=>cs().backgroundImage;
-    const chipMark=()=>d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.mark;
     record('actual /m markup with drafts and the status-toast module at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!d.querySelector('#m-drafts .dr-chip')&&!!holder&&holder.contains(el('status')));
 
     await section('Refine',async()=>{
-      fx.toasts.length=0;await edit('um so the release, uh, is on friday');const n=fx.calls.length;el('refine').click();const c=await held(n+1);
-      await sleep(120);
-      record('while Refine runs: its notes are in the status node, no toast over the conversation, the ring pulses and the box shows no Send ['+status()+']',
-        /^Refining with this Manager’s context/.test(status())&&fx.toasts.length===0&&box.dataset.draftRefining==='true'&&cs().animationName==='dr-box-pulse'&&!box.dataset.sendState);
-      answer(c,'The release is on Friday.');await settle();await sleep(150);
+      fx.toasts.length=0;await edit('um so the release, uh, is on friday');const n=fx.calls.length,refineId=shownId();
+      el('refine').click();const c=await held(n+1);await sleep(120);
+      record('while Refine runs: the box’s own line says so, no toast over the conversation, the ring pulses and the box shows no Send ['+structureText()+']',
+        structureShown()&&structureText()==='✨ Refine running'&&fx.toasts.length===0&&
+        box.dataset.draftRefining==='true'&&cs().animationName==='dr-box-pulse'&&!box.dataset.sendState);
+      answer(c,'The release is on Friday.');await settleRefine(refineId);await sleep(150);
       const log=logged();
-      record('Refined: no toast, and Status messages keeps every note ['+log.length+' notes · toasts '+JSON.stringify(fx.toasts)+']',/^Refined\./.test(status())&&fx.toasts.length===0&&
-        log.some(t=>t.includes('Reading this Manager’s context'))&&log.some(t=>t.includes('Refining with this Manager’s context'))&&log.some(t=>t.includes('Refined. ')));
+      record('Refined: no toast, and Status messages keeps the completion note ['+log.length+' notes · toasts '+JSON.stringify(fx.toasts)+']',/^Refined\./.test(status())&&fx.toasts.length===0&&
+        log.some(t=>t.includes('Refined. ')));
     });
 
     await section('Send awaiting its acknowledgement',async()=>{
       fx.toasts.length=0;fx.states.length=0;fx.claudeAck=false;
       box.focus();await sleep(80);const before=ring(),shape=geometry(),posts=fx.claudePosts.length,releaseBefore=releaseSpace();
       record('before Send: the box wears its draft ring and no Send band ['+JSON.stringify(before)+' · '+band()+']',!!before.draft&&before.shadow!=='none'&&band()==='none'&&!box.dataset.sendState);
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the Send');await settle();await sleep(150);
-      const during=ring();
-      record('posted, awaiting its ACK: the box says so (data-send-state "sending", its dashed band), Send held, the chip →, and no toast ['+status()+' · '+JSON.stringify(fx.toasts)+']',
-        box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&el('send').disabled&&chipMark()==='sending'&&
-        status()==='Durably accepted; awaiting exact replay ACK.'&&fx.toasts.length===0&&logged().some(t=>t.includes('Durably accepted; awaiting exact replay ACK.')));
-      record('the draft ring is exactly as it was: same colour, border and box-shadow ['+JSON.stringify(during)+']',sameRing(before,during));
+      const sentId=shownId(),sentColor=pill(sentId).color,sentWords=pill(sentId).text;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the Send');await onItsWay();await sleep(150);
+      const during=ring(),fresh=shownId(),cueShape=geometry();
+      record('posted, awaiting its ACK: the box says so (data-send-state "sending", its dashed band), the sending pill is frozen with its chip →, and no toast ['+status()+' · '+JSON.stringify(fx.toasts)+']',
+        box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&pill(sentId)?.phase==='sending'&&chipOf(sentId)?.dataset.mark==='sending'&&
+        status()==='Sending.'&&fx.toasts.length===0&&logged().some(t=>t.includes('Sending.')));
+      record('the sending pill is frozen with its words and colour; the box advances to a fresh writing pill, its ring that pill’s own, still writable ['+sentId+' '+sentColor+' → '+fresh+' '+during.draft+']',
+        pill(sentId)?.text===sentWords&&pill(sentId)?.color===sentColor&&box.value===''&&fresh!==sentId&&pill(fresh)?.phase==='writing'&&
+        during.draft===pill(fresh)?.color&&during.color===w.opcComposerView.COLOR[pill(fresh).color]&&box.readOnly===false);
       const releaseGrowth=releaseSpace()-releaseBefore;
-      record('the cue itself resizes nothing: only the required held-release row takes room in the composer ['+geometry()+' · release growth '+releaseGrowth+']',
-        releaseGrowth>=44&&geometry(releaseGrowth)===shape&&el('release').querySelector('button')?.textContent==='Release held Send…');
-      await sleep(3300);await api.pollReceipts();await sleep(100);
-      record('no timer ends the wait: three seconds and a receipt poll later it still says on its way, and still no toast',box.dataset.sendState==='sending'&&fx.toasts.length===0&&el('send').disabled);
+      record('the cue itself adds no height: the box keeps every dimension and there is no held-release row ['+cueShape+' · release growth '+releaseGrowth+']',
+        releaseGrowth===0&&geometry()===cueShape&&!el('release').children.length);
+      const polls=receiptPolls();await sleep(3300);await sleep(100);
+      record('no timer ends the wait: three seconds and the adapter’s own receipt poll later it still says on its way, its dimensions unchanged, and still no toast',
+        box.dataset.sendState==='sending'&&pill(sentId)?.phase==='sending'&&receiptPolls()>polls&&fx.toasts.length===0&&geometry()===cueShape);
+      const stableDuring=ring();
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');await sleep(400);
+      await until(()=>!pill(sentId),'the exact receipt delivers');await until(()=>box.dataset.sendState==='delivered','the delivered cue');await sleep(400);
       const delivered=ring();
-      record('the exact ACK observed: the box turns to "delivered" (its green edge), the draft cleared, Send open, still no toast ['+status()+']',
-        box.dataset.sendState==='delivered'&&/linear-gradient/.test(band())&&box.value===''&&!el('send').disabled&&fx.toasts.length===0&&
-        /^Delivered \(exact replay ACK\)\. Unchanged draft cleared/.test(status())&&logged().some(t=>t.startsWith('Delivered (exact replay ACK)')||t.includes('Delivered (exact replay ACK)')));
+      record('the exact ACK observed: the box turns to "delivered" (its green edge), the acknowledged pill leaves, Send open, still no toast ['+status()+']',
+        box.dataset.sendState==='delivered'&&/linear-gradient/.test(band())&&!pill(sentId)&&box.value===''&&!el('send').disabled&&fx.toasts.length===0&&
+        noticeText()==='Delivered.'&&shownId()===fresh&&sameRing(stableDuring,delivered)&&logged().some(t=>t.includes('Delivered.')));
       await until(()=>!box.dataset.sendState,'the cue ending',200);await sleep(300);
       record('a moment later nothing: no band, and the ring is the box’s own draft’s, the same with and without the cue ['+fx.states.join('→')+']',
         band()==='none'&&sameRing(delivered,ring())&&fx.states.join('→')==='sending→delivered→'&&fx.toasts.length===0);
@@ -187,107 +220,144 @@
 
     await section('RA&S from one draft while writing in another',async()=>{
       fx.toasts.length=0;fx.states.length=0;
-      await edit('first thread raw words');const yellow=d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.id;
+      await edit('first thread raw words');const yellow=d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.id,sentId=yellow;
       let n=fx.calls.length;await ras('refine');const c=await held(n+1);
-      // The box's ring eases to the new draft's colour over .25 s (m.css): measured once it has settled.
-      d.querySelector('#m-drafts .dr-add').click();await sleep(120);await edit('second thread, dictating');await sleep(400);
+      // The RA&S Send froze the first thread's pill at once, so the box already shows its own fresh pill: the second
+      // thread is written there. (A ＋ here would be refused: the box already shows an empty pill.)
+      const writing=shownId();await sleep(120);await edit('second thread, dictating');await sleep(400);
       const other=ring(),posts=fx.claudePosts.length;
-      answer(c,'First thread, refined.');await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await sleep(200);
+      answer(c,'First thread, refined.');await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await onItsWay();await sleep(200);
       record('the first draft’s RA&S sends from the background: the box (another draft) shows that Send on its way, its own ring untouched, no toast ['+
         JSON.stringify([status(),box.dataset.sendState,d.querySelector('.dr-chip[data-id="'+yellow+'"]')?.dataset.mark,other,ring(),fx.toasts])+']',box.dataset.sendState==='sending'&&sameRing(other,ring())&&
+        writing!==sentId&&pill(sentId)?.text==='First thread, refined.'&&pill(sentId)?.phase==='sending'&&
         d.querySelector('.dr-chip[data-id="'+yellow+'"]')?.dataset.mark==='sending'&&fx.toasts.length===0&&box.value==='second thread, dictating');
       n=fx.calls.length;el('refine').click();const c2=await held(n+1);await sleep(150);
       record('this draft refining meanwhile: its ring pulses (the same animation) and the band stays, the two side by side ['+cs().animationName+' · '+band().slice(0,40)+']',
         box.dataset.draftRefining==='true'&&cs().animationName==='dr-box-pulse'&&box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band()));
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');
+      await until(()=>!pill(sentId),'the exact receipt delivers');await until(()=>box.dataset.sendState==='delivered','the delivered cue');
       record('its ACK: delivered on the box, this draft’s text and pulse untouched, no toast',box.value==='second thread, dictating'&&box.dataset.draftRefining==='true'&&
         cs().animationName==='dr-box-pulse'&&fx.toasts.length===0);
-      el('refine').click();await settle();await sleep(150);
-      record('its own Refine cancelled: in Status messages (text kept), no pop-up',logged().some(t=>/Refine cancelled; text kept\./.test(t))&&fx.toasts.length===0);
+      el('refine').click();await settleRefine(writing);await sleep(150);
+      record('its own Refine cancelled: in Status messages (text kept), no pop-up',logged().some(t=>/Refine cancelled; words kept\. Nothing sent\./.test(t))&&fx.toasts.length===0);
       await until(()=>!box.dataset.sendState,'the cue ending',200);await edit('');await sleep(100);
     });
 
     await section('busy Manager: queued steer',async()=>{
       fx.toasts.length=0;fx.claudeBusy=true;await sleep(50);await edit('steer this in');const posts=fx.claudePosts.length;
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the steer');await settle();await sleep(150);
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the steer');await onItsWay();await sleep(150);
       record('a busy Manager takes a steer: on its way on the box, no toast',fx.claudePosts.at(-1).steer===true&&box.dataset.sendState==='sending'&&fx.toasts.length===0);
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{queued:true,status:'queued'});
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the queued cue');
-      record('queued for the busy Manager: the box says delivered (it is where it waits), the draft cleared, no toast ['+status()+']',
-        /^Queued for the busy Manager at its next tool step\. Unchanged draft cleared/.test(status())&&box.value===''&&fx.toasts.length===0);
-      Object.assign(receipt,{acknowledged:true,delivered:true,status:'delivered'});await api.pollReceipts();await sleep(100);
-      record('…and its later delivery adds no toast',fx.toasts.length===0&&/^Delivered \(exact replay ACK\)/.test(status()));
+      await until(()=>box.dataset.sendState==='delivered','the queued cue');
+      record('queued for the busy Manager: the box says delivered (it is where it waits), the acknowledged pill leaves, no toast ['+status()+']',
+        noticeText()==='Delivered.'&&box.value===''&&!snapshot().sendingNow&&fx.toasts.length===0);
+      Object.assign(receipt,{acknowledged:true,delivered:true,status:'delivered'});await sleep(100);
+      record('…and its later delivery adds no toast',fx.toasts.length===0&&noticeText()==='Delivered.');
       fx.claudeBusy=false;await until(()=>!box.dataset.sendState,'the cue ending',200);
     });
 
     // Dan's Refine runs at max thinking: its red reminder goes the way of the line it sits beneath (Manager-Session-244, Leg 2).
+    // The reminder stays on the current notice too: the Send's own "Sending." and the exact error both keep it beneath them.
     await section('costly-thinking reminder',async()=>{
       api.state.config.set('refine_think_level','max');fx.toasts.length=0;fx.claudeAck=false;
       const warn=()=>el('status').querySelector('.m-think-warn')?.textContent,max='Reminder: you are currently set to max';
-      await edit('um the max thinking words');let n=fx.calls.length;el('refine').click();answer(await held(n+1),'The max thinking words.');await settle();await sleep(150);
+      await edit('um the max thinking words');let n=fx.calls.length,refineId=shownId();el('refine').click();answer(await held(n+1),'The max thinking words.');await settleRefine(refineId);await sleep(150);
       record('a Refine at max: the reminder beneath its Refined line and with it in Status messages, and no toast ['+status()+' · '+JSON.stringify(fx.toasts)+']',
         /^Refined\./.test(status())&&warn()===max&&fx.toasts.length===0&&logged().some(t=>t.includes('Refined. ')&&t.includes(max)));
-      const posts=fx.claudePosts.length;n=fx.calls.length;await ras('refine');answer(await held(n+1),'The max thinking words, sent.');
-      await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send at max');await settle();await sleep(200);
-      record('an RA&S at max: the reminder beneath its Refined line and then the Send’s waiting line, both in Status messages, no toast over the conversation ['+
-        status()+' · '+JSON.stringify(fx.toasts)+']',/^Durably accepted; awaiting exact replay ACK\./.test(status())&&warn()===max&&fx.toasts.length===0&&box.dataset.sendState==='sending'&&
-        logged().some(t=>t.includes('Refine & Send · Refined.')&&t.includes(max))&&logged().some(t=>t.includes('Durably accepted; awaiting exact replay ACK.')&&t.includes(max)));
+      const posts=fx.claudePosts.length,n2=fx.calls.length,sentId=shownId(),entriesBefore=logged().length;await ras('refine');answer(await held(n2+1),'The max thinking words, sent.');
+      await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send at max');await onItsWay();await sleep(200);
+      record('an RA&S at max: the reminder stays on the Send’s own current notice and is recorded in Status messages, no toast over the conversation ['+
+        status()+' · '+JSON.stringify(fx.toasts)+']',noticeText()==='Sending.'&&warn()===max&&fx.toasts.length===0&&box.dataset.sendState==='sending'&&
+        pill(sentId)?.phase==='sending'&&logged().slice(entriesBefore).some(t=>t.includes('Refined.')&&t.includes(max))&&
+        logged().slice(entriesBefore).some(t=>t.includes('Sending.')&&t.includes(max)));
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');await until(()=>!box.dataset.sendState,'the cue ending',200);
-      fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this at max');const refused=fx.claudePosts.length;n=fx.calls.length;
-      await ras('refine');answer(await held(n+1),'Refuse this at max.');await until(()=>fx.claudePosts.length===refused+1,'the refused RA&S Send');await settle();await sleep(200);
+      await until(()=>!pill(sentId),'the exact receipt delivers');await until(()=>box.dataset.sendState==='delivered','the delivered cue');await until(()=>!box.dataset.sendState,'the cue ending',200);
+      fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this at max');const refused=fx.claudePosts.length,n3=fx.calls.length,failedId=shownId();
+      await ras('refine');answer(await held(n3+1),'Refuse this at max.');await until(()=>fx.claudePosts.length===refused+1,'the refused RA&S Send');await until(()=>pill(failedId)?.phase==='failed','the failed pill');await sleep(200);
       fx.claudeRefuse=false;
-      record('beneath an error it is logged with that error, which turns ⋯ red; nothing pops up ['+status()+' · '+JSON.stringify(errors().at(-1))+']',/^Host refused: /.test(status())&&warn()===max&&
-        unread()&&errors().some(t=>/Error · Host refused: [^]*Reminder: you are currently set to max/.test(t))&&fx.toasts.length===0);
+      record('beneath an error it is logged with that error, which turns ⋯ red; nothing pops up ['+status()+' · '+JSON.stringify(errors().at(-1))+']',
+        noticeText()==='Send failed or uncertain: refused by the fixture host · words kept.'&&warn()===max&&
+        unread()&&errors().some(t=>t.includes('Error · Send failed or uncertain: refused by the fixture host · words kept.')&&t.includes(max))&&fx.toasts.length===0);
       readLog();api.state.config.delete('refine_think_level');await edit('');
     });
 
     await section('errors turn ⋯ red, no pop-up',async()=>{
-      fx.toasts.length=0;let seen=errors().length;await edit('');await ras('refine');await settle();await sleep(150);
+      fx.toasts.length=0;let seen=errors().length;await edit('');await ras('refine');await sleep(150);
       record('RA&S on an empty box: its stop is an error in Status messages and ⋯ turns red; the box shows no Send ['+JSON.stringify(errors().slice(seen))+']',
-        errors().slice(seen).some(t=>t.includes('Error · Refine & Send stopped · Nothing to Refine. Nothing sent.'))&&unread()&&!box.dataset.sendState&&fx.toasts.length===0);
+        errors().slice(seen).some(t=>t.includes('Error · Nothing to Refine.'))&&unread()&&!box.dataset.sendState&&fx.toasts.length===0);
       readLog();record('reading Status messages clears the red ⋯',!unread());
-      seen=errors().length;fx.claudeRefuse=true;await edit('refuse this one');let posts=fx.claudePosts.length;
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the refused Send');await settle();await sleep(150);fx.claudeRefuse=false;
-      record('a refused Send: an error in Status messages, ⋯ red, the text kept, no band, no pop-up ['+JSON.stringify(errors().slice(seen))+']',errors().slice(seen).some(t=>/Error · Host refused: /.test(t))&&
-        unread()&&box.value==='refuse this one'&&!box.dataset.sendState&&!el('send').disabled&&fx.toasts.length===0);
+      seen=errors().length;fx.claudeRefuse=true;await edit('refuse this one');let posts=fx.claudePosts.length,failedId=shownId();
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the refused Send');await until(()=>pill(failedId)?.phase==='failed','the refused pill');await sleep(150);fx.claudeRefuse=false;
+      record('a refused Send: an error in Status messages, ⋯ red, the words kept on the failed pill, no band, no pop-up ['+JSON.stringify(errors().slice(seen))+']',
+        errors().slice(seen).some(t=>/Error · Send failed or uncertain: refused by the fixture host · words kept\./.test(t))&&unread()&&
+        noticeText()==='Send failed or uncertain: refused by the fixture host · words kept.'&&
+        pill(failedId)?.text==='refuse this one'&&pill(failedId)?.sendId===fx.claudePosts.at(-1).messageUuid&&!box.dataset.sendState&&!el('send').disabled&&fx.toasts.length===0);
       readLog();seen=errors().length;fx.claudeLose=true;posts=fx.claudePosts.length;
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the uncertain Send');await settle();await sleep(150);fx.claudeLose=false;
-      record('a lost reply: the uncertainty is an error in Status messages with ⋯ red, and the box keeps saying it is on its way (its receipt is still awaited) ['+JSON.stringify(errors().slice(seen))+']',
-        errors().slice(seen).some(t=>/Reply uncertain; querying same UUID only/.test(t))&&unread()&&box.dataset.sendState==='sending'&&fx.toasts.length===0);
-      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
-      fx.toasts.length=0;await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue after the lost reply');
-      record('its receipt found: delivered on the box, and that evidence pops nothing up (⋯ stays red until read)',fx.toasts.length===0&&box.value===''&&unread());
+      await edit('lose this one');const lostId=shownId();
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the uncertain Send');await until(()=>pill(lostId)?.phase==='failed','the lost-reply pill');await sleep(150);fx.claudeLose=false;
+      record('a lost reply: the uncertainty is an error in Status messages with ⋯ red, and the words stay on a failed pill with their saved id ['+JSON.stringify(errors().slice(seen))+']',
+        errors().slice(seen).some(t=>/Error · Send failed or uncertain: Failed to fetch \(the fixture lost the reply\) · words kept\./.test(t))&&unread()&&
+        noticeText()==='Send failed or uncertain: Failed to fetch (the fixture lost the reply) · words kept.'&&
+        pill(lostId)?.phase==='failed'&&pill(lostId)?.text==='lose this one'&&pill(lostId)?.sendId===fx.claudePosts.at(-1).messageUuid&&!box.dataset.sendState&&fx.toasts.length===0);
+      // No automatic duplicate and no automatic receipt query: the failed pill is shown again and the page's own poll runs,
+      // and only Dan's explicit Send repeats it, with the same id and body.
+      const firstPost=fx.claudePosts.length,firstBody=fx.claudePosts.at(-1),quiet=[firstPost,pollCount()];
+      const laterId=shownId();await edit('Independent later words.');
+      const savedLost=JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p=>p.id===lostId);
+      chipOf(lostId).click();await until(()=>shownId()===lostId,'the failed pill shown again');
+      await api.poll();
+      record('the failed pill waits for Dan: one page poll later still no second POST and no receipt query of its own ['+fx.claudePosts.length+' POSTs · '+pollCount()+' receipt queries]',
+        fx.claudePosts.length===quiet[0]&&pollCount()===quiet[1]&&pill(lostId)?.phase==='failed'&&
+        savedLost.text===firstBody.original&&savedLost.sendId===firstBody.messageUuid&&
+        laterId!==lostId&&pill(laterId).text==='Independent later words.');
+      fx.claudeAck=true;fx.toasts.length=0;
+      el('send').click();await until(()=>fx.claudePosts.length===firstPost+1,'the explicit retry');await until(()=>!pill(lostId),'the exact receipt delivers the retried pill');
+      record('the explicit retry repeats exactly the same id and body once, and only that exact acknowledgement removes the pill ['+JSON.stringify([fx.claudePosts.at(-1).messageUuid===firstBody.messageUuid,fx.claudePosts.length])+']',
+        fx.claudePosts.at(-1).messageUuid===firstBody.messageUuid&&fx.claudePosts.at(-1).original===firstBody.original&&
+        fx.claudePosts.at(-1).submitted===firstBody.submitted&&fx.claudePosts.at(-1).executionId===firstBody.executionId&&
+        fx.claudePosts.length===firstPost+1&&!pill(lostId)&&pill(laterId).text==='Independent later words.'&&
+        JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p=>p.id===laterId)?.text==='Independent later words.'&&
+        fx.toasts.length===0&&noticeText()==='Delivered.'&&unread());
       readLog();
+      fx.claudeAck=false;box.focus();
       await until(()=>!box.dataset.sendState,'the cue ending',200);
     });
 
     await section('keyboard up and maximized',async()=>{
       fx.claudeAck=false;await edit('keyboard words');box.focus();w.__vv(411,340);await sleep(300);
-      const shell=d.body.dataset.thumb==='on',upShape=geometry(),upRing=ring(),posts=fx.claudePosts.length,releaseBefore=releaseSpace();
-      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the keyboard-up Send');await settle();await sleep(200);
-      const releaseGrowth=releaseSpace()-releaseBefore;
-      record('keyboard up (the shell on): the band shows and the ring/dimensions stay; only the held-release row takes room ['+[shell,upShape,geometry(),releaseGrowth].join(' / ')+']',
-        shell&&box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&releaseGrowth>=44&&geometry(releaseGrowth)===upShape&&sameRing(upRing,ring()));
+      const shell=d.body.dataset.thumb==='on',posts=fx.claudePosts.length,releaseBefore=releaseSpace();
+      const sentId=shownId();
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the keyboard-up Send');await onItsWay();await sleep(200);
+      const releaseGrowth=releaseSpace()-releaseBefore,advanced=shownId(),during=geometry();
+      record('keyboard up (the shell on): the band shows, the sending pill is frozen and the box advances to its own fresh pill; the cue adds no height ['+[shell,during,releaseGrowth].join(' / ')+']',
+        shell&&box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&pill(sentId)?.phase==='sending'&&
+        advanced!==sentId&&ring().draft===pill(advanced)?.color&&
+        releaseGrowth===0&&!el('release').children.length);
       el('draft-max').click();await sleep(250);
       record('maximized: the same band on the big box',d.body.dataset.maximized==='draft'&&/data:image\/svg\+xml/.test(band()));
-      el('draft-max').click();await sleep(200);box.blur();w.__vv(751,0);await sleep(250);
+      el('draft-max').click();await sleep(200);
+      const settledRing=ring();
       const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','delivered');await until(()=>!box.dataset.sendState,'the cue ending',200);
+      await until(()=>!pill(sentId),'the exact receipt delivers');await until(()=>box.dataset.sendState==='delivered','delivered');await until(()=>!box.dataset.sendState,'the cue ending',200);
+      // The same shown pill, the keyboard still up, the cue gone: its band never took room.
+      record('with the cue gone the same box keeps its exact dimensions and ring, and the fresh pill was never held ['+[during,geometry()].join(' / ')+']',
+        shownId()===advanced&&geometry()===during&&band()==='none'&&sameRing(settledRing,ring())&&box.readOnly===false&&!el('send').disabled);
+      box.blur();w.__vv(751,0);await sleep(250);
     });
 
     await section('OpenCode Manager',async()=>{
       chip(SID).click();await until(()=>api.state.target?.backend==='opencode'&&api.state.target.witness===WIT,'the validated OpenCode Manager');
       await until(()=>el('messages').textContent.includes('OPENCODE_ANSWER'),'its conversation');
       fx.toasts.length=0;fx.ocHold=true;await edit('OpenCode words');const sends=fx.sendPosts.length;
-      el('send').click();await until(()=>fx.sendPosts.length===sends+1,'the OpenCode Send');await settle();await sleep(150);
-      record('an OpenCode Manager Send without its native evidence yet: on its way on the box, no toast ['+status()+']',box.dataset.sendState==='sending'&&
-        /^Accepted by the pane; waiting for exact native evidence/.test(status())&&fx.toasts.length===0&&el('send').disabled);
+      const sentId=shownId();
+      el('send').click();await until(()=>fx.sendPosts.length===sends+1,'the OpenCode Send');await onItsWay();await sleep(150);
+      record('an OpenCode Manager Send without its native evidence yet: on its way on the box, the pill frozen, no toast ['+status()+']',box.dataset.sendState==='sending'&&
+        pill(sentId)?.phase==='sending'&&chipOf(sentId)?.dataset.mark==='sending'&&
+        chipOf(sentId)?.title==='→ On its way to Manager-Session-299-a…'&&fx.toasts.length===0);
       const op=[...fx.ops.values()].at(-1);Object.assign(op,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});fx.ocHold=false;
-      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the OpenCode delivered cue');
-      record('its exact native evidence: delivered on the box, the draft cleared, no toast ['+status()+']',/^Delivered \(exact native receipt\)\. Unchanged draft cleared/.test(status())&&
-        box.value===''&&fx.toasts.length===0);
+      await until(()=>!pill(sentId),'the exact native receipt delivers');await until(()=>box.dataset.sendState==='delivered','the OpenCode delivered cue');
+      record('its exact native evidence: delivered on the box, the acknowledged pill leaves, no toast ['+status()+']',noticeText()==='Delivered.'&&
+        box.value===''&&!pill(sentId)&&fx.toasts.length===0);
       await until(()=>!box.dataset.sendState,'the cue ending',200);
       chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId,'Manager A again');
     });
