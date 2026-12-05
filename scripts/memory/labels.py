@@ -20,6 +20,7 @@ the ranks that brought it. hit_json carries the same label without brackets.
 """
 from __future__ import annotations
 
+import atexit
 from datetime import datetime, timezone
 import json
 import re
@@ -29,6 +30,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from anchor_ids import leading_ap, own_ap
 
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -88,7 +91,8 @@ RECORD_KINDS = {
 }
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
-_AP_PREFIX = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]\s*", re.I)
+_KIND_STORE = None
+_KIND_STORE_TRIED = False
 _HTML_REPORT = re.compile(
     r"(?:^|/)(?:artifacts/[^/]+/index\.html|reports/\d{4}/\d{2}/[^/]+/index\.html)$",
     re.I)
@@ -101,8 +105,12 @@ def _mark(text: str) -> str:
 
 
 def _title_core(title) -> str:
-    text = _mark(str(title or "")).strip()
-    return _AP_PREFIX.sub("", text).strip()
+    """Remove the shared own-ID span, preserving decoration and later citations."""
+    text = str(title or "")
+    own = leading_ap(text)
+    if own:
+        text = text[:own.start()] + text[own.end():]
+    return _mark(text).strip()
 
 
 def _tag_set(tags) -> set[str]:
@@ -127,10 +135,16 @@ def _prefix(title: str, *patterns: str) -> bool:
 
 
 def _stored_kind(ap: str) -> str | None:
-    """Optional Program Core read; a missing API, store or row never stops memory."""
+    """Read through one process-scoped Store.reader, closed at exit; never cache kinds."""
+    global _KIND_STORE, _KIND_STORE_TRIED
     try:
         from engine.meta.records import record
-        row = record(ap)
+        from engine.store import Store
+        if not _KIND_STORE_TRIED:
+            _KIND_STORE_TRIED = True
+            _KIND_STORE = Store.reader()
+            atexit.register(_KIND_STORE.close)
+        row = record(_KIND_STORE, ap) if _KIND_STORE is not None else None
         kind = row["kind"] if row is not None else None
         return kind if isinstance(kind, str) else None
     except Exception:  # noqa: BLE001 — the Workflowy-only fallback must always remain available
@@ -141,13 +155,13 @@ def _stored_kind(ap: str) -> str | None:
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads the own AP-ID's stored Program Core kind first and maps it to the Desk vocabulary; unavailable or unknown kinds and outside pages fall back to titles tags and paths with Results verdicts and FINALs ahead of the scales mark.,
+#   comment=Reads the shared own AP-ID's Program Core kind through one reused read-only Store handle and maps it to the Desk vocabulary; unavailable or unknown kinds and outside pages fall back to titles tags and paths with Results verdicts and FINALs ahead of scales.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
-    """The stored kind first; otherwise title/tag/path rules, never scales before Results."""
-    own = _AP_PREFIX.match(str(title or "").strip())
+    """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""
+    own = own_ap(title)
     if own:
-        kind = RECORD_KINDS.get(_stored_kind(f"[ap:{own.group(1).upper()}]"))
+        kind = RECORD_KINDS.get(_stored_kind(own))
         if kind is not None:
             return kind
     text = _title_core(title)
