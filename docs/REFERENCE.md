@@ -1569,7 +1569,11 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False)`. The hourly caller uses
   `read_snapshot(snapshot=None) -> (path, nodes)` once, then passes that same nodes list as `snapshot` with
   `archives=False, source="inferred"` over the same live corpus, pages outside programs included. A snapshot path
-  still works, and the default still reads the daemon's manifest. Reads return no
+  still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
+  children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
+  most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
+  (only one live carrier) and `seen_at`, never its kind. Typing failures are reported without stopping the pass.
+  Reads return no
   stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
   writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its
   0/1/N carrier lookup; copied names never select an arbitrary UUID.
