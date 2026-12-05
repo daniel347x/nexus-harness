@@ -20,6 +20,7 @@ the ranks that brought it. hit_json carries the same label without brackets.
 """
 from __future__ import annotations
 
+import atexit
 from datetime import datetime, timezone
 import json
 import re
@@ -29,6 +30,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from anchor_ids import leading_ap, own_ap
 
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -76,9 +79,20 @@ KIND_AUTHORS = {"note": "dan", "assistant-turn": "manager",
 AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
+# Program Core kinds projected onto the Desk's existing level-3 vocabulary.
+# Unknown records and pages outside programs keep the title/tag/path fallback.
+RECORD_KINDS = {
+    "program": "root", "skyview": "skyview", "spec": "spec", "brief": "spec",
+    "card": "card", "conductor_state": "state", "ledger": "state", "scope": "other",
+    "socket": "result", "decision": "decision", "consolidation": "result",
+    "audit": "other", "verdict": "result", "report": "result", "human": "for-human",
+    "steer": "steer", "qa": "boom-answer", "log": "other", "note": "detail",
+    "page": None, "unknown": None,
+}
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
-_AP_PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]{4,8}\]\s*", re.I)
+_KIND_STORE = None
+_KIND_STORE_TRIED = False
 _HTML_REPORT = re.compile(
     r"(?:^|/)(?:artifacts/[^/]+/index\.html|reports/\d{4}/\d{2}/[^/]+/index\.html)$",
     re.I)
@@ -91,8 +105,10 @@ def _mark(text: str) -> str:
 
 
 def _title_core(title) -> str:
-    text = _mark(str(title or "")).strip()
-    return _AP_PREFIX.sub("", text).strip()
+    """Remove the shared leading identity and decoration, leaving later citations."""
+    text = str(title or "")
+    own = leading_ap(text)
+    return _mark(text[own.end():] if own else text).strip()
 
 
 def _tag_set(tags) -> set[str]:
@@ -116,14 +132,36 @@ def _prefix(title: str, *patterns: str) -> bool:
     return any(re.match(pattern, title, re.I) for pattern in patterns)
 
 
+def _stored_kind(ap: str) -> str | None:
+    """Read through one process-scoped Store.reader, closed at exit; never cache kinds."""
+    global _KIND_STORE, _KIND_STORE_TRIED
+    try:
+        from engine.meta.records import record
+        from engine.store import Store
+        if not _KIND_STORE_TRIED:
+            _KIND_STORE_TRIED = True
+            _KIND_STORE = Store.reader()
+            atexit.register(_KIND_STORE.close)
+        row = record(_KIND_STORE, ap) if _KIND_STORE is not None else None
+        kind = row["kind"] if row is not None else None
+        return kind if isinstance(kind, str) else None
+    except Exception:  # noqa: BLE001 — the Workflowy-only fallback must always remain available
+        return None
+
+
 # @beacon[
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Turns a level-3 record's title mark, tags or path into the §2.1 kind table's first match, else other.,
+#   comment=Reads the shared own AP-ID's Program Core kind through one reused read-only Store handle and maps it to the Desk vocabulary; unavailable or unknown kinds and outside pages fall back to titles tags and paths with Results verdicts and FINALs ahead of scales.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
-    """The level-3 kind: the title mark first, then its tags, then its path."""
+    """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""
+    own = own_ap(title)
+    if own:
+        kind = RECORD_KINDS.get(_stored_kind(own))
+        if kind is not None:
+            return kind
     text = _title_core(title)
     found = _tag_set(tags)
     path = str(path or "").replace("\\", "/")
@@ -135,12 +173,13 @@ def kind_of_title(title, tags=(), path=None) -> str:
         return "for-human"
     if _prefix(text, r"🔭\s*SkyView\b"):
         return "skyview"
+    if (_has_tag(found, "prog-result") or _has_tag(found, "prog-verdict")
+            or _prefix(text, rf"{LEAD}(?:RESULT|CONSOLIDATION|FINAL|PREFIX|GO|NO[- ]GO|AMEND)\b")):
+        return "result"
     if _prefix(text, r"⚖", rf"{LEAD}DECISION\b", rf"{LEAD}Ruling\b"):
         return "decision"
     if _has_tag(found, "prog-steer") or _prefix(text, r"📨\s*Steer\b"):
         return "steer"
-    if _has_tag(found, "prog-result"):
-        return "result"
     if _prefix(text, r"📐"):
         return "spec"
     if _prefix(text, r"📎"):

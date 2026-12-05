@@ -69,6 +69,16 @@ Only prose is indexed, including prose on a turn that also made tool calls.
 The independent History watermark is shown beside level 3's Git watermark.
 These records do not meet the Desk's default level-1-and-2 bar.
 
+Program record filing reads the node's own leading AP-ID's stored Program Core
+kind first, mapped to the Desk's existing vocabulary. Missing or unreadable kinds,
+`unknown` and pages outside programs use the title, tags and path instead.
+Results, verdicts and FINAL accounts file as `result`, not `decision`, even
+without the engine store.
+The optional reader uses Program Core's `record(store, ap)` and the shared
+own-AP reader. One `Store.reader()` handle is reused for the memory command's
+lifetime and closed at exit; row answers are not cached, so deliberate retypes
+remain visible. An open failure keeps the Workflowy fallback without retries.
+
 A named Reply edge means what Dan replied to. An automatic predecessor edge
 means only “the message before his”; it carries no relevance or evidence
 weight. Named Reply and note links bring their related words into retrieval
