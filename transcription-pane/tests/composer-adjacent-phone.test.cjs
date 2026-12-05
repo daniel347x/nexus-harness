@@ -153,4 +153,15 @@ test('phone delivery adopts an accepted reconnected Manager identity without a s
   assert.equal(drift.c.state().pills[drift.id].phase, 'failed');
   assert.equal(drift.sends.length, 0);
   await drift.c.destroy();
+
+  // An already-live captured pill keeps its captured generation across a local bindManager generation bump.
+  const local = phone();
+  local.type('Captured at live gen 1.');
+  local.ctx.phone.state.target = {...local.target, generation: 2};
+  local.c.send(local.id, {to: {...local.target, generation: 1}});
+  await local.c.settled();
+  assert.equal(local.sends.length, 1);
+  assert.equal(local.sends[0].generation, 1, 'live captured pill must not adopt a later local bindManager generation');
+  assert.equal(local.c.state().pills[local.id], undefined);
+  await local.c.destroy();
 });

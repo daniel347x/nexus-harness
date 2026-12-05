@@ -145,7 +145,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!registered(t)) throw new Error('Choose a listed Manager; words stay.');
       const current=state.target?.executionId===t.executionId && state.target?.uuid===t.uuid ? state.target
         : state.managers.find(row=>row.executionId===t.executionId && row.uuid===t.uuid);
-      if (current && Number(current.generation) >= Number(t.generation) &&
+      if (reconnectable(t) && current && !reconnectable(current) && Number(current.generation) >= Number(t.generation) &&
           (current.generation !== t.generation || current.targetRef !== t.targetRef ||
            current.lifecycle !== t.lifecycle || current.sessionRef !== t.sessionRef)) {
         t={...t,targetRef:current.targetRef,generation:current.generation,lifecycle:current.lifecycle,

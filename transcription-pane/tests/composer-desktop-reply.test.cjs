@@ -234,6 +234,26 @@ test('desktop Reply adopts an accepted reconnected state.claudeTarget for the sa
   assert.equal(f.accepted[0].targetRef, 'reconnected-target');
   assert.equal(f.core.state().pills[f.id], undefined);
 
+  // An already-live captured desktop Reply pill keeps its captured generation across a later local state.claudeTarget bump.
+  const live = fixture('claude');
+  live.ctx.isClaudeManager = t => t?.lifecycle === 'live';
+  live.ctx.reconnectableManager = t => t?.lifecycle === 'sleeping';
+  live.ctx.claudeRequest = async (url, body) => {
+    live.observations.push({ url, body });
+    live.accepted.push(body);
+    return { schemaVersion: 1, backend: 'claude', executionId: live.target.executionId, generation: body.generation,
+      receipt: { execution_id: live.target.executionId, generation: body.generation, message_uuid: body.messageUuid,
+        original: body.original, submitted: body.submitted, durable: true, acknowledged: true, uncertain: false } };
+  };
+  const liveGen1 = { ...live.target, generation: 1, lifecycle: 'live', capabilities: { nativeInput: true, controls: true, reconnect: true } };
+  live.core.register('reply:desktop', { capture: () => liveGen1, send: context => live.ctx.deliverCoreReply(context) });
+  live.ctx.state.claudeTarget = { ...liveGen1, generation: 2 };
+  live.core.send(live.id);
+  await live.core.settled();
+  assert.equal(live.accepted.length, 1);
+  assert.equal(live.accepted[0].generation, 1, 'live captured desktop Reply pill must not adopt a later local generation bump');
+  assert.equal(live.core.state().pills[live.id], undefined);
+
   // Unaccepted server-only generation drift (state.claudeTarget stays gen 1) must still fail loudly.
   const drift = fixture('claude');
   drift.ctx.state.claudeTarget = { ...drift.target };
