@@ -229,7 +229,8 @@ async def archive_delete(wf, handle, *, export=None):
         raise ArchiveRefused(f"node.delete refused the frozen material{f' ({rule})' if rule else ''}: "
                              f"{(error.get('message') or '')[:300]}")
     if reply.get("error") or reply.get("success") is not True:
-        raise RuntimeError(f"node.delete: {str(text)[:400]}")
+        from workflowy_invocation import WorkflowyToolError, tool_error
+        raise WorkflowyToolError(f"node.delete: {str(text)[:400]}", error=tool_error(reply))
     return reply
 
 
@@ -908,7 +909,7 @@ def release_reply(args, *, daemon_reply=None, error=None):
     reply = Reply("release_revoke" if args.revoke else "release", core[1] if core else args.program,
                   args.via or "manager", True, getattr(args, "_json_out", None))
     if error is not None:
-        cls = "unavailable" if isinstance(error, FreezeUnavailable) else write_class(str(error), lost=True)
+        cls = "unavailable" if isinstance(error, FreezeUnavailable) else write_class(error, lost=True)
         return reply.refuse(Refusal(cls, f"Release was not confirmed: {error}"))
     if daemon_reply.get("success") is True:
         return reply.done("release_revoked" if args.revoke else "released",
@@ -916,7 +917,7 @@ def release_reply(args, *, daemon_reply=None, error=None):
                           "Release recorded. Already-frozen pages may leave after the two-day grace when an archive runs.")
     detail = daemon_reply.get("detail") or daemon_reply
     message = json.dumps(daemon_reply.get("error") or detail, ensure_ascii=False)
-    return reply.refuse(Refusal(write_class(message), f"Release was refused: {message}"))
+    return reply.refuse(Refusal(write_class(daemon_reply), f"Release was refused: {message}"))
 
 
 def parser():

@@ -12,6 +12,7 @@ import time
 
 from oc_common import WorkflowyHTTP, prose_flag
 from program_cards import ProgramCards, render_note, replace_parts
+from workflowy_invocation import tool_error_code
 
 
 def default_writer():
@@ -32,7 +33,7 @@ async def write_birth(wf, root, *, purpose, owed=None, by='launcher', kind=None)
     try:
         return await ProgramCards().write(wf, root, by=by, purpose=purpose, owed=owed, kind=kind)
     except Exception as error:
-        if 'upstream_outcome_unknown' in str(error) or 'invocation_key_conflict' in str(error):
+        if tool_error_code(error) in ('upstream_outcome_unknown', 'invocation_key_conflict'):
             print(f'⚠️ program {root} card outcome: {error}\n   Read back the card before retrying its write.', flush=True)
             return None
         repair = ['oc.sh', 'card', root, '--purpose', purpose, '--by', by]

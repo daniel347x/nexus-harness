@@ -107,6 +107,35 @@ def test_the_production_child_listing_names_each_node_as_the_port_does(monkeypat
     assert records.children(P) == [{**rows[0], "id": rows[0]["uuid"]}]
 
 
+def test_workflowy_records_root_uses_structured_error_reader_not_prefix_probe():
+    import asyncio
+    from engine.meta.feeds import WorkflowyRecords
+
+    class FakeWF:
+        def __init__(self, text, resolved=None):
+            self.text = text
+            self.resolved = resolved or {"uuid": "u-1"}
+
+        async def read_note_text(self, handle):
+            return self.text
+
+        async def call(self, family, verb, params):
+            return json.dumps(self.resolved)
+
+    for reply in (
+        json.dumps({"success": False, "operation": "node.read", "error": {"code": "not_found", "message": "missing"}}),
+        json.dumps({"success": False, "operation": "node.read", "error": {"code": "operation_failed", "message": "boom"}}),
+    ):
+        records = WorkflowyRecords()
+        records._run = lambda work, wf=FakeWF(reply): asyncio.run(work(wf))
+        assert records.root(P) is None
+
+    real_note = '{"error": "real node title"}\nbody line'
+    records = WorkflowyRecords()
+    records._run = lambda work, wf=FakeWF(real_note, {"uuid": "uuid-real"}): asyncio.run(work(wf))
+    assert records.root(P) == {"name": '{"error": "real node title"}', "note": "body line", "id": "uuid-real"}
+
+
 def world():
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
              "records": MemoryRecords()}

@@ -33,7 +33,7 @@ from typing import Callable
 
 from oc_landing import read_landing
 from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, check_observation_budget,
-                                  current_observation_budget, observer_recovery_budget)
+                                  current_observation_budget, observer_recovery_budget, tool_error, tool_error_code)
 
 POLL_S = 90.0           # one socket read per this many seconds (Workflowy is gentle-only: heavy calls locked Dan out)
 LAP_S = 5.0             # the handed-over check between reads (a file read, oc_doorbell)
@@ -70,20 +70,8 @@ def result_tail(note: str, line: int, tail: int = TAIL) -> str:
     return "\n".join((note or "").splitlines()[line:]).strip()[-tail:]
 
 
-def _error_message(text: str) -> str | None:
-    import json
-    try:
-        j = json.loads(text)
-    except (TypeError, ValueError):
-        return None
-    if isinstance(j, dict) and j.get("error"):
-        e = j["error"]
-        return str(e.get("message") if isinstance(e, dict) else e)
-    return None
-
-
-def _gone(msg: str) -> bool:
-    return "did not resolve" in msg or "no node carries" in msg
+def _gone(reply) -> bool:
+    return tool_error_code(reply) == "not_found"
 
 
 def read_socket(handle: str) -> str:
@@ -97,11 +85,12 @@ def read_socket(handle: str) -> str:
             check_observation_budget()
             return await wf.read_note_text(handle)
     text = asyncio.run(_read())
-    msg = _error_message(text)
-    if msg is not None:
-        if _gone(msg):
-            raise SocketGone(msg.splitlines()[0][:200])
-        raise RuntimeError(msg.splitlines()[0][:200])
+    err = tool_error(text)
+    if err:
+        msg = str(err.get("message") or err).splitlines()[0][:200]
+        if _gone(text):
+            raise SocketGone(msg)
+        raise RuntimeError(msg)
     return text
 
 
@@ -224,11 +213,12 @@ def socket_created(handle: str) -> float | None:
             check_observation_budget()
             return await wf.call("anchor", "point.read", {"node_handle": handle, "size_only": True})
     text = asyncio.run(_read())
-    msg = _error_message(text)
-    if msg is not None:
-        if _gone(msg):
-            raise SocketGone(msg.splitlines()[0][:200])
-        raise RuntimeError(msg.splitlines()[0][:200])
+    err = tool_error(text)
+    if err:
+        msg = str(err.get("message") or err).splitlines()[0][:200]
+        if _gone(text):
+            raise SocketGone(msg)
+        raise RuntimeError(msg)
     m = re.search(r"(?m)^created (\d+(?:\.\d+)?)\b", text or "")
     return float(m.group(1)) if m else None
 

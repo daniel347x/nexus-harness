@@ -1477,6 +1477,7 @@ def list_images(path: str):
     return "folder", sorted(found, key=lambda p: natural_key(os.path.basename(p)))
 NO_GLIMPSE_TAB = ("Open a Workflowy tab with the NEXUS extension on the PC; groups/Docks/symbols need its settings. "
                   "Raw node/subtree works without it.")
+UNKNOWN_GLIMPSE_TARGET = "The requested Workflowy tab target or alias did not match a connected tab."
 
 
 # @beacon[
@@ -5059,10 +5060,14 @@ class Handler(BaseHTTPRequestHandler):
                     params = {key: item for key, item in params.items() if key != "include_rows"}
                     reply = client.call(family, verb, params)
             except GlimpseError as error:
+                from workflowy_invocation import tool_error_code
                 message = str(error)
-                if any(term in message.lower() for term in ("no live workflowy tab", "no workflowy tab", "connected tab", "no tab", "browser storage", "no connected workflowy")):
+                code = tool_error_code(error)
+                if code in ("no_live_workflowy_tab", "no_browser_connected"):
                     message = NO_GLIMPSE_TAB + " " + message
-                raise GlimpseError(message) from None
+                elif code == "unknown_target_tab":
+                    message = UNKNOWN_GLIMPSE_TARGET + " " + message
+                raise GlimpseError(message, getattr(error, "error", None)) from None
             rows = spec = left_out = None
             notices = []
             if params.get("include_rows") is True and isinstance(reply, dict):

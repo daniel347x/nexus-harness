@@ -435,9 +435,9 @@ def test_a_refused_edit_keeps_its_class_and_writes_nothing(env, capsys):
     """The seal's write classes: an account refusal (the queue pauses everything, nothing re-sent) and a transient
     refusal are exit 4; an archived root at the edit is exit 3; the note is unchanged."""
     held = note(env)
-    for hook, code, cls in ((("error", "WFB(3) Account writes are blocked until 19:40"), 4, "account"),
+    for hook, code, cls in ((("error", {"code": "account_write_blocked", "message": "WFB(3) Account writes are blocked until 19:40"}), 4, "account"),
                             (("error", "WriteGovernorDeferredError: slot is over an hour out"), 4, "transient"),
-                            (("error", "archived_node_read_only: No action was taken"), 3, "archived")):
+                            (("error", {"code": "archived_node_read_only", "message": "No action was taken"}), 3, "archived")):
         env.wf.fail["edit"] = [hook]
         assert env.run("--by", "Dan", "--json") == code
         r = reply(capsys)

@@ -257,7 +257,7 @@ def test_local_projection_failure_retries_only_projection(env, monkeypatch):
 
 
 def test_birth_unknown_prints_read_back_not_blind_write_repair(env, capsys):
-    from workflowy_invocation import OutcomeUnknown
+    from workflowy_invocation import OutcomeUnknown, WorkflowyToolError
     wf, _ = env
     async def lost(*args, **kwargs):
         raise OutcomeUnknown('nxi1-test', 'receipt missing')
@@ -265,6 +265,23 @@ def test_birth_unknown_prints_read_back_not_blind_write_repair(env, capsys):
     assert asyncio.run(cli.write_birth(wf, ROOT, purpose='Purpose')) is None
     out = capsys.readouterr().out
     assert 'upstream_outcome_unknown' in out and 'Read back' in out and 'Repair:' not in out
+
+    # Typed invocation_key_conflict (via wrapped error) also instructs read-back without blind repair.
+    async def conflict(*args, **kwargs):
+        raise WorkflowyToolError('anchor.point.capture failed', error={'code': 'invocation_key_conflict', 'message': 'conflict'})
+    wf.call = conflict
+    assert asyncio.run(cli.write_birth(wf, ROOT, purpose='Purpose')) is None
+    out = capsys.readouterr().out
+    assert 'Read back' in out and 'Repair:' not in out
+
+    # Prose-only error quoting the code name is NOT misclassified as unknown/conflict.
+    async def prose_only(*args, **kwargs):
+        raise WorkflowyToolError('upstream_outcome_unknown in prose',
+                                 error={'code': 'operation_failed', 'message': 'upstream_outcome_unknown'})
+    wf.call = prose_only
+    assert asyncio.run(cli.write_birth(wf, ROOT, purpose='Purpose')) is None
+    out = capsys.readouterr().out
+    assert 'Repair:' in out and 'Read back' not in out
 
 
 def _pin_answers(wf, reply):

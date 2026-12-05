@@ -30,12 +30,12 @@ import re
 import time
 
 import oc_seal_ledger
+from workflowy_invocation import tool_error, tool_error_code
 
 FINISHED, HALTED, STOPPED_MIDWAY, RUNNING = 'Finished', 'Halted', 'Stopped midway', 'Running'
 NO_RESULT, UNKNOWN, UNREADABLE = 'No result recorded', 'Status unknown', 'Root unreadable'
 PAUSED = 'Paused'               # Dan's ⏸, Program Core's answer (U03 [ap:2UPBBM] §5.5): never Finished, never accepts
 POINTER_NO_LINE = 'sealed in Workflowy · index line missing'
-NOT_FOUND = 'did not resolve'   # the daemon's words for a handle in neither Workflowy nor any archive
 
 
 def unescape(note: str | None) -> str:
@@ -138,16 +138,16 @@ def record_finished(parsed: dict | None, card: dict | None, pause: dict | None =
     return _status(card, None, _quick_state(parsed), pause) == 'done'
 
 
-def classify_error(text: str) -> str:
-    """unreadable (in no store) or transient (anything else)."""
-    return 'unreadable' if NOT_FOUND in str(text) else 'transient'
+def classify_error(error) -> str:
+    """unreadable (typed not_found: in no store) or transient (anything else)."""
+    return 'unreadable' if tool_error_code(error) == 'not_found' else 'transient'
 
 
 # @beacon[
 #   id=opc-history@oc_seal_status.read_root,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One cache-only node.scry depth 0 of a handle, archived nodes answered automatically: name, note, parent id and archived flag; a handle in no store is 'unreadable', any other failure 'transient'. No live call, no include_archives.,
+#   comment=One cache-only node.scry depth 0 of a handle, archived nodes answered automatically: name, note, parent id and archived flag; typed not_found is 'unreadable', any other failure 'transient' via workflowy_invocation.tool_error_code. No live call, no include_archives.,
 # ]
 async def read_root(wf, handle: str) -> dict:
     """{'name', 'note', 'parent_id', 'archived', 'error': None | 'unreadable' | 'transient', 'detail'}."""
@@ -155,15 +155,16 @@ async def read_root(wf, handle: str) -> dict:
         txt = await wf.call('node', 'scry', {'root_handle': handle, 'depth': 0, 'size_limit': 1,
                                              'allow_anchor_dock': True})
     except Exception as error:  # noqa: BLE001
-        return {'error': classify_error(str(error)), 'detail': str(error)[:300], 'archived': None}
+        return {'error': classify_error(error), 'detail': str(error)[:300], 'archived': None}
     try:
         j = json.loads(txt)
     except (TypeError, ValueError):
         j = None
     root = j.get('root') if isinstance(j, dict) else None
-    if not isinstance(j, dict) or j.get('error') or j.get('success') is False or not isinstance(root, dict):
-        detail = json.dumps((j or {}).get('error')) if isinstance(j, dict) else str(txt)
-        return {'error': classify_error(detail), 'detail': detail[:300], 'archived': None}
+    err = tool_error(j) if isinstance(j, dict) else {}
+    if not isinstance(j, dict) or err or j.get('success') is False or not isinstance(root, dict):
+        detail = json.dumps(err or j.get('error')) if isinstance(j, dict) else str(txt)
+        return {'error': classify_error(j if isinstance(j, dict) else txt), 'detail': detail[:300], 'archived': None}
     return {'name': root.get('name') or '', 'note': root.get('note') or '', 'parent_id': root.get('parent_id'),
             'id': root.get('id'), 'archived': bool(j.get('archived') or j.get('archive_warning')),
             'error': None, 'detail': None}

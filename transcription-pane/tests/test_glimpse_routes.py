@@ -55,7 +55,8 @@ class FakeClient:
                 raise reply
             return reply
         if self.failure and self.failure(family, verb, params):
-            raise GlimpseError("No live Workflowy tab connected; cannot read browser storage")
+            raise GlimpseError("No live Workflowy tab connected; cannot read browser storage",
+                               {"code": "no_live_workflowy_tab", "message": "No live Workflowy tab connected; cannot read browser storage"})
         if (family, verb) == ("slice_group", "list"):
             return json.dumps(self.groups)
         if (family, verb) == ("anchor", "dock.list"):
@@ -178,6 +179,27 @@ class RouteTests(unittest.TestCase):
         code, _, result = self.render({"group": "G"})
         self.assertEqual(code, 502)
         self.assertIn(server.NO_GLIMPSE_TAB, result["error"])
+
+    def test_glimpse_tab_absence_vs_target_mismatch_uses_typed_codes(self):
+        for code in ("no_live_workflowy_tab", "no_browser_connected"):
+            with self.subTest(absence_code=code):
+                self.client.script = [GlimpseError("absent", {"code": code, "message": "absent"})]
+                status, _, body = self.render({"group": "G"})
+                self.assertEqual(status, 502)
+                self.assertIn(server.NO_GLIMPSE_TAB, body["error"])
+                self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
+        # unknown_target_tab is target mismatch, never conflated with tab absence (NO_GLIMPSE_TAB).
+        self.client.script = [GlimpseError("target alias missing", {"code": "unknown_target_tab", "message": "target alias missing"})]
+        status, _, body = self.render({"group": "G"})
+        self.assertEqual(status, 502)
+        self.assertIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
+        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"])
+        # Prose mentioning "no live workflowy tab" with generic operation_failed gets neither prefix.
+        self.client.script = [GlimpseError("No live Workflowy tab connected", {"code": "operation_failed", "message": "No live Workflowy tab connected"})]
+        status, _, body = self.render({"group": "G"})
+        self.assertEqual(status, 502)
+        self.assertNotIn(server.NO_GLIMPSE_TAB, body["error"])
+        self.assertNotIn(server.UNKNOWN_GLIMPSE_TARGET, body["error"])
 
     def test_catalog_order_names_partial_failure_and_exact_envelopes(self):
         code, _, result = self.request(CATALOG, method="GET")

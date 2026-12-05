@@ -277,21 +277,28 @@ class FakeWorkflowy:
 def test_the_socket_reads_are_one_call_each_and_tell_missing_from_failing(monkeypatch):
     import oc_common
     monkeypatch.setattr(oc_common, "Workflowy", FakeWorkflowy)
-    missing = json.dumps({"success": False, "error": {"message": "RuntimeError: handle '[ap:GONE]' did not resolve "
-                                                                 "to a Workflowy node"}})
+    missing = json.dumps({"success": False, "error": {"code": "not_found", "message": "handle missing"}})
+    prose_miss = json.dumps({"success": False, "error": {"code": "operation_failed",
+                             "message": "RuntimeError: handle '[ap:PROSE]' did not resolve; no node carries it"}})
     FakeWorkflowy.answers = {("read", SOCK): "[ap:SOCK] ⚡ QUICK · x\n" + RESULT, ("read", "[ap:GONE]"): missing,
                              ("read", "[ap:BAD]"): json.dumps({"error": {"message": "coherence barrier"}}),
+                             ("read", "[ap:PROSE]"): prose_miss,
                              ("point.read", SOCK): "[ap:SOCK] ⚡ QUICK · x ▸0\ncreated 1792303002 · modified 1792303004 · "
                                                    "401073f5\npath: …\n\n[note: lines 1-3]",
-                             ("point.read", "[ap:GONE]"): missing}
+                             ("point.read", "[ap:GONE]"): missing,
+                             ("point.read", "[ap:PROSE]"): prose_miss}
     assert W.landed(READ_SOCKET(SOCK))[0] == "Result"
     with pytest.raises(W.SocketGone):
         READ_SOCKET("[ap:GONE]")
     with pytest.raises(RuntimeError, match="coherence barrier"):
         READ_SOCKET("[ap:BAD]")
+    with pytest.raises(RuntimeError, match="did not resolve"):
+        READ_SOCKET("[ap:PROSE]")
     assert SOCKET_CREATED(SOCK) == 1792303002.0
     with pytest.raises(W.SocketGone):
         SOCKET_CREATED("[ap:GONE]")
+    with pytest.raises(RuntimeError, match="did not resolve"):
+        SOCKET_CREATED("[ap:PROSE]")
 
 
 # ------------------------------------------------------------------------------------ the CLI, end to end

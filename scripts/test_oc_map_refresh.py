@@ -57,6 +57,7 @@ _FORBIDDEN_VIEW = {
     "error": {
         "code": "forbidden_parameter",
         "message": "forbidden parameter 'view'; allowed parameters: ['job_id']",
+        "extra": {"parameters": ["view"]},
     },
 }
 _ADOPT_REPLY = {
@@ -470,16 +471,25 @@ def test_older_daemon_falls_back_once_to_polls_without_a_view(client, monkeypatc
     [
         # a different error code is not a closed schema refusing `view`
         {"success": False, "error": {"code": "coherence_barrier_active", "message": "a barrier is active"}},
-        # forbidden_parameter for a parameter that is not `view`
+        # forbidden_parameter for a parameter that is not `view` (even if message names `view`)
         {
             "success": False,
             "error": {
                 "code": "forbidden_parameter",
-                "message": "forbidden parameter 'files'; allowed parameters: ['job_id', 'kind', 'status', 'limit']",
+                "message": "forbidden parameter 'files'; allowed parameters: ['job_id', 'view']",
+                "extra": {"parameters": ["files"]},
+            },
+        },
+        # forbidden_parameter with prose mentioning `view` but no typed extra.parameters
+        {
+            "success": False,
+            "error": {
+                "code": "forbidden_parameter",
+                "message": "forbidden parameter 'view'; allowed parameters: ['job_id']",
             },
         },
     ],
-    ids=["other_error_code", "forbidden_parameter_other_name"],
+    ids=["other_error_code", "forbidden_parameter_other_name", "forbidden_parameter_prose_only"],
 )
 def test_non_view_errors_never_trigger_the_fallback(client, monkeypatch, capsys, reply):
     code, out, err, calls = _run(client, monkeypatch, capsys, polls=[reply, _running(1, 2), _completed(2)])

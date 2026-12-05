@@ -53,6 +53,7 @@ import oc_freeze
 import oc_freeze_sweep
 from oc_archive_inventory import InventoryIncomplete
 from oc_common import quick_policy
+from workflowy_invocation import tool_error_code
 from oc_archive_sealed import archive_batch
 import oc_receipt
 from oc_seal import SealClient as Workflowy
@@ -287,7 +288,7 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
             ack = await cut.jcall(wf, "node", "export", {"node_handle": dock, "output_file": p["file"],
                                                           "archive_name": p["name"]})
         except RuntimeError as error:
-            if "not found" in str(error).lower() or "NodeNotFound" in str(error):
+            if tool_error_code(error) == "not_found":
                 cut.ledger_append({"event": "gone", "dock": dock, "why": str(error)[:200]})
                 row.update(outcome="gone", why="the Dock no longer exists; nothing to archive")
             else:

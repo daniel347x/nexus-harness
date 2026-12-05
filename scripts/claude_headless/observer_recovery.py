@@ -28,6 +28,8 @@ import re
 import time
 import uuid
 
+from workflowy_invocation import tool_error_code
+
 from .manager_notice import bounded_notice, notice_value
 
 
@@ -136,10 +138,7 @@ async def read_page(workflowy, handle):
     try:
         reply = _reply(text)
     except PublicationError as error:
-        detail = error.error if isinstance(error.error, dict) else {}
-        if detail.get('code') in ('not_found', 'node_not_found', 'handle_not_found', 'ap_id_not_found') or (
-                detail.get('code') == 'operation_failed' and
-                'did not resolve to a Workflowy node' in str(detail.get('message', ''))):
+        if tool_error_code(error) in ('not_found', 'node_not_found', 'handle_not_found', 'ap_id_not_found'):
             return None
         raise
     # Structured injected clients may return an equivalent live semantic read.

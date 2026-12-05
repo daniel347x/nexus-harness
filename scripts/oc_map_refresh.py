@@ -51,7 +51,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, note_json  # noqa: E402
 from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, OutcomeUnknown,
-                                  check_observation_budget, mint_invocation_id, observer_recovery_budget)  # noqa: E402
+                                  check_observation_budget, forbidden_parameters, mint_invocation_id,
+                                  observer_recovery_budget)  # noqa: E402
 
 TERMINAL_OK = {"completed", "completed_with_warnings"}
 TERMINAL_BAD = {"failed", "cancelled"}
@@ -359,9 +360,7 @@ async def main(a: argparse.Namespace) -> int:
                 params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
                 observing_status = True
                 rec = _j(await wf.call("system", "job.status", params))
-                error = rec.get("error")
-                if (summary_view and rec.get("success") is False and isinstance(error, dict)
-                        and error.get("code") == "forbidden_parameter" and "view" in str(error.get("message", ""))):
+                if summary_view and "view" in forbidden_parameters(rec):
                     print("Older daemon rejects view; polling its default job status for the rest of this run.")
                     summary_view = False
                     budget.check()

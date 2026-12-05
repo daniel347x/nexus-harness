@@ -755,12 +755,12 @@ class WorkflowyRecords:
         return asyncio.run(go())
 
     def root(self, handle: str) -> dict | None:
-        from workflowy_invocation import WorkflowyUnreachable
+        from workflowy_invocation import WorkflowyUnreachable, tool_error
 
         async def work(wf):
             import json
             text = await wf.read_note_text(handle)
-            if text.startswith("{") and '"error"' in text[:200]:
+            if tool_error(text):
                 return None
             first, _, note = text.partition("\n")
             uuid = None

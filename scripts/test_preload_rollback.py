@@ -108,3 +108,36 @@ def test_decision_stops_skips_and_overwrites():
     overwritten = rb.apply_decision(restores, drifted, overwrite=True, skip=False)
     assert overwritten["stop"] is False
     assert len(overwritten["write"]) == 2
+
+
+def test_asyncio_apply_checks_structured_error_not_substring(tmp_path: Path, monkeypatch):
+    import oc_common
+
+    ops_file = tmp_path / "halt2" / "rollback_ops.jsonl"
+    ops_file.parent.mkdir(parents=True)
+    monkeypatch.setattr(rb, "DEV", tmp_path)
+    monkeypatch.setattr(rb, "emit_ops", lambda restores, path: path.write_text(
+        json.dumps({"verb": "edit", "params": {"node_handle": "h1", "note": "x"}}) + "\n", encoding="utf-8"))
+
+    def make_client(reply_text: str):
+        class FakeHTTP:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def call(self, family, verb, params):
+                return reply_text
+        return FakeHTTP
+
+    # Success reply whose diff text contains error-like strings must succeed.
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", make_client(json.dumps({
+        "success": True, "diff": 'contains "error" and "success": false in note text'})))
+    assert rb.asyncio_apply([{"action": "restore-note"}]) == 0
+
+    # Structured NEXUS errors (generic or specific codes) must fail rollback.
+    for code in ("operation_failed", "account_write_blocked"):
+        monkeypatch.setattr(oc_common, "WorkflowyHTTP", make_client(json.dumps({
+            "success": False, "operation": "node.edit", "error": {"code": code, "message": "failed"}})))
+        assert rb.asyncio_apply([{"action": "restore-note"}]) == 1

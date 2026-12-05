@@ -435,7 +435,7 @@ async def commit_staged(wf, staged, refresh):
             row["why"] = error_line(error)
             if row["outcome"] == "staged":
                 row["outcome"] = "held" if isinstance(error, Hold) else "failed"
-            elif seal.write_class(str(error)) == "account":
+            elif seal.write_class(error) == "account":
                 refused = row["why"]
         finally:
             item.discard()

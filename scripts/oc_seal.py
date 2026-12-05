@@ -118,6 +118,7 @@ from oc_common import (
     CONFIG_SOURCE,
 )
 from oc_registry import RegistryError, move_closed_rows, read_registry
+from workflowy_invocation import WorkflowyErrorText, tool_error, tool_error_code
 from workflowy_read import split_node_read
 
 SEAL_NAME = "Program Seal"
@@ -296,19 +297,31 @@ class Reply:
 
 
 ARCHIVED = "archived_node_read_only"
-ACCOUNT_MARKS = ("WFB", "Account writes are blocked", "account writes are blocked", "rate limit", "Rate limit",
-                 "rate_limit", "429", "403")
+ACCOUNT_CODES = ("account_write_blocked", "rate_limited", "write_forbidden")
 LOCK_SECONDS = 60.0
 
 
-def write_class(text: str, lost: bool = False) -> str:
+def write_class(error, lost: bool = False) -> str:
     """A failed write's class: archived · account · uncertain (the reply was lost) · transient."""
-    text = str(text)
-    if ARCHIVED in text:
+    code = tool_error_code(error)
+    if code == ARCHIVED:
         return "archived"
-    if any(mark in text for mark in ACCOUNT_MARKS):
+    if code in ACCOUNT_CODES:
         return "account"
     return "uncertain" if lost else "transient"
+
+
+def _unusable_dock_error(error) -> bool:
+    """Missing or unusable seals Dock target: not_found, archived_node_read_only, or unresolvable/malformed region."""
+    code = tool_error_code(error)
+    if code in ("not_found", ARCHIVED):
+        return True
+    if code == "mutation_region_error":
+        err = tool_error(error)
+        extra = err.get("extra") if isinstance(err, dict) else None
+        reason = extra.get("reason") if isinstance(extra, dict) else None
+        return reason in ("unresolvable_region", "malformed_region")
+    return False
 
 
 # @beacon[
@@ -386,7 +399,7 @@ async def read_node(wf, handle: str) -> dict:
     j = note_json(txt)
     if j is not None and (j.get("error") or j.get("success") is False):
         detail = json.dumps(j.get("error"))[:300]
-        return {"error": oc_seal_status.classify_error(detail), "detail": detail, "archived": None,
+        return {"error": oc_seal_status.classify_error(j), "detail": detail, "archived": None,
                 "name": "", "note": ""}
     archived, name, note = split_node_read(txt)
     return {"error": None, "detail": None, "archived": archived, "name": name, "note": note}
@@ -404,7 +417,7 @@ async def root_children(wf, core: str, *, include_completed=False) -> list[dict]
     try:
         reply, terrain, _ = await scry_source(wf, f"[ap:{core}]", depth=1)
     except RuntimeError as error:
-        if "archived_node_read_only" not in str(error):
+        if tool_error_code(error) != ARCHIVED:
             raise
         # This daemon intentionally refuses output_file for an archive. Preserve the old archived-seal path;
         # SealClient has no SDK SSE event cap. Never retry a live failure or a write here.
@@ -464,7 +477,7 @@ async def registry_history(wf, root_note: str) -> list[dict]:
         return (await read_registry(wf, root_note))[1]
     except RegistryError as error:
         text = " ".join(str(error).split())
-        cls = oc_seal_status.classify_error(text)
+        cls = oc_seal_status.classify_error(error)
         raise Refusal(cls, f"The program's registry history could not be read ({text[:180]}). Nothing written.") from None
 
 
@@ -502,12 +515,14 @@ async def capture(wf, parent: str, name: str, note: str) -> tuple[str, str]:
         reply = await wf.call("anchor", "point.capture",
                               {"parent_handle": parent, "name": name, "content": note, "ap_id": "auto"})
     except Exception as error:  # noqa: BLE001
-        raise Refusal(write_class(str(error), lost=True),
+        raise Refusal(write_class(error, lost=True),
                       f"Workflowy's reply to the seal capture was lost ({str(error)[:160]}); the next press looks "
                       "first.")
     j = note_json(reply)
-    if not j or j.get("success") is False or j.get("error"):
-        return "", (json.dumps((j or {}).get("error")) if j else str(reply))[:300]
+    err = tool_error(j) if j is not None else {}
+    if not j or err or j.get("success") is False:
+        text = (json.dumps(err or j.get("error")) if j else str(reply))[:300]
+        return "", WorkflowyErrorText(text, error=err or None)
     ap_id = str(find_yaml_key(j, "ap_id") or "")
     return (ap_id, "") if ap_id else ("", f"capture acknowledged without an AP-ID: {str(reply)[:200]}")
 
@@ -518,12 +533,13 @@ async def edit_note(wf, handle: str, search: str, replace: str) -> str:
         reply = await wf.call("node", "edit", {"node_handle": handle, "note_search": search,
                                                "note_replace": replace, "diff": "none"})
     except Exception as error:  # noqa: BLE001
-        raise Refusal(write_class(str(error), lost=True),
+        raise Refusal(write_class(error, lost=True),
                       f"Workflowy's reply to the edit of {handle} was lost ({str(error)[:160]}); the next press "
                       "looks first.")
     j = note_json(reply)
-    if j and (j.get("success") is False or j.get("error")):
-        return json.dumps(j.get("error"))[:300]
+    err = tool_error(j) if j is not None else {}
+    if j and (err or j.get("success") is False):
+        return WorkflowyErrorText(json.dumps(err or j.get("error"))[:300], error=err or None)
     return ""
 
 
@@ -999,8 +1015,10 @@ async def capture_dock(wf, reply: Reply, core: str, title: str, note: str) -> st
     if handle:
         reply.wrote("capture_dock")
         return handle
+    if _unusable_dock_error(error):
+        raise Refusal("dock", f"The seals Dock isn't writable ({error[:160]}). Ask a Manager.")
     cls = write_class(error)
-    if cls in ("account", "transient") and ARCHIVED not in error and "did not resolve" not in error:
+    if cls in ("account", "transient"):
         raise Refusal(cls, f"The seal capture in the seals Dock was refused ({error[:160]}).")
     raise Refusal("dock", f"The seals Dock isn't writable ({error[:160]}). Ask a Manager.")
 

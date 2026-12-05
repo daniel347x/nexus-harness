@@ -601,12 +601,14 @@ def print_plan(plan, list_all=False):
 
 
 async def jcall(wf, family, verb, params, *, on_reply=None):
+    from workflowy_invocation import WorkflowyToolError, tool_error
     text = await wf.call(family, verb, params)
     data = json.loads(text)
     if isinstance(data, dict) and on_reply is not None:
         on_reply(data)
-    if not isinstance(data, dict) or data.get("error") or data.get("success") is not True:
-        raise RuntimeError(f"{family}.{verb}: {text[:400]}")
+    err = tool_error(data)
+    if not isinstance(data, dict) or err or data.get("success") is not True:
+        raise WorkflowyToolError(f"{family}.{verb}: {text[:400]}", error=err or None)
     return data
 
 

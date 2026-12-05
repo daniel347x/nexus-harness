@@ -144,21 +144,40 @@ class GlimpseClient:
         # Daemon errors can quote transport data. Never surface our bearer value.
         return str(message).replace(self._secret, "[redacted]")
 
+    def _safe_value(self, value):
+        if isinstance(value, str):
+            return self.safe_error(value)
+        if isinstance(value, list):
+            return [self._safe_value(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self._safe_value(item) for key, item in value.items()}
+        return value
+
+    def _structured_error(self, raw):
+        if not isinstance(raw, dict) or not isinstance(raw.get("code"), str) or not raw["code"]:
+            return None
+        structured = {"code": raw["code"], "message": self.safe_error(raw.get("message", ""))}
+        if isinstance(raw.get("extra"), dict):
+            structured["extra"] = self._safe_value(raw["extra"])
+        return structured
+
     def _daemon_error(self, message, reply):
-        """GlimpseError for a failed tool reply, keeping a structured error code/message when present.
+        """GlimpseError for a failed tool reply, keeping a structured error code/message/extra when present.
 
         The error's text is the fault's own message (never a dict's repr, which repeats it inside its legacy result);
         a reply without one keeps the text it came with.
         """
-        error = reply.get("error") if isinstance(reply, dict) else None
-        structured = ({"code": error["code"], "message": self.safe_error(error.get("message", ""))}
-                      if isinstance(error, dict) and isinstance(error.get("code"), str) else None)
-        if not isinstance(error, dict) and isinstance(message, str) and message.lstrip().startswith("{"):
+        from workflowy_invocation import tool_error
+        raw_err = reply.get("error") if isinstance(reply, dict) else None
+        error = tool_error(reply) if isinstance(raw_err, dict) else {}
+        if not error and isinstance(message, str) and message.lstrip().startswith("{"):
             try:
-                twin = json.loads(message)  # an isError reply's JSON text: its message names the fault
+                twin = json.loads(message)  # an isError reply's JSON text: its message and code name the fault
             except ValueError:
                 twin = None
-            error = twin.get("error") if _fault(twin) else None
+            if _fault(twin) and isinstance(twin.get("error"), dict):
+                error = tool_error(twin)
+        structured = self._structured_error(error)
         if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
             message = error["message"]
         elif isinstance(message, dict):
@@ -228,9 +247,11 @@ class GlimpseClient:
         if not isinstance(message, dict) or message.get("id") != request_id:
             return None
         if "error" in message:
+            from workflowy_invocation import tool_error
             error = message["error"]
             text = error.get("message", "JSON-RPC error") if isinstance(error, dict) else "JSON-RPC error"
-            raise GlimpseError(self.safe_error(text))
+            data = tool_error(message) if isinstance(error, dict) and isinstance(error.get("data"), dict) else {}
+            raise GlimpseError(self.safe_error(text), self._structured_error(data))
         if "result" not in message:
             raise GlimpseError("Workflowy JSON-RPC reply lacks result")
         return message["result"]
@@ -312,7 +333,7 @@ class GlimpseClient:
                         except ValueError:
                             status = None
                         if isinstance(status, dict) and (status.get("success") is False or status.get("error")):
-                            raise GlimpseError(self.safe_error(status.get("error") or "Workflowy cache refresh failed"))
+                            raise self._daemon_error(status.get("error") or "Workflowy cache refresh failed", status)
                     return text
                 if "structuredContent" in result:
                     structured = result["structuredContent"]

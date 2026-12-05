@@ -49,7 +49,8 @@ class Peer:
             self.tool_faults += 1
             return '404'
         if fault in {'forbidden', 'recover-forbidden'} and carrier and (fault == 'forbidden' or recover):
-            return I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"})
+            return I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'",
+                                   'extra': {'parameters': ['_nexus']}})
         if fault == 'restarting' and not self.tool_faults:
             self.tool_faults += 1
             return I.error_result({'code': 'restarting', 'message': 'draining', 'outcome': 'not_sent',
@@ -623,3 +624,54 @@ def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
                                               wf.call('node', 'read', {'node_handle': 'b'})), 1)
         assert len({args['params']['_nexus']['invocation_id'] for args in sent}) == 2
     asyncio.run(run())
+
+
+def test_tool_error_reader_handles_envelopes_exceptions_and_rejects_prose():
+    envelope = {'success': False, 'operation': 'node.read',
+                'error': {'code': 'not_found', 'message': 'missing', 'extra': {'handle': 'h1'}}}
+    assert I.tool_error({'structuredContent': envelope}) == envelope['error']
+    assert I.tool_error({'structuredContent': {'result': envelope}}) == envelope['error']
+    assert I.tool_error({'isError': True, 'content': [{'type': 'text', 'text': json.dumps(envelope)}]}) == envelope['error']
+    assert I.tool_error(json.dumps(envelope)) == envelope['error']
+    assert I.tool_error_code(envelope) == 'not_found'
+    # Success reply or real note text starting with '{' is never misread as an error.
+    assert I.tool_error({'success': True, 'diff': '{"error": {"code": "not_found"}}'}) == {}
+    assert I.tool_error('{"error": "real node title"}\nbody line') == {}
+    assert I.tool_error_code(RuntimeError('did not resolve / not found')) is None
+    # Exception attributes and __cause__ chains preserve typed errors without prose parsing.
+    wrapped = I.WorkflowyToolError('node.read failed', error=envelope['error'])
+    outer = ValueError('outer')
+    outer.__cause__ = wrapped
+    assert I.tool_error_code(outer) == 'not_found'
+    rpc = I.RPCFailure({'code': -32000, 'message': 'blocked', 'data': {'code': 'account_write_blocked', 'message': 'WFB'}})
+    assert I.tool_error_code(rpc) == 'account_write_blocked'
+    text_err = I.WorkflowyErrorText('{"code": "rate_limited"', error={'code': 'rate_limited', 'message': 'slow'})
+    assert I.tool_error_code(text_err) == 'rate_limited'
+    assert I.tool_error_code({'success': False, 'error': 'generic text'}) == 'operation_failed'
+    # forbidden_parameters reads only extra.parameters, never message prose.
+    assert I.forbidden_parameters({'success': False, 'error': {'code': 'forbidden_parameter',
+                                   'message': "forbidden parameter '_nexus'"}}) == []
+    assert I.forbidden_parameters({'success': False, 'error': {'code': 'forbidden_parameter',
+                                   'message': 'rejected', 'extra': {'parameters': ['_nexus', 'view']}}}) == ['_nexus', 'view']
+
+
+def test_call_with_recovery_ignores_prose_only_forbidden_parameter():
+    sent = []
+
+    class Client:
+        _invocation_capable = True
+        _session_generation = 0
+
+        async def _wait_connected(self):
+            pass
+
+        async def _send_tool(self, family, args):
+            sent.append(args)
+            return I.error_result({'code': 'forbidden_parameter',
+                                   'message': "forbidden parameter '_nexus' mentioned in prose only",
+                                   'extra': {'parameters': ['other']}})
+
+    client = Client()
+    answer = asyncio.run(I.call_with_recovery(client, 'node', 'read', {'node_handle': 'a'}))
+    assert len(sent) == 1 and client._invocation_capable is True
+    assert I.tool_error_code(answer) == 'forbidden_parameter'

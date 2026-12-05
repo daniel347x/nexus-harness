@@ -111,7 +111,8 @@ def test_legacy_attempt_affinity_cannot_disable_new_capable_instance(affinity):
     first = prepare_call(calls, 'original')
     calls.input(first, CAPABLE if affinity != 'missing' else {'protocol': 1})
     calls.observe({'tool_use_id': 'original', 'is_error': True, 'content': json.dumps({'error': {
-        'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"}})})
+        'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'",
+        'extra': {'parameters': ['_nexus']}}})})
     if affinity == 'old-boolean':
         first.pop('legacy_instance', None)
         first['unkeyed_fallback'] = True  # Old persisted rows are readable, not proof about C.
@@ -308,7 +309,8 @@ def test_typed_outcomes_and_pre_p4_unkeyed_fallback(code, state, intent):
     request = {'tool_name': 'mcp__workflowy__node', 'tool_use_id': 'a'}
     first = calls.prepare(request, '{"verb":"capture","params":{}}')
     calls.input(first, CAPABLE)
-    error = {'code': code, 'message': "forbidden parameter '_nexus'", 'outcome': 'not_sent', 'retry_after': 30}
+    error = {'code': code, 'message': "forbidden parameter '_nexus'", 'outcome': 'not_sent', 'retry_after': 30,
+             **({'extra': {'parameters': ['_nexus']}} if code == 'forbidden_parameter' else {})}
     block = {'tool_use_id': 'a', 'is_error': True, 'content': [{'type': 'text', 'text': json.dumps({'error': error})}]}
     before = json.dumps(block)
     calls.observe(block)
@@ -347,10 +349,24 @@ def test_refusing_a_recovery_never_authorizes_fresh_execution(code):
     recovery = calls.prepare({**request, 'tool_use_id': 'b'}, first['input_raw'])
     assert recovery['intent'] == 'recover'
     calls.observe({'tool_use_id': 'b', 'is_error': True, 'content': json.dumps({'error': {
-        'code': code, 'outcome': 'not_sent', 'message': "forbidden parameter '_nexus'", 'retry_after': 1}})})
+        'code': code, 'outcome': 'not_sent', 'message': "forbidden parameter '_nexus'", 'retry_after': 1,
+        **({'extra': {'parameters': ['_nexus']}} if code == 'forbidden_parameter' else {})}})})
     retry = calls.prepare({**request, 'tool_use_id': 'c'}, first['input_raw'])
     assert retry['intent'] == 'recover' and retry['invocation_id'] == first['invocation_id']
     assert calls.input(retry, {}) is None
+
+
+def test_forbidden_parameter_legacy_requires_typed_extra_parameters():
+    prose_only = {'tool_use_id': 'a', 'is_error': True, 'content': json.dumps({'success': False, 'error': {
+        'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"}})}
+    other_param = {'tool_use_id': 'a', 'is_error': True, 'content': json.dumps({'success': False, 'error': {
+        'code': 'forbidden_parameter', 'message': "allowed parameters do not include '_nexus'",
+        'extra': {'parameters': ['other']}}})}
+    typed = {'tool_use_id': 'a', 'is_error': True, 'content': json.dumps({'success': False, 'error': {
+        'code': 'forbidden_parameter', 'message': 'rejected', 'extra': {'parameters': ['_nexus']}}})}
+    assert workflowy.call_outcome(prose_only)[0] == 'resolved'
+    assert workflowy.call_outcome(other_param)[0] == 'resolved'
+    assert workflowy.call_outcome(typed)[0] == 'legacy'
 
 
 def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged(tmp_path, monkeypatch):

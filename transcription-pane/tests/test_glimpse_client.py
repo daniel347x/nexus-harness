@@ -318,11 +318,20 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.error["code"], "forbidden_parameter")
         self.stub.result = {"content": [{"type": "text", "text": json.dumps(PRE_S1["forbidden_run"])}]}
         self.assertEqual(self.rows_call(None), json.dumps(PRE_S1["forbidden_run"]))
-        # An isError reply's JSON text names its fault by the message, even without include_rows (no structured code then).
+        # An isError reply's JSON text preserves both message and typed code/extra even without include_rows.
         self.stub.result["isError"] = True
         with self.assertRaises(GlimpseError) as caught:
             self.rows_call(None)
         self.assertEqual(str(caught.exception), PRE_S1["forbidden_run"]["error"]["message"])
+        self.assertEqual(caught.exception.error["code"], "forbidden_parameter")
+        # Contract C tab/broker codes and extra survive text-only isError replies with redaction.
+        broker_fault = {"success": False, "error": {"code": "unknown_target_tab",
+                        "message": "missing target secret-stub", "extra": {"available_endpoints": ["tab-1"]}}}
+        self.stub.result = {"isError": True, "content": [{"type": "text", "text": json.dumps(broker_fault)}]}
+        with self.assertRaises(GlimpseError) as caught:
+            self.rows_call(None)
+        self.assertEqual(caught.exception.error, {"code": "unknown_target_tab", "message": "missing target [redacted]",
+                                                  "extra": {"available_endpoints": ["tab-1"]}})
         # String errors carry no structured code, and the bearer value is redacted inside a structured message.
         self.stub.result = {"structuredContent": {"success": False, "error": {"code": "x", "message": "bad secret-stub"}}}
         with self.assertRaises(GlimpseError) as caught:

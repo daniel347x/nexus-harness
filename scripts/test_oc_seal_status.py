@@ -49,7 +49,8 @@ class Cache:
         handle = params['root_handle']
         self.calls.append(handle)
         if handle not in self.nodes:
-            return json.dumps({'success': False, 'error': {'message': f'{handle} did not resolve in Workflowy'}})
+            return json.dumps({'success': False, 'error': {'code': 'not_found',
+                               'message': f'{handle} did not resolve in Workflowy'}})
         name, note, parent, archived = self.nodes[handle]
         body = {'success': True, 'root': {'id': handle, 'name': name, 'note': note, 'parent_id': parent}}
         if archived:
@@ -58,8 +59,18 @@ class Cache:
 
     async def read_note(self, handle):
         if handle not in self.nodes:
-            raise RuntimeError('did not resolve')
+            from workflowy_invocation import WorkflowyToolError
+            raise WorkflowyToolError('did not resolve', error={'code': 'not_found', 'message': 'did not resolve'})
         return self.nodes[handle][0], self.nodes[handle][1]
+
+
+def test_classify_error_uses_typed_not_found_not_prose():
+    from workflowy_invocation import WorkflowyToolError
+    assert st.classify_error({'success': False, 'error': {'code': 'not_found', 'message': 'absent'}}) == 'unreadable'
+    assert st.classify_error(WorkflowyToolError('x', error={'code': 'not_found', 'message': 'x'})) == 'unreadable'
+    assert st.classify_error({'success': False, 'error': {'code': 'operation_failed',
+                                                          'message': 'handle did not resolve'}}) == 'transient'
+    assert st.classify_error('handle did not resolve') == 'transient'
 
 
 def test_scan_words_archived_flag_and_escaped_notes():

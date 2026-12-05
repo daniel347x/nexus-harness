@@ -73,19 +73,149 @@ def result_text(result):
     structured = obj.get("structuredContent")
     if isinstance(structured, (dict, list)):
         return json.dumps(structured)
-    return "\n".join(c["text"] for c in obj.get("content", []) if c.get("type") == "text")
+    content = obj.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(c["text"] for c in content if isinstance(c, dict) and c.get("type") == "text"
+                     and isinstance(c.get("text"), str))
 
 
-def tool_error(result):
+class WorkflowyToolError(RuntimeError):
+    """A Workflowy tool failure raised by a wrapper, preserving the structured NEXUS error."""
+
+    def __init__(self, message, *, error=None):
+        super().__init__(message)
+        self.error = error if isinstance(error, dict) else {}
+        code = self.error.get("code")
+        self.code = code if isinstance(code, str) and code else ("operation_failed" if self.error else None)
+
+
+class WorkflowyErrorText(str):
+    """A string error summary that still carries the decoded NEXUS error dict."""
+
+    def __new__(cls, text, *, error=None):
+        obj = super().__new__(cls, text)
+        obj.error = error if isinstance(error, dict) else {}
+        return obj
+
+
+def _extract_error_dict(payload):
+    """Extract a structured error dict from an already-decoded NEXUS/MCP envelope dict."""
+    if not isinstance(payload, dict) or payload.get("success") is True:
+        return {}
+    error = payload.get("error")
+    if isinstance(error, dict):
+        data = error.get("data")
+        if isinstance(data, dict) and isinstance(data.get("code"), str) and data["code"]:
+            return data
+        return error
+    if payload.get("success") is False:
+        return {"code": "operation_failed", "message": str(error or "")}
+    return {}
+
+
+def _unwrap_error_object(raw):
+    """Normalize an already-isolated error attribute (e.g. exc.error or JSON-RPC error)."""
+    if not isinstance(raw, dict):
+        return {}
+    if isinstance(raw.get("error"), dict):
+        return _extract_error_dict(raw)
+    data = raw.get("data")
+    if isinstance(data, dict) and isinstance(data.get("code"), str) and data["code"]:
+        return data
+    return raw
+
+
+# @beacon[
+#   id=workflowy-invocation@tool_error,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one NEXUS error reader across MCP results, decoded envelopes, JSON error strings and wrapper exceptions: reads structuredContent, error attributes and cause chains first, decodes whole JSON only when needed, never searches rendered prose.,
+# ]
+def tool_error(result, *, _seen=None):
+    """Extract the structured NEXUS error dict from an MCP result, envelope, JSON reply or exception."""
+    if result is None:
+        return {}
+    if isinstance(result, WorkflowyErrorText):
+        if result.error:
+            return _unwrap_error_object(result.error)
+        result = str(result)
+    if isinstance(result, BaseException):
+        seen = set() if _seen is None else _seen
+        if id(result) in seen:
+            return {}
+        seen.add(id(result))
+        err = _unwrap_error_object(as_dict(getattr(result, "error", None)))
+        if err:
+            return err
+        reply = getattr(result, "reply", None)
+        if reply is not None:
+            err = tool_error(reply, _seen=seen)
+            if err:
+                return err
+        code = getattr(result, "code", None)
+        if isinstance(code, str) and code:
+            return {"code": code, "message": str(result)}
+        nested = getattr(result, "exceptions", None)
+        if nested:
+            for item in nested:
+                err = tool_error(item, _seen=seen)
+                if err:
+                    return err
+        if result.__cause__ is not None:
+            return tool_error(result.__cause__, _seen=seen)
+        return {}
+    if isinstance(result, str):
+        text = result.strip()
+        if not text.startswith("{"):
+            return {}
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            return {}
+        return _extract_error_dict(payload)
     obj = as_dict(result)
-    payload = obj.get("structuredContent")
-    if not isinstance(payload, dict):
+    if not obj:
+        return {}
+    structured = obj.get("structuredContent")
+    if isinstance(structured, dict):
+        if set(structured) == {"result"} and isinstance(structured["result"], dict):
+            structured = structured["result"]
+        return _extract_error_dict(structured)
+    if "success" in obj or "error" in obj:
+        return _extract_error_dict(obj)
+    if isinstance(obj.get("content"), (list, str)):
         try:
             payload = json.loads(result_text(obj))
         except (ValueError, TypeError):
             return {}
-    error = payload.get("error") if isinstance(payload, dict) else None
-    return error if isinstance(error, dict) else {}
+        return _extract_error_dict(payload)
+    return {}
+
+
+def tool_error_code(result):
+    """Typed NEXUS error code via tool_error; generic structured errors return 'operation_failed', non-errors None."""
+    error = tool_error(result)
+    if not error:
+        return None
+    code = error.get("code")
+    return code if isinstance(code, str) and code else "operation_failed"
+
+
+def forbidden_parameters(result):
+    """Rejected parameter names from a typed forbidden_parameter error's extra.parameters (never prose)."""
+    error = tool_error(result)
+    if not error and isinstance(result, dict) and result.get("code") == "forbidden_parameter":
+        error = result
+    if error.get("code") != "forbidden_parameter":
+        return []
+    extra = error.get("extra")
+    params = extra.get("parameters") if isinstance(extra, dict) else None
+    if not isinstance(params, list):
+        return []
+    return [name for name in params if isinstance(name, str)]
 
 
 def error_result(error):
@@ -600,7 +730,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
         if error.get("code") in {"upstream_outcome_unknown", "invocation_key_conflict"}:
             client.last_result = result
             return result
-        if keyed and error.get("code") == "forbidden_parameter" and "_nexus" in json.dumps(error):
+        if keyed and "_nexus" in forbidden_parameters(result):
             client._invocation_capable = False
             # A refusal of a recovery says nothing about the original execution.
             if intent == "recover" and not read_safe:

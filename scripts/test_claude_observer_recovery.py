@@ -130,7 +130,7 @@ class WorkflowyFixture:
                 raise ConnectionError('Workflowy unavailable')
             page = self.pages.get(params['node_handle'])
             if page is None:
-                return json.dumps({'success': False, 'error': {'code': 'operation_failed',
+                return json.dumps({'success': False, 'error': {'code': 'not_found',
                     'message': 'workflowy_read_node: handle did not resolve to a Workflowy node'}})
             return '[name: not editable] ' + page['name'] + '\n\n' + page['note']
         if verb == 'point.capture':
@@ -611,6 +611,7 @@ def test_with_no_session_dock_the_index_is_never_captured_into_the_root(store):
 @pytest.mark.parametrize('reply', [
     '⚠️⚠️⚠️ ARCHIVED NODE\n[name: not editable] Archived\n\nold report',
     {'success': False, 'error': {'code': 'operation_failed', 'message': 'temporary auth/transport error'}},
+    {'success': False, 'error': {'code': 'operation_failed', 'message': 'handle did not resolve to a Workflowy node'}},
     {'success': True, 'text': 'not an exact note'},
 ])
 def test_read_failures_and_archives_are_never_mislabelled_as_live_missing_or_confirmation(reply):
@@ -625,9 +626,10 @@ def test_read_failures_and_archives_are_never_mislabelled_as_live_missing_or_con
 @pytest.mark.parametrize('reply', [
     {'success': False, 'error': {'code': 'not_found', 'message': 'missing node'}},
     {'success': False, 'error': {'code': 'node_not_found', 'message': 'no such node'}},
-    {'success': False, 'error': {'code': 'operation_failed', 'message': 'handle did not resolve to a Workflowy node'}},
+    {'success': False, 'error': {'code': 'handle_not_found', 'message': 'unknown handle'}},
+    {'success': False, 'error': {'code': 'ap_id_not_found', 'message': 'unknown ap'}},
 ])
-def test_read_page_treats_not_found_and_legacy_miss_codes_as_absent(reply):
+def test_read_page_treats_typed_miss_codes_as_absent(reply):
     async def scenario():
         async def call(*args):
             return reply

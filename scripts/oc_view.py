@@ -623,13 +623,14 @@ class Workflowy:
 
     async def read_note(self, handle: str) -> tuple[str, str]:
         """(name_line, note_body), with only recognized leading daemon banners removed."""
+        from workflowy_invocation import WorkflowyToolError, tool_error
         from workflowy_read import split_node_read
 
         txt = await self.read_note_text(handle)
         try:
             j = json.loads(txt)
             if isinstance(j, dict) and j.get("error"):
-                raise RuntimeError(json.dumps(j["error"])[:300])
+                raise WorkflowyToolError(json.dumps(j["error"])[:300], error=tool_error(j))
         except json.JSONDecodeError:
             pass
         _, first, rest = split_node_read(txt)

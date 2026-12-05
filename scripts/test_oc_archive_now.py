@@ -539,6 +539,35 @@ class FrozenExportStep(unittest.TestCase):
         self.assertEqual([v for _, v, _ in wf.calls], ["cache.refresh", "export", "cache.refresh"])
         self.assertFalse(self.target.exists())
 
+    def test_export_one_records_gone_only_on_typed_not_found(self):
+        from workflowy_invocation import WorkflowyToolError
+        wf = FrozenWorkflowy(self.target)
+
+        async def typed_not_found(family, verb, params=None, original=wf.call):
+            if verb == "export":
+                wf.calls.append((family, verb, params))
+                return json.dumps({"success": False, "operation": "node.export",
+                                   "error": {"code": "not_found", "message": "gone"}})
+            return await original(family, verb, params)
+        wf.call = typed_not_found
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertEqual(rows[0]["outcome"], "gone")
+        self.assertEqual(D.pending_cuts(A.ledger_read()), [])
+
+    def test_export_one_does_not_mark_gone_on_prose_only_not_found(self):
+        wf = FrozenWorkflowy(self.target)
+
+        async def prose_not_found(family, verb, params=None, original=wf.call):
+            if verb == "export":
+                wf.calls.append((family, verb, params))
+                return json.dumps({"success": False, "operation": "node.export",
+                                   "error": {"code": "operation_failed", "message": "NodeNotFound: node not found"}})
+            return await original(family, verb, params)
+        wf.call = prose_not_found
+        rows, _ = asyncio.run(D.export_pending(wf, True))
+        self.assertEqual(rows[0]["outcome"], "export_failed")
+        self.assertEqual(len(D.pending_cuts(A.ledger_read())), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

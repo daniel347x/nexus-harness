@@ -41,6 +41,7 @@ import time
 
 import oc_export_layout as L
 from oc_export_git import Busy, GitError, Repo
+from workflowy_invocation import tool_error, tool_error_code
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
@@ -169,10 +170,10 @@ class Source:
             data = json.loads(text)
         except (TypeError, ValueError):
             raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}") from None
-        if not isinstance(data, dict) or data.get("error") or data.get("success") is False:
-            err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else None
-            code = err.get("code") if err and isinstance(err.get("code"), str) else None
-            raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}", code=code, error=err)
+        err = tool_error(data)
+        if not isinstance(data, dict) or err or data.get("success") is False:
+            code = tool_error_code(data)
+            raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}", code=code, error=err or None)
         return data
 
     async def records(self, handle: str) -> list[dict]:
@@ -321,6 +322,7 @@ class Outcome:
     seconds: float = 0.0
     skipped: str | None = None
     error: str | None = None
+    error_code: str | None = None
     lines: list = field(default_factory=list)
 
 
@@ -482,6 +484,7 @@ class Exporter:
             return out
         except Exception as error:  # noqa: BLE001 — one program's failure never commits half of it
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
+            out.error_code = tool_error_code(error)
             try:
                 self.repo.reset_index()
             except GitError:
@@ -895,7 +898,7 @@ class Exporter:
             program.folder = folder
             result = await self.export_unit(program, reason=reason, journal_through=journal_through,
                                             extra_written=written, archived={p: archive for p in lines}, leaving=leaving)
-            if result.error and "not found" in result.error.lower():
+            if result.error and result.error_code == "not_found":
                 self.repo.add(written)  # the program itself is gone: commit the pages alone
                 result = Outcome(unit=unit.core, folder=folder)
                 result.commit = self.repo.commit(f"{unit.core} · {leaving['subject']}\n\n"
@@ -903,13 +906,14 @@ class Exporter:
                                                  + f"\nReason: {reason}\nArchive: {archive}\n", allow_empty=True)
                 result.commits = 1
             if result.error:
-                raise ExportFailed(result.error)
+                raise ExportFailed(result.error, code=result.error_code)
             out.folder, out.commit = folder, result.commit
             out.commits += result.commits
             out.changed, out.files, out.lines = result.changed, len(written), result.lines
             return out
         except Exception as error:  # noqa: BLE001 — nothing half-committed; the archive is refused and retries
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
+            out.error_code = tool_error_code(error)
             try:
                 self.repo.reset_index()
             except GitError:
@@ -935,7 +939,7 @@ class Exporter:
             return found
         rows = [r for r in await self.source.ancestors(handle) if r.get("id")]
         if not rows:
-            raise ExportFailed(f"{handle}: not found")
+            raise ExportFailed(f"{handle}: not found", code="not_found")
         target = rows[-1]
         if token is None:
             token = L.ap_of(target.get("name")) or target["id"].replace("-", "")[:8]
@@ -1012,9 +1016,7 @@ class Exporter:
 def gone_error(error: Exception) -> bool:
     """Final answers for a node no longer live in Workflowy, including an archived read-only root.
     Its archive checkpoint already committed it; forget the watched unit without touching its files or marks."""
-    text = str(error).lower()
-    return any(word in text for word in ("not found", "notfound", "did not resolve", "no such node", "does not exist",
-                                         "archived_node_read_only"))
+    return tool_error_code(error) in ("not_found", "archived_node_read_only")
 
 
 def root_id_of(records: list[dict], handle: str) -> str:

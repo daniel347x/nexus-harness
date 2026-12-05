@@ -436,12 +436,14 @@ def test_lines_outside_every_known_program_are_ignored_and_the_cursor_moves(worl
     assert run(ex.tick()) == [] and commits(repo) == before and ex.cursor() == ex.journal.end()
 
 
-@pytest.mark.parametrize(("code", "final"), [
-    ("archived_node_read_only", True),
-    ("temporarily_unavailable", False),
-    ("frozen_target", False),
+@pytest.mark.parametrize(("code", "message", "final"), [
+    ("not_found", "handle absent", True),
+    ("archived_node_read_only", "The source cannot be exported", True),
+    ("operation_failed", "Node not found: did not resolve", False),
+    ("temporarily_unavailable", "The source cannot be exported", False),
+    ("frozen_target", "The source cannot be exported", False),
 ])
-def test_tick_forgets_archived_programs_but_keeps_other_failures_pending(world, monkeypatch, code, final):
+def test_tick_forgets_archived_programs_but_keeps_other_failures_pending(world, monkeypatch, code, message, final):
     src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
     program(src)
     write_journal(jdir, [])
@@ -457,7 +459,7 @@ def test_tick_forgets_archived_programs_but_keeps_other_failures_pending(world, 
         async def call(self, family, verb, params):
             calls.append((family, verb, params))
             assert (family, verb, params) == ("node", "export", {"node_handle": uid(1)})
-            return json.dumps({"success": False, "error": {"code": code, "message": "The source cannot be exported"}})
+            return json.dumps({"success": False, "error": {"code": code, "message": message}})
 
     source = E.Source(Reply(), repo.state_dir() / "render")
     monkeypatch.setattr(src, "records", source.records)
@@ -490,7 +492,8 @@ def test_sweep_forgets_an_archived_unit_without_holding_the_cursor(world, monkey
     unit = ex.units()[uid(1)]
 
     async def archived(handle):
-        raise E.ExportFailed('node.export: {"error": {"code": "archived_node_read_only"}}')
+        raise E.ExportFailed('node.export: archived', code='archived_node_read_only',
+                             error={'code': 'archived_node_read_only', 'message': 'archived'})
 
     async def discover():
         return [unit]
@@ -656,7 +659,8 @@ def test_commit_artifact_for_a_page_in_no_program_and_a_program_gone_from_workfl
     (folder / "index.html").write_text("<title>x</title> [ap:RPT002]", encoding="utf-8")
 
     async def gone(handle):
-        raise E.ExportFailed(f"node.export {handle}: Node not found")
+        raise E.ExportFailed(f"node.export {handle}: Node not found", code="not_found",
+                             error={"code": "not_found", "message": "Node not found"})
     monkeypatch.setattr(src, "records", gone)
     assert export(world).skipped.startswith("gone from Workflowy")
     assert ex.commit_artifact(folder, title="the last report", reason="land") == repo.head()
@@ -750,8 +754,34 @@ def test_a_unit_gone_from_workflowy_is_forgotten_and_keeps_its_files(world, monk
     run(ex.now(dock, "the first now"))
 
     async def gone(handle):
-        raise E.ExportFailed(f"node.export {handle}: Node not found")
+        raise E.ExportFailed(f"node.export {handle}: Node not found", code="not_found",
+                             error={"code": "not_found", "message": "Node not found"})
     monkeypatch.setattr(src, "records", gone)
     out = run(ex.export_unit(E.Unit("dock", dock, "DOCKAA"), reason="journal", journal_through=None))
     assert out.skipped.startswith("gone from Workflowy") and out.error is None
     assert dock not in ex.units() and repo.ls_files("docks")
+
+
+def test_export_earlier_commits_pages_alone_only_on_typed_not_found(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    first = export(world)
+    dock_id = uid(80)
+    src.add(dock_id, "earlier record, cut at -003 #wfy-ns--local", parent=uid(0),
+            note="Moved out of [ap:EU5RD2]")
+    src.add(uid(81), "[ap:PAGE81] Frozen page #frozen", parent=dock_id, note="archived body", created=T0 + 500)
+    unit = E.Unit("earlier", dock_id, "EU5RD2", program_root=uid(1), archive="earlier-003.json")
+
+    async def prose_only_fail(*args, **kwargs):
+        return E.Outcome(unit="EU5RD2", folder=first.folder, error="ExportFailed: Node not found",
+                         error_code="operation_failed")
+    monkeypatch.setattr(ex, "export_unit", prose_only_fail)
+    failed = run(ex.export_earlier(unit, reason="checkpoint", journal_through=None))
+    assert failed.error is not None and failed.commits == 0
+
+    async def typed_not_found(*args, **kwargs):
+        return E.Outcome(unit="EU5RD2", folder=first.folder, error="ExportFailed: missing", error_code="not_found")
+    monkeypatch.setattr(ex, "export_unit", typed_not_found)
+    saved = run(ex.export_earlier(unit, reason="checkpoint", journal_through=None))
+    assert saved.error is None and saved.commits == 1
+    assert any("PAGE81" in f for f in repo.ls_files(first.folder))

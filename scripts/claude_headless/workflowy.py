@@ -4,6 +4,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from workflowy_invocation import forbidden_parameters, tool_error
+
 from .lexical import parse_record
 
 INVOCATION_META = 'workflowy-nexus/invocation'
@@ -118,7 +120,7 @@ def _json_bodies(value):
 #   id=opc@call_outcome,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Classifies typed daemon outcomes before native error flags; opaque failed results remain ambiguous while completed receipts and typed unknown/conflict answers resolve the key without altering model-facing content.,
+#   comment=Classifies typed daemon outcomes via workflowy_invocation.tool_error and forbidden_parameters before native error flags; opaque failed results remain ambiguous while completed receipts and typed unknown/conflict answers resolve the key without altering model-facing content.,
 # ]
 def call_outcome(block, diagnostic=None):
     """The daemon's typed outcomes take precedence over native generic transport errors."""
@@ -128,15 +130,15 @@ def call_outcome(block, diagnostic=None):
         receipt = (body.get('_meta') or {}).get(INVOCATION_META) or {}
         if receipt.get('state') == 'completed':
             return 'resolved', None
-        error = body.get('error')
-        if not isinstance(error, dict):
+        error = tool_error(body)
+        if not error:
             continue
         code = error.get('code')
         if code in ('upstream_outcome_unknown', 'invocation_key_conflict'):
             return 'resolved', error
         if code == 'restarting' and error.get('outcome') == 'not_sent':
             return 'not_sent', error
-        if code == 'forbidden_parameter' and '_nexus' in str(error):
+        if '_nexus' in forbidden_parameters(body):
             return 'legacy', error
         # A typed product validation/operation error IS a conclusive reply, not a lost stream.
         if code:

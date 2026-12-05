@@ -214,7 +214,7 @@ def test_release_json_refuses_without_a_traceback(failure, cls, capsys):
             return await super().call(family, verb, params)
 
     daemon = Broken({("node", "freeze.release"): {"success": False, "error": {
-        "code": "account_blocked" if failure == "account" else "freeze_register_unavailable",
+        "code": "account_write_blocked" if failure == "account" else "freeze_register_unavailable",
         "message": "Account writes are blocked WFB(3)" if failure == "account" else "register unavailable"}}},
         live=failure != "unknown")
     if failure == "unknown":

@@ -77,7 +77,7 @@ class FakeDaemon:
         pass
 
     def _missing(self, handle):
-        return json.dumps({'success': False, 'error': {'code': 'operation_failed', 'message':
+        return json.dumps({'success': False, 'error': {'code': 'not_found', 'message':
                            f'{handle} did not resolve in Workflowy or in the 9 active archive(s)'}})
 
     async def read_note_text(self, handle):
@@ -89,13 +89,14 @@ class FakeDaemon:
 
     async def read_note(self, handle):
         """(name line, note body) like Workflowy.read_note: an error reply raises, the banner is stripped."""
+        from workflowy_invocation import WorkflowyToolError, tool_error
         txt = await self.read_note_text(handle)
         try:
             j = json.loads(txt)
         except json.JSONDecodeError:
             j = None
         if isinstance(j, dict) and (j.get('error') or j.get('success') is False):
-            raise RuntimeError(json.dumps(j['error'])[:300])
+            raise WorkflowyToolError(json.dumps(j['error'])[:300], error=tool_error(j))
         if txt.startswith('⚠️⚠️⚠️ ARCHIVED NODE'):
             _, _, txt = txt.partition('\n')
         first, _, rest = txt.partition('\n')
@@ -132,7 +133,8 @@ class FakeDaemon:
             parent = self.nodes.get(params['parent_handle'])
             hook = self._hook('capture')
             if hook and hook[0] == 'error':
-                return json.dumps({'success': False, 'error': {'message': hook[1]}})
+                err = hook[1] if isinstance(hook[1], dict) else {'code': 'operation_failed', 'message': hook[1]}
+                return json.dumps({'success': False, 'error': err})
             if hook and hook[0] == 'lost':
                 raise Lost('Workflowy MCP response ended without the request\'s reply; not retried')
             if parent is None:
@@ -151,7 +153,8 @@ class FakeDaemon:
             node = self.nodes.get(params['node_handle'])
             hook = self._hook('edit')
             if hook and hook[0] == 'error':
-                return json.dumps({'success': False, 'error': {'message': hook[1]}})
+                err = hook[1] if isinstance(hook[1], dict) else {'code': 'operation_failed', 'message': hook[1]}
+                return json.dumps({'success': False, 'error': err})
             if hook and hook[0] == 'lost':
                 raise Lost('edit reply lost')
             if node is None:
@@ -167,7 +170,8 @@ class FakeDaemon:
             node = self.nodes.get(params['node_handle'])
             hook = self._hook('append_note')
             if hook and hook[0] == 'error':
-                return json.dumps({'success': False, 'error': {'message': hook[1]}})
+                err = hook[1] if isinstance(hook[1], dict) else {'code': 'operation_failed', 'message': hook[1]}
+                return json.dumps({'success': False, 'error': err})
             if hook and hook[0] == 'lost':
                 raise Lost('append_note reply lost')
             if node is None:
@@ -300,7 +304,10 @@ def test_unanswering_host_is_transient_not_running(env, capsys):
 
 
 def test_pause_classes_from_refused_and_lost_writes(env, capsys):
-    for hook, cls in ((('error', 'WFB(3) Account writes are blocked until 19:40'), 'account'),
+    for hook, cls in ((('error', {'code': 'account_write_blocked', 'message': 'WFB(3) Account writes are blocked'}), 'account'),
+                      (('error', {'code': 'rate_limited', 'message': 'HTTP 429'}), 'account'),
+                      (('error', {'code': 'write_forbidden', 'message': 'HTTP 403'}), 'account'),
+                      (('error', {'code': 'operation_failed', 'message': 'WFB(3) 429 403 rate limit prose only'}), 'transient'),
                       (('error', 'WriteGovernorDeferredError: slot is over an hour out'), 'transient'),
                       (('lost', None), 'uncertain')):
         env.wf.fail['capture'] = [hook]
@@ -377,7 +384,7 @@ def test_archived_root_seals_into_the_dock_with_one_write(env, capsys):
 
 def test_archived_switch_at_the_capture(env, capsys):
     """The root was archived between the read and the capture: the capture is refused, the Dock takes it."""
-    env.wf.fail['capture'] = [('error', f'{ARCH}: No action was taken')]
+    env.wf.fail['capture'] = [('error', {'code': ARCH, 'message': 'No action was taken'})]
     assert env.run() == 0
     r = reply(capsys)
     assert r['placement'] == 'dock' and r['writes'][0] == 'capture_dock' and r['root_archived'] is True
@@ -385,7 +392,7 @@ def test_archived_switch_at_the_capture(env, capsys):
 
 
 def test_archived_switch_at_the_pointer_keeps_a_seal_that_reads_back(env, capsys):
-    env.wf.fail['edit'] = [('error', f'{ARCH}: No action was taken')]
+    env.wf.fail['edit'] = [('error', {'code': ARCH, 'message': 'No action was taken'})]
     assert env.run() == 0
     r = reply(capsys)
     assert (r['placement'], r['writes']) == ('root', ['capture', 'index', 'archive_child'])
@@ -438,6 +445,46 @@ def test_seals_dock_unwritable_is_the_dock_class(env, capsys):
     env.wf.nodes[env.root]['archived'] = True
     env.wf.nodes[DOCK]['archived'] = True
     assert env.run() == 1 and reply(capsys)['refusal']['class'] == 'dock'
+
+
+@pytest.mark.parametrize('err, expected', [
+    ({'code': 'not_found', 'message': 'missing dock'}, 'dock'),
+    ({'code': ARCH, 'message': 'dock archived'}, 'dock'),
+    ({'code': 'mutation_region_error', 'message': 'bad parent', 'extra': {'reason': 'unresolvable_region'}}, 'dock'),
+    ({'code': 'mutation_region_error', 'message': 'bad parent', 'extra': {'reason': 'malformed_region'}}, 'dock'),
+    ({'code': 'mutation_region_error', 'message': 'busy region', 'extra': {'reason': 'region_busy'}}, 'transient'),
+    ({'code': 'account_write_blocked', 'message': 'blocked'}, 'account'),
+    ({'code': 'rate_limited', 'message': '429'}, 'account'),
+    ({'code': 'write_forbidden', 'message': '403'}, 'account'),
+    ({'code': 'operation_failed', 'message': 'did not resolve archived_node_read_only'}, 'transient'),
+])
+def test_capture_dock_routes_typed_codes_and_mutation_region_reasons(env, capsys, err, expected):
+    env.wf.nodes[env.root]['archived'] = True
+    env.wf.fail['capture'] = [('error', err)]
+    assert env.run() == 1
+    assert reply(capsys)['refusal']['class'] == expected
+
+
+def test_root_children_archived_fallback_uses_typed_code_only(env, monkeypatch):
+    import oc_archive_cut
+    from workflowy_invocation import WorkflowyToolError
+
+    env.wf.add('[ap:KID001]', 'Child note', 'body', parent=env.root)
+
+    async def typed_archived(*args, **kwargs):
+        raise WorkflowyToolError('node.scry: archived', error={'code': ARCH, 'message': 'archived'})
+
+    monkeypatch.setattr(oc_archive_cut, 'scry_source', typed_archived)
+    kids = asyncio.run(oc_seal.root_children(env.wf, CORE))
+    assert any(k['id'] == '[ap:KID001]' for k in kids)
+
+    async def prose_archived(*args, **kwargs):
+        raise WorkflowyToolError('node.scry: archived_node_read_only',
+                                 error={'code': 'operation_failed', 'message': 'archived_node_read_only'})
+
+    monkeypatch.setattr(oc_archive_cut, 'scry_source', prose_archived)
+    with pytest.raises(RuntimeError):
+        asyncio.run(oc_seal.root_children(env.wf, CORE))
 
 
 # ----------------------------------------------------------------------------- Unseal and Seal again

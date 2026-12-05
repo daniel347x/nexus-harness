@@ -294,8 +294,11 @@ def emit_ops(restores: list[dict], path: Path) -> None:
 def asyncio_apply(restores: list[dict]) -> int:
     import asyncio
     import sys as _sys
-    _sys.path.insert(0, str(PRIMARY / "scripts"))
+    scripts_dir = str(Path(__file__).resolve().parents[1])
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
     from oc_common import WorkflowyHTTP  # noqa: E402
+    from workflowy_invocation import tool_error  # noqa: E402
 
     ops_path = DEV / "halt2" / "rollback_ops.jsonl"
     emit_ops(restores, ops_path)
@@ -305,7 +308,7 @@ def asyncio_apply(restores: list[dict]) -> int:
             for line in ops_path.read_text(encoding="utf-8").splitlines():
                 op = json.loads(line)
                 txt = await wf.call("node", op["verb"], op["params"])
-                if '"success": false' in txt.lower() or '"error"' in txt[:200]:
+                if tool_error(txt):
                     print("ROLLBACK WRITE FAILED", txt[:400])
                     return 1
                 print("restored", op["verb"], op["params"].get("node_handle"))

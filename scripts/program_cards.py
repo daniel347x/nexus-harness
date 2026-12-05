@@ -632,12 +632,14 @@ def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, st
 
 async def _call(wf, family, verb, params):
     """No retries of a write; accept the shared client's JSON text replies."""
+    from workflowy_invocation import WorkflowyToolError, tool_error
     answer = await wf.call(family, verb, params)
     if isinstance(answer, str):
         from oc_common import note_json
         answer = note_json(answer)
-    if not isinstance(answer, dict) or answer.get('error') or answer.get('success') is False:
-        raise RuntimeError(f'{family}.{verb} failed: {answer}')
+    err = tool_error(answer)
+    if not isinstance(answer, dict) or err or answer.get('success') is False:
+        raise WorkflowyToolError(f'{family}.{verb} failed: {answer}', error=err or None)
     return answer
 
 
