@@ -3184,7 +3184,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The phone RA&S tap applies the existing empty-passage rule before capturing the Manager and queueing Refine then Send on the same pill. Applied-only completion reaches the same notice history and max reminder as manual Refine before Sending. The core owns the wait and retained id. User Cancel stays neutral; provider failure stays red. A stopped Refine with no Send id keeps Nothing sent feedback; uncertain delivery never claims that. No extra persistence gate or Send owner.,
+   //   comment=The phone RA&S tap applies the existing empty-passage rule before capturing the Manager and queueing Refine then Send on the same pill. An admitted job records ordinary Refine progress so equal consecutive completions remain distinct in the existing status history; the same max reminder follows completion and Sending. The core owns the wait and retained id. User Cancel stays neutral; provider failure stays red. A stopped Refine with no Send id keeps Nothing sent feedback; uncertain delivery never claims that. Snapshot failure stays visible. No extra persistence gate or Send owner.,
   // ]
   async function phoneRefineAndSend(mode='break') {
     const passage=opcRefineCore.passage(draftText(mainPill()),$('draft').selectionStart,$('draft').selectionEnd,mode==='break');
@@ -3193,6 +3193,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     try {
       const out=composer.send(pill,{refineFirst:true,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
       if (out.refused) {notice(out.refused,true);return {reason:out.refused};}
+      if (!composer.storageError()) notice('Refining…',false,'status',true);
       observePhoneRefine(pill,settings);
       const outcome=await waitCorePill(pill);
       if (composer.state().owner && outcome.reason && !outcome.retainedId) {

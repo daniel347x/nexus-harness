@@ -566,10 +566,20 @@
     el('rounds-starred').click();pill.click();
     const opened=height(),r29=li('R29')?.getBoundingClientRect().top;release();phoneFixture.hold=null;
     await until(()=>list.children.length===4,'the outline\'s starred rows');await sleep(200);
+    // [ap:PA76DF]: keep the literal name and predicate; new values are failure-only details.
+    try {
     check('phone ★ height: opened ★-only before the outline, its starred rows arriving above grow the sheet to fit them all (up to its cap), the row in view unmoved '+
       JSON.stringify({opened,now:height(),r29,at:li('R29').getBoundingClientRect().top,list:[list.scrollHeight,list.clientHeight]}),
       items()==='read:R02,read:R03,read:R29'&&mine('R04')&&height()>opened+oneRow&&height()<=cap()+1&&(list.scrollHeight<=list.clientHeight+1 || height()>=cap()-2)&&
       Math.abs(li('R29').getBoundingClientRect().top-r29)<=1);
+    } catch (error) {
+      const failed=checks[checks.length-1];
+      if(failed?.passed===false&&failed.name===error.message)failed.details={inlineHeight:panel.style.height,
+        roundsTouch:api.state.roundsTouch,roundsMoved:api.state.roundsMoved,
+        stillFor:w.performance.now()-api.state.roundsMoved,growPending:!!api.state.roundsGrow,
+        roundsAim:api.state.roundsAim,roundsAimDue:api.state.roundsAimDue};
+      throw error;
+    }
     el('rounds-starred').click();el('rounds-close').click();await sleep(40);
     // ◎ Dan's place: the sheet opens on the row of where he is in the conversation (the row across the middle of what he
     // reads; the listed row nearest at or above it, else the first below), near the list's top with the next rows in
