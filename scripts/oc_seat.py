@@ -2058,6 +2058,62 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
 
 
 # @beacon[
+#   id=oc-seat@worker_seat,
+#   slice_labels=opc-basic,opc-allocator,
+#   kind=ast,
+#   comment=A quick worker start (oc.sh seat quick, never a helper) against its program's closures, read once by its call site (closed_families, bounded) and shared with its posture lines. A DeepSeek subscription pool the program closes steps down by room among the open DeepSeek pools through step_down, as an ordinary helper name does, with one line naming the closure and where it was read; none open, or a company-facing program, stops the start with nothing started. Any other choice, and an open pool, starts as asked; an unreadable line warns once.,
+# ]
+def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
+                closure=None) -> tuple[str, str | None, str | None]:
+    """(agent, model, variant) for a quick worker started by `oc.sh seat quick` (a helper's is helper_seat). `closure` is
+    its program's closed_families, read once at the call site and given to its posture lines too, which name a closed
+    family and never recommend one. Only a DeepSeek subscription pool the program closes moves the start: the same
+    step_down by room on the helpers ladder an ordinary helper name gets (closed and wall pools skipped, ladder order
+    breaking ties), with one printed line. It never leaves the DeepSeek pools, so with none open, or in a
+    company-facing program, it stops with nothing started. Any other family, and an open pool, starts as asked; a
+    closed non-DeepSeek choice is named by the posture lines (stepping it down its role's ladder needs a reading of the
+    start's role this call site does not have). An unreadable recorded line warns once and starts as asked."""
+    import oc_seat_posture as posture
+    closure = closure or posture.Closure()
+    families = posture.call_families()
+    family = posture.family_of(model or posture.model_of_agent(agent), families)
+    if family not in posture.DEEPSEEK_POOLS or family not in closure.families:
+        if closure.warning:
+            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    origin = f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): "
+    from oc_view_research import company_facing
+    if company_facing(program):
+        raise SystemExit(f"❌ {origin}{program} is company-facing, so no other DeepSeek pool may be chosen: no worker "
+                         "seat is open, nothing started. Name another seat with --agent, or ask your Conductor.")
+    warnings = [closure.warning] if closure.warning else []
+    bands, at, error = posture.read_bands()
+    if not bands:
+        bands = None
+        warnings.append(f"posture unreadable ({error or 'no family bands'})")
+    ladders, source = posture.read_ladders()
+    if not ladders:
+        print(f"⚠️🎛️ {origin}the helpers ladder {source} could not be read: {agent} starts as asked.", flush=True)
+        return agent, model, variant
+    rung = posture.step_down(agent, closure.families, ladders, families, model=model, bands=bands)
+    if rung is None or rung.family not in posture.DEEPSEEK_POOLS:
+        shut = ", ".join(f"{pool} {'closed' if pool in closure.families else 'wall'}"
+                         for pool in sorted(posture.DEEPSEEK_POOLS)
+                         if pool in closure.families or (bands or {}).get(pool) == "wall")
+        raise SystemExit(f"❌ {origin}no DeepSeek pool on the helpers ladder {source} is open"
+                         + (f" ({shut})" if shut else "") + ": no worker seat is open, nothing started. "
+                         "Name another seat with --agent, or ask your Conductor.")
+    chosen = rung.agent if agent.startswith("quick-") else rung.agent.removeprefix("quick-")
+    reason = "coldest open DeepSeek pool, ladder order breaks ties" if bands is not None else "next open pool"
+    band = f" {bands.get(rung.family) or 'unknown'}" if bands is not None else ""
+    print(f"{'⚠️' if warnings else ''}🎛️ {origin}this worker starts on {chosen} ({rung.family}{band}): {reason} "
+          f"on the helpers ladder {source}" + (f" at {at}" if at else "") + f", not {agent}"
+          + (f"; passed over {', '.join(rung.passed)}" if rung.passed else "")
+          + "".join(f"; {warning}" for warning in warnings) + ".", flush=True)
+    return chosen, None, None
+
+
+# @beacon[
 #   id=oc-seat@start_quick,
 #   role=start_quick,
 #   slice_labels=opc-basic,
@@ -4618,7 +4674,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles load during parsing and refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
+#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; a worker's program closures are read once for worker_seat and its posture lines; forward explicit GPT-6.2 replay overrides. Valid inline self-forks read no stdin; file titles load during parsing and refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; the CLI alone normalizes proven Manager notifications without changing worker waits.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -4754,8 +4810,11 @@ def cmd_quick(a) -> int:
             if not map_handles:
                 map_handles = asyncio.run(infer_maps(socket=socket))
         if not (parent_seat or helper):
-            from oc_seat_posture import model_of_agent, posture_lines
-            for posture_line in posture_lines([("implementers", "worker", model or model_of_agent(agent))], flag="--agent"):
+            import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
+            closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
+            agent, model, variant = worker_seat(agent, model=model, variant=variant, program=program, closure=closure)
+            for posture_line in posture.posture_lines([("implementers", "worker", model or posture.model_of_agent(agent))],
+                                                      flag="--agent", closure=closure):
                 print(posture_line, flush=True)
         seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,

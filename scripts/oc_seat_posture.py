@@ -18,7 +18,9 @@ order breaking ties. A wall or a program closure skips that pool; the remaining 
 A helper's closed families bind (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`): `closed_families` reads what the
 program's allocator line closes, and `step_down` gives the next rung of the helpers ladder on an open family, the rung
 a helper whose own family is closed starts on (oc_seat.helper_seat; the engine's admission for a helper commitment).
-The same `step_down` owns the by-room choice when given the posture bands; no second helper selector.
+The same `step_down` owns the by-room choice when given the posture bands; no second helper selector. A worker start
+(`oc.sh seat quick`, oc_seat.worker_seat) reads the same closed set once: its posture lines name a closed family and
+never suggest one, and a DeepSeek subscription pool its program closes takes that same by-room choice.
 """
 from __future__ import annotations
 
@@ -125,10 +127,11 @@ def read_ladders() -> tuple[dict | None, str]:
 
 
 def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[str, str], *,
-              short_family: str, agents: Path = AGENTS) -> tuple[str, str] | None:
-    """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family and not hot or
-    wall. Quick Conductors never suggest Kimi or a quick-only native alias: their launch needs a Conductor backend.
-    A seat without a registered model or known family is skipped. → (seat, its provider/model#level)."""
+              short_family: str, agents: Path = AGENTS, closed=frozenset()) -> tuple[str, str] | None:
+    """The first seat on `role`'s ladder, in tier order, whose family is open: not the short family, not hot or wall,
+    and not closed for the program (`closed`: closed_families' set). Quick Conductors never suggest Kimi or a
+    quick-only native alias: their launch needs a Conductor backend. A seat without a registered model or known family
+    is skipped. → (seat, its provider/model#level)."""
     from oc_backend import native_quick_worker
     ladder = ladders.get(role) or {}
     for tier in TIERS:
@@ -138,7 +141,7 @@ def next_open(role: str, ladders: dict, bands: dict[str, str], families: dict[st
                 continue
             model = seat_model(str(seat), agents)
             family = family_of(model, families)
-            if family is None or family == short_family or bands.get(family) in SHORT:
+            if family is None or family == short_family or family in closed or bands.get(family) in SHORT:
                 continue
             if role == "conductor" and family == "kimi":
                 continue
@@ -240,43 +243,51 @@ def suggestion(role: str, seat: str, model: str, *, flag: str, agents: Path = AG
 #   id=oc-seat-posture@posture_lines,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
+#   comment=Launch-time posture check for quick seats: stamp the family and measured band or unmetered state, and name the next open rung on hot or wall. Given the program's closures (closed_families), a closed seat family is named with where it was read whatever its band (even unread), and no alternative is ever a closed family; none open says so. Quick Conductors skip Kimi and quick-only native aliases. Explicit selections remain unchanged; unreadable posture only warns.,
 # ]
 def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--agent", bands=None, at=None,
-                  ladders=None, families=None, agents: Path = AGENTS) -> list[str]:
+                  ladders=None, families=None, agents: Path = AGENTS, closure: Closure | None = None) -> list[str]:
     """`seats` = [(role, label, provider/model[#level] or None)], role `conductor` or `implementers`. Returns the lines
-    to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall; nothing when disabled().
-    Quick Conductor alternatives exclude Kimi and quick-only native aliases. Never raises."""
+    to print: one stamp line, then one ⚠️ line per seat whose family reads hot or wall, or is closed for the program
+    (`closure`: its closed_families, each named with where it was read, whatever its band); nothing when disabled().
+    An alternative is never a family the closure closes: with none open, the line says no open seat was found.
+    Quick Conductor alternatives exclude Kimi and quick-only native aliases. An unreadable posture is one line, plus
+    each closed seat's. Never raises."""
     if bands is None and disabled():
         return []
     try:
         families = families if families is not None else call_families()
+        closure = closure or Closure()
+        why = None
         if bands is None:
             bands, at, why = read_bands()
-            if bands is None:
-                return [f"🎛️ posture unreadable ({why}): seats not checked against the allocator's bands. "
-                        "Read `oc.sh posture` yourself if Claude or ChatGPT may be short."]
-        parts, short = [], []
+        parts, flagged = [], []
         for role, label, model in seats:
             family = family_of(model, families)
-            band = bands.get(family) if family else None
+            band = bands.get(family) if family and bands else None
             parts.append(f"{label} {family or 'unmetered'} {band or ('unmetered' if family else 'unknown')}"
                          if family else f"{label} family unknown")
-            if band in SHORT:
-                short.append((role, label, family, band))
-        lines = [f"🎛️ posture {at or 'now'} · " + " · ".join(parts)]
-        if short and ladders is None:
+            if band in SHORT or family in closure.families:
+                flagged.append((role, label, family, band))
+        lines = ([f"🎛️ posture {at or 'now'} · " + " · ".join(parts)] if bands is not None else
+                 [f"🎛️ posture unreadable ({why}): seats not checked against the allocator's bands. "
+                  "Read `oc.sh posture` yourself if Claude or ChatGPT may be short."])
+        if flagged and ladders is None:
             ladders, source = read_ladders()
         else:
             source = LADDERS_PAGE
-        for role, label, family, band in short:
-            pick = next_open(role, ladders, bands, families, short_family=family, agents=agents) if ladders else None
+        for role, label, family, band in flagged:
+            pick = (next_open(role, ladders, bands or {}, families, short_family=family, agents=agents,
+                              closed=closure.families) if ladders else None)
             where = f"the {role} ladder {source}"
+            shut = f" (closed for this program: {', '.join(sorted(closure.families))})" if closure.families else ""
             alt = (f"the next open seat on {where} is {pick[0]} ({suggestion(role, pick[0], pick[1], flag=flag, agents=agents)})"
-                   if pick else (f"no open seat found on {where}" if ladders else f"{where} is unreadable"))
-            lines.append(f"⚠️🎛️ the {label}'s subscription family {family} reads {band.upper()} on the allocator's "
-                         f"posture: {alt}. Starting as asked (this warns, never refuses); relaunch with that seat "
-                         "unless this one is deliberate.")
+                   if pick else (f"no open seat found on {where}{shut}" if ladders else f"{where} is unreadable"))
+            state = (f"is CLOSED for this program ({', '.join(closure.where[family])})"
+                     + (f" and reads {band.upper()}" if band in SHORT else "")
+                     if family in closure.families else f"reads {band.upper()} on the allocator's posture")
+            lines.append(f"⚠️🎛️ the {label}'s subscription family {family} {state}: {alt}. Starting as asked (this "
+                         "warns, never refuses); relaunch with that seat unless this one is deliberate.")
         return lines
     except Exception as e:  # noqa: BLE001 — a launch is never stopped by its courtesy check
         return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
@@ -386,7 +397,7 @@ class Closure:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The families closed to a program now, for a helper start: the union of the allocator's last look (state.json's rule hard and closed_routes, admission.read's source, absent while the loop is retired) and the line in force as its Conductor records it (ConductorState allocator:, a quick program's quick_state.allocator: its closed: list, else its last_line's closed: field; set_aside never counts). The Workflowy read is bounded; unreadable is a warning, never a refusal.,
+#   comment=The families closed to a program now, for a helper start and a worker start's posture lines and DeepSeek pool: the union of the allocator's last look (state.json's rule hard and closed_routes, admission.read's source, absent while the loop is retired) and the line in force as its Conductor records it (ConductorState allocator:, a quick program's quick_state.allocator: its closed: list, else its last_line's closed: field; set_aside never counts). The Workflowy read is bounded; unreadable is a warning, never a refusal.,
 # ]
 def closed_families(program: str | None, *, recorded=None) -> Closure:
     """The union of the allocator's look (`look_closed`) and the program's recorded line in force (`recorded_blocks`, or

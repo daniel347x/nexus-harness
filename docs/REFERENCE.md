@@ -2258,7 +2258,10 @@ An agent name alone does not pin a pool: fixed-pool starts, including live proof
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at
 creation and keep their model for forks. Non-DeepSeek requests and company-facing choices stay unchanged unless
 closed. One `🎛️` line names the choice and why; unreadable posture starts as asked with one warning while known
-closures still bind. Only a ladder with no open rung stops it. A worker's start is never retargeted.
+closures still bind. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
+set once: its posture lines name a closed family and where it was read, and never suggest one; a DeepSeek pool its
+program closes moves by room as above, but only to another open DeepSeek pool (none open: nothing starts). Any other
+worker choice starts as asked.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
 Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional
