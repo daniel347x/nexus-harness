@@ -631,7 +631,8 @@
     const boxElement = el('textarea', 'opc-note-text'); boxElement.spellcheck = true; boxElement.setAttribute('autocapitalize', 'sentences'); boxElement.setAttribute('aria-label', 'Your words');
     const message = engine().messageView({ key, ref: r.ref, text: texts.get(key), excerpt: r.turn.excerpt, box: boxElement, sheet: config.sheet, onText: text => texts.set(key, text) });
     const strip = el('div', 'dr-row opc-reply-pills'), card = el('div', 'opc-reply-card'), cardHead = el('div','opc-reply-card-head'), summary = el('div', 'opc-reply-summary opc-note-md');
-    const tickRow = el('label', 'opc-reply-tick'), tick = el('input'); tick.type = 'checkbox'; tickRow.append(tick, el('span', 'opc-reply-tick-words', ' goes with Send')); cardHead.append(tickRow);card.append(cardHead);
+    strip.addEventListener('pointerdown', keep);
+    const tickRow = el('label', 'opc-reply-tick'), tick = el('input'); tick.type = 'checkbox'; tickRow.append(tick, el('span', 'opc-reply-tick-words', ' goes with Send')); tickRow.addEventListener('pointerdown', keep); cardHead.append(tickRow);card.append(cardHead);
     (config.sheet ? message.lead : card).append(summary);
     const entry = engine().textEntry(boxElement, config.sheet), actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const controls = opcComposerView.controls(document, { finishSend: true, finishLabel: 'Continue Reply' });

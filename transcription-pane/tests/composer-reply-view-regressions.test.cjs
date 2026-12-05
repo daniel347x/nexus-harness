@@ -247,3 +247,16 @@ test('Reply RA&B menu clamps horizontally and vertically on narrow viewports, ke
   assert.match(css, /\.opc-note-editor\[data-layout="sheet"\]\s+\.opc-reply-rab-row\s*>\s*\.opc-note-button\s*\{[^}]*min-height:\s*44px[^}]*min-width:\s*44px/);
   f.ctx.opcReply.close();
 });
+
+test('Reply pill strip buttons and goes-with-Send checkbox call preventDefault on pointerdown so tapping a pill never drops keyboard focus', () => {
+  const f = page();
+  f.ctx.opcReply.configure({ sheet: false });
+  f.ctx.opcReply.open({ star: { key }, text: 'Keep focus on pill tap.' });
+  const strip = f.q('.opc-reply-pills'), chip = strip.querySelector('.dr-pick'), tickRow = f.q('.opc-reply-tick');
+  let chipPrevented = false, tickPrevented = false;
+  strip.fire('pointerdown', { target: chip, preventDefault() { chipPrevented = true; } });
+  tickRow.fire('pointerdown', { target: tickRow, preventDefault() { tickPrevented = true; } });
+  assert.equal(chipPrevented, true, 'pill button pointerdown prevents textarea blur');
+  assert.equal(tickPrevented, true, 'tickRow pointerdown prevents textarea blur');
+  f.ctx.opcReply.close();
+});
