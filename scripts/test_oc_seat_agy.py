@@ -241,6 +241,17 @@ def test_no_false_consumption_from_sdk_data(host):
     assert got["state"] == "accepted" and not got["sent"]
 
 
+def test_wrong_receipt_bytes_and_foreign_execution_never_become_success(host):
+    eid = launch()
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    host.receipts[eid, first["message_id"]]["submitted"] = "Different input"
+    with pytest.raises(oc_backend.SeatError, match="exact input receipt"):
+        oc_seat.finish_first_input(eid, host=host)
+    assert len(host.writes) == 1
+    assert seat_turn.turn_end(eid, record={**host.rows[eid], "execution_id": "agy-foreign",
+                                          "phase": "done"}).phase == "unknown"
+
+
 @pytest.mark.parametrize("phase, code", [("running", 2), ("waiting", 2), ("starting", 2),
                                          ("attention", 4), ("unknown", 5), ("gone", 1)])
 def test_host_phase_is_the_one_lifecycle_oracle(host, phase, code):
@@ -350,6 +361,34 @@ def test_socket_guard_sees_the_native_worker_and_doorbells_keep_normal_outcomes(
     assert "still running" in capsys.readouterr().out
     host.rows[eid]["phase"] = "attention"
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
+
+
+def test_host_gap_cannot_collect_a_known_native_socket_from_its_result_alone(host, monkeypatch):
+    eid = launch()
+    host.fail["list"] = oc_backend.SeatError("Host inventory unavailable", 5)
+    rows = oc_seat.agy_session_rows(SOCKET)
+    assert len(rows) == 1 and rows[0]["id"] == eid and rows[0]["state"] == "?"
+    observed = []
+    monkeypatch.setattr(oc_seat, "_socket_delegate", lambda label, sid, *a: observed.append(sid) or 5)
+    assert oc_seat._socket_pick(SOCKET, SOCKET, ([], True, {}, None), 0, None) == 5
+    assert observed == [eid]
+
+
+def test_real_doorbell_registry_accepts_the_native_host_id(host):
+    eid = launch()
+    caller = oc_doorbell.Caller("ses_manager", "opencode", 1800000000, "Manager-Session-361")
+    bell = oc_doorbell.arm(eid, caller)
+    assert not bell.refused and bell.target == eid and bell.handed_over() is None
+    bell.disarm()
+
+
+def test_alias_target_is_numeric_advice_and_no_context_based_refusal(host):
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, target=0.99)
+    assert host.rows[eid]["context_target"] == 0.99
+    assert json.loads(host.rows[eid]["labels"]["native_context_reference"]) == {
+        "planning_reference": 498303, "first_checkpoint": 544628, "source": "[ap:DDJT7J] section 4",
+        "preparation_fraction": 0.9, "strong_landing_fraction": 0.95}
+    assert "window" not in host.rows[eid]["labels"]
 
 
 def test_failed_first_input_record_prevents_any_native_contact(host, monkeypatch, tmp_path):

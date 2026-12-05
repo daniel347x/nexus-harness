@@ -1481,7 +1481,7 @@ def refuse_claude_base(agent: str | None, model: str | None, what: str) -> None:
 
 
 def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
-    """(OpenCode status known?, seats/helpers on this socket that are still BUSY, OpenCode and Claude). The fork guard
+    """(OpenCode status known?, busy seats/helpers across OpenCode and the native host). The fork guard
     (Manager-Session-110, [ap:V0616D]): a second seat on a socket whose first seat is still working races it in the same
     worktree. Claude rows (oc_claude.busy_on_socket) carry `id` and `title` like OpenCode's."""
     core = ap_core(socket) or socket
@@ -1925,13 +1925,14 @@ def armed_commitment(socket: str) -> dict | None:
 #   kind=ast,
 #   comment=The one socket guard every socket-bound start meets (cmd_fork's copy folded in, spec VXED27 §16): P9 first, a live Switchboard commitment on the socket refuses every start that is not that commitment's own (OC_SB_COMMITMENT), --force included, naming its cancel line (an unreadable commitments table refuses unless --force); then one running session per socket, an unreadable OpenCode list refusing an OpenCode start and warning a Claude one.,
 # ]
-def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
+def guard_socket(socket: str, force: bool, *, claude: bool = False, exclude: str | None = None) -> None:
     """P9 (spec [ap:VXED27] §16): while a live Switchboard commitment targets this socket, every start not made by that
     commitment's own action (``OC_SB_COMMITMENT``) is refused, ``--force`` included, with its cancel line. Then one
     running session per socket: refuse while another is busy on it. An OpenCode start also refuses when OpenCode's
     busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need OpenCode: an
     unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an OpenCode start
-    whose Claude host does not answer. --force overrides the refusals, never a commitment's."""
+    whose Claude host does not answer. --force overrides the refusals, never a commitment's.
+    `exclude` is a native starter's preallocated id, whose first-input recovery record already exists."""
     try:
         armed = armed_commitment(socket)
     except Exception as e:  # noqa: BLE001 — whether the socket is armed is unknown: doubt refuses, --force overrides
@@ -1948,6 +1949,7 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
                          f"starts it when {author} lands clear. Cancel it first: oc.sh switchboard cancel "
                          f"{armed['id']}.")
     known, busy = busy_seats_on_socket(socket)
+    busy = [s for s in busy if s.get("id") != exclude]
     if busy and not force:
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
         raise SystemExit(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{rows}\n"
@@ -2163,8 +2165,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
 
 
 def quick_parent(handle: str) -> tuple[str, str | None]:
-    """A quick helper's parent seat → (its exact id, its program). A `cc-…` parent is read from the Claude host, any
-    other from OpenCode (through the typo-tolerant resolver). A parent that is itself a helper is refused: one level
+    """A quick helper's parent seat → (its exact id, its program). Explicit `agy-` and `cc-` handles retain their host
+    backend; OpenCode keeps its typo-tolerant resolver. A parent that is itself a helper is refused: one level
     only, quick worker → helper. The same read gives the helper's launch row (helper_row, kept in _HELPER_ROWS)."""
     if oc_backend.is_agy_handle(handle):
         host = oc_agy.connect()
@@ -2321,13 +2323,16 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket)
     # No child host contact before the durable first-input record, including cosmetic history.
     run_number = None if helper else SocketRunNumber(socket)
-    guard_socket(socket, force, claude=True)  # this native start does not depend on OpenCode being up
+    guard_socket(socket, force, claude=True, exclude=eid)  # no dependence on OpenCode, nor on our own recovery hint
     try:
         from claude_headless.antigravity import compose_quick_worker_prompt
     except ImportError:
         raise oc_backend.SeatError("❌ the native quick-worker composer is not integrated yet; nothing launched",
                                    oc_backend.EXIT_NO_HOST) from None
-    composed = compose_quick_worker_prompt(agent, source=Path(choice["doctrine_source"]))
+    try:
+        composed = compose_quick_worker_prompt(agent, source=Path(choice["doctrine_source"]))
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ native quick-worker prompt could not be composed: {error}") from error
     oc_backend.composition_warnings(composed)
     numbered = seat_number(program, conductor_of(program) if lookup_conductor else None, conductor_n)
     full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {tail}".strip()
@@ -2468,9 +2473,7 @@ def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
                 raise SystemExit(f"❌ {sid} has had another input, so its recorded first message would not be first: "
                                  "nothing sent")
             receipt = oc_agy.deliver(host, sid, ready["generation"], text, mid, stamp)
-        if not isinstance(receipt, dict) or receipt.get("message_uuid") != mid:
-            raise oc_backend.SeatError(f"❓ {sid}: unmatched first-input receipt; nothing sent",
-                                       oc_backend.EXIT_UNKNOWN)
+        receipt = oc_agy.matched_receipt(receipt, sid, mid, text)
         state = oc_agy.receipt_state(receipt)
     elif backend == "claude":
         with claude_hints():
@@ -5015,7 +5018,22 @@ def agy_session_rows(socket: str) -> list[dict]:
         # Optional neighbour discovery never blocks an existing backend's launch.
         if oc_backend.host_socket().exists():
             print(f"⚠️ Antigravity sessions on {socket} are unknown: {error}", flush=True)
-        return []
+        # Reuse the existing first-input recovery records, not a second registry.
+        # A known native launch must never drop into the socket-note-only done rule
+        # merely because its host observer is unavailable.
+        rows = []
+        root = first_input_path("agy-").parent
+        if root.is_dir():
+            for path in root.glob("agy-*.json"):
+                try:
+                    first = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if first.get("backend") == "antigravity" and oc_backend.same_socket(first.get("socket"), socket):
+                    rows.append({"id": first["session"], "socket": socket,
+                                 "created": first.get("recorded_at") or 0, "title": "Native host state unavailable",
+                                 "kind": "seat", "busy": True, "state": "?", "labels": {}})
+        return rows
     rows = []
     for record in records:
         phase = record.get("phase") or "unknown"
@@ -5336,7 +5354,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
              result_text: list[str] | None = None, terminal: dict | None = None) -> int:
-    """Wait on either backend, optionally returning final text or the requested socket's terminal facts."""
+    """Wait through the id's own backend, optionally returning final text or socket terminal facts."""
     extra = {"result_text": result_text} if result_text is not None else {}
     if terminal is not None:
         extra["terminal"] = terminal

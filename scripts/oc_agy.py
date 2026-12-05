@@ -88,6 +88,16 @@ def receipt_state(receipt: dict) -> str:
     return str(receipt.get("status") or "unknown")
 
 
+def matched_receipt(receipt, eid: str, mid: str, text: str) -> dict:
+    """A durable input receipt must bind this UUID to the exact recorded bytes."""
+    if (not isinstance(receipt, dict) or receipt.get("message_uuid") != mid
+            or receipt.get("execution_id", eid) != eid
+            or receipt.get("original") != text or receipt.get("submitted") != text):
+        raise SeatError(f"❓ {eid}: no exact input receipt for {mid}; Send was NOT repeated",
+                        EXIT_UNKNOWN, lost=True)
+    return receipt
+
+
 # @beacon[
 #   id=oc-agy@deliver,
 #   slice_labels=opc-claude-seats,
@@ -109,10 +119,7 @@ def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp
         if receipt is None:
             raise SeatError(f"❓ {eid}: first input {message_uuid} has an unknown Send outcome. Send was NOT repeated; "
                             "finish_first_input reconciles this same id and UUID.", EXIT_UNKNOWN, lost=True) from None
-    if not isinstance(receipt, dict) or receipt.get("message_uuid") != message_uuid:
-        raise SeatError(f"❓ {eid}: no matched receipt for {message_uuid}; Send was NOT repeated",
-                        EXIT_UNKNOWN, lost=True)
-    return receipt
+    return matched_receipt(receipt, eid, message_uuid, text)
 
 
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
@@ -135,9 +142,12 @@ def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
     try:
         if record is None:
             host = host or connect(wait=False)
-            record = state(host, resolve_id(eid, host))
+            eid = resolve_id(eid, host)
+            record = state(host, eid)
         if record is None:
             return TurnEnd("gone", reasons=("No such Antigravity host record.",))
+        if record.get("execution_id") != eid:
+            return TurnEnd("unknown", reasons=("The supplied host record belongs to another execution.",))
         phase = record.get("phase")
         phase = phase if phase in PHASES else "unknown"
         reasons = record.get("reasons") or []
