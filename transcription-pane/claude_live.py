@@ -577,10 +577,10 @@ class ClaudeList:
                 self.mark_dirty(execution)
                 print(f'Claude list row build failed for {execution}: {error}', file=sys.stderr, flush=True)
         try:
-            f.history.label_sessions(built)
             if f.names is not None:
                 from claude_launch import apply_names
                 apply_names(built, self.names)
+            f.history.label_sessions(built)
             if f.list_launch_rows is not None:
                 built = f.list_launch_rows.attach(built, 'executionId')
         except Exception as error:
