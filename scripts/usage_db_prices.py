@@ -54,6 +54,9 @@ FLASH_FULL = {"input": 0.30, "cache_read": 0.006, "cache_write": 0.30, "output":
 # Published USD per million tokens for a (provider, model) the models.dev catalog lacks or prices wrongly for the
 # plan; a row here wins over the catalog. A new subscription's rows go here (docs/subscription-providers.md, step 5).
 LIST_PRICES = {
+    ("antigravity", "gemini-4-neon"): (
+        {"input": 3, "cache_read": 0.15, "cache_write": 3, "output": 15},
+        "https://ai.google.dev/gemini-api/docs/pricing; API-value proxy, not subscription quota or a bill"),
     ("kimi-code-plan-global", "k3.1-pro"): ({"input": 2, "cache_read": 0.2, "cache_write": 2, "output": 10}, KIMI_SOURCE),
     ("kimi-code-plan-global", "k3.1-pro-highspeed"): (
         {"input": 4, "cache_read": 0.2, "cache_write": 4, "output": 20}, KIMI_SOURCE),

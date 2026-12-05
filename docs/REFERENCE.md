@@ -1918,10 +1918,15 @@ Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The l
 
 ## Usage database: every model response by program and seat
 
-`bash scripts/oc.sh usage_db build --since 48h` incrementally loads OpenCode and
-native Claude responses into `~/.local/state/opencode-companion/usage.sqlite`
+`bash scripts/oc.sh usage_db build --since 48h` incrementally loads OpenCode,
+native Claude and Neon responses into `~/.local/state/opencode-companion/usage.sqlite`
 and records the subscription meters. Normal success is quiet; `--json` prints
-the build receipt. `usage_db report` gives program × seat type × model × thinking
+the build receipt. Neon uses provider `antigravity`; every build backfills its
+recoverable completed planner calls from host-recorded transcript references,
+with native conversation / step deduplication and partial-source diagnostics.
+`usage_db report --provider antigravity` and the ordinary Tokens pane read those
+rows; no transcript content, message history or memory source is imported.
+`usage_db report` gives program × seat type × model × thinking
 level statistics, a by-phase cut, the refusal events by pool, kind and hour, cache-read
 distributions, drain per seat hour and conditional
 GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db phases` restamps every loaded call. `--program`, `--role`, `--model`, `--level`, `--provider`

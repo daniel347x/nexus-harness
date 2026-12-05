@@ -158,9 +158,10 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuses Meta's ownership grouping (rules.ViewEntries) and its Claude adapter (rules.session_of) for program and Manager-job ownership and Meta's title role parsers for normalized seat labels; the allocator and inbox agent get seats of their own from their launch row (else their Allocator-NNN / Inbox-NNN name); copies each session's launch stamp (the host record's labels, OpenCode metadata) into sessions.stamp_*; carries the host's pre_pass, seat_base and fork_source labels (fork_source conductor: the Conductor fork role), counts each seat's non-quick forks so a forked seat with no own role is a pre-pass and a role-less fork a pre-pass fork; unknowns retain their evidence.,
+#   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; retain native program parent socket and launch stamps without passing agy records through the Claude projector. Existing standing base fork and Manager-job evidence stays unchanged and unknowns retain their evidence.,
 # ]
-def classify_sessions(db, source, records):
+def classify_sessions(db, source, records, native_sessions=()):
+    """Use one ownership and role classifier for existing sessions and normalized native telemetry."""
     from usage_db_turns import launch_stamp
     sessions = []
     forks = {}
@@ -187,7 +188,11 @@ def classify_sessions(db, source, records):
                     s.setdefault("metadata", {})[key] = labels[key]
             first = record.get("fork_first_call") or {}
             forks[s["id"]] = (record.get("forked_from") or labels.get("seat_base"),
-                               labels.get("fork_entry") or first.get("message_id") or labels.get("fork_call"))
+                                labels.get("fork_entry") or first.get("message_id") or labels.get("fork_call"))
+    for session in native_sessions:
+        sessions.append(session)
+        if "stamp_v" in (session.get("metadata") or {}):
+            stamps[session["id"]] = launch_stamp(session["metadata"], warnings)
     # Already ingested native children are real jobs, not part of a Manager's
     # conversation. Supply their parent link to the same shared grouping owner.
     known = {s["id"] for s in sessions}

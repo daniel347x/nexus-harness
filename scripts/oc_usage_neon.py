@@ -60,7 +60,7 @@ def _call(row, native):
         raise api.ProviderError("Neon invocation has an unknown completion or model")
     step, stamp = row.get("step_index"), _moment(row.get("created_at"))
     counts = [row.get(key) for key in ("input_tokens", "cache_read_tokens", "output_tokens")]
-    if (type(step) is not int or step < 0 or stamp is None
+    if (not isinstance(native, str) or not native or type(step) is not int or step < 0 or stamp is None
             or any(type(n) is not int or n < 0 for n in counts)):
         raise api.ProviderError("Neon invocation has missing or invalid identity, timestamp or token counts")
     return {"native": native, "step": step, "at": stamp, "tokens": counts, "model": row["model"]}
@@ -110,17 +110,27 @@ def _transcript(path, native, cached):
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read only hook-recorded Neon transcript paths and token scalars from the existing host store; cache unchanged files and corroborate completed invocations by native session and step without copying transcript content or counting replay twice.,
+#   comment=Read hook-recorded Neon transcript paths and token scalars with native-session and step deduplication; strict meter reads reject missing or conflicting evidence while ledger recovery retains known calls with explicit source errors and optional launch metadata, never transcript content.,
 # ]
-def read_calls(path, cache):
-    """One local read-only host snapshot supplies exact file references and corroboration."""
-    calls, stored, sources, executions, possible = {}, {}, [], {}, set()
+def read_calls(path, cache, *, partial=False, include_executions=False):
+    """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
+    calls, stored, sources, executions, possible, errors, rejected = {}, {}, [], {}, set(), [], set()
+
+    def issue(host, error):
+        if not partial:
+            raise error
+        errors.append({"host": host, "reason": api._safe_error(error)})
+
     with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=3)) as db:
         db.execute("BEGIN")
         for host, encoded in db.execute(
-                "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.native_tier.name') "
+                "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.native_tier.name', "
+                "'$.execution_id', '$.model', '$.effort', '$.agent', '$.program', '$.socket', "
+                "'$.parent', '$.labels', '$.first_launched_at') "
                 "FROM agy_records WHERE kind='execution'"):
-            executions[host] = json.loads(encoded)
+            fields = ("native", "tier", "execution_id", "model", "effort", "agent", "program",
+                      "socket", "parent", "labels", "first_launched_at")
+            executions[host] = dict(zip(fields, json.loads(encoded)))
         for (host,) in db.execute(
                 "SELECT DISTINCT host_uuid FROM agy_records WHERE kind='receipt' "
                 "AND json_extract(body,'$.write_intent')=1 "
@@ -130,12 +140,16 @@ def read_calls(path, cache):
                 "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.path') "
                 "FROM agy_records WHERE kind='source'"):
             native, source = json.loads(encoded)
-            if not native or not source:
-                raise api.ProviderError("A host-observed Neon transcript reference is missing")
-            if not isinstance(source, str) or not Path(source).is_absolute():
-                raise api.ProviderError("A host-observed Neon transcript reference is not an absolute path")
-            if host not in executions or executions[host][0] != native:
-                raise api.ProviderError("Neon transcript and execution identities disagree")
+            try:
+                if not native or not source:
+                    raise api.ProviderError("A host-observed Neon transcript reference is missing")
+                if not isinstance(source, str) or not Path(source).is_absolute():
+                    raise api.ProviderError("A host-observed Neon transcript reference is not an absolute path")
+                if host not in executions or executions[host]["native"] != native:
+                    raise api.ProviderError("Neon transcript and execution identities disagree")
+            except api.ProviderError as error:
+                issue(host, error)
+                continue
             sources.append((host, native, source))
         for host, encoded in db.execute(
                 "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
@@ -144,29 +158,80 @@ def read_calls(path, cache):
                 "AND json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
                 "AND json_extract(body,'$.normalized.source')='MODEL'"):
             native, step, model, status, created, fresh, cached, output = json.loads(encoded)
-            if host not in executions or native != executions[host][0]:
-                raise api.ProviderError("Neon invocation and execution identities disagree")
-            call = _call({"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": step,
-                          "model": model, "status": status, "created_at": created,
-                          "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native)
-            if call is not None:
-                possible.add(host)
-                _merge(stored, call)
-    if possible - {host for host, _, _ in sources}:
-        raise api.ProviderError("A possibly submitted Neon execution has no recorded transcript; usage is unknown")
+            try:
+                if host not in executions or native != executions[host]["native"]:
+                    raise api.ProviderError("Neon invocation and execution identities disagree")
+                call = _call({"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": step,
+                              "model": model, "status": status, "created_at": created,
+                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native)
+                if call is not None:
+                    possible.add(host)
+                    _merge(stored, call)
+            except api.ProviderError as error:
+                if native and type(step) is int and (native, step) in stored:
+                    rejected.add((native, step))
+                issue(host, error)
+    for host in possible - {host for host, _, _ in sources}:
+        issue(host, api.ProviderError("A possibly submitted Neon execution has no recorded transcript; usage is unknown"))
     files, hits = {}, 0
-    for _, native, source in sources:
-        parsed, hit = _transcript(source, native, cache)
-        files[source] = parsed
-        hits += int(hit)
-        for call in parsed["calls"]:
-            _merge(calls, call)
-    if any(key not in calls or calls[key] != value for key, value in stored.items()):
-        raise api.ProviderError("Neon transcript and host invocation counts disagree; usage is unknown")
-    return sorted(calls.values(), key=lambda c: c["at"]), {
+    for host, native, source in sources:
+        try:
+            parsed, hit = _transcript(source, native, cache)
+            files[source] = parsed
+            hits += int(hit)
+            for call in parsed["calls"]:
+                try:
+                    _merge(calls, call)
+                except api.ProviderError as error:
+                    rejected.add((call["native"], call["step"]))
+                    issue(host, error)
+        except (OSError, ValueError, api.ProviderError) as error:
+            issue(host, error)
+    host_only = 0
+    for key, value in stored.items():
+        if key not in calls:
+            issue(value["native"], api.ProviderError(
+                "A retained Neon invocation has no matching complete transcript row; history is partial"))
+            calls[key] = value
+            host_only += 1
+        elif calls[key] != value:
+            rejected.add(key)
+            issue(value["native"], api.ProviderError("Neon transcript and host invocation counts disagree; usage is unknown"))
+    for key in rejected:
+        calls.pop(key, None)
+    evidence = {
         "files": files, "cache_hits": hits, "host_invocations": len(stored),
-        "native_invocations": len(calls), "plan_tiers": sorted({e[1] for e in executions.values() if e[1]}),
+        "native_invocations": len(calls), "plan_tiers": sorted({e["tier"] for e in executions.values() if e["tier"]}),
     }
+    if partial:
+        evidence.update(source_errors=errors, host_only_invocations=host_only, conflicting_invocations=len(rejected))
+    if include_executions:
+        evidence["executions"] = executions
+    return sorted(calls.values(), key=lambda c: c["at"]), evidence
+
+
+# @beacon[
+#   id=oc-usage-neon@read_history,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Share the scalar-only native file cache between the strict Neon estimate and token-ledger recovery; every read rechecks the host inventory and file identities, and incomplete recovery is returned with explicit errors rather than a fresh quota value.,
+# ]
+def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False, include_executions=False):
+    """Read token history and optional launch metadata without any native command or source write."""
+    directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
+    cache_path = directory / "neon-native-scalars.json"
+    with api._locked(cache_path):
+        try:
+            cache = json.loads(cache_path.read_text())
+            cache = cache.get("files", {}) if cache.get("schema") == 1 and not force else {}
+        except (OSError, ValueError, AttributeError):
+            cache = {}
+        calls, evidence = read_calls(path or HOST_DB, cache, partial=partial, include_executions=include_executions)
+        try:
+            api._save(cache_path, {"schema": 1, "files": evidence["files"]})
+        except OSError:
+            evidence["cache_error"] = "The local scalar cache could not be saved; this read is not cached."
+        return calls, evidence
 
 
 def parse_neon(calls, now):
@@ -217,25 +282,15 @@ def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False
     current = time.time() if now is None else now
     spec = api.PROVIDERS["neon"]
     account = api._account(label="host", active=None, binding="Account identity unknown; this host's Neon calls")
-    directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
-    cache_path = directory / "neon-native-scalars.json"
     try:
-        with api._locked(cache_path):
-            try:
-                cache = json.loads(cache_path.read_text())
-                cache = cache.get("files", {}) if cache.get("schema") == 1 and not force else {}
-            except (OSError, ValueError, AttributeError):
-                cache = {}
-            calls, evidence = read_calls(path or HOST_DB, cache)
-            parsed = parse_neon(calls, current)
-            parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
-            reading = api._success(spec, account, parsed, current)
-            reading["estimated"] = True
-            try:
-                api._save(cache_path, {"schema": 1, "files": evidence["files"]})
-            except OSError:
-                reading["notes"].append("The local scalar cache could not be saved; this read is not cached.")
-            return reading
+        calls, evidence = read_history(path=path, cache_dir=cache_dir, force=force)
+        parsed = parse_neon(calls, current)
+        parsed["provider_data"].update({key: value for key, value in evidence.items() if key != "files"})
+        reading = api._success(spec, account, parsed, current)
+        reading["estimated"] = True
+        if evidence.get("cache_error"):
+            reading["notes"].append(evidence["cache_error"])
+        return reading
     except Exception as error:  # one failed local source never becomes fresh room or an old estimate
         reading = api._base_reading(spec, account, f"Neon estimate unknown: {api._safe_error(error)}")
         reading["estimated"], reading["notes"] = True, list(NOTES)

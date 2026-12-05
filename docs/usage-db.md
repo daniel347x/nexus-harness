@@ -1,7 +1,7 @@
 # Where the tokens go
 
 `oc.sh usage_db` keeps a permanent, incremental SQLite ledger of model responses
-from OpenCode and native Claude Code. It does not replace `oc.sh usage`, which
+from OpenCode, native Claude Code and Neon on Antigravity. It does not replace `oc.sh usage`, which
 reads subscription meters. It never changes source databases, transcripts,
 accounts or runtime configuration, and makes no model calls. After a call build,
 its coverage check can send a diagnostic notice to the Manager on duty.
@@ -87,7 +87,7 @@ bash scripts/oc.sh usage_db timers --uninstall   # stop and remove; data and bac
 | Timer | Runs | Does |
 |---|---|---|
 | `usage-db-sample` | every 5 minutes | `usage_db sample`: one reading of every subscription meter into `quota_readings` |
-| `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude and the OpenAI tap |
+| `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude, Neon and the OpenAI tap |
 | `usage-db-backup` | daily at 04:30, caught up after a missed day | `usage_db backup` |
 
 Go's real meter is sampled as provider `opencode-go`, account `go`, with `5h`,
@@ -96,14 +96,27 @@ disabled; its old rows remain history. Configured real Go coverage excludes
 those estimates from the allocator, and the Tokens pane joins the estimate to
 the same subscription rather than drawing a second account.
 
-Neon's basic allocator meter is separate from this call ledger: `oc.sh posture`
-reads `oc_usage_neon.py` on the subscription-reader seam. It prices completed
-Neon planner calls in exact native transcript paths recorded by our host's hooks,
-corroborated by the host's retained invocation rows. Only token scalars are cached
-by path, size and modification time; no transcript content is copied. There is no
-credential read, native quota command, backend request, polling loop or host change.
-`oc.sh usage_neon [--json]` reads the same estimate; ordinary `oc.sh usage` and this
-database's Neon call ingestion are not wired in by this bounded meter.
+Neon uses `usage_db_neon.py` in the ordinary build. Each build backfills every
+recoverable completed planner call before its exclusive `until`, including calls
+older than the requested lookback. Stable call IDs are native conversation plus
+step; `session_id` is the separate `agy-` host execution. Program, parent, socket,
+agent and launch stamps join the existing shared session classifier, not a second
+ownership rule. The route is `antigravity`, model `gemini-4-neon`, with effort
+separate. Fresh input, cache read and output are native counts; output includes
+thinking, so reasoning remains unknown and is never added again. Request and
+stream clocks, tools and message history are not supplied by this token-only path.
+
+The ingester and basic allocator meter share `oc_usage_neon.py`: exact transcript
+paths recorded by our host's hooks, corroborated by retained invocation rows.
+Only token scalars are cached by path, size and modification time. Missing files
+can still yield recoverable host rows in the ledger, with explicit partial-coverage
+diagnostics; conflicting calls are skipped, never silently chosen. No native
+directory search, credential read, quota command, backend request, polling loop,
+host change or transcript-content import is involved. Unrecorded conversations
+and removed source history cannot be recovered by this path. The existing views,
+reports and Tokens pane read these ordinary ledger rows on their next refresh.
+`oc.sh usage_neon [--json]` remains the basic quota estimate; ordinary
+`oc.sh usage` is not enrolled.
 
 Every Neon band and reading is labelled **estimated**. The provisional Ultra $200
 calibration is $330 API value per five hours and $1,139 weekly, with $3 fresh input,

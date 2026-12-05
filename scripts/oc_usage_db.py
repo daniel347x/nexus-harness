@@ -40,6 +40,7 @@ from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_
                               ingest_opencode, ingest_tap, ingest_billing)
 from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
+from usage_db_neon import ingest_neon
 from usage_db_report import make_rates, make_report, make_speed_report, render, render_rates, render_speed
 
 
@@ -57,10 +58,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Loads telemetry over a shared interval including gaps, with Claude launch evidence for that interval. Commits passive ChatGPT login observations and their cutoff beside calls, refusals, prices and quota samples, and relabels every session's program shape, line, kind and component (usage_db_lines, never fatal).,
+#   comment=Load existing telemetry over a gap-complete interval plus all recoverable Neon planner history through the same ledger and shared session classifier; retain partial native coverage diagnostics and commit prices quota samples passive login evidence and derived lines without changing source stores.,
 # ]
 def build(db, args, since, until):
-    """Build telemetry and publish the passive login evidence cutoff in the same commit."""
+    """Build telemetry including recoverable Neon history and publish the existing evidence cutoff in one commit."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
@@ -82,7 +83,8 @@ def build(db, args, since, until):
         receipt["opencode"] = ingest_opencode(db, source, since, until)
         receipt["claude"] = ingest_claude(db, args.projects_root, records, since, until,
                                           Path(args.host_db).parent / TIMING_DIR)
-        receipt["classification"] = classify_sessions(db, source, records)
+        receipt["neon"], native_sessions = ingest_neon(db, args.host_db, since, until)
+        receipt["classification"] = classify_sessions(db, source, records, native_sessions)
         # Turns and tool calls of every session whose live source changed (usage_db_turns); never fatal.
         try:
             receipt["turns"] = ingest_turns(db, source, records, args.projects_root, args.host_db, since, until)
