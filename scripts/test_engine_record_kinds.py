@@ -146,3 +146,14 @@ def test_explicit_record_evidence_survives_outside_live_roots():
     }
     assert classify({"name": "[ap:REC] Unusual artifact #prog-spec"})["kind"] == "spec"
     assert classify({"name": "[ap:REC] Unusual artifact", "note": "dispatch: {}"})["kind"] == "socket"
+
+
+def test_a_saved_baton_is_not_the_current_conductor_state_from_its_yaml_key():
+    saved = {"name": "[ap:D88U9N] Prior live baton · v2401 · before Conductor 305 reconciliation #frozen",
+             "note": "```yaml\nconductor_state:\n  version: 2401\n```"}
+    current = {"name": "[ap:CURRENT] ⚙️ ConductorState · v2530"}
+    # The list defines conductor_state as the current leading edge, not every
+    # verbatim snapshot carrying that YAML key.
+    assert classify(saved, [current, ROOT]) == {
+        "kind": "unknown", "family": "unknown", "program": "[ap:PROGRAM]", "rule": None,
+    }

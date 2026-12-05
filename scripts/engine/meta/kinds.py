@@ -91,8 +91,7 @@ _GATE_KINDS = {"decision": "decision", "result": "socket", "partial": "socket",
                "consolidation": "consolidation", "verdict": "verdict", "audit verdict": "verdict"}
 _KEY_KINDS = {"conductor_log": "log", "conductor_run": "log", "conductor_return": "log",
               "relay_record": "log", "conductor_report": "report", "dispatch": "socket",
-              "resolved_dispatch": "socket", "conductor_state": "conductor_state",
-              "stage_configuration": "spec"}
+              "resolved_dispatch": "socket", "stage_configuration": "spec"}
 _TAGS = re.compile(r"(?:^|\s)#([\w-]+)(?=\s|$)")
 _FENCE = re.compile(r"^(`{3,}|~{3,})(yaml|yml)?[ \t]*\n(.*?)^\1[ \t]*$", re.M | re.S)
 
