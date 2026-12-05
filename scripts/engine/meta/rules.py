@@ -1598,7 +1598,7 @@ def _envelope(items: list, coverage: dict, read_at) -> dict:
 #   id=engine-meta@program_records,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U04 (06TT8A §6.3, §6.4): at index time, the typed and legacy part of a program's waits, milestones and stop, pure over what Meta already read: quick_state, the one card read (its typed waits, milestones and stop and its resumed_how) and the row's earlier records (previous). Legacy waits from quick_state (a quick program halted on its question) or the card (a full program's halted Result not ended by an accepted resume), keyed by wait_key at the open episode's stop.anchor (else next), each identity key ended only by a positive record (superseded, resumed, finished); a converted legacy source is not listed. Coverage per source: an unreadable card keeps its last good reading stale (unknown with none); a resume stamped before U04 makes the card source unknown; a quick_state the card contradicts reads conflict. It owns only these three readings: U03's resume and pause keeping stays Meta's.,
+#   comment=U04 (06TT8A §6.3, §6.4): at index time, the typed and legacy part of a program's waits, milestones and stop, pure over what Meta already read: quick_state, the one card read (its typed waits, milestones and stop and its resumed_how) and the row's earlier records (previous). Legacy waits from quick_state (a quick program halted on its question) or the card (a full program's halted Result not ended by an accepted resume), keyed by wait_key at the open episode's stop.anchor (else next), each identity key ended only by a positive record (superseded, resumed, finished); a converted legacy source is not listed. An ending read from an ok source is kept for the open episode until the next stop closes it (S3ICPQ A1: a card wait's resumed or finished; a quick_state wait's resumed or finished once quick_state no longer names its question), so a newer halted record never reopens an ended episode: with every id of its identity ended the episode is over and a halt read now is keyed at next. quick_state still naming the question is the same halt, and superseded is read from the live question; neither is kept. Coverage per source: an unreadable card keeps its last good reading stale (unknown with none); a resume stamped before U04 makes the card source unknown; a quick_state the card contradicts reads conflict. It owns only these three readings: U03's resume and pause keeping stays Meta's.,
 # ]
 def program_records(quick: dict | None, card: dict | None, card_why: list, previous: dict | None, *, core: str,
                     read_at: float) -> dict:
@@ -1606,8 +1606,10 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
     program), ``card`` the raw card record from the read that fills ``records.card`` (None when there is none, or it
     could not be read), ``card_why`` why it could not be read (empty: read), ``previous`` the row's earlier records
     (stale-keeping), ``core`` the program's CORE, ``read_at`` this reading's time. The waits envelope holds every typed
-    item and carries the program's ``[ap:CORE]`` for ``finish_records`` (which drops it); no other reader sees this
-    index-time form."""
+    item and carries the program's ``[ap:CORE]`` for ``finish_records`` (which drops it), and, while the card record's
+    stop is an open episode, the lasting endings read for its legacy keys (``endings``: {anchor, ids}, the next
+    reading's memory of them until a stop closes that episode; ``finish_records`` drops it too); no other reader sees
+    this index-time form."""
     ref = f"[ap:{core}]"
     previous = previous if isinstance(previous, dict) else {}
     before = previous.get("waits") if isinstance(previous.get("waits"), dict) else {}
@@ -1629,8 +1631,14 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
         sources["typed"] = "unknown"
         reasons.append((("typed",), typed_why))
     episode = stop if stop is not None and stop.get("ended") is None else None
-    anchor = int(episode["anchor"]) if episode else "next"
     identity = list(episode["identity"]) if episode else []
+    # A1 ([ap:S3ICPQ]): the lasting endings an earlier reading read for this open episode's legacy keys, kept until a
+    # stop closes it; once every id of its identity ended (kept, or a typed item's own ending) the episode is over, and
+    # a halt read now is a new wait keyed at next, never the old episode's key reopened
+    endings = _kept_endings(before.get("endings"), episode)
+    typed_ended = {i for w in waits if w.get("ended") is not None for i in (w.get("id"), w.get("from")) if i}
+    closed = bool(endings) and all(i in endings or i in typed_ended for i in identity)
+    anchor = int(episode["anchor"]) if episode and not closed else "next"
     words_before = {w["id"]: w.get("words") for w in before_items}
     legacy = []
 
@@ -1647,7 +1655,7 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
             if key == current or _source_of(key) != "quick_state":
                 continue
             why = "superseded" if current else ends.get(state)
-            ended = _ended(updated, why, current if current else ref) if why else None
+            ended = endings.get(key) or (_ended(updated, why, current if current else ref) if why else None)
             legacy.append(_legacy(key, "quick_state", ref, words_before.get(key), since_of(key), ended))
         if current:
             legacy.append(_legacy(current, "quick_state", ref, _words(question), since_of(current), None))
@@ -1677,7 +1685,7 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
             for key in identity:
                 if _source_of(key) == "card":
                     legacy.append(_legacy(key, "card", ref, text if key == current else words_before.get(key),
-                                          since_of(key), ending))
+                                          since_of(key), ending if key == current else endings.get(key) or ending))
             if current and ending is None and current not in identity:
                 legacy.append(_legacy(current, "card", ref, text, None, None))
         else:
@@ -1691,7 +1699,18 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
                  and _source_of(w["from"], core) is not None}
     items = sorted(waits + [w for w in legacy if w["source"] not in converted], key=lambda w: w["id"])
     wait_coverage = _coverage(sources, reasons, read_at=read_at, kept=kept)
-    return {"waits": {**_envelope(items, wait_coverage, read_at), "program": ref},
+    lasting = {}
+    if episode:   # the endings the next reading keeps (A1): those kept already, and lasting ones read now from ok sources
+        asked = quick.get("question") if quick is not None else None
+        for w in legacy:
+            if w["id"] not in identity or w.get("ended") is None:
+                continue
+            if w["id"] in endings or (sources.get(w["source"]) == "ok" and w["ended"].get("why") in (
+                    "resumed", "finished") and (w["source"] == "card" or not asked or wait_key(
+                    core, "quick_state", int(episode["anchor"]), asked) != w["id"])):
+                lasting[w["id"]] = w["ended"]
+    memory = {"endings": {"anchor": int(episode["anchor"]), "ids": lasting}} if lasting else {}
+    return {"waits": {**_envelope(items, wait_coverage, read_at), "program": ref, **memory},
             "milestones": _envelope(milestones, _coverage({"typed": sources["typed"]}, reasons, read_at=read_at,
                                                           kept=kept), read_at),
             "stop": stop}
@@ -1707,6 +1726,17 @@ def _source_of(key, core: str | None = None) -> str | None:
     except (TypeError, ValueError):
         return None
     return source if core is None or found == str(core).upper() else None
+
+
+def _kept_endings(memory, episode: dict | None) -> dict:
+    """The lasting endings an earlier reading kept (``program_records``' index-time ``endings``) for the open
+    ``episode``'s legacy keys: only while the card record's stop is still that episode (its anchor), only for ids in
+    its identity and only positive endings; {} otherwise (no episode open, a stop that moved on, a restored record)."""
+    if not episode or not isinstance(memory, dict) or memory.get("anchor") != episode.get("anchor"):
+        return {}
+    identity = set(episode.get("identity") or ())
+    return {i: dict(e) for i, e in (memory.get("ids") if isinstance(memory.get("ids"), dict) else {}).items()
+            if i in identity and isinstance(e, dict) and e.get("why") in ENDINGS}
 
 
 # @beacon[

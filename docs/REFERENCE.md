@@ -1342,9 +1342,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   wait has a typed identity (a quick program's halt question, or a decision the Docket wrote), a halt rings only when a
   new open wait joins (a removal or a reorder never does): a changed question rings, and on the same open waits a
   net-new Owed row still rings while an Owed only reworded or shrunk does not. Each new wait rings once, its once key
-  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's stop, its
-  once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a Conductor handover
-  or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the watch's to tell. A
+  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's open stop
+  episode, its once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a
+  Conductor handover or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the
+  watch's to tell. A question rewritten only in its spacing is the same wait; the same question asked after its episode
+  ended is a new one ([program cards](program-cards.md)). A
   full program halted on its card and a quick halt naming no question have no typed identity, and a program whose
   waits do not read `ok` cannot show one: their stops are classified exactly as before (a full program's re-stop after
   Dan's or a Manager's word still rings `stalled`; a new matter on its card is never silenced). Then every readable

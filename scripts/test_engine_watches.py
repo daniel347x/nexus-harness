@@ -1395,3 +1395,123 @@ def test_a_quick_halt_naming_no_question_carries_no_typed_identity():
     run(sb, world.turn("done", state="halted", card_state="halted", card_at=T0 + 1), T0)
     facts = held(store)
     assert facts["waits"] is None and facts["open"] == [key(None, stopped()["anchor"])]
+
+
+# ------------------------------------------------------------------ U04 audit repair ([ap:S3ICPQ] A1 and A2)
+
+def test_a_full_program_halting_after_a_positive_running_result_opens_a_new_episode():
+    """A1 ([ap:S3ICPQ], [ap:QR6JQE] F1): a full program's halt opens episode A; Program Core reads its positive running
+    Result as A ended resumed, and keeps that ending when its next halted Result is read, so that halt opens episode B
+    at its own stop's anchor with one stop, never A's anchor or count, and no since (nothing says when B began); a
+    re-stop counts B alone. The view, which the CLI and the Docket seam read, shows B. Its rings stay today's (a card
+    wait carries no typed identity, R1)."""
+    store, world = Store.memory(), World(full=True)
+    sb = W.Watches(store)
+    watched(store)
+    run(sb, world.turn("done", card_state="halted", card_at=T0 + 1), T0)
+    a = stopped()
+    run(sb, world.turn("running", "2:dan", WORD["dan"], card_state="running", card_at=T0 + 601), T0 + 600)
+    assert world.meta.program(PROG).records["stop"]["ended"] == {"at": T0 + 601, "why": "resumed", "ref": PROG}
+    run(sb, world.turn("done", card_state="halted", card_at=T0 + 701), T0 + 700)
+    b = stopped()
+    assert b["anchor"] != a["anchor"] and (b["anchor"], b["stops"], b["since"]) == (int(b["last_at"]), 1, None)
+    assert b["identity"] == [key(None, b["anchor"], source="card")]
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", card_at=T0 + 901), T0 + 900)
+    again = stopped()
+    assert (again["anchor"], again["stops"], again["since"], again["identity"]) == (b["anchor"], 2, None, b["identity"])
+    view = world.meta.program(PROG)
+    assert view.records["stop"]["anchor"] == rules.rebuild_reading(view)["stop"]["anchor"] == b["anchor"]
+    assert [r["kind"] for r in world.rings] == ["halt", "stalled", "stalled"]
+
+
+def test_a_quick_program_halting_on_its_question_after_its_finish_opens_a_new_episode():
+    """A1 ([ap:S3ICPQ], [ap:QR6JQE] F1): a quick program halts on its question in episode A, then genuinely finishes
+    (quick_state done with a Result, its question cleared), read as A finished; later authorized work halts on the same
+    question: a new halt, told once under episode B's key, its Stop B at that stop's own anchor with one stop and its
+    since (the watch held no open wait before that turn). A's anchor, count and key never reach B; a re-stop counts B
+    alone and rests."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    a = stopped()
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", state="done", question=None, result="[ap:RESLT1]", landed="Result",
+                       heading="9:## Result", card_state="done", card_at=T0 + 701), T0 + 700)
+    assert world.meta.program(PROG).records["stop"]["ended"]["why"] == "finished"
+    run(sb, world.turn("running", "3:dan", WORD["dan"], state="running", question=None, result=None, landed=None,
+                       heading=None, card_state="running", card_at=T0 + 801), T0 + 800)
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 901), T0 + 900)
+    b = stopped()
+    assert [r["kind"] for r in world.rings] == ["halt", "result", "halt"]
+    assert b["anchor"] != a["anchor"] and (b["anchor"], b["stops"], b["since"]) == (int(b["last_at"]), 1, b["last_at"])
+    assert b["identity"] == [key(QUESTION, b["anchor"])] and told(store, key(QUESTION, b["anchor"])) == "told"
+    run(sb, world.turn("running", "4:dan", WORD["dan"]), T0 + 1000)
+    run(sb, world.turn("done", card_at=T0 + 1101), T0 + 1100)
+    again = stopped()
+    assert (again["anchor"], again["stops"], again["since"]) == (b["anchor"], 2, b["since"])
+    assert len(world.rings) == 3 and rested_said(store) == ("rested after Dan's ruling, still waiting on the same "
+                                                            "open wait(s)")
+
+
+def test_a_question_answered_and_asked_again_is_a_new_halt():
+    """A1 with A2: a Conductor clears its question when it is answered ([ap:XUWU84]). Halted on its question, answered
+    (back at work, quick_state running with its question cleared, read at a turn end), then halted on the same words:
+    a new halt in a new episode, told once under its new key. A stretch at work that still names the question is the
+    same unanswered halt and rests (the preserved back-from-running case)."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    a = stopped()
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("waiting", state="running", question=None, card_state="running", card_at=T0 + 651), T0 + 650)
+    run(sb, world.turn("done", state="halted", question=QUESTION, card_state="halted", card_at=T0 + 701), T0 + 700)
+    b = stopped()
+    assert [r["kind"] for r in world.rings] == ["halt", "halt"] and b["anchor"] != a["anchor"] and b["stops"] == 1
+    assert b["identity"] == [key(QUESTION, b["anchor"])]
+
+
+def test_a_whitespace_only_question_rewrite_never_retells_the_same_wait():
+    """A2 ([ap:S3ICPQ], [ap:QR6JQE] F2): in identity mode a told quick halt is told through its open wait, Program Core's
+    canonical key (its question whitespace-collapsed), never through the raw question's text. Rewriting only the
+    question's whitespace, then restoring it, keeps the normalized key, the open wait set, the episode and the Owed,
+    with coverage ok and no restore: one telling, then rests, never halt, question, question."""
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb, owed=OWED)
+    anchor = stopped()["anchor"]
+    spaced = QUESTION.replace(" ", "  ")
+    assert rules.wait_key(W._core(PROG), "quick_state", anchor, spaced) == key(QUESTION, anchor)
+    for n, question in ((2, spaced), (3, QUESTION)):
+        run(sb, world.turn("running", f"{n}:dan", WORD["dan"]), T0 + 200 * n)
+        run(sb, world.turn("done", question=question, card_at=T0 + 200 * n + 101), T0 + 200 * n + 100)
+        records = world.meta.program(PROG).records
+        assert records["waits"]["coverage"]["state"] == "ok" and records["stop"]["anchor"] == anchor
+        assert rules.open_waits(records, typed_identity=True) == (key(QUESTION, anchor),)
+        assert held(store)["waits"] == [key(QUESTION, anchor)] and held(store)["owed"] == sorted(OWED)
+        assert [r["kind"] for r in world.rings] == ["halt"]
+        assert rested_said(store) == "rested after Dan's ruling, still waiting on the same open wait(s)"
+    assert (stopped()["anchor"], stopped()["stops"]) == (anchor, 3)
+
+
+def test_a_genuinely_different_question_still_rings_once():
+    """A2: in identity mode a halted reading's question is its open wait (Program Core's canonical key), so a different
+    normalized question is a new wait and rings once, as a halt, and that question's own whitespace rewrite then rests;
+    a different question asked at work, which no wait carries, still rings as a question."""
+    k1, k2 = key(QUESTION, int(T0)), key(Q2, int(T0))
+    told_ = {**HALTED, "waits": [k1], "open": [k1]}
+    assert W.facts_changed(told_, {**told_, "question": QUESTION.replace(" ", "  ")}) == []
+    assert W.facts_changed(told_, {**told_, "question": Q2, "waits": [k2], "open": [k2]}) == ["halt"]
+    assert W.facts_changed(snap(question="Which schema?", waits=[], open=[]),
+                           snap(question="Which schema, now?", waits=[], open=[])) == ["question"]
+    store, world = Store.memory(), World()
+    sb = W.Watches(store)
+    halted_once(store, world, sb)
+    run(sb, world.turn("running", "2:dan", WORD["dan"]), T0 + 600)
+    run(sb, world.turn("done", question=Q2, card_at=T0 + 701), T0 + 700)
+    b = stopped()
+    assert [r["kind"] for r in world.rings] == ["halt", "halt"] and b["identity"] == [key(Q2, b["anchor"])]
+    run(sb, world.turn("running", "3:dan", WORD["dan"]), T0 + 800)
+    run(sb, world.turn("done", question=Q2.replace(" ", "  "), card_at=T0 + 901), T0 + 900)
+    assert [r["kind"] for r in world.rings] == ["halt", "halt"]
+    assert (stopped()["anchor"], stopped()["stops"]) == (b["anchor"], 2)
