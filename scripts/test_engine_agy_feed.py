@@ -579,6 +579,8 @@ def test_neon_conductor_registry_row_is_recognized_by_acting_conductor_acting_ro
         assert why == "" and cond == {"session": AGY2, "number": 1, "state": "busy"}
         found_row, row_why = rules.acting_row(view, [row])
         assert row_why == "" and found_row == row
+    assert env.meta.session(AGY2).conductor == AGY2
+    assert rules.is_conductor_session(rules.agy_session(env.host.cards[AGY2])) is True
 
     # Antigravity outage → UNKNOWN, never 'no live session'
     env.host.down = True
@@ -616,9 +618,11 @@ def test_neon_conductor_registry_row_is_recognized_by_acting_conductor_acting_ro
     env.host.put(OTHER, role="worker", program=PROG, socket=SOCK,
                  labels={"program": PROG, "kind": "conductor", "result_required": "false"}, phase="running")
     assert inbox.describe_target(OTHER)["conductor"] is False
+    assert rules.is_conductor_session(rules.agy_session(env.host.cards[OTHER])) is False
     env.host.put(OTHER, role="worker", program=PROG, socket=SOCK,
                  labels={"program": PROG, "standing_role": "conductor", "fork_source": "conductor"}, phase="running")
     assert inbox.describe_target(OTHER)["conductor"] is False
+    assert rules.is_conductor_session(rules.agy_session(env.host.cards[OTHER])) is False
 
     # watch(agy-id) and watch([ap:PROG]) each register conductor=True on AGY2 (and reuse on the same store)
     by_sid = inbox.watch(AGY2, now=T0 + 15, state_dir=tmp_path)

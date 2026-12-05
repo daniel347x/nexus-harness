@@ -1683,15 +1683,18 @@ AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "occupied"
 #   id=engine-meta@_antigravity_row,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One host AgyCard as Meta's session row (Neon Piece 1 IA22MR §3.3): its relationships through rules.agy_session (the one vocabulary: program, socket, parent, kind, role, title), backend antigravity, busy as the host derives it (starting or running), its newest input and recency; its facts keep the stored native facts verbatim (owner, durability, state, phase, occupied, own turn, tasks, pending inputs, the stored delivery summary, terminal_error, reasons, native id, generation) with their freshness (agy_version, updated_at: a card grows no fresher by being read) and the launch boundary a watch checks a Result against (the socket as launched, the first input, result_boundary).,
+#   comment=One host AgyCard as Meta's session row (Neon Piece 1 IA22MR §3.3): its relationships through rules.agy_session (the one vocabulary: program, socket, parent, kind, standing_role, role, stamped line and leg, title), backend antigravity, busy as the host derives it (starting or running), its newest input and recency; its facts keep the stored native facts verbatim (owner, durability, state, phase, occupied, own turn, tasks, pending inputs, the stored delivery summary, terminal_error, reasons, native id, generation) with their freshness (agy_version, updated_at: a card grows no fresher by being read) and the launch boundary a watch checks a Result against (the socket as launched, the first input, result_boundary).,
 # ]
 def _antigravity_row(card: dict) -> dict:
     s = rules.agy_session(card)
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     md = s.get("metadata") or {}
+    stamp = oc_stamp.read_launch_stamp(labels) or {}
+    leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
     return {"id": card.get("id"), "backend": "antigravity", "socket": _core(card.get("socket") or md.get("socket")),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
+            "line": vocab.line_of(labels), "leg": leg,
             "title": s.get("title"), "created": card.get("created"), "last_input": card.get("last_input_uuid"),
             "last_input_at": card.get("last_input_at"), "recency": card.get("recency"),
             "archived": 1 if card.get("archived") else 0, "busy": 1 if card.get("busy") else 0,

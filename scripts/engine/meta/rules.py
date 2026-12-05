@@ -117,10 +117,12 @@ def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
 #   id=engine-meta@is_conductor_session,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one typed Conductor check across OpenCode sessions and Claude host records: registry binding (when given), else kind/role conductor or top-level conductor agent, excluding Conductor forks (fork_source conductor) and seat/helper/warm/fork kinds; never parses titles.,
+#   comment=The one typed Conductor check across OpenCode sessions, Claude host records and Antigravity cards: registry binding (when given), else for Antigravity standing_role/role conductor (never keyed on kind, keeping role worker), and for Claude/OpenCode kind/role conductor or top-level conductor agent, excluding Conductor forks (fork_source conductor) and non-Antigravity seat/helper/warm/fork kinds; never parses titles.,
 # ]
 def is_conductor_session(session: dict, numbers=None) -> bool:
-    """Whether ``session`` (OpenCode session or Claude host record) is a Conductor, from typed facts alone."""
+    """Whether ``session`` (OpenCode session, Claude host record or Antigravity card) is a Conductor, from typed facts
+    alone. Antigravity Conductors keep ``role: worker`` and carry ``standing_role: conductor`` (never keyed on
+    ``kind``)."""
     if not isinstance(session, dict):
         return False
     sid = session.get("id") or session.get("execution_id")
@@ -128,9 +130,15 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
         return True
     md = metadata(session)
     labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
-    kind = md.get("kind") or labels.get("kind")
     fork_source = md.get("fork_source") or labels.get("fork_source")
-    if fork_source == "conductor" or kind in ("seat", "helper", "warm", "fork"):
+    if fork_source == "conductor":
+        return False
+    backend = session.get("backend") or md.get("backend") or (backend_of(sid) if sid else None)
+    if backend == "antigravity":
+        standing_role = md.get("standing_role") or labels.get("standing_role")
+        return standing_role == "conductor" or session.get("role") == "conductor"
+    kind = md.get("kind") or labels.get("kind")
+    if kind in ("seat", "helper", "warm", "fork"):
         return False
     if kind == "conductor" or session.get("role") == "conductor":
         return True

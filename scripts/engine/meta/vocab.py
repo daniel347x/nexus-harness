@@ -217,7 +217,7 @@ def antigravity(start: Start, **own) -> tuple[dict, dict]:
 #   id=engine-meta@metadata_of,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A Claude host record's relationships in the OpenCode spelling (the read half of the two spellings; rules.session_of, Meta's Claude adapter, reads through it): program from the record or its program_core label, socket, kind (else a helper or base role), quick, quick_program, parent seat, the Conductor's id (conductor_id label, else owning_conductor) and number, Manager Session, seat role, fork source and the stamped line.,
+#   comment=A Claude or Antigravity host record's relationships in the OpenCode spelling (the read half of the two spellings; rules.session_of and rules.agy_session read through it): program from the record or its program_core label, socket, kind (else a conductor, helper or base role), standing_role, quick, quick_program, parent seat, the Conductor's id (conductor_id label, else owning_conductor) and number, Manager Session, seat role, fork source (forked_from and fork_source) and the stamped line.,
 # ]
 def metadata_of(record: dict) -> dict:
     """The relationship keys of one Claude host record (or a Catalog card in the record's names), spelled as OpenCode
@@ -231,6 +231,7 @@ def metadata_of(record: dict) -> dict:
     return {
         "program": record.get("program") or (f"[ap:{core}]" if core else None), "socket": record.get("socket"),
         "kind": labels.get("kind") or (role if role in ("conductor", "helper", "base") else None),
+        "standing_role": labels.get("standing_role"),
         "quick": labels.get("quick"),
         "quick_program": labels.get("quick_program"),
         "parent_seat": record.get("parent") or labels.get("parent_seat"),
@@ -239,6 +240,7 @@ def metadata_of(record: dict) -> dict:
         "seat_role": labels.get("seat_role"),
         # A fork's base: a Manager's quick fork worker is grouped under that Manager (the ladder's "fork source").
         "forked_from": record.get("forked_from"),
+        "fork_source": labels.get("fork_source"),
         "line": clean_line(labels.get("line")),
     }
 
