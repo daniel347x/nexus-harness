@@ -209,7 +209,7 @@
           fx.messages.set(rec.nativeId,{id:rec.nativeId,sessionID:rec.intent.target.sessionId,type:'user',delivery:rec.intent.delivery,
             box:fx.busy?'pending':'delivered',text,payload:{text}});
           if(fx.lossSendOnce){fx.lossSendOnce=false;return json(env({error:'fixture lost Send reply'}),503);}
-          data=enrich(rec);
+          data=env(enrich(rec));
         }else if(u.pathname==='/api/opencode/launch-manager'){
           fx.launches.push(body);const rec=fx.ops.get(body.operationId);
           if(fx.launchGate){fx.launchHeld=true;await fx.launchGate;fx.launchHeld=false;}

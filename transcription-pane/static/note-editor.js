@@ -9,7 +9,7 @@
   'use strict';
   const LIMIT = 16000;
   const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', awake: null, notify: null };
-  let current = null, serial = 0, subscribed = false;
+  let current = null, serial = 0, subscribed = false, unobserve = null;
   const statuses = new Map(), watchers = new Set(), announced = new Map(), descriptors = new Map();
   const DONE_MS = 1600;
   const WRITER_MODELS = opcRefineResolver.WRITER_MODEL_OPTIONS;
@@ -682,7 +682,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Open any shared note host over its core pill and original base on both devices. A previously unseen note remains readable without claiming another tab's core; explicit Take back opens it on the latest snapshot. Save and RA&S close at admission; rows derive pending or failed status from core work. Retained operations stay selectable after reopen and late acknowledgement leaves later words alone. Cancel discards changed edits into the one bin without a question; confirmed Delete uses empty Save with Undo. Only the new snapshot restores words, never old edit records.,
+  //   comment=Open any shared note host over its core pill and original base on both devices. A previously unseen note remains readable without claiming another tab's core; explicit Take back opens it on the latest snapshot. Save and RA&S close at admission; rows derive pending or failed status from core work through a realm-lifetime subscription. Retained operations stay selectable after reopen and late acknowledgement leaves later words alone. Cancel discards changed edits into the one bin without a question; confirmed Delete uses empty Save with Undo. Only the new snapshot restores words, never old edit records.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null, base } = args;
@@ -809,9 +809,10 @@
     document.addEventListener('selectionchange', state.onSelection); window.addEventListener('keydown', state.onKey, true);
     current = state; descriptors.set(boxId, state); register(state);
     if (statuses.get(key)?.status === 'failed') mark(key, '', null);
-    state.mount = opcComposerView.mount({ composer: c, box: boxId, textarea: box, ...controls, restoreButton: restore, cancelSend: structureCancel, ownerStatus,
-      status: structureText, resized: () => count(state), notice: (text, error) => say(state, text, error) });
-    if (!subscribed) { subscribed = true; c.subscribe(observe); }
+    state.binding = { composer: c, box: boxId, textarea: box, ...controls, restoreButton: restore, cancelSend: structureCancel, ownerStatus,
+      status: structureText, resized: () => count(state), notice: (text, error) => say(state, text, error) };
+    state.mount = opcComposerView.mount(state.binding);
+    if (!subscribed) { subscribed = true; unobserve = c.subscribe(observe); }
     state.unwatch = c.subscribe(paint);
     document.body.classList.add('opc-note-open'); document.body.append(layer);
     try { box.focus({ preventScroll: true }); box.setSelectionRange(box.value.length, box.value.length); } catch (_) {}
@@ -842,6 +843,21 @@
   }
   if (globalThis.addEventListener) liftTaps(event =>
     current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null);
+  // A closed window still observes background work, but a removed document must
+  // not leave that observer attached to the parent composer's live publisher.
+  globalThis.addEventListener?.('pagehide', () => {
+    unobserve?.(); unobserve = null; subscribed = false;
+    current?.unwatch?.(); current?.mount?.destroy();
+    if (current) { current.unwatch = null; current.mount = null; }
+  });
+  globalThis.addEventListener?.('pageshow', event => {
+    if (!event.persisted) return;
+    if (descriptors.size && !subscribed) { subscribed = true; unobserve = composer().subscribe(observe); }
+    if (current && !current.mount) {
+      current.mount = opcComposerView.mount(current.binding);
+      current.unwatch = composer().subscribe(paint);
+    }
+  });
   globalThis.opcRefineCore?.watchThinkingWarning(() => { if (current) paint(); });
   globalThis.opcNoteEditor = Object.freeze({
     open, close, isOpen: () => !!current,
