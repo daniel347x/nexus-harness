@@ -2,9 +2,9 @@
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
-// Dan taps RA&S, picks Refine, then Send or After ---, then Send in its pop-up, and walks away: it refines that passage and,
-// only when that Refine applied its result, sends the whole box once through the ordinary journalled Send; every stop keeps
-// the text and says nothing was sent. The actual
+// Dan taps RA&S, picks Refine, then Send or After ---, then Send in its pop-up, and walks away: that pill freezes with the
+// words and the destination it captured, a fresh pill takes the next words, and only when that Refine applied its result does
+// one retained-id Send carry the whole captured box. Every stop keeps the words and says nothing was sent. The actual
 // m.html/m.css/m.js and shared modules at Dan's iPhone size (428×751); the Claude host, OpenCode and the provider call are
 // inert fixtures (each Refine's provider call is held here until answered, failed or cancelled), the Screen Wake Lock a
 // recorded stub, and the keyboard-up tap one trusted touch through run_phone_device_browser.cjs. Each section's own
@@ -12,9 +12,11 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
-  // A section that stops leaves no Refine running into the next one (on older code a tap on RA&S starts one at once).
+  // A section that stops leaves no core job running into the next one: its pills are cancelled through the
+  // real composer, and the wait is only the remaining real work (never while a Send is deliberately held).
   const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);
-    const s=window.rsFixture?.api?.state;if(s?.refineAbort){s.refineAbort.abort();await until(()=>!s.refineAbort&&!s.sending,'the stopped section’s Refine').catch(()=>{});}}};
+    const c=window.rsFixture?.composer;if(c){for(const id of Object.keys(c.state().pills))if(['refine','chunk'].includes(c.state().pills[id].work[0]?.kind))c.cancelRefine(id);
+      if(!c.state().sendingNow)await until(()=>Object.values(c.state().pills).every(p=>!p.work.length&&p.phase!=='sending'),'the stopped section’s core work').catch(()=>{});}}};
   try{
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'rs'};await until(()=>window.deviceApplied==='rs','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
@@ -24,7 +26,7 @@
     if (contextService) scripts[5] += '\n' + contextService;
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const fx=window.rsFixture={errors:[],requests:[],unknown:[],calls:[],wake:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,
-      intentPosts:[],sendPosts:[],ops:new Map(),seq:0,witnessBump:false,
+      intentPosts:[],sendPosts:[],savedAtSend:[],ops:new Map(),seq:0,witnessBump:false,
       pin:{leafRef:'leaf-ref-frozen',fileEpoch:'file-epoch-frozen',contextIdentity:'context-identity-frozen'},
       pinMode:'match',leafUuid:null};
     const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
@@ -94,6 +96,9 @@
             executionId:m.executionId,generation:m.generation,leafRef:fx.pin.leafRef,fileEpoch:fx.pin.fileEpoch,contextIdentity:fx.pin.contextIdentity,leafUuid:fx.leafUuid,
             text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]});}
         else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
+          // Observation only, no response change: the pill the one snapshot held for this exact send id at POST entry.
+          fx.savedAtSend=(fx.savedAtSend||[]).concat({id:body.messageUuid,pill:(()=>{try{const snap=JSON.parse(store.get('pane_composer_v1')||'{}').snapshot;
+            return (snap?.pills||[]).find(p=>p.sendId===body.messageUuid)||null;}catch(_){return null;}})()});
           const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
             durable:true,acknowledged:fx.claudeAck,status:fx.claudeAck?'acknowledged':'accepted'};
           fx.claudeReceipts.set(body.messageUuid,receipt);data=env({...id(byRef(body.executionId)),receipt:{...receipt}});}
@@ -115,6 +120,8 @@
             nativeId:'msg_'+String(fx.seq).padStart(12,'0')+'S'+String(fx.seq).padStart(13,'0'),acceptedAt:now,acknowledged:false});}
           data=oc({...fx.ops.get(body.operationId)});}
         else if(u.pathname==='/api/opencode/send'){fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
+          fx.savedAtSend=(fx.savedAtSend||[]).concat({id:body.operationId,pill:(()=>{try{const snap=JSON.parse(store.get('pane_composer_v1')||'{}').snapshot;
+            return (snap?.pills||[]).find(p=>p.sendId===body.operationId)||null;}catch(_){return null;}})()});
           Object.assign(rec,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});data=oc({...rec});}
         else if(u.pathname==='/api/opencode/receipt'){const rec=fx.ops.get(q.operationId);if(!rec)return json(oc({error:'missing'}),404);data=oc({...rec});}
         else{fx.unknown.push(url);throw Error('No real transport permitted: '+url);}
@@ -131,16 +138,25 @@
     }`;
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+toastCss+'\n'+opcLoaderDraftsCss+'\n'+opcLoaderFlowCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5,-1),app+'\nparent.rsFixture.api=phoneManager;']
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5,-1),app+'\nparent.rsFixture.api=phoneManager;parent.rsFixture.composer=opcComposer.get();']
         .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),rs=()=>el('refine-menu');
     const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
+    // The real page core: every word, pill, frozen capture and retained id is read from it, never from a mirror.
+    const composer=()=>w.opcComposer.get(),st=()=>composer().state(),shownPill=()=>st().shown.main,pill=id=>st().pills[id]||null;
+    const saved=id=>{try{const snap=JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot;
+      return snap.pills.find(p=>p.id===id)||null;}catch(_){return null;}};
+    // The core's own live line in #m-structure: the captured Manager, the running job and what follows it.
+    const live=()=>el('structure').querySelector('.m-structure-text').textContent;
     await until(()=>el('managers').children.length===3,'three Manager chips');
     chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId&&el('messages').querySelectorAll('article').length>=6,'Manager A');
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
     const status=()=>el('status').textContent,error=()=>el('status').dataset.error==='true';
-    const settle=()=>until(()=>!api.state.refineAbort&&!api.state.sending,'Refine/Send settle');
+    // Real core work only: no page Send slot and no old refine flag is a settle signal, and this adds no sleep
+    // of its own. Never call it while a Send is deliberately held unresolved; that row waits on its own POST
+    // and phase instead.
+    const settle=()=>until(()=>{const s=st();return !s.sendingNow&&Object.values(s.pills).every(p=>!p.work.length);},'core work');
     const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
     const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
     // RA&S, then one of its two choices (mode 'refine' or 'break'), as two taps.
@@ -215,13 +231,21 @@
       answer(c1,'Alpha, refined.');await settle();
       record('Refine alone applies its result and sends nothing ['+status()+']',box.value==='Alpha, refined.'&&fx.claudePosts.length===posts&&el('refine').textContent==='Refine'&&/^Refined\./.test(status()));
       await edit('cancel this refine');n=fx.calls.length;el('refine').click();await held(n+1);el('refine').click();await settle();
-      record('Refine: a second tap cancels it, the text kept, nothing sent',box.value==='cancel this refine'&&fx.claudePosts.length===posts&&status()==='Refine cancelled; text kept.'&&!error());
+      record('Refine: a second tap cancels it, the words kept, nothing sent, no error ['+status()+']',
+        box.value==='cancel this refine'&&fx.claudePosts.length===posts&&status()==='Refine cancelled; words kept. Nothing sent.'&&!error());
+      // Item 5's own named stale-result case: a Refine on a still-writing pill whose words change meanwhile.
+      await edit('Stale result words');const staleUndo=pill(shownPill()).undo;n=fx.calls.length;el('refine').click();const cs=await held(n+1);
+      await edit('Stale result words, and words Wispr typed meanwhile');answer(cs,'Should not land.');await settle();
+      record('a Refine whose pill was edited meanwhile drops the stale result and keeps the exact later words ['+status()+']',
+        box.value==='Stale result words, and words Wispr typed meanwhile'&&pill(shownPill()).text===box.value&&saved(shownPill()).text===box.value&&
+        pill(shownPill()).note==='The Refine result did not apply; words kept.'&&pill(shownPill()).undo===staleUndo&&saved(shownPill()).undo===staleUndo&&
+        fx.claudePosts.length===posts);
       await edit('Part one, refined.\n\n---\n\npart two raw');n=fx.calls.length;el('refine-break').click();const c2=await held(n+1);
       answer(c2,'Part two, refined.');await settle();
       record('After --- refines only the text after the last --- line and sends nothing ['+JSON.stringify(box.value)+']',
         box.value==='Part one, refined.\n\n---\n\nPart two, refined.'&&fx.claudePosts.length===posts&&c2.options.user.includes('part two raw'));
-      await edit('Send me exactly as dictated.');n=fx.calls.length;el('send').click();
-      await until(()=>fx.claudePosts.length===posts+1,'plain Send');await settle();await until(()=>box.value==='','the ACK clearing the draft');
+      await edit('Send me exactly as dictated.');const plain=shownPill();n=fx.calls.length;el('send').click();
+      await until(()=>fx.claudePosts.length===posts+1,'plain Send');await settle();await until(()=>!pill(plain),'the ACK removing the sent pill');
       record('Send alone sends the box as it is, once, with no Refine call',fx.claudePosts.at(-1).original==='Send me exactly as dictated.'&&fx.calls.length===n&&fx.claudePosts.length===posts+1);
       record('neither Refine, After --- nor Send holds a screen wake lock',fx.wake.length===wake);
     });
@@ -235,7 +259,7 @@
       record('Structure pass: the menu closes and one call reviews the whole draft in STRUCTURE MODE; nothing is sent',
         el('refine-choices').hidden&&String(c.options.user).includes('STRUCTURE MODE')&&String(c.options.user).includes(words)&&fx.claudePosts.length===posts);
       answer(c,'[]');await sleep(300);
-      record('…an answer with nothing to change leaves the draft as it was ['+status()+']',box.value===words&&/nothing to change/.test(status())&&fx.claudePosts.length===posts);
+      record('…an answer with nothing to change leaves the draft as it was and says so ['+status()+']',box.value===words&&/nothing to change/.test(status())&&fx.claudePosts.length===posts);
       const more=words+' And one more sentence, so the draft is no longer as that pass left it.';await edit(more);
       n=fx.calls.length;rs().click();await sleep(30);el('structure-send').click();const c2=await held(n+1);await sleep(100);
       record('Structure pass, then Send: the pass runs first and the Send waits for it ['+status()+']',
@@ -246,94 +270,130 @@
 
     await section('RA&S sends',async()=>{
       const posts=fx.claudePosts.length;fx.wake.length=0;
-      await edit('Dictated raw words, then walk away');let n=fx.calls.length;await ras('break');let c=await held(n+1);
-      record('After ---, then Send: its Refine runs first (Refine… reads Cancel, the choices gone), nothing is posted yet, the screen is held awake, the status says Refine & Send ['+status()+']',
-        rs().textContent==='Cancel'&&rs().dataset.busy==='true'&&el('refine-choices').hidden&&fx.claudePosts.length===posts&&fx.locks()===1&&fx.wake[0]==='request:screen'&&/^Refine & Send · /.test(status()));
+      // The core's own live line for a pill captured with its destination and both its jobs still to run.
+      const rasLine='📤 Waiting to send to Manager-Session-301: now ✨ Refine running · then send';
+      // RA&S freezes the pill shown at the tap and moves the box to a fresh one: capture that pill first.
+      await edit('Dictated raw words, then walk away');let n=fx.calls.length,captured=shownPill();await ras('break');let c=await held(n+1);
+      record('After ---, then Send: its Refine runs first (Refine… reads Cancel, the choices gone), nothing is posted yet, the screen is held awake, and the core names the captured Manager, the running Refine and the queued Send ['+live()+']',
+        rs().textContent==='Cancel'&&rs().dataset.busy==='true'&&el('refine-choices').hidden&&fx.claudePosts.length===posts&&fx.locks()===1&&fx.wake[0]==='request:screen'&&
+        live()===rasLine&&pill(captured).phase==='waiting'&&pill(captured).to?.executionId===A.executionId&&shownPill()!==captured);
       answer(c,'Dictated, refined.');
-      await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await until(()=>box.value==='','the ACK clearing the draft');await sleep(300);
+      await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await until(()=>!pill(captured),'the ACK removing the sent pill');await sleep(300);
       const post=fx.claudePosts.at(-1);
-      record('…then it sends exactly once, the refined text (no --- : the whole box), through the journalled Send, and the draft clears on its ACK ['+JSON.stringify(post.original)+' · '+status()+']',
+      record('…then it sends exactly once, the refined text (no --- : the whole box), through the retained-id Send, and its pill goes on the ACK ['+JSON.stringify(post.original)+' · '+status()+']',
         fx.claudePosts.length===posts+1&&post.original==='Dictated, refined.'&&post.submitted==='Dictated, refined.'&&post.executionId===A.executionId&&!error());
       record('…the outcome releases the wake lock, and the button reads Refine… again',fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='Refine…'&&rs().dataset.busy==='false');
-      await edit('Already refined part.\n…\nnew raw dictation');n=fx.calls.length;await ras('break');c=await held(n+1);
+      await edit('Already refined part.\n…\nnew raw dictation');n=fx.calls.length;captured=shownPill();await ras('break');c=await held(n+1);
       answer(c,'New dictation, refined.');await until(()=>fx.claudePosts.length===posts+2,'After ---, then Send');await settle();
       record('After ---, then Send refines only the text after the iPhone ellipsis and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         c.options.user.includes('new raw dictation')&&fx.claudePosts.at(-1).original==='Already refined part.\n…\nNew dictation, refined.');
-      await until(()=>box.value==='','the ACK clearing the draft');
-      await edit('Keep this. RAW MIDDLE. Keep that.');box.setSelectionRange(11,22);n=fx.calls.length;await ras('break');c=await held(n+1);
+      await until(()=>!pill(captured),'the ACK removing the sent pill');
+      await edit('Keep this. RAW MIDDLE. Keep that.');box.setSelectionRange(11,22);n=fx.calls.length;captured=shownPill();await ras('break');c=await held(n+1);
       answer(c,'Middle, refined.');await until(()=>fx.claudePosts.length===posts+3,'After ---, then Send with a selection');await settle();
       record('with a selection After ---, then Send refines just it and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         fx.claudePosts.at(-1).original==='Keep this. Middle, refined. Keep that.');
-      await until(()=>box.value==='','the ACK clearing the draft');
-      fx.wake.length=0;await edit('Earlier part, raw.\n\n---\n\nlater part, raw');n=fx.calls.length;await ras('refine');c=await held(n+1);
-      record('Refine, then Send: its Refine runs first, the same way (Cancel, held awake, Refine & Send) ['+status()+']',
-        rs().textContent==='Cancel'&&el('refine-choices').hidden&&fx.claudePosts.length===posts+3&&fx.locks()===1&&/^Refine & Send · /.test(status()));
+      await until(()=>!pill(captured),'the ACK removing the sent pill');
+      fx.wake.length=0;await edit('Earlier part, raw.\n\n---\n\nlater part, raw');n=fx.calls.length;captured=shownPill();await ras('refine');c=await held(n+1);
+      record('Refine, then Send: its Refine runs first, the same way (Cancel, held awake, the core line naming the captured Manager, the running Refine and the queued Send) ['+live()+']',
+        rs().textContent==='Cancel'&&el('refine-choices').hidden&&fx.claudePosts.length===posts+3&&fx.locks()===1&&live()===rasLine);
       answer(c,'The whole thing, refined.');await until(()=>fx.claudePosts.length===posts+4,'Refine, then Send');await settle();
       record('…it refines the whole box, --- and all, and sends exactly once the refined whole ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         fx.claudePosts.length===posts+4&&fx.claudePosts.at(-1).original==='The whole thing, refined.'&&fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&!error());
-      await until(()=>box.value==='','the ACK clearing the draft');
-      await edit('Keep this. RAW MIDDLE. Keep that.\n\n---\n\ntail');box.setSelectionRange(11,22);n=fx.calls.length;await ras('refine');c=await held(n+1);
+      await until(()=>!pill(captured),'the ACK removing the sent pill');
+      await edit('Keep this. RAW MIDDLE. Keep that.\n\n---\n\ntail');box.setSelectionRange(11,22);n=fx.calls.length;captured=shownPill();await ras('refine');c=await held(n+1);
       answer(c,'Middle, refined.');await until(()=>fx.claudePosts.length===posts+5,'Refine, then Send with a selection');await settle();
       record('with a selection Refine, then Send refines just it and sends the whole box ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         fx.claudePosts.at(-1).original==='Keep this. Middle, refined. Keep that.\n\n---\n\ntail');
-      await until(()=>box.value==='','the ACK clearing the draft');
+      await until(()=>!pill(captured),'the ACK removing the sent pill');
     });
 
     await section('RA&S stops',async()=>{
       const posts=fx.claudePosts.length;fx.wake.length=0;
-      await edit('Fail me');let n=fx.calls.length;await ras('break');let c=await held(n+1);
+      // A failing job never applied, so it creates no Undo: the pill's own words and snapshot are the only copy.
+      await edit('Fail me');let n=fx.calls.length;const failPill=shownPill();await ras('break');let c=await held(n+1),captured=failPill;
       c.reject(Object.assign(new Error('fixture provider down'),{status:503}));await settle();await sleep(150);
-      record('Refine fails: nothing sent, the text kept, and an error that stays says so ['+status()+']',fx.claudePosts.length===posts&&box.value==='Fail me'&&error()&&
-        status()==='Refine & Send stopped · Refine failed: fixture provider down · text kept. Nothing sent.'&&fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='Refine…');
-      n=fx.calls.length;await ras('refine');c=await held(n+1);c.reject(Object.assign(new Error('fixture provider down'),{status:503}));await settle();await sleep(150);
-      record('…and the same for Refine, then Send ['+status()+']',fx.claudePosts.length===posts&&box.value==='Fail me'&&error()&&
-        status()==='Refine & Send stopped · Refine failed: fixture provider down · text kept. Nothing sent.'&&fx.locks()===0);
-      await edit('Cancel me');n=fx.calls.length;await ras('break');await held(n+1);rs().click();await settle();await sleep(150);
-      record('a tap on Refine… while its RA&S Refine runs (its Cancel) cancels it, opening no menu: nothing sent, the text kept, no error ['+status()+']',fx.claudePosts.length===posts&&
-        box.value==='Cancel me'&&!error()&&el('refine-choices').hidden&&status()==='Refine & Send · Refine cancelled; text kept. Nothing sent.'&&fx.locks()===0);
-      n=fx.calls.length;await ras('refine');await held(n+1);el('refine').click();await settle();await sleep(150);
-      record('the Refine choice cancels a running RA&S too: nothing sent',fx.claudePosts.length===posts&&box.value==='Cancel me'&&/Refine cancelled/.test(status()));
-      n=fx.calls.length;el('refine').click();await held(n+1);rs().click();await settle();await sleep(150);
-      record('a tap on Refine… while Refine alone runs cancels that Refine, as before, opening no menu',fx.claudePosts.length===posts&&box.value==='Cancel me'&&
-        el('refine-choices').hidden&&/Refine cancelled/.test(status()));
-      await edit('Before Wispr');n=fx.calls.length;await ras('break');c=await held(n+1);await edit('Before Wispr, and words Wispr typed meanwhile');
-      answer(c,'Refined too late.');await settle();await sleep(150);
-      record('the draft edited during Refine: nothing sent, the edited text kept, an error that stays ['+status()+']',fx.claudePosts.length===posts&&
-        box.value==='Before Wispr, and words Wispr typed meanwhile'&&error()&&/Manager or text changed.*Nothing sent\.$/.test(status()));
-      await edit('Switch target');n=fx.calls.length;await ras('refine');c=await held(n+1);chip(B.executionId).click();await until(()=>api.state.selected===B.executionId,'B selected');
-      answer(c,'Refined for A.');await settle();await sleep(200);
-      record('another chip during Refine: nothing sent to either Manager, the text kept ['+status()+']',fx.claudePosts.length===posts&&box.value==='Switch target'&&error()&&/Nothing sent\.$/.test(status()));
+      record('Refine fails: nothing sent, the captured words kept, and an error that stays names the real reason ['+status()+']',fx.claudePosts.length===posts&&pill(captured).text==='Fail me'&&saved(captured).text==='Fail me'&&
+        pill(captured).undo===null&&el('original').value===''&&error()&&status()==='Refine failed: fixture provider down · words kept. · Nothing sent.'&&
+        fx.locks()===0&&fx.wake.join(',')==='request:screen,release'&&rs().textContent==='Refine…');
+      d.querySelector('#m-drafts .dr-pick[data-id="'+captured+'"]').click();
+      await until(()=>shownPill()===captured,'the failed Refine pill selected');
+      n=fx.calls.length;await ras('refine');c=await held(n+1);
+      c.reject(Object.assign(new Error('fixture provider down'),{status:503}));await settle();await sleep(150);
+      record('…and the same for Refine, then Send ['+status()+']',fx.claudePosts.length===posts&&pill(captured).text==='Fail me'&&saved(captured).text==='Fail me'&&error()&&
+        status()==='Refine failed: fixture provider down · words kept. · Nothing sent.'&&fx.locks()===0);
+      await edit('Cancel me');n=fx.calls.length;captured=shownPill();await ras('break');await held(n+1);rs().click();await settle();await sleep(150);
+      record('a tap on Refine… while its RA&S Refine runs (its Cancel) cancels it, opening no menu: nothing sent, the captured words kept, no error ['+status()+']',fx.claudePosts.length===posts&&
+        pill(captured).text==='Cancel me'&&!error()&&el('refine-choices').hidden&&status()==='Refine cancelled; words kept. Nothing sent.'&&fx.locks()===0);
+      n=fx.calls.length;await edit('Cancel me again');captured=shownPill();await ras('refine');await held(n+1);el('refine').click();await settle();await sleep(150);
+      record('the Refine choice cancels a running RA&S too: nothing sent, its words kept',fx.claudePosts.length===posts&&pill(captured).text==='Cancel me again'&&!error()&&
+        status()==='Refine cancelled; words kept. Nothing sent.');
+      n=fx.calls.length;await edit('Cancel me alone');captured=shownPill();el('refine').click();await held(n+1);rs().click();await settle();await sleep(150);
+      record('a tap on Refine… while Refine alone runs cancels that Refine, as before, opening no menu',fx.claudePosts.length===posts&&pill(captured).text==='Cancel me alone'&&!error()&&
+        el('refine-choices').hidden&&status()==='Refine cancelled; words kept. Nothing sent.');
+      // Item 5's frozen-pill rule: RA&S captures its words and destination; later dictation lands on a fresh pill.
+      await edit('Before Wispr');n=fx.calls.length;const heldPill=shownPill();await ras('break');c=await held(n+1);
+      await edit('Before Wispr, and words Wispr typed meanwhile');
+      const freshPill=shownPill(),freshSaved=saved(freshPill).text;
+      answer(c,'Refined too late.');await until(()=>fx.claudePosts.length===posts+1,'the captured Send');await settle();await sleep(150);
+      record('the draft edited during RA&S: the captured words are refined and sent once, while the later words keep their own pill, id and snapshot ['+JSON.stringify(fx.claudePosts.at(-1).original)+' · '+status()+']',
+        fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original==='Refined too late.'&&fx.claudePosts.at(-1).executionId===A.executionId&&!pill(heldPill)&&
+        freshPill!==heldPill&&pill(freshPill)?.text==='Before Wispr, and words Wispr typed meanwhile'&&freshSaved==='Before Wispr, and words Wispr typed meanwhile'&&
+        saved(freshPill).text==='Before Wispr, and words Wispr typed meanwhile'&&!error());
+      await edit('Switch target');n=fx.calls.length;const switchedFrom=shownPill();await ras('refine');c=await held(n+1);chip(B.executionId).click();await until(()=>api.state.selected===B.executionId,'B selected');
+      await edit('Words for B');const switchedFresh=shownPill();
+      answer(c,'Refined for A.');await until(()=>fx.claudePosts.length===posts+2,'the captured Send after a chip switch');await settle();await sleep(200);
+      record('another chip during RA&S: the captured words go once to the Manager captured at the tap, no POST goes to the newly selected one, and the fresh pill keeps its own words ['+status()+']',
+        fx.claudePosts.length===posts+2&&fx.claudePosts.at(-1).original==='Refined for A.'&&fx.claudePosts.at(-1).executionId===A.executionId&&
+        !fx.claudePosts.some(p=>p.executionId===B.executionId)&&!pill(switchedFrom)&&switchedFresh!==switchedFrom&&
+        pill(switchedFresh)?.text==='Words for B'&&saved(switchedFresh).text==='Words for B');
       chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId,'Manager A again');await sleep(200);
       await edit('');n=fx.calls.length;await ras('break');await settle();await sleep(80);
-      record('an empty box: Refine refuses before any call, nothing sent, said plainly ['+status()+']',fx.calls.length===n&&fx.claudePosts.length===posts&&error()&&
-        status()==='Refine & Send stopped · Nothing to Refine. Nothing sent.'&&fx.locks()===0);
+      record('an empty box: Refine refuses before any call, nothing sent, said plainly ['+status()+']',fx.calls.length===n&&fx.claudePosts.length===posts+2&&error()&&
+        status()==='Nothing to Refine.'&&fx.locks()===0);
       await edit('Above.\n\n---\n\n');n=fx.calls.length;await ras('break');await settle();await sleep(80);
-      record('nothing after the last ---: After ---, then Send refuses before any call, nothing sent ['+status()+']',fx.calls.length===n&&fx.claudePosts.length===posts&&error()&&
-        status()==='Refine & Send stopped · Nothing after the last break line (---, ... or …); text kept. Nothing sent.'&&box.value==='Above.\n\n---\n\n');
+      record('nothing after the last ---: After ---, then Send refuses before any call, nothing sent ['+status()+']',fx.calls.length===n&&fx.claudePosts.length===posts+2&&error()&&
+        status()==='Nothing after the last break line (---, ... or …); text kept.'&&box.value==='Above.\n\n---\n\n');
       await edit('');
     });
 
     await section("Send's own rules",async()=>{
-      fx.claudeAck=false;await edit('An earlier Send, still unresolved');rs().click();await sleep(30);const opened=!el('refine-choices').hidden;el('send').click();
-      await until(()=>fx.claudePosts.at(-1)?.original==='An earlier Send, still unresolved','the held Send');await settle();
-      const posts=fx.claudePosts.length;await edit('The next thought, raw');let n=fx.calls.length;el('ras-break').click();await sleep(150);
-      record('a then Send choice in Refine…’s menu, opened before an earlier Send went out, is dimmed and inert (the menu stays open) while that Send is unresolved',
-        opened&&!el('refine-choices').hidden&&fx.calls.length===n&&fx.claudePosts.length===posts&&box.value==='The next thought, raw');
+      // One page slot: while A's POST is unresolved, B works on its own pill and its Send waits with no id.
+      fx.claudeAck=false;await edit('An earlier Send, still unresolved');
+      const first=shownPill();await sleep(30);el('send').click();
+      await until(()=>fx.claudePosts.at(-1)?.original==='An earlier Send, still unresolved','the held Send');
+      const posts=fx.claudePosts.length,firstSendId=pill(first).sendId;
+      record('an earlier Send goes out with its own retained id, and its pill reads on its way ['+pill(first).phase+']',
+        pill(first).phase==='sending'&&typeof firstSendId==='string'&&!!firstSendId&&!fx.claudePosts.some(p=>p.original==='The next thought, refined.'));
+      await edit('The next thought, raw');let n=fx.calls.length;const waitingPill=shownPill();await ras('break');const c=await held(n+1);
       await sleep(150);
-      record('an earlier Send unresolved: Refine…’s then Send choices share Send’s hold (dimmed, running nothing), so no Refine is paid for a Send that would be refused; Refine alone stays available',
-        el('send').disabled&&el('ras-refine').disabled&&el('ras-break').disabled&&el('structure-send').disabled&&!rs().disabled&&!el('refine-choices').hidden&&!el('refine').disabled&&fx.calls.length===n&&fx.claudePosts.length===posts);
-      rs().click();await sleep(30);
+      answer(c,'The next thought, refined.');
+      await until(()=>pill(waitingPill).work[0]?.kind==='send','the B Refine’s own finish');
+      await sleep(150);
+      record('while that Send is unresolved its own Refine still runs on the pill it captured, and that pill waits with its captured words and destination, no transport id and no POST ['+live()+']',
+        fx.calls.length===n+1&&!fx.claudePosts.some(p=>p.original==='The next thought, refined.')&&pill(waitingPill).phase==='waiting'&&pill(waitingPill).sendId===null&&
+        pill(waitingPill).text==='The next thought, refined.'&&pill(waitingPill).to?.executionId===A.executionId&&shownPill()!==waitingPill);
+      record('…the reading line names the captured Manager and its waiting Send, and no global hold dims the next words',
+        live()==='📤 Waiting to send to Manager-Session-301: now send (waits: another pill is on its way; one at a time)'&&
+        !el('send').disabled&&!rs().disabled&&el('send').textContent==='Send');
+      await sleep(30);
       const earlier=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(earlier,{acknowledged:true,status:'acknowledged'});fx.claudeAck=true;
-      await api.pollReceipts();await until(()=>!el('send').disabled&&!el('ras-refine').disabled,'the earlier Send settling');
-      record('its exact ACK releases them',!el('send').disabled&&!el('ras-refine').disabled&&!el('ras-break').disabled&&!el('structure-send').disabled&&box.value==='The next thought, raw');
-      n=fx.calls.length;await ras('break');const c=await held(n+1);
+      await until(()=>!pill(first)&&fx.claudePosts.length===posts+1,'the exact ACK removing the first pill');
+      const second=fx.claudePosts.at(-1);
+      record('its exact ACK removes that pill, and only then does the waiting Send go once, with its own id ['+status()+']',
+        !pill(first)&&fx.claudePosts.length===posts+1&&second.original==='The next thought, refined.'&&second.executionId===A.executionId&&
+        typeof second.messageUuid==='string'&&!!second.messageUuid&&second.messageUuid!==firstSendId);
+      await until(()=>!pill(waitingPill),'the second pill’s own ACK');
+      n=fx.calls.length;await edit('Send while reading another session');await ras('break');const c1=await held(n+1);
       api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:'conductor-session',scopeRef:'conductor-main',title:'A Conductor',label:'Conductor'}});
-      await until(()=>api.state.viewing,'a Conductor opened read-only');answer(c,'Sent while reading another session.');
-      await until(()=>fx.claudePosts.length===posts+1,'RA&S while viewing');await settle();
+      await until(()=>api.state.viewing,'a Conductor opened read-only');answer(c1,'Sent while reading another session.');
+      const viewingPost=fx.claudePosts.length+1;
+      await until(()=>fx.claudePosts.length===viewingPost,'RA&S while viewing');await settle();
       record('a session opened read-only meanwhile does not stop RA&S: it sends to its own Manager',
         fx.claudePosts.at(-1).original==='Sent while reading another session.'&&fx.claudePosts.at(-1).executionId===A.executionId);
-      await sleep(200);box.value='Typed somewhere';await api.send();await sleep(100);
-      record('Send while a session is viewed goes to the selected Manager too (the box always talks to it)',fx.claudePosts.length===posts+2&&
+      // The typed words reach the core through the box's ordinary input event, not a direct value write.
+      await sleep(200);await edit('Typed somewhere');await api.send();await sleep(100);
+      await until(()=>fx.claudePosts.length===viewingPost+1,'the Send while viewing');await settle();
+      record('Send while a session is viewed goes to the selected Manager too (the box always talks to it)',fx.claudePosts.length===viewingPost+1&&
         fx.claudePosts.at(-1).original==='Typed somewhere'&&fx.claudePosts.at(-1).executionId===A.executionId);
       await api.leaveViewer();await until(()=>!api.state.viewing,'back to the Manager');await edit('');await sleep(200);
     });
@@ -341,21 +401,26 @@
     await section('OpenCode',async()=>{
       chip(SID).click();await until(()=>api.state.target?.backend==='opencode'&&api.state.target.witness===WIT,'the validated OpenCode Manager');
       await until(()=>el('messages').textContent.includes('OPENCODE_ANSWER'),'its conversation');
-      const sends=fx.sendPosts.length;await edit('OpenCode raw words');let n=fx.calls.length;await ras('refine');let c=await held(n+1);
+      const sends=fx.sendPosts.length,initialIntents=fx.intentPosts.length;await edit('OpenCode raw words');let n=fx.calls.length;const captured=shownPill();await ras('refine');let c=await held(n+1);
       answer(c,'OpenCode words, refined.');await until(()=>fx.sendPosts.length===sends+1,'the OpenCode RA&S Send');await settle();
       const intent=fx.intentPosts.at(-1);
       record('an OpenCode Manager: Refine, then Send refines, then one journalled intent and one send carry the refined text ['+JSON.stringify(intent.original)+']',
-        intent.kind==='send'&&intent.original==='OpenCode words, refined.'&&intent.target.sessionId===SID&&intent.target.witness===WIT&&fx.sendPosts.length===sends+1);
-      await until(()=>box.value==='','the exact delivery clearing the draft');
-      await edit('Kept above.\n\n---\n\nopencode tail raw');n=fx.calls.length;await ras('break');c=await held(n+1);
+        intent.kind==='send'&&intent.original==='OpenCode words, refined.'&&intent.submitted==='OpenCode words, refined.'&&
+        intent.target.sessionId===SID&&intent.target.witness===WIT&&fx.sendPosts.length===sends+1&&fx.intentPosts.length===initialIntents+1);
+      const atEntry=fx.savedAtSend.find(row=>row.id===intent.operationId)?.pill;
+      const savedPhase=atEntry?.phase||'none';
+      await until(()=>!pill(captured),'the exact delivery removing the pill');
+      record('…its one snapshot held the sending pill with that exact retained id at transport entry, and the pill is gone on its ACK ['+savedPhase+']',
+        !!atEntry&&atEntry.phase==='sending'&&atEntry.id===captured&&atEntry.sendId===intent.operationId&&atEntry.text==='OpenCode words, refined.'&&!pill(captured));
+      await edit('Kept above.\n\n---\n\nopencode tail raw');n=fx.calls.length;const tail=shownPill();await ras('break');c=await held(n+1);
       answer(c,'OpenCode tail, refined.');await until(()=>fx.sendPosts.length===sends+2,'the OpenCode After --- Send');await settle();
       record('…and After ---, then Send the same way, the whole box carried ['+JSON.stringify(fx.intentPosts.at(-1).original)+']',
         fx.intentPosts.at(-1).original==='Kept above.\n\n---\n\nOpenCode tail, refined.'&&fx.sendPosts.length===sends+2);
-      await until(()=>box.value==='','the exact delivery clearing the draft');
-      const intents=fx.intentPosts.length;await edit('Witness raw');n=fx.calls.length;await ras('break');c=await held(n+1);
+      await until(()=>!pill(tail),'the exact delivery removing the pill');
+      const intents=fx.intentPosts.length;await edit('Witness raw');n=fx.calls.length;const witnessPill=shownPill();await ras('break');c=await held(n+1);
       fx.witnessBump=true;answer(c,'Witness, refined.');await settle();await sleep(200);fx.witnessBump=false;
-      record('its creation/directory witness changing during Refine: nothing sent (Send refuses the different target), the text kept ['+status()+']',
-        fx.sendPosts.length===sends+2&&fx.intentPosts.length===intents&&box.value==='Witness, refined.'&&error()&&/witness changed/.test(status()));
+      record('its creation/directory witness changing during Refine: no intent, no Send (Send refuses the different target), and the refined words stay named ['+status()+']',
+        fx.sendPosts.length===sends+2&&fx.intentPosts.length===intents&&pill(witnessPill)?.text==='Witness, refined.'&&saved(witnessPill).text==='Witness, refined.'&&error()&&/witness changed/.test(status()));
       chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId,'Manager A again');await edit('');await sleep(300);
     });
 
@@ -363,19 +428,39 @@
       chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId&&api.state.target.generation===1,'Manager A');
       const posts=fx.claudePosts.length;
       fx.leafUuid='33333333-3333-4333-8333-333333333333';
-      await edit('Append raw words');let n=fx.calls.length;await ras('refine');let c=await held(n+1);
+      await edit('Append raw words');let n=fx.calls.length;const appendPill=shownPill();await ras('refine');let c=await held(n+1);
       answer(c,'Append, refined.');
       await until(()=>fx.claudePosts.length===posts+1,'append RA&S Send');await settle();
       record('a streaming leaf taking its record UUID still sends once ['+JSON.stringify(fx.claudePosts.at(-1).original)+']',
         fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original==='Append, refined.'&&fx.leafUuid&&!error());
-      await until(()=>box.value==='','the ACK clearing the append draft');
+      await until(()=>!pill(appendPill),'the ACK removing the append pill');
       fx.leafUuid=null;fx.pinMode='match';
-      await edit('Rewritten prefix');n=fx.calls.length;await ras('refine');c=await held(n+1);
+      await edit('Rewritten prefix');n=fx.calls.length;const changedPill=shownPill();await ras('refine');c=await held(n+1);
       fx.pinMode='changed';answer(c,'Should not land.');await settle();await sleep(150);
-      record('a rewritten prefix after inference: nothing sent, the draft and original kept ['+status()+']',
-        fx.claudePosts.length===posts+1&&box.value==='Rewritten prefix'&&el('original').value==='Rewritten prefix'&&error()&&/Nothing sent\.$/.test(status()));
+      record('a rewritten prefix after inference: nothing sent, and the pill’s own words and saved snapshot are the only copy ['+status()+']',
+        fx.claudePosts.length===posts+1&&pill(changedPill).text==='Rewritten prefix'&&saved(changedPill).text==='Rewritten prefix'&&
+        pill(changedPill).undo===null&&el('original').value===''&&error()&&
+        status()==='Refine failed: an earlier message Refine read was rewritten · words kept. · Nothing sent.');
       fx.pinMode='match';
-      await edit('Generation replaced');n=fx.calls.length;await ras('break');c=await held(n+1);
+      // (a) A local rebind of the page's current target does not retarget the pill captured at the tap: with the
+      // fixture's own list still at generation 1, the captured generation holds, applies, and is the one posted.
+      await edit('Local rebind');n=fx.calls.length;const localPill=shownPill();await ras('break');c=await held(n+1);
+      const localRevision=api.state.selectionRevision;
+      try {
+        api.bindManager({...A,backend:'claude',scope:'main',generation:2});
+        await until(()=>api.state.target?.generation===2,'the page’s new generation');
+        record('a local rebind of the page’s target cannot retarget the captured pill: it keeps its captured generation and destination',
+          api.state.selectionRevision===localRevision&&api.state.target.generation===2&&pill(localPill).to?.generation===1&&pill(localPill).to?.executionId===A.executionId);
+        answer(c,'Local, refined.');await until(()=>fx.claudePosts.length===posts+2,'the captured generation’s own Send');await settle();
+        record('…so that Send goes once at the captured generation and destination, never the page’s later one ['+JSON.stringify(fx.claudePosts.at(-1).original)+' · '+fx.claudePosts.at(-1).generation+']',
+          fx.claudePosts.length===posts+2&&fx.claudePosts.at(-1).original==='Local, refined.'&&fx.claudePosts.at(-1).executionId===A.executionId&&
+          fx.claudePosts.at(-1).generation===1&&!/^Refine failed/.test(status()));
+      } finally { api.bindManager({...A,backend:'claude',scope:'main'}); }
+      await until(()=>api.state.target.generation===1,'generation restored');
+      await until(()=>!pill(localPill),'the ACK removing the captured pill');
+      // (b) T145's own seam: the fixture's Manager list follows generation 2, so the real pin read answers a
+      // different generation for the captured one and the Refine stops before any apply or Send.
+      await edit('Generation replaced');n=fx.calls.length;const replacedPill=shownPill();await ras('break');c=await held(n+1);
       const revision=api.state.selectionRevision;
       const listed=fx.managers.find(row=>row.executionId===api.state.target.executionId);
       try {
@@ -383,17 +468,20 @@
         api.bindManager({...api.state.target,generation:2});
         answer(c,'Should not land.');await settle();await sleep(150);
         record('bindManager replacing this execution’s generation, selection unchanged: nothing sent, words kept ['+status()+']',
-          api.state.selectionRevision===revision&&api.state.target.generation===2&&fx.claudePosts.length===posts+1&&
-          box.value==='Generation replaced'&&el('original').value==='Generation replaced'&&error()&&/Nothing sent\.$/.test(status()));
+          api.state.selectionRevision===revision&&api.state.target.generation===2&&fx.claudePosts.length===posts+2&&
+          pill(replacedPill).text==='Generation replaced'&&saved(replacedPill).text==='Generation replaced'&&pill(replacedPill).undo===null&&
+          el('original').value===''&&error()&&
+          status()==='Refine failed: Claude frozen context changed; text kept · words kept. · Nothing sent.');
       } finally {
         listed.generation=1;
         api.bindManager({...A,backend:'claude',scope:'main'});
       }
       await until(()=>api.state.target.generation===1,'generation restored');
-      await edit('Pin outage');n=fx.calls.length;await ras('refine');c=await held(n+1);
+      await edit('Pin outage');n=fx.calls.length;const outagePill=shownPill();await ras('refine');c=await held(n+1);
       fx.pinMode='outage';answer(c,'Should not land.');await settle();await sleep(150);
       record('a pin read that cannot finish: nothing sent, the words kept ['+status()+']',
-        fx.claudePosts.length===posts+1&&box.value==='Pin outage'&&el('original').value==='Pin outage'&&error()&&/Nothing sent\.$/.test(status())&&/text kept/.test(status()));
+        fx.claudePosts.length===posts+2&&pill(outagePill).text==='Pin outage'&&saved(outagePill).text==='Pin outage'&&pill(outagePill).undo===null&&
+        el('original').value===''&&error()&&status()==='Refine failed: bad gateway · words kept. · Nothing sent.');
       fx.pinMode='match';await edit('');
     });
 
@@ -407,12 +495,12 @@
       record('keyboard up: ONE trusted touch on Refine… acts on its lift, exactly once (iOS’s late click swallowed): its choices open, on screen above the keyboard, the keyboard kept ['+
         [shell,clicks,fx.calls.length-n,d.activeElement?.id,Math.round(m.top),Math.round(m.bottom)]+']',
         shell&&clicks===1&&!el('refine-choices').hidden&&fx.calls.length===n&&m.top>=0&&m.bottom<=411&&d.activeElement===box&&d.body.dataset.thumb==='on');
-      const b=el('ras-break').getBoundingClientRect();
+      const b=el('ras-break').getBoundingClientRect();const lifted=shownPill();
       await nativeTap(b.left+b.width/2,b.top+b.height/2,'touch');const c=await held(n+1);await sleep(150);
       record('…a second trusted touch, on After ---, then Send, starts its Refine exactly once and closes the choices, the keyboard still up ['+[fx.calls.length-n,d.activeElement?.id]+']',
         fx.calls.length===n+1&&el('refine-choices').hidden&&rs().textContent==='Cancel'&&d.activeElement===box&&d.body.dataset.thumb==='on');
       answer(c,'Lifted, refined.');await until(()=>fx.claudePosts.length===posts+1,'the lifted RA&S Send');await settle();await sleep(300);
-      record('…and sends once',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original==='Lifted, refined.');
+      record('…and sends once',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).original==='Lifted, refined.'&&!pill(lifted));
       await edit('Keep this. RAW MIDDLE. Keep that.');box.focus();box.setSelectionRange(11,22);await sleep(100);
       const r2=rs().getBoundingClientRect();await nativeTap(r2.left+r2.width/2,r2.top+r2.height/2,'touch');await sleep(150);
       const f=el('ras-refine').getBoundingClientRect();await nativeTap(f.left+f.width/2,f.top+f.height/2,'touch');const c2=await held(n+2);

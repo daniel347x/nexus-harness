@@ -79,3 +79,20 @@ test('the older Manager page waits for actual written Reply words, not the empty
   assert.equal(f.state.sends.length, 0);
   await c.destroy();
 });
+
+test('a stopped phone RA&S names the full reason on the captured pill and a second attempt explicitly selects its kept words', async () => {
+  const f = phone({refuseProvider: true});
+  f.type('Fail me');
+  await f.ctx.phone.refineSend('whole'); await f.c.settled();
+  assert.equal(f.c.state().pills[f.id].text, 'Fail me');
+  assert.equal(f.c.state().pills[f.id].undo, null);
+  assert.notEqual(f.c.state().shown.main, f.id);
+  assert.equal(f.c.state().pills[f.c.state().shown.main].text, '');
+  assert.equal(f.el('m-status').textContent, 'Refine failed: Inert provider refusal · words kept. · Nothing sent.');
+  f.c.tapPill(f.id);
+  await f.ctx.phone.refineSend('whole'); await f.c.settled();
+  assert.equal(f.providers.length, 2); assert.equal(f.sends.length, 0);
+  assert.equal(f.c.state().pills[f.id].text, 'Fail me');
+  assert.equal(f.el('m-status').textContent, 'Refine failed: Inert provider refusal · words kept. · Nothing sent.');
+  await f.c.destroy();
+});
