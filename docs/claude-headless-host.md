@@ -1703,10 +1703,11 @@ public native resume/load/fork are deferred, with the original record, Result an
 
 Native transcript continuity belongs to `claude_headless.agy_context.Transcript`. Ordinary `RUNNING`
 rows and partial tails stay outside its pinned prefix. A background command can leave a permanent
-`GENERIC / RUNNING` async start; the owner admits those original bytes only after a complete native
-`SYSTEM_MESSAGE` matches the same conversation, task and start step as finished or canceled.
-Later ordinary steps or an async start alone are not that evidence. Every admitted byte still
-participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
+`GENERIC / RUNNING` async start. Its exact native background-task marker must name the same
+conversation and start step. The owner admits those original bytes once later contiguous complete
+progress can join the pinned prefix, or a complete native `SYSTEM_MESSAGE` matches that task as
+finished or canceled. Later steps without the marker, or the start alone, are not that evidence.
+Every admitted byte still participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
 turns, input receipts, tasks or wakes; the existing phase and required-delivery checks still do that.
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,

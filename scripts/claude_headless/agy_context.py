@@ -37,14 +37,15 @@ def positive_count(value, *, zero=True):
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Retain the exact native prefix including generic errors and background RUNNING rows with matching system completion evidence, stop before still-mutable records, preserve strict prefix hashes and qualify only completed model usage.,
+#   comment=Retain exact native bytes including generic errors and positively sealed async starts, keep ordinary RUNNING rows pending, preserve strict prefix hashes and qualify only completed model usage without settling background work.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
 
     A mutable row or partial tail stays beyond the committed frontier. A native
     background RUNNING row can instead be a permanent async start record: only
-    its exact task's system completion can settle it here, without changing the
+    its exact task's system completion or native async marker with later
+    contiguous complete progress can settle it here, without changing the
     recorded status or claiming native turn/task/wake settlement. Completed
     generic ERROR rows are tool facts, not successful model usage or turn errors.
     Replacement, changed prefixes and malformed records are unavailable facts;
@@ -72,28 +73,37 @@ class Transcript:
         return [entry['normalized'] for entry in self.store.agy_records('native', self.sid)
                 if entry['generation'] == self.generation]
 
+    def background_task(self, row):
+        """Recognize only the native async-start header for this exact conversation and step."""
+        native, step = self.record['native_session_id'], row['step_index']
+        task = native + '/task-' + str(step)
+        content = row.get('content')
+        if (row.get('type') == 'GENERIC' and row.get('source') == 'MODEL' and
+                row.get('status') == 'RUNNING' and isinstance(content, str) and re.match(
+                    r'\ACreated At: [^\r\n]+\nTool is running as a background task with task id: ' +
+                    re.escape(task) + r'(?:\n|\Z)', content)):
+            return task
+        return None
+
     # @beacon[
-    #   id=opc@agy_background_completion,
+    #   id=opc@agy_background_settlement,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Match an exact native task and step from async start framing to a DONE system completion in the same contiguous snapshot; lookahead is evidence only and cannot admit intervening mutable rows.,
+    #   comment=Settle only task-matched native async starts using later contiguous complete progress or an exact system completion; retain the evidence cursor without treating sealed start bytes as finished background work.,
     # ]
-    def background_completion(self, row, lines, position):
-        """Match native async start and terminal system framing in this same snapshot.
+    def background_settlement(self, row, lines, position):
+        """Prove immutable async start bytes, not background work settlement.
 
         Lookahead supplies evidence, never rows across a mutable gap. Every
         intervening record must have contiguous identity and complete framing.
         The main observe loop still owns admission, exact capture and hashing.
-        Neither a later ordinary step nor the async start alone is completion.
+        The native async marker plus later complete progress seals the start;
+        neither is proof that the background task itself finished.
         """
-        native, step = self.record['native_session_id'], row['step_index']
-        task = native + '/task-' + str(step)
-        content = row.get('content')
-        if (row.get('type') != 'GENERIC' or row.get('source') != 'MODEL' or
-                not isinstance(content, str) or not re.match(
-                    r'\ACreated At: [^\r\n]+\nTool is running as a background task with task id: ' +
-                    re.escape(task) + r'(?:\n|\Z)', content)):
+        task = self.background_task(row)
+        if task is None:
             return None
+        step, async_prefix = row['step_index'], True
         header = (
             'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
             'It is provided by the system as important information to pay attention to.\n\n'
@@ -122,14 +132,21 @@ class Transcript:
                     text.endswith('\n</SYSTEM_MESSAGE>')):
                 match = re.match(pattern, text)
                 if match:
-                    return {'task_id': task, 'step_index': candidate['step_index'],
+                    return {'kind': 'matching task completion', 'task_id': task,
+                            'step_index': candidate['step_index'],
                             'cursor': f'{self.generation}:{position}:{end}:{digest(line)}',
                             'outcome': match['outcome']}
+            if candidate['status'] == 'RUNNING':
+                async_prefix = async_prefix and self.background_task(candidate) is not None
+            elif async_prefix:
+                return {'kind': 'native async start', 'task_id': task,
+                        'step_index': candidate['step_index'],
+                        'cursor': f'{self.generation}:{position}:{end}:{digest(line)}'}
             step, position = candidate['step_index'], end
         return None
 
     def observe(self, payload, *, arrival=None):
-        """Commit the exact settled prefix, requiring task-matched evidence for async RUNNING."""
+        """Commit the exact settled prefix; seal async starts without settling their work."""
         source = self.source()
         if source.get('continuity_lost'):
             return source  # No automatic new parse origin after a lost native trajectory.
@@ -186,10 +203,10 @@ class Transcript:
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
                 status = row.get('status')
-                completion = None
+                settlement = None
                 if status == 'RUNNING':
-                    completion = self.background_completion(row, lines[index + 1:], next_position)
-                    if completion is None:
+                    settlement = self.background_settlement(row, lines[index + 1:], next_position)
+                    if settlement is None:
                         pending_reason = 'native record is pending: RUNNING at step ' + str(step)
                         break  # Later ordinary rows cannot bridge a mutable gap.
                 elif status != 'DONE' and not (status == 'ERROR' and kind == 'GENERIC'):
@@ -209,8 +226,8 @@ class Transcript:
                          'input_tokens': row.get('input_tokens'),
                          'cache_read_tokens': row.get('cache_read_tokens'),
                          'output_tokens': row.get('output_tokens')}
-                if completion is not None:
-                    entry['background_completion'] = completion
+                if settlement is not None:
+                    entry['background_settlement'] = settlement
                 if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
                     expected = self.record['choices'].get('native_model_id')
                     if expected and row.get('model') != expected:
@@ -225,7 +242,7 @@ class Transcript:
             return self.unavailable(str(error), source)
         # Only the contiguous settled prefix becomes immutable evidence. An
         # ordinary RUNNING row can still change in place, including its length.
-        # A task-matched async completion admits the original RUNNING bytes,
+        # A positively sealed async start admits the original RUNNING bytes,
         # never a fabricated DONE row; any later change still loses continuity.
         end, suffix = position, raw[offset:position]
         if pending_reason is None and end < len(raw):

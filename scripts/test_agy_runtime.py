@@ -409,32 +409,27 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
                 '00000000-0000-4000-8000-000000000001', native).replace('/task-17', '/task-4')
     with owner.path.open('ab') as file:
         file.write(b''.join((json.dumps(row) + '\n').encode() for row in rows[:3]))
-    # A later required result cannot be injected while the start has no completion.
+    # Native async-start framing and later complete progress qualify the prefix
+    # while the background command still has no completion SYSTEM_MESSAGE.
     delivery = owner.session.delivery
-    delivery.retain(post(tmp_path, owner.record, b'neutral later required source',
+    delivery.retain(post(tmp_path, owner.record, b'neutral later required source\n' * 400,
                          call='neutral later call', step=5), 10)
-    pending = owner.runtime.state(owner.record['execution_id'])
-    assert pending['context']['occupancy'] is None and pending['delivery']['observation_pending']
-    assert delivery.prepare({'initialNumSteps': 7}, 'before completion',
-                            continuity=pending['context']['source'], watermark=10) == {}
-    later = next(result for result in delivery.results() if result['tool_call_id'] == 'neutral later call')
-    assert later['state'] == 'retained'
-    assert wait() == 2
-    # The original RUNNING bytes stay unchanged; native appends its task completion.
-    with owner.path.open('ab') as file:
-        file.write(b''.join((json.dumps(row) + '\n').encode() for row in rows[3:]))
     progressed = owner.runtime.state(owner.record['execution_id'])
     assert progressed['context']['ok'] and progressed['context']['occupancy'] == 120
-    assert not progressed['delivery']['observation_pending'] and progressed['phase'] == 'running'
-    response = delivery.prepare({'initialNumSteps': 9}, 'after completion',
+    assert progressed['context']['source']['last_step'] == 6
+    assert not progressed['delivery']['observation_pending']
+    later = next(result for result in delivery.results() if result['tool_call_id'] == 'neutral later call')
+    assert later['state'] == 'retained' and later['source_bytes'] > 8000
+    assert wait() == 2
+    response = delivery.prepare({'initialNumSteps': 7}, 'before completion',
                                 continuity=progressed['context']['source'], watermark=10)
-    assert response['injectSteps']
-    delivery.emitted('after completion', sha(canonical(response).encode()), 10)
+    assert len(response['injectSteps']) > 1
+    delivery.emitted('before completion', sha(canonical(response).encode()), 10)
     with owner.path.open('ab') as file:
-        for step, message in enumerate(response['injectSteps'], 9):
+        for step, message in enumerate(response['injectSteps'], 7):
             file.write((json.dumps({'step_index': step, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
                                     'status': 'DONE', 'content': message['userMessage']}) + '\n').encode())
-        file.write((json.dumps(model_row(9 + len(response['injectSteps']), input_tokens=300)) + '\n').encode())
+        file.write((json.dumps(model_row(7 + len(response['injectSteps']), input_tokens=300)) + '\n').encode())
     delivered = owner.runtime.state(owner.record['execution_id'])
     assert delivered['context']['occupancy'] == 320 and delivered['delivery']['complete']
     assert all(result['state'] == 'delivered' for result in delivered['delivery']['results'])
@@ -448,6 +443,11 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
     owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
     assert wait() == 2
     owner.record['tasks']['items'] = []
+    assert wait() == 2
+    # The later native completion does not clear a pending wake or settle the turn.
+    rows[3]['step_index'] = 8 + len(response['injectSteps'])
+    with owner.path.open('ab') as file:
+        file.write((json.dumps(rows[3]) + '\n').encode())
     assert wait() == 2
     owner.record.update(wake_pending=False, fully_idle=True)
     assert wait() == 0
