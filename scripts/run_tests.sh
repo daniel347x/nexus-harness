@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run pytest with the MCP and allocator dependencies and private, short ext4 temp paths.
 # Paths and pytest selectors are relative to the caller's working directory.
-# --parallel N (opt-in): N pytest-xdist processes, a file each, then the exclusive group alone.
+# --parallel N (opt-in): N pytest-xdist workers sharing tests by work stealing, then the exclusive group alone.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -124,8 +124,9 @@ if [ -z "$parallel" ]; then
     exit 0
 fi
 
-# Parallel mode: pass 1 runs everything not marked `exclusive` in N pytest-xdist processes, a whole file per
-# process (--dist loadfile), each with its own basetemp (xdist) and TMPDIR (conftest.py); pass 2 then runs the
+# Parallel mode: pass 1 runs everything not marked `exclusive` in N pytest-xdist workers (--dist worksteal: a
+# worker that frees pulls the next pending test, so one long file no longer pins a worker), each with its own
+# basetemp (xdist) and TMPDIR (conftest.py); pass 2 then runs the
 # exclusive group (conftest.EXCLUSIVE: timing guards, performance budgets, real-process proofs) alone and
 # serially. A caller's -m expression narrows both passes. Exit: the first pass's failure, else the second's; 5 (no
 # tests collected) only when neither pass collected anything.
@@ -173,7 +174,7 @@ if [ -n "$markexpr" ]; then
 fi
 started=$SECONDS
 first=0
-"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist loadfile \
+"$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist worksteal \
     -m "$parallel_expr" "${rest[@]}" || first=$?
 first_s=$((SECONDS - started))
 echo "run_tests.sh --parallel $parallel: parallel pass exit $first in ${first_s} s; the exclusive group runs alone next" >&2
