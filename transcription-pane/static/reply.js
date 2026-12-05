@@ -449,7 +449,7 @@
   //   id=opc-pane@replyPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
+  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
   // ]
   function paint() {
     if (!view) return;
@@ -491,6 +491,7 @@
     view.chain.textContent = refining || writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
     view.box.dataset.ring = String(p?.role === 'block');
     view.box.dataset.refining = String(refining);
+    if (view.mic && !view.mic.title.includes('ElevenLabs')) view.mic.title += ' · ElevenLabs Scribe';
     // The shared view owns these nodes and their actions. Reply supplies only
     // the summary-based label and read/tick presentation of its current pills.
     for (const item of pills(r.box)) {
@@ -601,7 +602,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
+  //   comment=Open the shared Reply view over core instruction block and meanwhile-word pills with four RA&B choice buttons paired beside four .opc-reply-rab-send → Send buttons. Keep source provenance older/current Manager choice contextual phone help accessible menus read marks and the existing picker/keyboard focus. Surface paint runs after the shared binding; no extra text owner. Closing preserves work and cleans view listeners; manual Refine keeps Cancel and billed work.,
   // ]
   function open({ star, archived, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -638,7 +639,7 @@
     for (const [passage, label] of [['whole', 'Refine'], ['break', 'After ---']]) for (const mode of ['short', 'full']) {
       const row = el('div','opc-reply-rab-row');
       for (const through of [false, true]) {
-        const item = button(through ? '→ Send' : label + ' → ' + (mode === 'short' ? 'Short' : 'Full') + ' blocks', 'opc-note-ras-choice opc-reply-rab-' + passage + '-' + mode + (through ? '-send' : ''));
+        const item = button(through ? '→ Send' : label + ' → ' + (mode === 'short' ? 'Short' : 'Full') + ' blocks', (through ? 'opc-reply-rab-send' : 'opc-note-ras-choice') + ' opc-reply-rab-' + passage + '-' + mode + (through ? '-send' : ''));
         item.addEventListener('click', () => { menu.hidden = true; void refineAndBlocks(r, passage, mode, through, preparedInstruction(r)); });
         row.append(item);
       }
@@ -654,7 +655,7 @@
     if (config.sheet) { const band=el('div','opc-reply-strip');band.append(strip,card);panel.append(top, destination, band, message.node, entry.node, structureBar, restore, owner, takeBack, status, actions); }
     else { work.append(top, destination, strip, card, entry.node, structureBar, restore, owner, takeBack, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { key, layer, panel, work, strip, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, remove, restore, shut,
+    view = { key, layer, panel, work, strip, box: boxElement, entry, message, status, structureBar, card, summary, tickRow, tick, go, full, chain, refine, after, undo, remove, restore, shut, mic: controls.microphone,
       undoFaces: new Set(), undoEvent: null, readPills: new Set(), destination, destinationSwitch, destinationName, menu, rabRows, rasRefine, rasBreak };
     const binding = opcComposerView.mount({ composer: c, box, textarea: boxElement, strip, ...controls, undoButton: undo, restoreButton: restore,
       cancelSend: cancel, ownerStatus: owner, takeBack, status: workStatus, notice: (text, error) => said(r, text, error),

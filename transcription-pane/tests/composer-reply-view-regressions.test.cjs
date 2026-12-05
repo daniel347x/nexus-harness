@@ -177,3 +177,23 @@ test('deleting the sole Reply instruction pill keeps the open view in clean empt
   assert.equal(afterRestore.pills[firstId].text, 'Dictated draft to delete.');
   assert.deepEqual([...afterRestore.order[box]], [firstId], 'temporary empty replacement sweeps when the original instruction is restored');
 });
+
+test('Reply RA&B menu renders exactly four .opc-note-ras-choice buttons and four .opc-reply-rab-send buttons, and names ElevenLabs on the microphone tooltip', () => {
+  const f = page();
+  f.ctx.opcReply.open({star: {key}, text: 'Earlier message.'});
+  const menu = f.q('.opc-note-ras-menu');
+  const choices = menu.querySelectorAll('.opc-note-ras-choice');
+  const sends = menu.querySelectorAll('.opc-reply-rab-send');
+  assert.equal(choices.length, 4, 'RA&B opens exactly four choice buttons');
+  assert.deepEqual(choices.map(b => b.textContent), [
+    'Refine → Short blocks',
+    'Refine → Full blocks',
+    'After --- → Short blocks',
+    'After --- → Full blocks',
+  ]);
+  assert.equal(sends.length, 4, 'each RA&B row carries its own .opc-reply-rab-send → Send button');
+  assert.ok(sends.every(b => b.textContent === '→ Send' && !b.classList.contains('opc-note-ras-choice')));
+  const mic = f.q('.opc-dictation-mic');
+  assert.equal(mic.textContent, '🎙 Record');
+  assert.match(mic.title, /ElevenLabs/);
+});
