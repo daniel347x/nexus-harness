@@ -1473,15 +1473,24 @@ table|workflowy|step|recovered` composes that message as of now and routes it th
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the six parts with no systemd
-unit. Three must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
+and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the seven parts with no
+systemd unit. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
-daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); and the Claude
-host's health with its session counts, set against the native `claude` processes counted in `/proc`: 20 or more
-processes above the host's busy/active sessions (`CLAUDE_PROCESS_EXCESS`) is trouble, and a count rising across three
-consecutive looks above that line is named; the host-live count and both gaps are shown beside it ([ap:O1GL9M]). One of
-these three that stays bad for fifteen minutes (`FAILING_AFTER`) is down, told once; once good again it reads `watching`
-until fifteen quiet minutes have passed (`CALM_AFTER`). The other three are watched only by whether each answers, within
+daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
+host's health with its session counts, set against the native `claude` processes counted in `/proc` and judged as two
+rows (`claude-host-health`: answered in time; `claude-host`: 20 or more processes above the host's busy/active sessions,
+`CLAUDE_PROCESS_EXCESS`, is trouble, a count rising across three consecutive looks above that line is named, and while
+its alarm stands it tells again each time the count reaches 20 above the count it last told); the host-live count and
+both gaps are shown beside it ([ap:O1GL9M]); and Dan's Workflowy workspace tab (`workflowy-tab`, [ap:CJAZVV]): the
+NEXUS broker's registered pages (`system.broker.status`, read through `scripts/oc_workflowy_tab.py`), of which only
+`oc_workflowy_tab.workspace_endpoints` says which is the workspace tab. Every registered page counts for now, so a
+stray Workflowy page hides a missing workspace tab (Dan's accepted limitation, [ap:BQXKNA]). With none registered, the
+check opens one replacement tab (`replace_workspace_tab`: read the broker again so a returning tab wins, resolve the
+one enabled personal NEXUS Chrome profile, then one `open_tab`), once per episode until the row is ok again; a failure
+before the launch is said and tried at the next look, a failed launch is said and never repeated, and a dry run or a
+tripwire halt opens nothing. It never closes or changes a tab. One of these four that stays bad for fifteen minutes
+(`FAILING_AFTER`) is down, told once; once good again it reads `watching` until fifteen quiet minutes have passed
+(`CALM_AFTER`). The other three are watched only by whether each answers, within
 3 s: the payload proxy (4097) and the Manager App (9911) take a connection, and the two Windows tasks' files are fresh
 (`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every 5 minutes; `wsl-backup-watchdog`'s
 `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
