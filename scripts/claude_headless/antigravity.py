@@ -954,12 +954,14 @@ class Runtime:
                         response = session.delivery.retain(payload, cursor)
                     else:
                         session.observe_other_boundary(payload, cursor)
-                    session.invocations.observe({'tool_use_id': call.get('id'),
+                    observed_invocation = session.invocations.observe({'tool_use_id': call.get('id'),
                         'content': payload.get('result'), 'is_error': original_error(payload)['state'] == 'error'})
                     prior = self.store.agy_get('call', sid, call.get('id')) or {}
                     prior.update(post_hook=True, tool_call_id=call.get('id'), tool_name=call.get('name'),
                                  tool_args=call.get('args'), hook_cursor=cursor, native_step_index=payload.get('stepIdx'),
                                  native_error=original_error(payload))
+                    if observed_invocation is not None:
+                        prior['invocation'] = copy.deepcopy(observed_invocation)
                     self.store.agy_put('call', sid, prior, call.get('id'))
                 elif event == 'PreInvocation':
                     session.record.update(own_turn='running', fully_idle=None)

@@ -57,6 +57,9 @@ class Transcript:
 
     def unavailable(self, reason, source=None):
         current = dict(source or self.source(), ok=False, reason=reason)
+        if any(fragment in reason for fragment in (
+                'prefix continuity', 'file was replaced', 'repeat or reorder', 'capture differs', 'step gap')):
+            current['continuity_lost'] = True
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
@@ -67,6 +70,8 @@ class Transcript:
     def observe(self, payload, *, arrival=None):
         """Complete current-generation rows only; source continuity is P1's responsibility."""
         source = self.source()
+        if source.get('continuity_lost'):
+            return source  # No automatic new parse origin after a lost native trajectory.
         arrival = time.time() if arrival is None else arrival
         native = self.record.get('native_session_id')
         if payload.get('conversationId') != native or not native:
@@ -113,6 +118,8 @@ class Transcript:
                 step = row['step_index']
                 if step <= last_step:
                     raise ValueError('native complete records repeat or reorder a step')
+                if step != last_step + 1:
+                    raise ValueError('native complete prefix has a step gap')
                 if row.get('status') != 'DONE':
                     raise ValueError('native record is not complete')
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
@@ -262,5 +269,5 @@ def context_report(store, record, delivery, *, now=None):
                      'enforcement': 'advisory only; no launch or Send refusal'},
         'auto_compact_request': '100%', 'effective_compaction_threshold': None,
         'hook_coverage': record.get('hook_coverage', {'state': 'unknown', 'reason': 'no native hook observed'}),
-        'delivery': delivery.report()}
+        'delivery': delivery.report(compact=True)}
     return report

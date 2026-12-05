@@ -36,6 +36,10 @@ def source_at(tmp_path, record, rows):
     root = tmp_path / 'native' / record['native_session_id']
     path = root / '.system_generated/logs/transcript_full.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Construct a complete synthetic prefix, not a cropped model-only log.
+    if rows and rows[0]['step_index'] == 1:
+        rows = [{'step_index': 0, 'status': 'DONE', 'source': 'USER_EXPLICIT',
+                 'type': 'USER_INPUT', 'content': 'synthetic fixture input'}, *rows]
     path.write_bytes(b''.join((json.dumps(row, ensure_ascii=False) + '\n').encode() for row in rows))
     return {'conversationId': record['native_session_id'], 'artifactDirectoryPath': str(root),
             'transcriptPath': str(path), 'modelName': 'gemini-4-neon-xhigh'}
@@ -81,7 +85,7 @@ def test_bound_context_and_delivery_visibility(tmp_path):
 
 
 @pytest.mark.parametrize('fault', ['partial', 'prefix', 'replacement', 'foreign', 'cropped',
-                                   'model', 'negative', 'missing usage', 'old generation'])
+                                   'model', 'negative', 'missing usage', 'old generation', 'step gap'])
 def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
     store = Store(tmp_path / 'store')
     try:
@@ -90,6 +94,7 @@ def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
         observer = Transcript(store, record)
         assert observer.observe(payload)['ok']
         path = Path(payload['transcriptPath'])
+        original = path.read_bytes()
         if fault == 'partial':
             with path.open('ab') as file:
                 file.write(b'{"step_index":2')
@@ -103,8 +108,8 @@ def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
             payload['conversationId'] = str(uuid.uuid4())
         elif fault == 'cropped':
             payload['transcriptPath'] = str(path.with_name('transcript.jsonl'))
-        elif fault in ('model', 'negative', 'missing usage'):
-            row = model_row(2)
+        elif fault in ('model', 'negative', 'missing usage', 'step gap'):
+            row = model_row(3 if fault == 'step gap' else 2)
             if fault == 'model':
                 row['model'] = 'another native model'
             elif fault == 'negative':
@@ -127,6 +132,10 @@ def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
             from claude_headless.antigravity import phase
             assert record['native_model_mismatch']['actual'] == 'another native model'
             assert phase(record, Delivery(store, record).report()) == 'attention'
+        if fault == 'prefix':
+            path.write_bytes(original)
+            assert observer.observe(payload)['continuity_lost']
+            assert context_report(store, record, Delivery(store, record))['occupancy'] is None
     finally:
         store.db.close()
 

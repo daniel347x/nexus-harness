@@ -456,6 +456,15 @@ def test_one_workflowy_injector_preserves_eager_and_lazy_lexical_arguments(tmp_p
                 assert same == response
             rows = rig.host.store.agy_records('call', session.sid)
             assert len({row['invocation']['invocation_id'] for row in rows}) == 2
+            post_payload = {'hookEventName': 'PostToolUse', 'conversationId': native, 'stepIdx': 2,
+                            'toolCall': {'id': rows[0]['tool_call_id'], 'name': rows[0]['tool_name'],
+                                         'args': rows[0]['tool_args']},
+                            'result': '{"success":true,"operation":"node.read","data":"small fixture"}', 'error': ''}
+            await rig.client.acall('antigravity', operation='_hook', **bound,
+                                  raw=json.dumps(post_payload), instance_id='completed lexical call')
+            persisted = rig.host.store.agy_get('call', session.sid, rows[0]['tool_call_id'])
+            assert persisted['invocation']['state'] == 'resolved'
+            assert persisted['invocation']['invocation_id'] == rows[0]['invocation']['invocation_id']
         finally:
             await rig.finish()
     asyncio.run(scenario())
