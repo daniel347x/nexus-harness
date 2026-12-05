@@ -81,6 +81,34 @@ def test_a_seat_with_only_a_quick_twin_still_resolves(agents):
     assert sp.seat_model("ghost-seat", agents) is None
 
 
+def test_neon_native_registry_resolves_without_an_installed_agent_and_is_unmetered(agents):
+    model = "antigravity/gemini-4-neon#xhigh"
+    assert sp.model_of_agent("quick-neon-xhigh", agents) == model
+    assert sp.seat_model("neon-xhigh", agents) == model
+    families = sp.call_families()
+    assert sp.family_of(model, families) == "neon"
+    ladders = {"implementers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh", "glm53sub-max"]}}
+    bands = {**OPEN, "claude": "hot", "chatgpt": "wall", "neon": None}
+    out = sp.posture_lines([("implementers", "worker", SOL_FAST)], bands=bands, ladders=ladders,
+                           families=families, agents=agents)
+    assert "neon-xhigh (--agent quick-neon-xhigh)" in out[1]
+    assert sp.posture_lines([("implementers", "worker", model)], bands=bands, families=families,
+                            agents=agents) == ["🎛️ posture now · worker neon unmetered"]
+
+
+def test_native_quick_alias_is_never_suggested_as_a_conductor(agents):
+    ladders = {"conductor": {"preferred": ["neon-xhigh", "sol61-xhigh"]}}
+    assert sp.next_open("conductor", ladders, {"chatgpt": "cold"}, sp.call_families(),
+                        short_family="claude", agents=agents) == ("sol61-xhigh", "openai/gpt-6.1-sol#xhigh")
+
+
+def test_native_helper_fallback_respects_the_program_closed_family(agents):
+    ladders = {"helpers": {"preferred": ["neon-xhigh", "sol61-xhigh"]}}
+    rung = sp.step_down("quick-missing", {"neon"}, ladders, sp.call_families(), agents=agents)
+    assert rung.agent == "quick-sol61-xhigh"
+    assert "neon-xhigh (neon closed)" in rung.passed
+
+
 def test_no_open_seat_and_unreadable_ladders_are_said_plainly(agents):
     shut = {f: "wall" for f in ("claude", "chatgpt", "kimi", "glm", "grok")}
     out = lines([("conductor", "Conductor", OPUS)], agents, bands=shut)

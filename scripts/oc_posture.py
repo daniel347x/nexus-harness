@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import usage_db_quota as quota  # noqa: E402
+from oc_backend import native_quick_workers  # noqa: E402
 from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
 from engine.meta import rules as meta_rules  # noqa: E402  (one table for a codebook row's role group, §5 role)
 
@@ -55,6 +56,8 @@ METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kim
 CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
                  "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
                  "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
+CALL_FAMILIES.update({row["backend"]: row["family"] for row in native_quick_workers().values()
+                      if row.get("family")})
 PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
                     "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "weekly"}
 PEAK_FAMILIES = {"glm", "go"}
@@ -830,15 +833,15 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble measured burn and govern programs with a recent call or a named live busy-session witness, never a boom group or aggregate count. Preserve dormant done cards unlined entries dated hold releases quiet drift and measured runaway contributors; a program Dan has paused (Program Core's pauses, or its NOW group paused) is never named as quiet drift (U03: paused means no nag), and nothing else changes for it. Historical replay excludes today's cards liveness sign-ins and pauses.,
+#   comment=Assemble measured burn and explicitly unmetered native families; govern programs only with recent calls or live busy-session witnesses. Preserve dormant cards unlined entries dated holds quiet drift and runaway contributors; paused programs are never quiet drift. Historical replay excludes today's cards liveness sign-ins and pauses.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
                   db_path: Path | None = None, claude_logins=(), cards=None, pauses=None) -> dict:
-    """Join measured calls with live busy witnesses; display metadata never proves running. ``pauses``: the listed
-    programs Program Core reads paused ({"[ap:CORE]": its pause}, program_cards.pauses), never named as quiet drift."""
+    """Join measured calls with live busy witnesses and name unmetered native families without invented quota.
+    Display metadata never proves running. ``pauses`` lists programs Program Core reads paused, never quiet drift."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
     pauses = {} if replay else (pauses or {})
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
@@ -872,6 +875,11 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
     calls = read_spend(conn, now - SPEND_WINDOW, until)
     spend = aggregate_spend(calls, now=now, family_points=primary_family_points(logins))
     families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
+    for native in native_quick_workers().values():
+        family = native.get("family")
+        if family and native.get("quota_note") and not any(row["family"] == family for row in families):
+            families.append({"family": family, "band": None, "decided_by": None, "windows": [],
+                             "meter": "unmetered", "note": native["quota_note"]})
     selected = selected_logins(conn, until, replay)
     for login in logins:
         login["selected"] = (selected.get(login["family"]) or {}).get("account") == login["account"]
@@ -1038,11 +1046,14 @@ def _f(value, digits=1) -> str:
 
 
 def render(report: dict) -> str:
-    """Print unknown quota explicitly and evidence-based running state, never a diagnostic boom group as running."""
+    """Print measured bands, explicitly unmetered native families and evidence-based running state."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
     for family in report["families"]:
+        if family.get("meter") == "unmetered":
+            out.append(f"  → {family['family']} unmetered · {family['note']}")
+            continue
         for kind in family["windows"]:
             claude = " (programs " + _f(kind.get("programs_burn_h6")) + ", line less buffer " + \
                 _f(kind.get("line_after_buffer")) + ")" if "buffer" in kind else ""

@@ -127,6 +127,30 @@ def test_seat_by_room_sol_on_a_tie(agents):
     assert pick["agent"] == "quick-opus55-xhigh"
 
 
+def test_neon_native_quick_alias_takes_over_short_frontier_families(agents):
+    from oc_seat_posture import call_families
+    ladders = {"wallclock_optimizers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"]}}
+    families = call_families()
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
+                            families, agents=agents)
+    assert pick == {"agent": "quick-neon-xhigh", "seat": "neon-xhigh", "family": "neon",
+                    "band": "unknown", "tier": "preferred"}
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "cold", "claude": "hot"}, set(), families, agents=agents)
+    assert pick["agent"] == "quick-sol61-xhigh"
+    pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall"}, {"neon"}, families, agents=agents)
+    assert pick is None
+
+
+def test_native_launch_id_is_retained_for_the_optimizer_wait(monkeypatch):
+    from types import SimpleNamespace
+    sid = "agy-12345678-1234-4234-8234-123456789abc"
+    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
+        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n", stderr=""))
+    got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
+    assert got == sid and code == 0
+    assert f"wait {sid}" in O.wait_line(got)
+
+
 def test_seat_skips_closed_and_wall_and_refuses_below_frontier(agents):
     pick, passed = O.choose_seat(LADDERS, {"chatgpt": "cold", "claude": "cold"}, {"chatgpt"}, FAMILIES, agents=agents)
     assert pick["agent"] == "quick-opus55-xhigh"

@@ -325,7 +325,7 @@ WALLCLOCK_TITLE = re.compile(r"wall-?clock[ _]optimizer", re.I)
 WORKING_NOTES = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
 HOT_LIST = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?(?:🏎️?\s*Wall-clock hot list|🔥\s*Test hot list)\b", re.I)
 AP_IN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-SID = re.compile(r"\b(ses_[0-9A-Za-z]{10,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+SID = re.compile(r"\b(ses_[0-9A-Za-z]{10,40}|(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
 
 
 def is_pass_session(session: dict, target: dict | None = None) -> bool:
@@ -559,11 +559,11 @@ def ladder_rungs(ladders: dict | None) -> tuple[list[tuple[str, str]], bool]:
 #   id=oc-optimizer@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=The wall-clock optimizer's seat (design §4): within each tier of the wallclock_optimizers ladder in order, the open rungs (a quick agent file, a known family, not closed by the program's allocator line, not at its wall) by room (cold, on line, unknown, hot), ladder order breaking ties (Sol before Opus); the first tier with an open rung wins. Nothing below frontier: none open is None, and start exits 3.,
+#   comment=Choose the wall-clock optimizer from registered quick agents or native quick aliases within each ladder tier by room; unknown quota is not cold or a wall, closed families stay closed, and page order breaks ties. No launchable rung returns None.,
 # ]
 def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict[str, str], *,
                 agents: Path | None = None) -> tuple[dict | None, list[str]]:
-    """→ ({agent, seat, family, band, tier}, every rung passed over with why) or (None, every rung with why)."""
+    """Choose a registered file or native quick alias; return the seat and every rung passed over."""
     from oc_seat_posture import AGENTS, family_of, model_of_agent
     agents = agents or AGENTS
     rungs, _ = ladder_rungs(ladders)

@@ -240,6 +240,14 @@ class SeatCatalog:
     def route(self, name):
         if name in self.cache:
             return self.cache[name]
+        from oc_backend import native_quick_worker
+        native = native_quick_worker(name)
+        if native:
+            result = {"agent": name, "seat": f"{native['model']}@{native['effort']}",
+                      "model": f"{native['backend']}/{native['model']}", "pool": native["family"],
+                      "launch": "quick"}
+            self.cache[name] = result
+            return result
         model = self.agents.model(name, "seat")
         text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
         line = re.search(r"^model:\s*(\S+)", text, re.M)
@@ -255,9 +263,11 @@ class SeatCatalog:
             return []
         if "@" in entry:
             routes = []
-            for file in sorted(self.directory.glob("*.md")):
+            from oc_backend import native_quick_workers
+            names = sorted({file.stem for file in self.directory.glob("*.md")} | native_quick_workers().keys())
+            for name in names:
                 try:
-                    route = self.route(file.stem)
+                    route = self.route(name)
                 except (ValueError, OSError):
                     continue
                 if route["seat"] == entry:
@@ -296,6 +306,8 @@ def _listed(block, catalog, unresolved, where):
 
 def _add_route(row, route):
     out = {key: route[key] for key in ("agent", "pool")}
+    if route.get("launch"):
+        out["launch"] = route["launch"]
     if out not in row["routes"]:
         row["routes"].append(out)
 
@@ -346,7 +358,7 @@ def _cast_identity(row, catalog):
         row["seat"] = resolved[0]["seat"]
         if row.get("variant"):
             row["seat"] = row["seat"].rpartition("@")[0] + "@" + row["variant"]
-        row["routes"] = [{"agent": r["agent"], "pool": r["pool"]} for r in resolved]
+        row["routes"] = [{k: r[k] for k in ("agent", "pool", "launch") if k in r} for r in resolved]
     return row
 
 
