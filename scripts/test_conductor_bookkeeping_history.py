@@ -1360,19 +1360,28 @@ def u16_real_nodes():
 
 
 def test_derive_on_the_real_archived_u16_record():
-    """The real U16 arrangement (u16_real_nodes above) through derive_inputs. Today (base 3bbe339b)
-    this raises BookkeepingError code malformed_input, 'Malformed YAML: while parsing a flow
-    mapping', through _History.scope -> _Tree.lineage -> _record -> _yaml: the inherited reader
-    failure on the real archived record [ap:N162W2]. After the rule it gives main's own residual —
-    N162W2's gate metadata is a bare mapping, not a gate_record, so the reader still sees no U16
-    FINAL. Without the CERTIFIED witness [ap:BSVG5C] inside U16's Implementation dock and the later
-    U17 rows the residual would not show, which is why those real nodes are carried."""
+    """The real U16 arrangement (u16_real_nodes above) through derive_inputs. At the Chain 3
+    base the reader saw no U16 FINAL at all — N162W2's accepted record is a bare fenced
+    mapping carrying kind and covers, not a gate_record — so the certification read as an
+    owed handoff and U17 read as an advance past it ("Execution advanced past the owed
+    handoff of [ap:O8EJRD]"). Corrected (WO-3/A2): the FINAL is read in the forms its
+    writer left (kind FINAL, rev 2, status accepted, its acceptance DECISION [ap:N0P4U0]
+    named in accepted.decision), so no owed-handoff misread remains; the residual the
+    corrected walk reports is the reduction's own — its covers name real rows the ported
+    fixture omits, and those handles resolve to 0 nodes, leaving the span not fully
+    covered on this fixture."""
     B = engine()
     tree = {"root": "[ap:6MU3WV]", "scope_path": ["[ap:6MU3WV]"], "nodes": u16_real_nodes()}
+    t = B._Tree(tree)
+    record = t.consolidation(t.resolve("[ap:N162W2]"))
+    assert record.get("kind") == "FINAL" and record.get("rev") == 2
+    assert record.get("status") == "accepted"
+    assert (record.get("accepted") or {}).get("decision") == "[ap:N0P4U0]"
     got = B.derive_inputs(tree, assignment(scope="[ap:6MU3WV]"), {"standing_inputs": []})
     assert got["history_status"] == "history_invalid", got["diagnostics"]
-    assert got["diagnostics"] == [{"code": "history_invalid", "scope": "[ap:6MU3WV]",
-                                   "message": "Execution advanced past the owed handoff of [ap:O8EJRD]."}]
+    messages = [d["message"] for d in got["diagnostics"]]
+    assert not any("owed handoff" in message for message in messages)
+    assert any("resolves to 0 nodes" in message for message in messages)
 
 
 def test_lineage_reads_the_real_dispatch_of_the_archived_finals():
@@ -1402,15 +1411,20 @@ def test_lineage_reads_the_real_dispatch_of_the_archived_finals():
 def test_a_malformed_real_dispatch_mapping_still_raises():
     """Control (passes at the base and after the rule): the constructed control block opens a real
     column-0 dispatch: mapping holding the real malformed scalar, so the skip rule never excludes it
-    and the strict loader raises exactly as today."""
+    and the strict loader raises exactly as today. (Chain 3 r1 adjusted the path, not the guarantee:
+    at the base the walk reached this read through the acceptance DECISION's title-based
+    consolidation miscount — WO-3's typed-first rule reads that DECISION's own artifact: Decision,
+    so it is no longer a consolidation and the walk never enters lineage on the replaced node. The
+    same fixture bytes now assert the guarantee on the dispatch read itself.)"""
     B = engine()
     nodes = u16_real_nodes()
     for row in nodes:
         if row["id"] == "[ap:N162W2]":
             row["note"] = MALFORMED_DISPATCH_CONTROL
     tree = {"root": "[ap:6MU3WV]", "nodes": nodes}
+    t = B._Tree(tree)
     with pytest.raises(B.BookkeepingError) as error:
-        B.derive_inputs(tree, assignment(scope="[ap:6MU3WV]"), {"standing_inputs": []})
+        t.dispatch(t.resolve("[ap:N162W2]"))
     assert error.value.code == "malformed_input"
     assert error.value.args[0].startswith("Malformed YAML: while parsing a flow mapping")
 
@@ -1750,3 +1764,534 @@ def test_retained_archive_anchor_fixtures_place_on_priority_witnesses_alone():
         t = B._Tree(tree)
         assert t.unplaced == [], (name, t.unplaced)
         assert [n["id"] for n in t.children[tree["root"]]] == expected
+
+
+# --- Chain 3 r1 (WorkOrder [ap:RBM605], WO-1 to WO-3): the history reader reads
+# the records Conductors actually write. Every new fixture copies a real record
+# shape as hand-written YAML — never yaml.safe_dump, whose quoted 'on' key hides
+# the unquoted shape the real notes carry. Defect cases are red at the base on
+# the defect they name; the controls are green at the base and after. ---
+
+def handwritten(lines):
+    """A record's note as hand-written YAML text, byte for byte: unquoted keys
+    stay unquoted, so an unquoted `on:` really decodes to the boolean True key."""
+    return "```yaml\n" + "\n".join(lines) + "\n```\n"
+
+
+def gate_row(handle, title, parent, lines):
+    return {"id": handle, "ap_id": handle, "parent": parent, "name": f"{handle} {title}",
+            "note": handwritten(lines), "completed": False}
+
+
+def plain_row(handle, title, parent, note=""):
+    return {"id": handle, "ap_id": handle, "parent": parent, "name": f"{handle} {title}",
+            "note": note, "completed": False}
+
+
+def note_row(handle, title, parent, note):
+    return {"id": handle, "ap_id": handle, "parent": parent, "name": f"{handle} {title}",
+            "note": note, "completed": False}
+
+
+def chain3_final(handle, scope, rows, *, rev=1, kind="FINAL", evidence=(), acceptance_handle="[ap:ACC]"):
+    record = {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": kind, "rev": rev,
+              "status": "accepted", "covers": {"scope": scope, "absorbs": [], "rows": list(rows)},
+              "sources": list(rows),
+              "evidence": list(evidence) or list(rows)[:1],
+              "accepted": {"by": "C", "decision": acceptance_handle, "cites": "none"}}
+    title = f"⚖️ CONSOLIDATION · accepted · {kind} · covers the span · rev {rev} · SYNTHESIZE"
+    return node(handle, title, scope, record)
+
+
+# --- WO-1 · recognize the acceptances Conductors write ([ap:BMY1LE]/F3). ---
+
+def chain3_accept_vyslzn(target_version="FINAL rev 1"):
+    """The real [ap:VYSLZN] shape (Conductor 292): the link in an unquoted `on:`
+    key beside a string target whose leading handle names the FINAL, and the
+    revision as Conductors give it today, `target_version: 'FINAL rev N'`."""
+    return gate_row("[ap:ACC]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:FIN] · cites [ap:FID] · Conductor 292",
+                    "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  target: '[ap:FIN] ⚖️ CONSOLIDATION · FINAL · covers the unit · SYNTHESIZE (register [ap:REG], human [ap:H])'",
+        f"  target_version: '{target_version}'",
+        "  baseline_version: 'bc684f88aeb4e8245a029fbb9a24e304d7a6d042, tree f95db0f8df5fedf30e744d0a7b98c33c48647f5e'",
+        "  phase: VERIFICATION",
+        "  model: 'Claude Opus 5.5 xhigh (Conductor 292)'",
+        "  verdict: DECISION",
+        "  authority: 'Conductor acceptance under StageConfiguration, contract.acceptance: conductor.'",
+        "  on: '[ap:FIN]'",
+        "  cites: '[ap:FID]'",
+        "  evidence: ['[ap:FID] fidelity GO @rev 1', '[ap:CERT] unit CERTIFIED (exit witness)']",
+        "  decision: 'Accept the unit FINAL rev 1 and its register as the unit''s handoff at the certified pin.'",
+        "  halt_flags: []",
+    ])
+
+
+def chain3_accept_integer():
+    """The real [ap:2OV952] shape (Conductor 212): a bare integer target_version."""
+    return gate_row("[ap:ACC]", "⚖️ DECISION · CONSOLIDATION accepted @rev 1 · on [ap:FIN] · running_prefix: on · conductor 212 · U open; exact one row/source",
+                    "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  target: '[ap:FIN]'",
+        "  target_version: 1",
+        "  contract: 'running_prefix: on under the StageConfiguration'",
+        "  model: 'Kimi K3.1 Pro max · Conductor -212'",
+        "  verdict: DECISION",
+        "  work_order: none",
+        "  ledger_items: none",
+        "  halt_flags: []",
+    ])
+
+
+def chain3_accept_unquoted_on():
+    """The real [ap:5ONHNP] shape (Conductor 189): the acceptance's only edge to
+    its FINAL is the unquoted `on:` key, which PyYAML decodes to the boolean
+    True; no target key at all; the typed decision opens `CONSOLIDATION`."""
+    return gate_row("[ap:ACC]", "⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:FIN] · cites [ap:FID] · conductor 189 · U FINAL faithful; U closed",
+                    "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  decision: 'CONSOLIDATION accepted @rev 2'",
+        "  on: '[ap:FIN] U FINAL rev 2 (SYNTHESIZE)'",
+        "  adjudicated_by: 'Conductor -189 (Kimi K3.1 Pro max), L1'",
+        "  authority: 'StageConfiguration: contract.acceptance conductor; dial.Consolidation.unit one-shot.'",
+        "  evidence:",
+        "    fidelity_2: '[ap:FID] GO conf high: every adjudicated insertion matched exactly.'",
+        "    closure: 'U is CERTIFIED and this FINAL is its accepted handoff.'",
+        "  halt_flags: []",
+    ])
+
+
+def chain3_accept_prose():
+    """An older prose-only acceptance: no typed gate at all, the canonical title
+    locator `on [ap:…]` and `accepted at rev N` carry the whole witness."""
+    return plain_row("[ap:ACC]", "⚖️ DECISION · CONSOLIDATION accepted at rev 1 · on [ap:FIN]", "[ap:PROG]",
+                     "The Conductor accepts this FINAL at rev 1. The current account is now the frontier.")
+
+
+def chain3_accept_verb_prefix():
+    """The real [ap:KF3FBR] shape (Conductor 237): the verb in the title
+    (`accept ‹label› rev N`), a running-PREFIX checkpoint at `running PREFIX rev 1`."""
+    return gate_row("[ap:ACC]", "⚖️ DECISION · accept U21 running checkpoint rev 1 · on [ap:FIN] · Conductor 237",
+                    "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  target: '[ap:FIN]'",
+        "  target_version: 'running PREFIX rev 1'",
+        "  verdict: CONSOLIDATION accepted",
+        "  contract: 'the checkpoint dispatch and the locked UnitSpec rev 4'",
+        "  authority: 'Conductor acceptance under running_prefix: on; no fidelity audit for this checkpoint.'",
+        "  evidence: ['[ap:E1]', '[ap:E2]']",
+        "  covers: {scope: '[ap:PROG]', absorbs: ['[ap:PRIOR]'], rows: ['[ap:R1]']}",
+        "  register: '[ap:REG]'",
+        "  ledger_items: []",
+        "  halt_flags: []",
+    ])
+
+
+@pytest.mark.parametrize("case", ["vyslzn", "integer", "unquoted_on", "prose_title", "accept_verb_prefix"])
+def test_chain3_acceptance_spellings_are_recognized(case):
+    # WO-1: the DECISION named by an accepted SYNTHESIZE's accepted.decision is
+    # linked through any of the gate's `on` (string key or the True key an
+    # unquoted `on:` decodes to), its `target`, its dispatch target or the
+    # canonical title locator; the cited revision is read as a number from the
+    # typed spellings real records use, or from the title's one revision
+    # mention; the DECISION must be an acceptance.
+    B = engine()
+    rev = 2 if case == "unquoted_on" else 1
+    kind = "PREFIX" if case == "accept_verb_prefix" else "FINAL"
+    acceptance = {"vyslzn": chain3_accept_vyslzn, "integer": chain3_accept_integer,
+                  "unquoted_on": chain3_accept_unquoted_on, "prose_title": chain3_accept_prose,
+                  "accept_verb_prefix": chain3_accept_verb_prefix}[case]()
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]")]
+    if kind == "FINAL":
+        nodes.append(node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1]", "[ap:PROG]"))
+        nodes.append(chain3_final("[ap:FIN]", "[ap:PROG]", ["[ap:R1]", "[ap:CERT]"], rev=rev,
+                                  evidence=["[ap:CERT]"]))
+    else:
+        nodes.append(chain3_final("[ap:FIN]", "[ap:PROG]", ["[ap:R1]"], rev=rev, kind=kind))
+    nodes.append(acceptance)
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+
+
+def test_chain3_a_revise_at_the_matching_rev_is_not_an_acceptance():
+    # WO-1's other face: a lineage link plus a matching revision never stands
+    # for an acceptance act. A REVISE DECISION at the same revision is refused.
+    B = engine()
+    revise = gate_row("[ap:REV]", "⚖️ DECISION · REVISE the FINAL at @rev 1 · on [ap:FIN]", "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  on: '[ap:FIN]'",
+        "  target: {ap: '[ap:FIN]', version: 'rev 1'}",
+        "  decision: 'REVISE the account; acceptance remains owed.'",
+    ])
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:PROG]"),
+             chain3_final("[ap:FIN]", "[ap:PROG]", ["[ap:R1]", "[ap:EXIT]"], evidence=["[ap:EXIT]"],
+                          acceptance_handle="[ap:REV]"),
+             revise]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("not an acceptance" in d["message"] for d in got["diagnostics"])
+
+
+def test_chain3_a_typed_revision_naming_another_number_still_fails():
+    # Control (green at base and after): the typed value governs — a typed
+    # revision naming another number fails and never falls through to the
+    # title's @rev mention.
+    B = engine()
+    acceptance = chain3_accept_vyslzn(target_version="FINAL rev 2")
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1]", "[ap:PROG]"),
+             chain3_final("[ap:FIN]", "[ap:PROG]", ["[ap:R1]", "[ap:CERT]"], rev=1, evidence=["[ap:CERT]"]),
+             acceptance]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("cites a different rev" in d["message"] for d in got["diagnostics"])
+
+
+# --- WO-2 · enforce the owed FINAL on the shapes Conductors write
+# ([ap:BMY1LE]/F1 and the adjudicator's A1). ---
+
+def chain3_owed_unit(closing, lead="Audit 2", *, later=True):
+    """The real placement `PROGRAM › Unit › 📁 Implementation › 📁 Chain › 📁 Audit 1 ·
+    focused › ⚖️ GO`: a chain closed on its focused GO or on an exit DECISION,
+    and (when `later`) the next audit beside the Implementation dock."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "Unit U1 · the parser", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation", "[ap:UNIT]"),
+             node("[ap:CHAIN]", "📁 Chain 1", "[ap:IMPL]"),
+             result("[ap:R1]", "[ap:CHAIN]")]
+    if closing == "focused GO":
+        nodes += [
+            node("[ap:FOCUSED]", "📁 Audit 1 · focused · Chain 1", "[ap:CHAIN]", None,
+                 note=block({"dispatch": {"role": "FOCUSED_AUDITOR",
+                                          "target": {"ap": "[ap:R1]", "version": "a6edf1dd"}}})),
+            go_node("[ap:GO]", "[ap:FOCUSED]", "[ap:R1]"),
+        ]
+    else:
+        nodes.append(node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHAIN]",
+                          {"artifact": "Decision", "decision": "Exit at the chain bound."}))
+    if later:
+        nodes.append(node("[ap:LATER]", f"📁 {lead} · unit build", "[ap:UNIT]", None,
+                          note=block({"dispatch": {"role": "WHOLE_UNIT_AUDITOR",
+                                                   "target": {"ap": "[ap:R1]", "version": "a6edf1dd"}}})))
+    return {"root": "[ap:PROG]", "nodes": nodes}
+
+
+@pytest.mark.parametrize("closing,lead", [("focused GO", "Audit 2"), ("focused GO", "Focused audit"),
+                                          ("exit decision", "Audit 2"), ("exit decision", "Focused audit")],
+                         ids=["go-audit2", "go-focused", "exit-audit2", "exit-focused"])
+def test_chain3_owed_handoff_at_the_real_unit_implementation_placement(closing, lead):
+    # WO-2: a GO verdict child inside the chain's focused audit dock is the
+    # chain's exit witness, and the advanced-past test uses the same audit
+    # family `rows` uses — so a later unit audit beside an owed chain is
+    # history_invalid, not a permitted owed state.
+    B = engine()
+    got = B.derive_inputs(chain3_owed_unit(closing, lead),
+                          {"scope": "[ap:UNIT]", "role": "WHOLE_UNIT_AUDITOR"}, {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got
+    assert any("advanced past the owed handoff" in d["message"] for d in got["diagnostics"])
+
+
+@pytest.mark.parametrize("closing", ["focused GO", "exit decision"])
+def test_chain3_planned_unit_level_dispatch_past_an_owed_chain(closing):
+    # WO-2 item 3 (A1): a planned dispatch past an owed handoff is not
+    # permitted, whether its scope is the owed scope, a later sibling or an
+    # enclosing scope — here the next whole-unit audit at the unit, in create
+    # mode, so nothing past the chain exists yet. The status stays owed.
+    B = engine()
+    nodes = chain3_owed_unit(closing, later=False)["nodes"]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          {"scope": "[ap:UNIT]", "role": "WHOLE_UNIT_AUDITOR"}, {})
+    assert got["history_status"] == "owed" and not got["permitted"], got
+    assert got["diagnostics"] == []
+
+
+def test_chain3_owed_chain_controls():
+    # Controls (green at base and after): the owed handoff's own lineage stays
+    # permitted; an accepted chain FINAL clears the barrier; a planned sibling
+    # chain beside the owed one stays blocked.
+    B = engine()
+    consolidator = B.derive_inputs(chain3_owed_unit("exit decision", later=False),
+                                   {"scope": "[ap:CHAIN]", "role": "CONSOLIDATOR"}, {})
+    assert consolidator["history_status"] == "owed" and consolidator["permitted"]
+    cleared = chain3_owed_unit("focused GO", later=False)["nodes"]
+    cleared.append(select_final("[ap:F1]", "[ap:CHAIN]", ["[ap:R1]", "[ap:FOCUSED]"], "[ap:R1]", "[ap:GO]"))
+    accepted = B.derive_inputs({"root": "[ap:PROG]", "nodes": cleared},
+                               {"scope": "[ap:UNIT]", "role": "WHOLE_UNIT_AUDITOR"}, {})
+    assert accepted["history_status"] == "valid", accepted["diagnostics"]
+    sibling = chain3_owed_unit("exit decision", later=False)["nodes"]
+    sibling.append(node("[ap:CHAIN2]", "📁 Chain 2", "[ap:IMPL]"))
+    blocked = B.derive_inputs({"root": "[ap:PROG]", "nodes": sibling},
+                              {"scope": "[ap:CHAIN2]", "role": "IMPLEMENTER"}, {})
+    assert blocked["history_status"] == "owed" and not blocked["permitted"]
+
+
+# --- WO-3 · a record's own typed role before incidental title words
+# ([ap:BMY1LE]/F2 and F4, and the adjudicator's A2). ---
+
+@pytest.mark.parametrize("which", ["u23", "u26"])
+def test_chain3_incidental_spec_words_do_not_retype_implementation_decisions(which):
+    # The real [ap:G8VQ8P] and [ap:BCN98N] shapes: implementation DECISIONs
+    # whose titles say "no new spec audit", covered by an accepted
+    # consolidation. Their typed facts name no spec-class ruling edge, so they
+    # stay activity rows and the accepted cover is valid.
+    B = engine()
+    if which == "u23":
+        decision = gate_row("[ap:D1]", "⚖️ DECISION · U23 runs as relay series, S1 first · front end: a new lean Opus pre-pass, a Working-note piece plan under the locked contract, no new spec audit, rtm off · on [ap:R1] · Conductor 295 · procedural",
+                            "[ap:UNIT]", [
+            "gate_record:",
+            "  artifact: Decision",
+            "  target: 'U23 Selection, descriptor and view intent ([ap:SPEC] rev 3 LOCKED by [ap:LOCK])'",
+            "  baseline_version: cf700978b5cc40e942b71d6b56cdbe162cba1283",
+            "  contract: ['[ap:SPEC] rev 3 LOCKED', 'the relay-series decision']",
+            "  model: 'Claude Opus 5.5 xhigh · Conductor 295'",
+            "  verdict: DECISION",
+            "  halt_flags: []",
+        ])
+    else:
+        decision = gate_row("[ap:D2]", "⚖️ DECISION · U26 P3 relay front end: a new lean Opus pre-pass, a Working-note piece plan under the locked contract, no new spec audit, rtm off · on [ap:R1] · Conductor 247 · procedural",
+                            "[ap:UNIT]", [
+            "gate_record:",
+            "  artifact: Decision",
+            "  target: 'U26 P3 relay series front end (F0–F9 of the relay guidance)'",
+            "  baseline_version: 1b1d2dc3b1a0b973f69fb9189098fea468cbc0cf",
+            "  contract: ['the locked contract rev 4', 'the relay-series decision']",
+            "  model: 'Claude Opus 5.5 xhigh · Conductor 247'",
+            "  verdict: DECISION",
+            "  halt_flags: []",
+        ])
+    handle = decision["id"]
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 · U23", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U23 · rev 3 · LOCKED", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             decision,
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", handle]),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    assert handle in [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+
+
+def test_chain3_typed_spec_targets_and_revise_titles_are_lineage():
+    # The reverse face: [ap:WLXSEC] (typed gate target naming the UnitSpec) and
+    # [ap:EPZC58] (REVISE UnitSpec in the title, no typed spec target) are spec
+    # lineage, so a FINAL that stops at the first activity row after them does
+    # not "skip" them.
+    B = engine()
+    wlxs = gate_row("[ap:WLXS]", "⚖️ DECISION · REVISE UnitSpec U60 rev 1 → rev 2: accept the pre-pass's C1–C14 source corrections · on [ap:READS] · Conductor 285 L1 · reviser: the series author",
+                    "[ap:UNIT]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  target: '[ap:SPEC] UnitSpec U60 rev 1 LOCKED ([ap:PRIOR])'",
+        "  on: '[ap:READS] ## Result · What the reads contradict in the UnitSpec, C1–C14 and the README'",
+        "  adjudicated_by: 'Conductor 285 (Claude Opus 5.5 xhigh), L1'",
+        "  authority: 'Commitment judgment: these correct source premises inside the already-authorized scope.'",
+        "  halt_flags: []",
+    ])
+    epzc = gate_row("[ap:EPZC]", "⚖️ DECISION · REVISE UnitSpec U60 rev 2 → rev 3: the batched amendments A1–A4 and the readiness answers · on [ap:READS] · Conductor 288 L1 · reviser: the series author (seat 3)",
+                    "[ap:UNIT]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  on: '[ap:READS] U60 S1 readiness reading · READINESS · pieces 8 · yes 6 · unsure 1 · no 1'",
+        "  adjudicated_by: 'Conductor 288 (Claude Opus 5.5 xhigh), L1'",
+        "  decision: 'The U60 series author answers the reading and revises the UnitSpec in place from rev 2 LOCKED to rev 3 DRAFT.'",
+        "  halt_flags: []",
+    ])
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 · U60", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec U60 · rev 1 · LOCKED", "[ap:UNIT]"),
+             result("[ap:READS]", "[ap:UNIT]"),
+             wlxs, epzc,
+             result("[ap:R1]", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:READS]", "[ap:R1]"]),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    rows = [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    assert "[ap:WLXS]" not in rows and "[ap:EPZC]" not in rows
+
+
+def test_chain3_a_decision_is_not_a_consolidation_by_its_title():
+    # WO-3 item 2, F2's admit face: a DECISION whose own gate says
+    # `artifact: Decision` is never a consolidation because its title mentions
+    # CONSOLIDATION — after an accepted FINAL it stays an activity row, and the
+    # history is invalid, not silently admitted.
+    B = engine()
+    after = gate_row("[ap:AFTER]", "⚖️ DECISION · correct the parser before CONSOLIDATION review · on [ap:R1]", "[ap:PROG]", [
+        "gate_record:",
+        "  artifact: Decision",
+        "  target: '[ap:R1]'",
+        "  decision: 'Resume implementation to correct the parser.'",
+    ])
+    nodes = [node("[ap:PROG]", "PROGRAM"), result("[ap:R1]", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:PROG]"),
+             chain3_final("[ap:FIN]", "[ap:PROG]", ["[ap:R1]", "[ap:EXIT]"], evidence=["[ap:EXIT]"],
+                          acceptance_handle="[ap:AFIN]"),
+             accept("[ap:FIN]", "[ap:PROG]"),
+             after]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:PROG]"}, {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("activity row follows" in d["message"] for d in got["diagnostics"])
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    assert not t.consolidation(t.resolve("[ap:AFTER]"))
+
+
+def test_chain3_finals_recorded_without_a_gate_record_key_are_seen():
+    # A2: a real accepted FINAL recorded as a bare fenced mapping carrying kind
+    # and covers ([ap:N162W2], U16's FINAL), or under a `consolidation:` key
+    # ([ap:V737AK], U32's FINAL), beside the preserved dispatch, is the scope's
+    # accepted FINAL — and when a note carries its DRAFT assignment beside the
+    # accepted record, the accepted record governs.
+    B = engine()
+    def acceptance(rev):
+        return gate_row("[ap:ACC]", f"⚖️ DECISION · CONSOLIDATION accepted @rev {rev} · on [ap:UF] · cites [ap:FID] · conductor 185 · U FINAL faithful; U closed",
+                        "[ap:UNIT]", [
+            "gate_record:",
+            "  artifact: Decision",
+            f"  on: '[ap:UF] U unit FINAL, SYNTHESIZE, rev {rev} (the account after the sourced corrections)'",
+            "  adjudicated_by: 'Conductor -185, L1'",
+            "  halt_flags: []",
+        ])
+    bare = note_row("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers U16 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+        "```yaml\n"
+        "dispatch:\n"
+        "  role: CONSOLIDATOR\n"
+        "  agent: glm53sub-max\n"
+        "  mode: CONSOLIDATE\n"
+        "  target: {ap: 'this socket', version: 'rev 1 of this planned FINAL'}\n"
+        "```\n"
+        "\n"
+        "```yaml\n"
+        "form: SYNTHESIZE\n"
+        "kind: FINAL\n"
+        "covers: {scope: '[ap:UNIT]', absorbs: [], rows: ['[ap:R1] the leg RESULT', '[ap:CERT] the certification DECISION']}\n"
+        "rev: 2\n"
+        "status: accepted\n"
+        "accepted: {by: C, decision: '[ap:ACC]', cites: '[ap:FID]'}   # Conductor -185\n"
+        "evidence: ['[ap:CERT]']\n"
+        "factual_pin: '06240263 (main after the merge, pushed)'\n"
+        "exit_evidence: '[ap:CERT] ⚖️ DECISION · U CERTIFIED on the audit GO'\n"
+        "register: '[ap:REG]'\n"
+        "```\n")
+    consolidation_key = note_row("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers U32 · rev 3 · SYNTHESIZE", "[ap:UNIT]",
+        "```yaml\n"
+        "dispatch:\n"
+        "  role: CONSOLIDATOR\n"
+        "  agent: glm53sub-max\n"
+        "  mode: CONSOLIDATE\n"
+        "  target: {ap: 'this socket', version: 'rev 1 of this planned FINAL'}\n"
+        "```\n"
+        "\n"
+        "```yaml\n"
+        "consolidation:\n"
+        "  form: SYNTHESIZE\n"
+        "  kind: FINAL\n"
+        "  covers:\n"
+        "    scope: '[ap:UNIT]'\n"
+        "    absorbs: []\n"
+        "    rows: ['[ap:R1] the leg RESULT', '[ap:CERT] the certification DECISION']\n"
+        "  rev: 3\n"
+        "  status: accepted\n"
+        "  sources: ['[ap:R1]', '[ap:CERT]']\n"
+        "  evidence: ['[ap:CERT]']\n"
+        "  accepted: {by: C, decision: '[ap:ACC]', cites: '[ap:FID]'}   # Conductor -187\n"
+        "```\n")
+    with_draft_assignment = note_row("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers U16 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+        "```yaml\n"
+        "dispatch:\n"
+        "  role: CONSOLIDATOR\n"
+        "  mode: CONSOLIDATE\n"
+        "```\n"
+        "\n"
+        "```yaml\n"
+        "consolidation_assignment:\n"
+        "  kind: FINAL\n"
+        "  form: SYNTHESIZE\n"
+        "  rev: 1\n"
+        "  status: DRAFT\n"
+        "  covers: {scope: '[ap:UNIT]', absorbs: [], rows: ['[ap:R1] the leg RESULT']}\n"
+        "```\n"
+        "\n"
+        "```yaml\n"
+        "form: SYNTHESIZE\n"
+        "kind: FINAL\n"
+        "covers: {scope: '[ap:UNIT]', absorbs: [], rows: ['[ap:R1] the leg RESULT', '[ap:CERT] the certification DECISION']}\n"
+        "rev: 2\n"
+        "status: accepted\n"
+        "accepted: {by: C, decision: '[ap:ACC]', cites: '[ap:FID]'}\n"
+        "evidence: ['[ap:CERT]']\n"
+        "```\n")
+    for shaped, rev in ((bare, 2), (consolidation_key, 3), (with_draft_assignment, 2)):
+        nodes = [node("[ap:PROG]", "PROGRAM"),
+                 node("[ap:UNIT]", "Unit U · the unit", "[ap:PROG]"),
+                 result("[ap:R1]", "[ap:UNIT]"),
+                 node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1]", "[ap:UNIT]"),
+                 shaped, acceptance(rev)]
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:UNIT]"}, {})
+        assert got["history_status"] == "valid", (shaped["name"], got["diagnostics"])
+        t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+        record = t.consolidation(t.resolve("[ap:UF]"))
+        assert record.get("kind") == "FINAL" and record.get("status") == "accepted", record
+
+
+@pytest.mark.parametrize("lead", ["Lump-B audit", "Clean-room audit", "Whole unit audit"])
+def test_chain3_qualified_audit_leads_are_activity_rows(lead):
+    # F4: the audit family admits any qualifier before `audit` (hyphenated or
+    # several words), so an implementation audit dock with such a lead, its
+    # typed dispatch at a commit, is an activity row and its accepted cover is
+    # valid.
+    B = engine()
+    audit = node("[ap:AUD]", f"📁 {lead} · parser build", "[ap:UNIT]", None,
+                 note=block({"dispatch": {"role": "FOCUSED_AUDITOR",
+                                          "target": {"ap": "[ap:R1]", "version": "a6edf1dd"}}}))
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 · the parser", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             audit,
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:AUD]"]),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    assert "[ap:AUD]" in [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+    assert not t.spec_audit(t.resolve("[ap:AUD]"))
+
+
+def test_chain3_an_auditor_notes_dock_is_not_an_audit():
+    # F4's boundary: the audit family ends at a word boundary after `audit`, so
+    # `📁 Auditor notes` is not an audit row.
+    B = engine()
+    notes = node("[ap:NOTES]", "📁 Auditor notes · scratch references", "[ap:UNIT]", None,
+                 note=block({"dispatch": {"role": "RECON"}}))
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"), notes]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    assert "[ap:NOTES]" not in [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]
+
+
+def test_chain3_a_build_audit_titled_with_its_unitspec_is_activity():
+    # F2's build-audit face: an audit dock whose typed dispatch target names
+    # the spec-class artifact at a build commit is activity even when its
+    # descriptive title names the UnitSpec contract.
+    B = engine()
+    audit = node("[ap:AUD]", "📁 Audit 1 · U1 build against UnitSpec · @a6edf1dd", "[ap:UNIT]", None,
+                 note=block({"dispatch": {"role": "CLOSURE_AUDITOR",
+                                          "target": {"ap": "[ap:SPEC]", "version": "a6edf1dd"}}}))
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             audit,
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]", "[ap:AUD]"]),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    t = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    assert "[ap:AUD]" in [n["id"] for n in t.rows(t.resolve("[ap:UNIT]"))]

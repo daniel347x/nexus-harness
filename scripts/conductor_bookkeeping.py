@@ -56,6 +56,14 @@ FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
 RECORD_INFOS = ("", "yaml", "yml")
 SCOPE_TITLE = re.compile(r"^[^A-Za-z]*(?:Chain|Unit|Wave|Session S\d|Waypoint)\b")
 SPEC_ARTIFACT_TITLE = re.compile(r"^[^A-Za-z]*(?:SkyView|UnitSpec|WaveSpec|Instrument|MasterSpec)\b")
+# The audit family a row can belong to: the word `audit` with any qualifier
+# before it — hyphenated (`Lump-B audit`) or several words (`Whole unit audit`)
+# — and a word boundary after it, so `📁 Auditor notes` is not an audit
+# (U1-ROWS2, Desk-143 DR-20261204-142; Chain 3 WO-3 item 4 of [ap:RBM605]).
+AUDIT_ROW_TITLE = re.compile(r"📁\s*(?:(?:[\w-]+\s+)*[Aa]udit\b|Consensus\b)")
+# The canonical spec-audit title words, anywhere in a dock's title (`📁 Spec audit`,
+# `· spec audit`): the recipes' name for the authoring lineage's own review docks.
+SPEC_AUDIT_PHRASE = re.compile(r"[Ss]pec\s+audit")
 REMINDER = (
     "Reminder: follow the Primary Worker Clause [ap:6EKDRI] — load what the dispatch above marks load: before "
     "(worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
@@ -552,6 +560,7 @@ class _Tree:
         self.children = defaultdict(list)
         for node in self.nodes:
             self.children[node["parent_id"]].append(node)
+        self._typed_cache = {}
         root = tree.get("root")
         self.root = self.resolve(root.get("id") if isinstance(root, dict) else root)
         self._build_placements(tree)
@@ -904,6 +913,120 @@ class _Tree:
             return record
         return _verdict_record(node["note"]) or {}
 
+    # @beacon[
+    #   id=conductor-bookkeeping@typed_record,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Read one record's own typed payload in the forms its writer left: the strict gate_record or top-level verdict record, then a genuine consolidation: record, then a bare unlabelled YAML fence carrying kind and covers — preferring an accepted record when several candidates exist; never a dispatch's consolidation_assignment, quoted prose or a title.,
+    # ]
+    def typed_record(self, node):
+        """A record's own typed payload, in the forms its writer left (Chain 3 WO-3
+        item 3, A2 of [ap:DOV5LP]): the strict `gate_record` — or a top-level
+        verdict record — through gate(), else a genuine `consolidation:` record,
+        else a bare unlabelled YAML fence carrying `kind` and `covers`, preferring
+        an accepted record when a note carries several (a preserved DRAFT
+        consolidation_assignment beside the accepted account record). Never the
+        assignment as the record when an accepted record also exists; never
+        quoted prose or a title."""
+        cached = self._typed_cache.get(node["id"])
+        if cached is not None:
+            return cached
+        record = self.gate(node)
+        if not record:
+            own = _record(node["note"], "consolidation")
+            if isinstance(own, dict) and own.get("kind") in ("FINAL", "PREFIX"):
+                record = own
+        if not record:
+            bare = []
+            for info, body, *_ in _fence_blocks(node["note"]):
+                if info not in RECORD_INFOS or not re.search(r"\bkind\s*:", body) \
+                        or not re.search(r"\bcovers\s*:", body):
+                    continue
+                try:
+                    value = yaml.safe_load(body)
+                except yaml.YAMLError:
+                    continue
+                if isinstance(value, dict) and value.get("kind") in ("FINAL", "PREFIX") \
+                        and isinstance(value.get("covers"), dict):
+                    bare.append(value)
+            if bare:
+                record = next((m for m in bare if str(m.get("status", "")).lower() == "accepted"),
+                              bare[0])
+        record = record or {}
+        self._typed_cache[node["id"]] = record
+        return record
+
+    # @beacon[
+    #   id=conductor-bookkeeping@gate_edges,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One tolerant reader for a record's typed ruling edges — the gate's `on` under the string key or the True key an unquoted `on:` decodes to, and its `target` as a handle string, a handle-plus-title string or an {ap: …} mapping — shared by lineage and the acceptance test so every caller reads `on` the same way.,
+    # ]
+    def gate_on(self, gate):
+        """A record's typed ruling `on`: under the string key, or under the True
+        key an unquoted `on:` decodes to (Chain 3 WO-1 item 1)."""
+        on = gate.get("on")
+        return gate[True] if on is None and True in gate else on
+
+    def gate_edges(self, gate):
+        """A record's typed ruling edges (Chain 3 WO-1 item 1): its `on` (see
+        gate_on) and its `target`. Values pass through resolve_edge, which reads
+        an {ap: …} mapping or a string's leading handle."""
+        return [edge for edge in (self.gate_on(gate), gate.get("target")) if edge is not None]
+
+    def title_edge(self, node):
+        """The canonical title locator `on [ap:…]`, read only as the fallback
+        witness it is; None when the title carries no locator."""
+        match = re.search(r"\bon\s+(\[ap:[A-Za-z0-9]+\])", node["title"])
+        return match.group(1) if match else None
+
+    def resolve_edge(self, value):
+        """One ruling edge as a tree node: an {ap: …} mapping, or a string whose
+        leading handle names it (`[ap:…]`, also with the record's title trailing
+        it); None when the value names nothing resolvable."""
+        value = value.get("ap") if isinstance(value, dict) else value
+        if not isinstance(value, str):
+            return None
+        match = HANDLE.match(value)
+        if not match:
+            return None
+        try:
+            return self.resolve(match.group())
+        except BookkeepingError:
+            return None
+
+    def title_revision(self, node):
+        """A title's one revision mention (`@rev N`, `accepted at rev N`,
+        `… checkpoint rev N`) as a number; None when the title names several
+        distinct revisions or none — an ambiguous title never supplies the
+        citation (Chain 3 WO-1 item 2)."""
+        mentioned = {int(n) for n in re.findall(r"\brev\.?\s*(\d+)\b", node["title"], re.I)}
+        return mentioned.pop() if len(mentioned) == 1 else None
+
+    def acceptance_witness(self, node):
+        """Whether a DECISION is the acceptance of a consolidation: typed facts
+        first — its own `decision` opens with ACCEPT — then the canonical title
+        forms: `accepted`, or the verb (`accept ‹label› rev N`, the real
+        [ap:KF3FBR]). A REVISE, adjudication, reopen or tail-cut DECISION at the
+        same revision is not an acceptance (Chain 3 WO-1 item 3, F3's other
+        face)."""
+        gate = self.gate(node)
+        decision = str(gate.get("decision") or "")
+        if re.match(r"\s*ACCEPT", decision, re.I):
+            return True
+        if re.match(r"\s*(?:REVISE|ADJUDICATE|REOPEN|TAIL[\s-]*CUT)\b", decision, re.I):
+            return False
+        title = node["title"]
+        if re.search(r"\b(?:REVISE|adjudicate|reopen|tail[\s-]*cut)\b", title, re.I):
+            return False
+        return bool(re.search(r"\baccept(?:ed)?\b", title, re.I))
+
+    def audit_row(self, node):
+        """Whether a node is audit-shaped by the row classifier's family rule
+        (AUDIT_ROW_TITLE): the one audit test every consumer shares, so an audit
+        is never recognized here and missed there (Chain 3 WO-2 item 2)."""
+        return bool(AUDIT_ROW_TITLE.search(node["title"].split(" · ", 1)[0]))
+
     def is_scope(self, node):
         # A scope's own title begins with its kind (optionally decorated); a
         # decision, result or audit dock that mentions one in its interior is a
@@ -911,35 +1034,35 @@ class _Tree:
         return node["id"] == self.root["id"] or bool(SCOPE_TITLE.match(node["title"]))
 
     def authoring(self, node):
-        """Spec-class authoring lineage is never execution activity: a decision
-        whose dispatch names SPEC_AUTHOR, or whose witnessed `on` ruling target
-        (gate field or title locator) is a specification-class artifact, belongs
-        to that authoring lineage. [ap:VL689Q] §3, [ap:IABDLR] §5. A decision
-        that merely cites a spec or its LOCK — its contract `target` — stays
-        activity: opening a build against a spec is implementation."""
+        """Spec-class authoring lineage is never execution activity. Typed facts
+        decide first: a decision whose dispatch names SPEC_AUTHOR, or whose
+        ruling `on` — the gate's string key or the True key an unquoted `on:`
+        decodes to — or the canonical title locator `on [ap:…]` resolves to a
+        specification-class artifact. Where no typed fact speaks, the recipes'
+        canonical spec-lineage title forms decide: LOCK (a tail cut + LOCK
+        cites its LOCK), a master REVISE, and `REVISE ‹spec-class artifact›`.
+        The gate's `target` is deliberately not a route here: it is the
+        decision's contract citation, and a decision that names the spec it
+        builds against stays activity (the maintained authoring-lineage
+        control); the decisions the real records write as spec revisions carry
+        the canonical REVISE titles. An incidental `spec`, `LOCK` or
+        `authoring` in an implementation decision whose typed facts say
+        otherwise never retypes it. [ap:VL689Q] §3, [ap:IABDLR] §5, Chain 3
+        WO-3 item 1 of [ap:RBM605]."""
         if "DECISION" not in node["title"]:
             return False
         dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUTHOR":
             return True
         gate = self.gate(node)
-        targets = [gate.get("on")]
-        targets.append(re.search(r"\bon\s+(\[ap:[A-Za-z0-9]+\])", node["title"]))
-        for value in targets:
-            target = value.group(1) if isinstance(value, re.Match) else value
-            target = target.get("ap") if isinstance(target, dict) else target
-            if not isinstance(target, str):
-                continue
-            match = HANDLE.match(target)
-            if not match:
-                continue
-            try:
-                other = self.resolve(match.group())
-            except BookkeepingError:
-                continue
-            if SPEC_ARTIFACT_TITLE.match(other["title"]):
+        for value in (self.gate_on(gate), self.title_edge(node)):
+            other = self.resolve_edge(value)
+            if other is not None and SPEC_ARTIFACT_TITLE.match(other["title"]):
                 return True
-        return False
+        title = node["title"]
+        return bool(re.search(r"\bLOCK\b", title)
+                    or re.search(r"\bmaster\s+REVISE\b", title, re.I)
+                    or re.search(r"\bREVISE\b[^·]*\b(?:SkyView|UnitSpec|WaveSpec|MasterSpec|Instrument)\b", title))
 
     def below(self, node, ancestor):
         seen = set()
@@ -979,35 +1102,40 @@ class _Tree:
 
     def spec_audit(self, node):
         """A dock reviewing a spec-class artifact belongs to the spec's authoring
-        lineage and is never execution activity: recognized by its title
-        (case-insensitive), by a SPEC_AUDITOR dispatch role, or by a dispatch
-        target that resolves to a spec-class artifact. [ap:VL689Q] §3. The last
-        route stops at a build commit: an audit-shaped dock whose dispatch target
-        names a spec-class artifact at a commit (7–40 hexadecimal characters) is
-        a build audit — it reviewed the code built at that commit, not the spec's
-        text — and stays an activity row of its unit (U1-ROWS1, Desk-139
-        DR-20261204-133); a `rev N` or versionless target remains authoring
-        lineage."""
+        lineage and is never execution activity. The canonical spec-audit title
+        words (`📁 Spec audit`, `· spec audit`) and a SPEC_AUDITOR dispatch role
+        decide as U1-ROWS1 pinned them — even when the target names a build
+        commit (Desk-139 DR-20261204-133). Otherwise the dispatch decides: a
+        target that resolves to a spec-class artifact at a revision or without
+        a version is authoring lineage; an implementation target, or a
+        spec-class target at a build commit (7–40 hexadecimal characters — it
+        reviewed the code built at that commit, not the spec's text), is an
+        activity row of its unit (U1-ROWS1; Chain 3 WO-3 item 4 of [ap:RBM605]).
+        The descriptive title words (`spec`, a spec-class artifact's name)
+        decide only when the dispatch names no target."""
         name = node["title"]
-        if re.search(r"📁\s*Spec\s+audit", name, re.I) or re.search(r"\bspec\b", name, re.I) \
-                or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I):
+        if SPEC_AUDIT_PHRASE.search(name):
             return True
         dispatch = self.dispatch(node)  # the pointer-tolerant classifier read (see _Tree.dispatch)
         if dispatch.get("role") == "SPEC_AUDITOR":
             return True
         target = dispatch.get("target")
-        if isinstance(target, dict) and re.fullmatch(r"[0-9a-f]{7,40}", str(target.get("version") or ""), re.I):
-            return False  # A spec-class artifact named at a build commit is a build audit: activity.
-        target = target.get("ap") if isinstance(target, dict) else target
-        if isinstance(target, str):
-            match = HANDLE.match(target)
-            if match:
-                try:
-                    other = self.resolve(match.group())
-                except BookkeepingError:
-                    return False  # An unresolvable target is simply not that route.
-                return bool(SPEC_ARTIFACT_TITLE.match(other["title"]))
-        return False
+        if target is not None:
+            at_commit = isinstance(target, dict) and re.fullmatch(
+                r"[0-9a-f]{7,40}", str(target.get("version") or ""), re.I)
+            target = target.get("ap") if isinstance(target, dict) else target
+            if isinstance(target, str):
+                match = HANDLE.match(target)
+                if match:
+                    try:
+                        other = self.resolve(match.group())
+                    except BookkeepingError:
+                        return False  # An unresolvable target is simply not that route.
+                    if SPEC_ARTIFACT_TITLE.match(other["title"]):
+                        return not at_commit  # A rev or versionless spec target is authoring lineage.
+            return False  # The dispatch named a target: it decides, not the descriptive title.
+        return bool(re.search(r"\bspec\b", name, re.I)
+                    or re.search(r"\b(?:UnitSpec|WaveSpec|MasterSpec|Instrument|SkyView)\b", name, re.I))
 
     def rows(self, scope):
         out = []
@@ -1016,18 +1144,19 @@ class _Tree:
                 name = node["title"]
                 if re.search(r"📁\s*Authoring history", name):
                     continue  # Nothing beneath the authoring history is a row. [ap:VL689Q] §8
-                lead = name.split(" · ", 1)[0]
                 # A 📁 dock is an audit when its lead words — its title before the
                 # first ` · ` — name an audit: the word `audit` with any qualifier
-                # (`Audit 3`, `Focused audit`, `Fidelity audit`, `General audit`,
-                # `Build audit`), or a Consensus dock. Every audit of
-                # implementation-side work is an activity row of its scope, so the
-                # test is written for the family of audit titles, not one more
-                # title (U1-ROWS2, Desk-143 DR-20261204-142): U1's two
-                # focused-audit docks, covered by an accepted PREFIX, were misread
-                # as non-rows and refused every full-form step at check 4. A
-                # spec-class audit still drops out through spec_audit below.
-                audit_shape = bool(re.search(r"📁\s*(?:(?:\w+\s+)?[Aa]udit|Consensus)", lead))
+                # before it, hyphenated or several words (`Audit 3`, `Focused
+                # audit`, `Fidelity audit`, `General audit`, `Build audit`,
+                # `Lump-B audit`, `Whole unit audit`), or a Consensus dock, with a
+                # word boundary after `audit` so `Auditor notes` is not an audit.
+                # Every audit of implementation-side work is an activity row of
+                # its scope, so the test is written for the family of audit
+                # titles, not one more title (U1-ROWS2, Desk-143 DR-20261204-142;
+                # Chain 3 WO-3 item 4). A spec-class audit still drops out through
+                # spec_audit below, and audit_row is the same test every other
+                # consumer reads (WO-2 item 2).
+                audit_shape = self.audit_row(node)
                 if audit_shape and self.spec_audit(node):
                     continue  # A spec-class audit dock is authoring lineage, never activity.
                 if re.search(r"📁\s*(?:Implementation|Series\b|Working history)", name):
@@ -1036,8 +1165,9 @@ class _Tree:
                     continue
                 elif self.is_scope(node) or audit_shape or re.search(r"⚖️.*(?:RESULT|CONSOLIDATION)", name):
                     out.append(node)
-                elif "⚖️" in name and "DECISION" in name and not re.search(
-                    r"\b(?:spec|LOCK|authoring|master REVISE)\b", name, re.I) and not self.authoring(node):
+                elif "⚖️" in name and "DECISION" in name and not self.authoring(node):
+                    # A decision's class is its own typed facts (authoring above),
+                    # never an incidental title word (Chain 3 WO-3 item 1).
                     out.append(node)
         # A placed moved root is reached through its virtual parent; an unplaced root
         # stays physically under its Dock, which no walk ever visits.
@@ -1045,8 +1175,19 @@ class _Tree:
         return out
 
     def consolidation(self, node):
-        gate = self.gate(node)
-        return gate if "CONSOLIDATION" in node["title"] or str(gate.get("artifact", "")).upper() == "CONSOLIDATION" else None
+        """A node's consolidation record, decided by its own typed payload first
+        (Chain 3 WO-3 items 2–3): a record whose typed artifact says Decision,
+        Result or Verdict is never a consolidation however its title reads; a
+        typed artifact of Consolidation, or a FINAL/PREFIX kind, is one in
+        whatever form its writer left it (typed_record's tolerant read); the
+        CONSOLIDATION title decides only where no typed record speaks."""
+        record = self.typed_record(node)
+        artifact = str(record.get("artifact", "")).upper()
+        if artifact in ("DECISION", "RESULT", "VERDICT"):
+            return None  # A decision is never a consolidation by its title.
+        if artifact == "CONSOLIDATION" or record.get("kind") in ("FINAL", "PREFIX"):
+            return record
+        return record if "CONSOLIDATION" in node["title"] else None
 
     def accepted(self, node):
         gate = self.consolidation(node)
@@ -1071,31 +1212,39 @@ class _Tree:
         # named consequence is the account itself. When the decision's ruling
         # edges already name a consequence outside this consolidation's review
         # lineage — implementation work beside the account revision it also
-        # dispatched — that work stays activity, and the additional dispatch
-        # cannot launder it into this exemption. [ap:IABDLR] §1.
+        # dispatched — that work stays activity, and the auxiliary witnesses
+        # (the dispatch target and the canonical title locator `on [ap:…]`)
+        # cannot launder it into this exemption. The ruling edges are read
+        # tolerantly (gate_edges): the gate's `on` under the string key or the
+        # True key an unquoted `on:` decodes to, and its `target`. [ap:IABDLR]
+        # §1, Chain 3 WO-1 item 1.
         ruling = []
-        for edge in (gate.get("on"), gate.get("target")):
-            edge = edge.get("ap") if isinstance(edge, dict) else edge
-            if not isinstance(edge, str) or not HANDLE.match(edge):
-                continue
-            try:
-                ruling.append(self.resolve(edge))
-            except BookkeepingError:
-                continue
+        for edge in self.gate_edges(gate):
+            other = self.resolve_edge(edge)
+            if other is not None:
+                ruling.append(other)
         mixed = any(not self.consolidation(other) and
                     not self.lineage(other, consolidation, (*seen, node["id"]))
                     for other in ruling)
-        targets = (gate.get("on"), gate.get("target")) + (() if mixed else (dispatch.get("target"),))
+        targets = list(self.gate_edges(gate))
+        if not mixed:
+            locator = self.title_edge(node)
+            if locator:
+                targets.append(locator)
+            targets.append(dispatch.get("target"))
         for target in targets:
-            target = target.get("ap") if isinstance(target, dict) else target
-            if not target:
+            other = self.resolve_edge(target)
+            if other is None:
                 continue
-            try:
-                other = self.resolve(target)
-                if other["id"] == consolidation["id"] or self.lineage(other, consolidation, (*seen, node["id"])):
-                    return True
-            except BookkeepingError:
-                pass
+            if other["id"] == consolidation["id"]:
+                return True
+            # A consolidation is never another consolidation's review lineage, so
+            # this recursion through one is always fruitless; skipping it also
+            # keeps the walk out of dispatch reads of consolidations whose
+            # preserved dispatch is a bare block. The verdict chains recurse as
+            # before (a fidelity verdict's dispatch target names the FINAL).
+            if not self.consolidation(other) and self.lineage(other, consolidation, (*seen, node["id"])):
+                return True
         return False
 
     def result(self, node):
@@ -1109,6 +1258,20 @@ class _Tree:
         if gate.get("rev") is not None:
             value["version"] = f"rev {gate['rev']}"
         return value
+
+
+def _revision_number(value):
+    """A cited revision as a number, in the spellings Conductors write:
+    `rev N`, a bare integer or digit string, `FINAL rev N`, `PREFIX rev N`,
+    `running PREFIX rev N`. None when the value carries no number (Chain 3
+    WO-1 item 2)."""
+    if value is None or isinstance(value, bool):
+        return None
+    match = re.search(r"\brev\.?\s*(\d+)\b", str(value), re.I)
+    if match:
+        return int(match[1])
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
 
 
 def _canonical_running_policy(policy):
@@ -1163,11 +1326,16 @@ class _History:
         """The existing exit forms: a CERTIFIED/exit decision title, or a chain
         closed on its focused GO — decoded verdict record or the canonical GO/
         focused title in either order — with the record's real target inside the
-        chain when it names one. [ap:IABDLR] §5, [ap:VL689Q] §6."""
+        chain when it names one. An audit-shaped dock is also the witness of its
+        GO verdict children: the focused GO is the dock's own ⚖️ verdict child,
+        and the same target-inside check applies to that child (Chain 3 WO-2
+        item 1). [ap:IABDLR] §5, [ap:VL689Q] §6."""
         name, gate = node["title"], self.t.gate(node)
         if re.search(r"\b(?:CERTIFIED|certified)\b|DECISION.*(?:exit|bound reached|abandon|re-charter|sizing)", name):
             return True
         if gate.get("verdict") != "GO" and not re.search(r"\bGO\b.*\bfocused\b|\bfocused\b.*\bGO\b", name, re.I):
+            if self.t.audit_row(node):
+                return any(self.exit_witness(child, scope) for child in self.t.children[node["id"]])
             return False
         if not re.search(r"\bChain\b", scope["title"]):
             return False
@@ -1258,18 +1426,38 @@ class _History:
             decision = (gate.get("accepted") or {}).get("decision")
             try:
                 accepted = self.t.resolve(decision)
+            except BookkeepingError:
+                accepted = None
+            if accepted is None:
+                self.invalid(scope, "An accepted SYNTHESIZE has no acceptance DECISION.")
+            else:
                 if not self.t.lineage(accepted, node):
                     self.invalid(scope, "The acceptance DECISION targets another consolidation.")
                 decision_gate = self.t.gate(accepted)
                 target = decision_gate.get("target") or {}
-                actual = (target.get("version") if isinstance(target, dict) else None) or decision_gate.get("target_version")
+                stated = (target.get("version") if isinstance(target, dict) else None) \
+                    or decision_gate.get("target_version")
+                # The cited revision is a number from the typed spellings
+                # Conductors write (`rev N`, a bare integer, `FINAL rev N`,
+                # `PREFIX rev N`, `running PREFIX rev N`); a typed value that
+                # names another number never falls through to the title. Only
+                # when no typed value carries a number does the title's one
+                # revision mention speak (Chain 3 WO-1 item 2).
+                actual = _revision_number(stated)
                 if actual is None:
-                    stated = re.search(r"@\s*(rev\s+\d+)", accepted["title"])
-                    actual = stated[1] if stated else None
-                if str(actual) != f"rev {gate.get('rev')}":
-                    self.invalid(scope, "The acceptance DECISION cites a different rev.")
-            except BookkeepingError:
-                self.invalid(scope, "An accepted SYNTHESIZE has no acceptance DECISION.")
+                    actual = self.t.title_revision(accepted)
+                # The DECISION must be an acceptance of this consolidation — a
+                # REVISE, adjudication, reopen or tail cut at the same revision
+                # is not (Chain 3 WO-1 item 3).
+                if not self.t.acceptance_witness(accepted):
+                    self.invalid(scope, "The acceptance DECISION is not an acceptance of this consolidation.")
+                else:
+                    try:
+                        matched = actual is not None and int(actual) == int(gate.get("rev"))
+                    except (TypeError, ValueError):
+                        matched = False
+                    if not matched:
+                        self.invalid(scope, "The acceptance DECISION cites a different rev.")
         elif gate.get("form") == "SELECT":
             self.reads(node, scope)
             if not gate.get("grandfathered"):
@@ -1341,7 +1529,7 @@ class _History:
                 elif any(self.exit_witness(n, row) for n in self.t.rows(row)):
                     later = rows[rows.index(row) + 1:]
                     if any(self.t.result(n) or self.t.is_scope(n) and self.t.rows(n) or
-                           re.search(r"📁\s*Audit", n["title"]) for n in later):
+                           self.t.audit_row(n) for n in later):
                         self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
                 # An open active child is read by placement, never exported as an invented handoff.
         self.frontiers.append({"scope": self.t.ref(scope), "prefix": self.t.ref(prefix) if prefix else None,
@@ -1365,7 +1553,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff also bars a planned dispatch at its enclosing scopes; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1439,6 +1627,12 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     role = assignment.get("role")
     for kind, scope, checkpoint, running in history.barriers:
         in_scope = t.below(path[-1], scope)
+        if kind == "owed":
+            # §5's owed barrier also reaches a planned dispatch at the owed
+            # scope's enclosing scopes — the next whole-unit or closure audit at
+            # the unit is dispatched past a chain's owed FINAL — while a pending
+            # PREFIX holds back only its own scope and its children.
+            in_scope = in_scope or t.below(scope, path[-1])
         # A planned advance past an owed predecessor is blocked, not reclassified
         # as already-invalid history until an actual dispatch exists past it.
         for ancestor in path[:-1]:
