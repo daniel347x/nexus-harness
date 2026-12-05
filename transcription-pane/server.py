@@ -215,8 +215,8 @@ _program_cards = ProgramCards()
 _seal_queue = None  # the one SealQueue; main() creates and starts it, tests attach their own to the server
 _seal_scan = None   # the status scan thread (SealScan); main() starts it
 # Program Core's pauses (U03 [ap:2UPBBM] §5.4, program_cards.pauses: one read of Meta's index, read-only); main()
-# wires it, so a test that imports this module never opens the live store; tests attach server.program_pauses.
-_program_pauses = None
+# wires it, so a test that imports this module never opens the live store; tests attach server.pause_reader.
+_pause_reader = None
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
@@ -3828,7 +3828,7 @@ class Handler(BaseHTTPRequestHandler):
         (their file names only, no card read), the starred programs, the session universe's and the status scan's (an
         unsealed program outside the live list). {} when no reader is wired or Program Core cannot answer: no pause is
         shown, never one guessed (§7)."""
-        reader = getattr(self.server, 'program_pauses', None) or _program_pauses
+        reader = getattr(self.server, 'pause_reader', None) or _pause_reader
         if reader is None:
             return {}
         cores = {core} if core else set()
@@ -5455,9 +5455,9 @@ def main() -> int:
     # that imports this module never opens the live store.
     import oc_meta
     _opencode_programs.places = _claude_reader.places = oc_meta.places
-    global _seal_queue, _seal_scan, _program_pauses
+    global _seal_queue, _seal_scan, _pause_reader
     import program_cards
-    _program_pauses = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
+    _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)

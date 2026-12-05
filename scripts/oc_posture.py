@@ -1179,11 +1179,11 @@ def main(argv=None) -> int:
                 login = {**login, "credential_binding": binding, "provider_rejected": snap["exhausted"] or
                          (snap["using_overage"] and snap["native_overage"]["state"] == "rejected")}
             claude_logins.append(login)
-    from program_cards import ProgramCards, pauses as program_pauses
+    from program_cards import ProgramCards, pauses as pauses_now
     cards = {} if replay else {card["root"]: card for card in ProgramCards().all().values()}
     # Program Core's pauses for the listed programs (one read of its index; unreadable → none, as before U03)
     listed = [entry["program"] for entry in (queue or {}).get("entries") or ()]
-    pauses = {} if replay else {f"[ap:{core}]": pause for core, pause in program_pauses(listed).items()}
+    pauses = {} if replay else {f"[ap:{core}]": pause for core, pause in pauses_now(listed).items()}
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
         conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
         report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,

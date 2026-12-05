@@ -501,7 +501,7 @@ class CardsRoutes(unittest.TestCase):
         def read(cores):
             asked.append(set(cores))
             return {'PAUS01': dict(pause)} if 'PAUS01' in set(cores) else {}
-        self.httpd.program_pauses = read
+        self.httpd.pause_reader = read
         code, data = self.request()
         self.assertEqual(code, 200, data)
         self.assertEqual(data['pauses'], {'PAUS01': {'since': 1796400000.0, 'by': 'Dan', 'via': 'app:desktop',
@@ -529,7 +529,7 @@ class CardsRoutes(unittest.TestCase):
 
         def read(cores):
             return {'DONE01': dict(ended), 'UNKN01': dict(unknown)}
-        self.httpd.program_pauses = read
+        self.httpd.pause_reader = read
         code, after = self.request()
         self.assertEqual((code, after['pauses']), (200, {}))
         self.assertEqual((self.card_entry(after, 'DONE01')['group'], self.card_entry(after, 'DONE01')['reason']),
@@ -551,7 +551,7 @@ class CardsRoutes(unittest.TestCase):
         def read(cores):
             asked.append(set(cores))
             return {}
-        self.httpd.program_pauses = read
+        self.httpd.pause_reader = read
         code, data = self.request()
         self.assertEqual(code, 200, data)
         self.assertTrue(asked, 'the cards answer never asked Program Core for pauses')
@@ -561,7 +561,7 @@ class CardsRoutes(unittest.TestCase):
     def test_u03_clear_forgettable_never_clears_a_paused_program(self):
         self.seed('PAUS01')
         self.seed('DONE01')
-        self.httpd.program_pauses = lambda cores: {'PAUS01': self.paused()} if 'PAUS01' in set(cores) else {}
+        self.httpd.pause_reader = lambda cores: {'PAUS01': self.paused()} if 'PAUS01' in set(cores) else {}
         code, data = self.change('clear', group='forgettable')
         self.assertEqual(code, 200, data)
         self.assertEqual([row['core'] for row in data['cleared']], ['DONE01'])
@@ -576,7 +576,7 @@ class CardsRoutes(unittest.TestCase):
 
         def broken(cores):
             raise RuntimeError('Program Core is down')
-        self.httpd.program_pauses = broken
+        self.httpd.pause_reader = broken
         code, answer = self.request()
         self.assertEqual(code, 200, answer)
         self.assertEqual(answer['pauses'], {})
