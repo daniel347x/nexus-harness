@@ -1258,9 +1258,9 @@ class Meta:
             if coverage_.get("state") == "conflict":
                 problems.append(f"its waits read conflict: {coverage_.get('why')}"[:300])
         view_shape = None
-        if shape:
+        if shape:     # U04 ([ap:06TT8A] §6.11): the shape takes each leg's status from these same leg rows
             from . import fold
-            view_shape = fold.shape_of(self, handle, row=row)
+            view_shape = fold.shape_of(self, handle, row=row, legs=legs)
         return ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
