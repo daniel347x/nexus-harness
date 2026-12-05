@@ -3706,12 +3706,14 @@ INCIDENTAL_EXIT_TITLES = [
 ]
 
 
-def test_a_build_opening_contract_citation_stays_activity_before_the_dock():
-    # C4-3's placement exception, FEJ9TL's real shape ([ap:NAC4AJ]): the ruling
-    # that opens the build cites the LOCKED spec as its contract (the typed
-    # `target`) — it stays an activity row its accepted accounts cover, though it
-    # sits before the Implementation dock; the authoring-phase rulings beside it
-    # do not.
+def test_an_accepted_account_names_a_lifted_authoring_ruling_and_reads_valid():
+    # WO-r2-1 ([ap:DR2ULZ], the u04_probe shape; FEJ9TL's [ap:NAC4AJ] and the
+    # one engine's [ap:B31ZYM]): the build-opening contract citation sits
+    # before the Implementation dock like every other pre-dock ruling — it is
+    # authoring lineage by placement, never a row an account's span must
+    # cover, whatever its typed `target` names — and an accepted account that
+    # names it in covers.rows is not refused for naming it, with the ruling
+    # listed or not.
     B = engine()
     build_open = node("[ap:OPEN]", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:SEAL]",
                       "[ap:UNIT]", {"artifact": "Decision", "target": "[ap:SPEC]",
@@ -3719,23 +3721,46 @@ def test_a_build_opening_contract_citation_stays_activity_before_the_dock():
     seating = node("[ap:SA]", "⚖️ DECISION · U1 runs as one relay series; a lean new pre-pass seats its series author",
                    "[ap:UNIT]", {"artifact": "Decision",
                                  "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:SEAL]"})
-    nodes = [node("[ap:PROG]", "PROGRAM"),
-             node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
-             node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
-             node("[ap:SEAL]", "⚖️ DECISION · tail cut + LOCK · UnitSpec U1 rev 3", "[ap:UNIT]",
-                  {"artifact": "Decision", "on": "[ap:SPEC]"}),
-             seating, build_open,
-             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
-             result("[ap:R1]", "[ap:IMPL]"),
-             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:OPEN]", "[ap:R1]"], running=True),
-             accept("[ap:P1]", "[ap:UNIT]")]
-    tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    base = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+            node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+            node("[ap:SEAL]", "⚖️ DECISION · tail cut + LOCK · UnitSpec U1 rev 3", "[ap:UNIT]",
+                 {"artifact": "Decision", "on": "[ap:SPEC]"}),
+            seating, build_open,
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            result("[ap:R1]", "[ap:IMPL]")]
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": base})
     row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
-    assert "[ap:OPEN]" in row_ids, row_ids  # the contract citation stays activity
-    assert "[ap:SA]" not in row_ids, row_ids  # the authoring ruling does not
+    assert "[ap:OPEN]" not in row_ids and "[ap:SA]" not in row_ids, row_ids
+    # The accepted running PREFIX covers the landed leg; it names the lifted
+    # ruling or not — both read valid.
+    for listed in (["[ap:R1]"], ["[ap:OPEN]", "[ap:R1]"]):
+        nodes = base + [consolidation("[ap:P1]", "[ap:UNIT]", listed, running=True),
+                        accept("[ap:P1]", "[ap:UNIT]")]
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "valid", (listed, got["diagnostics"])
+        assert got["permitted"], (listed, got["diagnostics"])
+    # A unit FINAL over the same rows with a certification DECISION for its
+    # evidence reads valid too (the probe's FINAL variant), and a successor
+    # unit derives from it.
+    nodes = base + [node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1]", "[ap:UNIT]",
+                         {"artifact": "Decision", "decision": "CERTIFIED"}),
+                    node("[ap:UF]", "⚖️ CONSOLIDATION · accepted · FINAL · covers U1 · rev 2 · SYNTHESIZE", "[ap:UNIT]",
+                         {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 2,
+                          "status": "accepted",
+                          "covers": {"scope": "[ap:UNIT]", "absorbs": [],
+                                     "rows": ["[ap:OPEN]", "[ap:R1]", "[ap:CERT]"]},
+                          "sources": ["[ap:R1]"], "evidence": ["[ap:CERT]"],
+                          "accepted": {"by": "C", "decision": "[ap:AUF]", "cites": "none"}}),
+                    accept("[ap:UF]", "[ap:UNIT]", version="rev 2"),
+                    node("[ap:NEXT]", "📁 Unit U2 · next", "[ap:PROG]")]
     got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
-                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+                          assignment(scope="[ap:NEXT]", role="IMPLEMENTER"), {})
     assert got["history_status"] == "valid", got["diagnostics"]
+    # A SYNTHESIZE FINAL transmits as its root: the successor reads the handoff,
+    # never the closed unit's internals.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:UF]"], got["inputs"]
 
 
 INCIDENTIAL_EXIT_TITLES = [
@@ -3980,10 +4005,13 @@ def test_multi_digit_session_scopes_contribute_their_closed_handoff(label):
 # The census table, exits: every distinct exit-bearing DECISION head in the four
 # real snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA — this leg's census run) with
 # its expected reading: the record's own act, and whether it witnesses its
-# scope's exit. Future and negative certification titles (`→ … then CERTIFIED`,
-# `not certified`, a CERTIFIED routed after an arrow) and incidental exit words
-# (`exit 0` mid-title, `the cancelled exit`) are None on purpose; the program
-# root never reads owed on a mere exit-word title; the in-place re-charter is an
+# scope's exit. Exits are by scope kind (WO-r2-2 of [ap:DR2ULZ]): a chain on its
+# R6-placed exit DECISION, a unit only on a certification act, a wave only on
+# its certification, the program root never — an exit act at a unit, a wave or
+# the root is an ordinary row there (the three unit/wave/root rows below). Future
+# and negative certification titles (`→ … then CERTIFIED`, `not certified`, a
+# CERTIFIED routed after an arrow) and incidental exit words (`exit 0` mid-title,
+# `the cancelled exit`) are None on purpose; the in-place re-charter is an
 # exit act whose witness R6 placement refuses because execution rows follow it.
 CENSUS_EXIT_ROWS = [
     # (id, title, scope title, expected act, expected witness, an execution row follows it)
@@ -4006,6 +4034,17 @@ CENSUS_EXIT_ROWS = [
     ("exit-exit-form", "⚖️ DECISION · exit · bound reached", "📁 Chain 1", "exit", True, False),
     ("exit-recharter-in-place", "⚖️ DECISION · re-charter Chain 3: O1 and O2 join round 2 as Leg 2, after Leg 1 · on [ap:55N1NH]",
      "📁 Chain 3", "exit", False, True),
+    # WO-r2-2: exit acts at a unit, a wave and the root, and a certification at
+    # the root, are ordinary rows — never their scope's exit (exit_probe.py
+    # cases A, B and D, and the acceptance's certification case).
+    ("unit-sizing-chain-opening", "⚖️ DECISION · sizing · on [ap:AMEND] · WO = 2 items → one CHAIN · bound 6 · conductor L1",
+     "📁 Unit U1", "exit", False, False),
+    ("wave-recharter", "⚖️ DECISION · re-charter U2 as two units · on [ap:R1] · conductor L1",
+     "📁 Wave 1", "exit", False, False),
+    ("root-sizing-desk-canonical", "⚖️ DECISION · sizing · post-U04 work → U05 and U06 as two units · on [ap:HKH07P] · Desk-196 under [ap:9CZAZP]",
+     "PROGRAM", "exit", False, False),
+    ("root-certification", "⚖️ DECISION · unit CERTIFIED · on [ap:C1PM7F] · conductor L1 · config D met",
+     "PROGRAM", "certified", False, False),
     ("word-cancelled-exit", "⚖️ DECISION · U28 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's already-credited landing",
      "📁 Unit U28", None, False, False),
     ("word-exit-0", "⚖️ DECISION · U29 S1 gains P5.5 (the 22 Node test files that load m.js, 13 base reds skipped by name, exit 0)",
@@ -4045,29 +4084,93 @@ def test_census_exit_acts(title, scope_title, act, witness, followed):
     assert history.exit_witness(row, scope) is witness, (title, witness)
 
 
-# The census table, authoring: every pre-Implementation unit-level ruling shape
-# in the four real snapshots (the census run's AUTHORING-CAND rows) with its
-# expected reading — authoring lineage by placement (the structural fact), by
-# the typed `on` naming a spec-class artifact anywhere in its value, or by the
-# canonical LOCK/REVISE titles — and the Implementation-dock controls that stay
-# activity: the contract citation in `target`, and a ruling whose edges name no
-# spec at all.
+# The census table, authoring — rebuilt from the real records (WO-r2-1
+# acceptance 3 of [ap:DR2ULZ]): every pre-Implementation unit-level DECISION in
+# the four real snapshots (6MU3WV, FEJ9TL, F5V4YD, KAGHVA), each with its real
+# title and the real typed `on` / `target` / `target_version` read from the
+# indented `gate_record` fields (the census script `census_authoring.py` reads
+# them through the reader's own gate parser), asserting the round's reading:
+# never a row an account's span must cover, whatever its typed facts name —
+# including the build-opening contract citations ([ap:NAC4AJ], [ap:PMDZD7])
+# and the one engine's U04 spec revision ([ap:B31ZYM], the 39b34e24
+# exception's own record). Backing nodes below carry the real spec titles the
+# `target` values name, so the typed routes resolve as they do in the
+# snapshots. The Implementation-dock controls stay activity: the contract
+# citation in `target`, and a ruling whose edges name no spec at all.
+CENSUS_SPEC_BACKING = [
+    # (handle, the real title the record's typed target names in its snapshot)
+    ("[ap:2UPBBM]", "Spec · Program Core paused state · rev 2 · LOCKED"),
+    ("[ap:06TT8A]", "UnitSpec · Program Core waits, milestones and shape · rev 3 · LOCKED"),
+    ("[ap:GPD1Z1]", "UnitSpec · U1 · the Conductor's bookkeeping by script · rev 3 · LOCKED"),
+    ("[ap:1AJIEE]", "UnitSpec · U3 · forks and the minimal base · rev 3 · LOCKED"),
+    ("[ap:7RTAGW]", "UnitSpec · U60 · Read Aloud upkeep and Starred listening · rev 3 · LOCKED"),
+]
+
 CENSUS_AUTHORING_ROWS = [
-    # (id, title, typed gate record, placed before the Implementation dock, expected authoring)
-    ("lock", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 1 · Conductor 285 L1",
-     {"on": "[ap:SPEC]"}, True, True),
-    ("series-author-seating", "⚖️ DECISION · U1 runs as one relay series; a lean new pre-pass seats its series author · Conductor 285 L1",
-     {"on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:LOCK]; its §8 relay note (no selection)"}, True, True),
-    ("test-author-correction", "⚖️ DECISION · U1 test author corrects R26's own-Unstar write check as T′ · on [ap:JOB] · Conductor 287 L1",
-     {"on": "[ap:JOB] U1 F5 (series author seat 2)"}, True, True),
-    ("contract-readings", "⚖️ DECISION · confirm the three U1 contract readings and grant acceptance tests pass 2 (T25 on S) · on [ap:JOB] · Conductor 242",
-     {"target": "[ap:JOB]"}, True, True),
-    ("revise-spec-title", "⚖️ DECISION · REVISE UnitSpec U60 rev 2 → rev 3: the batched amendments A1–A4 and the readiness answers · on [ap:US0NMO]",
+    # (id, real title, real typed gate facts, placed before the dock, never a row)
+    # --- KAGHVA · U03 ---
+    ("u03-pause-preconditions", "⚖️ DECISION · U03 pause preconditions · on [ap:2UPBBM] · conductor · done may pause; sealed, left, unreadable or working may not",
+     {"target": "[ap:2UPBBM]", "target_version": "rev 0 precondition question"}, True, True),
+    ("u03-tail-cut-lock", "⚖️ DECISION · tail cut + LOCK at rev 1 · cites [ap:2UPBBM] rev 1 (acceptor read; no audit, Dan [ap:P0HFP0]) · conductor · U03 Program Core paused state",
+     {"target": "[ap:2UPBBM]", "target_version": "rev 1"}, True, True),
+    # --- KAGHVA · U04 ---
+    ("u04-seam-settled", "⚖️ DECISION · U04 seam settled for authoring · on [ap:HOVHQ1] · conductor · durable stop in the card, activity unchanged, canonical writer named",
+     {"target": "[ap:HOVHQ1]"}, True, True),
+    ("u04-revise-rev1", "⚖️ DECISION · revise U04 rev 1 · on [ap:06TT8A] · conductor · preserve full-program new-question and coverage endings",
+     {"target": "[ap:06TT8A]", "target_version": "rev 1"}, True, True),
+    ("u04-tail-cut-lock-rev2", "⚖️ DECISION · tail cut + LOCK at rev 2 · cites [ap:06TT8A] rev 2 (acceptor's applied-diff read; no audit, Dan [ap:P0HFP0]) · conductor · with U04's build plan",
+     {"target": "[ap:06TT8A]", "target_version": "rev 2"}, True, True),
+    ("u04-revise-rev2-rev3", "⚖️ DECISION · revise U04 rev 2 → rev 3 · on [ap:LH3KNH] · conductor L1 · anchors, milestone evidence identity and first reconciliation",
+     {"target": "[ap:06TT8A]", "target_version": "rev 2"}, True, True),
+    # --- FEJ9TL · U1 ---
+    ("u1-accept-a1-a4", "⚖️ DECISION · accept A1–A4, fold in F4 as A5 · → rev 2 · on [ap:X4YS3E] · conductor · every change inside the plan's Program 1 row; adjudicator conf high",
+     {"on": "[ap:X4YS3E]", "target": "[ap:GPD1Z1]", "target_version": "rev 1"}, True, True),
+    ("u1-accept-a7", "⚖️ DECISION · accept A7, fold in O1(ii) as A8 · → rev 3, then a tail cut on a hand-checked diff · on [ap:F93W78] · conductor L1 · confidence judgment (conf: medium) · editorial, the plan's §3.2 item 7",
+     {"on": "[ap:F93W78]", "target": "[ap:GPD1Z1]", "target_version": "rev 2"}, True, True),
+    ("u1-tail-cut-lock-rev3", "⚖️ DECISION · tail cut · LOCK at rev 3 · on [ap:G6HWZV] · conductor L1 · the acceptor verified the applied diffs · editorial only · cites [ap:F93W78]",
+     {"on": "[ap:G6HWZV]", "target": "[ap:GPD1Z1]", "target_version": "rev 3"}, True, True),
+    ("u1-open-build", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:IVTF89] · conductor · one Sol xhigh line on prompts the Conductor writes (allocator advice); one worktree; each gate merged to main",
+     {"on": "[ap:IVTF89]", "target": "[ap:GPD1Z1]", "target_version": "rev 3 · LOCKED"}, True, True),
+    # --- FEJ9TL · U2 ---
+    ("u2-accept-a1-a4", "⚖️ DECISION · accept A1–A4, F5 as a consistency edit · → rev 3 · on [ap:89GL85] · Inbox-050 under [ap:9YT8P2] · absent fork field is U3's",
      None, True, True),
-    ("pause-preconditions", "⚖️ DECISION · U03 pause preconditions · on [ap:SPEC] · conductor · done may pause; sealed, left, unreadable or working may not",
-     {"on": "[ap:SPEC]"}, True, True),
-    ("build-opening-contract-citation", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:SEAL]",
-     {"target": "[ap:SPEC]", "target_version": "rev 3 · LOCKED", "on": "[ap:SEAL]"}, True, False),
+    ("u2-lock-rev3", "⚖️ DECISION · LOCK at rev 3 · on [ap:YTGG90] · Inbox-050 under [ap:77Z2U6] · cites [ap:M3ZV3R]",
+     None, True, True),
+    # --- FEJ9TL · U4 ---
+    ("u4-defer-rs-27", "⚖️ DECISION · defer RS-27 · on [ap:FPB305] · Manager-Session-347 under [ap:77Z2U6] · U4 does not change check_due",
+     None, True, True),
+    ("u4-lock-rev1", "⚖️ DECISION · LOCK at rev 1 · on [ap:FPB305] · Inbox-050 under [ap:DMAEQD] · cites [ap:UBBZJ2]",
+     None, True, True),
+    # --- FEJ9TL · U3 ---
+    ("u3-accept-the-amend", "⚖️ DECISION · accept the amend · → rev 3 · on [ap:2XH77D] · conductor L1 · high-confidence exception (conf: high)",
+     None, True, True),
+    ("u3-lock-rev3", "⚖️ DECISION · LOCK at rev 3 · on [ap:1AJIEE] · Manager-Session-348 · cites [ap:E6N11M]",
+     None, True, True),
+    ("u3-open-build", "⚖️ DECISION · open U3's build · Leg 1 is P1 · on [ap:G43DN2] · conductor · leftovers and the resident-set choice ride P1",
+     {"on": "[ap:G43DN2]", "target": "[ap:1AJIEE]", "target_version": "rev 3 · LOCKED"}, True, True),
+    # --- 6MU3WV · U60 ---
+    ("u60-tail-cut-lock-rev1", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 1 · Conductor 285 L1 · acceptor's read of spec, rows and trace; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 1 DRAFT (fork cc-3df3038c of [ap:3TGH2K], RESUME of the cc-0d393480 PARTIAL), register [ap:BJWU92] rev 1, trace [ap:7YY540] rev 1",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 1"}, True, True),
+    ("u60-series-author-seating", "⚖️ DECISION · U60 runs as one relay series on DeepSeek legs; a lean new pre-pass seats its series author · Conductor 285 L1 · speed-up [ap:611CZL]",
+     {"on": "UnitSpec U60 [ap:7RTAGW] rev 1 LOCKED by [ap:S1M6X3]; its §8 relay note (no selection)"}, True, True),
+    ("u60-revise-rev1-rev2", "⚖️ DECISION · REVISE UnitSpec U60 rev 1 → rev 2: accept the pre-pass's C1–C14 source corrections · on [ap:Y1P3NX] · Conductor 285 L1 · reviser: the series author",
+     {"on": "[ap:Y1P3NX] ## Result · What the reads contradict in the UnitSpec, C1–C14 and the README below/more note (read live at main 6557f8b7)",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 1 LOCKED ([ap:S1M6X3])"}, True, True),
+    ("u60-tail-cut-lock-rev2", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 2 · Conductor 286 L1 · acceptor's read of the C1–C14 revision; rows and trace unchanged; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 2 DRAFT by series author fork cc-2df25f2e ([ap:KRA4OZ] Result turn 1), contract [ap:WLXSEC]; register [ap:BJWU92] rev 1 and trace [ap:7YY540] rev 1 unchanged",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 2"}, True, True),
+    ("u60-test-author-correction", "⚖️ DECISION · U60 test author corrects R26's own-Unstar write check as T′ · on [ap:NXE71H] · Conductor 287 L1 · the check expects a flat body the real marks client never posts",
+     {"on": "[ap:NXE71H] U60 F5 (series author seat 2): file lines at T f3399fc6 — read-aloud.test.cjs matches, run_browser_checks.py matches, starred-listening.html differs in R26 only"}, True, True),
+    ("u60-revise-rev2-rev3", "⚖️ DECISION · REVISE UnitSpec U60 rev 2 → rev 3: the batched amendments A1–A4 and the readiness answers · on [ap:US0NMO] · Conductor 288 L1 · reviser: the series author (seat 3)",
+     {"on": "[ap:US0NMO] U60 S1 readiness reading: READINESS · pieces 8 · yes 6 · unsure 1 · no 1 · cannot paraphrase 0 · tests read 32 · tests differing 1"}, True, True),
+    ("u60-tail-cut-lock-rev3", "⚖️ DECISION · tail cut + LOCK · UnitSpec U60 rev 3 · Conductor 288 L1 · acceptor's read of the A1–A4 + readiness revision; tests, rows and trace unchanged; no open fundamental cell",
+     {"on": "[ap:7RTAGW] rev 3 DRAFT by series author seat 3 (Jobs [ap:L3DDGU] and [ap:KDRHQU] of [ap:KRA4OZ]), contract [ap:EPZC58]; readings [ap:US0NMO] and [ap:ZOREJH], both with the author's Dispositions; acceptance files at T f3399fc6 unchanged",
+      "target": "[ap:7RTAGW] UnitSpec U60 rev 3"}, True, True),
+    # --- 6MU3WV · U25 ---
+    ("u25-contract-readings", "📦 ⚖️ DECISION · confirm the three U25 contract readings and grant acceptance tests pass 2 (T25 on S) · on [ap:SFTWMX] · Conductor 242",
+     {"target": "[ap:UPD1P1]", "target_version": "pass 1 at T 5c2bd99d with Dispositions by [ap:SFTWMX]"}, True, True),
+    # --- the Implementation-dock controls (kept rows) ---
     ("control-target-citation", "⚖️ DECISION · open the build · conductor · the spec is the contract",
      {"target": "[ap:SPEC]"}, False, False),
     ("control-plain-ruling", "⚖️ DECISION · implementation calibration · on [ap:JOB] · conductor",
@@ -4075,21 +4178,22 @@ CENSUS_AUTHORING_ROWS = [
 ]
 
 
-@pytest.mark.parametrize("title, gate, pre_impl, authoring",
-                         [(t, g, p, a) for _i, t, g, p, a in CENSUS_AUTHORING_ROWS],
+@pytest.mark.parametrize("title, gate, pre_impl, lifted",
+                         [(t, g, p, l) for _i, t, g, p, l in CENSUS_AUTHORING_ROWS],
                          ids=[i for i, *_x in CENSUS_AUTHORING_ROWS])
-def test_census_authoring_shapes(title, gate, pre_impl, authoring):
+def test_census_authoring_shapes(title, gate, pre_impl, lifted):
     B = engine()
     decision = node("[ap:D]", title, "[ap:UNIT]", gate)
-    nodes = authoring_unit([decision] if pre_impl else [])
+    backing = [node(h, spec_title, "[ap:UNIT]") for h, spec_title in CENSUS_SPEC_BACKING]
+    nodes = authoring_unit([decision] + backing if pre_impl else backing)
     if not pre_impl:  # the control rows sit inside the Implementation dock
         impl_i = next(i for i, n in enumerate(nodes) if n["id"] == "[ap:IMPL]")
         decision["parent"] = "[ap:IMPL]"
         nodes.insert(impl_i + 2, decision)  # after the dock's RESULT leg
     tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
     row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
-    assert ("[ap:D]" in row_ids) is not authoring, (title, authoring, row_ids)
-    if not authoring:  # a kept control row may be covered: its account reads valid
+    assert ("[ap:D]" in row_ids) is not lifted, (title, lifted, row_ids)
+    if not lifted:  # a kept control row may be covered: its account reads valid
         nodes = [node("[ap:PROG]", "PROGRAM"),
                  node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
                  node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
@@ -4229,3 +4333,234 @@ def test_once_frozen_r2_control_clean_frozen_chain_contributes_its_two_leaves():
     assert got["diagnostics"] == [], got["diagnostics"]
     assert [i["ap"] for i in got["inputs"]] == ["[ap:CR1]", "[ap:CR2]"], got["inputs"]
     assert [i["how"] for i in got["inputs"]] == ["note", "note"], got["inputs"]
+
+
+# ---------------------------------------------------------------------------
+# Chain 4 round 2 (WorkOrder [ap:DR2ULZ]): exits by scope kind, the authoring
+# placement without the 39b34e24 exception, and consolidation sockets whose
+# kind does not depend on where its dispatch writes it. The audit's probes
+# (u04_probe.py, exit_probe.py, handoff_lineage_probe.py, light_prefix_probe.py,
+# authoring_probe.py in cost-plan-043/chain4-r1-focused/) are the acceptance
+# shapes; these maintained tests pin them.
+# ---------------------------------------------------------------------------
+
+
+def test_a_root_sizing_ruling_never_owes_the_program():
+    # WO-r2-2 acceptance 1 (exit_probe.py case A, KAGHVA's real root): one Desk
+    # ruling in the DECISION block's canonical sizing form at the program root
+    # never makes the root owed — no title, act, typed ruling or GO closes the
+    # root — and an implementer at its open unit stays permitted.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U04 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U04", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:SIZE]", "⚖️ DECISION · sizing · post-U04 work → U05 and U06 as two units "
+                               "· on [ap:HKH07P] · Desk-196 under [ap:9CZAZP]", "[ap:PROG]",
+                  {"artifact": "Decision", "on": "[ap:HKH07P]", "verdict": "DECISION"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_units_chain_opening_sizing_decision_does_not_close_the_unit():
+    # WO-r2-2 acceptance 2 (exit_probe.py cases B and C): a unit whose
+    # Implementation dock ends in the canonical chain-opening sizing DECISION,
+    # before any chain dock exists, is not owed; with the chain dock after it,
+    # the same. An exit act at a unit is an ordinary row there.
+    B = engine()
+    for label, chain_dock in (("before the chain dock", False), ("with the chain dock after", True)):
+        nodes = [node("[ap:PROG]", "PROGRAM"),
+                 node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+                 node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+                 result("[ap:R1]", "[ap:IMPL]"),
+                 node("[ap:A1]", "📁 Audit 1 · whole-unit · early", "[ap:IMPL]"),
+                 node("[ap:AM1]", "⚖️ AMEND · @25c090b2 · ↑2 ↓0 · conf: high", "[ap:A1]",
+                      {"artifact": "Verdict", "verdict": "AMEND", "target": "[ap:R1]"}),
+                 node("[ap:SZ]", "⚖️ DECISION · sizing · on [ap:AM1] · WO = 2 items → one CHAIN "
+                                 "· bound 6 · conductor L1", "[ap:IMPL]",
+                      {"artifact": "Decision", "on": "[ap:AM1]"})]
+        if chain_dock:
+            nodes.append(node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"))
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "valid", (label, got["diagnostics"])
+        assert got["permitted"], (label, got["diagnostics"])
+
+
+def test_a_wave_recharter_ruling_does_not_close_the_wave():
+    # WO-r2-2 acceptance 3 (exit_probe.py case D): a wave whose last row is a
+    # `re-charter` ruling is not owed — an exit act at a wave is an ordinary
+    # row; only its certification closes it.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:WAVE]", "📁 Wave 1", "[ap:PROG]"),
+             node("[ap:U1]", "📁 Unit U1 · open", "[ap:WAVE]"),
+             result("[ap:R1]", "[ap:U1]"),
+             node("[ap:RECH]", "⚖️ DECISION · re-charter U2 as two units · on [ap:R1] · conductor L1",
+                  "[ap:WAVE]", {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:U1]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_a_certification_decision_at_the_root_owes_nothing():
+    # WO-r2-2 acceptance 4: a unit's certification DECISION placed at the
+    # program root is an ordinary row there; the root is never owed, and the
+    # implementer at the open unit is permitted.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · on [ap:R1] · conductor L1", "[ap:PROG]",
+                  {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+def test_an_exit_closed_chain_owes_its_final_and_refuses_a_select():
+    # WO-r2-2 acceptance 5 controls: a chain closed by an R6-placed `bound
+    # reached` DECISION still reads owed, and its accepted SELECT FINAL still
+    # refuses — the kind rule narrows what exits, never the barriers the
+    # Toolkit requires.
+    B = engine()
+    rows = [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:EXIT]", "⚖️ DECISION · bound reached · non-monotonic → HALT · the human adjudicated",
+                 "[ap:CH1]", {"artifact": "Decision", "on": "[ap:R1]"})]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": rows},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "owed", got["diagnostics"]
+    assert not got["permitted"], got["diagnostics"]
+    nodes = rows + [consolidation("[ap:SEL]", "[ap:CH1]", ["[ap:R1]", "[ap:EXIT]"], kind="FINAL",
+                                  form="SELECT", reads=[{"ap": "[ap:R1]", "how": "note"}]),
+                    accept("[ap:SEL]", "[ap:CH1]")]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert any("cannot use SELECT" in d["message"] for d in got["diagnostics"]), got["diagnostics"]
+
+
+def exit_lineage_chain(tail):
+    return [node("[ap:PROG]", "PROGRAM"),
+            node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+            node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+            node("[ap:CH1]", "📁 Chain 1", "[ap:IMPL]"),
+            result("[ap:R1]", "[ap:CH1]"),
+            node("[ap:EXIT]", "⚖️ DECISION · bound reached · non-monotonic → HALT · the human adjudicated",
+                 "[ap:CH1]", {"artifact": "Decision", "on": "[ap:R1]"})] + list(tail)
+
+
+def test_an_exit_chains_owed_barrier_holds_until_its_final_is_accepted():
+    # WO-r2-3 acceptance 1 (handoff_lineage_probe.py): the exit-closed chain's
+    # owed FINAL barrier holds from the socket's creation — the typed socket,
+    # the light prose socket with no typed dispatch, and the DRAFT with its
+    # fidelity audit and adjudication all keep the chain owed — while an exit
+    # DECISION followed by more work is not an exit.
+    B = engine()
+    typed_socket = node("[ap:FS]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                        note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "FINAL",
+                                                 "covers": {"scope": "[ap:CH1]",
+                                                            "rows": ["[ap:R1]", "[ap:EXIT]"]}}}))
+    prose_socket = node("[ap:FS]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model", "[ap:CH1]",
+                        note="session_role: CONSOLIDATOR\n\n## Task\n\nWrite the chain's FINAL over "
+                             "[ap:R1] and [ap:EXIT].\n")
+    draft = node("[ap:FD]", "⚖️ CONSOLIDATION · DRAFT · FINAL · covers Chain 1 · rev 1 · SYNTHESIZE", "[ap:CH1]",
+                 {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1,
+                  "status": "DRAFT",
+                  "covers": {"scope": "[ap:CH1]", "rows": ["[ap:R1]", "[ap:EXIT]"], "absorbs": []},
+                  "evidence": ["[ap:EXIT]"]})
+    fidelity = node("[ap:FA]", "📁 Fidelity audit 1 · @rev 1", "[ap:CH1]",
+                    note=block({"dispatch": {"role": "CONSOLIDATION_AUDITOR",
+                                             "target": {"ap": "[ap:FD]", "version": "rev 1"}}}))
+    adjudication = node("[ap:ADJ]", "⚖️ DECISION · adjudicate · on [ap:FD] · → rev 2", "[ap:CH1]",
+                        {"artifact": "Decision", "on": "[ap:FD]", "target": "[ap:FD]"})
+    for label, tail in (("the typed socket", [typed_socket]),
+                        ("the prose socket, no typed dispatch", [prose_socket]),
+                        ("the DRAFT, its fidelity audit and adjudication", [draft, fidelity, adjudication])):
+        got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain(tail)},
+                              assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+        assert got["history_status"] == "owed", (label, got["diagnostics"])
+        assert not got["permitted"], (label, got["diagnostics"])
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain([result("[ap:R2]", "[ap:CH1]")])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]  # more work: not an exit
+
+
+def test_a_prefix_socket_after_an_exit_decision_means_the_scope_continues():
+    # WO-r2-3 acceptance 3: an exit DECISION followed only by a PREFIX socket
+    # is not its chain's exit (a PREFIX never closes a scope, [ap:IABDLR] §1);
+    # the chain continues, the socket stays pending, nothing is owed.
+    B = engine()
+    prefix_socket = node("[ap:PS]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers Chain 1 · a model",
+                         "[ap:CH1]",
+                         note=block({"dispatch": {"role": "CONSOLIDATOR", "kind": "PREFIX",
+                                                  "covers": {"scope": "[ap:CH1]", "rows": ["[ap:R1]"]}}}))
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": exit_lineage_chain([prefix_socket])},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "pending PREFIX", got["diagnostics"]
+    assert got["permitted"], got["diagnostics"]
+
+
+@pytest.mark.parametrize("note_form", ["typed", "light-prose", "consolidation-request"])
+@pytest.mark.parametrize("policy", [{}, {"running_prefix": "on"}], ids=["plain", "running"])
+def test_light_prefix_sockets_are_pending_prefixes(policy, note_form):
+    # WO-r2-3 acceptance 2 (light_prefix_probe.py): a prose PREFIX socket and
+    # an F5V4YD-form socket (consolidation_request: beside dispatch:) are
+    # pending PREFIXes exactly as the typed form is — the barrier applies from
+    # the socket's creation whatever form the dispatch takes, refusing an
+    # implementer at its unit, while a running PREFIX admits the unit's next
+    # leg.
+    B = engine()
+    notes = {
+        "typed": block({"dispatch": {"role": "CONSOLIDATOR", "kind": "PREFIX",
+                                     "covers": {"scope": "[ap:UNIT]", "rows": ["[ap:R1]"]}}}),
+        "light-prose": "session_role: CONSOLIDATOR\n\n## Task\n\nWrite U1's PREFIX through Leg 1 over [ap:R1].\n",
+        "consolidation-request": block({"dispatch": {"role": "CONSOLIDATOR"},
+                                        "consolidation_request": {"kind": "PREFIX",
+                                                                  "covers": {"scope": "[ap:UNIT]",
+                                                                             "rows": ["[ap:R1]"]}}}),
+    }
+    nodes = [node("[ap:PROG]", "PROGRAM"), node("[ap:UNIT]", "📁 Unit U1 · open", "[ap:PROG]"),
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             node("[ap:PSOCK]", "⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers U1 · a model",
+                  "[ap:UNIT]", None, note=notes[note_form])]
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), policy)
+    assert got["history_status"] == "pending PREFIX", (note_form, policy, got["diagnostics"])
+    assert got["permitted"] is bool(policy.get("running_prefix") == "on"), (note_form, policy)
+
+
+def test_the_consolidation_kind_title_route_reads_real_socket_titles():
+    # WO-r2-3's kind resolution on real title shapes: the typed record first,
+    # then the dispatch block, then the canonical socket title — the socket's
+    # kind never depends on where it is written, and a bare CONSOLIDATION
+    # head names no kind at all.
+    B = engine()
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ DISPATCHED · CONSOLIDATION · FINAL · covers Chain 1 · a model",
+                                                  "[ap:P]", note="session_role: CONSOLIDATOR\n")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "FINAL", got  # the light socket's title names its kind
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "📦 ⚖️ DISPATCHED · CONSOLIDATION · PREFIX through Leg 1 · covers U1",
+                                                  "[ap:P]", note="session_role: CONSOLIDATOR\n")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "PREFIX", got  # decorated, the same route
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ CONSOLIDATION · accepted · FINAL · covers Chain 1 · rev 2 · SYNTHESIZE",
+                                                  "[ap:P]")]})
+    got = t.consolidation(t.resolve("[ap:S]"))
+    assert got and got.get("kind") == "FINAL", got  # the landed account's title form
+    t = B._Tree({"root": "[ap:P]", "nodes": [node("[ap:P]", "PROGRAM"),
+                                             node("[ap:S]", "⚖️ CONSOLIDATION · DRAFT · covers Chain 1 · rev 1",
+                                                  "[ap:P]")]})
+    assert not t.consolidation(t.resolve("[ap:S]"))  # no kind anywhere: not a consolidation record
