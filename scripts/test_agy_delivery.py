@@ -155,7 +155,8 @@ def test_compact_agent_report_keeps_all_incomplete_and_latest_batch(tmp_path, re
         report = owner.report(compact=True)
         assert report['total_results'] == 2 and report['states'] == {'delivered': 1, 'incomplete': 1}
         assert [r['result_id'] for r in report['results']] == [second['result_id']]
-        assert report['required_incomplete'] == [second['result_id']]
+        assert report['required_incomplete'] is True
+        assert report['incomplete_result_ids'] == [second['result_id']]
         assert not report['complete']
         assert report['results'][0]['proof']['range_count'] == 1000
         assert 'range_occurrences' not in report['results'][0]['proof']

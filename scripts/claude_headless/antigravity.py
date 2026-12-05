@@ -825,6 +825,14 @@ class Runtime:
         answer['reasons'].extend(r['reason'] for r in answer['delivery']['results'] if
                                   r.get('required') and r['state'] in ('incomplete', 'unknown', 'compacted'))
         answer['context'] = context_report(self.store, record, delivery)
+        answer['work'] = {key: record.get(key) for key in (
+            'own_turn', 'tasks', 'wake_pending', 'fully_idle', 'active_response', 'owner', 'terminal_error')}
+        answer['work']['pending_message_uuids'] = answer['pending_message_uuids']
+        answer['usage'] = {key: answer['context'].get(key) for key in (
+            'input_tokens', 'cache_read_tokens', 'output_tokens', 'invocation', 'as_of', 'age_seconds')}
+        answer['usage'].update(scope='one previous completed native invocation; not a sum or bill',
+                               qualified=answer['context']['ok'],
+                               native_prompt_aggregate=record.get('native_prompt_usage'))
         return answer
 
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
