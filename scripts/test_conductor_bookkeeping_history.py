@@ -3681,7 +3681,7 @@ def test_the_authoring_lineage_control_survives_inside_implementation():
                            "decision": "Build to the LOCKED spec."})
     on_named = node("[ap:IO]", "⚖️ DECISION · the classifier follows UnitSpec U1 §6.5 · on UnitSpec U1 [ap:SPEC] rev 1 · conductor",
                     "[ap:IMPL]", {"artifact": "Decision",
-                                  "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:LOCK]"})
+                                  "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:SEAL]"})
     nodes = [node("[ap:PROG]", "PROGRAM"),
              node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
              node("[ap:SPEC]", "UnitSpec · U1 · rev 1 · LOCKED", "[ap:UNIT]"),
@@ -3704,6 +3704,38 @@ INCIDENTAL_EXIT_TITLES = [
     "⚖️ DECISION · U1 S1 gains P5.5 (the 22 Node test files that load m.js, 13 base reds skipped by name, exit 0) and S10 names the Node lane's base reds",
     "⚖️ DECISION · U1 S1's second stop ruled: after the cancelled exit the relay re-ran leg 2's already-credited landing; nothing changed",
 ]
+
+
+def test_a_build_opening_contract_citation_stays_activity_before_the_dock():
+    # C4-3's placement exception, FEJ9TL's real shape ([ap:NAC4AJ]): the ruling
+    # that opens the build cites the LOCKED spec as its contract (the typed
+    # `target`) — it stays an activity row its accepted accounts cover, though it
+    # sits before the Implementation dock; the authoring-phase rulings beside it
+    # do not.
+    B = engine()
+    build_open = node("[ap:OPEN]", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:SEAL]",
+                      "[ap:UNIT]", {"artifact": "Decision", "target": "[ap:SPEC]",
+                                    "target_version": "rev 3 · LOCKED", "on": "[ap:SEAL]"})
+    seating = node("[ap:SA]", "⚖️ DECISION · U1 runs as one relay series; a lean new pre-pass seats its series author",
+                   "[ap:UNIT]", {"artifact": "Decision",
+                                 "on": "UnitSpec U1 [ap:SPEC] rev 1 LOCKED by [ap:SEAL]"})
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit U1 · a unit", "[ap:PROG]"),
+             node("[ap:SPEC]", "UnitSpec · U1 · rev 3 · LOCKED", "[ap:UNIT]"),
+             node("[ap:SEAL]", "⚖️ DECISION · tail cut + LOCK · UnitSpec U1 rev 3", "[ap:UNIT]",
+                  {"artifact": "Decision", "on": "[ap:SPEC]"}),
+             seating, build_open,
+             node("[ap:IMPL]", "📁 Implementation · U1", "[ap:UNIT]"),
+             result("[ap:R1]", "[ap:IMPL]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:OPEN]", "[ap:R1]"], running=True),
+             accept("[ap:P1]", "[ap:UNIT]")]
+    tree = B._Tree({"root": "[ap:PROG]", "nodes": nodes})
+    row_ids = [n["id"] for n in tree.rows(tree.resolve("[ap:UNIT]"))]
+    assert "[ap:OPEN]" in row_ids, row_ids  # the contract citation stays activity
+    assert "[ap:SA]" not in row_ids, row_ids  # the authoring ruling does not
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes},
+                          assignment(scope="[ap:UNIT]", role="IMPLEMENTER"), {})
+    assert got["history_status"] == "valid", got["diagnostics"]
 
 
 INCIDENTIAL_EXIT_TITLES = [
@@ -4034,6 +4066,8 @@ CENSUS_AUTHORING_ROWS = [
      None, True, True),
     ("pause-preconditions", "⚖️ DECISION · U03 pause preconditions · on [ap:SPEC] · conductor · done may pause; sealed, left, unreadable or working may not",
      {"on": "[ap:SPEC]"}, True, True),
+    ("build-opening-contract-citation", "⚖️ DECISION · open U1's build: four legs P1+P2 · P3 · P4 · P5, then P6 · on [ap:SEAL]",
+     {"target": "[ap:SPEC]", "target_version": "rev 3 · LOCKED", "on": "[ap:SEAL]"}, True, False),
     ("control-target-citation", "⚖️ DECISION · open the build · conductor · the spec is the contract",
      {"target": "[ap:SPEC]"}, False, False),
     ("control-plain-ruling", "⚖️ DECISION · implementation calibration · on [ap:JOB] · conductor",

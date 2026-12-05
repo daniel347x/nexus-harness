@@ -1325,8 +1325,14 @@ class _Tree:
                     # A decision's class is its own typed facts (authoring above),
                     # never an incidental title word (Chain 3 WO-3 item 1); in a
                     # unit's authoring phase placement decides first (C4-3): a
-                    # ruling before the Implementation dock is authoring lineage.
-                    if impl_pos is not None and pos < impl_pos:
+                    # ruling before the Implementation dock is authoring lineage —
+                    # except the ruling that opens the build against the LOCKED
+                    # spec: its typed target names the spec-class artifact as its
+                    # contract (the maintained authoring-lineage control's fact),
+                    # and FEJ9TL's own accepted accounts cover exactly that row
+                    # ([ap:NAC4AJ]) as the activity it is.
+                    if impl_pos is not None and pos < impl_pos and not self.authoring(node) \
+                            and not self._names_spec_artifact(self.gate(node).get("target")):
                         continue
                     if not self.authoring(node):
                         out.append(node)
