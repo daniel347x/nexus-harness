@@ -407,11 +407,87 @@ def _live_work(record: dict | None) -> bool:
     )
 
 
+_RESULT_FIELD_LINE = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9_ -]{0,31}):[ \t]*(\S.*)$")
+_RESULT_EXECUTION_LINE = re.compile(
+    r"^[ \t]*Result\s+execution:\s*"
+    r"(?P<eid>agy-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"\s*(?:[·|,;/—–-]+|\s)\s*(?:(?:first[\s_-]+)?input|message[\s_-]+uuid)\s*:?\s*"
+    r"(?P<mid>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$",
+    re.IGNORECASE,
+)
+
+
+def _canonical_uuid(value: str) -> str | None:
+    text = str(value or "").strip().strip("`'\"")
+    try:
+        parsed = str(uuid.UUID(text))
+    except ValueError:
+        return None
+    return parsed if text.lower() == parsed else None
+
+
+# @beacon[
+#   id=oc-agy@read_result_attribution,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The one Result attribution reader immediately after a landed Result or PARTIAL heading: reads typed execution_id and message_uuid header fields first (outside CF-12 code fences and quotes), else parses the single leading Result execution header line into canonical execution_id and message_uuid.,
+# ]
+def read_result_attribution(note: str, heading_line: int) -> dict[str, str] | None:
+    """Extract canonical {execution_id, message_uuid} from the leading header immediately after heading_line."""
+    import oc_landing
+    lines, _blocks, hidden = oc_landing.scan_note(note or "")
+    if heading_line < 0 or heading_line >= len(lines):
+        return None
+    idx = heading_line + 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx >= len(lines) or idx in hidden:
+        return None
+    fields: dict[str, str] = {}
+    first_line = lines[idx]
+    while idx < len(lines) and idx not in hidden:
+        raw = lines[idx]
+        if not raw.strip():
+            break
+        match = _RESULT_FIELD_LINE.match(raw)
+        if match is None:
+            break
+        key = re.sub(r"[\s-]+", "_", match.group(1).strip().lower())
+        val = match.group(2).strip()
+        if key in ("execution_id", "execution"):
+            canonical = exact_id(val)
+            if canonical is None or ("execution_id" in fields and fields["execution_id"] != canonical):
+                return None
+            fields["execution_id"] = canonical
+        elif key in ("message_uuid", "input_uuid", "first_input", "input_id"):
+            canonical = _canonical_uuid(val)
+            if canonical is None or ("message_uuid" in fields and fields["message_uuid"] != canonical):
+                return None
+            fields["message_uuid"] = canonical
+        elif key == "socket":
+            fields["socket"] = val
+        else:
+            break
+        idx += 1
+    if fields:
+        if "execution_id" in fields and "message_uuid" in fields:
+            return {"execution_id": fields["execution_id"], "message_uuid": fields["message_uuid"]}
+        return None
+    match = _RESULT_EXECUTION_LINE.match(first_line)
+    if match is None:
+        return None
+    eid = exact_id(match.group("eid"))
+    mid = _canonical_uuid(match.group("mid"))
+    if eid is None or mid is None:
+        return None
+    return {"execution_id": eid, "message_uuid": mid}
+
+
 # @beacon[
 #   id=oc-agy@collection,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Qualify native done with required delivery and a landed socket Result attributed to the target input's per-input receipt boundary (or launch label for one-shot); explicitly refuse sessions carrying result_required=false rather than reporting boundary unavailable.,
+#   comment=Qualify native done with required delivery and a landed socket Result whose leading header attributes this execution_id and message_uuid via read_result_attribution against the target input's per-input receipt boundary (or launch label for one-shot); explicitly refuse sessions carrying result_required=false rather than reporting boundary unavailable.,
 # ]
 def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple[int, str]:
     """Native done additionally needs this input's attributed Result; result_required=false sessions are refused explicitly."""
@@ -457,10 +533,12 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
     mark = oc_socket_wait.landed(note)
     if mark is None:
         return EXIT_ATTENTION, "Native work ended without a current socket Result or PARTIAL."
-    # Attribution must be the first content after the actual landed heading, not
-    # an old Result's quoted example, a source citation or an unrelated note edit.
-    first = next((line.strip() for line in note.splitlines()[mark[1] + 1:] if line.strip()), None)
-    if first != boundary["marker"]:
+    # Attribution must be in the leading header right after the actual landed heading, not
+    # an old Result's quoted example, a fenced block, a source citation or an unrelated edit.
+    attribution = read_result_attribution(note, mark[1])
+    if (attribution is None
+            or attribution["execution_id"] != boundary["execution_id"]
+            or attribution["message_uuid"] != boundary["message_uuid"]):
         return EXIT_ATTENTION, "Native work ended without a Result attributed to this execution and first input."
     return 0, oc_socket_wait.result_tail(note, mark[1], len(note))
 
@@ -472,7 +550,7 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 #   comment=Observe the host phase and attributed Result collection with unchanged outcomes; keep waiting while an owned turn or background work is still live even if attention was recorded mid-turn, emitting one bounded final settlement and retained detail pointers. Attention never certifies owner release and viewer expiry never stops native work.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
-         sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None, terminal=None) -> int:
+         sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
     """Wait on existing host truth; only the final presentation is compact, never the collected Result."""
     start, eid = clock(), exact_id(execution_id)
     while True:
@@ -521,8 +599,6 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
             for line in wait_summary(record, socket_collection="not checked; native attention"):
                 out(line)
-            if terminal is not None:
-                terminal["reason"] = "; ".join(turn.reasons) or "Native work needs attention."
             return EXIT_ATTENTION
         if clock() - start >= max_s:
             code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING

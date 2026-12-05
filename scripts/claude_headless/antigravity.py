@@ -162,6 +162,68 @@ def _is_current_turn_result(record, result):
     return True
 
 
+_ROW_RECEIPT_ID_KEYS = (
+    'message_uuid', 'messageUuid',
+    'rpc_id', 'rpcId',
+    'request_id', 'requestId',
+    'input_id', 'inputId',
+    'prompt_id', 'promptId',
+    'receipt_id', 'receiptId',
+)
+
+
+def _receipt_row_ids(row):
+    """Collect optional typed receipt/echo identifiers from a normalized or raw transcript row."""
+    ids = []
+    raw_ids = row.get('receipt_ids')
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            if isinstance(item, str) and item and item not in ids:
+                ids.append(item)
+    for container in (row, row.get('echo'), row.get('receipt')):
+        if not isinstance(container, dict):
+            continue
+        for key in _ROW_RECEIPT_ID_KEYS:
+            value = container.get(key)
+            if isinstance(value, str) and value and value not in ids:
+                ids.append(value)
+    return ids
+
+
+def _match_receipt_rows(receipt, candidates):
+    """Typed-first receipt-to-row matcher with one flagged <USER_REQUEST> fallback for agy 1.5.25."""
+    echo_cursor = receipt.get('echo_cursor')
+    if isinstance(echo_cursor, str) and echo_cursor:
+        return [row for row in candidates if row.get('cursor') == echo_cursor]
+    echo_step = receipt.get('echo_step')
+    if type(echo_step) is int:
+        return [row for row in candidates if row.get('step_index') == echo_step]
+    expected_ids = {
+        value for value in (receipt.get('message_uuid'), receipt.get('rpc_id'))
+        if isinstance(value, str) and value
+    }
+    submitted = receipt['submitted']
+    expected_wrapped = '<USER_REQUEST>\n' + submitted + '\n</USER_REQUEST>'
+    matches = []
+    for row in candidates:
+        row_ids = _receipt_row_ids(row)
+        if row_ids:
+            if any(item in expected_ids for item in row_ids):
+                matches.append(row)
+            continue
+        payload_texts = row.get('payload_texts')
+        if isinstance(payload_texts, list):
+            if any(text == submitted for text in payload_texts):
+                matches.append(row)
+            continue
+        # Flagged external-runtime fallback: native agy 1.5.25 USER_INPUT USER_EXPLICIT
+        # rows emit no typed echo/receipt cursor, receipt id, or unwrapped payload.
+        if any(text == submitted or text.startswith(expected_wrapped)
+               for text in row['content_texts']):
+            matches.append(row)
+    return matches
+
+
 def _validate_result_boundary(boundary, execution_id, message_uuid):
     """Validate an optional per-input Result attribution boundary stored on the receipt."""
     if boundary is None:
@@ -763,7 +825,7 @@ class Native:
         except Exception:
             pass  # Storage failure cannot stop drains or fabricate a durable claim.
 
-    def observe_other_boundary(self, payload, cursor):
+    def observe_other_boundary(self, payload, cursor, *, arguments_modified=None):
         """Non-Workflowy tools keep native output behavior and qualified boundary metadata."""
         call = payload.get('toolCall') or {}
         text = payload.get('result')
@@ -773,7 +835,7 @@ class Native:
                     'preview_sha256': sha(body) if body is not None else None,
                     'original_error': original_error(payload), 'cursor': cursor}
         try:
-            reference = retained_reference(payload)
+            reference = retained_reference(payload, arguments_modified=arguments_modified)
             if reference:
                 boundary.update(native_reference=reference[1], state='native preview and retained file')
             else:
@@ -954,11 +1016,9 @@ class Native:
                         upper = nxt['consumption_step'] - 1
                     if type(nxt.get('native_before_step')) is int and nxt['native_before_step'] > lower:
                         upper = nxt['native_before_step'] if upper is None else min(upper, nxt['native_before_step'])
-                expected = '<USER_REQUEST>\n' + receipt['submitted'] + '\n</USER_REQUEST>'
-                matches = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
-                           and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)
-                           and any(text == receipt['submitted'] or text.startswith(expected)
-                                   for text in row['content_texts'])]
+                candidates = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
+                              and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)]
+                matches = _match_receipt_rows(receipt, candidates)
                 if len(matches) == 1:
                     receipt.update(consumed=True, consumption_cursor=matches[0]['cursor'],
                                    consumption_step=matches[0]['step_index'])
@@ -1556,10 +1616,12 @@ class Runtime:
                     response_text = await self.pre_tool(session, payload, raw, response, cursor)
                 elif event == 'PostToolUse':
                     call = payload.get('toolCall') or {}
+                    prior = self.store.agy_get('call', sid, call.get('id')) or {}
+                    overwrote = prior.get('pre_hook_overwrote_args')
                     if workflowy_call(call):
-                        response = session.delivery.retain(payload, cursor)
+                        response = session.delivery.retain(payload, cursor, arguments_modified=overwrote)
                     else:
-                        session.observe_other_boundary(payload, cursor)
+                        session.observe_other_boundary(payload, cursor, arguments_modified=overwrote)
                     observed_invocation = session.invocations.observe({'tool_use_id': call.get('id'),
                         'content': payload.get('result'), 'is_error': original_error(payload)['state'] == 'error'})
                     prior = self.store.agy_get('call', sid, call.get('id')) or {}
@@ -1619,7 +1681,8 @@ class Runtime:
         updated = session.invocations.input(invocation, session.capability)
         prior = self.store.agy_get('call', session.sid, call['id']) or {}
         prior.update(tool_call_id=call['id'], tool_name=call['name'], tool_args=call.get('args'),
-                     pre_hook=True, invocation=invocation, pre_hook_cursor=cursor)
+                     pre_hook=True, invocation=invocation, pre_hook_cursor=cursor,
+                     pre_hook_overwrote_args=bool(updated is not None and updated != input_raw))
         self.store.agy_put('call', session.sid, prior, call['id'])
         if updated is None:
             # An uncertain upstream effect must not become a fresh unkeyed write.
@@ -1794,7 +1857,8 @@ class Runtime:
                     session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],
                          'toolCall': {'id': call['tool_call_id'], **native},
-                         'error': err_text if isinstance(err_text, str) and err_text else 'failed'},
+                         'is_error': True,
+                         'error': err_text if isinstance(err_text, str) and err_text else None},
                         'failed Workflowy call had no PostToolUse hook; no result delivery required', cursor)
                     call['missing_hook_recorded'] = True
                     self.store.agy_put('call', session.sid, call, call['tool_call_id'])

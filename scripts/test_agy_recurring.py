@@ -815,3 +815,104 @@ def test_c6_honesty_guards_truncated_unhooked_and_post_gap_results_stay_attentio
         assert oc_agy.wait(record['execution_id'], max_s=5, host=FixedHost(), out=lambda _: None) == oc_backend.EXIT_ATTENTION
     finally:
         store.db.close()
+
+
+def test_reconcile_receipts_typed_ids_and_payload_texts_beat_wrapper_drift(tmp_path):
+    """Typed receipt ids, echo cursors, and payload_texts reconcile receipts without <USER_REQUEST> wrapper text."""
+    store = Store(tmp_path / 'reconcile-typed')
+    try:
+        record = record_at(tmp_path)
+        mid1, mid2, mid3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        payload = source_at(tmp_path, record, [
+            # Step 0: typed message_uuid with completely reworded wrapper text
+            {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'message_uuid': mid1, 'content': '<REWORDED_WRAPPER>\nwake\n</REWORDED_WRAPPER>'},
+            # Step 1: identical text in same window, distinct typed rpc_id -> must not collide with mid1!
+            {'step_index': 1, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'rpc_id': 'rpc-2', 'content': '<REWORDED_WRAPPER>\nwake\n</REWORDED_WRAPPER>'},
+            model_row(2),
+            # Step 3: typed payload_texts (no typed receipt id) with reworded content wrapper
+            {'step_index': 3, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'payload_texts': ['unwrapped payload'], 'content': '<OTHER_WRAPPER>ignored</OTHER_WRAPPER>'},
+            model_row(4),
+        ])
+        from types import SimpleNamespace
+        runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event()))
+        native = Native(runtime, record, None, None)
+        assert native.transcript.observe(payload)['ok']
+
+        for mid, rpc_id, submitted, before, accepted in (
+            (mid1, 'rpc-1', 'wake', -1, 10),
+            (mid2, 'rpc-2', 'wake', -1, 20),
+            (mid3, 'rpc-3', 'unwrapped payload', 2, 30),
+        ):
+            store.agy_put('receipt', record['host_uuid'], {
+                'message_uuid': mid, 'generation': 1, 'rpc_id': rpc_id,
+                'submitted': submitted, 'original': submitted,
+                'native_before_step': before, 'accepted_at': accepted,
+                'status': 'admitted', 'consumed': False, 'responded': False, 'completed': False,
+            }, mid)
+
+        native.reconcile_receipts()
+        r1 = store.agy_get('receipt', record['host_uuid'], mid1)
+        r2 = store.agy_get('receipt', record['host_uuid'], mid2)
+        r3 = store.agy_get('receipt', record['host_uuid'], mid3)
+        assert r1['consumed'] is True and r1['consumption_step'] == 0 and not r1.get('consumption_unknown')
+        assert r2['consumed'] is True and r2['consumption_step'] == 1 and not r2.get('consumption_unknown')
+        assert r3['consumed'] is True and r3['consumption_step'] == 3 and not r3.get('consumption_unknown')
+
+        # An unrelated receipt with identical text does NOT match rows already tagged with other receipt ids.
+        mid4 = str(uuid.uuid4())
+        store.agy_put('receipt', record['host_uuid'], {
+            'message_uuid': mid4, 'generation': 1, 'rpc_id': 'rpc-4',
+            'submitted': 'wake', 'original': 'wake',
+            'native_before_step': -1, 'accepted_at': 40,
+            'status': 'accepted', 'consumed': False, 'responded': False, 'completed': False,
+        }, mid4)
+        native.reconcile_receipts()
+        r4 = store.agy_get('receipt', record['host_uuid'], mid4)
+        assert r4['consumed'] is False and not r4.get('consumption_unknown')
+
+        # missing_hooks with failed status and empty rawOutput marks typed error without fabricating 'failed'.
+        store.agy_put('call', record['host_uuid'], {
+            'tool_call_id': 'call_empty_fail', 'tool_name': 'mcp_workflowy_node',
+            'tool_args': {'verb': 'read', 'params': {}}, 'native_status': 'failed',
+            'native_update': {'rawOutput': ''},
+        }, 'call_empty_fail')
+        runtime.missing_hooks(native, 50)
+        res = next(r for r in native.delivery.results() if r['tool_call_id'] == 'call_empty_fail')
+        assert res['original_error'] == {'state': 'error', 'native_error': None}
+        assert res['required'] is False
+    finally:
+        store.db.close()
+
+
+def test_pre_tool_overwrite_fact_passes_typed_arguments_modified_to_post_hook(tmp_path):
+    """When PreToolUse overwrites args, PostToolUse recognizes a reworded leading notice via host-recorded fact."""
+    async def scenario():
+        rig = MultiTurnHarness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            session.capability = {'protocol': 1, 'instance_id': 'fixture daemon'}
+            bound = {'execution_id': session.record['execution_id'], 'generation': 1, 'binding': session.binding}
+            native = session.record['native_session_id']
+            pre_raw = json.dumps({
+                'hookEventName': 'PreToolUse', 'conversationId': native, 'stepIdx': 2,
+                'toolCall': {'id': 'call-overwritten', 'name': 'mcp_workflowy_node',
+                             'args': {'verb': 'read', 'params': {'node_handle': '[ap:TEST]'}}},
+            })
+            pre_resp = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                              raw=pre_raw, instance_id='pre-overwrite')
+            assert 'overwrite' in json.loads(pre_resp['response_text'])
+            call_row = rig.host.store.agy_get('call', session.sid, 'call-overwritten')
+            assert call_row['pre_hook_overwrote_args'] is True
+
+            base_post = post(tmp_path, session.record, b'overwritten body', call='call-overwritten', step=2)
+            base_post['result'] = 'Hook updated payload before execution.\n\n' + base_post['result']
+            post_resp = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                               raw=json.dumps(base_post), instance_id='post-overwrite')
+            assert 'retained, not yet delivered' in json.loads(post_resp['response_text'])['overwriteResult']
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())

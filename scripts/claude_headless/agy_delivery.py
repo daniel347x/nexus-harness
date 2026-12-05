@@ -41,16 +41,39 @@ def workflowy_call(call):
             name == 'call_mcp_tool' and args.get('ServerName') == 'workflowy')
 
 
+def _typed_is_error(payload):
+    """Read a typed boolean error flag on payload or toolCall when supplied."""
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('is_error', 'isError'):
+            value = container.get(key)
+            if type(value) is bool:
+                return value
+    return None
+
+
 def original_error(payload):
     """Keep the native field without claiming an opaque Workflowy operation succeeded.
 
-    Empty native error proves runtime success only. Workflowy upstream error
-    provenance remains unknown unless supplied; its returned bytes are unchanged.
+    Typed boolean is_error/isError decides first when supplied. Otherwise (the
+    single flagged external-runtime fallback for native agy 1.5.25, which emits
+    only string error on PostToolUse), non-empty error text marks an error.
+    Empty/false native error proves runtime success only. Workflowy upstream
+    error provenance remains unknown unless supplied; returned bytes are unchanged.
     """
     error = payload.get('error')
+    native_error = error if isinstance(error, str) else None
+    is_workflowy = workflowy_call(payload.get('toolCall') or {})
+    typed = _typed_is_error(payload)
+    if typed is not None:
+        state = 'error' if typed else 'unknown' if is_workflowy else 'not_error'
+        return {'state': state, 'native_error': native_error}
+    # Flagged external-runtime fallback: native agy 1.5.25 PostToolUse emits
+    # string 'error' with no typed boolean is_error/isError field.
     if 'error' not in payload or not isinstance(error, str):
         return {'state': 'unknown', 'native_error': None}
-    state = 'error' if error else 'unknown' if workflowy_call(payload.get('toolCall') or {}) else 'not_error'
+    state = 'error' if error else 'unknown' if is_workflowy else 'not_error'
     return {'state': state, 'native_error': error}
 
 
@@ -59,43 +82,146 @@ _BANNER = re.compile(
     r"in a file at (?P<uri>file://[^\r\n]+)\.\r?\n\r?\n"
     r"Here is a preview with the middle of the output truncated:\r?\n")
 _NOTICE = re.compile(r'\A(?:\[[^\r\n]*\]|(?:Note|Notice):[^\r\n]*|[^\r\n]+)\r?\n*')
+_TYPED_REFERENCE_KEYS = (
+    'retained_reference', 'retainedReference',
+    'output_reference', 'outputReference',
+    'output_file', 'outputFile',
+    'output_uri', 'outputUri',
+    'artifact_reference', 'artifactReference',
+    'artifact',
+)
+_TYPED_REFERENCE_DICT_KEYS = ('uri', 'file_uri', 'fileUri', 'path', 'file_path', 'filePath')
+
+
+def _typed_truncated(payload):
+    for key in ('truncated', 'is_truncated', 'isTruncated'):
+        value = payload.get(key)
+        if type(value) is bool:
+            return value
+    return None
+
+
+def _coerce_typed_reference(value):
+    if isinstance(value, dict):
+        selected = None
+        for key in _TYPED_REFERENCE_DICT_KEYS:
+            if key in value and value[key] is not None:
+                selected = value[key]
+                break
+        if not isinstance(selected, str) or not selected:
+            raise ValueError('typed retained-output reference lacks a path or file URI')
+        value = selected
+    if not isinstance(value, str) or not value:
+        raise ValueError('typed retained-output reference has an invalid shape')
+    if '://' in value:
+        return value
+    if Path(value).is_absolute():
+        return Path(value).as_uri()
+    raise ValueError('native retained-output reference is not a local file URI')
+
+
+def _typed_retained_reference(payload):
+    """Return (True, uri_or_None) when payload supplies typed reference/inline fields, else (False, None)."""
+    for key in _TYPED_REFERENCE_KEYS:
+        if key in payload:
+            value = payload[key]
+            if value is None:
+                return True, None
+            return True, _coerce_typed_reference(value)
+    if _typed_truncated(payload) is False:
+        return True, None
+    return False, None
+
+
+def _typed_changed_input(payload, explicit=None):
+    """Read typed changed-input markers on payload/toolCall or host PreToolUse overwrite fact."""
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('changed_arguments_notice', 'changedArgumentsNotice'):
+            value = container.get(key)
+            if isinstance(value, str) and value:
+                return True, value
+    for container in (payload, payload.get('toolCall')):
+        if not isinstance(container, dict):
+            continue
+        for key in ('arguments_modified', 'argumentsModified', 'input_modified', 'inputModified'):
+            value = container.get(key)
+            if type(value) is bool:
+                return value, None
+    if type(explicit) is bool:
+        return explicit, None
+    return None, None
+
+
+def _banner_uri_fallback(text, *, arguments_modified=None, notice_prefix=None, truncated=None):
+    """Flagged external-runtime fallback for agy 1.5.25 truncation banner and leading changed-argument notice."""
+    match = _BANNER.match(text)
+    if match is None:
+        # PreToolUse overwrites prepend a native changed-argument notice.
+        # Source text elsewhere is never searched for a file URI.
+        if isinstance(notice_prefix, str) and notice_prefix and text.startswith(notice_prefix):
+            pos = len(notice_prefix)
+            while pos < len(text) and text[pos] in '\r\n':
+                pos += 1
+            match = _BANNER.match(text, pos)
+        elif arguments_modified is True:
+            # Typed changed-input fact: skip the leading notice line or paragraph without matching notice words.
+            notice = _NOTICE.match(text)
+            if notice:
+                match = _BANNER.match(text, notice.end())
+            if match is None:
+                paragraph = re.search(r'\r?\n\r?\n', text)
+                if paragraph:
+                    match = _BANNER.match(text, paragraph.end())
+        elif arguments_modified is None:
+            # Flagged external-runtime fallback: native agy 1.5.25 emits no typed changed-input marker.
+            notice = _NOTICE.match(text)
+            if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
+                    r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
+                match = _BANNER.match(text, notice.end())
+            if match is None:
+                paragraph = re.search(r'\r?\n\r?\n', text)
+                prefix = text[:paragraph.end()] if paragraph else ''
+                if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
+                        re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
+                    match = _BANNER.match(text, paragraph.end())
+    if match is None:
+        if truncated is True or text.startswith("The tool's output was truncated") or (
+                'truncated' in text[:300].lower() and 'file://' in text[:600]):
+            raise ValueError('unrecognized native retained-output framing')
+        return None
+    return match.group('uri')
 
 
 # @beacon[
 #   id=opc@agy_retained_reference,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Consume the actual native truncation banner and supplied artifact root with call and step correlation; tolerate only a leading changed-argument notice and never guess or scan an output file.,
+#   comment=Read typed artifact/reference and changed-input fields first with one flagged external-runtime fallback for agy 1.5.25 truncation banners and leading changed-argument notices; verify the resolved output path strictly against the supplied artifact root conversation and step and never guess or scan an output file.,
 # ]
-def retained_reference(payload):
+def retained_reference(payload, *, arguments_modified=None):
     """Return (path, exact URI), None for inline, or raise for ambiguous framing.
 
-    The path comes only from the recognized native banner. Checking the step
-    directory verifies that reference; it never constructs a replacement path.
+    Typed artifact/reference fields decide first when present; otherwise the
+    single flagged native-banner fallback reads the recognized banner. Checking
+    the step directory verifies that reference; it never constructs a replacement path.
     """
-    text = payload.get('result')
-    if not isinstance(text, str):
-        raise ValueError('native tool result is not complete text')
-    match = _BANNER.match(text)
-    if match is None:
-        # PreToolUse overwrites prepend the native changed-argument notice.
-        # Source text elsewhere is never searched for a file URI.
-        notice = _NOTICE.match(text)
-        if notice and re.search(r'(?i)\barguments?\b', notice.group()) and re.search(
-                r'(?i)\b(modified|changed|overwritten)\b', notice.group()):
-            match = _BANNER.match(text, notice.end())
-        if match is None:
-            paragraph = re.search(r'\r?\n\r?\n', text)
-            prefix = text[:paragraph.end()] if paragraph else ''
-            if (prefix and re.search(r'(?i)\barguments?\b', prefix) and
-                    re.search(r'(?i)\b(modified|changed|overwritten)\b', prefix)):
-                match = _BANNER.match(text, paragraph.end())
-    if match is None:
-        if text.startswith("The tool's output was truncated") or (
-                'truncated' in text[:300].lower() and 'file://' in text[:600]):
-            raise ValueError('unrecognized native retained-output framing')
+    has_typed, uri = _typed_retained_reference(payload)
+    if not has_typed:
+        text = payload.get('result')
+        if not isinstance(text, str):
+            raise ValueError('native tool result is not complete text')
+        changed, notice_prefix = _typed_changed_input(payload, arguments_modified)
+        uri = _banner_uri_fallback(
+            text, arguments_modified=changed, notice_prefix=notice_prefix,
+            truncated=_typed_truncated(payload))
+    elif uri is None:
+        text = payload.get('result')
+        if not isinstance(text, str):
+            raise ValueError('native tool result is not complete text')
+    if uri is None:
         return None
-    uri = match.group('uri')
     parsed = urlsplit(uri)
     if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost') or parsed.query or parsed.fragment:
         raise ValueError('native retained-output reference is not a local file URI')
@@ -172,7 +298,7 @@ class Delivery:
         if not isinstance(raw_output, str):
             return False
         try:
-            if retained_reference({'result': raw_output}) is not None:
+            if retained_reference({**native_update, 'result': raw_output}) is not None:
                 return False  # Truncated output without PostToolUse was never injected; keep it unverified.
         except ValueError:
             return False
@@ -215,7 +341,7 @@ class Delivery:
         self.put(result)
         return True
 
-    def retain(self, payload, cursor):
+    def retain(self, payload, cursor, *, arguments_modified=None):
         """Retain exact original bytes and identity before returning any pointer."""
         call = payload.get('toolCall') or {}
         native = self.record.get('native_session_id')
@@ -224,7 +350,7 @@ class Delivery:
             return {}
         is_workflowy = workflowy_call(call)
         try:
-            reference = retained_reference(payload)
+            reference = retained_reference(payload, arguments_modified=arguments_modified)
             if reference:
                 path, uri = reference
                 raw = path.read_bytes()

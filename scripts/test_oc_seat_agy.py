@@ -735,3 +735,41 @@ def test_result_transport_unknown_and_no_map_attachment_input_remain_exact(host)
     def unavailable(_):
         raise OSError("Socket transport unavailable")
     assert oc_agy.collection(record, read=unavailable)[0] == 5
+
+
+def test_collection_reads_structured_result_header_fields_and_rejects_fakes(host):
+    eid = launch()
+    record = host.rows[eid]
+    settle(record)
+    boundary = json.loads(record["labels"]["result_boundary"])
+    mid = boundary["message_uuid"]
+
+    # Structured Result header fields immediately after ## Result / ## PARTIAL collect cleanly.
+    for header in (
+        f"execution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"message_uuid: {mid}\nexecution_id: {eid}\n",
+        f"execution_id: {eid}\nfirst_input: {mid}\n",
+        f"Result execution: {eid} | input: {mid}\n",
+        f"Result execution: {eid} - first_input {mid}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{header}\nTyped attribution landed.\n"
+        code, text = oc_agy.collection(record)
+        assert code == 0 and "Typed attribution landed." in text
+
+    # Structured header in body/quote/fence or with conflicting/wrong fields is rejected.
+    for bad in (
+        f"Old prose.\nexecution_id: {eid}\nmessage_uuid: {mid}\n",
+        f"> execution_id: {eid}\n> message_uuid: {mid}\n",
+        f"```yaml\nexecution_id: {eid}\nmessage_uuid: {mid}\n```\n",
+        f"execution_id: agy-{uuid.uuid4()}\n{boundary['marker']}\n",
+        f"execution_id: {eid}\nmessage_uuid: {uuid.uuid4()}\n",
+    ):
+        host.socket_note = f"Task\n\n## Result\n{bad}\nShould not collect.\n"
+        assert oc_agy.collection(record)[0] == 4
+
+
+def test_oc_agy_wait_has_no_terminal_side_channel():
+    import inspect
+    assert "terminal" not in inspect.signature(oc_agy.wait).parameters
+    with pytest.raises(TypeError):
+        oc_agy.wait("agy-" + str(uuid.uuid4()), max_s=0, terminal={})
