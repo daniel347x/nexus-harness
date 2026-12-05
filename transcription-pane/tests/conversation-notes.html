@@ -405,7 +405,17 @@
       replyCore.state().shown[recoveryBox]===recoveryId&&JSON.stringify(oldReplyStorage())===oldReplyBefore);
     d.querySelector('.opc-reply textarea').value='';d.querySelector('.opc-reply textarea').dispatchEvent(new w.Event('input',{bubbles:true}));d.querySelector('.opc-reply-close').click();await sleep(10);
     const keys=()=>[...Array(w.localStorage.length)].map((_,i)=>w.localStorage.key(i)),sends=[],sendSnapshots=[],realFetch=w.fetch;
-    w.fetch=(url,init)=>{ if(String(url).startsWith('/api/claude/send')) {sends.push(String(init?.body || ''));sendSnapshots.push(JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot);} return realFetch(url,init); };
+    w.fetch=(url,init)=>{ if(String(url).startsWith('/api/claude/send')) {
+      sends.push(String(init?.body || ''));sendSnapshots.push(JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot);
+      const body=JSON.parse(String(init?.body || '{}')),manager=[phoneFixture.A,phoneFixture.B].find(row=>
+        row.executionId===body.executionId&&row.generation===body.generation&&row.targetRef===body.targetRef);
+      if(manager)return Promise.resolve(new w.Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'accepted',
+        source:'host',role:'Manager',uuid:manager.uuid,targetRef:manager.targetRef,executionId:manager.executionId,
+        generation:manager.generation,currentGeneration:manager.generation,capabilities:manager.capabilities,
+        receipt:{execution_id:manager.executionId,generation:manager.generation,message_uuid:body.messageUuid,
+          original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged',
+          accepted:true,withheld:false,uncertain:false}}),{headers:{'Content-Type':'application/json'}}));
+    } return realFetch(url,init); };
     phoneFixture.writerText='<<<NOTE-BLOCK>>>\n### The retry fix\n**What this answers:** the retry fix.\n<<<REPLY-DRAFT>>>\n["thanks for the fix"]';
     const pl=await openReply(),pbox=pl.querySelector('textarea');
     pbox.value='thanks for the fix';pbox.dispatchEvent(new w.Event('input',{bubbles:true}));
