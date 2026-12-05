@@ -263,3 +263,21 @@ def test_serial_run_needs_no_xdist(sandbox):
     result = invoke(sandbox, "x.py")
     assert result.returncode == 0 and result.stderr == ""
     assert len(pytest_calls(sandbox)) == 1 and "-n" not in pytest_calls(sandbox)[0]
+
+
+def test_every_exclusive_entry_names_a_file_and_a_test_that_exist():
+    """A renamed or deleted test must not drop silently out of --parallel's exclusive group (conftest.EXCLUSIVE)."""
+    import ast
+    import conftest
+    here = Path(__file__).parent
+    for entry, reason in conftest.EXCLUSIVE.items():
+        file, _, function = entry.partition("::")
+        path = here / file
+        assert reason.strip() and path.is_file() and path.name.startswith("test_"), entry
+        if function:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            kinds = (ast.FunctionDef, ast.AsyncFunctionDef)
+            names = {node.name for node in tree.body if isinstance(node, kinds)}
+            names |= {f"{cls.name}::{node.name}" for cls in tree.body if isinstance(cls, ast.ClassDef)
+                      for node in cls.body if isinstance(node, kinds)}
+            assert function in names, entry

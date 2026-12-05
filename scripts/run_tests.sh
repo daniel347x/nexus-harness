@@ -126,7 +126,7 @@ fi
 
 # Parallel mode: pass 1 runs everything not marked `exclusive` in N pytest-xdist processes, a whole file per
 # process (--dist loadfile), each with its own basetemp (xdist) and TMPDIR (conftest.py); pass 2 then runs the
-# exclusive group (conftest.EXCLUSIVE_FILES: timing guards, performance budgets, real-process proofs) alone and
+# exclusive group (conftest.EXCLUSIVE: timing guards, performance budgets, real-process proofs) alone and
 # serially. A caller's -m expression narrows both passes. Exit: the first pass's failure, else the second's; 5 (no
 # tests collected) only when neither pass collected anything.
 case "$parallel" in
