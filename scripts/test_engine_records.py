@@ -61,7 +61,7 @@ def test_read_api_has_one_canonical_key_and_never_rejudges(monkeypatch):
 
 
 def test_reads_work_without_tables_and_leave_the_schema_alone(tmp_path):
-    path = tmp_path / "engine.sqlite3"
+    path = tmp_path / "fixture.sqlite3"
     with Store.open(path):
         pass
     before = path.read_bytes()

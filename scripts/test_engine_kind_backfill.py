@@ -46,7 +46,7 @@ def corpus(tmp_path, monkeypatch):
 
 def test_dry_run_reads_archives_but_never_creates_tables_or_writes(corpus, tmp_path, monkeypatch):
     snapshot, archives = corpus
-    path = tmp_path / "engine.sqlite3"
+    path = tmp_path / "fixture.sqlite3"
     with Store.open(path):
         pass
     files = [snapshot, *archives.glob("*.json"), path]
