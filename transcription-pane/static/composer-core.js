@@ -282,7 +282,7 @@
   //   id=opc-pane@composerReduce,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
+  //   comment=The one pure composer reducer for every box pill recorder chunk and work list. Reply Plus preserves older source; writers advance to separate meanwhile words, and a stopped RA&B -> Send gap focuses the first empty block pill with stopped/did-not-send wording. Take-back fills still-open known boxes from current words without restoring deleted pills. Note writing queues cuts and through closes at admission. One Undo empty Save recoverable Delete captured choices retained ids acknowledgement isolation and desktop admission keep their owners. No automatic reload work or alternate words store.,
   // ]
   function reduce(state, e, { sendId, sendBlocked = false } = {}) {
     const s = clone(state), ctx = { s, notes: [], effects: [], sendId, sendBlocked }, r = s.recorder;
@@ -575,13 +575,15 @@
             const rest = s.order[p.box].filter(x => !made.includes(x));
             let at = rest.indexOf(p.id) + 1; while (at < rest.length && s.pills[rest[at]].role === 'block') at++;
             rest.splice(at, 0, ...made); s.order[p.box] = rest;
-            if (made.length && s.stack.includes(p.box) && !laterWords) show(ctx, p.box, made[0]);
+            const gap = job.through && !laterWords ? made.find(id => !s.pills[id].text.trim()) : null;
+            if (gap) show(ctx, p.box, gap);
+            else if (made.length && s.stack.includes(p.box) && !laterWords) show(ctx, p.box, made[0]);
             if (job.through && made.length && !laterWords && made.every(id => s.pills[id].text.trim())) {
               for (const id of made) if (s.pills[id].meta) delete s.pills[id].meta.unread;
               sendPill(ctx, made[0], { to: p.to });
             } else if (job.through) {
-              p.note = laterWords ? 'RA&B → Send stopped: your later words stay in their own pill. The blocks wait for your Send.'
-                : 'RA&B → Send stopped: a block still needs your words. Nothing was sent.';
+              p.note = laterWords ? 'RA&B → Send stopped and did not send: your later words stay in their own pill. The blocks wait for your Send.'
+                : 'RA&B → Send stopped and did not send: a block still needs your words. Nothing was sent.';
               ctx.notes.push(p.note);
             }
           } else {

@@ -449,7 +449,7 @@
   //   id=opc-pane@replyPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
+  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip and keeping an empty block pill focused when a stopped through-writer awaits words. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
   // ]
   function paint() {
     if (!view) return;
@@ -468,7 +468,7 @@
       view.sheetGroup = group; showPicker(r, made);
     }
     if (view.help && (changedPill || beforeStep !== helpStep())) closeHelp();
-    if (p?.id !== writer?.id && writer?.note && !writer.work.length && !p?.text.trim() && !p?.work.length) {
+    if (p?.id !== writer?.id && p?.role !== 'block' && writer?.note && !writer.work.length && !p?.text.trim() && !p?.work.length) {
       composer().tapPill(writer.id); return;
     }
     if (!view.picker && p?.meta?.unread) { composer().annotate(p.id, { unread: false }); return; }

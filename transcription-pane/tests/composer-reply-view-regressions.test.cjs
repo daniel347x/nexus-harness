@@ -197,3 +197,33 @@ test('Reply RA&B menu renders exactly four .opc-note-ras-choice buttons and four
   assert.equal(mic.textContent, '🎙 Record');
   assert.match(mic.title, /ElevenLabs/);
 });
+
+test('RA&B -> Send stopped by a block without a draft reopens directly on that empty block pill with did-not-send wording and keeps the drafted pill unread', async () => {
+  const M = '<<<NOTE-BLOCK>>>', D = '<<<REPLY-DRAFT>>>';
+  const f = page({writerText: [M, '### Retry fix', 'Retry summary.', D, 'The cleaned dictated words are here.', M, '### Pricing', 'Pricing summary.'].join('\n')});
+  f.ctx.opcReply.open({star: {key}, text: 'Retry and pricing.'});
+  const c = f.ctx.opcComposer.get();
+  f.q('textarea').value = 'retry and pricing';
+  f.q('textarea').fire('input');
+  f.q('.opc-note-ras').click();
+  f.q('.opc-reply-rab-whole-short-send').click();
+  await c.settled();
+  await settle();
+  assert.equal(f.state.sends.length, 0, 'nothing sent when a block lacks a draft');
+  assert.ok(f.state.notices.some(row => row.text.includes('RA&B → Send stopped') && row.text.includes('did not send')),
+    'notice carries both RA&B → Send stopped and did not send');
+  f.ctx.opcReply.open({star: {key}, text: 'Retry and pricing.'});
+  const box = 'reply:' + key;
+  const blocks = c.state().order[box].map(id => c.state().pills[id]).filter(p => p.role === 'block');
+  assert.equal(blocks.length, 2);
+  assert.equal(c.state().shown[box], blocks[1].id, 'reopening lands directly on the empty block pill, not the instruction or drafted block');
+  assert.equal(f.q('textarea').value, '');
+  assert.equal(blocks[0].meta.unread, true, 'the untouched drafted pill stays unread (✎)');
+  assert.match(f.q('.opc-note-status').textContent, /did not send/);
+  f.q('textarea').value = 'Leave pricing as is.';
+  f.q('textarea').fire('input');
+  f.q('.opc-note-save').click();
+  await c.settled();
+  assert.equal(f.state.sends.length, 1, 'typing into the reopened empty block and clicking Send sends without triggering a second writer');
+  assert.ok(f.state.sends[0].includes('Leave pricing as is.'));
+});
