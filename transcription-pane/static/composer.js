@@ -17,7 +17,7 @@
   //   id=opc-pane@createComposer,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Reply metadata and writer destination enter through the same reducer and snapshot. Desktop admission observes only an earlier main Send completion. Existing failure presentation receives the failed snapshot key and error without gating words. The bounded trace records only whitelisted captured destination identities including the acknowledged pill. Job signals implement Cancel and lost ownership invalidates callbacks. Only an explicit adapter acknowledgement removes Send words.,
+   //   comment=One page's composer shell: nonblocking snapshot writes precede effects; one tab token recorder and surface adapter set own work. Storage-event ownership uses the current snapshot rather than an older queued claim; explicit take-back loads current words even before a foreign event arrives. Reply metadata writer destination and desktop admission keep their existing owners. Failure presentation never gates words. The bounded trace records whitelisted destination identities including ACK. Cancel and lost ownership invalidate callbacks. Only explicit adapter acknowledgement removes Send words.,
   // ]
   function create(options = {}) {
     const core = options.core || root.ComposerCore, win = options.window || root;
@@ -220,7 +220,11 @@
     function changed(event) {
       if (event.key !== KEY) return;
       try {
-        const saved = event.newValue ? JSON.parse(event.newValue) : null;
+        // Storage events are queued tasks, so their old claim may already have
+        // been superseded by this document's explicit take-back.
+        let saved;
+        try { saved = stored(); }
+        catch (_) { saved = event.newValue ? JSON.parse(event.newValue) : null; }
         if (saved?.owner && saved.owner !== owner) loseOwnership();
       } catch (_) { /* A malformed storage event carries no ownership claim. */ }
     }
@@ -270,6 +274,10 @@
       retryChunk: chunk => dispatch({ type: 'retryChunk', chunk }),
       discardChunk: chunk => dispatch({ type: 'discardChunk', chunk }),
       takeBack() {
+        if (state.owner && claimed) {
+          try { const saved = stored(); if (saved?.owner && saved.owner !== owner) loseOwnership(); }
+          catch (_) { /* Unavailable storage does not become a new ownership gate. */ }
+        }
         if (state.owner) return dispatch({ type: 'takeBack' });
         epoch++; audio.clear(); claimed = false; state = freeze({ ...load(), owner: false });
         return dispatch({ type: 'takeBack' });
