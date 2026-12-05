@@ -1917,6 +1917,10 @@ class Runtime:
                 turns = receipt.get("turns") or {}
                 warnings = turns.get("warnings") or {}
                 if turns.get("failure") or warnings.get("session_failures") or warnings.get("unreadable_sources"):
+                    if turns.get("failure_code") == "sqlite_locked":
+                        err = sqlite3.OperationalError(f"The ledger refresh recorded a turns failure: {turns}")
+                        err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        raise err
                     raise OSError(f"The ledger refresh recorded a turns failure: {turns}")
                 if receipt.get("since", float("inf")) > datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp():
                     raise OSError("The ledger refresh does not cover the leg's first start")

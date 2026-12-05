@@ -189,7 +189,19 @@ def probe_failures(log_text: str, staged: Path) -> list[str]:
     return seen[:10]
 
 
-_PLUGIN_FAIL = 'message="failed to load plugin"'
+_PLUGIN_FAIL_MESSAGE = 'failed to load plugin'
+_LOGFMT_PAIR = re.compile(r'([A-Za-z0-9_.-]+)=("(?:\\.|[^"\\])*"|[^\s"]+)')
+
+
+def _logfmt_fields(line: str) -> dict[str, str]:
+    """Parse one OpenCode logfmt line into key -> unquoted value (OpenCode has no JSON probe log)."""
+    out: dict[str, str] = {}
+    for match in _LOGFMT_PAIR.finditer(line):
+        raw = match.group(2)
+        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            raw = raw[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        out[match.group(1)] = raw
+    return out
 
 
 def repo_plugin_names() -> set[str]:
@@ -198,18 +210,20 @@ def repo_plugin_names() -> set[str]:
 
 
 def _foreign_plugin_file(line: str, installed: Path, ours: set[str]) -> Path | None:
-    """The one installed file a failed-plugin log line names, when that file is not one of ours."""
-    target = re.search(r'target=\S*?/plugins/([^\s"]+)', line)
+    """The one installed file a failed-plugin logfmt line names, when that file is not one of ours."""
+    fields = _logfmt_fields(line)
+    target = fields.get('target')
     if target:
-        name = target.group(1)
-        if name in ours or '/' in name or name in ('.', '..'):
-            return None
-        path = installed / name
-        return path if path.is_file() else None
-    ident = re.search(r'plugin\.id=([^\s"]+)', line)
-    if not ident:
+        marker = '/plugins/'
+        if marker in target:
+            name = target.rsplit(marker, 1)[1]
+            if name in ours or '/' in name or name in ('', '.', '..'):
+                return None
+            path = installed / name
+            return path if path.is_file() else None
+    plugin_id = fields.get('plugin.id')
+    if not plugin_id:
         return None
-    plugin_id = ident.group(1)
     if plugin_id in ours or f'{plugin_id}.ts' in ours or any(Path(name).stem == plugin_id for name in ours):
         return None
     if not installed.is_dir():
@@ -232,7 +246,7 @@ def foreign_plugin_files(problem: str) -> list[Path] | None:
     found: list[Path] = []
     seen: set[Path] = set()
     for line in lines:
-        if _PLUGIN_FAIL not in line:
+        if _logfmt_fields(line).get('message') != _PLUGIN_FAIL_MESSAGE:
             return None
         path = _foreign_plugin_file(line, installed, ours)
         if path is None:

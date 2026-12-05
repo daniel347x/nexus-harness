@@ -93,7 +93,11 @@ def build(db, args, since, until):
             if reclassed:
                 receipt["turns"]["reclassed"] = reclassed
         except Exception as error:  # noqa: BLE001 - the calls above are the ledger's core; these rows wait a build
-            receipt["turns"] = {"failure": f"{type(error).__name__}: {error}"[:300]}
+            from sqlite_errors import is_sqlite_locked
+            entry = {"failure": f"{type(error).__name__}: {error}"[:300]}
+            if is_sqlite_locked(error):
+                entry["failure_code"] = "sqlite_locked"
+            receipt["turns"] = entry
     receipt["tap"] = ingest_tap(db, args.tap, since, until)
     # OpenAI/xAI/Go/OpenRouter bill whichever credential was active at the request: only the
     # billing-identity hook's own record of that step names it. Never infer an account from now.

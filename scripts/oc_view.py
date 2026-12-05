@@ -434,11 +434,16 @@ def _lift_sse_limit() -> None:
             super().__init__(response, max_event_size=max_event_size or SSE_EVENT_LIMIT)
 
         async def __aiter__(self):
+            # httpx2._sse raises SSEError in exactly two places: _check_content_type() before
+            # streaming and _SSEEventDecoder._check_size() when an event exceeds _max_event_size.
+            # Run the content-type check outside the catch so only an over-limit SSEError converts.
+            if hasattr(self, "_check_content_type"):
+                self._check_content_type()
             try:
                 async for event in super().__aiter__():
                     yield event
-            except httpx2.SSEError as error:
-                if "byte limit" not in str(error):
+            except httpx2.SSEError:
+                if self._max_event_size is None:
                     raise
                 # The SDK gives a reply its request's id, so this ends the call as an MCP error, not a lost reply.
                 message = reply_too_large_message(self._max_event_size)

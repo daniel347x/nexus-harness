@@ -99,31 +99,66 @@ def listing(directory):
     return {'exists': True, 'entries': sorted(p.name for p in path.iterdir())}
 
 
+def _missing_path(parts, original):
+    """Return dotted path if parts names a field genuinely absent in original, else None."""
+    if not parts or parts[0] not in ('info', 'messages', 'location'):
+        return None
+    value = {'info': original['info'], 'messages': original['messages'],
+             'location': original['info'].get('location')}
+    for part in parts:
+        try:
+            key = int(part) if isinstance(part, int) or (isinstance(part, str) and part.isdigit()) else part
+            value = value[key]
+        except (KeyError, IndexError, TypeError):
+            return '.'.join(str(p) for p in parts)
+    return None
+
+
+def _structured_missing_field(body, original):
+    """Read structured validation issues/paths if OpenCode returns them, before text fallback."""
+    if not isinstance(body, dict):
+        return None
+    for key in ('issues', 'errors', 'details'):
+        items = body.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            path = item.get('path')
+            if isinstance(path, list) and path:
+                hit = _missing_path(path, original)
+                if hit:
+                    return hit
+            elif isinstance(path, str) and path:
+                hit = _missing_path(re.findall(r'[A-Za-z_][A-Za-z_0-9]*|\d+', path), original)
+                if hit:
+                    return hit
+    return None
+
+
 def lacking_field(body, original):
-    """Keep a schema refusal naming a genuinely absent field in the HALT class."""
+    """Keep a schema refusal naming a genuinely absent field in the HALT class.
+
+    Prefers structured validation issue paths when present; falls back to Effect Schema's text-only
+    error diagnostic when OpenCode returns only a rendered message string.
+    """
+    structured = _structured_missing_field(body, original)
+    if structured:
+        return structured
     text = json.dumps(body, ensure_ascii=True)
     if not re.search(r'missing|required|undefined', text, re.I):
         return None
     for match in re.findall(r'\b(?:info|messages|location)(?:\.[A-Za-z_][A-Za-z_0-9]*|\[\d+\])+', text):
         parts = re.findall(r'[A-Za-z_][A-Za-z_0-9]*|\d+', match)
-        value = {'info': original['info'], 'messages': original['messages'],
-                 'location': original['info'].get('location')}
-        for part in parts:
-            try:
-                value = value[int(part)] if part.isdigit() else value[part]
-            except (KeyError, IndexError, TypeError):
-                return match
+        if _missing_path(parts, original):
+            return match
     # Effect schema diagnostics also render paths as ["info"]["tokens"].
     for group in re.findall(r'(?:\["[^"\]]+"\])+', text.replace('\\"', '"')):
         parts = re.findall(r'\["([^"\]]+)"\]', group)
-        if parts and parts[0] in ('info', 'messages', 'location'):
-            value = {'info': original['info'], 'messages': original['messages'],
-                     'location': original['info'].get('location')}
-            for part in parts:
-                try:
-                    value = value[int(part)] if part.isdigit() else value[part]
-                except (KeyError, IndexError, TypeError):
-                    return '.'.join(parts)
+        hit = _missing_path(parts, original)
+        if hit:
+            return hit
     return None
 
 

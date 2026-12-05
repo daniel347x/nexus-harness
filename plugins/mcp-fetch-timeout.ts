@@ -141,21 +141,27 @@ function pause(seconds: number, signal?: AbortSignal | null): Promise<void> {
 
 function refusedConnection(error: any): boolean {
   // A reset, timeout or generic TypeError is NOT no-send evidence.
-  return [error?.code, error?.cause?.code].some((code) => code === "ECONNREFUSED" || code === "ConnectionRefused")
+  return [error?.code, error?.cause?.code, error?.error?.code, error?.error?.cause?.code].some(
+    (code) => code === "ECONNREFUSED" || code === "ConnectionRefused",
+  )
 }
 
 // Pauses before each tool-layer retry: at most ten attempts, about 90 s in all (a daemon restart).
 export const NOT_SENT_DELAYS_S = [1, 2, 4, 8, 15, 15, 15, 15, 15]
-// OpenCode 2.2's whole message when the call's own connection was refused: no TCP connection, so no
-// byte was sent. A reset or closed connection, a timeout, "Connection closed: …" or a server marked
-// not connected may have been sent, or says nothing certain, and never matches.
+// OpenCode 2.2/2.4 flattens MCP.ToolCallError into ToolFailure({ message }) with no code/cause
+// (core/src/mcp/index.ts:1104, core/src/tool/mcp.ts:81). Prefer typed refusedConnection(error) first;
+// this exact message is the one text-only fallback until OpenCode forwards error.code/cause.
 const NOT_SENT_MESSAGE = /^MCP tool "[^"]+" on server "workflowy" failed: ECONNREFUSED: Unable to connect\. Is the computer able to access the url\?$/
+
+export function isNotSentError(error: any): boolean {
+  return refusedConnection(error) || NOT_SENT_MESSAGE.test(String(error?.message))
+}
 
 // @beacon[
 //   id=oc-workflowy@retryNotSent,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=OpenCode 2.2's Workflowy not-sent retry, wrapped onto every workflowy_* execute by a tools.transform: re-runs the same input (same _nexus key) only after OpenCode's exact connection-refused failure, at most ten attempts over about 90 s; every other failure, and an aborted call, passes through unchanged.,
+//   comment=OpenCode 2.2+'s Workflowy not-sent retry, wrapped onto every workflowy_* execute by a tools.transform: re-runs the same input (same _nexus key) on typed ECONNREFUSED/ConnectionRefused error code (or the one OpenCode text-only fallback when ToolFailure strips code), at most ten attempts over about 90 s; every other failure, and an aborted call, passes through unchanged.,
 // ]
 export function retryNotSent(id: string, execute: (input: any, context: any) => Promise<any>) {
   return async (input: any, context: any) => {
@@ -164,7 +170,7 @@ export function retryNotSent(id: string, execute: (input: any, context: any) => 
         return await execute(input, context)
       } catch (error: any) {
         const delay = NOT_SENT_DELAYS_S[attempt]
-        if (delay === undefined || context?.signal?.aborted || !NOT_SENT_MESSAGE.test(String(error?.message))) throw error
+        if (delay === undefined || context?.signal?.aborted || !isNotSentError(error)) throw error
         console.warn(`${id}: connection refused, nothing sent; the same call again in ${delay}s (retry ${attempt + 1} of ${NOT_SENT_DELAYS_S.length})`)
         await pause(delay, context?.signal)
       }
