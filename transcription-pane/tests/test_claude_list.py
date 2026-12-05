@@ -1,0 +1,391 @@
+"""Snapshot protocol and cost checks for the App's single Claude list follower."""
+import scratch_settings  # noqa: F401
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+import uuid
+from unittest.mock import patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from claude_live import ClaudeFacade, LiveIndex, _ListRows
+from claude_reader import ClaudeReader, ReaderError
+from claude_headless.catalog.rules import in_window, program_of
+from oc_history_settings import load
+from universe import UniverseEvidence
+
+
+NOW = 1_800_000_000.0
+
+
+def row(number, *, manager=False, age=60, **fields):
+    native = str(uuid.UUID(int=number + 1))
+    return {'execution_id': 'cc-' + native, 'native_uuid': native, 'generation': 1,
+            'role': 'Manager' if manager else 'worker', 'cwd': '/fixture',
+            'state': 'ready' if manager else 'exited', 'owner': 'host' if manager else 'gone',
+            'initialized': True, 'exit_code': None if manager else 0,
+            'first_launched_at': NOW - age - number, 'last_activity_at': NOW - age,
+            'pending_message_uuids': [], 'labels': {'title': f'Fixture row {number}'}, **fields}
+
+
+class Host:
+    METHODS = frozenset(('list', 'changes', 'health', 'program_activity'))
+
+    def __init__(self, rows):
+        self.rows = {r['execution_id']: deepcopy(r) for r in rows}
+        self.version, self.store, self.process = 1, 'fixture', 1
+        self.changed, self.calls, self.offline = [], [], False
+
+    def put(self, record):
+        self.version += 1
+        self.rows[record['execution_id']] = deepcopy(record)
+        self.changed.append((self.version, deepcopy(record)))
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if self.offline:
+            raise OSError('Fixture host is offline')
+        if method == 'health':
+            return {'questions': 1, 'process_witness': self.process, 'list_window_days': 7,
+                    'implemented': ['program_activity'], 'load': {'rows_behind_sets': 0}}
+        if method == 'program_activity':
+            return {'programs': [], 'as_of': NOW * 1000}
+        if method == 'changes':
+            changed = [(n, r) for n, r in self.changed if n > params['since']]
+            part = changed[:params.get('limit', 100)]
+            return {'store': self.store, 'version': part[-1][0] if len(part) < len(changed) else self.version,
+                    'rows': deepcopy([r for _, r in part]), 'has_more': len(part) < len(changed)}
+        if method == 'list':
+            rows = list(self.rows.values())
+            if params.get('role'):
+                rows = [r for r in rows if r['role'] == params['role']]
+            elif params.get('execution_ids') is not None or params.get('programs') is not None:
+                rows = [r for r in rows if r['execution_id'] in params.get('execution_ids', ()) or
+                        program_of(r) in params.get('programs', ())]
+            elif params.get('live'):
+                rows = [r for r in rows if r['owner'] == 'host']
+            elif params.get('window_days'):
+                rows = [r for r in rows if in_window(r, NOW - params['window_days'] * 86400)]
+            return deepcopy(sorted(rows, key=lambda r: r['execution_id']))
+        raise AssertionError(method)
+
+
+@pytest.fixture
+def setup(tmp_path):
+    def create(rows=None):
+        host = Host(rows or [row(1, manager=True), row(2)])
+        clock = [NOW]
+        settings = replace(load(), library_dir=str(tmp_path / 'library'), lock_dir=str(tmp_path / 'locks'))
+        universe = UniverseEvidence(settings=settings, ledger=lambda: {})
+        facade = ClaudeFacade(ClaudeReader([]), host, universe_state=universe, clock=lambda: clock[0])
+        store = facade.claude_list
+        store.autostart = False
+        store.follow()
+        assert store.snapshot is not None
+        return facade, host, clock
+    return create
+
+
+def full(facade, **params):
+    rows, cursor = [], None
+    while True:
+        answer = facade.sessions(storeRef=facade.store_ref, cursor=cursor, **params)
+        rows.extend(answer['sessions'])
+        if not answer['hasMore']:
+            return rows, answer
+        cursor = answer['nextCursor']
+
+
+def test_persistent_rows_do_not_mutate_old_snapshots():
+    original = _ListRows()
+    current = original
+    for n in range(1000):
+        current = current.put(str(n), {'n': n})
+    before = current
+    current = current.put('500', {'n': 'changed'}).put('700', None)
+    assert original.get('500') is None
+    assert before.get('500') == {'n': 500}
+    assert current.get('500') == {'n': 'changed'}
+    assert before.get('700') == {'n': 700}
+    assert current.get('700') is None
+    assert len(list(current.items())) == 999
+
+
+def test_lists_and_deltas_never_read_host_build_rows_or_take_history_lock(setup):
+    facade, host, clock = setup()
+    _, first = full(facade)
+    calls = len(host.calls)
+    with patch.object(facade, '_list_row', side_effect=AssertionError('Request built a row')):
+        with facade.history_lock:
+            result = []
+            thread = threading.Thread(target=lambda: result.append(facade.sessions(
+                storeRef=facade.store_ref, role='Manager', since=first['version'])))
+            started = time.perf_counter()
+            thread.start()
+            thread.join(0.2)
+            assert not thread.is_alive()
+            assert time.perf_counter() - started < 0.2
+        assert result[0]['delta'] is True
+        assert len(host.calls) == calls
+        assert full(facade)[0]
+    assert len(host.calls) == calls
+
+
+def test_delta_coalesces_changes_and_membership_removal_once(setup):
+    facade, host, clock = setup()
+    rows, first = full(facade)
+    target = next(r for r in rows if r['role'] == 'worker')
+    record = host.rows[target['executionId']]
+    for title in ('First change', 'Second change'):
+        record['labels']['title'] = title
+        host.put(record)
+        facade.claude_list.follow()
+    delta = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert delta['delta'] is True
+    assert [(r['executionId'], r['title']) for r in delta['sessions']] == [(target['executionId'], 'Second change')]
+    assert delta['removed'] == []
+    record['last_activity_at'] = NOW - 100 * 86400
+    record['first_launched_at'] = NOW - 101 * 86400
+    host.put(record)
+    facade.claude_list.follow()
+    delta = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert delta['sessions'] == []
+    assert delta['removed'] == [target['executionId']]
+
+
+def test_token_errors_foreign_expiration_and_oversized_deltas(setup):
+    facade, host, clock = setup([row(n) for n in range(505)])
+    _, first = full(facade)
+    with pytest.raises(ReaderError) as error:
+        facade.sessions(storeRef=facade.store_ref, since='not a token')
+    assert error.value.code == 400
+    assert facade.sessions(storeRef=facade.store_ref, since='foreign.0')['delta'] is False
+    for record in list(host.rows.values()):
+        record['labels']['title'] = 'Changed title'
+        host.put(record)
+    facade.claude_list.follow()
+    assert facade.sessions(storeRef=facade.store_ref, since=first['version'])['delta'] is False
+    clock[0] += 601
+    facade.claude_list.request_view('week')
+    facade.claude_list.follow()
+    assert facade.sessions(storeRef=facade.store_ref, since=first['version'])['delta'] is False
+
+
+def test_cursor_pins_snapshot_without_eight_walk_eviction_and_expires_from_last_use(setup):
+    facade, host, clock = setup([row(n) for n in range(450)])
+    starts = [facade.sessions(storeRef=facade.store_ref) for _ in range(12)]
+    first = starts[0]
+    assert len(first['sessions']) == 200
+    token = first['nextCursor']
+    changed = host.rows[first['sessions'][-1]['executionId']]
+    changed['labels']['title'] = 'New version'
+    host.put(changed)
+    facade.claude_list.follow()
+    clock[0] += 119
+    page = facade.sessions(storeRef=facade.store_ref, cursor=token)
+    clock[0] += 119
+    assert facade.sessions(storeRef=facade.store_ref, cursor=token)['sessions'] == page['sessions']
+    clock[0] += 121
+    with pytest.raises(ReaderError) as error:
+        facade.sessions(storeRef=facade.store_ref, cursor=token)
+    assert error.value.code == 409
+
+
+def test_warm_restart_diffs_without_changing_instance_and_host_failure_keeps_rows(setup):
+    facade, host, clock = setup()
+    before, first = full(facade)
+    host.offline = True
+    facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert answer['host']['state'] == 'not-answering'
+    assert answer['host']['rowsAsOf'] == NOW
+    assert full(facade)[0] == before
+    host.offline = False
+    host.process += 1
+    clock[0] += 11
+    facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert answer['version'].split('.')[0] == first['version'].split('.')[0]
+    assert answer['delta'] is True
+    assert answer['removed'] == []
+    assert answer['sessions'] == []
+    host.store = 'different store'
+    facade.claude_list.follow()
+    assert facade.sessions(storeRef=facade.store_ref, since=first['version'])['delta'] is False
+
+
+def test_elapsed_fields_do_not_change_rows_or_versions(setup):
+    facade, host, clock = setup([row(1, settled_age_seconds=5)])
+    _, first = full(facade)
+    record = next(iter(host.rows.values()))
+    record['settled_age_seconds'] = 50
+    host.put(record)
+    clock[0] += 1
+    facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert answer['version'] == first['version']
+    assert answer['sessions'] == []
+
+
+def test_app_memory_activity_and_evicted_epoch_mark_rows_dirty(setup):
+    facade, host, clock = setup()
+    rows, first = full(facade)
+    execution = rows[0]['executionId']
+    idx = facade._index_live(execution)
+    idx.status = 'complete'
+    idx.activity[1] = {'state': 'thinking', 'thinkingTokens': 12}
+    facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    changed = next(r for r in answer['sessions'] if r['executionId'] == execution)
+    assert changed['fileEpoch'] == idx.epoch
+    assert changed['liveState']['activity']['thinkingTokens'] == 12
+    version = answer['version']
+    with patch('claude_live.INDEX_FILES', 1):
+        facade._index_live('cc-' + str(uuid.UUID(int=999)))
+    facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=version)
+    changed = next(r for r in answer['sessions'] if r['executionId'] == execution)
+    assert changed['fileEpoch'] is None
+    assert changed['liveState']['activity']['thinkingTokens'] is None
+
+
+def test_blocked_row_build_is_stalled_and_requests_stay_instant_for_30_seconds(setup):
+    facade, host, clock = setup()
+    _, first = full(facade)
+    entered, release = threading.Event(), threading.Event()
+    build = facade._list_row
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        release.wait(35)
+        return build(*args, **kwargs)
+
+    changed = next(iter(host.rows.values()))
+    changed['labels']['title'] = 'A blocked build'
+    host.put(changed)
+    with patch.object(facade, '_list_row', side_effect=blocked):
+        thread = threading.Thread(target=facade.claude_list.follow)
+        thread.start()
+        assert entered.wait(2)
+        clock[0] += 11
+        try:
+            for _ in range(10):
+                started = time.perf_counter()
+                answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+                assert time.perf_counter() - started < 0.1
+                assert answer['host']['state'] == 'stalled'
+                time.sleep(3)
+        finally:
+            release.set()
+            thread.join(2)
+
+
+def test_full_pages_close_at_encoded_row_bytes(setup):
+    facade, host, clock = setup([row(n) for n in range(10)])
+    store = facade.claude_list
+    with patch('claude_live.LIST_PAGE_BYTES', 5000):
+        page = facade.sessions(storeRef=facade.store_ref)
+        assert 0 < len(page['sessions']) < 10
+        assert len(json.dumps(page['sessions'], ensure_ascii=False, separators=(',', ':')).encode()) <= 5000
+
+
+def test_steady_delta_cost_is_independent_of_week_size(setup):
+    samples = []
+    for size in (3400, 34000):
+        facade, host, clock = setup([row(n) for n in range(size)])
+        _, first = full(facade)
+        for record in list(host.rows.values())[:4]:
+            record['labels']['title'] = 'A measured changed row'
+            host.put(record)
+        facade.claude_list.follow()
+        # Time enough snapshot-only four-row deltas to measure the route's algorithm,
+        # not the once-only fill or full-list sort.
+        durations = []
+        for _ in range(5):
+            started = time.perf_counter()
+            for _ in range(1000):
+                answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+                assert answer['delta'] is True and len(answer['sessions']) == 4
+            durations.append(time.perf_counter() - started)
+        samples.append(min(durations))
+    print('Four-row delta seconds per 1000 reads at week sizes 3400 and 34000:', samples)
+    assert samples[1] <= samples[0] * 1.2, samples
+
+
+def test_manager_answers_within_200_ms_during_a_ten_second_history_holder(setup):
+    facade, host, clock = setup()
+    _, first = full(facade)
+    acquired, release = threading.Event(), threading.Event()
+
+    def hold():
+        with facade.history_lock:
+            acquired.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert acquired.wait(1)
+    try:
+        for _ in range(10):
+            started = time.perf_counter()
+            answer = facade.sessions(storeRef=facade.store_ref, role='Manager')
+            assert time.perf_counter() - started < 0.2
+            assert answer['sessions']
+            time.sleep(1)
+    finally:
+        release.set()
+        thread.join(1)
+
+
+def test_wake_waits_for_one_follow_and_one_row_reads_are_indexed(setup):
+    hidden = row(900, age=200 * 86400)
+    facade, host, clock = setup([row(1, manager=True), hidden])
+    _, first = full(facade)
+    host.put({**host.rows[row(1, manager=True)['execution_id']], 'label': 'After a sleeping follower'})
+    store = facade.claude_list
+    store.autostart = True
+    try:
+        answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+        assert any(r['title'] == 'After a sleeping follower' for r in answer['sessions'])
+        before = len(host.calls)
+        answer = facade.sessions(executionId=hidden['execution_id'], view='all')
+        assert [r['executionId'] for r in answer['sessions']] == [hidden['execution_id']]
+        assert not answer['hasMore'] and answer['version']
+        indexed = [p for m, p in host.calls[before:] if m == 'list']
+        assert len(indexed) == 1 and indexed[0]['execution_ids'] == [hidden['execution_id']]
+        assert 'all' not in store.asked
+        missing = str(uuid.UUID(int=99999))
+        assert facade.sessions(uuid=missing)['sessions'] == []
+    finally:
+        store.close()
+        store.thread.join(2)
+
+
+def test_failed_row_build_keeps_last_good_and_does_not_block_other_rows(setup):
+    facade, host, clock = setup()
+    rows, first = full(facade)
+    failing = rows[0]['executionId']
+    for record in host.rows.values():
+        record['labels']['title'] = 'An updated row'
+        host.put(record)
+    build = facade._list_row
+
+    def fail_one(record, *args):
+        if record['execution_id'] == failing:
+            raise ValueError('Fixture row build failure')
+        return build(record, *args)
+
+    with patch.object(facade, '_list_row', side_effect=fail_one):
+        facade.claude_list.follow()
+    answer = facade.sessions(storeRef=facade.store_ref, since=first['version'])
+    assert len(answer['sessions']) == 1 and answer['sessions'][0]['executionId'] != failing
+    current, _ = full(facade)
+    assert next(r for r in current if r['executionId'] == failing)['title'] != 'An updated row'
+    facade.claude_list.follow()
+    current, _ = full(facade)
+    assert all(r['title'] == 'An updated row' for r in current)

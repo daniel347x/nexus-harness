@@ -580,9 +580,12 @@ their children: live/waiting, starred, active within the view window, or an unse
 not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
 Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
-Each host window or selector is read through every byte-bounded list page, with
-the same selection and a fresh per-call read deadline. An older host's array is
-the complete answer after one call; Everything live explicitly selects all ages.
+One App follower reads the host's `changes` at most once a second while a list was asked
+for in the last minute. It builds each changed display row once and publishes an immutable
+snapshot; list requests do not call the host, build rows or take the conversation lock.
+Initial fills read Managers before the week. A warm host restart keeps the last list visible
+while the follower refills and diffs it; only a new App process, host store or reversed host
+version changes the App's token instance. Everything live explicitly selects all ages.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
 On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before. The conversation top row's ＋ and ↳, and the box opened from them, are outside it.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
@@ -591,27 +594,31 @@ live-scope row and other header extras, leaving Show and the tiny activity/updat
 again to restore. The pinned Manager family remains its own foldable list section.
 The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
 for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
-one-second wake-up lag exceeds one second. It disappears on the next clear inventory read (the existing
-10-second list cadence), on an unavailable first page, or in 📦 History. Unreadable sets do not keep the
-catch-up count on forever; their per-conversation damaged-rows line stays. The first inventory page's
-optional `hostLoad` forwards only `rows_behind_sets` and `loop_lag_ms_max_60s` from that read's existing
-health reply; Everything live also makes this optional health read, while the fast live-activity lane
-stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
+one-second wake-up lag exceeds one second. It disappears on the next clear inventory answer
+or in 📦 History. Unreadable sets do not keep the catch-up count on forever; their
+per-conversation damaged-rows line stays. Every list answer's optional `hostLoad` forwards only
+`rows_behind_sets` and `loop_lag_ms_max_60s` from the follower's ten-second health observation.
+`host.rowsAsOf` dates the last complete follow. A reader behind by more than ten seconds says
+`stalled`, an App observation, not a claim that the host is down.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-The Manager lists (desktop and phone) and the editor's target recovery ask the host for `role=Manager`
-only. The existing held-row mirror supplies Programs selections when the host supports changes;
-other inventory reads retain their own host calls and caller-owned row dictionaries.
-Manager projection and host-row labels never take the conversation's `history_lock`.
+`/api/claude/sessions` without `since` pages a full snapshot, in current-work-first order,
+at 200 rows or 4 MiB of encoded rows per page. Its cursors pin that snapshot for 120 seconds
+from last use, independently of other tabs. `since=instance.seq` returns only changed rows
+and removed execution ids from the App's ten-minute change log; a foreign or expired token,
+or a delta above 500 rows or 4 MiB, returns a full list instead. Exact `executionId` or `uuid`
+lookups return one row or an empty list, never a whole-list walk.
+Host row builds and labels never take the conversation's `history_lock`.
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
 display-head caches use only their own short map lock, never held across file IO or conversation reads.
 An already labelled or non-Manager host row never locates a native transcript for cosmetic metadata.
-The Programs inventory's existing poll skips a tick while that inventory is in flight.
-A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
-there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
-The list reads retain the browser's existing 12 s observation budget. Aborting that HTTP request
-does not cancel native execution; this change adds no timeout policy.
+Host turn details come only from the existing visible-row `/api/claude/turns` read,
+not from list replies, including a legacy request with `details=1`. Native history keeps its
+own explicit path. Browser reads retain their twelve-second observation budget and no
+half-second retry burst. A view's first fill waits at most ten seconds; a sleeping follower's
+first request waits at most two seconds for one follow, then receives the snapshot and its time.
+Aborting that HTTP request does not cancel native execution; no execution timeout policy is added.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
@@ -1797,8 +1804,12 @@ summary-accounting units across ≤32 resident indexes; 50,000 opaque handles;
 native inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
-readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor. The host inventory has no record cap: it reads the host's summary `list` once per
-refresh and pages it 64 rows at a time. Complete host rows read the addressed page plus its activity window and metadata, looking up each missing activity anchor at most once per read. A host
+readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor.
+The host inventory has no record cap: the App's one follower fills summary selections once,
+then follows changes. Full App lists page its built snapshot at 200 rows or 4 MiB; deltas
+read only the change-log tail. Held list refs remain usable while their rows or cursors are held,
+outside the ordinary 50,000-handle LRU. Complete host conversation rows read the addressed page
+plus its activity window and metadata, looking up each missing activity anchor at most once per read. A host
 conversation's **replay fallback** drains forward from event zero without an event, row-count or
 per-conversation summary-byte refusal. Its existing two-second budget and continuations stay;
 the 32-index LRU and aggregate summary-byte eviction bound total pane memory, not one conversation.
