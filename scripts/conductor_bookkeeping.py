@@ -1016,7 +1016,18 @@ class _Tree:
                 name = node["title"]
                 if re.search(r"📁\s*Authoring history", name):
                     continue  # Nothing beneath the authoring history is a row. [ap:VL689Q] §8
-                audit_shape = bool(re.search(r"📁\s*(?:(?:Fidelity\s+)?[Aa]udit|Consensus)", name))
+                lead = name.split(" · ", 1)[0]
+                # A 📁 dock is an audit when its lead words — its title before the
+                # first ` · ` — name an audit: the word `audit` with any qualifier
+                # (`Audit 3`, `Focused audit`, `Fidelity audit`, `General audit`,
+                # `Build audit`), or a Consensus dock. Every audit of
+                # implementation-side work is an activity row of its scope, so the
+                # test is written for the family of audit titles, not one more
+                # title (U1-ROWS2, Desk-143 DR-20261204-142): U1's two
+                # focused-audit docks, covered by an accepted PREFIX, were misread
+                # as non-rows and refused every full-form step at check 4. A
+                # spec-class audit still drops out through spec_audit below.
+                audit_shape = bool(re.search(r"📁\s*(?:(?:\w+\s+)?[Aa]udit|Consensus)", lead))
                 if audit_shape and self.spec_audit(node):
                     continue  # A spec-class audit dock is authoring lineage, never activity.
                 if re.search(r"📁\s*(?:Implementation|Series\b|Working history)", name):
