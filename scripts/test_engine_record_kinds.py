@@ -168,6 +168,7 @@ def test_a_saved_baton_is_not_the_current_conductor_state_from_its_yaml_key():
     ("```yaml\ngate_record:\n  artifact: 'Audit verdict' # a typed field\n  other: [broken\n```", "verdict"),
     ("```yaml\ngate_record:\n  detail:\n    artifact: Verdict\n```", "unknown"),
     ("```python\ngate_record:\n  artifact: Verdict\n```", "unknown"),
+    ("unrelated: true\n\n```python\ngate_record:\n  artifact: Verdict\n```", "unknown"),
     ("The words artifact: Verdict are only prose.", "unknown"),
     ("```yaml\ngate_record:\n  artifact: Result (prompt author)\n```", "unknown"),
     ("gate_record:\n  artifact: Decision\n\n```yaml\ngate_record:\n  artifact: Consolidation\n```", "consolidation"),

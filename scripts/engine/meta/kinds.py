@@ -184,7 +184,7 @@ def _note_votes(note) -> dict:
     gates = list(_lexical_gates(plain))
     # Leading bare YAML is used by quick sockets and historical records too.
     if re.match(r"\s*[a-z_]+:", note):
-        blocks.insert(0, (0, note))
+        blocks.insert(0, (0, plain))
     first_key = None
     for start, block in blocks:
         gates.extend((start + at, kind) for at, kind in _lexical_gates(block))
