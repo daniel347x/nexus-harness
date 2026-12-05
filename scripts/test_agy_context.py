@@ -45,6 +45,228 @@ def source_at(tmp_path, record, rows):
             'transcriptPath': str(path), 'modelName': 'gemini-4-neon-xhigh'}
 
 
+def background_rows():
+    """Sanitized steps 0 through 21 of the settled Desk-207 reproduction.
+
+    Only native row structure and background/completion framing are retained.
+    Task text, arguments, outputs, timestamps, paths and conversation identity
+    are neutral placeholders; token counts are synthetic, not usage evidence.
+    """
+    path = Path(__file__).parent / 'fixtures' / 'agy_background_completion.jsonl'
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_real_background_completion_advances_frontier(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        observer = Transcript(store, record)
+        payload = source_at(tmp_path, record, rows[:17])
+        assert observer.observe(payload)['last_step'] == 16
+        source_at(tmp_path, record, rows[:18])
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == 16
+        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+        source_at(tmp_path, record, rows)
+        completed = observer.observe(payload)
+        assert completed['ok'] and not completed['pending'] and completed['last_step'] == 21
+        assert observer.rows()[17]['status'] == 'RUNNING'  # Native facts are never rewritten.
+        assert observer.rows()[17]['content_texts'] == [rows[17]['content']]
+        entry = next(entry for entry in store.agy_records('native', record['host_uuid'])
+                     if entry['normalized']['step_index'] == 17)
+        completion = entry['background_settlement']
+        assert completion['task_id'] == record['native_session_id'] + '/task-17'
+        assert completion['kind'] == 'native async start' and completion['step_index'] == 18
+        assert completion['cursor'] == observer.rows()[18]['cursor']
+        assert context_report(store, record, Delivery(store, record))['occupancy'] == 120
+        retained = Path(completed['capture_path']).read_bytes()
+        assert retained == Path(payload['transcriptPath']).read_bytes()
+        assert hashlib.sha256(retained).hexdigest() == completed['prefix_sha256']
+    finally:
+        store.db.close()
+
+
+def test_async_start_seals_before_task_completion_with_later_committed_steps(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()[:20]  # No completion SYSTEM_MESSAGE exists yet.
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        payload = source_at(tmp_path, record, rows[:18])
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['pending']  # The async start alone is not enough.
+        source_at(tmp_path, record, rows)
+        source = observer.observe(payload)
+        assert source['ok'] and not source['pending'] and source['last_step'] == 19
+        assert observer.rows()[17]['status'] == 'RUNNING'
+        assert context_report(store, record, Delivery(store, record))['occupancy'] == 120
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('fault', ['no marker', 'foreign conversation'])
+def test_unfinished_async_start_requires_this_conversation_marker(tmp_path, fault):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()[:20]
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        if fault == 'no marker':
+            rows[17]['content'] = 'An ordinary mutable tool result.'
+        else:
+            rows[17]['content'] = rows[17]['content'].replace(record['native_session_id'], 'foreign-native')
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == 16
+        assert observer.rows()[-1]['step_index'] == 16
+        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('fault', [
+    'ordinary running', 'wrong start step', 'foreign start', 'foreign completion',
+    'wrong completion task', 'wrong sender', 'wrong type', 'wrong source',
+    'running completion', 'cropped completion', 'partial completion',
+    'quoted completion', 'missing wrapper', 'step gap', 'reordered step',
+])
+def test_background_frontier_requires_exact_native_completion(tmp_path, fault):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        if fault not in ('ordinary running', 'wrong start step', 'foreign start'):
+            # Isolate terminal matching from the independent async sealing route.
+            rows[18].update(status='RUNNING', content='An ordinary mutable tool result.')
+        if fault == 'ordinary running':
+            rows[17]['content'] = 'An ordinary tool is still mutable.'
+        elif fault == 'wrong start step':
+            rows[17]['content'] = rows[17]['content'].replace('/task-17', '/task-16')
+        elif fault == 'foreign start':
+            rows[17]['content'] = rows[17]['content'].replace(record['native_session_id'], 'foreign-native')
+        elif fault == 'foreign completion':
+            rows[20]['content'] = rows[20]['content'].replace(record['native_session_id'], 'foreign-native')
+        elif fault == 'wrong completion task':
+            rows[20]['content'] = rows[20]['content'].replace('/task-17', '/task-18')
+        elif fault == 'wrong sender':
+            rows[20]['content'] = rows[20]['content'].replace(
+                'sender=' + record['native_session_id'] + '/task-17', 'sender=foreign-native/task-17')
+        elif fault == 'wrong type':
+            rows[20]['type'] = 'GENERIC'
+        elif fault == 'wrong source':
+            rows[20]['source'] = 'MODEL'
+        elif fault == 'running completion':
+            rows[20]['status'] = 'RUNNING'
+        elif fault == 'cropped completion':
+            rows[20]['content_truncated'] = True
+        elif fault == 'quoted completion':
+            rows[20]['content'] = 'Quoted tool output:\n' + rows[20]['content']
+        elif fault == 'missing wrapper':
+            rows[20]['content'] = rows[20]['content'].removesuffix('</SYSTEM_MESSAGE>')
+        elif fault == 'step gap':
+            del rows[19]
+        elif fault == 'reordered step':
+            rows[19]['step_index'] = 18
+        payload = source_at(tmp_path, record, rows)
+        if fault == 'partial completion':
+            path = Path(payload['transcriptPath'])
+            lines = path.read_bytes().splitlines(keepends=True)
+            path.write_bytes(b''.join(lines[:20]) + lines[20][:-2])
+        observer = Transcript(store, record)
+        source = observer.observe(payload)
+        assert source['pending'] and source['prefix_ok'] and source['last_step'] == 16
+        assert observer.rows()[-1]['step_index'] == 16
+        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('outcome', ['still running', 'finished', 'was canceled'])
+def test_background_admission_keeps_strict_prefix_continuity(tmp_path, outcome):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()
+        if outcome == 'still running':
+            rows = rows[:20]
+        else:
+            rows[20]['content'] = rows[20]['content'].replace('finished with result:', outcome + ' with result:')
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['ok']
+        # Even a plausible native rewrite from RUNNING to DONE is forbidden once pinned.
+        rows[17].update(status='DONE', content='A longer rewritten native tool result.')
+        source_at(tmp_path, record, rows)
+        lost = observer.observe(payload)
+        assert lost['continuity_lost'] and not lost['ok']
+        assert 'prefix continuity' in lost['reason']
+        assert observer.rows()[17]['status'] == 'RUNNING'
+        source_at(tmp_path, record, background_rows())
+        assert observer.observe(payload)['continuity_lost']  # No silent new parse origin.
+    finally:
+        store.db.close()
+
+
+def test_background_completion_does_not_bridge_an_ordinary_mutable_gap(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()
+        rows[18].update(status='RUNNING', content='An ordinary mutable tool result.')
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == 17
+        assert [row['step_index'] for row in observer.rows()] == list(range(18))
+        entry = next(entry for entry in store.agy_records('native', record['host_uuid'])
+                     if entry['normalized']['step_index'] == 17)
+        assert entry['background_settlement']['kind'] == 'matching task completion'
+        assert entry['background_settlement']['step_index'] == 20
+        # Only the ordinary uncommitted suffix may now change length and status.
+        rows[18].update(status='DONE', content='A much longer completed ordinary tool result.')
+        source_at(tmp_path, record, rows)
+        resumed = observer.observe(payload)
+        assert resumed['ok'] and resumed['last_step'] == 21
+    finally:
+        store.db.close()
+
+
+def test_contiguous_async_starts_can_share_later_complete_progress(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()[:20]
+        rows[18] = {**rows[17], 'step_index': 18,
+                    'content': rows[17]['content'].replace('/task-17', '/task-18')}
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['ok']
+        assert [row['status'] for row in observer.rows()[17:19]] == ['RUNNING', 'RUNNING']
+        entries = [entry for entry in store.agy_records('native', record['host_uuid'])
+                   if entry.get('background_settlement')]
+        assert len(entries) == 2
+        assert all(entry['background_settlement']['step_index'] == 19 for entry in entries)
+    finally:
+        store.db.close()
+
+
+def test_unmatched_background_start_stays_mutable_until_native_rewrites_it(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        rows = background_rows()[:18]
+        record = record_at(tmp_path, native='00000000-0000-4000-8000-000000000001')
+        payload = source_at(tmp_path, record, rows)
+        observer = Transcript(store, record)
+        pending = observer.observe(payload)
+        assert pending['pending'] and pending['last_step'] == 16
+        rows[17].update(status='DONE', content='A much longer in-place native completion.')
+        source_at(tmp_path, record, rows)
+        resumed = observer.observe(payload)
+        assert resumed['ok'] and not resumed.get('continuity_lost') and resumed['last_step'] == 17
+    finally:
+        store.db.close()
+
+
 def test_bound_context_and_delivery_visibility(tmp_path):
     store = Store(tmp_path / 'store')
     try:

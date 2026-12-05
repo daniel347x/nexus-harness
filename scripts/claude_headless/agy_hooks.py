@@ -38,7 +38,7 @@ def binding_from_env(environ=None):
 #   id=opc@agy_hook_main,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Forward one exact hook payload to its bound existing host, flush only that retained response, then report actual stdout emission separately; a failed callback never emits a false complete pointer or manufactures delivery.,
+#   comment=Wait only before connecting to the bound host across a warm gap, forward one exact hook payload without retrying a possible write, flush its retained response and separately report emission; no false complete pointer or manufactured delivery.,
 # ]
 def main():
     bound, socket = binding_from_env()
@@ -46,7 +46,8 @@ def main():
     instance = str(uuid.uuid4())
     client = Client(socket)
     try:
-        result = client.call('antigravity', operation='_hook', **bound, raw=raw, instance_id=instance)
+        result = client.call('antigravity', operation='_hook', connect_wait=True,
+                             **bound, raw=raw, instance_id=instance)
         response = result['response_text']
         # Validate before writing any response byte. No unretained fallback
         # pointer and no retry of a possible callback response is introduced.
@@ -55,7 +56,7 @@ def main():
         sys.stdout.buffer.write(response.encode('utf-8') + b'\n')
         sys.stdout.buffer.flush()
         if not result.get('duplicate_response_owner'):
-            client.call('antigravity', operation='_hook_emitted', **bound,
+            client.call('antigravity', operation='_hook_emitted', connect_wait=True, **bound,
                         callback_id=result['callback_id'], instance_id=instance,
                         response_sha256=hashlib.sha256(response.encode()).hexdigest())
     except Exception as error:

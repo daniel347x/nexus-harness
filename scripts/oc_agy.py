@@ -161,10 +161,119 @@ def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
 
 
 def delivery_lines(record: dict) -> list[str]:
-    """Keep the complete host delivery report visible, including missing coverage and proof facts."""
+    """Explicit info inspection keeps the complete host delivery report, not ordinary wait output."""
     report = record.get("delivery")
     return ["delivery: " + (json.dumps(report, ensure_ascii=False, sort_keys=True)
                             if report is not None else "unknown; no host delivery report")]
+
+
+def _wait_scalar(value, limit=240) -> str:
+    """Bound a displayed scalar without serializing arbitrary nested native evidence."""
+    if value is None:
+        return "unknown"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if not isinstance(value, (str, int, float)):
+        return "[structured details omitted]"
+    text = str(value).replace("\n", "\\n").replace("\r", "\\r")
+    return text if len(text) <= limit else text[:limit] + "… [truncated; inspect details]"
+
+
+def _wait_reasons(reasons) -> str:
+    """Show a bounded reason sample; the full reasons remain in the host record."""
+    sample = "; ".join(_wait_scalar(reason) for reason in reasons[:3])
+    return sample + (f"; {len(reasons) - 3} more reasons omitted" if len(reasons) > 3 else "")
+
+
+# @beacon[
+#   id=oc-agy@wait_summary,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Format one bounded ordinary wait settlement from existing host facts with delivery counts three priority samples and retained artifact or explicit info pointers; never classify lifecycle or serialize bulk proof arrays.,
+# ]
+def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
+    """Presentation only: exact identities, qualified host facts and at most three result samples."""
+    scalar = _wait_scalar
+    tasks = record.get("tasks")
+    tasks = tasks if isinstance(tasks, dict) else {}
+    items = tasks.get("items")
+    pending = record.get("pending_inputs", record.get("pending_message_uuids"))
+    lines = [
+        f"native settlement: {record['execution_id']} · native id {record.get('native_session_id') or 'unknown'}"
+        f" · generation {scalar(record.get('generation'))} · host phase {scalar(record.get('phase'))}",
+        f"work: owner {scalar(record.get('owner'))} · durability {scalar(record.get('durability'))}"
+        f" · own turn {scalar(record.get('own_turn'))} · fully idle {scalar(record.get('fully_idle'))}"
+        f" · active response {scalar(bool(record['active_response']) if 'active_response' in record else None)}"
+        f" · tasks {len(items) if isinstance(items, list) else 'unknown'}"
+        f" (coverage {scalar(tasks.get('coverage'))}) · wake pending {scalar(record.get('wake_pending'))}"
+        f" · pending inputs {len(pending) if isinstance(pending, list) else 'unknown'}",
+        f"socket {record.get('socket') or 'unknown'} · first input {record.get('last_input_uuid') or 'unknown'}"
+        f" · socket collection: {scalar(socket_collection)}",
+    ]
+    report = record.get("delivery")
+    if not isinstance(report, dict):
+        lines.append("delivery: unknown; no usable host delivery report")
+    else:
+        results = report.get("results")
+        results = results if isinstance(results, list) else []
+        incomplete = report.get("incomplete_result_ids")
+        lines.append(
+            f"delivery: total {scalar(report.get('total_results', len(results)))}"
+            f" · required_incomplete: {scalar(report.get('required_incomplete'))}"
+            f" · required incomplete count {len(incomplete) if isinstance(incomplete, list) else 'unknown'}"
+            f" · complete {scalar(report.get('complete'))}"
+            f" · hook coverage known {scalar(report.get('hook_coverage_known'))}"
+            f" · observation pending {scalar(report.get('observation_pending'))}")
+        states = report.get("states")
+        if not isinstance(states, dict):
+            states = {}
+            for result in results:
+                state_name = result.get("state") if isinstance(result, dict) else None
+                state_name = state_name if isinstance(state_name, str) else "unknown"
+                states[state_name] = states.get(state_name, 0) + 1
+        counts = [f"{scalar(key)}={scalar(states[key])}" for key in list(states)[:8]]
+        lines.append("delivery states: " + (", ".join(counts) or "none reported")
+                     + (f"; {len(states) - 8} more states omitted" if len(states) > 8 else ""))
+        for key in ("reason", "observation_reason"):
+            if report.get(key):
+                lines.append(f"delivery {key}: {scalar(report[key])}")
+        # Prioritize required unresolved results even when they are late in a large
+        # inventory, then show the latest remaining results. This is selection for
+        # display, not another verdict on required delivery or native settlement.
+        selected = []
+        for result in results:
+            if (isinstance(result, dict) and result.get("required") and
+                    (result.get("state") != "delivered" or result.get("observation_pending"))):
+                selected.append(result)
+                if len(selected) == 3:
+                    break
+        for result in reversed(results):
+            if len(selected) == 3:
+                break
+            if isinstance(result, dict) and not any(result is item for item in selected):
+                selected.append(result)
+        lines.append(f"delivery result sample: showing {len(selected)} of {len(results)}; "
+                     "details omitted from ordinary wait; full inventory and proofs via info below")
+        for result in selected:
+            keys = ("result_id", "native_session_id", "tool_call_id", "tool_name", "state", "required",
+                    "source_bytes", "source_sha256", "reason", "residency",
+                    "observation_pending", "observation_reason")
+            lines.append("  result: " + " · ".join(f"{key} {scalar(result[key])}" for key in keys if key in result))
+            proof = result.get("proof")
+            if isinstance(proof, dict):
+                lines.append("    proof: " + " · ".join(
+                    f"{key} {scalar(proof.get(key))}" for key in ("accepted", "delivered", "intervening_checkpoint")))
+            invocation = result.get("delivered_at_invocation") or (
+                proof.get("next_invocation") if isinstance(proof, dict) else None)
+            if isinstance(invocation, dict):
+                lines.append("    historical consuming invocation: " + " · ".join(
+                    f"{key} {scalar(invocation.get(key))}" for key in ("cursor", "step_index", "model")))
+            for key in ("artifact_path", "manifest_path"):
+                if isinstance(result.get(key), str):
+                    lines.append(f"    {key}: {result[key]}")
+    lines.append(f"retained run artifacts: {record.get('run_dir') or 'unavailable in this host record'}")
+    lines.append(f"full retained details (explicit inspection): `{HINT} info {record['execution_id']}`")
+    return lines
 
 
 # @beacon[
@@ -254,11 +363,12 @@ def collection(record: dict, *, read=None) -> tuple[int, str]:
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observe the host phase through ordinary seat wait. Native done additionally needs the current execution/input attributed socket Result and complete required delivery; attention never certifies owner release and viewer expiry never stops native work.,
+#   comment=Observe the host phase and existing attributed Result collection with unchanged outcomes; emit one bounded final settlement and retained detail pointers instead of delivery inventories on polling laps. Attention never certifies owner release and viewer expiry never stops native work.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None, terminal=None) -> int:
-    start, eid, seen = clock(), exact_id(execution_id), None
+    """Wait on existing host truth; only the final presentation is compact, never the collected Result."""
+    start, eid = clock(), exact_id(execution_id)
     while True:
         if superseded and (line := superseded()):
             out(line)
@@ -271,7 +381,7 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             turn = _turn_end(eid, record=record, host=host) if record is not None else TurnEnd("gone")
         except (SeatError, OSError) as error:
             if isinstance(error, SeatError) and error.exit_code == EXIT_ERROR:
-                out(str(error))
+                out(_wait_scalar(str(error)))
                 return EXIT_ERROR
             turn = TurnEnd("unknown", reasons=(str(error),))
             host = None
@@ -279,28 +389,31 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
         if phase == "gone":
             out(f"❌ no Antigravity host session {eid or execution_id}")
             return EXIT_ERROR
-        if record:
-            report = "\n".join(delivery_lines(record))
-            if report != seen:
-                out(report)
-                seen = report
         if phase == "done":
             code, text = collection(record)
             out(f"{'✅' if code == 0 else '❓' if code == EXIT_UNKNOWN else '⚠️'} {eid} "
                 f"{'done' if code == 0 else 'UNKNOWN' if code == EXIT_UNKNOWN else 'NEEDS ATTENTION'}")
-            out(text[-tail:] if code == 0 else text)
+            out(text[-tail:] if code == 0 else _wait_scalar(text))
+            for line in wait_summary(record, socket_collection=(
+                    "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
+                out(line)
             if result_text is not None and code == 0:
                 result_text.append(text)
             return code
         if phase == "attention":
-            out(f"⚠️ {eid} NEEDS ATTENTION: {'; '.join(turn.reasons)}")
+            out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+            for line in wait_summary(record, socket_collection="not checked; native attention"):
+                out(line)
             if terminal is not None:
                 terminal["reason"] = "; ".join(turn.reasons) or "Native work needs attention."
             return EXIT_ATTENTION
         if clock() - start >= max_s:
             code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
+            if record:
+                for line in wait_summary(record, socket_collection="not checked; native " + phase):
+                    out(line)
             out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
-                f" · {'; '.join(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
+                f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
                 "Native work was not stopped.")
             return code
         sleep(max(0, min(poll, max_s - (clock() - start))))

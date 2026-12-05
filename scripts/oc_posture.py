@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh posture: the allocator's one reading. Measured burn against each subscription's line; read-only.
+"""oc.sh posture: the allocator's one reading. Measured burn and labelled estimates against each pool's line.
 
     oc.sh posture                              # family table, login proposals, per-program spend, drift
     oc.sh posture --json                       # the same, for the allocator agent and the forklift
@@ -11,7 +11,8 @@ Per subscription family (the posture design A4 [ap:XGR7BU] §4): each login's us
 10 points a day), a planned spike's lowered line, the ratio and the band: cold < 0.7 · on line 0.7–1.3
 · hot > 1.3 · wall. Per program: six-hour spend by family and by role group (contract W1), `landed`
 beside a group with no call in 15 minutes. Logins: A4 §5d's sort, as a proposal. Drift between the
-status page [ap:153CP4] and what the machines see. It writes nothing anywhere.
+status page [ap:153CP4] and what the machines see. No account or allocator state is changed;
+the local Neon reader may update its scalar-only file cache.
 
 Points are percent points of one login's meter. A program's points are the meter's measured burn
 shared out by the program's API-dollar share of that family's calls in the same six hours.
@@ -34,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import usage_db_quota as quota  # noqa: E402
+from oc_usage_neon import neon_usage  # noqa: E402
 from oc_backend import native_quick_workers  # noqa: E402
 from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
 from engine.meta import rules as meta_rules  # noqa: E402  (one table for a codebook row's role group, §5 role)
@@ -52,14 +54,15 @@ WALL_MARGIN = 3.0                # every login within 3 points of its switch lin
 REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
 BANDS = ("cold", "on line", "hot", "wall")
 METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm",
-                  "ollama": "ollama", "opencode-go": "go", "commandcode": "cmdcode", "opendesign": "opendesign"}
+                  "ollama": "ollama", "opencode-go": "go", "commandcode": "cmdcode", "opendesign": "opendesign",
+                  "neon": "neon"}
 CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
                  "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
                  "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
 CALL_FAMILIES.update({row["backend"]: row["family"] for row in native_quick_workers().values()
                       if row.get("family")})
 PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
-                    "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "weekly"}
+                    "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "weekly", "neon": "weekly"}
 PEAK_FAMILIES = {"glm", "go"}
 GROUPS = ("conductor", "authors", "auditors", "doing", "other")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
@@ -579,6 +582,37 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 
 
 # @beacon[
+#   id=oc-posture@neon_logins,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Project the labelled local Neon estimate onto existing login_line and family band arithmetic with assumed resets and measured completed-call burn; an unknown read contributes no room line or burn.,
+# ]
+def neon_logins(reading, now, aim):
+    """Project the local estimate onto existing login pacing; unknown data contributes no room."""
+    good = reading.get("ok") is True and not reading.get("stale")
+    windows = reading.get("windows") or [{"id": key} for key in ("5h", "weekly")]
+    rates = (reading.get("provider_data") or {}).get("burn_per_hour") or {}
+    logins = []
+    for window in windows:
+        reset = window.get("resets_at") if good else None
+        left = (reset - now) / 3600 if reset is not None and reset > now else None
+        used = window.get("percent_used") if good else None
+        line, refilled = login_line(used, left, period_hours(window["id"]), aim)
+        burns = rates.get(window["id"]) or {}
+        logins.append({
+            "family": "neon", "provider": "neon", "account": "host (unknown identity)",
+            "window": window["id"], "used": used, "resets_at": reset, "hours_left": left,
+            "line": line, "refilled": refilled, "burn_h1": (burns.get("h1") or {}).get("rate") if good else None,
+            "burn_h6": (burns.get("h6") or {}).get("rate") if good else None,
+            "span_h6": (burns.get("h6") or {}).get("measured_over_hours") if good else None,
+            "state": None, "estimated": True,
+            "age_minutes": reading["age_seconds"] / 60 if reading.get("age_seconds") is not None else None,
+            "stale": not good, "peak_now": False,
+        })
+    return logins
+
+
+# @beacon[
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
@@ -833,14 +867,14 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble measured burn and explicitly unmetered native families; govern programs only with recent calls or live busy-session witnesses. Preserve dormant cards unlined entries dated holds quiet drift and runaway contributors; paused programs are never quiet drift. Historical replay excludes today's cards liveness sign-ins and pauses.,
+#   comment=Assemble measured burn and the explicitly estimated local Neon meter through existing window pacing; failed native reads are unknown and replay never imports live estimates. Govern programs with recent calls or live busy witnesses and preserve cards holds pauses drift and runaway contributors.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
                   db_path: Path | None = None, claude_logins=(), cards=None, pauses=None) -> dict:
-    """Join measured calls with live busy witnesses and name unmetered native families without invented quota.
+    """Join measured calls and the labelled Neon estimate with live busy witnesses, never unknown room.
     Display metadata never proves running. ``pauses`` lists programs Program Core reads paused, never quiet drift."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
     pauses = {} if replay else (pauses or {})
@@ -869,12 +903,22 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         spikes.append(spike)
 
     logins, balances = read_logins(conn, now, until, aim, db_path)
+    native_reading = None if replay else neon_usage(now=now)
+    if native_reading is not None:
+        logins.extend(neon_logins(native_reading, now, aim))
     for login in logins:
         factor = spike_factor(login["family"], login["resets_at"], spikes)
         login["lowered_line"] = None if login["line"] is None else login["line"] * factor
     calls = read_spend(conn, now - SPEND_WINDOW, until)
     spend = aggregate_spend(calls, now=now, family_points=primary_family_points(logins))
     families = family_table(logins, spend, aim=aim, buffer_a_day=buffer_a_day)
+    if native_reading is not None:
+        native_family = next(row for row in families if row["family"] == "neon")
+        native_family.update(meter="estimate", estimated=True, source=native_reading["source"],
+                             note=" ".join(native_reading.get("notes") or []),
+                             error=native_reading.get("error"), evidence=native_reading.get("provider_data") or {})
+        for window in native_family["windows"]:
+            window["estimated"] = True
     # Current launch capability is not a historical meter observation.
     for native in (() if replay else native_quick_workers().values()):
         family = native.get("family")
@@ -1047,7 +1091,7 @@ def _f(value, digits=1) -> str:
 
 
 def render(report: dict) -> str:
-    """Print measured bands, explicitly unmetered native families and evidence-based running state."""
+    """Print measured bands and label every Neon estimate, assumed reset and unknown-source reason."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
@@ -1055,13 +1099,18 @@ def render(report: dict) -> str:
         if family.get("meter") == "unmetered":
             out.append(f"  → {family['family']} unmetered · {family['note']}")
             continue
+        estimated = " (estimated)" if family.get("estimated") else ""
+        if estimated:
+            out.append(f"{family['family']} · estimated · {family['note']}")
+            if family.get("error"):
+                out.append(f"  {family['error']}")
         for kind in family["windows"]:
             claude = " (programs " + _f(kind.get("programs_burn_h6")) + ", line less buffer " + \
                 _f(kind.get("line_after_buffer")) + ")" if "buffer" in kind else ""
             out.append(f"{family['family']:<8} {kind['window']:<11}        {'':<21} {_f(kind['line']):>5}  "
                        f"{_f(kind['lowered_line']):>7}  {_f(kind['burn_h1']):>5} · {_f(kind['burn_h6']):<5}"
                        f"  {_f(kind['ratio']):>5} · {_f(kind['ratio_h1']):<5}  {kind['band'] or 'unknown'}"
-                       f"{' (stale)' if kind['stale'] else ''}{' (peak)' if kind['peak_now'] else ''}{claude}")
+                       f"{estimated}{' (stale)' if kind['stale'] else ''}{' (peak)' if kind['peak_now'] else ''}{claude}")
             for login in kind["logins"]:
                 left = "" if login["hours_left"] is None else f"({login['hours_left']:.1f})"
                 lowered = login["lowered_line"] if login["lowered_line"] != login["line"] else None
@@ -1073,9 +1122,9 @@ def render(report: dict) -> str:
                            f"{'  STALE ' + _f(login['age_minutes']) + ' min' if login['stale'] else ''}"
                            f"{'  estimated' if login['estimated'] else ''}")
         if family["band"]:
-            out.append(f"  → {family['family']} {family['band']} (decided by {family['decided_by']})")
+            out.append(f"  → {family['family']} {family['band']}{estimated} (decided by {family['decided_by']})")
         else:
-            out.append(f"  → {family['family']} unknown")
+            out.append(f"  → {family['family']} unknown{estimated}")
     for balance in report["balances"]:
         out.append(f"{balance['provider']} {balance['account']} {balance['window']}: ${_f(balance['remaining_usd'], 2)}"
                    f" left · ${_f(balance['usd_a_day_1d'], 2)}/day (1 d) · ${_f(balance['usd_a_day_7d'], 2)}/day (7 d)")

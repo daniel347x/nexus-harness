@@ -1146,8 +1146,13 @@ or `seat wait --socket "[ap:JOB]"`. CAST lists the host-only alias, whose machin
 `config/native-quick-workers.json`, not an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
 conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
-Info and wait retain delivery state, source/call identities and proof/residency qualifications; a pointer is not
-delivery. Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
+Ordinary wait prints one final bounded settlement: exact host/native ids, generation, work qualifiers, socket
+collection, delivery counts and at most three result samples (required unresolved results first), with retained run,
+sample artifact/manifest paths and the explicit `seat info agy-UUID` inspection command. Long diagnostic scalars are
+labelled truncated; range/frame arrays and tool/source content are not printed. `--tail` still controls the collected
+Result excerpt. `info` is the detailed inspection route and can be large; redirect it to a file when inspecting a
+long history. Delivery proof/residency qualifications remain visible; a pointer is not delivery.
+Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
 Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
@@ -1337,9 +1342,11 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   wait has a typed identity (a quick program's halt question, or a decision the Docket wrote), a halt rings only when a
   new open wait joins (a removal or a reorder never does): a changed question rings, and on the same open waits a
   net-new Owed row still rings while an Owed only reworded or shrunk does not. Each new wait rings once, its once key
-  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's stop, its
-  once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a Conductor handover
-  or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the watch's to tell. A
+  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's open stop
+  episode, its once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a
+  Conductor handover or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the
+  watch's to tell. A question rewritten only in its spacing is the same wait; the same question asked after its episode
+  ended is a new one ([program cards](program-cards.md)). A
   full program halted on its card and a quick halt naming no question have no typed identity, and a program whose
   waits do not read `ok` cannot show one: their stops are classified exactly as before (a full program's re-stop after
   Dan's or a Manager's word still rings `stalled`; a new matter on its card is never silenced). Then every readable
@@ -1544,7 +1551,9 @@ Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
 a cursor), from three feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the NEXUS write
-journal) into an index in the store that `oc.sh meta rebuild` can drop. A source it cannot read is `UNKNOWN` in the
+journal) into an index in the store that `oc.sh meta rebuild` can drop. Durable record kinds live separately in
+`engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype
+history. A source it cannot read is `UNKNOWN` in the
 answer's coverage, never idle or gone. **The Switchboard** (`scripts/engine/switchboard/`) acts on what Program Core
 records: watches, commitments, the death and hang signals, and the rules in `config/switchboard_rules.toml`.
 
@@ -1554,6 +1563,27 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `backfill [--dry-run]`; `export "[ap:P]"` (rewrites that program's diary and shape); `compare ‹reader› ‹handle›`.
   Every verb takes `--json`. Exit 0 known · 3 a source silent · 4 not found. A count it can read only in part says
   `at least N, unread: ‹backends›`, never 0.
+- **Record kinds** (typed-state contract [ap:K8CN9Y]): `kind "[ap:X]"` reads one stored row; `kinds ["[ap:P]"]
+  [--unknown]` lists stored rows by AP. These are artifact kinds, not the program's `quick|full` mode or its current
+  state. The list is `config/record_kinds.toml`: nineteen program kinds in seven families, `page` and `unknown`, with
+  the Docket's disjoint entry vocabulary alongside. `retype "[ap:X]" KIND --by WHO --why-file F` intentionally changes
+  a kind and appends its actor, old kind, new kind and reason in one transaction; `--by-file` and `--why` are twins,
+  and `-` reads stdin. `backfill-kinds [--snapshot PATH] [--archives DIR] [--dry-run]` judges absent APs once from the
+  daemon's nodes snapshot and the export archives, using tag, exact title, typed note facts, then position; it never
+  re-judges stored rows, including `unknown`. Dry runs open the engine store read-only and create no tables. The
+  Python API is `engine.meta.records.record(store, ap)`, `records(store, program=None, kind=None)`,
+  `unknown(store, program=None)`, `retype(store, ap, kind, by, why)` and
+  `backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False)`. The hourly caller uses
+  `read_snapshot(snapshot=None) -> (path, nodes)` once, then passes that same nodes list as `snapshot` with
+  `archives=False, source="inferred"` over the same live corpus, pages outside programs included. A snapshot path
+  still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
+  children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
+  most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
+  (only one live carrier) and `seen_at`, never its kind. Typing failures are reported without stopping the pass.
+  Reads return no
+  stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
+  writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its
+  0/1/N carrier lookup; copied names never select an arbitrary UUID.
 - **Waits, milestones and stop** (U04, spec [ap:06TT8A]): beside its unchanged `status`, a program's `records` carry
   `waits` and `milestones` (each `{items, coverage, revision, read_at}`, coverage `ok`, `stale`, `unknown` or
   `conflict`) and `stop`, its halt episode from the card record ([program cards](program-cards.md)). `program` prints
@@ -1918,10 +1948,15 @@ Baseline budget: at most 60 seconds wall / 4 GiB peak RSS on real sources. The l
 
 ## Usage database: every model response by program and seat
 
-`bash scripts/oc.sh usage_db build --since 48h` incrementally loads OpenCode and
-native Claude responses into `~/.local/state/opencode-companion/usage.sqlite`
+`bash scripts/oc.sh usage_db build --since 48h` incrementally loads OpenCode,
+native Claude and Neon responses into `~/.local/state/opencode-companion/usage.sqlite`
 and records the subscription meters. Normal success is quiet; `--json` prints
-the build receipt. `usage_db report` gives program × seat type × model × thinking
+the build receipt. Neon uses provider `antigravity`; every build backfills its
+recoverable completed planner calls from host-recorded transcript references,
+with native conversation / step deduplication and partial-source diagnostics.
+`usage_db report --provider antigravity` and the ordinary Tokens pane read those
+rows; no transcript content, message history or memory source is imported.
+`usage_db report` gives program × seat type × model × thinking
 level statistics, a by-phase cut, the refusal events by pool, kind and hour, cache-read
 distributions, drain per seat hour and conditional
 GLM Flash seat budgets. Each build also stamps `phase` and `activity`. `usage_db phases` restamps every loaded call. `--program`, `--role`, `--model`, `--level`, `--provider`
@@ -2101,10 +2136,13 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
   socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
   root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
-  (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
-  `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
-  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
-  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one
+  JSON per program in `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads
+  the program's newest session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by
+  `start` in that file, reads busy or waiting now (a native pass: while its host socket is unreleased), unless it is
+  released: a native pass whose host knows its owner gone and which never reached SessionStart, or one named by
+  `release`, the operator's word (recorded even when the host reads it owned, and said so; `status` names it with its
+  time and reason). A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
@@ -2205,7 +2243,10 @@ closed. One `🎛️` line names the choice and why; unreadable posture starts a
 closures still bind. Only a ladder with no open rung stops it. A worker's start is never retargeted.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
-Posture shows its `neon` family as unmetered: quota is unknown, not cold, free or unlimited, and Dan switches native
+Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional
+Ultra $200 allowances and assumed first-use resets, never a measured Google quota. Unknown or failed reads give
+no room or band. `oc.sh usage_neon [--json]` reads the same meter; `docs/usage-db.md` explains its coverage and
+calibration ([ap:NVRZK6]). Account identity is unknown, and Dan switches native
 accounts by hand. It remains selectable when the measured Claude and GPT families are short, subject to the
 ladder's tier and program closures. No Manager or Conductor seat is enabled by this quick alias.
 Separately, Kimi Code launches and idle-seat resumes refuse at four

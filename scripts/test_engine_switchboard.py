@@ -221,6 +221,51 @@ def test_a_crash_between_intent_and_outcome_settles_a_wake_by_its_message_id():
 
 # ------------------------------------------------------------------ P9: one owner per start
 
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("claude", [False, True])
+def test_an_unreadable_commitments_table_warns_once_and_keeps_checking_the_socket(
+        monkeypatch, capsys, force, claude):
+    import oc_seat
+    checked = []
+
+    def unreadable(socket):
+        raise OSError("The commitments table\ncannot be read.")
+
+    monkeypatch.setattr(oc_seat, "armed_commitment", unreadable)
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket",
+                        lambda socket: checked.append(socket) or (True, []))
+    oc_seat.guard_socket(S, force, claude=claude)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert "Switchboard's commitments table could not be read" in lines[0]
+    assert "The commitments table cannot be read." in lines[0]
+    assert "--force" not in lines[0]
+    assert checked == [S]
+
+
+def test_unreadable_commitments_do_not_bypass_a_busy_socket(monkeypatch):
+    import oc_seat
+
+    def unreadable(socket):
+        raise OSError("The commitments table cannot be read.")
+
+    monkeypatch.setattr(oc_seat, "armed_commitment", unreadable)
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket",
+                        lambda socket: (True, [{"id": "ses_busy", "title": "A busy worker"}]))
+    with pytest.raises(SystemExit, match="still running"):
+        oc_seat.guard_socket(S, False)
+
+
+def test_a_missing_engine_store_still_allows_a_start(monkeypatch, tmp_path, capsys):
+    import oc_seat
+    import engine.store
+    monkeypatch.setattr(engine.store, "default_path", lambda: tmp_path / "absent.sqlite3")
+    monkeypatch.setattr(engine.store.Store, "reader", lambda: pytest.fail("No missing store is opened."))
+    monkeypatch.setattr(oc_seat, "busy_seats_on_socket", lambda socket: (True, []))
+    oc_seat.guard_socket(S, False)
+    assert capsys.readouterr().out == ""
+
+
 def test_p9_refuses_every_other_start_on_an_armed_socket_force_included_and_lets_its_own_through(monkeypatch):
     import oc_seat
     store = Store.open()                                       # conftest's private live store (OC_ENGINE_DIR)

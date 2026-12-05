@@ -1,7 +1,7 @@
 # Where the tokens go
 
 `oc.sh usage_db` keeps a permanent, incremental SQLite ledger of model responses
-from OpenCode and native Claude Code. It does not replace `oc.sh usage`, which
+from OpenCode, native Claude Code and Neon on Antigravity. It does not replace `oc.sh usage`, which
 reads subscription meters. It never changes source databases, transcripts,
 accounts or runtime configuration, and makes no model calls. After a call build,
 its coverage check can send a diagnostic notice to the Manager on duty.
@@ -87,7 +87,7 @@ bash scripts/oc.sh usage_db timers --uninstall   # stop and remove; data and bac
 | Timer | Runs | Does |
 |---|---|---|
 | `usage-db-sample` | every 5 minutes | `usage_db sample`: one reading of every subscription meter into `quota_readings` |
-| `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude and the OpenAI tap |
+| `usage-db-build` | every 15 minutes | `usage_db build --since 2h`: every new call from OpenCode, native Claude, Neon and the OpenAI tap |
 | `usage-db-backup` | daily at 04:30, caught up after a missed day | `usage_db backup` |
 
 Go's real meter is sampled as provider `opencode-go`, account `go`, with `5h`,
@@ -95,6 +95,90 @@ Go's real meter is sampled as provider `opencode-go`, account `go`, with `5h`,
 disabled; its old rows remain history. Configured real Go coverage excludes
 those estimates from the allocator, and the Tokens pane joins the estimate to
 the same subscription rather than drawing a second account.
+
+Neon uses `usage_db_neon.py` in the ordinary build. Each build backfills every
+recoverable completed planner call before its exclusive `until`, including calls
+older than the requested lookback. Stable call IDs are native conversation plus
+step; `session_id` is the separate `agy-` host execution. Completed checkpoint
+token records are retained separately with `finish='checkpoint'`, unknown model
+and effort, and unknown price, never a zero-dollar charge. The build receipt
+separates planner calls from checkpoint records. Checkpoints never enter the
+posture meter's API value or its calibration ([ap:4WA4LT]).
+Program, parent, socket,
+agent and launch stamps join the existing shared session classifier, not a second
+ownership rule. The route is `antigravity`, model `gemini-4-neon`, with effort
+separate. Fresh input, cache read and output are native counts; output includes
+thinking, so reasoning remains unknown and is never added again. Request and
+stream clocks, tools and message history are not supplied by this token-only path.
+
+The ingester and basic allocator meter share `oc_usage_neon.py`: exact transcript
+paths recorded by our host's hooks, corroborated by retained invocation rows.
+Only token scalars are cached by path, size and modification time. Missing files
+can still yield recoverable host rows in the ledger, with explicit partial-coverage
+diagnostics; conflicting calls are skipped, never silently chosen. No native
+directory search, credential read, quota command, backend request, polling loop,
+host change or transcript-content import is involved. Unrecorded conversations
+and removed source history cannot be recovered by this path. The existing views,
+reports and Tokens pane read these ordinary ledger rows on their next refresh.
+`oc.sh usage_neon [--json]` remains the basic quota estimate; ordinary
+`oc.sh usage` is not enrolled.
+
+Every current Neon band and reading is labelled **estimated**. Without a manual
+calibration, the provisional Ultra $200 allowances are $330 API value per five hours
+and $1,139 weekly, with $3 fresh input,
+$0.15 cache read and $15 output per million tokens ([ap:XFNFQR]). First-use anchors
+are reconstructed from retained completed calls and reset times are assumed, not
+reported by Google. Existing posture pacing and worst-window weighting are unchanged.
+Account identity is unknown: outside-host use can make the estimate read low;
+manual switches pool both accounts and can make it read high. Native compaction
+records are not counted as planner calls; their debit is not calibrated. Missing
+history, unreadable files, malformed complete records or conflicting counts yield
+unknown, never cold or an old number relabelled fresh. An unfinished trailing line
+is still pending. The native transcript format is undocumented, so format changes
+must fail visibly. A sanctioned account quota fraction, reset and matching token
+interval would replace these provisional allowances and anchors. Details and the
+later audit handoff: [ap:NVRZK6].
+
+Import a reading taken **by hand** with
+`oc.sh usage_neon --import-reading /absolute/reading.json [--json]`. This command
+only reads the supplied local file and known token history; it never runs
+`agy usage`, and no schedule or poller is enrolled. The input names the Gemini
+Models bucket, remaining fractions, exact resets, time taken and taker:
+
+```json
+{
+  "bucket": "Gemini Models",
+  "taken_at": "2026-12-05T13:50:23Z",
+  "taken_by": "Manager-Session-362, by hand for Dan",
+  "source_record": "[ap:VTIDRM]",
+  "windows": {
+    "weekly": {"remaining_fraction": 0.97424, "resets_at": "2026-12-11T15:53:06Z"},
+    "5h": {"remaining_fraction": 0.93150, "resets_at": "2026-12-05T14:44:07Z"}
+  }
+}
+```
+
+The saved private `api-key-usage/neon-manual-calibration.json` records a one-point
+fit: known API value in each reported window divided by that window's used
+fraction. It replaces the provisional allowances and uses the reported resets.
+Weekly cadence or first observed use after those resets is labelled inferred,
+not another exact reading. The manual fraction keeps its original clock and is
+marked stale after 15 minutes; the current local estimate is never represented
+as a freshly read Google fraction. Outside-host traffic makes the fitted
+allowance read low, manual switches can mix accounts, and missing call-completion
+clocks limit membership at the observation boundary. The separate unused Claude
+and GPT bucket is not imported. The first anchor and its limits: [ap:VTIDRM].
+
+`oc.sh neon_statusline` is a passive recorder for the documented native
+`statusLine` stdin payload. It atomically writes only quota bucket fields,
+email, plan tier and callback receipt metadata to
+`~/.local/state/opencode-companion/neon-statusline.json` (private permissions);
+malformed callbacks write an explicit unknown snapshot. It emits no display text
+and performs no native command, provider request or credential read. The receipt
+clock is separate from `provider_observed_at`, which remains unknown because the
+documented payload supplies no provider observation timestamp. This command does
+not install itself. Native-owner agreement and a gated headless firing proof are
+required before treating it as a working quota source; see [ap:T17ILD].
 
 All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
 shows their runs. The meter readings exist only here, and old calls cannot be

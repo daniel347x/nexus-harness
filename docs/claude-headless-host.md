@@ -1694,8 +1694,46 @@ provenance and the alias's 498,303-token planning reference (separate from the r
 The CLI records its first message and UUID before launch, reconciles that exact receipt after a lost reply and
 never repeats a possible Send. `ready` means setup and applied choices verified, not work done. The host's `phase`
 owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
-delivery. Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
+delivery. Ordinary wait emits one bounded final summary, not per-lap delivery inventories: host/native identities,
+generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
+run/artifact paths. Full proof arrays stay in the existing host records and explicit `seat info agy-UUID`
+inspection (potentially large; redirect to a file). Result tails and numeric wait outcomes are unchanged.
+Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
+
+Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
+**same live ACP process**, native conversation, generation, private context binding and applied choices;
+it does not call native resume/load/fork, set choices again or send another prompt. The inherited owner
+lock and exact PID/start/boot plus recorded channel identities must agree. At spawn, `channel_identity`
+records each actual channel's device, inode, file mode and open status flags. Real agy duplicates ACP
+outputs before redirecting fd 1 and fd 2 to its frontend log. Attachment therefore requires exactly one
+current descriptor per recorded channel, not fixed alias numbers or matching stored ids alone.
+Missing, ambiguous, replaced or differently opened channels install no writer. Descriptor-local
+close-on-exec is not an open status flag and can differ after duplication. Older records without this
+additive field keep the strict fd 0/1/2 rule; their redirected outputs cannot be retroactively certified.
+Claude's protocol 1 rule is unchanged. Complete ACP frames and their
+projected state commit with `acp_offsets`; a partial UTF-8/frame suffix remains unread until complete.
+The successor restores hook transcript references, Workflowy invocation associations and the existing
+per-call delivery records. Accepted ranges and historical consuming invocations remain evidence, not
+new input or permission to inject again. A late response reconciles its original input receipt.
+
+Hooks and bound context calls wait before connecting across the host gap; a possibly written request
+is never retried. Missing replies, unwritten input and partial or uncertain insertion retain their actual
+qualification without replay. `health.antigravity_warm` reports this start's adopted, ended, legacy pipe
+and uncertain identities; `health.warm` also includes them for the existing restart outcome. Unknown
+channel protocols or witness/file disagreement leave the owner
+untouched and unknown. Existing pipe generations cannot be converted in place: they retain their pipe
+qualification, and a host departure can interrupt them. Source installation alone is not live survival
+proof; the bounded warm extension's record is [ap:RFGYOT], with its identity repair at [ap:T6QI4W].
+
+Native transcript continuity belongs to `claude_headless.agy_context.Transcript`. Ordinary `RUNNING`
+rows and partial tails stay outside its pinned prefix. A background command can leave a permanent
+`GENERIC / RUNNING` async start. Its exact native background-task marker must name the same
+conversation and start step. The owner admits those original bytes once later contiguous complete
+progress can join the pinned prefix, or a complete native `SYSTEM_MESSAGE` matches that task as
+finished or canceled. Later steps without the marker, or the start alone, are not that evidence.
+Every admitted byte still participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
+turns, input receipts, tasks or wakes; the existing phase and required-delivery checks still do that.
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
