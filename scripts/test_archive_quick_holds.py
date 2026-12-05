@@ -35,7 +35,7 @@ def test_notice_splits_faults_keep_and_paused_programs_without_repair_orders(tmp
                                  "issues": schedule.report_issues(report), "groups": groups}, tmp_path / "notice.json")
     assert all(label + ":" in text for _, label in schedule.NOTICE_SECTIONS)
     assert "Fix only the Needs a fix section" in text
-    assert "YOUNG1" not in text and "no release or seal is inferred" in text
+    assert "YOUNG1" not in text and "no pause, release or seal is inferred" in text   # U03 A4's words
     assert "[ap:KEPT01]" not in text.split("Held on purpose:")[0]
 
 

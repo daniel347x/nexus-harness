@@ -830,15 +830,17 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Assemble measured burn and govern programs with a recent call or a named live busy-session witness, never a boom group or aggregate count. Preserve dormant done cards unlined entries dated hold releases quiet drift and measured runaway contributors. Historical replay excludes today's cards liveness and sign-ins.,
+#   comment=Assemble measured burn and govern programs with a recent call or a named live busy-session witness, never a boom group or aggregate count. Preserve dormant done cards unlined entries dated hold releases quiet drift and measured runaway contributors; a program Dan has paused (Program Core's pauses, or its NOW group paused) is never named as quiet drift (U03: paused means no nag), and nothing else changes for it. Historical replay excludes today's cards liveness sign-ins and pauses.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
-                  db_path: Path | None = None, claude_logins=(), cards=None) -> dict:
-    """Join measured calls with live busy witnesses; display metadata never proves running."""
+                  db_path: Path | None = None, claude_logins=(), cards=None, pauses=None) -> dict:
+    """Join measured calls with live busy witnesses; display metadata never proves running. ``pauses``: the listed
+    programs Program Core reads paused ({"[ap:CORE]": its pause}, program_cards.pauses), never named as quiet drift."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
+    pauses = {} if replay else (pauses or {})
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
     entries = queue["entries"]
     by_words = {e["words"].lower(): e["program"] for e in entries}
@@ -936,7 +938,9 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
                 drift.append(f"{words} is held but running")
             elif not program["held"] and (last is None or last < now - QUIET_DRIFT) and not (
                     program.get("unlined") or waiting_dan or (live or {}).get("group") == "needs_you" or
-                    (live or {}).get("group") == "needs-you" or resumed > now - 3 * 3600):
+                    (live or {}).get("group") == "needs-you" or resumed > now - 3 * 3600 or
+                    # Dan's ⏸ (U03): set aside on purpose, so never "finished?" (Program Core's answer, or NOW's group)
+                    handle in pauses or (live or {}).get("group") == "paused"):
                 drift.append(f"{words}: no calls for 24 h and no hold: finished? hold it or remove it")
             if program["held"] and not program["hold"]:
                 drift.append(f"{words}: a hold with no reason")
@@ -1175,14 +1179,18 @@ def main(argv=None) -> int:
                 login = {**login, "credential_binding": binding, "provider_rejected": snap["exhausted"] or
                          (snap["using_overage"] and snap["native_overage"]["state"] == "rejected")}
             claude_logins.append(login)
-    from program_cards import ProgramCards
+    from program_cards import ProgramCards, pauses as pauses_now
     cards = {} if replay else {card["root"]: card for card in ProgramCards().all().values()}
+    # Program Core's pauses for the listed programs (one read of its index; unreadable → none, as before U03)
+    listed = [entry["program"] for entry in (queue or {}).get("entries") or ()]
+    pauses = {} if replay else {f"[ap:{core}]": pause for core, pause in pauses_now(listed).items()}
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
         conn.execute("BEGIN")  # one read snapshot while the ledger keeps filling
         report = build_posture(conn, now=now, replay=replay, queue=queue, queue_source=source,
                                queue_error=error, view=view, view_error=view_error, aim=args.aim,
                                buffer_a_day=args.buffer, next_wake_minutes=args.next_wake,
-                               seals=read_seals(now), db_path=path, claude_logins=claude_logins, cards=cards)
+                               seals=read_seals(now), db_path=path, claude_logins=claude_logins, cards=cards,
+                               pauses=pauses)
     if args.json:
         print(json.dumps(_clean(report), ensure_ascii=False, separators=(",", ":"), default=str))
     else:

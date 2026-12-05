@@ -97,6 +97,38 @@ def index_entries(**changes):
     return find.program_index(history, cards, live, roots, seals=seals, **changes)
 
 
+def test_u03_a_paused_program_is_paused_in_the_index_and_a_halt_still_needs_you(monkeypatch):
+    """U03 §5.5 through the find index and the real Meta: a program Program Core's index reads paused is in the paused
+    group, its line carrying ⏸ and its state '⏸ paused since ‹day›' (a live NOW row's paused group is kept as given);
+    Needs you stays ✋ for a halted program nobody paused; every other program reads exactly as before."""
+    import oc_meta
+    import program_cards
+    from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as meta_card, meta_indexed, pause_block
+    core, P = "PAUS01", "[ap:PAUS01]"
+    meta = meta_indexed(roots={P: {"name": f"{P} Demo #prog", "note": QUICK_NOTE + pause_block()}},
+                        claude=[meta_card(C1, program=P, title=f"{P}-001 · Demo", created=PAUSED - 3600)])
+    assert [(c.handle, c.status) for c in meta.overview().programs] == [(P, "paused")]
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    cards = {core: card(core, "Paused one", purpose="Hold the trial", at=NOW_MS - 4 * DAY),
+             "HALT02": card("HALT02", "Halted one", purpose="Another", state="halted", at=NOW_MS - 4 * DAY),
+             "DONE03": card("DONE03", "Done one", purpose="Ordinary", result="Shipped.", state="done",
+                            at=NOW_MS - 4 * DAY)}
+    live = {"LIVE04": {"group": "paused", "reason": "paused since Dec 5 · halted · May I?", "updated": NOW_MS - 60_000,
+                       "first": NOW_MS - 3600_000, "busy": 0, "title": "From NOW"}}
+    entries = {e["core"]: e for e in find.program_index({}, cards, live, {}, roots_known=False)}
+    assert entries[core]["group"] == "paused" and entries["HALT02"]["group"] == "needs_you"
+    assert entries["DONE03"]["group"] == "finished"                      # no pause: exactly as before
+    assert entries["LIVE04"]["group"] == "paused"                        # NOW's own row is kept, not re-decided
+    assert entries[core]["state"].endswith("⏸ paused since " + program_cards.since_day(PAUSED))
+    assert find.index_line(entries[core]).startswith(f"[ap:{core}] · quick · ")
+    assert "⏸ paused since " in find.index_line(entries[core])
+    first = find.match_lines(1, {"core": core, "reason": "r", "entry": entries[core]}, now=NOW)[0]
+    assert first.startswith(f"1. ⏸ [ap:{core}] Paused one · ")
+    assert find.match_lines(2, {"core": "HALT02", "reason": "r", "entry": entries["HALT02"]}, now=NOW)[0].startswith(
+        "2. ✋ [ap:HALT02] Halted one · ")
+    assert "⏸ paused since Dec 5 · halted" in entries["LIVE04"]["state"]
+
+
 def test_program_index_merges_sources_newest_first_undated_last():
     entries = index_entries()
     assert [e["core"] for e in entries] == ["NEWNEW", "LIVEXX", "OLDOLD", "ROOTXX"]

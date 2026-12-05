@@ -537,3 +537,119 @@ def test_a_daemon_refusing_verified_export_deletes_nothing_and_keeps_the_verifie
     assert [p.get("verified_export") is not None for _, v, p in wf.calls if v == "delete"] == [True]  # never retried
     assert row["outcome"] == "exported_not_deleted" and "verified_export" in row["why"]
     assert "root" in wf.nodes and len(list(wf.folder.glob("program-*.json"))) == 1
+
+
+# ------------------------------------------------ U03: Dan's pause in the quick-seal evidence (§6.5, §5.4)
+
+
+def pause_note(**kw):
+    from test_engine_meta import pause_block
+    return root_note() + pause_block(**kw)
+
+
+def core_over(wf, monkeypatch, claude=()):
+    """The real Program Core (Meta) whose records read this fake daemon's root as it is NOW, handed to the daily path
+    through oc_meta.open_meta (the conftest fence refuses the live one)."""
+    import oc_meta
+    from test_engine_meta import meta_indexed
+    meta = meta_indexed(roots={ROOT: {'name': 'Test program', 'note': wf.nodes['root']['note'], 'registry': []}},
+                        claude=list(claude))
+
+    def root(handle):
+        node = wf.nodes.get('root')
+        return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
+    meta.feeds['records'].root = root
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    return meta
+
+
+def evidence(wf):
+    return asyncio.run(archive.quick_evidence(wf, CORE, 'root', DOCK, time.time(), {}))
+
+
+def test_u03_quick_evidence_holds_a_paused_done_quick_program_as_a_pause_hold(wf, monkeypatch):
+    """§6.5: on an otherwise sealable done quick program (three quiet days, nothing owed), Dan's pause in force raises
+    PauseHold — an ordinary quiet Hold, never an AgeHold — whose words say 'paused since', carrying since."""
+    from test_engine_meta import C1, PAUSED, card
+    wf.nodes['root']['note'] = pause_note()
+    core_over(wf, monkeypatch, claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
+    with pytest.raises(archive.PauseHold) as held:
+        evidence(wf)
+    assert isinstance(held.value, archive.Hold) and not isinstance(held.value, archive.AgeHold)
+    assert held.value.since == PAUSED
+    assert str(held.value).startswith('paused since ') and 'not sealed by age' in str(held.value)
+    assert "point.capture" not in ops(wf)
+
+
+@pytest.mark.parametrize('ended', ['unpause', 'resume'])
+def test_u03_a_pause_that_ended_leaves_the_program_a_candidate_again(wf, monkeypatch, ended):
+    """§6.5: a pause ended by the unpause its record holds, or by a resume in a later whole second, no longer holds it —
+    while the same block in force raises the hold — and quick_evidence returns the live root and its records as for an
+    unpaused program."""
+    from test_engine_meta import C1, PAUSED, card
+    wf.nodes['root']['note'] = pause_note()
+    meta = core_over(wf, monkeypatch,
+                     claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
+    with pytest.raises(archive.PauseHold):
+        evidence(wf)                                                  # in force: held
+    wf.nodes['root']['note'] = pause_note(lifted=PAUSED + 60) if ended == 'unpause' else pause_note()
+    if ended == 'resume':
+        meta.feeds['records'].cards[ROOT] = {'owed': {'items': []}, 'resumed_at': PAUSED + 30}
+    live, records = evidence(wf)
+    assert live['id'] == 'root' and records['root']['id'] == 'root'
+
+
+def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(wf, monkeypatch):
+    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (the
+    conftest fence: the live Meta is never opened) raises PauseHold 'paused as far as can be told', since None."""
+    wf.nodes['root']['note'] = pause_note()
+    with pytest.raises(archive.PauseHold) as held:
+        evidence(wf)
+    assert held.value.since is None
+    assert str(held.value).startswith('paused as far as can be told: Program Core could not answer')
+    assert 'not sealed by age' in str(held.value)
+
+
+def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(wf, monkeypatch):
+    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and the opener is never reached —
+    while the same root holding the block is held instead (the ask that is not reached here)."""
+    import oc_meta
+    wf.nodes['root']['note'] = pause_note()
+    with pytest.raises(archive.PauseHold):
+        evidence(wf)
+    wf.nodes['root']['note'] = root_note()
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    live, records = evidence(wf)
+    assert live['id'] == 'root' and records['root']['id'] == 'root'
+
+
+@pytest.mark.parametrize('apply', [False, True])
+def test_u03_archive_batch_reports_a_paused_program_as_held_on_dans_pause(wf, monkeypatch, apply):
+    """§6.5, A4: the batch's row for a paused done quick program is held with hold_kind 'paused', paused {since} and the
+    summary counts it — on a dry run, and on an apply whose seal route rechecks the pause under its lock (nothing
+    sealed, no seal note, no export)."""
+    from test_engine_meta import C1, PAUSED, card
+    wf.nodes['root']['note'] = pause_note()
+    core_over(wf, monkeypatch, claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
+    report = run(wf, apply=apply)
+    row, = report['quick_seals']
+    assert row['outcome'] == 'held' and row['hold_kind'] == 'paused' and row['paused'] == {'since': PAUSED}
+    assert str(row['why']).startswith('paused since ') and 'not sealed by age' in row['why']
+    assert '1 paused by Dan, not sealed by age · ' in report['sealed_summary']
+    assert 'point.capture' not in ops(wf) and list(wf.folder.glob('program-*.json')) == []
+    assert not [c for c in wf.calls if c[1] == 'delete']
+
+
+def test_u03_self_seal_maps_the_seal_owners_pause_refusal_to_a_pause_hold(wf, monkeypatch):
+    """§6.5: self_seal's own lock recheck route (seal.run_seal raising seal.Paused) becomes PauseHold with the same
+    since, its exact refusal kept on the row's seal_reply and the row held as Dan's pause (never seal_failed)."""
+    from test_engine_meta import PAUSED
+
+    async def refuse(args, reply, **kwargs):
+        raise archive.seal.Paused(f'{ROOT}: paused since then: not sealed by age; Dan\'s own seal still works. Nothing '
+                                  'written.', {'since': PAUSED, 'why': 'paused since then'})
+    monkeypatch.setattr(archive.seal, 'run_seal', refuse)
+    row, = run(wf)['quick_seals']
+    assert row['outcome'] == 'held' and row['hold_kind'] == 'paused' and row['paused'] == {'since': PAUSED}
+    assert row['seal_reply']['refusal']['class'] == 'conflict'
+    assert "Dan's own seal still works" in row['why'] and row['why'] == row['seal_reply']['message']

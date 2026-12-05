@@ -12,7 +12,7 @@ The authority table (§4), and the function that decides each row:
 | its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
 | its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
-| its status and activity | sealed from the lifecycle; running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
+| its status and activity | sealed from the lifecycle; paused from the root's ``program_pause`` record while no unpause, later seal, resume or real work has ended it (U03, [ap:2UPBBM] §5.2; a record that cannot be read: UNKNOWN); running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``pause_record``, ``pause_now``, ``worked_at``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``, its stamped Conductor's tenure, a Conductor title | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link, title (flagged) | ``RunningOwners`` |
@@ -35,12 +35,14 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 
 Imports: the standard library and ``oc_binding`` (stdlib only, import-free) at the top; ``oc_common`` and
 ``oc_running`` only inside the two functions that read through them, so the old modules can re-export from here
-without an import cycle. Nothing here writes, sends, starts or stops anything (spec §9).
+without an import cycle; PyYAML only inside ``pause_record``. Nothing here writes, sends, starts or stops anything
+(spec §9).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import html
+import math
 import re
 
 from oc_binding import row_binding, row_session_id
@@ -1112,18 +1114,254 @@ def auto_outcome(card: dict | None) -> str:
     return "completed" if card_verdict(card) == "done" and not (card or {}).get("owed") else "stopped"
 
 
+# ------------------------------------------------------------------------------ a program's pause (U03, [ap:2UPBBM] §5)
+
+# The program_pause block (§5.1): Dan's acts only (when he paused the program, by whom, through which door, why; when he
+# unpaused it), written only by oc.sh pause (scripts/oc_pause.py) into the root note. It never asserts a state: whether
+# a pause is in force is pause_now's answer. This file is the only reader Program Core has (§2.1, guard: the block's
+# words appear nowhere else but the writer and oc_records_check).
+PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
+PAUSE_ENDS = ("unpause", "seal", "resume", "work")      # what ends a pause; the earliest wins, a tie in this order
+_PAUSE_LINE = re.compile(r"^program_pause[ \t]*:", re.M)
+_FENCE = re.compile(r"^[ \t]*```(.*)$")
+# A program's own work (§5.2 (b)): sessions its Conductor or oc.sh launch starts with the program's own launch stamp
+# (vocab.Start's kinds; a warm base is parked, never work), and never a session that only reads the program: a boom, a
+# Manager's fork or forklift, the Desk, the inbox, the allocator (their places and their codebook rows' families).
+WORK_KINDS = ("conductor", "seat", "helper", "fork")
+READING_PLACES = ("MANAGER", "INBOX", "ALLOCATOR", "BOOM", "WARM", "FORK", "FORKLIFT", "QUICK_JOB", "SUB_SESSION")
+READING_ROWS = ("MANAGER", "MGR_TOOL", "FORKLIFT")
+
+
+def _yaml_fences(text: str) -> list[tuple[str, str]]:
+    """(info string, body) of each fenced block, read line by line (an unclosed fence runs to the end)."""
+    out, info, body = [], None, []
+    for line in text.splitlines():
+        mark = _FENCE.match(line)
+        if info is None:
+            if mark:
+                info, body = mark.group(1).strip().lower(), []
+        elif mark and not mark.group(1).strip():
+            out.append((info, "\n".join(body)))
+            info = None
+        else:
+            body.append(line)
+    if info is not None:
+        out.append((info, "\n".join(body)))
+    return out
+
+
+def _utc_seconds(value) -> float | None:
+    """An ISO 8601 UTC instant (``…Z`` or an explicit offset; a YAML timestamp, read as UTC) in epoch seconds; None
+    when it is not one (a time with no zone is not UTC)."""
+    from datetime import datetime, timezone
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1] in "Zz" else text)
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            return None
+    else:
+        return None
+    return moment.timestamp()
+
+
+def _utc_text(seconds) -> str:
+    """Epoch seconds as the record writes them (``2026-12-05T14:02:11Z``); ``?`` for none."""
+    from datetime import datetime, timezone
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        return "?"
+    return datetime.fromtimestamp(float(seconds), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pause_value(key: str, value):
+    """One field of the record as JSON keeps it (the index holds the record as JSON, so a re-read compares equal):
+    a time as its UTC text, a handle as ``[ap:…]`` (YAML reads an unquoted one as a list), any other scalar as text."""
+    from datetime import datetime
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _utc_text(_utc_seconds(value))
+    if key == "ref" and isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"has a {key} that is not one value")
+    text = " ".join(str(value).split()) if key == "why" else str(value).strip()
+    return (_ap_in(text) or text) if key == "ref" else text
+
+
+# @beacon[
+#   id=engine-meta@pause_record,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U03 (2UPBBM §5.1, §5.2): the root note's program_pause block as written, the only reader Program Core has: None with no block; the record (paused_at, by, via, why, ref, unpaused_at, unpaused_by, unpaused_via) normalized to JSON text, so the index's copy compares equal on a re-read; {problem: why} for a block that cannot be read (doubled, not fenced YAML, unparseable, not a mapping, an unknown key, no readable UTC paused_at, by other than Dan, half an unpause, an unpause before the pause). It decides nothing: whether a pause is in force is pause_now's.,
+# ]
+def pause_record(root_note: str | None) -> dict | None:
+    """The root's ``program_pause`` block as written (§5.1), its eight fields normalized to JSON text (a missing field
+    reads null); None with no block; ``{"problem": why}`` for a malformed or doubled block, ``why`` worded to follow
+    "its program_pause block" (``pause_problems``). A script holding a root note may look whether a block exists
+    (``pause_record(note) is not None``) before it asks Program Core; it never decides from it (§5.4)."""
+    text = html.unescape(root_note or "")
+    found = len(_PAUSE_LINE.findall(text))
+    if not found:
+        return None
+    if found > 1:
+        return {"problem": f"is doubled ({found} blocks): a root holds one (oc.sh records_check names the fix)"}
+    bodies = [body for info, body in _yaml_fences(text) if info in ("", "yaml", "yml") and _PAUSE_LINE.search(body)]
+    if not bodies:
+        return {"problem": "is not in a fenced yaml block"}
+    import yaml
+    try:
+        parsed = yaml.safe_load(bodies[0])
+    except yaml.YAMLError as error:
+        return {"problem": f"does not parse as YAML ({' '.join(str(error).split())[:120]})"}
+    block = parsed.get("program_pause") if isinstance(parsed, dict) else None
+    if not isinstance(block, dict):
+        return {"problem": "is not a mapping of its fields"}
+    extra = sorted(str(k) for k in block if k not in PAUSE_KEYS)
+    if extra:
+        return {"problem": f"has a key the record does not hold: {', '.join(extra)}"}
+    try:
+        record = {key: _pause_value(key, block.get(key)) for key in PAUSE_KEYS}
+    except ValueError as error:
+        return {"problem": str(error)}
+    if _utc_seconds(record["paused_at"]) is None:
+        return {"problem": "has no paused_at as a UTC time (ISO 8601, …Z)"}
+    if record["by"] != "Dan":
+        return {"problem": f"says by: {record['by'] or 'nobody'}: a pause is Dan's word only"}
+    lifted = [record[k] for k in ("unpaused_at", "unpaused_by", "unpaused_via")]
+    if any(v is not None for v in lifted) and not all(v is not None for v in lifted):
+        return {"problem": "holds half an unpause: unpaused_at, unpaused_by and unpaused_via are set together"}
+    if record["unpaused_at"] is not None:
+        at = _utc_seconds(record["unpaused_at"])
+        if at is None:
+            return {"problem": "has no unpaused_at as a UTC time (ISO 8601, …Z)"}
+        if at < _utc_seconds(record["paused_at"]):
+            return {"problem": "has its unpaused_at before its paused_at"}
+        if record["unpaused_by"] != "Dan":
+            return {"problem": f"says unpaused_by: {record['unpaused_by']}: an unpause is Dan's word only"}
+    return record
+
+
+# @beacon[
+#   id=engine-meta@pause_now,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U03 (2UPBBM §5.2, §6.4): THE one rule for whether a program is paused, pure over Dan's record (pause_record's) and three record times Program Core read; it reads no present moment, so no age, idle span or silence ends or starts a pause. None: never paused; {unknown: why}: the record cannot be read; else {in_force, since, by, via, why, ref, ended}: ended by an unpause written in the record, or by a seal (the latest seal index line's sealed_at, a reopen line's included), a resume (the 📇 card's resumed_at) or real work (worked_at) recorded in a later whole second than since; several: the earliest. Program Core's _program_view is its one caller.,
+# ]
+def pause_now(record: dict | None, *, sealed_at: float | None = None, resumed_at: float | None = None,
+              worked_at: float | None = None) -> dict | None:
+    """Whether a pause is in force (§5.2): None when the program was never paused (no record); ``{"unknown": why}``
+    when its record cannot be read; else ``{in_force, since, by, via, why, ref, ended}``: ``since`` the pause's start
+    and ``ended`` None or ``{"by": unpause | seal | resume | work, "at"}``, both in epoch seconds. Ended by the unpause
+    the record holds, or by a seal (``sealed_at``: the latest seal index line's, a reopen line's included), a resume
+    (``resumed_at``: the 📇 card's stamp) or real work (``worked_at``: its newest record of work) that falls in a later
+    whole second than ``since``; more than one: the earliest. Pure over what it is handed, so nothing in it depends on
+    the present moment."""
+    if record is None:
+        return None
+    if not isinstance(record, dict) or record.get("problem"):
+        return {"unknown": record.get("problem") if isinstance(record, dict) else "is not a record"}
+    since = _utc_seconds(record.get("paused_at"))
+    if since is None:
+        return {"unknown": "has no paused_at as a UTC time (ISO 8601, …Z)"}
+    ends = []
+    if record.get("unpaused_at") is not None:
+        lifted = _utc_seconds(record["unpaused_at"])
+        if lifted is None:
+            return {"unknown": "has no unpaused_at as a UTC time (ISO 8601, …Z)"}
+        ends.append(("unpause", lifted))
+    for by, at in (("seal", sealed_at), ("resume", resumed_at), ("work", worked_at)):
+        if isinstance(at, (int, float)) and not isinstance(at, bool) and math.floor(at) > math.floor(since):
+            ends.append((by, float(at)))
+    ended = min(ends, key=lambda end: (end[1], PAUSE_ENDS.index(end[0]))) if ends else None
+    return {"in_force": ended is None, "since": since, "by": record.get("by"), "via": record.get("via"),
+            "why": record.get("why"), "ref": record.get("ref"),
+            "ended": {"by": ended[0], "at": ended[1]} if ended else None}
+
+
+def program_work(session: dict, program: str) -> bool:
+    """Whether a session's start is its program's own work (§5.2 (b)): launched with this program's own launch stamp
+    (its ``program``), as a Conductor, a seat (a worker), a helper or a Conductor's fork (``WORK_KINDS``), never a
+    session that only reads the program (a Manager's fork or forklift, a boom, the Desk, the inbox, the allocator: their
+    fork source, codebook row or place). ``session``: an index row (or a cold read's), its ``facts`` the backend's."""
+    md = metadata(session.get("facts") or {})
+    if not program or program_handle(md.get("program")) != program_handle(program):
+        return False
+    if (md.get("kind") or session.get("kind")) not in WORK_KINDS:
+        return False
+    if md.get("fork_source") == "manager" or md.get("forklift"):
+        return False
+    family = str(session.get("role") or "").split(".", 1)[0].strip().upper()
+    return family not in READING_ROWS and session.get("place") not in READING_PLACES
+
+
+# @beacon[
+#   id=engine-meta@worked_at,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=U03 (2UPBBM §5.2, A1 of INI0Z6): Program Core's reading of a program's real work, the work end of a pause: the newest of a leg's dispatched_at (its socket node's created time as the record gives it) and the start of a program session (program_work: the program's own launch stamp, as Conductor, seat, helper or Conductor's fork; never a boom, a Manager's fork or forklift, the Desk or the inbox). started_at and landed_at never enter it (the keeper pass's own clock); a time Program Core did not read from the record never ends a pause. None with none.,
+# ]
+def worked_at(legs, members, program: str) -> float | None:
+    """The newest record time of this program's real work (§5.2): its legs' ``dispatched_at`` (each socket node's
+    created time) and the ``created`` time of each member ``program_work`` counts; never a leg's ``started_at`` or
+    ``landed_at``, which the keeper's pass stamps when it first reads a marker. None when there is none."""
+    times = [leg.get("dispatched_at") for leg in legs or ()]
+    times += [m.get("created") for m in members or () if program_work(m, program)]
+    found = [float(t) for t in times if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0]
+    return max(found) if found else None
+
+
+def pause_dropped(before: dict | None, now: dict | None, held: dict | None = None) -> dict | None:
+    """The pause record a root re-read lost without an unpause (§7: a hand edit or a rewritten note dropped the block),
+    kept in Program Core's index row so its answer can keep naming it while it would still be in force: ``before`` the
+    record the index held, ``now`` the root's (``pause_record``'s), ``held`` what the row kept so far. A block that
+    reappears clears it; one that was unpaused, or unreadable, leaves nothing to name."""
+    if now is not None:
+        return None
+    if isinstance(before, dict) and not before.get("problem") and before.get("paused_at") \
+            and before.get("unpaused_at") is None:
+        return before
+    return held
+
+
+def pause_problems(pause: dict | None, *, busy=(), lost: dict | None = None) -> list[str]:
+    """The problem lines a pause gives a program's answer (§5.2): its record unreadable (``pause_now``'s unknown); in
+    force while ``busy`` members work (shown until a leg moves or Dan unpauses, never treated either way); a record
+    dropped without an unpause (``lost``: ``pause_now`` over ``pause_dropped``'s record) while it would still be in
+    force."""
+    out = []
+    if isinstance(pause, dict) and "unknown" in pause:
+        out.append(f"its program_pause block {pause['unknown']}")
+    elif isinstance(pause, dict) and pause.get("in_force") and busy:
+        out.append(f"paused since {_utc_text(pause.get('since'))}, yet working: {', '.join(busy)}"[:300])
+    if isinstance(lost, dict) and lost.get("in_force"):
+        out.append(f"its program_pause block disappeared without an unpause (paused since "
+                   f"{_utc_text(lost.get('since'))}): the program reads unpaused")
+    return out
+
+
 # @beacon[
 #   id=engine-meta@program_status,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M), the one status reading oc_seal_status's words (status_word, record_finished) and the seal's outcome decide through: sealed from its lifecycle (liveness after a seal is moot); running while a leg is open or a member is busy; halted or done from the 📇 card's verdict (card_verdict: its current Result), else the root's quick_state (seeded reads running); UNKNOWN otherwise.,
+#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M, as U03 2UPBBM §5.2 amends it), the one status reading oc_seal_status's words (status_word, record_finished) and the seal's outcome decide through: sealed from its lifecycle (liveness after a seal is moot); UNKNOWN when its pause record cannot be read (pause_now's unknown); paused while a pause is in force (pause_now); running while a leg is open or a member is busy; halted or done from the 📇 card's verdict (card_verdict: its current Result), else the root's quick_state (seeded reads running); UNKNOWN otherwise. Without pause, exactly the answer before U03.,
 # ]
 def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | None = None,
-                   quick_state: str | None = None) -> str:
-    """sealed · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the root's
-    (``seeded``, a quick program whose worker has not started, reads running)."""
+                   quick_state: str | None = None, pause: dict | None = None) -> str:
+    """sealed · paused · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the
+    root's (``seeded``, a quick program whose worker has not started, reads running); ``pause``: ``pause_now``'s answer
+    (None: never paused, or not asked; ``{"unknown": …}``: its record cannot be read, so UNKNOWN, never paused or
+    unpaused)."""
     if (lifecycle_ or {}).get("sealed"):
         return "sealed"
+    if isinstance(pause, dict) and "unknown" in pause:
+        return "UNKNOWN"
+    if isinstance(pause, dict) and pause.get("in_force"):
+        return "paused"
     if open_work:
         return "running"
     verdict = card_verdict(card)

@@ -16,7 +16,7 @@
     const assets = Object.fromEntries(await Promise.all(names.map(async name => [name, await read(name)])));
     for (const phone of [false, true]) {
       const label = phone ? 'Phone' : 'Desktop', now = Date.now() / 1000, uuid = n => String(n).padStart(8, '0') + '-0000-4000-8000-000000000000';
-      const fx = window.runningMenuFixture = {now: now * 1000, calls: [], outer: [], errors: [], opens: [], reveals: [], paneReads: [], confirms: 0,
+      const fx = window.runningMenuFixture = {now: now * 1000, calls: [], outer: [], errors: [], opens: [], reveals: [], paneReads: [], confirms: 0, pauses: {},
         store: new Map(), pins: {'program:FULLAA': {pinned_at: now - 200, mark: 'keep'}, 'program:DONEAA': {pinned_at: now - 100}},
         showcase: {'program:FULLAA': {pinned_at: now - 300}}, notes: {}, sealSeq: 0,
         seals: {sealed: {}, reopened: [], queue: {paused: null, entries: []}}};
@@ -35,8 +35,8 @@
         group: core === 'QUICKA' ? 'running' : 'forgettable', card: uuid(20), root: '[ap:' + core + ']', starred: !!fx.pins['program:' + core],
         result: core === 'QUICKA' ? null : {state: 'done', text: 'Finished'}, owed: {items: []}, purpose: {text: 'Fixture purpose'}}));
       fx.sealBlock = () => ({sealed: fx.seals.sealed, reopened: fx.seals.reopened, queue: fx.seals.queue, scan_as_of: null});
-      fx.snapshot = core => ({schemaVersion: 1, as_of: now, card_cores: fx.programs.map(p => p.core), seals: fx.sealBlock(),
-        ...(core ? {program: fx.programs.find(p => p.core === core)} : {groups: ['needs_you', 'running', 'forgettable', 'unjudged'].map(key => ({
+      fx.snapshot = core => ({schemaVersion: 1, as_of: now, card_cores: fx.programs.map(p => p.core), seals: fx.sealBlock(), pauses: {...fx.pauses},
+        ...(core ? {program: fx.programs.find(p => p.core === core)} : {groups: ['needs_you', 'running', 'paused', 'forgettable', 'unjudged'].map(key => ({
           key, programs: fx.programs.filter(p => p.group === key && fx.pins['program:' + p.core])
         }))})});
       const mock = `
@@ -67,7 +67,7 @@
                 const batch=args.batch?'batch'+(++fixture.sealSeq):null;
                 result.queued=args.items.map(item=>({id:'seal'+(++fixture.sealSeq),core:item.core,action:'seal',state:'queued',batch,via:args.via,
                   outcome:item.outcome,clear_star:item.clear_star,queued_at:fixture.now/1000}));q.entries.push(...result.queued);
-              }else if(args.action==='release'||args.action==='release_revoke'){
+              }else if(args.action==='release'||args.action==='release_revoke'||args.action==='pause'||args.action==='unpause'){
                 const batch=args.batch?'batch'+(++fixture.sealSeq):null;
                 result.queued=args.items.map(item=>({id:'seal'+(++fixture.sealSeq),core:item.core,action:args.action,state:'queued',batch,via:args.via,
                   queued_at:fixture.now/1000}));q.entries.push(...result.queued);
@@ -598,7 +598,101 @@
             at.left >= 0 && at.right <= w.innerWidth + 1 && (!phone || at.height >= 44) && (hit === control || control.contains(hit)));
         }
       }
-      check(label + ' no new transport, confirmation or page error', !fx.paneReads.length && !fx.confirms && !fx.errors.length);
+      // ---- U03 P4 · paused programs: the shared Running menu, their markers and the bulk eligibility.
+      const PAUSE_SINCE=Date.UTC(2026,11,5,18)/1000,PAUSE_DAY=new Date(PAUSE_SINCE*1000).toLocaleDateString('en-US',{month:'short',day:'numeric'}),
+        PAUSE_VIA=phone?'app:phone':'app:desktop';
+      const pausedFor=(core,title,full)=>({core,title,kind:full?'full':'quick',group:'paused',reason:'paused since '+PAUSE_DAY,live:false,
+        sealed:false,mark:null,starred:true,root:'[ap:'+core+']',card:uuid(90+fx.programs.length),
+        purpose:{text:'Fixture purpose',at:now-900,by:'Manager',rev:1},progress:null,
+        result:{state:'done',text:'Finished',at:now-400,by:'Fixture'},owed:{items:[],at:now-400,by:'Fixture'}});
+      fx.programs.push(pausedFor('PAUSEF','Paused full program',true),pausedFor('PAUSEQ','Paused quick program',false),
+        {...pausedFor('IDLEQQ','Idle quick program',false),group:'forgettable',reason:'done; nothing owed'});
+      fx.pins['program:PAUSEF']={pinned_at:now-300};fx.pins['program:IDLEQQ']={pinned_at:now-290};
+      const pauseEnded=(n,core,title,quick)=>({...fx.rows[2],uuid:uuid(90+n),executionId:'cc-'+uuid(90+n),sessionRef:'paused-'+n,
+        title:'[ap:'+core+']-001 · ⚡ '+title,createdAt:now-1800,lifecycle:'ended',state:'exited',
+        liveState:{primary_turn_open:false,background_tasks:{},last_activity_at:now-6-n},
+        turnFacts:{status:'complete',firstAt:now-1800,lastAt:now-6-n},
+        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:quick,title:title}});
+      fx.rows.push(pauseEnded(1,'PAUSEF','Paused full program',false),pauseEnded(2,'PAUSEQ','Paused quick program',true),pauseEnded(3,'IDLEQQ','Idle quick program',true));
+      Object.assign(fx.pauses,{PAUSEF:{since:PAUSE_SINCE,by:'Dan',via:PAUSE_VIA,why:null,underlying:'done'},
+        PAUSEQ:{since:PAUSE_SINCE,by:'Dan',via:PAUSE_VIA,why:null,underlying:'done'}});
+      fx.seals.queue.entries=[];
+      await api.loadStars();await api.list();await api.loadProgramCards(true);strip.tick(true);
+      const pauseOrder=()=>[...menu().querySelectorAll('[data-action]')].map(node=>node.dataset.action).filter(name=>name.startsWith('program-'));
+      check(label+' a paused program’s row carries the pause marker from the cards answer',
+        row('PAUSEF')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY);
+      show('PAUSEF');
+      check(label+' a paused full program’s Running menu leads with Unpause, keeps Release, and offers no Pause or Seal and accept',
+        pauseOrder()[0]==='program-unpause'&&pauseOrder().includes('program-seal')&&pauseOrder().includes('program-release')&&
+        !pauseOrder().includes('program-pause')&&!pauseOrder().includes('program-seal-accept')&&
+        action('program-unpause')?.textContent==='▶ Unpause'&&
+        action('program-unpause')?.title==='Lift the pause: it starts nothing; the program reads as it did before.');
+      show('PAUSEQ');
+      check(label+' a paused quick program’s Running menu offers no Release while paused',
+        pauseOrder()[0]==='program-unpause'&&!pauseOrder().includes('program-release')&&!pauseOrder().includes('program-release-revoke')&&
+        !pauseOrder().includes('program-pause')&&!pauseOrder().includes('program-seal-accept')&&!!action('program-unpause'));
+      show('IDLEQQ');
+      check(label+' an unsealed program’s Running menu ends with an enabled Pause',
+        pauseOrder().at(-1)==='program-pause'&&!action('program-pause')?.disabled&&action('program-pause')?.textContent==='⏸ Pause'&&
+        action('program-pause')?.title==='Set this program aside: it is never sealed by age or offered for seal, and nothing it waits on you for is closed. Release still works on a full program; your own Seal ends the pause.');
+      click(action('program-pause'));await settle();
+      const pauseRequest=post('/api/program-seal').at(-1)[2];
+      check(label+' Running Pause posts one pause for that core from this device, with no dialog',
+        pauseRequest.action==='pause'&&pauseRequest.via===PAUSE_VIA&&JSON.stringify(pauseRequest.items)===JSON.stringify([{core:'IDLEQQ'}])&&!fx.confirms);
+      check(label+' a queued pause says Pause queued with Cancel on its row',
+        row('IDLEQQ')?.querySelector('.program-seal-state')?.textContent==='Pause queued'&&!!row('IDLEQQ').querySelector('.program-seal-cancel'));
+      const pausedEntry=fx.seals.queue.entries.at(-1);
+      Object.assign(pausedEntry,{state:'running',started_at:fx.now/1000});await refresh();
+      check(label+' a running pause says Pausing… with no Cancel',
+        row('IDLEQQ')?.querySelector('.program-seal-state')?.textContent==='Pausing…'&&!row('IDLEQQ').querySelector('.program-seal-cancel'));
+      const pauseMessage='Working now: pause it once its work stops';
+      Object.assign(pausedEntry,{state:'refused',ended_at:fx.now/1000,message:pauseMessage,reply:{ok:false,result:'refused',refusal:{class:'working',message:pauseMessage}}});await refresh();
+      check(label+' a refused pause shows its message with ✕ on the row',
+        row('IDLEQQ')?.textContent.includes(pauseMessage)&&!!row('IDLEQQ').querySelector('.program-seal-dismiss'));
+      click(row('IDLEQQ').querySelector('.program-seal-dismiss'));await settle();
+      check(label+' ✕ dismisses that pause row',!row('IDLEQQ')?.querySelector('.program-seal-dismiss'));
+      show('QUICKA');
+      check(label+' Pause is disabled while a member is working, with the working title',
+        !!action('program-pause')&&action('program-pause').disabled&&action('program-pause').title==='Working now: pause it once its work stops');
+      // Bulk (the selection bar's Actions): the paused programs are selected beside an idle one.
+      show('PAUSEF');click(action('select'));await settle();
+      for(const core of ['PAUSEQ','IDLEQQ'])click(row(core).querySelector('.program-select'));
+      strip.tick(true);
+      check(label+' the paused full, paused quick and idle programs are selected for the bulk check',
+        [...api.state.select.cores].sort().join()==='IDLEQQ,PAUSEF,PAUSEQ');
+      click(bar().querySelector('.sidebar-menu-toggle'));
+      const pausePanel=d.querySelector('.rs-bulk-menu:not([hidden])'),bulkItem=what=>pausePanel?.querySelector('[data-bulk="'+what+'"]');
+      check(label+' bulk Actions never counts a paused program in Seal and accept nor a paused quick one in Release, and has no Pause',
+        !!bulkItem('accept')&&bulkItem('accept').dataset.menuLabel==='Seal and accept 1 of 3'&&
+        !!bulkItem('release')&&bulkItem('release').dataset.menuLabel==='Release 2 of 3'&&
+        ![...pausePanel.querySelectorAll('[data-bulk]')].some(node=>/pause/i.test(node.dataset.bulk+' '+(node.dataset.menuLabel||''))));
+      click(bulkItem('accept'));await settle();
+      const pauseAccept=post('/api/program-seal').at(-1)[2];
+      check(label+' bulk Seal and accept posts only the unpaused eligible program',
+        pauseAccept.batch===true&&pauseAccept.items.map(item=>item.core).join()==='IDLEQQ'&&pauseAccept.items.every(item=>item.outcome==='completed'));
+      click(bar().querySelector('.select-bar-done'));strip.tick(true);
+      show('PAUSEF');click(action('program-unpause'));await settle();
+      const unpauseRequest=post('/api/program-seal').at(-1)[2];
+      check(label+' Running Unpause posts one unpause for that core from this device',
+        unpauseRequest.action==='unpause'&&unpauseRequest.via===PAUSE_VIA&&JSON.stringify(unpauseRequest.items)===JSON.stringify([{core:'PAUSEF'}]));
+      check(label+' a queued unpause says Unpause queued, beside the pause marker it will lift',
+        row('PAUSEF')?.querySelector('.program-seal-state')?.textContent==='Unpause queued'&&
+        row('PAUSEF')?.querySelector('.program-pause-marker')?.textContent==='⏸ paused · since '+PAUSE_DAY&&!!row('PAUSEF').querySelector('.program-seal-cancel'));
+      const unpauseEntry=fx.seals.queue.entries.at(-1);
+      click(row('PAUSEF').querySelector('.program-seal-cancel'));await settle();
+      check(label+' Cancel takes the queued unpause back through the same route',
+        unpauseEntry.state==='cancelled'&&post('/api/program-seal').at(-1)[2].action==='cancel');
+      show('PAUSEF');click(action('program-unpause'));await settle();
+      Object.assign(fx.seals.queue.entries.at(-1),{state:'running',started_at:fx.now/1000});await refresh();
+      check(label+' a running unpause says Unpausing… with no Cancel',
+        row('PAUSEF')?.querySelector('.program-seal-state')?.textContent==='Unpausing…'&&!row('PAUSEF').querySelector('.program-seal-cancel'));
+      Object.assign(fx.seals.queue.entries.at(-1),{state:'done',ended_at:fx.now/1000,message:'Unpaused.',reply:{ok:true,result:'unpaused'}});
+      delete fx.pauses.PAUSEF;fx.programs.find(program=>program.core==='PAUSEF').group='forgettable';
+      await api.loadProgramCards(true);strip.tick(true);
+      show('PAUSEF');
+      check(label+' after the unpause the marker clears and the menu offers Pause again',
+        !row('PAUSEF')?.querySelector('.program-pause-marker')&&!!action('program-pause')&&!action('program-unpause'));
+      check(label+' no new transport, confirmation or page error', !fx.paneReads.length && !fx.confirms && !fx.errors.length);
       strip.stop();
     }
     document.body.dataset.testPassed = 'true';

@@ -965,3 +965,131 @@ def test_parse_root_stays_pure_and_never_follows_the_archive():
     parsed = oc_seal_status.parse_root(note)
     assert [row['number'] for row in parsed['rows']] == [1]
     assert parsed['pointer'] is None and parsed['program'] is True
+
+
+
+
+
+
+# ------------------------------------------------- U03: Dan's pause and the automatic (daily) seal (§6.5, §5.4)
+
+
+def paused(env, **kw):
+    """The fixture root holding Dan's pause block, in test_engine_meta's writer's words."""
+    from test_engine_meta import pause_block
+    env.wf.nodes[env.root]['note'] = root_note() + pause_block(**kw)
+
+
+def core_over(env, monkeypatch, **facts):
+    """The real Program Core (Meta) over this env's facts, its records reading the fake daemon's root as it is NOW, so a
+    note changed after discovery is what the next answer reads; handed to the seal through oc_meta.open_meta."""
+    import oc_meta
+    from engine.meta import rules
+    from test_engine_meta import meta_indexed
+    meta = meta_indexed(roots={f'[ap:{CORE}]': {'name': 'Test program', 'note': env.wf.nodes[env.root]['note'],
+                                                'registry': []}}, **facts)
+
+    def root(handle):
+        node = env.wf.nodes.get(rules.program_handle(handle) or handle)
+        return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
+    meta.feeds['records'].root = root
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    return meta
+
+
+def dan_seal(env, via, *extra):
+    """Dan's own route (the App press, the CLI): oc_seal.run with its authority, its session stamp and its real lock."""
+    parsed = env.args('--authority', "Dan: 'seal it'", *extra)
+    parsed.via = via
+    return env.guarded(parsed)
+
+
+def test_u03_a_daily_seal_of_a_paused_done_quick_program_is_refused_under_the_lock(env, monkeypatch):
+    """§6.5: discovery admits a done quick program; the automatic seal asks Program Core under that program's own seal
+    lock, and a pause in force refuses it there (Paused: a conflict carrying the hold). Nothing is written — no seal
+    note, no root pointer, no index line."""
+    from test_engine_meta import C1, PAUSED, card
+    paused(env)
+    core_over(env, monkeypatch, claude=[card(C1, program=f'[ap:{CORE}]', title=f'[ap:{CORE}]-001 · Test',
+                                              created=PAUSED - 3600)])
+    assert oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])['done_quick'] is True   # discovery admits it
+    with pytest.raises(oc_seal.Paused) as held:
+        asyncio.run(_daily(env))
+    assert held.value.cls == 'conflict' and held.value.hold['since'] == PAUSED
+    assert 'paused since' in held.value.message and 'not sealed by age' in held.value.message
+    assert "Dan's own seal still works" in held.value.message
+    assert env.wf.writes == [] and index() is None
+    assert 'seal: null' in env.wf.nodes[env.root]['note']
+
+
+async def _daily(env):
+    """The daily archive's own seal: check_args, the seal's real per-program lock, then run_seal."""
+    parsed = env.args('--authority', 'Dan, the daily archive [ap:XEDMKE]')
+    parsed.via = 'daily'
+    oc_seal.check_args(parsed)
+    async with oc_seal.program_lock(parsed.core):
+        return await oc_seal.run_seal(parsed, oc_seal.Reply('seal', parsed.core, 'daily', False),
+                                      workflowy=env.wf)
+
+
+def test_u03_the_daily_lock_recheck_refuses_a_pause_that_lands_after_discovery(env, monkeypatch):
+    """§6.5: the pause is read again at the seal, under the lock, never carried from discovery: a program discovered
+    unpaused (a done quick program, so admitted) whose root gains the block before the seal is refused, nothing
+    written."""
+    from test_engine_meta import C1, PAUSED, card
+    core_over(env, monkeypatch, claude=[card(C1, program=f'[ap:{CORE}]', title=f'[ap:{CORE}]-001 · Test',
+                                              created=PAUSED - 3600)])
+    discovered = oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])
+    assert (discovered['done_quick'], discovered['pause']) == (True, None)                   # unpublished: admitted
+    paused(env)                                                                              # the block lands
+    assert oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])['pause'] is not None
+    import oc_meta
+    assert oc_meta.open_meta().program(f'[ap:{CORE}]', fresh=True).status == 'paused'   # Program Core reads it now
+    with pytest.raises(oc_seal.Paused):
+        asyncio.run(_daily(env))
+    assert env.wf.writes == [] and index() is None
+
+
+def test_u03_a_daily_seal_of_a_paused_block_program_core_cannot_answer_for_is_refused(env, monkeypatch):
+    """§5.4's fail-closed rule at the daily seal: a root holding a block whose pause Program Core cannot answer (the
+    conftest fence: the live Meta is never opened) is refused, never sealed by age, nothing written."""
+    paused(env)
+    with pytest.raises(oc_seal.Paused) as held:
+        asyncio.run(_daily(env))
+    assert held.value.cls == 'conflict' and held.value.hold['since'] is None
+    assert held.value.message.startswith(f'[ap:{CORE}]: paused as far as can be told: Program Core could not answer')
+    assert 'not sealed by age' in held.value.message
+    assert env.wf.writes == [] and index() is None
+
+
+@pytest.mark.parametrize('via', ['app:desktop', 'manager'])
+def test_u03_dans_own_seal_of_a_paused_program_is_admitted(env, capsys, monkeypatch, via):
+    """§6.5: only the automatic route is pause-checked. The very same paused program the daily seal refuses (Paused,
+    nothing written) is admitted through Dan's own seal — an App press, or the CLI's manager route (--via manager, which
+    needs his authority) — and seals, which ends the pause."""
+    from test_engine_meta import C1, PAUSED, card
+    paused(env)
+    core_over(env, monkeypatch, claude=[card(C1, program=f'[ap:{CORE}]', title=f'[ap:{CORE}]-001 · Test',
+                                              created=PAUSED - 3600)])
+    with pytest.raises(oc_seal.Paused):
+        asyncio.run(_daily(env))
+    assert env.wf.writes == [] and index() is None
+    assert dan_seal(env, via) == 0
+    r = reply(capsys)
+    assert (r['ok'], r['result'], r['via']) == (True, 'sealed', via)
+    assert 'capture' in r['writes'] and index() is not None and index()['seal'] == r['seal']
+
+
+def test_u03_a_daily_seal_of_a_root_without_a_block_never_asks_program_core(env, monkeypatch):
+    """§5.4: a root with no pause block asks nothing of Program Core's pause; the automatic seal seals exactly as
+    before, the opener patched to fail if it is reached at all. The same root holding the block is refused instead
+    (the check that is not reached here)."""
+    import oc_meta
+    paused(env)
+    with pytest.raises(oc_seal.Paused):
+        asyncio.run(_daily(env))
+    assert env.wf.writes == [] and index() is None
+    env.wf.nodes[env.root]['note'] = root_note()                      # the block gone: nothing to ask
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    assert asyncio.run(_daily(env)) == 0
+    assert index() is not None and env.wf.writes

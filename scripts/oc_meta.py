@@ -254,6 +254,17 @@ def show_program(v, *, now: bool = False) -> str:
                                       if life.get("sealed") else "open")
                    + (f" · seal requested by {asked.get('by') or '?'} {_at(asked.get('at'))}"
                       + (" (fulfilled)" if asked.get("fulfilled") else "") if asked else ""))
+    pause = getattr(v, "pause", None) or {}
+    if pause.get("since") is not None:     # U03: Program Core's answer (rules.pause_now); unreadable: a problem below
+        who = f"by {pause.get('by') or '?'}" + (f" (via {pause['via']})" if pause.get("via") else "")
+        if pause.get("in_force"):
+            out.append(f"  ⏸ paused since {_at(pause['since'])} {who} · underlying {pause.get('underlying') or '?'}"
+                       + (f" · why: {pause['why']}" if pause.get("why") else "")
+                       + (f" · ref {pause['ref']}" if pause.get("ref") else ""))
+        else:
+            ended = pause.get("ended") or {}
+            out.append(f"  Pause: ended by {ended.get('by') or '?'} {_at(ended.get('at'))} (paused since "
+                       f"{_at(pause['since'])} {who})")
     out.append(f"  Running ({len(v.running)}):" if v.running else "  Running: nothing")
     for r in v.running:
         out.append(f"    {r.line or '(no line)'} · Leg {r.leg or '?'} · {r.socket} · {r.worker or '—'} · since "

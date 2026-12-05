@@ -13,10 +13,13 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
 - `sealed_now()` is the one "is it sealed now?" answer for resume refusals, warnings and `oc.sh view`: Program Core's
   lifecycle (`engine.meta.rules.lifecycle`) over the index (reopened cores dropped) or, with no line, the note the root
   pointer names saying `state: sealed`.
+- `pause_hold()` is the one "is Dan's pause holding it?" answer for a script about to act on a program (the automatic
+  seal, the old-session sweep, the daily notice's facts; U03 [ap:2UPBBM] §5.4): a root whose note holds no pause block
+  asks nothing; one that does asks Program Core fresh, and an answer it cannot give counts as a pause in force.
 
 The words read Program Core's one reading (R8 (e) of [ap:R8L9XH]), never a copy of it: `card_verdict` is
-`rules.card_verdict`, `status_word` and `record_finished` are `rules.program_status` in the scan's words, `accepts` is
-`rules.auto_outcome`.
+`rules.card_verdict`, `status_word` and `record_finished` are `rules.program_status` in the scan's words (with
+Program Core's pause, *Paused*), `accepts` is `rules.auto_outcome` (never for a paused program).
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ import oc_seal_ledger
 
 FINISHED, HALTED, STOPPED_MIDWAY, RUNNING = 'Finished', 'Halted', 'Stopped midway', 'Running'
 NO_RESULT, UNKNOWN, UNREADABLE = 'No result recorded', 'Status unknown', 'Root unreadable'
+PAUSED = 'Paused'               # Dan's ⏸, Program Core's answer (U03 [ap:2UPBBM] §5.5): never Finished, never accepts
 POINTER_NO_LINE = 'sealed in Workflowy · index line missing'
 NOT_FOUND = 'did not resolve'   # the daemon's words for a handle in neither Workflowy nor any archive
 
@@ -42,7 +46,7 @@ def unescape(note: str | None) -> str:
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus policy and quick_state determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately.,
+#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus policy and quick_state determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
 # ]
 def parse_root(note: str | None) -> dict:
     """Pure root identity and lifecycle, shared by pick, admission and seal.
@@ -51,8 +55,11 @@ def parse_root(note: str | None) -> dict:
     registry archive read from inside a parser. A caller that needs the full history (a seal checks every session)
     hydrates it with `oc_registry.read_registry` on its own open client. A missing identity is diagnostic, not an
     invitation to invent authorization. quick_candidate includes broken quick records so discovery reports them
-    before admission, rather than silently dropping them or promising a seal."""
+    before admission, rather than silently dropping them or promising a seal. `pause` is Dan's pause record as the
+    root holds it (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
+    (``pause_hold``, the scan): whether it is in force is Program Core's answer, never this reader's."""
     from oc_common import quick_policy, registry_from_note
+    from engine.meta import rules
     import oc_records_check as records
     text = unescape(note)
     iface, rows = registry_from_note(text, history=False)
@@ -75,7 +82,8 @@ def parse_root(note: str | None) -> dict:
             'quick_state': quick[1] if quick else None, 'pointer': (iface or {}).get('seal') or None,
             'rows': rows, 'policy': quick[0] if quick else None, 'identity_error': identity_error,
             'quick_candidate': candidate, 'done_quick': done,
-            'quick_error': quick_error or (None if done else "the root is not a done quick program")}
+            'quick_error': quick_error or (None if done else "the root is not a done quick program"),
+            'pause': rules.pause_record(text)}
 
 
 def card_verdict(card: dict | None) -> str | None:
@@ -85,11 +93,13 @@ def card_verdict(card: dict | None) -> str | None:
     return rules.card_verdict(rules.card_records(card))
 
 
-def _status(card: dict | None, live: bool | None, quick_state: str | None) -> str:
+def _status(card: dict | None, live: bool | None, quick_state: str | None, pause: dict | None = None) -> str:
     """Program Core's status reading (``engine.meta.rules.program_status``) over a scan's facts: no lifecycle (these
-    readers ask about a program the seal has not yet closed), open work while live, the card, the root's quick_state."""
+    readers ask about a program the seal has not yet closed), Program Core's pause (``meta.program(p).pause``: paused
+    while in force, UNKNOWN while it cannot be read), open work while live, the card, the root's quick_state."""
     from engine.meta import rules
-    return rules.program_status(None, open_work=live is True, card=rules.card_records(card), quick_state=quick_state)
+    return rules.program_status(None, open_work=live is True, card=rules.card_records(card), quick_state=quick_state,
+                                pause=pause)
 
 
 def _quick_state(parsed: dict | None) -> str | None:
@@ -98,13 +108,20 @@ def _quick_state(parsed: dict | None) -> str | None:
     return str((parsed.get('quick_state') or {}).get('state') or '') or None
 
 
-def status_word(parsed: dict | None, card: dict | None, live: bool | None, error: str | None = None) -> str:
-    """Pure: the one status word, Program Core's status reading in the scan's words. live True wins; then the card's
-    current Result; then quick_state (running or seeded: Stopped midway once known not live); full → No result."""
+def status_word(parsed: dict | None, card: dict | None, live: bool | None, error: str | None = None, *,
+                pause: dict | None = None) -> str:
+    """Pure: the one status word, Program Core's status reading in the scan's words. Program Core's pause first
+    (``pause``, its ``meta.program(p).pause``: in force → Paused, never Finished; one it cannot read → Status unknown);
+    then live True wins; then the card's current Result; then quick_state (running or seeded: Stopped midway once
+    known not live); full → No result. Without a pause, exactly the word before it."""
     if error == 'unreadable':
         return UNREADABLE
     program = bool(parsed and parsed.get('program'))
-    status = _status(card, live, _quick_state(parsed) if program else None)
+    status = _status(card, live, _quick_state(parsed) if program else None, pause)
+    if status == 'paused':
+        return PAUSED
+    if pause and 'unknown' in pause:
+        return UNKNOWN
     if status == 'running':
         return STOPPED_MIDWAY if live is False else RUNNING
     if status in ('done', 'halted'):
@@ -114,10 +131,11 @@ def status_word(parsed: dict | None, card: dict | None, live: bool | None, error
     return NO_RESULT if parsed['kind'] == 'full' else UNKNOWN
 
 
-def record_finished(parsed: dict | None, card: dict | None) -> bool:
+def record_finished(parsed: dict | None, card: dict | None, pause: dict | None = None) -> bool:
     """The outcome rule's "the record says finished": Program Core's status reading says done (the card's current
-    Result, else a quick program's quick_state)."""
-    return _status(card, None, _quick_state(parsed)) == 'done'
+    Result, else a quick program's quick_state); a program Program Core reads paused (``pause`` in force) is not
+    finished: Dan's word that it is not over."""
+    return _status(card, None, _quick_state(parsed), pause) == 'done'
 
 
 def classify_error(text: str) -> str:
@@ -160,11 +178,14 @@ def _title(name: str, core: str) -> str:
 #   id=opc-history@oc_seal_status.scan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The status scan over unsealed programs: one cached root read each (archived roots answered automatically, 🗄️ recorded), notes unescaped, joined with the caller's live evidence and cards into one status word, finished flag and as-of; a root pointer with no index line says Finish. Shared by the Manager App and oc.sh seal --unsealed.,
+#   comment=The status scan over unsealed programs: one cached root read each (archived roots answered automatically, 🗄️ recorded), notes unescaped, joined with the caller's live evidence and cards into one status word, finished flag and as-of; a root pointer with no index line says Finish. A root holding Dan's pause block asks Program Core's index (meta.program(p).pause): in force, the word Paused, finished and accepts false and the row's paused field; one it cannot answer, Status unknown, never Finished. Shared by the Manager App and oc.sh seal --unsealed.,
 # ]
 async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time) -> list[dict]:
     """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot.
-    `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``)."""
+    `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``), never for a program
+    Program Core reads paused. `paused`: Program Core's pause while in force (since, by, via, why, ref, underlying), or
+    ``{'unknown': why}`` while it cannot tell, for a root holding Dan's pause block (only such a root asks it: the
+    index, a display reader's read); else None."""
     from engine.meta import rules
     cards, live = cards or {}, live or {}
     latest = oc_seal_ledger.latest() if latest is None else latest
@@ -173,7 +194,14 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
         root = await read_root(wf, f'[ap:{core}]')
         parsed = None if root['error'] else parse_root(root['note'])
         card = cards.get(core)
-        word = status_word(parsed, card, live.get(core), root['error'])
+        pause = None
+        if parsed and parsed['pause'] is not None:          # a pause block: Program Core's answer decides (§5.4)
+            try:
+                pause = (await program_core(core, fresh=False)).pause
+            except Exception as error:  # noqa: BLE001 — its pause cannot be told: never read unpaused, never Finished
+                pause = {'unknown': f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'}
+        held = bool(pause and (pause.get('in_force') or 'unknown' in pause))
+        word = status_word(parsed, card, live.get(core), root['error'], pause=pause)
         line = latest.get(core)
         finish = bool(parsed and parsed['pointer'] and line is None)
         rows.append({
@@ -182,7 +210,8 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
             'kind': (parsed or {}).get('kind') or (card or {}).get('kind'),
             'status': POINTER_NO_LINE if finish else word, 'word': word,
             'finished': word == FINISHED, 'finish': finish,
-            'accepts': rules.auto_outcome(rules.card_records(card)) == 'completed',
+            'accepts': not held and rules.auto_outcome(rules.card_records(card)) == 'completed',
+            'paused': pause if held else None,
             'reopened': bool(line and line.get('state') == 'reopened'),
             'archived': root['archived'], 'pointer': (parsed or {}).get('pointer'),
             'parent_id': root.get('parent_id'), 'owed': ((card or {}).get('owed') or {}).get('items') or [],
@@ -252,6 +281,41 @@ async def sealed_now(core: str, root_note: str | None, read_note) -> tuple[str, 
         return 'open', 'no index line and no root pointer'
     why = f"the root points at seal {pointer}, which says state: {block.get('state')}"
     return ('sealed' if life['sealed'] else 'open'), why
+
+
+async def program_core(core: str, *, fresh: bool):
+    """Program Core's answer for one program (``meta.program(p, fresh=…)``, its ProgramView), asked on a thread as
+    ``oc_meta.program_now`` asks: Meta's records adapter runs each Workflowy read in a loop of its own. Raises as the
+    question does."""
+    import oc_meta
+    return await asyncio.to_thread(lambda: oc_meta.open_meta().program(f'[ap:{core}]', fresh=fresh))
+
+
+# @beacon[
+#   id=oc-seal-status@pause_hold,
+#   slice_labels=opc-history,opc-engine,
+#   kind=ast,
+#   comment=Is Dan's pause holding this program, for a script about to act on it (the automatic seal's admission and its lock recheck, quick_evidence, the old-session sweep's judge_root, the daily run's full-program row; U03 2UPBBM §5.4)? A root whose note holds no pause block asks nothing (None); one that does asks Program Core fresh (meta.program(p, fresh=True), on a thread): in force → paused since Dec 5; ended or lifted → None; an answer it cannot give (unreadable, a record it cannot read, a block its read did not see) counts as in force. Never decides a pause from the note itself.,
+# ]
+async def pause_hold(core: str, note: str | None) -> dict | None:
+    """→ None: the root's note holds no pause block (Program Core is not asked), or Program Core reads the pause ended
+    (unpaused, sealed, resumed or worked since); else ``{'since': epoch seconds or None, 'why': words}`` (``why``
+    begins 'paused'): a pause in force, or one Program Core cannot answer for, which counts as in force."""
+    from engine.meta import rules
+    if rules.pause_record(unescape(note)) is None:
+        return None
+    from program_cards import since_day
+    try:
+        pause = (await program_core(core, fresh=True)).pause or {}
+        why = (f"its pause block {pause['unknown']}" if 'unknown' in pause else   # rules' problem follows those words
+               'Program Core read no pause in a root that holds one')
+    except Exception as error:  # noqa: BLE001 — no answer: the pause counts as in force (§5.4)
+        pause, why = {}, f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'
+    if pause.get('in_force'):
+        return {'since': pause.get('since'), 'why': 'paused since ' + since_day(pause.get('since'))}
+    if pause.get('in_force') is False:
+        return None
+    return {'since': None, 'why': 'paused as far as can be told: ' + why}
 
 
 def known_cores() -> set[str]:

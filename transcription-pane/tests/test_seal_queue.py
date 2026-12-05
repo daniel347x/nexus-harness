@@ -35,6 +35,29 @@ def reply(core, ok=True, cls=None, placement='root', message=None):
                                                                          'capture', 'index'] if ok else []}
 
 
+def pause_reply(core, result='paused', *, ok=True, cls=None, message=None, action='pause'):
+    """One `oc.sh pause --json` reply: the seal envelope, its pause action and its own `pause` member."""
+    return {'schema': 1, 'action': action, 'core': core, 'ok': ok, 'result': result,
+            'refusal': None if ok else {'class': cls, 'message': message},
+            'message': message or result, 'writes': ['edit_note'] if ok else [], 'pause': None}
+
+
+def scripted(answers):
+    """A queue runner answering per core from (reply, exit code) -- one or a list of attempts; returns its calls.
+
+    Unlike FakeChild it keeps the script's own exit code (3 a refusal, 4 cannot tell, 5 written but unconfirmed),
+    which is exactly what a pause or an unpause can answer.
+    """
+    remaining = {core: list(value) if isinstance(value, list) else [value] for core, value in answers.items()}
+    calls = []
+
+    def run(argv, deadline):
+        calls.append(argv)
+        answer, code = remaining[argv[3]].pop(0)
+        return code, 'transcript on stderr\n' + json.dumps(answer) + '\n', ''
+    return run, calls
+
+
 class FakeChild:
     """Answers per core: a reply dict, 'deadline', or raw text."""
 
@@ -230,6 +253,87 @@ class Queue(unittest.TestCase):
         with self.assertRaises(seal_queue.QueueError):
             self.q.submit([{'core': 'REL001'}], via='app:phone', action='other')
         assert self.q.status()['entries'] == []
+
+    def test_u03_pause_and_unpause_are_single_press_entries_with_their_own_argv(self):
+        queued = self.q.submit([{'core': 'PAUS01'}], via='app:desktop', action='pause')
+        assert [(e['action'], e['core'], e['outcome'], e['clear_star'], e['batch'], e['state']) for e in queued] == [
+            ('pause', 'PAUS01', None, False, None, 'queued')]
+        assert self.q.argv(queued[0]) == ['bash', str(seal_queue.OC_SH), 'pause', 'PAUS01', '--by', 'Dan',
+                                          '--via', 'app:desktop', '--json']
+        undo = self.q.submit([{'core': 'UNPA01'}], via='app:phone', action='unpause')
+        assert undo[0]['action'] == 'unpause' and undo[0]['outcome'] is None and undo[0]['clear_star'] is False
+        assert undo[0]['batch'] is None and undo[0]['state'] == 'queued'
+        assert self.q.argv(undo[0]) == ['bash', str(seal_queue.OC_SH), 'pause', 'UNPA01', '--by', 'Dan',
+                                        '--via', 'app:phone', '--json', '--undo']
+
+    def test_u03_pause_refuses_a_bulk_press_and_names_both_actions(self):
+        for action in ('pause', 'unpause'):
+            with self.assertRaises(seal_queue.QueueError):
+                self.q.submit([{'core': 'PAUS01'}, {'core': 'PAUS02'}], via='app:phone', action=action)
+            with self.assertRaises(seal_queue.QueueError):
+                self.q.submit([{'core': 'PAUS01'}], via='app:phone', batch=True, action=action)
+        with self.assertRaises(seal_queue.QueueError) as caught:
+            self.q.submit([{'core': 'PAUS01'}], via='app:phone', action='other')
+        assert 'pause' in str(caught.exception) and 'unpause' in str(caught.exception)
+        assert self.q.status()['entries'] == []
+
+    def test_u03_pause_exit_three_keeps_its_message_and_never_pauses_the_queue(self):
+        busy = pause_reply('BUSY01', result='refused', ok=False, cls='running',
+                           message='Working now: Conductor -001. Pause it once its work stops. Nothing written.')
+        self.q.runner, calls = scripted({'BUSY01': (busy, 3)})
+        self.q.submit([{'core': 'BUSY01'}], via='app:desktop', action='pause')
+        row = self.q.run_one()
+        assert row['state'] == 'refused' and row['message'] == busy['message'] and row['reply'] == busy
+        assert self.q.status()['paused'] is None
+        assert calls == [['bash', str(seal_queue.OC_SH), 'pause', 'BUSY01', '--by', 'Dan', '--via', 'app:desktop',
+                          '--json']]
+        assert self.q.run_one() is None
+
+    def test_u03_pause_exit_five_looks_first_and_retries_the_same_argv(self):
+        uncertain = pause_reply('UNCE01', result='uncertain', ok=False, cls='uncertain',
+                                message='Wrote the block, but its read-back did not confirm it.')
+        paused = pause_reply('UNCE01', message='Paused since Dec 5, 2026, by Dan (via app:desktop).')
+        self.q.runner, calls = scripted({'UNCE01': [(uncertain, 5), (paused, 0)]})
+        self.q.submit([{'core': 'UNCE01'}], via='app:desktop', action='pause')
+        first = self.q.run_one()
+        assert first['state'] == 'queued' and first['not_before'] == self.now[0] + RETRY_AFTER
+        assert first['message'] == "Couldn't confirm the write. Will look first and retry."
+        assert self.q.status()['paused'] is None and self.q.run_one() is None
+        self.now[0] += RETRY_AFTER
+        second = self.q.run_one()
+        assert second['state'] == 'done' and second['message'] == paused['message']
+        assert calls[0] == calls[1]          # the script looks before it writes: one argv, sent again
+
+    def test_u03_pause_account_refusal_pauses_the_queue_until_resume(self):
+        blocked = pause_reply('ACCT01', result='refused', ok=False, cls='account', message='WFB(3) blocked')
+        self.q.runner, calls = scripted({'ACCT01': (blocked, 4),
+                                         'NEXT01': (pause_reply('NEXT01', result='unpaused', action='unpause'), 0)})
+        self.q.submit([{'core': 'ACCT01'}], via='app:phone', action='pause')
+        self.q.submit([{'core': 'NEXT01'}], via='app:phone', action='unpause')
+        assert self.q.run_one()['state'] == 'refused'
+        assert self.q.status()['paused']['class'] == 'account' and self.states()[1][2] == 'queued'
+        assert self.q.run_one() is None and len(calls) == 1
+        self.q.resume()
+        assert self.q.run_one()['core'] == 'NEXT01' and len(calls) == 2
+
+    def test_u03_pause_locked_goes_to_the_back_then_runs_and_a_noop_is_done(self):
+        locked = pause_reply('LOCK01', result='refused', ok=False, cls='locked',
+                             message='Another seal holds this program.')
+        noop = pause_reply('NOPA01', result='not_paused', action='unpause', message='Not paused. Nothing written.')
+        done = pause_reply('LOCK01', message='Paused since Dec 5, 2026, by Dan (via app:desktop).')
+        self.q.runner, calls = scripted({'LOCK01': [(locked, 4), (done, 0)], 'NOPA01': (noop, 0)})
+        self.q.submit([{'core': 'LOCK01'}], via='app:desktop', action='pause')
+        self.q.submit([{'core': 'NOPA01'}], via='app:phone', action='unpause')
+        first = self.drain()
+        assert [e['core'] for e in first] == ['LOCK01', 'NOPA01']
+        back = self.q.status()['entries'][-1]
+        assert back['core'] == 'LOCK01' and back['state'] == 'queued' and 'try again' in back['message']
+        assert next(e for e in first if e['core'] == 'NOPA01')['state'] == 'done'
+        assert next(e for e in first if e['core'] == 'NOPA01')['message'] == noop['message']
+        assert calls[-1][-1] == '--undo'
+        self.now[0] += seal_queue.LOCKED_AFTER
+        assert [e['core'] for e in self.drain()] == ['LOCK01']
+        assert next(e for e in self.q.status()['entries'] if e['core'] == 'LOCK01')['message'] == done['message']
 
 
 class Scan(unittest.TestCase):
@@ -570,6 +674,23 @@ class Route(unittest.TestCase):
             assert status == 400
         status, _ = self.request('/api/program-seal', 'POST', base, {'Origin': 'https://evil.example'})
         assert status == 403 and not self.queue.status()['entries']
+
+    def test_u03_seal_route_queues_a_pause_and_an_unpause_and_refuses_a_bulk_pause(self):
+        base = {'schemaVersion': 1, 'action': 'pause', 'via': 'app:desktop', 'items': [{'core': 'PAUS01'}]}
+        status, answer = self.request('/api/program-seal', 'POST', base)
+        assert status == 200 and [(e['core'], e['action']) for e in answer['queued']] == [('PAUS01', 'pause')]
+        assert answer['queue']['entries'][-1]['state'] == 'queued'
+        status, answer = self.request('/api/program-seal', 'POST', {
+            'schemaVersion': 1, 'action': 'unpause', 'via': 'app:phone', 'items': [{'core': 'UNPA01'}]})
+        assert status == 200 and [(e['core'], e['action']) for e in answer['queued']] == [('UNPA01', 'unpause')]
+        for change in ({'batch': True}, {'items': [{'core': 'PAUS02'}, {'core': 'PAUS03'}]}):
+            status, _ = self.request('/api/program-seal', 'POST', {**base, **change})
+            assert status == 400
+        assert [e['core'] for e in self.queue.status()['entries']] == ['PAUS01', 'UNPA01']
+        # The press runs the pause script with its own argv, never the seal's.
+        assert self.queue.run_one()['state'] == 'done'
+        assert self.child.calls[0] == ['bash', str(seal_queue.OC_SH), 'pause', 'PAUS01', '--by', 'Dan',
+                                       '--via', 'app:desktop', '--json']
 
 
 if __name__ == '__main__':

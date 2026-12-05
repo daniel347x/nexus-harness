@@ -15,6 +15,25 @@ function load(){const win={console,setTimeout,clearTimeout,Promise,JSON,Number,M
 // A transport whose replies the test releases one by one, in any order.
 function deferred(){const asked=[];const transport=body=>new Promise(resolve=>asked.push({body,resolve}));
   return {asked,transport,answer:(i,status,data)=>asked[i].resolve({status,data})};}
+// The smallest host boom.js paints into: elements, class names, datasets, textContent and a class walk.
+// Enough for the list's groups, heads, rows and counts; the browser suite owns real geometry.
+function domHost(){
+  const doc={createElement:tag=>node(tag),addEventListener(){}};
+  function node(tag){const n={tag,ownerDocument:doc,children:[],_text:'',parentNode:null,dataset:{},attributes:{},hidden:false,className:'',type:'',scrollTop:0};
+    Object.defineProperty(n,'textContent',{get(){return n._text+n.children.map(c=>c.textContent).join('');},set(v){n._text=String(v);n.children=[];}});
+    Object.defineProperty(n,'firstElementChild',{get(){return n.children[0]||null;}});
+    n.classList={contains:c=>n.className.split(/\s+/).includes(c)};
+    n.append=(...xs)=>{for(const x of xs)n.children.push(typeof x==='string'?{textContent:x,children:[]}:x);};
+    n.insertBefore=(x,ref)=>{const i=ref?n.children.indexOf(ref):n.children.length;n.children.splice(i,0,x);};
+    n.replaceChildren=(...xs)=>{n.children=[];n._text='';n.append(...xs);};
+    n.remove=()=>{if(n.parentNode){const p=n.parentNode;p.children.splice(p.children.indexOf(n),1);n.parentNode=null;}};
+    n.setAttribute=(k,v)=>{n.attributes[k]=String(v);};n.getAttribute=k=>n.attributes[k];
+    n.addEventListener=()=>{};
+    n.querySelectorAll=sel=>{const cls=sel.replace(/^\./,'').split('[')[0],out=[];
+      const walk=x=>{for(const c of x.children||[]){if(c.className && c.className.split(/\s+/).includes(cls))out.push(c);walk(c);}};walk(n);return out;};
+    return n;}
+  const host=node('div');host.ownerDocument=doc;return {doc,host};
+}
 
 test('the bodies: a list never asks for a program, a selection asks refresh false, Refresh true; no argv, model or path',async()=>{
   const boom=load(),t=deferred(),m=boom.createModel({transport:t.transport,clock:()=>1800000000000});
@@ -23,6 +42,23 @@ test('the bodies: a list never asks for a program, a selection asks refresh fals
     {schemaVersion:1,mode:'list',since:'48h',all:false,refresh:false},{schemaVersion:1,mode:'list',since:'48h',all:true,refresh:false},
     {schemaVersion:1,mode:'program',handle:'[ap:ABC123]',refresh:false},{schemaVersion:1,mode:'program',handle:'[ap:ABC123]',refresh:true},
     {schemaVersion:1,mode:'list',since:'48h',all:true,refresh:true}]);
+});
+
+test('the four groups and their glyphs: Running ▶, Needs you ✋, Paused ⏸, Finished ✓; the paused count only when counts.paused',async()=>{
+  const boom=load(),t=deferred(),{host}=domHost(),ui=boom.mount(host,{transport:t.transport,clock:()=>1800000000000});
+  ui.model.loadList();await flush();
+  t.answer(0,200,env('listPaused'));await flush();
+  assert.deepEqual(ui.element.querySelectorAll('.boom-group').map(g=>g.dataset.group),['running','needs_you','paused','finished']);
+  assert.deepEqual(ui.element.querySelectorAll('.boom-group-head').map(h=>h.textContent),
+    ['▶ Running · 1','✋ Needs you · 1','⏸ Paused · 1','✓ Finished · 1']);
+  const paused=ui.element.querySelectorAll('.boom-row').find(r=>r.dataset.handle==='[ap:PAUS01]');
+  assert.equal(paused.querySelectorAll('.boom-glyph')[0].textContent,'⏸','the paused row wears the state\'s glyph');
+  assert.match(paused.querySelectorAll('.boom-row-meta')[0].textContent,/^\[ap:PAUS01\] · paused since Dec 5 · C-003 idle/,'its reason is the pause\'s, not an invented state');
+  assert.equal(ui.element.querySelectorAll('.boom-counts')[0].textContent,'▶ 1 running✋ 1 need you⏸ 1 paused✓ 1 finished1 jobs (0 running)');
+  ui.model.loadList();await flush();
+  t.answer(1,200,env('list',{asOf:1800000090000}));await flush();
+  assert.equal(ui.element.querySelectorAll('.boom-counts')[0].textContent,'▶ 1 running✋ 1 need you✓ 1 finished2 jobs (1 running)','no paused count when the envelope has none');
+  assert.equal(ui.element.querySelectorAll('.boom-group').some(g=>g.dataset.group==='paused'),false);
 });
 
 test('A then B with A late: A\'s reply fills A\'s own slot and never becomes the selection; B is shown',async()=>{

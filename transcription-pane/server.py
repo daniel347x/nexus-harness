@@ -77,7 +77,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
                                   state, read by oc.sh children off the request thread (backup_status.py), reused 45 s
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
-                                    mark locks stay in WSL lock_dir
+                                    mark locks stay in WSL lock_dir; `pauses` (U03): Program Core's pauses in force
+                                    for every program the answer and the rows can show (program_cards.pauses)
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
   GET  /api/program-cards/progress?cores=A,B  the listed programs' progress lines from local cards (the Running strip); local-only
@@ -88,9 +89,11 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
   GET  /api/program-seal           the seal queue (paused, every queued, running and recent entry) and the last
                                    status scan (every unsealed program's status word, 🗄️, and the seal-note check)
-  POST /api/program-seal           {schemaVersion 1, action seal | unseal | cancel | resume | dismiss, …}: queue a
-                                   Seal (items [{core, outcome, clear_star}], via, batch), an Unseal/Undo (cores,
-                                   via), cancel not-started entries, Resume after a pause, forget shown rows
+  POST /api/program-seal           {schemaVersion 1, action seal | unseal | release | release_revoke | pause |
+                                   unpause | cancel | resume | dismiss, …}: queue a Seal (items [{core, outcome,
+                                   clear_star}], via, batch), a Release or its Revoke, a ⏸ Pause or ▶ Unpause (one
+                                   item [{core}], never a batch), an Unseal/Undo (cores, via), cancel not-started
+                                   entries, Resume after the queue's own pause, forget shown rows
   GET  /api/view/roots            View's recent roots (the outer history), shared by the phone and the desktop:
                                   each root's card, most recently used first; same origin policy as /m
   POST /api/view/roots            {schemaVersion 1, op visit|open|save|note|remove|limit, …}: one change, answered
@@ -211,6 +214,9 @@ _session_universe = UniverseEvidence()
 _program_cards = ProgramCards()
 _seal_queue = None  # the one SealQueue; main() creates and starts it, tests attach their own to the server
 _seal_scan = None   # the status scan thread (SealScan); main() starts it
+# Program Core's pauses (U03 [ap:2UPBBM] §5.4, program_cards.pauses: one read of Meta's index, read-only); main()
+# wires it, so a test that imports this module never opens the live store; tests attach server.pause_reader.
+_pause_reader = None
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
@@ -3816,14 +3822,41 @@ class Handler(BaseHTTPRequestHandler):
                 'queue': queue.status() if queue else None,
                 'scan_as_of': scan.status()['as_of'] if scan else None}
 
+    def _pauses(self, cards, pins, evidence, core=None):
+        """Program Core's pauses in force (U03 [ap:2UPBBM] §5.4: program_cards.pauses, one read of Meta's index, never
+        a root note) for one program, or for every program the cards answer and the rows can show: the local cards'
+        (their file names only, no card read), the starred programs, the session universe's and the status scan's (an
+        unsealed program outside the live list). {} when no reader is wired or Program Core cannot answer: no pause is
+        shown, never one guessed (§7)."""
+        reader = getattr(self.server, 'pause_reader', None) or _pause_reader
+        if reader is None:
+            return {}
+        cores = {core} if core else set()
+        if not core:
+            try:
+                with os.scandir(cards.folder) as names:
+                    cores.update(entry.name[:-5] for entry in names if re.fullmatch(r'[A-Z0-9]{6}\.json', entry.name))
+            except (AttributeError, OSError):
+                pass  # no local cards folder: the other sources still name every program the rows can show
+            cores.update(key[len('program:'):] for key in pins.all() if key.startswith('program:'))
+            cores.update(row['program'] for side in evidence.snapshot() for row in side
+                         if isinstance(row.get('program'), str))
+            scan = getattr(self.server, 'seal_scan', None) or _seal_scan
+            cores.update(row['core'] for row in (scan.status()['programs'] if scan else ())
+                         if isinstance(row, dict) and isinstance(row.get('core'), str))
+        try:
+            return reader(sorted(cores)) or {}
+        except Exception:  # noqa: BLE001 — Program Core unreadable: the cards answer still comes, without pauses
+            return {}
+
     # @beacon[
     #   id=opc-pane@Handler._program_seal_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m-guarded seal route: GET the queue; POST queues Seal, Release or Revoke release (single or batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after a pause or forgets shown rows. It never runs a script itself: the one SealQueue worker does.,
+    #   comment=The /m-guarded seal route: GET the queue; POST queues Seal, Release or Revoke release (single or batch), ⏸ Pause or ▶ Unpause (U03: one program, never a batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after the queue's own pause or forgets shown rows. It never runs a script itself: the one SealQueue worker does.,
     # ]
     def _program_seal_route(self, query):
-        """Seal, Release, their Undo, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
+        """Seal, Release, Pause, their Undo, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
         try:
             self._claude_origin()
             queue = getattr(self.server, 'seal_queue', None) or _seal_queue
@@ -3844,7 +3877,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, 'schema', 'a seal request needs schemaVersion 1')
             action = args.get('action')
             try:
-                if action in ('seal', 'release', 'release_revoke'):
+                if action in ('seal', 'release', 'release_revoke', 'pause', 'unpause'):
                     items = args.get('items')
                     if not isinstance(items, list) or not items or len(items) > 1000:
                         raise ValueError(f'{action} needs 1-1000 items')
@@ -3868,7 +3901,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('dismiss needs ids')
                     result = {'dismissed': queue.dismiss(set(map(str, ids)))}
                 else:
-                    raise ValueError('action must be seal, unseal, release, release_revoke, cancel, resume or dismiss')
+                    raise ValueError('action must be seal, unseal, release, release_revoke, pause, unpause, cancel, '
+                                     'resume or dismiss')
             except (ValueError, TypeError, QueueError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, **result, **self._seal_block()})
@@ -3883,7 +3917,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact. GET /api/program-cards/progress?cores=… answers the listed programs' progress lines from local cards for the Running strip, never Workflowy.,
+    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence and Program Core's pauses (U03: _pauses, program_cards.pauses over every program the answer and rows can show; the answer's pauses block, and Clear all forgettable never clears a paused program) through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact. GET /api/program-cards/progress?cores=… answers the listed programs' progress lines from local cards for the Running strip, never Workflowy.,
     # ]
     def _program_cards_route(self, path, query):
         """Active favorite cards, local progress, one bounded fresh read, and lossless program Clear/Undo."""
@@ -3908,7 +3942,8 @@ class Handler(BaseHTTPRequestHandler):
                 if 'fresh' in q:
                     checked = pane_program_cards.fresh(cards, core,
                                 getattr(self.server, 'glimpse_client_factory', GlimpseClient))
-                answer = pane_program_cards.snapshot(cards, pins, evidence, core)
+                answer = pane_program_cards.snapshot(cards, pins, evidence, core,
+                                                     pauses=self._pauses(cards, pins, evidence, core))
                 if checked is not None:
                     answer['fresh_status'] = checked
                 answer['seals'] = self._seal_block()
@@ -3942,7 +3977,9 @@ class Handler(BaseHTTPRequestHandler):
                 operation = given or uuid.uuid4().hex
                 if path.endswith('/clear'):
                     if set(args) == {'schemaVersion', 'group'} and args['group'] == 'forgettable':
-                        groups = pane_program_cards.snapshot(cards, pins, evidence)['groups']
+                        # the same grouping as the cards answer, its pauses included: a paused program is never cleared
+                        groups = pane_program_cards.snapshot(cards, pins, evidence,
+                                                             pauses=self._pauses(cards, pins, evidence))['groups']
                         cores = next(g['programs'] for g in groups if g['key'] == 'forgettable')
                         cores = [program['core'] for program in cores]
                     elif set(args) == {'schemaVersion', 'cores'} and isinstance(args['cores'], list):
@@ -5418,7 +5455,9 @@ def main() -> int:
     # that imports this module never opens the live store.
     import oc_meta
     _opencode_programs.places = _claude_reader.places = oc_meta.places
-    global _seal_queue, _seal_scan
+    global _seal_queue, _seal_scan, _pause_reader
+    import program_cards
+    _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)

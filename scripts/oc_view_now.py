@@ -51,7 +51,10 @@ WORKER_LINES = 8             # busy workers listed per program in verbose
 SCAN = 400                   # newest assistant messages scanned for text and the latest tool call
 API_SECONDS = 20.0           # the API listing's deadline when the database cannot be read
 EASTERN = ZoneInfo("America/New_York")
-GLYPH = {"running": "▶", "needs_you": "⏸", "finished": "✓"}
+# The row groups, in their order: ⏸ means paused (Dan's mark, Program Core's answer: U03 [ap:2UPBBM] §5.5) and nothing
+# else; Needs you is ✋
+GLYPH = {"running": "▶", "needs_you": "✋", "paused": "⏸", "finished": "✓"}
+ORDER = {group: n for n, group in enumerate(GLYPH)}
 TRIMMED = "📦 trimmed (in History)"   # a program whose conversations History says were all trimmed
 WINDOW_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mhd]?)\Z", re.I)
 
@@ -332,7 +335,7 @@ class Row:
     kind: str                 # program · job · session
     handle: str
     title: str
-    group: str                # running · needs_you · finished
+    group: str                # running · needs_you · paused · finished
     reason: str
     updated: float
     busy: list
@@ -424,13 +427,13 @@ def job_kind(lead, launched=frozenset()) -> str:
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Meta's grouping (rules.ViewEntries) groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals and stars. Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
+#   comment=Meta's grouping (rules.ViewEntries) groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals stars and Program Core's pause (program_cards.pauses: a paused program is the paused ⏸ group, busy or not, its lead showing any work; Needs you is ✋). Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
     from oc_pins import SessionPins
     from engine.meta.rules import ViewEntries, lifecycle
-    from program_cards import ProgramCards, core_of, group
+    from program_cards import ProgramCards, core_of, group, pauses
     import oc_seal_ledger
     now_ms = now_ms or time.time() * 1000
     cards = cards or ProgramCards()
@@ -443,6 +446,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     except Exception:  # noqa: BLE001
         seals = {}
     inventory = ViewEntries(window.sessions)
+    paused = pauses([e.key[1] for e in inventory.job_recent if e.key[0] == "program"])   # Program Core's, one read
     status = {sid: state for sid, state in window.status.items() if window.status_ok or sid.startswith("cc-")}
     # A Conductor a job's lead launched is newer than that lead: the window back to the oldest lead holds them all.
     leads = [((e.leads or e.members)[0].get("time") or {}).get("created")
@@ -461,13 +465,16 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             mark = (pins.get("program:" + core) or {}).get("mark")
             live = True if busy else False if all(value == "ok" for value in window.source_status.values()) else None
             verdict, reason = group(card, live=live, quiet_since=(e.updated / 1000) if e.updated else None,
-                                    sealed=life, mark=mark)
+                                    sealed=life, mark=mark, pause=paused.get(core))
             lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
             number = e.numbers.get(lead["id"]) if lead else None
             title = (card or {}).get("title") or _name(e.label)
             # Need you = stopped mid-way (halted, stuck, kept). A done program whose card still owes follow-ups
-            # is finished, its Owed shown on its row: the card's own needs_you also covers those.
-            if busy or verdict == "running":
+            # is finished, its Owed shown on its row: the card's own needs_you also covers those. Paused is Program
+            # Core's status, busy or not (a member working shows on its lead).
+            if verdict == "paused":
+                kind = "paused"
+            elif busy or verdict == "running":
                 kind = "running"
             elif verdict == "needs_you" and not reason.startswith("owed"):
                 kind = "needs_you"
@@ -484,8 +491,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
                             "running" if busy else "finished", "", e.updated, busy, lead, None, e,
                             first=first_activity(e.members) if job else None,
                             program_kind=job_kind(lead, launched) if job else None))
-    order = {"running": 0, "needs_you": 1, "finished": 2}
-    rows.sort(key=lambda r: (order[r.group], -r.updated))
+    rows.sort(key=lambda r: (ORDER[r.group], -r.updated))
     return rows
 
 
@@ -542,10 +548,14 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
                 parts.append(f"owed {len(row.owed)}")
             if row.markers:
                 parts.append(row.markers[0] + (f" (+{len(row.markers) - 1} more sessions)" if len(row.markers) > 1 else ""))
-        elif row.group == "needs_you":
-            parts += [row.reason.split(" · ")[0], TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
+        elif row.group in ("needs_you", "paused"):
+            # paused: 'paused since Dec 5' and, for a halted card, '· halted' (its question waits on its card)
+            said = " · ".join(row.reason.split(" · ")[:2 if row.group == "paused" else 1])
+            parts += [said, TRIMMED if row.trimmed and not row.lead else lead_text(row, status, now_ms)]
             if row.trimmed and row.lead:
                 parts.append(TRIMMED)
+            if row.group == "paused" and others:
+                parts.append(f"+{len(others)} busy")
             parts += facts
             if row.owed:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
@@ -578,6 +588,8 @@ def select_rows(rows: list[Row], *, show_all=False, expanded=()) -> Selection:
     programs = [r for r in rows if r.kind == "program"]
     jobs = [r for r in rows if r.kind != "program"]
     counts = {g: sum(r.group == g for r in programs) for g in GLYPH}
+    if not counts["paused"]:     # counted only when a program is paused: a snapshot with none reads exactly as before
+        del counts["paused"]
     counts.update(jobs=len(jobs), runningJobs=sum(r.group == "running" for r in jobs))
     finished = [r for r in programs if r.group == "finished"]
     shown_finished = finished if show_all else finished[:FINISHED_SHOWN]
@@ -606,7 +618,8 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
     selection = selection or select_rows(rows, show_all=show_all, expanded=expanded)
     counts, omitted = selection.counts, selection.omitted
     head = (f"{title or 'NOW · active in the last ' + spec} · {counts['running']} running · {counts['needs_you']} need you · "
-            f"{counts['finished']} finished · {counts['jobs']} Manager jobs/sessions ({counts['runningJobs']} running)"
+            + (f"{counts['paused']} paused · " if counts.get("paused") else "")
+            + f"{counts['finished']} finished · {counts['jobs']} Manager jobs/sessions ({counts['runningJobs']} running)"
             f" · {eastern_stamp(now_ms)}")
     lines = [head] + [f"note: {brief(n, 200)}" for n in window.notes]
     if any(value != "ok" for value in window.source_status.values()):
@@ -638,7 +651,7 @@ def starred_beyond(rows: list[Row], cards=None) -> list[str]:
     """Starred programs whose card says they need Dan but which the window did not list (local stores only)."""
     from oc_pins import SessionPins
     from engine.meta.rules import lifecycle
-    from program_cards import ProgramCards, core_of, group
+    from program_cards import ProgramCards, core_of, group, pauses
     import oc_seal_ledger
     try:
         pins, seals = SessionPins().all(), oc_seal_ledger.read()
@@ -646,6 +659,8 @@ def starred_beyond(rows: list[Row], cards=None) -> list[str]:
         return []
     cards = cards or ProgramCards()
     listed = {core_of(r.handle) for r in rows if r.kind == "program"}
+    starred = [core_of(key.split(":", 1)[1]) for key in pins if key.startswith("program:")]
+    paused = pauses([core for core in starred if core not in listed])   # a paused program's question waits: not here
     out = []
     for key, pin in sorted(pins.items(), key=lambda kv: (kv[1].get("pinned_at") or 0, kv[0])):
         if not key.startswith("program:"):
@@ -655,7 +670,8 @@ def starred_beyond(rows: list[Row], cards=None) -> list[str]:
             continue
         card = cards.load(core)
         verdict, reason = group(card, live=None, quiet_since=None, mark=pin.get("mark"),
-                                sealed=lifecycle(seals.get(core), request=(card or {}).get("seal_request")))
+                                sealed=lifecycle(seals.get(core), request=(card or {}).get("seal_request")),
+                                pause=paused.get(core))
         if verdict == "needs_you" and not reason.startswith("owed"):
             out.append(f"[ap:{core}]")
     return out
@@ -959,11 +975,13 @@ def mark_relays(rows: list[Row]):
 
 
 def _named_row(handle: str, cards) -> Row:
-    """A named program with no session in sight: its card alone."""
-    from program_cards import core_of, group
-    card = cards.load(core_of(handle))
-    verdict, reason = group(card, live=False, quiet_since=None, sealed=None, mark=None)
+    """A named program with no session in sight: its card alone, and Program Core's pause."""
+    from program_cards import core_of, group, pauses
+    core = core_of(handle)
+    card = cards.load(core)
+    verdict, reason = group(card, live=False, quiet_since=None, sealed=None, mark=None, pause=pauses([core]).get(core))
     return Row(("program", handle), "program", handle, (card or {}).get("title") or "name unavailable",
+               "paused" if verdict == "paused" else
                "needs_you" if verdict == "needs_you" and not reason.startswith("owed") else "finished",
                reason + " · no session observed", 0, [], None, None, None, card,
                list(((card or {}).get("owed") or {}).get("items") or []))
@@ -1028,8 +1046,7 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
                        entry["reason"], history[core]["last"], [], None, None, None, loaded.get(core),
                        list(entry["owed"]), entry["sealed"], trimmed=True, program_kind=entry["kind"])
                    for core, entry in ((core, entries[core]) for core in added)]
-    order = {"running": 0, "needs_you": 1, "finished": 2}
-    return sorted(rows, key=lambda r: (order[r.group], -r.updated))
+    return sorted(rows, key=lambda r: (ORDER[r.group], -r.updated))
 
 
 # @beacon[

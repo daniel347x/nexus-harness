@@ -201,23 +201,25 @@ HINT = "This is a hint. It might not be correct."
 #   id=oc-archive-alerts@notice_class,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix Keep and ordinary protection waits are held on purpose and a full program with known empty work days and no live work or release waits on Dan's word. Unknown or mixed faulty evidence never becomes a deliberate hold.,
+#   comment=Classify retained material for the daily notice without changing archive eligibility: specific faults need a fix Keep and ordinary protection waits are held on purpose and a full program with known empty work days and no live work or release waits on Dan's word. Dan's pause (U03 2UPBBM §6.5, A4) is his own mark, never a question back to him: a quick seal held with hold_kind paused is silent like the age hold, and a full program's row carrying paused is held on purpose, never waiting on Dan (a fault in it still needs a fix). Unknown or mixed faulty evidence never becomes a deliberate hold.,
 # ]
 def notice_class(row, section="programs"):
-    """needs_a_fix, held_on_purpose, waiting_on_dan, or None for the ordinary quick age hold.
+    """needs_a_fix, held_on_purpose, waiting_on_dan, or None for the ordinary quick age or pause hold.
 
     Only structured facts from the plan establish inactivity. Old receipts without them remain unclassified faults,
-    not a guessed release request. These labels neither authorize nor perform a release, seal, freeze or delete.
+    not a guessed release request. Dan's pause is his own word, so a program it holds is never asked about again:
+    silent as a quick seal's hold, held on purpose as a full program (unless a fault needs a fix whatever the pause).
+    These labels neither authorize nor perform a release, seal, freeze or delete.
     """
     outcome = row.get("outcome")
     if section == "quick_seals" and outcome == "held":
-        if row.get("hold_kind") == "age":
+        if row.get("hold_kind") in ("age", "paused"):
             return None
         if row.get("hold_kind") == "keep" or str(row.get("why") or "").startswith("explicit Keep mark"):
             return "held_on_purpose"
     if section != "programs" or hold_class(row):
         return "needs_a_fix"
-    if outcome == "quick":
+    if outcome == "quick" or row.get("paused"):
         return "held_on_purpose"
     facts, wait = row.get("freeze_facts") or {}, row.get("waiting") or {}
     if not facts:
@@ -251,10 +253,11 @@ def still_large(row):
 #   id=oc-archive-alerts@program_issue,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Name every retained program with archived and remaining size and its cause. Held-on-purpose lines name ripe material under the 1 MiB cut line as well as protection waits. Only needs-a-fix lines carry repair hints; ordinary waits and programs waiting on Dan's word never request a repair or authorize a release.,
+#   comment=Name every retained program with archived and remaining size and its cause. Held-on-purpose lines name ripe material under the 1 MiB cut line as well as protection waits. Only needs-a-fix lines carry repair hints; ordinary waits and programs waiting on Dan's word never request a repair or authorize a release. A program Dan has paused reads paused by Dan since …, its Release his choice, no seal offered; an unpaused one waiting on Dan offers leave it as it is, ⏸ Pause, Release or Seal, none inferred.,
 # ]
 def program_issue(row, extra=""):
-    """A named sized line; a repair hint only for a fault, never for a deliberate or inactive-program wait."""
+    """A named sized line; a repair hint only for a fault, never for a deliberate or inactive-program wait; never a
+    Seal choice for a program Dan has paused (U03 A4)."""
     title = (row.get("title") or "").split(" · ", 1)[-1]
     title = title if len(title) <= 60 else title[:59] + "…"
     remaining = size_text(row)
@@ -268,9 +271,17 @@ def program_issue(row, extra=""):
     category = notice_class(row)
     if category == "waiting_on_dan":
         why = "no work days recorded and no work in flight; the program stays live"
-        hint = ("leave it paused, or ask Dan whether to Release its already-frozen pages or Seal the program; "
-                "no release or seal is inferred")
+        hint = ("leave it as it is, or ask Dan whether to ⏸ Pause it, Release its already-frozen pages or Seal the "
+                "program; no pause, release or seal is inferred")
         return f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why} · Choice: {hint}"
+    if category == "held_on_purpose" and row.get("paused"):
+        from program_cards import since_day
+        pause = row["paused"] if isinstance(row["paused"], dict) else {}
+        said = str(pause.get("why") or "paused since " + since_day(pause.get("since")))
+        if said.startswith("paused since"):     # Program Core's answer; a pause it could not tell is never his word
+            said = said.replace("paused", "paused by Dan", 1)
+        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
+                f"{said} · Release of its already-frozen pages stays his choice · no seal is offered")
     if category == "held_on_purpose":
         why = ("a quick program leaves whole when sealed, never by a cut" if row.get("outcome") == "quick" else
                "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {})))

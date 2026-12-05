@@ -170,6 +170,170 @@ def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
     assert not asyncio.run(st.unsealed(wf, ['SESS300'], seals_dock='DOCK'))['warnings']
 
 
+# --------------------------------------------------- U03: Dan's pause in the scan, its words and pause_hold (§5.4, §5.5)
+
+
+def paused_root(state='done', **kw):
+    from test_engine_meta import pause_block
+    return quick_root(state) + pause_block(**kw)
+
+
+def done_card():
+    return {'title': 'Card', 'result': {'state': 'done', 'at': 10, 'text': 'did it'}, 'owed': {'items': []}}
+
+
+def in_force():
+    from test_engine_meta import PAUSED
+    return {'in_force': True, 'since': PAUSED, 'by': 'Dan', 'via': 'app:desktop', 'why': 'the trial',
+            'ref': None, 'ended': None}
+
+
+def ended_by_unpause():
+    from test_engine_meta import PAUSED
+    return {'in_force': False, 'since': PAUSED, 'by': 'Dan', 'via': 'app:desktop', 'why': 'the trial', 'ref': None,
+            'ended': {'by': 'unpause', 'at': PAUSED + 60}}
+
+
+def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True):
+    """The real Program Core (Meta) over one root holding this note (test_engine_meta's in-memory adapters), handed to
+    the readers through oc_meta.open_meta, which the conftest fence refuses. ``card``: the 📇 card the root's records
+    read (a resume stamp among them)."""
+    import oc_meta
+    from test_engine_meta import P, meta_indexed, meta_over
+    build = meta_indexed if indexed else meta_over
+    meta = build(roots={P: {'name': f'{P} ⚡ QUICK PROGRAM · Demo', 'note': note, 'registry': []}}, claude=list(claude))
+    if card is not None:
+        meta.feeds['records'].cards[P] = card
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    return meta
+
+
+def scan_one(wf, core, card=None):
+    return asyncio.run(st.scan([core], wf, cards={core: card} if card else None, latest={}))[0]
+
+
+def test_u03_status_word_reads_program_cores_pause_first_and_without_one_is_unchanged():
+    """§5.5: Program Core's pause in the scan's words: in force → Paused for a quick and a full program alike (beating
+    live work and a done card); a pause it cannot read → Status unknown; no pause → exactly the word before U03."""
+    quick, full = st.parse_root(quick_root('done')), st.parse_root(FULL_ROOT)
+    for parsed in (quick, full):
+        assert st.status_word(parsed, done_card(), False) == 'Finished'
+        assert st.status_word(parsed, done_card(), False, pause=None) == 'Finished'
+        assert st.status_word(parsed, done_card(), True, pause=in_force()) == 'Paused'
+        assert st.status_word(parsed, done_card(), False, pause=in_force()) == 'Paused'
+        assert st.status_word(parsed, done_card(), False, pause={'unknown': 'its program_pause block is doubled '
+                                                                           '(2 blocks)'}) == 'Status unknown'
+        assert st.status_word(parsed, done_card(), False, pause=ended_by_unpause()) == 'Finished'
+
+
+def test_u03_record_finished_is_false_for_a_paused_done_card_and_true_without():
+    """§5.5, A1: the record never says finished while Dan's pause holds it (a done card, a done quick_state), so a
+    resume's outcome rule can never read it finished; without a pause, or once the pause ended, the same record does."""
+    from test_engine_meta import PAUSED
+    for parsed in (st.parse_root(quick_root('done')), st.parse_root(FULL_ROOT)):
+        assert st.record_finished(parsed, done_card()) is True
+        assert st.record_finished(parsed, done_card(), None) is True
+        assert st.record_finished(parsed, done_card(), in_force()) is False
+        assert st.record_finished(parsed, done_card(), {'unknown': 'its program_pause block is doubled (2 blocks)'}) is False
+        assert st.record_finished(parsed, done_card(), ended_by_unpause()) is True
+        assert st.record_finished(parsed, done_card(), {'in_force': False, 'since': PAUSED, 'ended':
+                                                        {'by': 'seal', 'at': PAUSED + 5}}) is True
+
+
+def test_u03_parse_root_exposes_dans_pause_record_and_none_with_no_block():
+    """§5.4: parse_root only says whether the root holds a block: the record as written, so a caller knows to ask
+    Program Core; None with no block; a block it cannot read is a dict (a problem), never None read as unpaused."""
+    from test_engine_meta import pause_record
+    assert st.parse_root(quick_root('done'))['pause'] is None and st.parse_root(FULL_ROOT)['pause'] is None
+    assert st.parse_root(None)['pause'] is None and st.parse_root('')['pause'] is None
+    record = st.parse_root(paused_root())['pause']
+    assert record == pause_record()
+    assert (record['by'], record['via'], record['paused_at']) == ('Dan', 'app:desktop', record['paused_at'])
+    from test_engine_meta import pause_block
+    doubled = st.parse_root(paused_root() + pause_block())['pause']
+    assert set(doubled) == {'problem'} and 'is doubled' in doubled['problem']
+
+
+def test_u03_scan_of_a_paused_root_reads_paused_and_never_accepts(monkeypatch):
+    """§5.5: a root holding the block asks Program Core's index; its pause in force makes the word and status Paused
+    (never Finished) and finished/accepts false, with the pause's since/by/via and the underlying status the same facts
+    give unpaused. The same root without a block is Finished and accepts (it would seal completed otherwise)."""
+    from test_engine_meta import C1, PAUSED, card
+    note = paused_root()
+    core_over(monkeypatch, note=note, claude=[card(C1, program='[ap:PROG01]', title='[ap:PROG01]-001 · Demo',
+                                                   created=PAUSED - 3600)])
+    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', note, None, False)}), 'PROG01',
+                   done_card())
+    assert (row['word'], row['status'], row['finished'], row['accepts']) == ('Paused', 'Paused', False, False)
+    assert (row['paused']['since'], row['paused']['by'], row['paused']['via']) == (PAUSED, 'Dan', 'app:desktop')
+    assert row['paused']['in_force'] is True and row['paused']['underlying'] == 'done'
+    calm = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', quick_root('done'), None, False)}),
+                    'PROG01', done_card())              # no block: Program Core is not asked, the word as before
+    assert (calm['word'], calm['finished'], calm['accepts'], calm['paused']) == ('Finished', True, True, None)
+
+
+def test_u03_scan_holds_a_paused_root_as_status_unknown_when_program_core_cannot_answer():
+    """§5.4's fail-closed rule in the scan: a root holding a block whose Program Core cannot answer (the conftest fence:
+    the live Meta is never opened) reads Status unknown, never Finished and never accepts, its paused field saying why."""
+    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', paused_root(), None, False)}),
+                   'PROG01', done_card())
+    assert (row['word'], row['status'], row['finished'], row['accepts']) == ('Status unknown', 'Status unknown',
+                                                                            False, False)
+    assert set(row['paused']) == {'unknown'} and 'Program Core could not answer' in row['paused']['unknown']
+
+
+def test_u03_scan_of_a_root_without_a_block_never_asks_program_core(monkeypatch):
+    """§5.4: only a root holding a pause block asks Program Core; every other row is read exactly as before, its paused
+    field None, and the opener is never reached (patched to fail if it is)."""
+    import oc_meta
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
+    row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': done_card()}, latest={}))[0]
+    assert (row['status'], row['finished'], row['accepts'], row['paused']) == ('Finished', True, True, None)
+
+
+def test_u03_pause_hold_asks_nothing_without_a_block(monkeypatch):
+    """§5.4: pause_hold's first answer: a root whose note holds no pause block is None and Program Core is not asked."""
+    import oc_meta
+    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    for note in (quick_root('running'), FULL_ROOT, None, ''):
+        assert asyncio.run(st.pause_hold('PROG01', note)) is None
+
+
+def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_force(monkeypatch):
+    """§5.4: with a block, pause_hold asks Program Core fresh: in force → since and 'paused since …'; ended by the
+    unpause the record holds, or by a resume (the 📇 card's stamp) → None; no answer, an unknown pause, or a view that
+    reads no pause in a root holding one → a pause counted in force, since None ('paused as far as can be told')."""
+    import oc_meta
+    from test_engine_meta import PAUSED, pause_block
+    note = paused_root()
+    core_over(monkeypatch, note=note, indexed=False)
+    held = asyncio.run(st.pause_hold('PROG01', note))
+    assert held['since'] == PAUSED and held['why'].startswith('paused since ')
+    lifted = paused_root(lifted=PAUSED + 60)
+    core_over(monkeypatch, note=lifted, indexed=False)
+    assert asyncio.run(st.pause_hold('PROG01', lifted)) is None
+    meta = core_over(monkeypatch, note=note, indexed=False)
+    meta.feeds['records'].cards['[ap:PROG01]'] = {'owed': {'items': []}, 'resumed_at': PAUSED + 30}
+    assert asyncio.run(st.pause_hold('PROG01', note)) is None
+    core_over(monkeypatch, note=quick_root('done'), indexed=False)         # its read did not see the block
+    told = asyncio.run(st.pause_hold('PROG01', note))
+    assert told == {'since': None, 'why': 'paused as far as can be told: Program Core read no pause in a root that '
+                                          'holds one'}
+    doubled = paused_root() + pause_block()
+    core_over(monkeypatch, note=doubled, indexed=False)
+    unknown = asyncio.run(st.pause_hold('PROG01', doubled))
+    assert unknown['since'] is None and unknown['why'].startswith('paused as far as can be told: its pause block is '
+                                                                  'doubled (2 blocks)')
+
+    def refuse(**_):
+        raise RuntimeError('the live Meta is never opened')
+    monkeypatch.setattr(oc_meta, 'open_meta', refuse)
+    down = asyncio.run(st.pause_hold('PROG01', note))
+    assert down['since'] is None and down['why'].startswith('paused as far as can be told: Program Core could not '
+                                                            'answer (RuntimeError')
+
+
 def test_accepts_and_session_star_counts(monkeypatch):
     wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
     card = {'result': {'state': 'done', 'at': 1}, 'owed': {'items': []}}

@@ -2,6 +2,8 @@
 
 Workflowy owns the text. ProgramCards.write is the text-writing door's plumbing;
 sync heals the local projection, and resume changes only its local resume stamp.
+The card rule (group) groups a program by its card, its lifecycle and its pause,
+each Program Core's reading; pauses() is the callers' one read of the pause.
 All times in JSON are epoch seconds; note stamps are Eastern, to the minute.
 See docs/program-cards.md for the locked wire contract and consumer recipe.
 """
@@ -30,8 +32,8 @@ import mark_files
 SCHEMA_VERSION = 1
 CARD_TAG = 'prog-card'
 FOOTER = 'Kept by oc.sh card · a hand edit shows the next time the card is opened.'
-GROUPS = ('needs_you', 'running', 'forgettable', 'unjudged')
-GROUP_TITLES = ('Needs you', 'Running', 'Finished and forgettable', 'Not yet judged')
+GROUPS = ('needs_you', 'running', 'paused', 'forgettable', 'unjudged')
+GROUP_TITLES = ('Needs you', 'Running', 'Paused', 'Finished and forgettable', 'Not yet judged')
 PARTS = ('purpose', 'progress', 'result', 'seal_request', 'reports', 'owed')
 # Each part's heading in the note; the Seal part is the program's typed request that the Manager seal it (R8 of
 # [ap:R8L9XH]), never an Owed line. It sits after Result so a reader older than it reads it as the Result's last lines.
@@ -485,14 +487,78 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
     return cards[0] if cards else None
 
 
+def since_day(at) -> str:
+    """'Dec 5' (Eastern), with the year when it is not this year's: the day a pause began, in the words of [ap:2UPBBM]
+    §5.5 (*paused · since Dec 5*); '?' for a time Program Core does not give."""
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return '?'
+    day = datetime.fromtimestamp(at, EASTERN)
+    return f'{day:%b} {day.day}' + ('' if day.year == datetime.now(EASTERN).year else f', {day.year}')
+
+
+def _paused_reason(card, pause) -> str:
+    """The Paused group's reason: 'paused since Dec 5', and while the card's current Result is a halt, its question
+    too (' · halted · ‹question›'): it waits on its card, parked, never answered by the pause."""
+    reason = 'paused since ' + since_day(pause.get('since'))
+    if card and card.get('purpose') and _current(card) == 'halted':
+        seen = card.get('state_seen') or {}
+        question = seen.get('question') if seen.get('value') == 'halted' else None
+        reason += ' · halted' + (f' · {question}' if question else '')
+    return reason
+
+
+# @beacon[
+#   id=program-cards@pauses,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): one read of its index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
+# ]
+def pauses(cores, *, meta=None) -> dict:
+    """{core: Program Core's pause} for each of ``cores`` whose status Program Core's index reads ``paused`` (an
+    in-force pause, with its ``underlying`` status), from ``meta`` (default: ``oc_meta.open_meta()``, the live store
+    read-only); none asked, none read. Many programs at once, as [ap:2UPBBM] §5.4 says: ``overview()`` for their
+    statuses, then ``program(p)`` for the paused. Program Core unreadable → {}."""
+    def core(handle):
+        try:
+            return core_of(handle)
+        except ValueError:
+            return None
+    wanted = {c for c in map(core, cores or ()) if c}
+    if not wanted:
+        return {}
+    try:
+        if meta is None:
+            import oc_meta
+            meta = oc_meta.open_meta()
+        paused = [c.handle for c in meta.overview().programs if c.status == 'paused' and core(c.handle) in wanted]
+    except Exception:  # noqa: BLE001 — Program Core unreadable: no pause is shown, never one guessed
+        return {}
+    found = {}
+    for handle in paused:
+        try:
+            view = meta.program(handle)
+        except Exception:  # noqa: BLE001 — that program unread now: shown as its card says
+            continue
+        if view.status == 'paused' and (view.pause or {}).get('in_force'):
+            found[core(handle)] = view.pause
+    return found
+
+
 # @beacon[
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
+#   comment=The sole five-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request), its pause (pause=, every caller passing meta.program(p).pause, U03 2UPBBM §6.8) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a pause in force is the group Paused (reason paused since …, with a halted card's question), outranking halt/Owed/Keep/done but never a stopped or completed seal; a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
-def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
+def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
+
+    `pause` is Program Core's pause for the program (``meta.program(p).pause``, as ``pauses`` reads it; None: never
+    paused, or not read paused): in force, the program is Paused, reason 'paused since Dec 5' (and, while its card's
+    current Result is a halt, ' · halted · ‹question›': the question waits on its card), whatever its card, liveness,
+    Owed or Keep say; a stopped or a completed seal still outranks it. A pause Program Core cannot read
+    (``{'unknown': why}``) is never read paused or unpaused: Not yet judged. Without a pause the answer is exactly
+    as before it.
 
     `sealed` is the program's lifecycle, Program Core's one reading
     (engine.meta.rules.lifecycle over the seal index line and the card's typed
@@ -517,6 +583,11 @@ def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     if outcome == 'stopped':
         return ('needs_you', 'kept') if mark == 'keep' else ('forgettable', 'sealed · stopped')
     sealed = outcome == 'completed'
+    if pause and not sealed:                         # Dan's ⏸ (U03): a seal, stopped or completed, outranks it
+        if pause.get('in_force'):
+            return 'paused', _paused_reason(card, pause)
+        if 'unknown' in pause:
+            return 'unjudged', 'its pause cannot be read: ' + str(pause['unknown'])[:160]
     if not card or not card.get('purpose'):
         if mark == 'keep':
             return 'needs_you', 'kept'

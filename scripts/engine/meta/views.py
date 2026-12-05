@@ -102,7 +102,7 @@ class ProgramView:
     name: str | None
     kind: str
     promoted: dict | None
-    status: str
+    status: str                   # sealed · paused · running · halted · done · UNKNOWN (rules.program_status)
     launched_by: str | None
     conductor: dict | None        # {session, number, state} | None
     tenures: tuple = ()           # {number, session, state, live}
@@ -116,7 +116,10 @@ class ProgramView:
     version: int = 0
     # the root's records a ring reads (R7 of [ap:2QSGA4]): {quick: {state, result, question} | None (a full program),
     # card: {state, at, text, owed, resumed_at, seal_request} | None (the 📇 card's Result part and its typed seal
-    # request), seal: the root's seal pointer, why: [a record unread], read_at}; None until the step has read the root
+    # request), resumed_at: the 📇 card's resume stamp whatever its Result (U03: a resume ends a pause in every card
+    # state), seal: the root's seal pointer, pause: Dan's pause record as the root holds it (rules.pause_record: None,
+    # the record, or {problem}), pause_dropped: a pause record the root lost without an unpause (rules.pause_dropped),
+    # why: [a record unread], read_at}; None until the step has read the root
     records: dict | None = None
     # its lifecycle from the seal records (R8 of [ap:R8L9XH], rules.lifecycle): {sealed: completed | stopped | None,
     # seal, sealed_at, seal_requested: {by, at, why, fulfilled} | None, problems}
@@ -124,6 +127,11 @@ class ProgramView:
     # what it is doing now ([ap:JRXE4M], rules.program_activity): sealed · working · waiting · resting · no live
     # Conductor · UNKNOWN; a reading, never stored
     activity: str | None = None
+    # its pause (U03, [ap:2UPBBM] §5.2, rules.pause_now): None (never paused) · {unknown: why} (its record cannot be
+    # read; status UNKNOWN) · {in_force, since, by, via, why, ref, ended: None | {by: unpause | seal | resume | work,
+    # at}}, times in epoch seconds; while in force status reads paused and it adds underlying, the status the same
+    # facts give unpaused (a halted one keeps its question in view). Read, never stored
+    pause: dict | None = None
 
 
 @dataclass(frozen=True)

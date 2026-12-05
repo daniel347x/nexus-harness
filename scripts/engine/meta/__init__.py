@@ -122,7 +122,7 @@ class NoSuchSocket(LookupError):
 #   id=engine-meta@Meta,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses; step(now) is the keeper's one look at the three feeds (Claude cards, OpenCode sessions, the write journal) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone in the same meta transaction.,
+#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM); step(now) is the keeper's one look at the three feeds (Claude cards, OpenCode sessions, the write journal) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
 # ]
 class Meta:
     """The read model over one store. ``feeds`` (tests): ``{claude, opencode, journal, records}`` adapters (default:
@@ -163,7 +163,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card: R7), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card and its resume: R7; Dan's pause record, U03, with pause.changed when a re-read finds it changed, never at a program's first sight), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -639,15 +639,26 @@ class Meta:
         return out
 
     def _program_row(self, handle: str, root: dict, out: "_Plan", now: float, *, first: bool = False) -> dict:
+        """A program's index row from its root read now: its registry and the records a ring reads (R7), Dan's pause
+        record among them (U03, ``rules.pause_record``: read here, decided only by ``rules.pause_now``). A re-read that
+        finds the pause record changed records ``pause.changed`` ({now, before}); never ``first`` (a program's first
+        sight, a fresh read). A record the root lost without an unpause stays named (``rules.pause_dropped``)."""
         note = root.get("note") or ""
         rows = self.feeds["records"].registry(handle, note)
         old = index.program(self.store, handle) or {}
+        held = old.get("records") or {}
+        pause = rules.pause_record(note)
         row = {**old, "handle": handle, "core": _core(handle), "root_id": root.get("id") or old.get("root_id"),
                "name": _name(root.get("name")) or old.get("name"), "kind": rules.program_kind(note),
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
-               "records": {"quick": rules.quick_records(note), **self._card(handle), "seal": rules.seal_pointer(note),
+               # a card that cannot be read now keeps the resume last read (_card names it, and leaves it out)
+               "records": {"quick": rules.quick_records(note), "resumed_at": held.get("resumed_at"),
+                           **self._card(handle), "seal": rules.seal_pointer(note), "pause": pause,
+                           "pause_dropped": rules.pause_dropped(held.get("pause"), pause, held.get("pause_dropped")),
                            "read_at": now}}
+        if not first and old and held.get("pause") != pause:
+            out.events.append(("pause.changed", now, {"program": handle, "now": pause, "before": held.get("pause")}))
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
         row["conductor"], row["conductor_n"] = self._remembered(old, tenures)
         before = {t["number"]: t for t in index.tenures(self.store, handle)}
@@ -668,10 +679,13 @@ class Meta:
             self._program_row(handle, root, out, now)
 
     def _card(self, handle: str) -> dict:
-        """The 📇 card's Result part (``rules.card_records``) from its local file; an unread card is named in ``why``
-        (a ring decided on it says so), never guessed."""
+        """The 📇 card's Result part (``rules.card_records``) and its resume stamp whatever its Result (``resumed_at``:
+        U03, a resume ends a pause in every card state) from its local file; an unread card is named in ``why`` (a ring
+        decided on it says so), never guessed, and its resume is left out (the row keeps the one last read)."""
         try:
-            return {"card": rules.card_records(self.feeds["records"].card(handle)), "why": []}
+            card = self.feeds["records"].card(handle)
+            return {"card": rules.card_records(card),
+                    "resumed_at": card.get("resumed_at") if isinstance(card, dict) else None, "why": []}
         except Exception as error:  # noqa: BLE001 — named: doubt, never a pick
             return {"card": None, "why": [f"its card could not be read ({type(error).__name__}: "
                                           f"{' '.join(str(error).split())[:100]})"]}
@@ -721,9 +735,11 @@ class Meta:
                     out.legs[socket] = {**known, "node": child["id"]}
                 continue
             status = title["status"] if title["status"] in rules.LEG_STATES else "dispatched"
+            # dispatched_at is the socket node's created time as the record gives it, or none: never this pass's
+            # clock, since a leg's dispatch is the work that ends a pause (U03, rules.worked_at)
             row = {"socket": socket, "program": handle, "line": title["line"], "leg": title["leg"],
                    "title": _name(name), "status": status, "heading": None, "result": None,
-                   "node": child.get("id"), "dispatched_at": _epoch(child.get("created")) or now, "started_at": None,
+                   "node": child.get("id"), "dispatched_at": _epoch(child.get("created")), "started_at": None,
                    "landed_at": None, "worker": None, "read_at": now}
             out.legs[socket] = row
             if announce:
@@ -1150,8 +1166,8 @@ class Meta:
         # its lifecycle from the seal records (R8): the seal index line read now (a local file), the root's pointer and
         # the card's typed request as the step last read them
         records = row.get("records") or {}
-        lifecycle = rules.lifecycle(_quiet(self.feeds["records"].seal, handle) if hasattr(self.feeds["records"], "seal")
-                                    else None, records.get("seal"), (records.get("card") or {}).get("seal_request"))
+        seal_line = (_quiet(self.feeds["records"].seal, handle) if hasattr(self.feeds["records"], "seal") else None)
+        lifecycle = rules.lifecycle(seal_line, records.get("seal"), (records.get("card") or {}).get("seal_request"))
         problems.extend(lifecycle["problems"])
         if row.get("status") == "sealed" and not lifecycle["sealed"]:
             problems.append("its quick_state says sealed, but no seal record does: read as not sealed")
@@ -1185,8 +1201,22 @@ class Meta:
         support = tuple(m["id"] for m in members if m["id"] != row.get("conductor") and m["id"] not in registry
                         and m.get("socket") not in on_legs)
         busy = any(m.get("busy") for m in members)
-        status = rules.program_status(lifecycle, open_work=bool(running) or busy, card=records.get("card"),
-                                      quick_state=row.get("status"))
+        # its pause (U03, [ap:2UPBBM] §5.2): Dan's record as the step last read it, decided by rules.pause_now alone over
+        # three record times read here, never the pass's clock: a seal (the seal index line's time, a reopen line's
+        # included), a resume (the 📇 card's stamp, whatever its Result) and real work (rules.worked_at: a socket
+        # created, a program session started)
+        ends = {"sealed_at": float(seal_line["sealed_at"]) / 1000
+                if isinstance(seal_line, dict) and isinstance(seal_line.get("sealed_at"), (int, float)) else None,
+                "resumed_at": records.get("resumed_at", (records.get("card") or {}).get("resumed_at")),
+                "worked_at": rules.worked_at(legs, members, handle)}
+        pause = rules.pause_now(records.get("pause"), **ends)
+        facts = {"open_work": bool(running) or busy, "card": records.get("card"), "quick_state": row.get("status")}
+        status = rules.program_status(lifecycle, pause=pause, **facts)
+        if pause and pause.get("in_force"):     # what it would read unpaused (a halted one keeps its question in view)
+            pause = {**pause, "underlying": rules.program_status(lifecycle, **facts)}
+        dropped = records.get("pause_dropped")
+        problems.extend(rules.pause_problems(pause, busy=[m["id"] for m in members if m.get("busy")],
+                                             lost=rules.pause_now(dropped, **ends) if dropped else None))
         if status == "sealed" and busy:
             problems.append("a member of this sealed program is busy: " + ", ".join(
                 m["id"] for m in members if m.get("busy"))[:200])
@@ -1200,7 +1230,7 @@ class Meta:
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
                            int(row.get("version") or 0), row.get("records"), lifecycle,
-                           rules.program_activity(status, conductor, why, busy=busy))
+                           rules.program_activity(status, conductor, why, busy=busy), pause=pause)
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 

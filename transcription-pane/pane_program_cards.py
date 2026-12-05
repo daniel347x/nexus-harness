@@ -5,15 +5,23 @@ import time
 
 from program_cards import GROUPS, core_of, group
 
+PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
 
-def snapshot(cards, pins, evidence, core=None):
+
+def snapshot(cards, pins, evidence, core=None, *, pauses=None):
     """Join active stars in timestamp/key order with local cards/evidence, never Workflowy; each program carries
-    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by Program Core's lifecycle."""
+    its Reports part and seal facts (sealed, seal_outcome, sealed_at), grouping by Program Core's lifecycle and its
+    pause: ``pauses`` is {core: Program Core's pause} for the programs it reads paused (program_cards.pauses, the
+    caller's one read; None: none known), passed to the card rule as ``pause``. The answer carries them beside the
+    caller's ``seals`` as ``pauses``: {core: {since, by, via, why, underlying}} for each pause in force, what the rows,
+    the Running strip and the phone read (its marker and ⋯); none decides a pause itself."""
     from engine.meta import rules
     stored = cards.all()
     stars = pins.all()
     rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
     ledger = evidence.ledger()
+    shown = {identity: {key: pause.get(key) for key in PAUSE_FIELDS}
+             for identity, pause in (pauses or {}).items() if isinstance(pause, dict) and pause.get('in_force')}
 
     def project(identity):
         card = stored.get(identity) or {}
@@ -27,7 +35,8 @@ def snapshot(cards, pins, evidence, core=None):
         life = rules.lifecycle(seal, request=card.get('seal_request'))
         outcome = life['sealed']
         mark = (entry or {}).get('mark')
-        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark)
+        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
+                            pause=(pauses or {}).get(identity))
         return {'core': identity, 'title': card.get('title') or identity,
                 'kind': card.get('kind'), 'group': key, 'reason': reason, 'live': live,
                 'sealed': outcome is not None, 'seal_outcome': outcome,
@@ -37,7 +46,7 @@ def snapshot(cards, pins, evidence, core=None):
                 'root': card.get('root') or f'[ap:{identity}]',
                 'from_workflowy_at': card.get('workflowy_modified')}
 
-    answer = {'schemaVersion': 1, 'as_of': time.time(), 'card_cores': list(stored)}
+    answer = {'schemaVersion': 1, 'as_of': time.time(), 'card_cores': list(stored), 'pauses': shown}
     if core is not None:
         return {**answer, 'program': project(core_of(core))}
     grouped = {key: [] for key in GROUPS}

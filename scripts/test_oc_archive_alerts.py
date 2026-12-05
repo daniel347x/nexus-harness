@@ -349,3 +349,115 @@ def test_an_older_narrow_dry_run_never_stands_for_the_pile_up(tmp_path):
     (tmp_path / "daily" / "daily-20261124T115450Z.json").write_text(json.dumps(narrow))
     state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
     assert "held 12.0 MiB in 12 programs" in state["line"]
+
+
+# ---------------------------------------------------- U03: Dan's pause never asks him again (§6.5, A4)
+
+
+def paused_row(program="[ap:PAUSED]", **fields):
+    """A full program's row Dan's pause holds, its freeze facts known and its work days empty."""
+    return {"program": program, "title": "Program · Paused program", "outcome": "nothing_to_cut",
+            "tree_bytes": 8 * MIB, "holds": [], "eligible": 0,
+            "freeze_facts": {"work_days": [], "release": None, "live": []},
+            "paused": {"since": None, "why": "paused since Nov 24"}, **fields}
+
+
+def test_u03_a_quick_seal_held_on_dans_pause_is_silent_like_the_age_hold(tmp_path):
+    """§6.5, A4: an ordinary pause hold on a quick program is Dan's own mark, never a fault or a question: a held
+    quick_seals row with hold_kind 'paused' appears in no section of the notice (as the age hold does), while a Keep
+    still appears held on purpose."""
+    report = {"apply": True, "archives": [], "programs": [],
+              "quick_seals": [{"program": "[ap:PAUSED]", "title": "Paused quick", "outcome": "held",
+                               "hold_kind": "paused", "paused": {"since": None},
+                               "why": "paused since Nov 24: not sealed by age"},
+                              {"program": "[ap:YOUNG1]", "title": "Young quick", "outcome": "held", "hold_kind": "age"},
+                              {"program": "[ap:KEPT01]", "title": "Kept quick", "outcome": "held", "hold_kind": "keep",
+                               "why": "explicit Keep mark; no automatic seal"}]}
+    groups = schedule.report_issues(report, grouped=True)
+    assert not any("[ap:PAUSED]" in line for lines in groups.values() for line in lines)
+    assert not any("[ap:YOUNG1]" in line for lines in groups.values() for line in lines)
+    assert len(groups["held_on_purpose"]) == 1 and "[ap:KEPT01]" in groups["held_on_purpose"][0]
+    assert alerts.notice_class(report["quick_seals"][0], "quick_seals") is None
+
+
+def test_u03_a_paused_full_program_is_held_on_purpose_and_no_seal_is_offered():
+    """§6.5, A4: a full program's row carrying paused, with the freeze facts known and no work days, is held on purpose
+    (never waiting on Dan, never a fault); its line says paused by Dan since …, Release stays his choice, and no seal is
+    offered. The same row unpaused stays waiting on Dan, its Choice beginning 'leave it as it is'."""
+    row = paused_row()
+    assert alerts.notice_class(row) == "held_on_purpose"
+    assert alerts.hold_class(row) is None
+    line = alerts.program_issue(row)
+    assert "paused by Dan since Nov 24" in line
+    assert "Seal" not in line and "no seal is offered" in line
+    assert "Release of its already-frozen pages stays his choice" in line
+    assert "Fix:" not in line
+    calm = paused_row()
+    del calm["paused"]
+    assert alerts.notice_class(calm) == "waiting_on_dan"
+    choice = alerts.program_issue(calm)
+    assert choice.endswith("Choice: leave it as it is, or ask Dan whether to ⏸ Pause it, Release its already-frozen pages "
+                           "or Seal the program; no pause, release or seal is inferred")
+
+
+def test_u03_a_paused_program_whose_own_fault_still_needs_a_fix():
+    """§6.5, A4: Dan's pause answers no repair question: the same paused row is held on purpose when whole and
+    needs_a_fix when its hold is a fault, so the fault is named and repaired whatever Dan's word is."""
+    assert alerts.notice_class(paused_row()) == "held_on_purpose"                 # whole: his own mark
+    row = paused_row(outcome="held", holds=["the freeze facts cannot be read: the register and journal did not answer"])
+    assert alerts.notice_class(row) == "needs_a_fix" and alerts.hold_class(row) == "error"
+    assert "Fix:" in alerts.program_issue(row)
+    record = paused_row(outcome="held", holds=["no keep list recorded"])
+    assert alerts.notice_class(record) == "needs_a_fix" and alerts.hold_class(record) == "record"
+    faulted = paused_row(outcome="held", holds=[PARSE_HOLD])
+    assert alerts.notice_class(faulted) == "needs_a_fix" and "records_check" in alerts.program_issue(faulted)
+
+
+def test_u03_the_daily_lines_paused_fact_reads_paused_since():
+    """§6.5: one_program's row carries the pause and its printed line says ⏸ paused since …, Dan's, so no seal is
+    offered."""
+    row = {"program": "[ap:PAUSED]", "title": "Program · Paused", "outcome": "nothing_to_cut", "tree_bytes": 0,
+           "eligible": 0, "holds": [], "paused": {"since": None, "why": "paused since Nov 24"}}
+    line = daily.line_for(row)
+    assert line.startswith("📦 Program · Paused [ap:PAUSED] · nothing to cut")
+    assert " ⏸ paused since Nov 24 (Dan's: no seal is offered)" in line
+    calm = {**row}
+    del calm["paused"]
+    assert "⏸" not in daily.line_for(calm)
+
+
+def test_u03_one_program_records_dans_pause_on_a_full_program_the_notice_then_shows(monkeypatch):
+    """§6.5, A4: one_program asks the shared pause_hold for a full program and keeps its paused fact on the row (the cut's
+    own rules untouched); line_for then prints ⏸ paused since … (Dan's: no seal is offered). A dry run only."""
+    import oc_meta
+    from test_engine_meta import PAUSED, meta_indexed, pause_block
+    note = "```yaml\nprogram_interface:\n  schema_version: 1\n  sessions: []\n```\n" + pause_block()
+    meta = meta_indexed(roots={"[ap:FULL01]": {"name": "[ap:FULL01] 🧰 PROGRAM · Full program", "note": note,
+                                               "registry": []}})
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    root = {"id": "root", "uuid": "root", "name": "[ap:FULL01] 🧰 PROGRAM · Full program", "note": note,
+            "parent_id": "parent"}
+
+    async def read_program(wf, program):
+        return root, {"id": "parent"}, [], {"sessions": []}
+
+    async def sweep(wf, program, root_, rows, args, log):
+        return {}
+
+    async def facts(wf, program, root_, rows, interface):
+        return {"work_days": [], "live": []}
+
+    monkeypatch.setattr(daily.cut, "read_program", read_program)
+    monkeypatch.setattr(daily, "run_sweep", sweep)
+    monkeypatch.setattr(daily.cut, "read_facts", facts)
+    monkeypatch.setattr(daily.cut, "print_plan", lambda plan: None)
+    monkeypatch.setattr(daily.cut, "plan_cut", lambda root_, rows, facts_, interface=None, **k: {
+        "summary": {"eligible": {"bytes": 0}, "kept": {"bytes": 0}}, "program": [], "working": [],
+        "candidates": [], "stays": [], "holds": [], "warnings": [], "facts": {"work_days": [], "live": []}})
+    args = type("Args", (), {"min_mib": 1.0, "apply": False})()
+    result = asyncio.run(daily.one_program(SizeOnlyWorkflowy(), "[ap:FULL01]", args))
+    assert result["outcome"] == "nothing_to_cut" and result["paused"]["since"] == PAUSED
+    assert result["paused"]["why"].startswith("paused since ")
+    assert " ⏸ " + result["paused"]["why"] + " (Dan's: no seal is offered)" in daily.line_for(result)
+    calm = {k: v for k, v in result.items() if k != "paused"}
+    assert "⏸" not in daily.line_for(calm)

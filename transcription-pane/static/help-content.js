@@ -3369,7 +3369,7 @@ window.opcHelpContent = {
       why: [
         '**One wake answers many messages.** Every message that wakes the primary makes it read its whole conversation again, hundreds of thousands of tokens. One batch about every 15 minutes, answered in one reply with no tool call, turns many wakes into one. {{ib-batch|The batch}}',
         '**The inbox decides only what its halt bar clearly answers.** It settles bookkeeping and, best effort, rules on a halt its [[halt bar]] clearly answers, under your standing permission and labelled so. Everything in doubt goes to the primary: holding is the default. {{ib-sorts|What it settles}}',
-        '**Urgent things skip the wait:** a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
+        '**Urgent things skip the wait:** a finish, HALT, death or error stop of a program you are waiting on or of a critical one, and its question, which goes to the [[Desk]] first and reaches the primary at once if the Desk does not take it; a message for you or an RTM halt; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. Nothing else: the delivery table says so. {{ib-sorts/ib-s-urgent|Urgent}}',
         '**When it is not covering, messages go straight to the primary.** `oc.sh standing health` says whether it covers. {{ib-fallback|When it is not covering}} · {{ib-today|Where it stands}}',
       ],
     },
@@ -3573,10 +3573,10 @@ window.opcHelpContent = {
           {
             id: 'ib-s-urgent', cat: 'ib-batch', name: 'Send it on at once', toc: 'Urgent', cmd: 'oc.sh inbox_agent hold N --urgent --text-file F',
             in: 'What the delivery table sends at once: the few things that must not wait for the batch.',
-            lives: 'A finish, HALT, question, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`); a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire; the engine check.',
+            lives: 'A finish, HALT, death or error stop (a turn that ended on an error) of a program you are waiting on (the Manager\'s mark, `oc.sh standing wait-on`) or of a critical one (its status-page entry says `class: critical`), and that program\'s question, which goes to the [[Desk]] first; a message addressed to you (it opens `MESSAGE FOR DAN` or `For Dan`) and an `RTM question · halt`; the allocator\'s money warnings (paid overage possible, a banked click needed, spend near a limit you set) and its runaway spike; the tripwire; the engine check.',
             back: '**Code**, by the delivery table; the inbox adds `--urgent` only for one of these in a message\'s own words; the keeper sends it.',
             fields: [
-              ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, question, death or error stop goes at once from the engine\'s [[keeper]]. A message the inbox holds from a program you are waiting on, or a critical one, goes at once by `hold` itself, `--urgent` or not.'],
+              ['How each arrives', 'A message for you, an RTM halt, the allocator\'s money warnings and runaway spike, and the tripwire go straight to the primary from their sender, whoever is on duty: they never reach the inbox. A program\'s finish, HALT, PARTIAL, death or error stop goes at once from the engine\'s [[keeper]], a copy to the primary first. A program\'s question goes at once to the [[Desk]] first: a watch\'s question ring, and a message the inbox holds from a program you are waiting on, or a critical one, sent at once by `hold` itself (a HALT it states only in words counts as its question). Whatever the Desk does not take reaches the primary at once. `hold --urgent` keeps the copy first, for a message\'s own at-once words.'],
               ['The engine check', 'When `oc-engine` has not passed for five minutes (hung, stopped, restarting, or its store unreadable), the engine check (`oc-engine-check.timer`, every minute, outside the keeper) tells the primary at once, and once more when passes resume. It never waits for the batch: the keeper that sends the batch is what stopped.'],
             ],
             fine: [
@@ -3909,7 +3909,7 @@ window.opcHelpContent = {
               ['`oc.sh standing stop inbox`', 'A stand-down, no successor (it ends no process); `oc.sh inbox_agent stop --session ID` is its shim.', 'The Manager'],
               ['`oc.sh standing health` · `holder inbox`', 'Every standing role\'s reading (covering · starting · overdue · stopped · unknown) · who holds the inbox now.', 'You; the Manager'],
               ['`oc.sh inbox_agent status`', 'covering · starting · overdue · stopped (exit 0 · 3 · 4 · 5); `--json`.', 'You; the Manager'],
-              ['`oc.sh standing delivery` · `wait-on "[ap:PROG]"`', 'The delivery table in words · the mark that you are waiting on a program, so its finish, HALT, question, death or error stop goes at once (`--clear` ends it).', 'Anyone · the Manager'],
+              ['`oc.sh standing delivery` · `wait-on "[ap:PROG]"`', 'The delivery table in words · the mark that you are waiting on a program, so its finish, HALT, death or error stop goes at once, and its question at once to the Desk first (`--clear` ends it).', 'Anyone · the Manager'],
               ['`oc.sh managers`', 'Its `Inbox:` line; `Programs ask:` naming it while it covers.', 'You; the Manager'],
               ['`oc.sh inbox_agent log` · `queue`', 'Its history · what the next batch carries.', 'Anyone'],
               ['`oc.sh inbox_agent watches` · `watch`', 'The engine\'s keeper and the programs it watches · one registered by hand.', 'You; the Manager'],
@@ -6912,6 +6912,13 @@ window.opcHelpContent = {
                 'Your word that the program is over. Its conversations are copied into History at once, and trimmed a week later ({{ab-sessions/ab-s-trim|Trimming}}), whatever the daily archive does. Its Workflowy record leaves whole at the next archive run: the daily one, or one run by hand on your word. So a timer that is off does not make a seal harmless.',
                 'And a seal is not a to-do list. It archives the record; it does not do what the program\'s card still asks of you under *Owed*.',
               ]},
+              {title: 'A pause', lines: [
+                'A program you will come back to: choose **⏸ Pause** in its **⋯** menu in Programs or Running, on the desktop or the phone. One press, no confirmation; **▶ Unpause**, first in the same **⋯**, lifts it the same way and starts nothing. While it is [[paused]] it is never sealed by age, never offered for seal and never archived with an old Manager Session; its row reads **⏸ paused · since …** and its card sits in the cards\' own **Paused** group. What it was waiting on you for stays on its card, and comes back to Needs you when you unpause.',
+                '- **Release still works** on a paused full program, and **your own 🔒 Seal** still works and ends the pause. A paused quick program offers no Release: nothing of a quick program leaves before its seal. **✓ Seal and accept** is not offered while it is paused.',
+                '- **It ends** when you unpause it, when you seal it, or when the program is picked back up: resumed, or working again (a socket created or a program session started). Never by age or silence.',
+                '- **⏸ Pause is greyed out** while something in the program is working (*Working now: pause it once its work stops*), or once its record has left Workflowy; a sealed program has none (Unseal it first). The writer refuses in the same words.',
+                '- From a terminal, on your word only: `oc.sh pause "[ap:PROG]" --by Dan` · `--undo` · `--status`.',
+              ]},
               {title: 'Waiting', lines: [
                 'Nothing happens and nothing is lost. The program stays as large as it is.',
               ]},
@@ -7092,7 +7099,7 @@ window.opcHelpContent = {
             back: '**You** seal. **The next archive run** exports and deletes: the daily one, or one run by hand while the timer is off.',
             brief: [
               {title: 'What holds a quick program back', lines: [
-                'An explicit Keep mark. A follow-up still owed. One of its sessions still busy. Fewer than two quiet days.',
+                'An explicit Keep mark. A pause you set (⏸). A follow-up still owed. One of its sessions still busy. Fewer than two quiet days.',
               ]},
               {title: 'Checked twice', lines: [
                 'The export is compared with the program as it was read before, and again after the cache is refreshed. If anything changed in between, nothing is deleted, and the next run tries again.',
@@ -7416,7 +7423,7 @@ window.opcHelpContent = {
         {term: 'Evidence level', also: ['evidence levels', 'L1 to L6'], text: 'Where a piece of evidence lives, fixed by its source: L1 your own words, L2 the Manager\'s Anchor Points, L3 program records, L4 claims, L5 the Desk\'s rulings, L6 your Anchor Docks. A Desk ruling is always L5, and never rests on another ruling; it rests on quotations checked word for word at their levels, and on facts with pointers.'},
         {term: 'Answer line', also: ['answer lines', 'reply grammar'], text: 'One line of the primary\'s reply to a batch, the only kind the keeper sends: `B0007.N → [ap:PROG]: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the handle), `B0007.N (noted)` or `B0007 (hold)`.'},
         {term: 'Relay', also: ['relayed', 'fan-out'], text: 'One answer line sent on by the keeper, word for word, under the primary\'s own label, with the inbox named only in the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)` or `(relayed by Manager-Session-NNN via Inbox-NNN)`.'},
-        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, question, death or error stop of a program you are waiting on or of a critical one; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. No other exceptions.'},
+        {term: 'Urgent', also: ['straight through'], text: 'A message that reaches the primary at once instead of in the batch, as the delivery table says (`config/delivery.toml`; `oc.sh standing delivery`): a finish, HALT, death or error stop of a program you are waiting on or of a critical one, and its question, which goes to the Desk first and reaches the primary at once if the Desk does not take it; a message addressed to you, or an `RTM question · halt`; the allocator\'s money warnings and runaway spike; the tripwire; the engine check. No other exceptions.'},
       ]},
       {title: 'Program shapes', terms: [
         {term: 'Pre-pass', also: ['pre-passes'], text: 'A session that does a program\'s heavy reading once and then stops, writing no prompt or consolidation itself (only its own `## Result`, saying what it read). Each prompt-author, consolidator or later planner job runs in a new fork of its finished reading. `oc.sh seat dispatch --lead --pre-pass`.'},
@@ -7478,6 +7485,7 @@ window.opcHelpContent = {
         {term: 'Spine', also: ['support', 'assisting agents'], text: 'The spine is the work you are thinking about, usually the implementers. The support is what makes it succeed (a pre-pass, prompt authors, helpers, a consolidator), supplied by the Conductor without being asked.'},
         {term: 'Implementation sequence', text: 'The simplest full program: one implementer after another on one job, each leg\'s prompt written by a new fork of the same pre-pass.'},
         {term: 'Seal', also: ['sealed', 'unseal', 'Program Seal'], text: 'Closing a program for good, from the App or with `oc.sh seal`. A sealed program runs nothing and takes no follow-up until you reopen it.'},
+        {term: 'Paused', also: ['pause', 'unpause', '⏸ Pause', '▶ Unpause'], text: 'Your word that a program is set aside on purpose, not over: **⏸ Pause** in its ⋯ menu, **▶ Unpause** to lift it (or `oc.sh pause`). While paused it is never sealed by age or offered for seal, and what it waits on you for stays on its card. Your own Seal ends it, and so does picking the program back up. Not the seal queue\'s *Seals are paused* bar, and not the allocator\'s pause line.'},
       ]},
       {title: 'Archiving and backups', terms: [
         {term: 'Snapshot', also: ['snapshots'], text: 'One run of the backup: a dated folder in `E:\\WSL-Backup\\snapshots\\`, a restore point on its own.'},

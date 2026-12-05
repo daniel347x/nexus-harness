@@ -228,6 +228,70 @@ def test_the_gate_mirrors_the_hosts_send_gate():
 
 # ------------------------------------------------------------------------------------ steering a Claude Conductor
 
+def test_u03_a_paused_claude_conductor_takes_no_resume_from_a_question_or_allocator_line(steer_env, monkeypatch):
+    """U03 [ap:2UPBBM] §6.4 A2, on a Claude Conductor: while Program Core's index reads the program paused (the real
+    Meta over this env's fake root plus Dan's block), a delivered question (--asks) and an --allocator line are sent but
+    stamp nothing (resume_card never called; the queue event says resume: false), so the pause and the allocator's
+    resume hold stand."""
+    import time
+    import oc_allocator_queue
+    from test_engine_meta import pause_block
+    events = []
+    async def event(program, args=None, **kw):
+        events.append((program, kw))
+    monkeypatch.setattr(oc_allocator_queue, "event", event)
+    _, rec = conductor(steer_env)
+    events.clear()                                                # the launch's own entry is not this steer's
+    steer_env.wf.note += pause_block(at=int(time.time()) + 1)     # Dan's press, after this Conductor's launch
+    code, out = steer(steer_env, rules=False, asks=True, queue_note="hold the second wave")
+    assert code == 0, out
+    assert steer_env.host.sent == [f"Dan writes: {STEER_TEXT} (relayed by Manager-Session-183)"]
+    assert not steer_env.resumed
+    assert "⏸ [ap:PROG01] is paused (Program Core)" in out
+    assert [kw["resume"] for _, kw in events] == [False]
+    rec.update(pending_message_uuids=[], primary_turn_open=False)
+    code, out = steer(steer_env, allocator=True, rules=False, asks=True, session=None, queue_note="hold")
+    assert code == 0, out
+    assert steer_env.host.sent[-1] == f"Seat allocator writes: {STEER_TEXT} (from Seat allocator, not Dan)"
+    assert not steer_env.resumed and [kw["resume"] for _, kw in events] == [False, False]
+
+
+def test_u03_a_ruling_resumes_a_paused_claude_conductor_and_a_question_an_unpaused_one(steer_env):
+    """U03 A2: a ruling (--rules) is never asked about and stamps the card as before (halted_only), also while the
+    program is paused; a question while paused stamps nothing, and once the block is gone the same question stamps it
+    again, exactly as before the pause."""
+    import time
+    from test_engine_meta import pause_block
+    conductor(steer_env)
+    unpaused = steer_env.wf.note
+    steer_env.wf.note += pause_block(at=int(time.time()) + 1)
+    code, out = steer(steer_env)                                     # --rules
+    assert code == 0, out
+    assert steer_env.resumed == [(PROG, {"halted_only": True})]
+    code, out = steer(steer_env, rules=False, asks=True)             # paused: no stamp
+    assert code == 0, out
+    assert steer_env.resumed == [(PROG, {"halted_only": True})]
+    steer_env.wf.note = unpaused                                     # Dan unpauses: no block
+    code, out = steer(steer_env, rules=False, asks=True)
+    assert code == 0, out
+    assert steer_env.resumed == [(PROG, {"halted_only": True}), (PROG, {"halted_only": True})]
+
+
+def test_u03_a_paused_claude_conductors_ended_process_is_not_resumed_by_a_question(steer_env):
+    """U03 A2 on the host's own resume: a question to a paused program whose Conductor's process ended still reaches
+    it (the host resumes the same conversation and the message is delivered) yet stamps nothing — the resume line
+    counts only when may_resume allows."""
+    import time
+    from test_engine_meta import pause_block
+    _, rec = conductor(steer_env)
+    steer_env.wf.note += pause_block(at=int(time.time()) + 1)
+    rec.update(owner="gone", state="exited")
+    code, out = steer(steer_env, rules=False, asks=True)
+    assert code == 0, out
+    assert "resume" in steer_env.host.methods() and steer_env.host.sent[-1].startswith("Dan writes: ")
+    assert not steer_env.resumed and "⏸ [ap:PROG01] is paused (Program Core)" in out
+
+
 def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer_env):
     eid, rec = conductor(steer_env)
     rec.update(native_session_state="running", background_tasks={"t1": {"description": "oc_seat.sh wait"}})
