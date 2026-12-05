@@ -1367,6 +1367,20 @@ class SkyViewDeclarations(unittest.TestCase):
         # The template's own Bring-back line opens with "## Result": nothing after it is read.
         self.assertEqual(self.handles(template_job("Purpose prose.") + "## Purpose\nSkyView: [ap:LATE01]\n"), [])
 
+    def test_report_boundary_uses_the_shared_literal_heading_and_fence_rule(self):
+        for marker in ("## Result", "## PARTIAL"):
+            with self.subTest(marker=marker):
+                self.assertEqual(self.handles(
+                    f"## Purpose\nSkyView: [ap:FIRST1]\n{marker}\n"
+                    "## Purpose\nSkyView: [ap:REPORT]\n## Result\n"), ["[ap:FIRST1]"])
+        for not_marker in ("# Result", "### PARTIAL", "## result", "**PARTIAL**", "## Continuation"):
+            with self.subTest(not_marker=not_marker):
+                self.assertEqual(self.handles(
+                    f"{not_marker}\n## Purpose\nSkyView: [ap:FIRST1]\n"), ["[ap:FIRST1]"])
+        self.assertEqual(self.handles(
+            "````markdown\n```\n## Result\n## Purpose\nSkyView: [ap:FENCED]\n````\n"
+            "## Purpose\nSkyView: [ap:REAL01]\n"), ["[ap:REAL01]"])
+
     def test_the_header_line_and_purpose_variants_and_handle_forms(self):
         head = "SkyView: [ap:HEAD01] — read it first and reread it before the decisive changes.\n\n# Dan's problem\nFix it.\n"
         self.assertEqual(self.handles(head), ["[ap:HEAD01]"])

@@ -26,13 +26,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
-import functools
 import json
 import re
 import sys
 
 import oc_freeze
 from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, title
+from oc_landing import read_landing, scan_note as _scan
 
 STEER_KINDS = ("exchange_record", "declared_closed", "navigator_account", "conductor_report")
 # S4's records, anywhere beneath the root (rev 5, CF-13 and CF-19), and the settled root audit Dock.
@@ -47,13 +47,6 @@ S5_WORK_DAYS = 5  # rev 5 S5 (Idea A, [ap:B3D8BB]): five complete work days of t
 # reads headings and gate records); the cut reads none of them (A-2).
 TAG_CLOSURES = (("prog-steer", "exchange_record"), ("prog-closed", "declared_closed"))
 NAVIGATOR_STEER_RE = re.compile(r"^Steer:\s*(?:no|review_audit|ask_human)\b", re.I)
-# CF-12's fence lines. A fence opens at the start of a line (any indentation) with three or more backticks or tildes;
-# a backtick fence's info string never holds a backtick, so a code span ending a line opens nothing.
-FENCE_LINE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
-# The legacy inline language-fence compatibility: prose, then a run with nothing but a language word right after it
-# (`inline ```markdown`). A run with words after it, or one inside a code span, opens nothing.
-INLINE_FENCE = re.compile(r"[ \t]*\S.*?[ \t](`{3,}|~{3,})([A-Za-z][\w.+#-]*)[ \t]*")
-HEADING_RE = re.compile(r"##[ \t]+(Result|PARTIAL|Continuation)\b", re.I)
 LABEL_RE = re.compile(r"(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b", re.I)
 DECISION_TITLE = re.compile(r"\W*DECISION\s*·")  # CF-19's structured title: `⚖️ DECISION · …`
 ACCEPT_RE = re.compile(r"\s*ACCEPT(?:ED|S)?\b", re.I)
@@ -70,51 +63,16 @@ def handles(value):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _fenced_blocks(lines):
-    """[(first, last, info, inline, closed)] line spans of the fenced examples. A line-start fence closes only at a
-    line holding a run of its own character, at least as long, and nothing else: prose ending in backticks inside it
-    closes nothing, and an unclosed fence runs to the note's end. An inline-opened (legacy) example also closes at a
-    line ending in its closing run. A fence inside another fence is the outer one's content."""
-    blocks, i = [], 0
-    while i < len(lines):
-        opened, inline = FENCE_LINE.fullmatch(lines[i]), False
-        if opened and opened[1][0] == "`" and "`" in opened[2]:
-            opened = None
-        if opened is None:
-            opened, inline = INLINE_FENCE.fullmatch(lines[i]), True
-        if opened is None:
-            i += 1
-            continue
-        run = opened[1]
-        closer = re.compile(("(?:.*[ \t])?" if inline else "[ \t]*") + re.escape(run[0]) + "{%d,}[ \t]*" % len(run))
-        last = next((j for j in range(i + 1, len(lines)) if closer.fullmatch(lines[j])), None)
-        blocks.append((i, len(lines) - 1 if last is None else last, opened[2].strip(), inline, last is not None))
-        i = len(lines) if last is None else last + 1
-    return blocks
-
-
-@functools.lru_cache(maxsize=8192)  # one program's notes, read by several readers in turn
-def _scan(note):
-    """(lines, fenced blocks, hidden line indices) of one note; CRLF and lone CR line ends read as LF."""
-    lines = tuple(note.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
-    blocks = tuple(_fenced_blocks(lines))
-    return lines, blocks, frozenset(i for first, last, *_ in blocks for i in range(first, last + 1))
-
-
 def strip_fences(note):
-    """The note's prose (CF-12): every fenced example removed, as _fenced_blocks reads them; line ends read as LF."""
+    """The note's prose (CF-12), using the shared fence scan; line ends read as LF."""
     lines, _blocks, hidden = _scan(str(note or ""))
     return "\n".join(line for i, line in enumerate(lines) if i not in hidden)
 
 
 def final_heading(note):
-    """The last real Result, PARTIAL or Continuation marker heading outside fenced examples, lowercased, else None."""
-    last = None
-    for line in strip_fences(note).split("\n"):
-        heading = HEADING_RE.match(line)
-        if heading:
-            last = heading[1].lower()
-    return last
+    """The sweep's legacy labels, adapted from the one landing reader without a local grammar."""
+    marker = read_landing(note)
+    return marker.state if marker.state != "none" else ("continuation" if marker.line is not None else None)
 
 
 def completed_result(note):

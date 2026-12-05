@@ -119,11 +119,14 @@ class FakeSeat:
         monkeypatch.setattr(oc_backend, "connect", lambda **kw: host)
 
     def start_quick(self, **kwargs):
+        allocated = kwargs.pop("allocated", None)
         self.starts.append(kwargs)
         outcome = self.outcomes.pop(0) if self.outcomes else None
         if isinstance(outcome, BaseException):
             print(f"refused: {outcome}", flush=True)
             raise outcome
+        if allocated:
+            allocated(session=self.sid, socket=kwargs["socket"], agent=kwargs["agent"])
         print(f"⚡ QUICK WORKER {self.sid} · {kwargs['agent']} (anthropic/claude-opus-5-5#xhigh · Claude Code on Max) · "
               f"socket {kwargs['socket']}", flush=True)
         if self.on_announce:

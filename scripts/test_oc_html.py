@@ -564,6 +564,31 @@ def test_reuse_on_an_unlanded_and_on_a_landed_report(world):
     assert len(re.findall(r'^## Result$', note(world, '[ap:RPT001]'), re.M)) == 1   # one Result heading, kept
 
 
+@pytest.mark.parametrize('body,adds_result', [
+    ('## Result\nalready written', False),
+    ('## Result · final\nalready written', False),
+    ('```markdown\n## Result\nexample\n```', True),
+    ('## Result\nold\n## PARTIAL\nunfinished', True),
+    ('## Result\nold\n## Continuation\nresumed', True),
+    ('**Result**\nnot a literal heading', True),
+])
+def test_land_uses_the_current_shared_result_not_an_example_or_old_marker(world, body, adds_result):
+    opened(world)
+    tree = world['tree']
+    page = tree.nodes[tree.resolve('[ap:RPT001]')]
+    head, _rest = H._split(page['note'])
+    page['note'] = head + '\n\n' + body
+    write_page(world)
+    landed(world)
+    _head, rest = H._split(page['note'])
+    if adds_result:
+        assert rest.strip().startswith(body)
+        assert rest.strip() != body
+        assert rest.rstrip().endswith(f"## Result\n\n{H.report_line('The design', 'RPT001', ADDRESS.format('RPT001'))}")
+    else:
+        assert rest.strip() == body
+
+
 def test_the_cli_refuses_with_exit_1_and_bad_use_is_2(world, monkeypatch, capsys):
     class Context:
         async def __aenter__(self):

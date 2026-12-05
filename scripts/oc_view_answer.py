@@ -653,7 +653,7 @@ def _short(texts) -> bool:
 #   id=oc-view-answer@answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Tool mode's answer in the sealed writer shape plus answerer. Launch one programless seat with the live clauses and material inline or recollect the named seat. Re-arm the native wait and fail on a matched terminal error or interruption. Capture assistant text after the boom's own input; label an exact final PARTIAL marker or a length-stopped reply with usable text. Only an ordinary short reply gets a completion turn. Preserve summed usage plus the model call count peak input and known window.,
+#   comment=Tool mode's chat answerer in the sealed writer shape. Record session identity through the structured allocated callback before delivery, or recollect the named seat. Preserve the existing chat capture terminal binding partial marker and short-reply completion turn, with summed usage model calls peak input and known window.,
 # ]
 async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
     """One build's answer → summarize_one's result shape plus "answerer" ({agent, model, effort, sessionId, socket,
@@ -695,9 +695,9 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             loop = asyncio.get_running_loop()
             known = {}
 
-            def allocated(new_sid):
-                known["sid"] = facts["sessionId"] = new_sid
-                asyncio.run_coroutine_threadsafe(research._notify(progress, answerSessionId=new_sid), loop).result()
+            def allocated(session, **_identity):
+                known["sid"] = facts["sessionId"] = session
+                asyncio.run_coroutine_threadsafe(research._notify(progress, answerSessionId=session), loop).result()
 
             target = seat_target(window, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
 

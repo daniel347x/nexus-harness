@@ -2545,8 +2545,6 @@ def _waited_on(ident, socket, targets):
 _NAMED_CC = re.compile(r'(?<![0-9A-Za-z])cc-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
 _NAMED_UUID = re.compile(r'(?<![0-9A-Za-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z])')
 _NAMED_SES = re.compile(r'(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{8,}')
-_PARTIAL_HEADING = re.compile(r'^#{1,4}[ \t]*PARTIAL\b', re.M | re.I)
-_FENCE = re.compile(r'```.*?```', re.S)
 
 
 def _state_names(texts):
@@ -2631,7 +2629,7 @@ def program_newest(points, days, now):
 #   id=opc-history@program_trim_state,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: the root note (name, #oc-persist, program_interface, quick_state) and its ConductorState (state pointer, else the one root child so titled), every session id either names, then the PARTIAL heading of each remaining candidate's socket. A seal in Workflowy that is not reopened, or anything unreadable or unparseable, is an error that holds the program.,
+#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: root and ConductorState references, then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
 # ]
 def program_trim_state(wanted, workflowy_factory):
     """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
@@ -2644,6 +2642,7 @@ def program_trim_state(wanted, workflowy_factory):
     from oc_archive_inventory import decode_record, title
     from oc_sessions import PERSIST_RE
     from oc_socket_wait import canonical
+    from oc_landing import read_landing
     out = {core: {'name': core, 'persisted': False, 'error': None, 'names': [], 'handles': [], 'sockets': {}}
            for core in wanted}
 
@@ -2699,8 +2698,8 @@ def program_trim_state(wanted, workflowy_factory):
                         continue
                     try:
                         _, body = await wf.read_note(socket)
-                        text = _FENCE.sub('', html.unescape(body or ''))
-                        sockets[socket] = 'partial' if _PARTIAL_HEADING.search(text) else None
+                        marker = read_landing(html.unescape(body or ''))
+                        sockets[socket] = 'partial' if marker.state == 'partial' else None
                     except Exception as error:
                         sockets[socket] = f'unreadable: {error}'[:200]
 

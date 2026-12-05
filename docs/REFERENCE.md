@@ -445,8 +445,8 @@ model or agent runs, a question or tool mode included (every other account optio
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
-budget and for every question (default `quick-grok47sub-high`, Grok 4.7 at high; for a question,
-`quick-grok47sub-xhigh`); an unknown name warns and uses
+budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max);
+an unknown name warns and uses
 the next default, and never refuses. **`--no-chinese`** (or
 `OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
 for company-facing programs (`NO_CHINESE_PROGRAMS` in `oc_view_research.py`, e.g. `rule:no_chinese`),
@@ -477,8 +477,8 @@ deterministic index, one line per program, newest first, is
 built in seconds from History's program units (so programs whose live sessions were trimmed are there), the 📇
 cards, the last week's live sessions and Workflowy's live and archived `#prog-root` titles (one
 `include_archives` render, kept six hours). One programless finder seat (`--find-agent AGENT`, else
-`OC_VIEW_FIND_AGENT`, else `quick-ds41go-flash`, DeepSeek on OpenCode Go; a start refusal falls back once to
-`quick-ds41-flash`; `--no-chinese` makes it `quick-haiku55-high`) reads the last week's lines, searches the rest,
+`OC_VIEW_FIND_AGENT`, else the `helpers` ladder: DeepSeek subscription pools by room, its company-facing order
+under `--no-chinese`) reads the last week's lines, searches the rest,
 digs (sift, cards, archives) only when the index cannot decide, and writes `match [ap:CORE] · why` lines. Its
 socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session Dock. The call waits `--wait`
 seconds (default 540; still searching prints one `--wait-on find-…` line, exit 0 for a proven Manager and 2 for other callers); a search usually takes one to two minutes (one took 11), so a Manager
@@ -701,16 +701,28 @@ entry whose record could not be written. It protects the standing fallback (or n
 active owners and waits. The boom's seat sockets (the gatherer's and the answering agent's, with their 💬 Q&As),
 `🧾 Answer` nodes, older answer APs, marker APs and native History are not cache garbage.
 
-**The standing account's gatherer.** A visible programless quick seat: default `quick-grok47sub-high`
-(`xai/grok-4.7#high`; a question's, below, `quick-grok47sub-xhigh`);
-`--research-agent` or `OC_VIEW_RESEARCH_AGENT` names any registered quick agent, and the model and level come
-from that agent's file. An unknown name warns and uses the next default. A Grok start that refuses before a
-session exists (quota 429/402 or an outage) falls back once to `quick-glm53sub-high`, never silently to GPT; a
-refusal after the seat exists keeps the one-hour failed-key retry. **Under the no-Chinese rule** (the run's
-`noChinese`, or a company-facing program, read again by the owner, so an old receipt cannot drop it) only
-allow-listed providers start (`anthropic`, `openai`, `xai`): a Chinese `--research-agent` warns and becomes the
-env agent if non-Chinese, else Grok; a Grok refusal falls back to `quick-haiku55-high`, not GLM; the brief allows
-helpers only on `quick-haiku55-high`, and a helper seen on another provider is named on the account's
+**The gatherer's and finder's seat lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
+`boom_gatherers` (initially `grok47sub-xhigh`, then `glm54sub-max`; company-facing: Grok, then `haiku55-xhigh`),
+`boom_answerers` (Opus alone), and `helpers` for the finder. One posture reading skips walled families before any
+seat spends. An explicit agent or its environment twin is rung 0, even at a wall, with a warning. Unreadable
+readings warn and use available ladder order or one built-in default. No open rung starts nothing.
+The answering rung is resolved before the gatherer and keeps its existing Max quota precheck.
+
+The gatherer in both modes and the finder wait for typed done, attention or gone, then check their actual
+deliverable: at least one usable item in the owner's manifest render, or parseable match/none lines.
+Usable output is used; attention or gone labels it incomplete with the typed category. A clean end without usable
+output gets one nudge on the same seat; otherwise the next open rung is tried once. Running and unknown
+observations re-arm, never fail or start another seat. Error words are diagnosis only. Claimed rows in
+`seats.gatherer` and `seats.finder` are adopted after an owner restart; each role has at most two
+seats, and a second seat has its own child socket and output path. A trim is a further turn of the same gatherer;
+its typed end and size check return directly to oldest-first drops, spending no nudge or fallback.
+
+**The standing account's gatherer** uses that same lifecycle and ladder as a question.
+`--research-agent` or `OC_VIEW_RESEARCH_AGENT` names a registered quick agent; model and level come from its file.
+**Under the no-Chinese rule** (read again by the owner, so an old receipt cannot drop it) only allow-listed
+providers start (`anthropic`, `openai`, `xai`); a disallowed explicit agent does not start. The company-facing
+gatherer ladder uses Haiku instead of GLM. The brief allows helpers only on `quick-haiku55-high`, and a helper
+seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under
 the caller's Manager Session receipt Dock. It receives the frame inline in its first message (the 📇 card whole,
 its Result and Owed a dated snapshot, then the SkyView and the current Briefs, as the writer gets them), then, for
@@ -837,8 +849,8 @@ twin (an unknown agent warns and uses the default; a model that is not a Claude 
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
 (the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
 `OC_VIEW_COMBINER_MODEL`, `--check-model` · `OC_VIEW_CHECK_MODEL` (the answer checker the agents' ask lines name,
-`claude-haiku-5-5:xhigh`). A gatherer refused at its start falls back once to `quick-glm53sub-max`
-(`quick-haiku55-xhigh` under the rule; `OC_VIEW_RESEARCH_FALLBACK`). The Max quota is checked only for a Claude
+`claude-haiku-5-5:xhigh`). Gatherer fallbacks use the shared lifecycle and named ladder, not a refusal word list.
+The Max quota is checked only for a Claude
 answering agent; with every Claude seat taken it waits up to 10 minutes. A boom seat (launcher `oc_view.answer` or
 `oc_view.research`) is refused any summary build, because a build from inside one would recurse; it looks at a
 program only with `-v --no-summary`.
@@ -2258,7 +2270,10 @@ An agent name alone does not pin a pool: fixed-pool starts, including live proof
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at
 creation and keep their model for forks. Non-DeepSeek requests and company-facing choices stay unchanged unless
 closed. One `🎛️` line names the choice and why; unreadable posture starts as asked with one warning while known
-closures still bind. Only a ladder with no open rung stops it. A worker's start is never retargeted.
+closures still bind. Only a ladder with no open rung stops it. An `oc.sh seat quick` worker reads the same closed
+set once: its posture lines name a closed family and where it was read, and never suggest one; a DeepSeek pool its
+program closes moves by room as above, but only to another open DeepSeek pool (none open: nothing starts). Any other
+worker choice starts as asked.
 The ladder entry `neon-xhigh` resolves only to the registered native alias `quick-neon-xhigh`.
 Compiled routes carry `launch: quick`; dispatch, manifest bases, native forks and Conductor launches cannot use it.
 Posture reads its `neon` family from a labelled local estimate of completed native planner calls, with provisional

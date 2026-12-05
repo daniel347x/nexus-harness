@@ -1,10 +1,13 @@
 """A program's closed families bind at helper start (🎛️ Allocator lines [ap:1Z061L] §4 `closed:`); ordinary DeepSeek
 subscription names choose by room before a start, while --model preserves a deliberate pool unless closed.
-Company-facing and non-DeepSeek choices remain unchanged. The engine's admission reads
+Company-facing and non-DeepSeek choices remain unchanged. A worker start (`oc.sh seat quick`, [ap:9DRRZU]) reads the
+same closed set once: its warning names a closed family and never recommends one, and a DeepSeek pool its program
+closes moves by room to another open pool, or nothing starts. The engine's admission reads
 the same live closed set: a worker on a closed family is refused, a helper steps down, and a recorded line it cannot
 read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer that line, the status page or
 the program's policy decides nothing)."""
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -427,6 +430,155 @@ def test_oc_sh_seat_quick_helper_binds_through_the_same_start(start, monkeypatch
                         line=None, map=None, no_map=False, fork_from=None, before=None, fork_self=False)
     assert oc_seat.cmd_quick(a) == 0
     assert start["created"][0]["agent"] == "quick-ds41ollama-flash"
+
+
+# ---------------------------------------------------------------------------------------------- the worker start
+# `oc.sh seat quick` without --helper or --parent-seat ([ap:9DRRZU]; the incident is [ap:DP6Z2M] item 3).
+
+IMPLEMENTERS = {"preferred": ["sol61-xhigh"], "acceptable": ["opus55-max", "neon-xhigh", "glm54sub-max"]}
+ST = ["ConductorState [ap:ST]"]
+
+
+@pytest.fixture
+def worker(start, monkeypatch):
+    """cmd_quick's worker start through the same offline start, with an implementers ladder beside the helpers one."""
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({**LADDERS, "implementers": IMPLEMENTERS}, "[ap:UM3CSW]"))
+
+    def run(agent, *, program=PROG, model=None, row=None):
+        a = SimpleNamespace(agent=agent, socket="[ap:SOCKET]", program=program, helper=False, parent_seat=None,
+                            no_wait=True, title=None, model=model, variant=None, target=None, force=False, row=row,
+                            line=None, map=None, no_map=True, fork_from=None, before=None, fork_self=False)
+        return oc_seat.cmd_quick(a)
+    return run
+
+
+def launched(start) -> str:
+    return (start["created"] or start["claude"])[0]["agent"]
+
+
+@pytest.mark.parametrize("bands,expected", [
+    ({}, "quick-ds41ollama-flash"),                                           # equal cold bands: ladder order
+    ({"ollama": "hot", "cmdcode": "cold", "opendesign": "on line"}, "quick-ds41cmdcode-flash"),
+])
+def test_a_deepseek_worker_on_a_closed_pool_steps_down_by_room_with_one_explanation(start, worker, capsys, bands,
+                                                                                    expected):
+    start["closure"] = posture.Closure({"go": ST})
+    start["bands"].update(bands)
+    assert worker("quick-ds41go-flash") == 0
+    assert launched(start) == expected
+    assert start["reads"] == [PROG]                                            # one read, shared with the warning
+    out = capsys.readouterr().out
+    moved, = [line for line in out.splitlines() if "this worker starts on" in line]
+    assert moved.startswith(f"🎛️ {PROG}'s allocator line closes go (ConductorState [ap:ST]): this worker starts on "
+                            f"{expected} ({expected.split('-')[1].removeprefix('ds41')} cold): coldest open DeepSeek "
+                            "pool, ladder order breaks ties on the helpers ladder [ap:UM3CSW] at 21:00 UTC, "
+                            "not quick-ds41go-flash; passed over ds41go-flash (go closed)")
+    assert "⚠️🎛️" not in out
+
+
+def test_a_deliberate_model_on_a_closed_pool_moves_a_worker_too(start, worker):
+    start["closure"] = posture.Closure({"go": ST})
+    worker("quick-ds41go-flash", model="opencode-go/deepseek-v4.1-flash")
+    created, = start["created"]
+    assert created["agent"] == "quick-ds41ollama-flash" and created["model"]["providerID"] == "ollama-cloud"
+
+
+@pytest.mark.parametrize("closed,bands,shut", [
+    (("go", "ollama", "cmdcode", "opendesign"), {}, "cmdcode closed, go closed, ollama closed, opendesign closed"),
+    (("go",), {"ollama": "wall", "cmdcode": "wall", "opendesign": "wall"},
+     "cmdcode wall, go closed, ollama wall, opendesign wall"),
+])
+def test_a_deepseek_worker_with_no_open_pool_stops_and_starts_nothing(start, worker, closed, bands, shut):
+    start["closure"] = posture.Closure({family: ST for family in closed})
+    start["bands"].update(bands)
+    with pytest.raises(SystemExit, match=re.escape(
+            f"❌ {PROG}'s allocator line closes go (ConductorState [ap:ST]): no DeepSeek pool on the helpers ladder "
+            f"[ap:UM3CSW] is open ({shut}): no worker seat is open, nothing started.")):
+        worker("quick-ds41go-flash")
+    assert start["created"] == [] and start["claude"] == []
+
+
+def test_a_company_facing_deepseek_worker_on_a_closed_pool_stops(start, worker):
+    start["closure"] = posture.Closure({"go": ST})
+    with pytest.raises(SystemExit, match="is company-facing, so no other DeepSeek pool may be chosen"):
+        worker("quick-ds41go-flash", program="[ap:SWSMP1]")
+    assert start["created"] == [] and start["claude"] == []
+
+
+def test_a_deepseek_worker_on_an_open_pool_starts_as_asked_and_a_band_only_warns(start, worker, capsys):
+    start["closure"] = posture.Closure({"claude": ST})
+    start["bands"].update(go="hot")
+    worker("quick-ds41go-flash")
+    assert launched(start) == "quick-ds41go-flash"
+    out = capsys.readouterr().out
+    assert "this worker starts on" not in out
+    warning, = [line for line in out.splitlines() if line.startswith("⚠️🎛️")]
+    assert "family go reads HOT on the allocator's posture" in warning and "Starting as asked" in warning
+
+
+def test_the_incident_shape_a_go_worker_never_hears_quick_neon_xhigh(start, worker, capsys):
+    """14:58 UTC: quick-ds41go-flash, a worker whose program's line closes go and neon, started on Go, and its warning
+    named quick-neon-xhigh during Dan's Neon hold."""
+    start["closure"] = posture.Closure({"go": ST, "neon": ST})
+    start["bands"].update(go="wall", claude="hot", chatgpt="hot", glm="cold")
+    worker("quick-ds41go-flash")
+    assert launched(start) == "quick-ds41ollama-flash"
+    assert "neon" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("closed,alternative", [
+    (("neon",), "the next open seat on the implementers ladder [ap:UM3CSW] is glm54sub-max "
+                "(--agent quick-glm54sub-max)"),
+    (("neon", "glm"), "no open seat found on the implementers ladder [ap:UM3CSW] (closed for this program: glm, neon)"),
+])
+def test_a_hot_worker_is_never_sent_to_a_family_closed_for_its_program(start, worker, capsys, closed, alternative):
+    start["closure"] = posture.Closure({family: ST for family in closed})
+    start["bands"].update(claude="hot", chatgpt="hot", glm="cold")
+    worker("quick-opus55-max")
+    assert launched(start) == "quick-opus55-max"                               # a band only warns
+    warning, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("⚠️🎛️")]
+    assert "family claude reads HOT on the allocator's posture" in warning and alternative in warning
+    assert "neon-xhigh" not in warning
+
+
+def test_a_closed_non_deepseek_worker_starts_as_asked_with_its_closure_named(start, worker, capsys):
+    """Desk-213's step down the role's ladder is not built here (the Result says why): the closure is named loudly,
+    with where it was read and an open seat, whatever the band."""
+    start["closure"] = posture.Closure({"claude": ST, "neon": ["the allocator's look"]})
+    start["bands"].update(chatgpt="hot", claude="cold", glm="cold")
+    worker("quick-opus55-max")
+    assert launched(start) == "quick-opus55-max" and start["reads"] == [PROG]
+    out = capsys.readouterr().out
+    closed, = [line for line in out.splitlines() if "is CLOSED" in line]
+    assert closed.startswith("⚠️🎛️ the worker's subscription family claude is CLOSED for this program "
+                             "(ConductorState [ap:ST]): the next open seat on the implementers ladder [ap:UM3CSW] is "
+                             "glm54sub-max (--agent quick-glm54sub-max). Starting as asked")
+    assert "neon" not in out
+
+
+@pytest.mark.parametrize("agent", ["quick-ds41go-flash", "quick-opus55-max"])
+def test_an_unreadable_line_warns_once_and_starts_the_worker_as_asked(start, worker, capsys, agent):
+    start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read "
+                                               "(no reply within 10s)")
+    worker(agent)
+    assert launched(start) == agent
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "could not be read" in line]
+    assert warnings == [f"⚠️🎛️ {PROG}'s allocator line in force could not be read (no reply within 10s): "
+                        f"{agent} starts as asked."]
+
+
+def test_a_worker_without_a_program_reads_no_closure(start, worker):
+    worker("quick-ds41go-flash", program=None, row="IMPL.primary")
+    assert launched(start) == "quick-ds41go-flash" and start["reads"] == []
+
+
+def test_the_suite_switch_skips_the_worker_closure_read(start, worker, monkeypatch, capsys):
+    monkeypatch.setenv("OC_SEAT_POSTURE", "off")
+    start["closure"] = posture.Closure({"go": ST})
+    worker("quick-ds41go-flash")
+    assert launched(start) == "quick-ds41go-flash" and start["reads"] == []
+    assert "🎛️" not in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------------------------- the engine's admission

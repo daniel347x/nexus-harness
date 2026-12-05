@@ -4,6 +4,7 @@ Run through WSL pytest, selecting this file. Receipts and run files go to the te
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -18,6 +19,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view  # noqa: E402
 import oc_view_find as find  # noqa: E402
+import oc_view_research as research  # noqa: E402
+from seat_turn import TurnEnd  # noqa: E402
 
 DAY = 86_400_000
 NOW = time.time()
@@ -397,15 +400,26 @@ def test_main_routes_a_result_page_before_the_program_path(monkeypatch):
     assert exit_.value.code == 2
 
 
-def test_parse_answer_reads_match_and_none_lines():
+def test_parse_answer_reads_match_and_none_lines_with_variable_length_cores():
     text = ("Here is what I found:\n- match [ap:abc123] · the proxy backoff program\nmatch [AP:ABC123] dup\n"
-            "match [ap:XYZ789]: the earlier attempt\nnone · ignored once matches exist\n")
+            "match [ap:XYZ789]: the earlier attempt\nmatch [ap:Q7F] · a three-character core\n"
+            "match [ap:ABCDEFGHJKLM] · a twelve-character core\nnone · ignored once matches exist\n")
     matches, none = find.parse_answer(text)
-    assert matches == [("ABC123", "the proxy backoff program"), ("XYZ789", "the earlier attempt")]
+    assert matches == [("ABC123", "the proxy backoff program"), ("XYZ789", "the earlier attempt"),
+                       ("Q7F", "a three-character core"), ("ABCDEFGHJKLM", "a twelve-character core")]
     assert find.parse_answer("none · nothing about phones")[0] == []
     assert find.parse_answer("none · nothing about phones")[1] == "nothing about phones"
     many = "\n".join(f"match [ap:AAAAA{i}] · {i}" for i in range(8))
     assert len(find.parse_answer(many)[0]) == find.MATCHES_MAX
+
+
+def test_ap_pattern_accepts_variable_length_cores():
+    """A program's AP-ID is not always six characters: the live index's own handles read at any length."""
+    assert find._AP.search("row [ap:Q7F] · x").group(1) == "Q7F"
+    assert find._AP.search("row [ap:ABCD1234XYZ]").group(1) == "ABCD1234XYZ"
+    assert find._AP.search("[ap:]") is None and find._AP.search("ap:ABC") is None
+    assert find._MATCH.match("match [ap:Q7F] · three").group(1) == "Q7F"
+    assert find._MATCH.match("match [ap:ABCDEFGHJKLM] · twelve").group(1) == "ABCDEFGHJKLM"
 
 
 def test_match_lines_offer_ask_only_while_conversations_live():
@@ -435,53 +449,75 @@ def test_find_prompt_carries_the_question_verbatim_and_the_paths():
     assert "No Chinese model" not in find.find_prompt("q", index_path="i", answer_path="a", programs=1, recent=0)
 
 
-def test_find_agent_choice_defaults_warns_and_honours_the_no_chinese_rule(monkeypatch, capsys):
-    import oc_view_research as research
-    registered = {"quick-ds41go-flash", "quick-haiku55-high", "quick-opus55-high"}
-    monkeypatch.setattr(research, "_registered_quick", lambda agent: agent in registered)
-    monkeypatch.setattr(research, "non_chinese_agent", lambda agent: agent in {"quick-haiku55-high", "quick-opus55-high"})
-    assert find.find_agent_choice() == "quick-ds41go-flash"
-    assert find.find_agent_choice("quick-opus55-high") == "quick-opus55-high"
-    assert find.find_agent_choice("quick-nope") == "quick-ds41go-flash"
+HELPERS_LADDER = {
+    "helpers": {
+        "preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41opendesign-flash"],
+        "acceptable": ["glm53sub-flash-high", "haiku55-max"],
+        "last_resort": ["luna6-high", "sol61-low"],
+        "company_facing": {"preferred": ["haiku55-max"], "acceptable": ["sol61-medium"]}}}
+POOL_BANDS = {"go": "cold", "ollama": "on line", "cmdcode": "hot", "opendesign": "cold", "glm": "cold",
+              "claude": "on line", "chatgpt": "cold"}
+
+
+def test_find_agent_choice_uses_the_explicit_agent_then_the_built_in_default(monkeypatch, capsys):
+    """The harness runs with the live posture off (conftest): no reading, the built-in default; an explicit agent or
+    its environment twin is rung 0 as asked, and the no-Chinese allow-list is enforced at the start, not here."""
+    assert find.DEFAULT_FIND_AGENT == "quick-ds41go-flash"
+    choice = lambda value=None, **kwargs: research.seat_choices("finder", value, **kwargs)[0]
+    assert choice() == "quick-ds41go-flash"
+    assert choice("quick-opus55-xhigh") == "quick-opus55-xhigh"
+    assert choice("quick-nope") == "quick-ds41go-flash"
     assert "not a registered quick agent" in capsys.readouterr().err
-    assert find.find_agent_choice(no_chinese=True) == "quick-haiku55-high"
-    assert find.find_agent_choice("quick-ds41go-flash", no_chinese=True) == "quick-haiku55-high"
+    assert choice(no_chinese=True) == "quick-haiku55-high"
+    assert choice("quick-ds41go-flash", no_chinese=True) == "quick-ds41go-flash"
     monkeypatch.setenv(find.FIND_AGENT_ENV, "quick-opus55-high")
-    assert find.find_agent_choice() == "quick-opus55-high"
+    assert choice() == "quick-opus55-high"
 
 
-def test_launch_finder_falls_back_once_on_a_start_refusal(monkeypatch):
+def test_the_finder_ladder_takes_the_coldest_deepseek_pool_and_its_company_order():
+    """The helpers ladder by room at start: DeepSeek subscription pools, coldest first, ladder order on a tie; a walled
+    pool is skipped. A company-facing program uses the ladder's own company_facing order, Haiku first."""
     import oc_view_research as research
-    monkeypatch.setattr(research, "_registered_quick", lambda agent: True)
+    assert research.BOOM_ROLES["finder"][0] == "helpers"
+    assert research.seat_choices("finder", reading=(POOL_BANDS, HELPERS_LADDER)) == [
+        "quick-ds41go-flash", "quick-ds41opendesign-flash"]
+    assert research.seat_choices("finder", reading=({**POOL_BANDS, "go": "wall"}, HELPERS_LADDER))[0] == (
+        "quick-ds41opendesign-flash")
+    assert research.seat_choices("finder", no_chinese=True, reading=(POOL_BANDS, HELPERS_LADDER)) == [
+        "quick-haiku55-max", "quick-sol61-medium"]
+    assert research.seat_choices("finder", "quick-opus55-xhigh", no_chinese=True,
+                                 reading=(POOL_BANDS, HELPERS_LADDER))[0] == "quick-opus55-xhigh"
+
+
+def test_launch_finder_makes_one_start_and_leaves_the_fallback_to_the_lifecycle(monkeypatch):
+    """A refused start is not retried here: the shared lifecycle owns every waiting, nudge and fallback decision."""
+    import oc_view_research as research
     monkeypatch.setattr(research, "research_launch", lambda agent: {"agent": agent, "model": f"m/{agent}", "variant": None})
-    started = []
+    started, allocated = [], []
 
     def start_one(launch, **kwargs):
         started.append(launch["agent"])
-        if launch["agent"] == "quick-ds41go-flash":
-            raise SystemExit("❌ creating the quick session → 429: at capacity")
-        return "ses_fallback"
+        kwargs["allocated"](session="ses_one", socket="[ap:SOCKET]", agent=launch["agent"])
+        raise SystemExit("❌ creating the quick session → 429: at capacity")
     monkeypatch.setattr(research, "_start_one", start_one)
-    sid, launch = find.launch_finder("quick-ds41go-flash", socket="[ap:SOCKET]", title="t", log_path="/dev/null")
-    assert (sid, started, launch["fallback"], launch["requested"]) == (
-        "ses_fallback", ["quick-ds41go-flash", "quick-ds41-flash"], True, "quick-ds41go-flash")
+    with pytest.raises(SystemExit):
+        find.launch_finder("quick-ds41go-flash", socket="[ap:SOCKET]", title="t", log_path="/dev/null",
+                           allocated=lambda **identity: allocated.append(identity))
+    assert started == ["quick-ds41go-flash"] and allocated == [
+        {"session": "ses_one", "socket": "[ap:SOCKET]", "agent": "quick-ds41go-flash"}]
 
 
-def test_launch_finder_falls_back_once_from_the_no_chinese_agent_to_the_sol61_twin(monkeypatch):
+def test_launch_finder_refuses_a_disallowed_start_under_the_no_chinese_rule(monkeypatch):
     import oc_view_research as research
-    monkeypatch.setattr(research, "_registered_quick", lambda agent: True)
-    monkeypatch.setattr(research, "research_launch", lambda agent: {"agent": agent, "model": f"m/{agent}", "variant": None})
     started = []
-
-    def start_one(launch, **kwargs):
-        started.append(launch["agent"])
-        if launch["agent"] == "quick-haiku55-high":
-            raise SystemExit("❌ creating the quick session → 429: at capacity")
-        return "ses_fallback"
-    monkeypatch.setattr(research, "_start_one", start_one)
-    sid, launch = find.launch_finder("quick-haiku55-high", socket="[ap:SOCKET]", title="t", log_path="/dev/null")
-    assert (sid, started, launch["fallback"], launch["requested"]) == (
-        "ses_fallback", ["quick-haiku55-high", "quick-sol61-medium"], True, "quick-haiku55-high")
+    monkeypatch.setattr(research, "_start_one", lambda launch, **kwargs: started.append(launch["agent"]) or "ses_ok")
+    with pytest.raises(research.ResearchError) as error:
+        find.launch_finder("quick-ds41go-flash", socket="[ap:SOCKET]", title="t", log_path="/dev/null",
+                           no_chinese=True)
+    assert "not allowed under the no-Chinese rule" in str(error.value) and started == []
+    sid, launch = find.launch_finder("quick-haiku55-high", socket="[ap:SOCKET]", title="t", log_path="/dev/null",
+                                     no_chinese=True)
+    assert (sid, started, launch["agent"]) == ("ses_ok", ["quick-haiku55-high"], "quick-haiku55-high")
 
 
 def run_main(monkeypatch, argv, stdin=""):
@@ -520,28 +556,124 @@ def find_args(**changes):
                               "wait_on": None, "refresh": False, "no_chinese": False, **changes})
 
 
+class FakeSeal:
+    """The sealed Workflowy client finish observes through; it never opens a connection."""
+    entered = 0
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        FakeSeal.entered += 1
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FinderFakes:
+    """The finder below _finder_lifecycle: typed turn ends, one start per seat, socket captures and nudges."""
+
+    def __init__(self, monkeypatch, tmp_path, *, turns, answers=None, run=None):
+        self.turns, self.answers = turns, answers or {}
+        self.run = run
+        self.starts, self.captured, self.nudges, self.waits = [], [], [], []
+        self.delivered, self.last, self.rung_of = {}, {}, {}
+        monkeypatch.setattr(research, "turn_end", lambda session: self.last[session])
+        monkeypatch.setattr(research.seat, "wait_any", self.wait)
+        monkeypatch.setattr(research.seat, "cmd_resume", self.resume)
+        monkeypatch.setattr(research, "_capture_socket", self.capture)
+        monkeypatch.setattr(find, "launch_finder", self.launch)
+
+    def wait(self, session, seconds):
+        self.waits.append(seconds)
+        code, turn = self.turns[session].pop(0)
+        self.last[session] = turn
+        rung = self.rung_of.get(session)
+        if rung is not None and rung in self.answers and (code in (0, 4) or turn.phase == "gone"):
+            path = Path(self.run["scratch"]) / ("answer.txt" if rung == 0 else f"answer-{rung + 1}.txt")
+            path.write_text(self.answers[rung], encoding="utf-8")
+            self.delivered[session] = str(path)
+        return code
+
+    def launch(self, agent, *, socket, title, log_path, allocated=None, no_chinese=False):
+        self.starts.append((agent, socket))
+        session = f"ses_{len(self.starts)}"
+        self.rung_of[session] = len(self.starts) - 1
+        if allocated is not None:
+            allocated(session=session, socket=socket, agent=agent)
+        return session, {"agent": agent, "model": f"m/{agent}", "variant": None}
+
+    async def capture(self, wf, parent, name, content):
+        self.captured.append((parent, name))
+        return f"[ap:CAPT{len(self.captured) - 1}]"
+
+    def resume(self, args):
+        self.nudges.append(vars(args))
+        return 0
+
+
+def finder_run(tmp_path, *, choices=("quick-ds41go-flash",), question="the proxy 429 program"):
+    """A searching receipt with its index file, an explicit saved choice list and no seat started."""
+    run_id = "find-000000000001"
+    scratch = tmp_path / "scratch" / run_id
+    scratch.mkdir(parents=True)
+    entries = index_entries()
+    (scratch / "program-index.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    (scratch / "program-index.txt").write_text("index\n", encoding="utf-8")
+    return {"schema_version": 1, "runId": run_id, "key": "a" * 24, "question": question, "since": None,
+            "agent": None, "noChinese": False, "state": "searching", "startedAt": NOW - 10, "finishedAt": None,
+            "scratch": str(scratch), "callerRuntime": "opencode", "callerSession": None,
+            "finderParent": "[ap:PARENT]", "indexPath": str(scratch / "program-index.txt"),
+            "logPath": str(scratch / "finder.log"),
+            "index": {"programs": 4, "results": 0, "recent": 2, "notes": []},
+            "seatChoices": {"finder": list(choices)}, "seats": {}}
+
+
 @pytest.fixture
 def fake_seat(monkeypatch):
-    """start_find without an index, socket or seat; wait_seat answers from `state`."""
-    state = {"starts": 0, "wait": 0, "answer": "match [ap:OLDOLD] · it backed off 429s\n"}
+    """run_find without an index or a seat: start_find writes a searching receipt and _finder_lifecycle answers from
+    `state` (answer, running or failed), through the real finish and its sealed client."""
+    import oc_seal
+    state = {"starts": 0, "observes": 0, "seconds": [], "outcome": "answer",
+             "answer": "match [ap:OLDOLD] · it backed off 429s\n"}
     entries = index_entries()
+    FakeSeal.entered = 0
 
     async def start(run, *, refresh=False):
         state["starts"] += 1
         scratch = Path(run["scratch"])
-        scratch.mkdir(parents=True)
-        find._save(scratch / "program-index.json", {"entries": entries})
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / "program-index.txt").write_text("index\n", encoding="utf-8")
+        (scratch / "program-index.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
         return find.save_run(run, state="searching", sessionId="ses_finder", socket="[ap:FINDER]",
                              indexPath=str(scratch / "program-index.txt"), answerPath=str(scratch / "answer.txt"),
-                             logPath=str(scratch / "finder.log"), investigator={"agent": run["agent"], "model": "go/deepseek"},
-                             index={"programs": len(entries), "notes": []})
+                             logPath=str(scratch / "finder.log"), finderParent="[ap:PARENT]",
+                             index={"programs": len(entries), "results": 0, "recent": 2, "notes": []},
+                             seatChoices={"finder": ["quick-ds41go-flash"]},
+                             seats={"finder": [{"rung": 0, "agent": "quick-ds41go-flash", "model": "go/deepseek",
+                                                "socket": "[ap:FINDER]", "session": "ses_finder",
+                                                "deliverable": str(scratch / "answer.txt"), "nudged": False,
+                                                "reasons": []}]})
 
-    def wait(run, seconds):
-        if state["wait"] == 0 and seconds > 0 and state["answer"]:
-            Path(run["answerPath"]).write_text(state["answer"], encoding="utf-8")
-        return state["wait"] if seconds > 0 else 2
+    async def lifecycle(run, *, wf, seconds=0, start_only=False):
+        state["observes"] += 1
+        state["seconds"].append(seconds)
+        if state["outcome"] == "running":
+            return None
+        if state["outcome"] == "failed":
+            raise research.ResearchError("Boom finder has no usable deliverable and no next open rung. fake")
+        Path(run["seats"]["finder"][-1]["deliverable"]).write_text(state["answer"], encoding="utf-8")
+        matches, none = find.parse_answer(state["answer"])
+        known = {entry["core"]: entry for entry in entries}
+        return find.save_run(run, state="ready", finishedAt=time.time(), none=None if matches else none,
+                             incomplete=False,
+                             matches=[{"core": core, "reason": reason, "entry": known.get(core)}
+                                      for core, reason in matches])
+
     monkeypatch.setattr(find, "start_find", start)
-    monkeypatch.setattr(find, "wait_seat", wait)
+    monkeypatch.setattr(find, "_finder_lifecycle", lifecycle)
+    monkeypatch.setattr(oc_seal, "SealClient", FakeSeal)
     return state
 
 
@@ -552,19 +684,20 @@ def test_run_find_answers_then_reuses_within_the_hour(fake_seat, capsys):
     assert "1. ✓ [ap:OLDOLD] OpenCode proxy: back off 429s" in out and "why: it backed off 429s" in out
     assert find.run_find(find_args()) == 0
     assert fake_seat["starts"] == 1 and "reused (--refresh searches again)" in capsys.readouterr().out
+    assert fake_seat["observes"] == 1                 # a ready receipt is never observed again
     assert find.run_find(find_args(refresh=True)) == 0
     assert fake_seat["starts"] == 2
 
 
 def test_run_find_still_searching_prints_one_wait_on_line_and_resumes(fake_seat, capsys):
-    fake_seat["wait"] = 2
+    fake_seat["outcome"] = "running"
     assert find.run_find(find_args()) == 2
     line = capsys.readouterr().out
     run_id = line.split("--wait-on ")[1].split()[0]
     assert run_id.startswith("find-") and "never resending the question" in line
     assert find.run_find(find_args()) == 2   # the same question joins the search still running
     assert fake_seat["starts"] == 1
-    fake_seat["wait"] = 0
+    fake_seat["outcome"] = "answer"
     capsys.readouterr()
     assert find.run_find(find_args(find=None, wait_on=[run_id])) == 0
     assert "1 match" in capsys.readouterr().out
@@ -572,26 +705,26 @@ def test_run_find_still_searching_prints_one_wait_on_line_and_resumes(fake_seat,
 
 def test_a_managers_foreground_find_wait_stops_early_and_says_background(fake_seat, capsys, monkeypatch):
     import oc_view_now
-    waited = []
+    fake_seat["outcome"] = "running"
     monkeypatch.setattr(oc_view_now, "manager_call", lambda wait, **kw: {"runtime": "claude", "foreground": True})
-    monkeypatch.setattr(find, "wait_seat", lambda run, seconds: waited.append(seconds) or 2)
     assert find.run_find(find_args(wait=540)) == 0
     line = capsys.readouterr().out
-    assert waited == [30] and "--wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+    assert fake_seat["seconds"] == [30]
+    assert "--wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
 
 
 def test_manager_background_search_and_reattach_end_cleanly_but_a_broken_finder_does_not(fake_seat, capsys, monkeypatch):
     import oc_view_now
     monkeypatch.setattr(oc_view_now, "manager_call", lambda *a, **k: {"runtime": "opencode", "foreground": False})
-    fake_seat["wait"] = 2
+    fake_seat["outcome"] = "running"
     assert find.run_find(find_args(wait=0)) == 0
     out = capsys.readouterr().out
     assert out.startswith("⏳ Still searching") and "failed" not in out and "exit 2" not in out
     run_id = out.split("--wait-on ")[1].split()[0]
     assert find.run_find(find_args(find=None, wait_on=[run_id], wait=0)) == 0
-    fake_seat["wait"] = 0
-    fake_seat["answer"] = ""
+    fake_seat["outcome"] = "failed"
     assert find.run_find(find_args(find="a broken finder")) == 1
+    assert "failed: Boom finder has no usable deliverable" in capsys.readouterr().out
 
 
 def test_run_find_reports_none_and_a_missing_answer(fake_seat, capsys):
@@ -599,9 +732,136 @@ def test_run_find_reports_none_and_a_missing_answer(fake_seat, capsys):
     assert find.run_find(find_args(find="the phone thing")) == 0
     out = capsys.readouterr().out
     assert "no program clearly matches" in out and "searched: nothing about phones or Tailscale" in out
-    fake_seat["answer"] = ""
+    fake_seat["outcome"] = "failed"
     assert find.run_find(find_args(find="another question")) == 1
-    assert "failed: The finder ended with no answer file" in capsys.readouterr().out
+    assert "failed: Boom finder has no usable deliverable" in capsys.readouterr().out
+
+
+def test_finish_uses_the_sealed_client_and_the_key_lock(fake_seat, capsys):
+    assert find.run_find(find_args()) == 0
+    assert FakeSeal.entered == 1 and fake_seat["observes"] == 1
+    assert list((find.STATE / "locks").glob("key-*.lock"))
+    assert "FIND ·" in capsys.readouterr().out
+
+
+def test_the_finder_lifecycle_keeps_a_usable_answer_through_the_seat_socket(tmp_path, monkeypatch):
+    run = find.save_run(finder_run(tmp_path))
+    fakes = FinderFakes(monkeypatch, tmp_path, turns={"ses_1": [(0, TurnEnd("done"))]},
+                        answers={0: "match [ap:OLDOLD] · it backed off 429s\n"}, run=run)
+    receipt = asyncio.run(find._finder_lifecycle(run, wf="fake", seconds=5))
+    assert receipt["state"] == "ready" and receipt["incomplete"] is False
+    assert [match["core"] for match in receipt["matches"]] == ["OLDOLD"]
+    assert receipt["socket"] == "[ap:CAPT0]" and receipt["answerPath"].endswith("answer.txt")
+    assert receipt["investigator"]["agent"] == "quick-ds41go-flash"
+    assert fakes.starts == [("quick-ds41go-flash", "[ap:CAPT0]")] and fakes.delivered == {
+        "ses_1": str(Path(run["scratch"]) / "answer.txt")}
+    assert fakes.captured[0][0] == "[ap:PARENT]"     # the first finder socket is under the run's parent
+    assert fakes.waits == [5]
+
+
+def test_the_receipt_keeps_the_claimed_seat_and_its_typed_end(tmp_path, monkeypatch):
+    """The receipt is what --wait-on, reusable() and an owner's restart read: it must carry the started session, the
+    seat's typed end and the incomplete label's category. A copy of the seats written back over run["seats"] would
+    leave every later seat update (startedAt, session, end, reasons, usable, failed, nudged) off the receipt."""
+    run = find.save_run(finder_run(tmp_path))
+    turn = TurnEnd("attention", error={"category": "quota", "text": "out of credits"}, reasons=("out of credits",))
+    FinderFakes(monkeypatch, tmp_path, turns={"ses_1": [(4, turn)]},
+                answers={0: "match [ap:OLDOLD] · it backed off 429s\n"}, run=run)
+    receipt = asyncio.run(find._finder_lifecycle(run, wf="fake", seconds=5))
+    assert receipt["sessionId"] == "ses_1"
+    assert receipt["seats"]["finder"][0]["end"] == {"phase": "attention", "category": "quota"}
+    assert receipt["investigator"]["end"] == {"phase": "attention", "category": "quota"}
+    assert "Finder incomplete · quota · out of credits" in "\n".join(find.render_find(receipt))
+
+
+def test_the_finder_lifecycle_uses_an_answer_after_attention_and_labels_it_incomplete(tmp_path, monkeypatch):
+    run = find.save_run(finder_run(tmp_path))
+    turn = TurnEnd("attention", error={"category": "quota", "text": "out of credits"}, reasons=("out of credits",))
+    fakes = FinderFakes(monkeypatch, tmp_path, turns={"ses_1": [(4, turn)]},
+                        answers={0: "match [ap:OLDOLD] · it backed off 429s\n"}, run=run)
+    receipt = asyncio.run(find._finder_lifecycle(run, wf="fake", seconds=5))
+    assert receipt["state"] == "ready" and receipt["incomplete"] is True
+    assert receipt["matches"][0]["core"] == "OLDOLD"
+    assert fakes.delivered["ses_1"].endswith("answer.txt")
+    assert "Finder incomplete" in "\n".join(find.render_find(receipt))
+
+
+def test_a_second_finder_seat_has_a_child_socket_and_answer_2(tmp_path, monkeypatch):
+    run = find.save_run(finder_run(tmp_path, choices=("quick-ds41go-flash", "quick-ds41ollama-flash")))
+    fakes = FinderFakes(monkeypatch, tmp_path,
+                        turns={"ses_1": [(0, TurnEnd("done")), (0, TurnEnd("done"))],
+                               "ses_2": [(0, TurnEnd("done"))]},
+                        answers={1: "none · nothing about phones\n"}, run=run)
+    receipt = asyncio.run(find._finder_lifecycle(run, wf="fake", seconds=5))
+    assert receipt["state"] == "ready" and receipt["matches"] == [] and receipt["none"] == "nothing about phones"
+    assert fakes.delivered["ses_2"].endswith("answer-2.txt")     # the first seat never wrote a usable answer
+    assert fakes.starts == [("quick-ds41go-flash", "[ap:CAPT0]"), ("quick-ds41ollama-flash", "[ap:CAPT2]")]
+    assert fakes.captured[1] == ("[ap:CAPT0]", "✍️ Boom finder · finish the deliverable")
+    assert fakes.captured[2] == ("[ap:CAPT0]", "🔎 Boom find · the proxy 429 program")
+    assert fakes.captured[2][0] == "[ap:CAPT0]"       # the second seat answers on a child of the first
+    assert len(fakes.nudges) == 1 and fakes.nudges[0]["sid"] == "ses_1"
+
+
+@pytest.mark.parametrize("code,turn", [(2, TurnEnd("running")), (5, TurnEnd("unknown"))])
+def test_a_pending_finder_observation_returns_none_without_a_second_seat(tmp_path, monkeypatch, code, turn):
+    run = find.save_run(finder_run(tmp_path))
+    fakes = FinderFakes(monkeypatch, tmp_path, turns={"ses_1": [(code, turn)]}, run=run)
+    assert asyncio.run(find._finder_lifecycle(run, wf="fake", seconds=5)) is None
+    assert run["state"] == "searching" and fakes.turns["ses_1"] == []
+    assert len(fakes.starts) == 1 and not fakes.nudges and not fakes.captured[1:]
+
+
+def test_finish_prints_the_wait_on_line_for_a_pending_lifecycle(tmp_path, monkeypatch, capsys):
+    import oc_seal
+    run = find.save_run(finder_run(tmp_path))
+    FinderFakes(monkeypatch, tmp_path, turns={"ses_1": [(2, TurnEnd("running"))]}, run=run)
+    FakeSeal.entered = 0
+    monkeypatch.setattr(oc_seal, "SealClient", FakeSeal)
+    assert find.finish(run, 5) == 2
+    out = capsys.readouterr().out
+    assert "⏳ Still searching after 5 s" in out and "--wait-on find-000000000001" in out
+    assert FakeSeal.entered == 1 and list((find.STATE / "locks").glob("key-*.lock"))
+
+
+def test_start_find_builds_the_index_once_then_claims_and_starts_its_finder(tmp_path, monkeypatch):
+    import oc_seal
+    import oc_view_run
+    run = finder_run(tmp_path)
+    run.update(state="indexing")
+    built, started, captured, allocated_calls = [], [], [], []
+
+    async def build_index(wf, *, since=None, refresh=False, now=None):
+        built.append((since, refresh))
+        return index_entries(), ["a note"], {"history": 2, "cards": 4}
+
+    async def result_parent(wf, run):
+        return "[ap:PARENT]"
+
+    async def capture(wf, parent, name, content):
+        captured.append(parent)
+        return "[ap:CAPT0]"
+
+    def launch(agent, *, socket, title, log_path, allocated=None, no_chinese=False):
+        started.append((agent, socket))
+        if allocated is not None:
+            allocated(session="ses_one", socket=socket, agent=agent)
+            allocated_calls.append("allocated")
+        return "ses_one", {"agent": agent, "model": "m/go", "variant": None}
+
+    monkeypatch.setattr(find, "build_index", build_index)
+    monkeypatch.setattr(oc_view_run, "result_parent", result_parent)
+    monkeypatch.setattr(oc_seal, "SealClient", FakeSeal)
+    monkeypatch.setattr(research, "_capture_socket", capture)
+    monkeypatch.setattr(find, "launch_finder", launch)
+    receipt = asyncio.run(find.start_find(run, refresh=True))
+    assert receipt["state"] == "searching" and built == [(None, True)]
+    row = receipt["seats"]["finder"][0]
+    assert row["socket"] == "[ap:CAPT0]" and row["deliverable"].endswith("answer.txt")
+    assert receipt["socket"] == "[ap:CAPT0]" and receipt["answerPath"].endswith("answer.txt")
+    assert receipt["finderParent"] == "[ap:PARENT]" and captured == ["[ap:PARENT]"]
+    assert allocated_calls == ["allocated"]           # the lifecycle supplies the structured allocation callback
+    assert started == [("quick-ds41go-flash", "[ap:CAPT0]")]
+    assert Path(receipt["indexPath"]).read_text(encoding="utf-8").startswith("# Program index · 4 programs")
 
 
 def test_sweep_removes_week_old_receipts_and_their_run_folders(tmp_path):

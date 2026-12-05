@@ -599,18 +599,19 @@ health reply; Everything live also makes this optional health read, while the fa
 stays list-only. There is no new browser poll, control/history lock, setting, dialog or work gate.
 An older host/server without load simply shows no caption. Host and pane activate independently:
 a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
-recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
-arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
+The Manager lists (desktop and phone) and the editor's target recovery ask the host for `role=Manager`
+only. The existing held-row mirror supplies Programs selections when the host supports changes;
+other inventory reads retain their own host calls and caller-owned row dictionaries.
 Manager projection and host-row labels never take the conversation's `history_lock`.
 Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
 not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
 display-head caches use only their own short map lock, never held across file IO or conversation reads.
+An already labelled or non-Manager host row never locates a native transcript for cosmetic metadata.
 The Programs inventory's existing poll skips a tick while that inventory is in flight.
 A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
 there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
-The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
-(`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
+The list reads retain the browser's existing 12 s observation budget. Aborting that HTTP request
+does not cancel native execution; this change adds no timeout policy.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
@@ -808,7 +809,8 @@ without per-folder subsections. The role decides a home section (Manager → Man
 helper → Quick workers and helpers); the working folder only places a session with no such role (label-less
 history in the quick-worker folder, the manager-sessions folder, else Other). Their larger blue-purple section headers keep the same expanders
 and active-only controls (program headers and the rows inside are unchanged). These home sections stay in that order, each listing every
-session of the group, newest created first (`createdAt`: the transcript's first record, else the generation start), 30 at a
+session of the group, newest created first (`createdAt`: the host's first launch, then generation start or activity;
+native history keeps its own transcript's first record), 30 at a
 time behind a **Show N more** at the bottom of that group. **Manager Sessions** alone is ordered by its names
 (`static/manager-order.js`, shared with the phone's chips): by Manager-Session number, highest first,
 Claude Code and OpenCode together, live or not (liveness never moves a row), each primary followed by its sub-sessions, `a` first

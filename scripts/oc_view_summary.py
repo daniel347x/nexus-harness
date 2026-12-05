@@ -838,7 +838,7 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Returns requested or labelled fallback accounts and native last-hour messages before admission or gathering; eligible replacements share one detached run owner. Passes collected standing receipts through on the second look after a wait. A question is always a tool question: resolves answering agent, helper and gatherer once (flag, environment twin, default) under the no-Chinese rule; passes its size, check and combiner models and standalone flag, and its --prompt-author and --keep-under only when set. A waiting caller attaches no marker AP.,
+#   comment=Return requested or labelled fallback accounts and native messages before admission or gathering; eligible replacements share the detached owner. Pass raw gatherer and answerer requests so only the owner reads posture and resolves ladders. Preserve question size helper rule models collected receipts prompt-author and keep-under; a waiting caller attaches no marker AP.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
@@ -852,32 +852,29 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
 
     A question (a nonblank `hint`) is always asked in tool mode ([ap:GMOCN3] §2.1, §10; [ap:UZA2ED] §4): `tools`
     (--tools: oc_view_cache.tool_numbers' dict, or a size it reads) sets its size, the default size when absent;
-    the gatherer defaults to its tool-mode agent, and the answering agent (oc_view_answer.answer_agent_choice) and
-    the helper agent (helper_agent_choice) are resolved once here, flag before environment twin before default,
-    no-Chinese aware; `check_model` and `combiner_model` (MODEL:EFFORT, validated by the caller) ride on the run as
+    raw gatherer and answering-agent requests pass to the owner, which resolves both ladders once before spending.
+    The helper agent (helper_agent_choice) keeps its no-Chinese rule here.
+    `check_model` and `combiner_model` (MODEL:EFFORT, validated by the caller) ride on the run as
     given. With no question every call is the standing account's on the sealed writer, unchanged."""
     from oc_view_cache import effective_hint
     from oc_view_run import observe
-    from oc_view_research import helper_agent_choice, no_chinese_requested, research_agent_choice
+    from oc_view_research import helper_agent_choice, no_chinese_requested
     model, effort = model_choice(model)
     no_chinese = no_chinese_requested(no_chinese)
     extra = {}
     if tools or effective_hint(hint) is not None:
-        from oc_view_answer import answer_agent_choice
         from oc_view_cache import tool_numbers
         extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
-                 "answer_agent": answer_agent_choice(answer_agent, no_chinese=no_chinese),
+                 "answer_agent": answer_agent,
                  "helper_agent": helper_agent_choice(helper_agent, no_chinese=no_chinese),
                  "check_model": check_model, "combiner_model": combiner_model}
-    # Any build over the budget, and every tool build, may need the investigator, so it is resolved once here.
-    agent = research_agent_choice(research_agent, no_chinese=no_chinese, tools=bool(extra))
     out = {}
     for row in rows:
         try:
             # A caller that waits in this call polls the local receipt: no marker AP.
             out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
                                       mode="tools" if extra else "summary", refresh=refresh,
-                                      json_mode=json_mode or wait, research_agent=agent, standalone=standalone,
+                                      json_mode=json_mode or wait, research_agent=research_agent, standalone=standalone,
                                       no_chinese=no_chinese, **extra,
                                       **({"collected": collected} if collected else {}),
                                       **({"prompt_author": True} if prompt_author and extra else {}),

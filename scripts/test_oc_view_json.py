@@ -1358,7 +1358,7 @@ def test_a_tool_answer_s_json_carries_its_provenance_beside_the_frozen_fields():
 # ------------------------------------------------------------------------- tool mode: the command (piece 10)
 
 TOOL_Q = "Why did unit 3 change its approach, and what does the code do now?"
-TOOL_DEFAULTS = {"answer_agent": "quick-opus55-xhigh", "research_agent": "quick-grok47sub-xhigh",
+TOOL_DEFAULTS = {"answer_agent": None, "research_agent": None,
                  "helper_agent": "quick-ds41go-flash", "combiner_model": "claude-opus-5-5:xhigh",
                  "check_model": "claude-haiku-5-5:xhigh"}
 
@@ -1374,7 +1374,7 @@ def tool_view(world, capsys, *argv):
 
 
 @pytest.mark.parametrize("size,expected", [([], "large"), (["small"], "small"), (["180K"], "180K"), (["180000"], "180K")])
-def test_tools_reads_its_size_implies_verbose_and_resolves_every_default_once(world, capsys, size, expected):
+def test_tools_reads_its_size_and_leaves_seat_defaults_to_the_owner(world, capsys, size, expected):
     populated(world)
     code, _err, seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", *size, "--hint", TOOL_Q)
     assert code == 0 and wire["mode"] == "program" and [e["handle"] for e in wire["entries"]] == ["[ap:AAAAAA]"]
@@ -1423,7 +1423,7 @@ def test_each_override_beats_its_environment_twin_and_the_twin_beats_the_default
         monkeypatch.setenv(twin, value)
     _code, _err, twins, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
     assert {name: twins[name] for name in TOOL_DEFAULTS} == {
-        "answer_agent": "quick-opus55-high", "research_agent": "quick-sol61-high", "helper_agent": "quick-haiku55-high",
+        "answer_agent": None, "research_agent": None, "helper_agent": "quick-haiku55-high",
         "combiner_model": "claude-opus-5-5:low", "check_model": "claude-haiku-5-5:xhigh"}  # unsuffixed: xhigh
     _code, _err, flags, _wire = tool_view(
         world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-opus55-max", "--research-agent",
@@ -1432,9 +1432,9 @@ def test_each_override_beats_its_environment_twin_and_the_twin_beats_the_default
     assert {name: flags[name] for name in TOOL_DEFAULTS} == {
         "answer_agent": "quick-opus55-max", "research_agent": "quick-grok47sub-high", "helper_agent": "quick-ds41-flash",
         "combiner_model": "claude-sonnet-5-5:high", "check_model": "claude-haiku-5-5:max"}
-    # An unknown agent warns and takes the next default (here its twin), never a refusal.
+    # The owner, not a cached foreground view, validates and resolves an agent request.
     code, err, unknown, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--answer-agent", "quick-nonesuch")
-    assert code == 0 and unknown["answer_agent"] == "quick-opus55-high" and "'quick-nonesuch' is not a registered" in err
+    assert code == 0 and unknown["answer_agent"] == "quick-nonesuch" and err == ""
     # A model twin that is not a Claude id refuses, as its flag would; the flag, when given, is all that is read.
     monkeypatch.setenv("OC_VIEW_COMBINER_MODEL", "openai/gpt-6.1-sol")
     code, err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q")
@@ -1443,14 +1443,23 @@ def test_each_override_beats_its_environment_twin_and_the_twin_beats_the_default
     assert code == 0 and seen["combiner_model"] == "claude-opus-5-5:xhigh"
 
 
-def test_the_no_chinese_rule_resolves_every_tool_agent_once(world, capsys):
+def test_the_no_chinese_rule_and_explicit_seat_requests_reach_the_owner_unchanged(world, capsys):
     populated(world)
     code, err, seen, _wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", "Q", "--no-chinese",
                                        "--answer-agent", "quick-glm53sub-max", "--helper-agent", "quick-ds41go-flash",
                                        "--research-agent", "quick-glm53sub-high")
-    assert code == 0 and seen["no_chinese"] is True and "not allowed under the no-Chinese rule" in err
+    assert code == 0 and seen["no_chinese"] is True and err == ""
     assert (seen["answer_agent"], seen["helper_agent"], seen["research_agent"]) == (
-        "quick-opus55-xhigh", "quick-haiku55-high", "quick-grok47sub-xhigh")
+        "quick-glm53sub-max", "quick-haiku55-high", "quick-glm53sub-high")
+
+
+def test_cached_views_never_read_posture_or_ladders(world, capsys, monkeypatch):
+    import oc_seat_posture
+    populated(world)
+    monkeypatch.setattr(oc_seat_posture, "read_bands", lambda: pytest.fail("A view is not a new seat."))
+    monkeypatch.setattr(oc_seat_posture, "read_ladders", lambda: pytest.fail("The owner resolves ladders."))
+    code, err, seen, wire = tool_view(world, capsys, "AAAAAA", "-v")
+    assert code == 0 and err == "" and wire["entries"]
 
 
 def test_wait_on_a_tool_build_keeps_its_size_and_every_override(world, capsys, monkeypatch):
@@ -1544,7 +1553,7 @@ def test_a_tool_question_claims_one_tool_build_and_json_reports_it_beside_the_fa
     assert (run["mode"], run["configuration"], run["tools"], run["hint"]) == (
         "tools", {"mode": "tools", "policy": C.POLICY}, C.tool_numbers("small"), TOOL_Q)
     assert (run["answerAgent"], run["researchAgent"], run["helperAgent"], run["combinerModel"], run["checkModel"]) == (
-        "quick-opus55-xhigh", "quick-grok47sub-xhigh", "quick-ds41go-flash", "claude-opus-5-5:xhigh", "claude-haiku-5-5:xhigh")
+        None, None, "quick-ds41go-flash", "claude-opus-5-5:xhigh", "claude-haiku-5-5:xhigh")
     # The same question at another size joins that one build: the size is a cost knob, never part of the key.
     code, _err, _seen, wire = tool_view(world, capsys, "AAAAAA", "--tools", "--hint", TOOL_Q)
     assert code == 0 and wire["entries"][0]["detail"]["summary"]["update"]["runId"] == run["runId"]

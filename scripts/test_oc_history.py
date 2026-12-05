@@ -2870,6 +2870,26 @@ def active_rows(plan):
     return {r['id']: r for g in plan['programs'] if g['core'] == 'ACTIVE' for r in g['sessions'] if r['kind'] == 'session'}
 
 
+@pytest.mark.parametrize('note,expected', [
+    ('## Result\nold\n## PARTIAL\nunfinished', 'partial'),
+    ('## PARTIAL\nold\n## Result\nfinished', None),
+    ('## PARTIAL\nold\n## Continuation\nresumed', None),
+    ('~~~markdown\n## PARTIAL\nexample\n~~~\n', None),
+    ('````markdown\n```\n## PARTIAL\n````\n', None),
+    ('```markdown\n## PARTIAL\nunclosed', None),
+    ('**PARTIAL**\nunfinished', None),
+    ('### PARTIAL\nunfinished', None),
+    ('## Partial\nunfinished', None),
+])
+def test_trim_partial_keep_is_the_current_shared_landing(trim_env, monkeypatch, note, expected):
+    e = trim_env
+    ids = active_program(e, monkeypatch)
+    e.wf.notes['HELP01'] = note
+    facts = h.program_trim_state({'ACTIVE': [(ids['partial'], '[ap:HELP01]')]}, lambda: e.wf)
+    assert facts['ACTIVE']['error'] is None
+    assert facts['ACTIVE']['sockets'] == {'[ap:HELP01]': expected}
+
+
 def test_program_newest_measures_a_woken_program_from_before_its_quiet_spell():
     busy = [T0 - n * DAY for n in range(30)]
     assert h.program_newest(busy, 7, T0 + DAY) == (T0, None)                       # Dan's rule: the newest activity

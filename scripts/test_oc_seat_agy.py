@@ -149,6 +149,19 @@ def eid_of(host):
     return next(iter(host.rows))
 
 
+def test_allocation_callback_records_native_identity_before_delivery(host):
+    events = []
+
+    def allocated(**identity):
+        events.append(identity)
+        assert identity["session"] in host.rows
+        assert host.writes == []
+
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
+    assert events == [{"session": eid, "socket": SOCKET, "agent": ALIAS}]
+    assert len(host.writes) == 1
+
+
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
                          "--map", "[ap:MAP001]", "[ap:MAP002]", "--title", "CLI task",
