@@ -29,15 +29,22 @@ def connect(*, wait: bool = True):
 
 
 def supported(host) -> bool:
-    return bool((host.health or {}).get("antigravity_interface"))
+    """Whether this host answers Antigravity at all.
+
+    A host object that exposes no `health` attribute (an older host, or a test double standing in for one)
+    does not support the interface: saying so is the honest answer, and it must never raise, because callers
+    such as `oc_freeze.live_sessions` treat a raised error as "this program's sessions are unclear"."""
+    return bool((getattr(host, "health", None) or {}).get("antigravity_interface"))
 
 
 def supports_only_if_idle(host) -> bool:
-    return bool((host.health or {}).get("antigravity_send_only_if_idle"))
+    """Piece C's idle-gated send. Same rule as `supported`: an absent `health` means "no", never an exception."""
+    return bool((getattr(host, "health", None) or {}).get("antigravity_send_only_if_idle"))
 
 
 def supports_operation(host, operation: str) -> bool:
-    return operation in ((host.health or {}).get("antigravity_operations") or ())
+    """A named host operation (turn_reply, close, select). Same rule: an absent `health` means "no"."""
+    return operation in ((getattr(host, "health", None) or {}).get("antigravity_operations") or ())
 
 
 def call(host, operation: str, **params):

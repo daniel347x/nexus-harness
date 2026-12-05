@@ -220,8 +220,8 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
     def old_host(method, **p):   # the question verbs, as an older host answers them (items 55-56)
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):
             from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method")
-    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=old_host))
+            raise HostError("ValueError: unknown method", code="unknown_method")  # a current host answers the question verbs with a TYPED unknown_method (L3a); the old-host fallback keys on the code, no longer on this text
+    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=old_host, health={}))
     monkeypatch.setattr(client, "list_all", lambda call, **k: records)
     window = oc_view_now.Window(
         sessions=[{"id": "ses_a", "title": "worker", "metadata": json.dumps({"program": "[ap:PROGRM]", "socket": "[ap:OC0001]",
@@ -289,12 +289,12 @@ def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(
     def call(method, **params):
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):   # the question verbs, as an older host answers them (items 55-56)
             from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method")
+            raise HostError("ValueError: unknown method", code="unknown_method")  # a current host answers the question verbs with a TYPED unknown_method (L3a); the old-host fallback keys on the code, no longer on this text
         reads.append((method, params))
         return INCIDENTS.get(params.get("incident_id"))
 
     records = KBPGUM_LOST + [KBPGUM_CONDUCTOR, KBPGUM_LAUNCH_FAILED]
-    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=call))
+    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=call, health={}))
     monkeypatch.setattr(client, "list_all", lambda call_, **k: [dict(r) for r in records])
     monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): oc_view_now.Window(
         sessions=[], status={}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"}))
