@@ -2618,3 +2618,179 @@ def test_chain3r2_owed_barrier_holds_no_earlier_sibling_chain():
     got = B.derive_inputs(chain3r2_owed_chain(earlier=True),
                           {"scope": "[ap:CHAIN0]", "role": "IMPLEMENTER"}, {})
     assert got["history_status"] == "owed" and got["permitted"] and got["diagnostics"] == [], got
+
+
+# --- Chain 3 round 2 Leg 2 ([ap:7F81NT]): O1 (prose fidelity-audit docks) and
+# O2 (the cross-scope pending barrier), red first at 4e03e0eb. Fixtures copy
+# the real records: O1 the Conversation-view prose prompt docks ([ap:3HEZJI],
+# [ap:FQVUDN] — a column-0 `session_role:` header, no dispatch block, a
+# verdict child carrying the typed gate), O2 the 02:58 sibling-unit shape the
+# focused audit's §6 describes. Hand-written YAML keeps unquoted keys real. ---
+
+def chain3r2leg2_prose_verdict(handle, title, parent, verdict, rev):
+    """The real verdict-child shape under a prose audit dock ([ap:NLVMWT]):
+    its note is the full gate record, typed target the FINAL at some rev."""
+    return gate_row(handle, title, parent, [
+        "gate_record:",
+        "  artifact: Verdict",
+        f"  verdict: {verdict}",
+        "  role: CONSOLIDATION_AUDITOR",
+        "  mode: fidelity",
+        f"  target: '[ap:FIN] the U6 FINAL at rev {rev}'",
+        f"  target_version: 'rev {rev}'",
+        "  halt_flags: []",
+    ])
+
+
+def chain3r2leg2_prose_audited_unit():
+    """The real Conversation-view closed-unit shape ([ap:3HEZJI], [ap:FQVUDN],
+    with the U06 flow): an accepted unit FINAL followed by TWO fidelity-audit
+    docks written as prose prompts — a column-0 `session_role:` header, no
+    dispatch block — holding typed verdict children, with the adjudication
+    between them and the acceptance last."""
+    prose = ("session_role: CONSOLIDATION_AUDITOR\n\n"
+             "Target: U6 FINAL [ap:FIN] DRAFT rev 1. Read SPEC AUDITOR [ap:6F5EW9] in fidelity "
+             "mode and CONSOLIDATION [ap:VL689Q] review rules. Return one GO or AMEND verdict "
+             "beneath this dock with the full gate record; never edit the target, its sources "
+             "or the Ledger. Your verdict is not acceptance.\n")
+    return [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UNIT]", "Unit U6 · owned edit recovery", "[ap:PROG]"),
+        result("[ap:R1]", "[ap:UNIT]"),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · U6 @25c090b2 · conductor", "[ap:UNIT]",
+             {"artifact": "Decision", "decision": "U6 is certified.", "target": "[ap:UNIT] U6"}),
+        chain3r2_final("[ap:FIN]", "[ap:UNIT]", "[ap:UNIT]", ["[ap:R1]", "[ap:CERT]"], rev=2,
+                       evidence=["[ap:CERT]"]),
+        node("[ap:FA1]", "📁 Fidelity audit 1 · U6 FINAL rev 1 · one-shot", "[ap:UNIT]", None,
+             note=prose),
+        chain3r2leg2_prose_verdict("[ap:AMD]", "⚖️ AMEND · fidelity · U6 FINAL @rev 1", "[ap:FA1]",
+                                   "AMEND", 1),
+        note_row("[ap:ADJ]",
+                 "⚖️ DECISION · adjudicate U6 FINAL fidelity AMEND: A1–A2 accepted → rev 2 · on [ap:AMD] · conductor",
+                 "[ap:UNIT]",
+                 handwritten(["gate_record:", "  artifact: Decision",
+                              "  on: '[ap:AMD] Fidelity audit 1 AMEND @rev 1 of the U6 FINAL'",
+                              "  decision: 'A1 and A2 are ACCEPTED exactly as written; the consolidator revises to rev 2.'",
+                              "  halt_flags: []"]) + "\n" + block({"dispatch": {
+                                  "role": "CONSOLIDATOR", "mode": "REVISE",
+                                  "target": {"ap": "[ap:FIN]", "version": "rev 1 → rev 2"}}})),
+        node("[ap:FA2]", "📁 Fidelity audit 2 · U6 FINAL rev 2 · one-shot · post-revision", "[ap:UNIT]", None,
+             note=prose),
+        chain3r2leg2_prose_verdict("[ap:GO2]", "⚖️ GO · fidelity · U6 FINAL @rev 2", "[ap:FA2]",
+                                   "GO", 2),
+        gate_row("[ap:ACC]",
+                 "⚖️ DECISION · CONSOLIDATION accepted @rev 2 · on [ap:FIN] · cites [ap:GO2] · conductor",
+                 "[ap:UNIT]",
+                 ["gate_record:", "  artifact: Decision", "  on: '[ap:GO2] fidelity GO @rev 2'",
+                  "  target: '[ap:FIN] ⚖️ CONSOLIDATION · FINAL · covers U6 · rev 2'",
+                  "  target_version: 'rev 2'",
+                  "  decision: 'Accept U6 FINAL [ap:FIN] at rev 2; U6 is closed.'",
+                  "  halt_flags: []"]),
+    ]
+
+
+def test_chain3r2leg2_a_prose_fidelity_audit_dock_is_the_finals_lineage():
+    # O1 ([ap:7F81NT]; [ap:PWZP5L] §4, §11): a fidelity-audit dock written as a
+    # prose prompt (a `session_role` header, no dispatch block) is the FINAL's
+    # review lineage, as a dispatch-block fidelity dock already is — read
+    # through its verdict child's own typed gate target, its role a typed fact
+    # from the session_role header ahead of title words. At 4e03e0eb lineage
+    # finds no target and the docks read as activity after the accepted FINAL:
+    # all 20 closed-unit findings on Conversation view.
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": chain3r2leg2_prose_audited_unit()},
+                          {"scope": "[ap:UNIT]"}, {})
+    assert got["history_status"] == "valid" and got["diagnostics"] == [], got
+    t = B._Tree({"root": "[ap:PROG]", "nodes": chain3r2leg2_prose_audited_unit()})
+    fin = t.resolve("[ap:FIN]")
+    assert t.record_role(t.resolve("[ap:FA1]")) == "CONSOLIDATION_AUDITOR"
+    assert t.lineage(t.resolve("[ap:FA1]"), fin)
+    assert t.lineage(t.resolve("[ap:FA2]"), fin)
+    assert t.lineage(t.resolve("[ap:ADJ]"), fin)
+    assert t.lineage(t.resolve("[ap:ACC]"), fin)
+
+
+def test_chain3r2leg2_an_audit_of_something_else_after_the_final_stays_invalid():
+    # Control (green at 4e03e0eb and after): the verdict-target route does not
+    # launder an audit whose target is implementation-side — an audit of
+    # something else after the accepted FINAL is still history_invalid
+    # ([ap:IABDLR] §5's row-after-FINAL rule).
+    nodes = chain3r2leg2_prose_audited_unit()
+    for wrong in ("[ap:AMD]", "[ap:GO2]"):
+        verdict = next(n for n in nodes if n["id"] == wrong)
+        verdict["note"] = verdict["note"].replace("target: '[ap:FIN]", "target: '[ap:R1] a leg RESULT")
+    B = engine()
+    got = B.derive_inputs({"root": "[ap:PROG]", "nodes": nodes}, {"scope": "[ap:UNIT]"}, {})
+    assert got["history_status"] == "history_invalid", got
+    assert any("activity row follows" in d["message"] for d in got["diagnostics"]), got
+
+
+def chain3r2leg2_sibling_units(*, pending="gate"):
+    """The 02:58 shape ([ap:PWZP5L] §6): two sibling units under the program
+    root. U1 carries a pending PREFIX checkpoint — running by its own
+    `running_prefix: True` gate stamp (pending="gate"), running by the
+    policy's `running_prefix: on` (pending="policy"), or a plain pending
+    PREFIX (pending="plain"); U2 is where the next dispatch lands."""
+    stamp = {"gate": True, "policy": False, "plain": False}[pending]
+    policy = {} if pending != "policy" else {"running_prefix": "on"}
+    checkpoint = consolidation("[ap:PK1]", "[ap:UN1]", ["[ap:LEG1]"], status="DRAFT", running=stamp)
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UN1]", "Unit U1 · the parser", "[ap:PROG]"),
+             node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"),
+             result("[ap:LEG1]", "[ap:IM1]"),
+             checkpoint,
+             node("[ap:UN2]", "Unit U2 · the writer", "[ap:PROG]")]
+    return {"root": "[ap:PROG]", "nodes": nodes}, policy
+
+
+@pytest.mark.parametrize("pending", ["gate", "policy", "plain"])
+def test_chain3r2leg2_a_pending_prefix_in_u1_does_not_hold_a_u2_dispatch(pending):
+    # O2 ([ap:7F81NT]; [ap:PWZP5L] §6): a pending PREFIX barrier reaches only
+    # its own scope and its children ([ap:IABDLR] §5; a pending running PREFIX
+    # only its scope's next PREFIX and FINAL, UnitSpec §6.5). U1's pending
+    # running PREFIX must not hold a dispatch in the sibling unit U2 — here
+    # U2's own next running PREFIX, the shape the real 02:58 refusal stopped.
+    # At 4e03e0eb the ancestor loop extends every barrier kind to later
+    # siblings, so the dispatch is refused. The plain pending PREFIX is the
+    # same hold on an IMPLEMENTER leg (§5's else face).
+    B = engine()
+    tree, policy = chain3r2leg2_sibling_units(pending=pending)
+    if pending == "plain":
+        step = {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}
+    else:
+        step = {"scope": "[ap:UN2]", "role": "CONSOLIDATOR", "kind": "PREFIX",
+                "target": {"ap": "[ap:PK2] U2's next running PREFIX"}}
+    got = B.derive_inputs(tree, step, policy)
+    assert got["permitted"] and got["diagnostics"] == [], got
+    assert got["history_status"] == "pending PREFIX", got
+
+
+def chain3r2leg2_sibling_units_owed():
+    """The same sibling shape with U1 closed instead: CERTIFIED, its FINAL
+    still DRAFT — the unit's handoff is owed while U2 dispatches."""
+    return {"root": "[ap:PROG]", "nodes": [
+        node("[ap:PROG]", "PROGRAM"),
+        node("[ap:UN1]", "Unit U1 · the parser", "[ap:PROG]"),
+        node("[ap:IM1]", "📁 Implementation", "[ap:UN1]"),
+        result("[ap:LEG1]", "[ap:IM1]"),
+        node("[ap:CERT]", "⚖️ DECISION · unit CERTIFIED · U1 @4e03e0eb · conductor", "[ap:UN1]",
+             {"artifact": "Decision", "decision": "U1 is certified.", "target": "[ap:UN1] the unit"}),
+        node("[ap:FIN]", "⚖️ CONSOLIDATION · DRAFT · FINAL · covers the unit · rev 1 · SYNTHESIZE",
+             "[ap:UN1]",
+             {"artifact": "CONSOLIDATION", "form": "SYNTHESIZE", "kind": "FINAL", "rev": 1,
+              "status": "DRAFT", "covers": {"scope": "[ap:UN1]", "absorbs": [], "rows": ["[ap:LEG1]", "[ap:CERT]"]},
+              "sources": ["[ap:LEG1]", "[ap:CERT]"], "evidence": ["[ap:CERT]"]}),
+        node("[ap:UN2]", "Unit U2 · the writer", "[ap:PROG]"),
+    ]}
+
+
+def test_chain3r2leg2_an_owed_barrier_still_holds_a_later_sibling_unit():
+    # O2's control (green at 4e03e0eb and after): the later-sibling reach is
+    # the OWED barrier's alone — while U1's handoff is owed, a planned
+    # dispatch in the sibling unit U2 stays blocked ([ap:IABDLR] §5's
+    # advanced-past rule names a dependent unit's first dispatch).
+    B = engine()
+    got = B.derive_inputs(chain3r2leg2_sibling_units_owed(),
+                          {"scope": "[ap:UN2]", "role": "IMPLEMENTER"}, {})
+    assert got["history_status"] == "owed" and not got["permitted"], got
+    assert got["diagnostics"] == [], got

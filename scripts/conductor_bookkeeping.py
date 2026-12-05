@@ -64,6 +64,12 @@ AUDIT_ROW_TITLE = re.compile(r"📁\s*(?:(?:[\w-]+\s+)*[Aa]udit\b|Consensus\b)")
 # The canonical spec-audit title words, anywhere in a dock's title (`📁 Spec audit`,
 # `· spec audit`): the recipes' name for the authoring lineage's own review docks.
 SPEC_AUDIT_PHRASE = re.compile(r"[Ss]pec\s+audit")
+
+# A prose prompt's own typed role line (Chain 3 O1 of [ap:7F81NT]): the column-0
+# `session_role:` header a dispatched dock carries when its note is the prompt
+# itself, with no dispatch block. The token right after the colon, quotes
+# stripped.
+SESSION_ROLE_HEADER = re.compile(r"^session_role[ \t]*:[ \t]*['\"]?([A-Za-z][\w-]*)", re.M)
 REMINDER = (
     "Reminder: follow the Primary Worker Clause [ap:6EKDRI] — load what the dispatch above marks load: before "
     "(worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
@@ -1224,6 +1230,17 @@ class _Tree:
         read's outcomes, including its malformed and one-record-only failures."""
         return _record(node["note"], "dispatch", skip_quoted_scalar=True) or {}
 
+    def record_role(self, node, dispatch=None):
+        """A record's own typed role, in the forms real records use (Chain 3 O1
+        of [ap:7F81NT]): the dispatch block's `role`, else the note's column-0
+        `session_role:` header — the prose prompt's own role line, a typed fact
+        that reads ahead of title words. None when no typed role speaks."""
+        role = (dispatch if dispatch is not None else self.dispatch(node)).get("role")
+        if role:
+            return str(role)
+        match = SESSION_ROLE_HEADER.search(node["note"])
+        return match[1] if match else None
+
     def implementation_side(self, node):
         """A DECISION whose own consequence is implementation-side for its
         scope ([ap:VL689Q] §3) is an activity row, never a consolidation's
@@ -1275,8 +1292,8 @@ class _Tree:
     def lineage(self, node, consolidation, seen=()):
         gate = self.gate(node)
         dispatch = self.dispatch(node)
-        review = bool(re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I) or
-                      dispatch.get("role") in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER"))
+        review = bool(self.record_role(node, dispatch) in ("CONSOLIDATION_AUDITOR", "VERDICT_REVIEWER") or
+                      re.search(r"DECISION|Fidelity\s+audit", node["title"], re.I))
         if not review or node["id"] in seen:
             return False
         # A decision whose own consequence is implementation-side for its
@@ -1302,7 +1319,11 @@ class _Tree:
         # dock's dispatch target (fidelity_verdict, Chain 3 R1); and an
         # implementation-side decision, whose citation is an authority, not a
         # consequence (implementation_side, Chain 3 R2 — the account revision
-        # whose `on` names the re-certification stays lineage).
+        # whose `on` names the re-certification stays lineage). The review
+        # shape itself is read ahead of title words: a record whose typed role
+        # (its dispatch block's role, or a prose prompt's `session_role:`
+        # header) names a fidelity auditor is review-shaped however its title
+        # reads (record_role, Chain 3 O1 of [ap:7F81NT]).
         ruling = []
         for edge in self.gate_edges(gate):
             other = self.resolve_edge(edge)
@@ -1319,6 +1340,14 @@ class _Tree:
             if locator:
                 targets.append(locator)
             targets.append(dispatch.get("target"))
+            if self.audit_row(node):
+                # An audit dock's verdict children name the dock's own target
+                # in their typed gate records ([ap:VL689Q] §3: the
+                # CONSOLIDATION_AUDITOR's verdict beneath its dock) — the prose
+                # prompt's form of the dispatch target a fenced dispatch block
+                # names (Chain 3 O1 of [ap:7F81NT]).
+                targets.extend(self.gate(child).get("target")
+                               for child in self.children[node["id"]])
         for target in targets:
             other = self.resolve_edge(target)
             if other is None:
@@ -1640,7 +1669,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, never at an earlier sibling chain, a wave or the program root; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
@@ -1723,18 +1752,23 @@ def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
             # since a625ae39), not at a wave or the program root. The §5
             # classifier calls no program-scope row advanced past a chain's
             # owed FINAL, and the planned check stays no stricter (UnitSpec
-            # §6.5; Chain 3 R3 of [ap:QYUU9B]). A pending PREFIX holds back
-            # only its own scope and its children.
+            # §6.5; Chain 3 R3 of [ap:QYUU9B]).
             unit = t.unit_scope(scope)
             if unit is not None:
                 in_scope = in_scope or path[-1]["id"] == unit["id"]
-        # A planned advance past an owed predecessor is blocked, not reclassified
-        # as already-invalid history until an actual dispatch exists past it.
-        for ancestor in path[:-1]:
-            rows = t.rows(ancestor)
-            if scope in rows:
-                active = next((r for r in rows if t.is_scope(r) and t.below(path[-1], r)), None)
-                in_scope |= bool(active and rows.index(scope) < rows.index(active))
+            # A planned advance past an owed predecessor is blocked, not
+            # reclassified as already-invalid history until an actual dispatch
+            # exists past it. This later-sibling reach is the OWED barrier's
+            # alone: a pending PREFIX holds back only its own scope and its
+            # children ([ap:IABDLR] §5), and a pending running PREFIX only its
+            # scope's next PREFIX and FINAL (UnitSpec §6.5; Chain 3 O2 of
+            # [ap:7F81NT]) — the checkpoint's own scope is already in_scope,
+            # and a sibling scope's dispatch is never past it.
+            for ancestor in path[:-1]:
+                rows = t.rows(ancestor)
+                if scope in rows:
+                    active = next((r for r in rows if t.is_scope(r) and t.below(path[-1], r)), None)
+                    in_scope |= bool(active and rows.index(scope) < rows.index(active))
         if not in_scope:
             continue
         own_checkpoint = False
