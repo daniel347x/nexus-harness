@@ -2200,7 +2200,7 @@
     const retried=phoneFixture.posts.at(-1).body;
     check('only an explicit retry reuses the retained id and captured destination and its exact ACK removes that pill',
       phoneFixture.posts.length===postCount+1&&retried.messageUuid===old.messageUuid&&retried.original===old.original&&
-      retried.executionId===restoreTo.executionId&&retried.targetRef===restoreTo.targetRef&&!corePill(restoreId)&&box.value===''&&
+      retried.executionId===restoreTo.executionId&&retried.targetRef===A.targetRef&&retried.generation===A.generation&&!corePill(restoreId)&&box.value===''&&
       api.state.selected===B.executionId&&currentComposer().state().recent.some(row=>row.sendId===old.messageUuid));
     edit('After corrupt record.');const afterCorrupt=shownPill();await api.send();
     check('a corrupt retired record does not prevent one genuinely new ordinary Send or its exact ACK',

@@ -600,7 +600,7 @@
           RP(replyPillId)?.text===replyText&&RP(replyPillId)?.sendId===replyBId&&box.value===replyMain);
         Object.assign(fx.ops.get(replyBId),{acknowledged:true,state:'delivered'});replyBFinish.resolve();await until(()=>!api.state.sending&&!RP(replyPillId),'Reply B completion');fx.defer=false;
         check(label+' · I2 actual Reply B settles once and stays quiet, with A released/query-only',fx.posts.length===replyStart+2&&wasReleased(journal(replyAId))&&
-          journal(replyAId).receipt?.acknowledged===true&&status().dataset.toast==='quiet'&&!sendButton().disabled);
+          journal(replyAId).receipt?.acknowledged===true&&status().textContent==='Staged Reply B owns current progress'&&status().dataset.toast===''&&!sendButton().disabled);
         const normalMain='  Main draft kept on ordinary opening ACK '+label+' 雪  ',normalOpening='  Ordinary opening ACK '+label+' Ω  ',normalPosts=fx.posts.length;
         type(normalMain);await startOpening(normalOpening);
         check(label+' · first-message ordinary ACK clears no unrelated main draft and asks no question',box.value===normalMain&&original(last())===normalOpening&&

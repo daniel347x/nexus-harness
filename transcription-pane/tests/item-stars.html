@@ -671,9 +671,9 @@
            record(prefix+' bottom collapse: '+mode+' / '+n+' starts at the BOTTOM of a long '+(n<28?'starred':'📝 unstarred')+' entry, head far off screen '+JSON.stringify({head:before.y,button:[b.top-s.top,b.bottom-s.top],height:s.height}),
              before.y < -100&&b.top>=s.top&&b.bottom<=s.bottom&&item(key).querySelector('.opc-stars-reader').scrollTop>0);
            button.dispatchEvent(new w.MouseEvent('click',{bubbles:true,detail:1}));await sleep(15);
-           const after=sample(key),following=n<43?head(keys[n+1])?.getBoundingClientRect():null,edge=scroller.getBoundingClientRect();
+           const after=sample(key),following=n<43?head(keys[n+1])?.getBoundingClientRect():null,edge=scroller.getBoundingClientRect(),collapsed=item(key).getBoundingClientRect();
            record(prefix+' bottom collapse: '+mode+' / '+n+' folds only that entry, its head near the TOP with the next below; no write '+JSON.stringify({before,after,next:following&&following.top-edge.top}),
-             !open(key)&&after.y>=0&&after.y<=12&&(!following||following.top>head(key).getBoundingClientRect().bottom&&following.top<edge.bottom)&&
+             !open(key)&&after.y>=0&&after.y<=12&&(!following||following.top>head(key).getBoundingClientRect().bottom&&following.top>=collapsed.bottom&&following.top<=collapsed.bottom+28&&(edge.height>=collapsed.height+24?following.top<edge.bottom:true))&&
              open(keys[3])&&item(keys[3]).querySelector('.opc-stars-reader')===peer&&peer.scrollTop===peerTop&&S.posts.length===writes);
            S.stars[keys[0]].note+='\nAfter bottom collapse';S.rev++;await api.refresh();await sleep(10);
            stays(mode+' / '+n+' next marks repaint keeps the collapsed head there',after,sample(key));

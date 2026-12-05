@@ -247,7 +247,7 @@ async function mobileReplyDictationFixture() {
       holdAudio=true; holdStructure=true; releaseAudio=releaseStructure=null;
       speak(); await tap(mic); await until(()=>mic.dataset.state==='paused' && releaseAudio,name+' pauses with the last chunk in flight');
       check(name+' keeps the continuation visible and reachable',observe(name+' · continuation','.opc-reply .opc-dictation-chunk'));
-      const instructionId=Object.values(opcComposer.get().state().pills).find(p=>p.box.startsWith('reply:')&&p.role==='instruction')?.id;
+      const s0=opcComposer.get().state(),replyBox0=Object.keys(s0.order).find(b=>b.startsWith('reply:')&&(s0.order[b]||[]).includes(s0.shown[b])&&Object.values(s0.pills).some(p=>p.id===s0.shown[b]&&p.role==='instruction')),instructionId=replyBox0?s0.shown[replyBox0]:undefined;
       if(action==='continue')await tap(side);
       else if(action==='full')await tap(document.querySelector('.opc-reply-full'));
       else {

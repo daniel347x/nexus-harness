@@ -789,7 +789,7 @@
         return originalFetch.apply(this,args);
       };
       try{
-        const row=()=>drow('noted row'),head=()=>row()?.querySelector('.event-label > .opc-rail > .event-reply'),
+        const row=()=>drow('last answer'),head=()=>row()?.querySelector('.event-label > .opc-rail > .event-reply'),
           end=()=>row()?.querySelector('.event-prose .event-read-room > .event-reply-end');
         const initialHead=head(),initialEnd=end(),flags=value=>head()?.dataset.waiting===value&&end()?.dataset.waiting===value;
         const editor=()=>document.querySelector('.opc-reply textarea'),close=()=>document.querySelector('.opc-reply-close')?.click();
@@ -797,7 +797,7 @@
         initialHead.click();
         await until(()=>editor(),'desktop Reply instruction');
         report('empty head and end are not waiting',!!initialHead&&!!initialEnd&&flags('false'));
-        const c=opcComposer.get(),boxKey='reply:'+DK.noted,id=c.state().shown[boxKey],words='Current desktop Reply words.';
+        const c=opcComposer.get(),boxKey='reply:'+DK.last,id=c.state().shown[boxKey],words='Current desktop Reply words.';
         input(words);
         await until(()=>flags('true'),'desktop Reply waiting signal');
         const gold=node=>!!node&&node.getClientRects().length>0&&
@@ -815,12 +815,12 @@
           c.state().shown[boxKey]===id&&editor().value===words&&
           JSON.stringify(c.state().order[boxKey])===JSON.stringify(ids)&&flags('true'));
         report('opening typing Close and reopening start no writer or Send',
-          attempts.length===0&&DS.posts.length===postsBefore&&!DR.writing(DK.noted)&&
+          attempts.length===0&&DS.posts.length===postsBefore&&!DR.writing(DK.last)&&
           ids.every(key=>!c.state().pills[key]?.work.length));
         input('');close();
         await until(()=>flags('false'),'cleared desktop Reply waiting signal');
         report('emptying and closing clears both signals without sending',
-          flags('false')&&!DR.waiting(DK.noted)&&attempts.length===0&&DS.posts.length===postsBefore&&
+          flags('false')&&!DR.waiting(DK.last)&&attempts.length===0&&DS.posts.length===postsBefore&&
           !saved().pills.some(p=>p.id===id&&p.text===words));
       }catch(error){report('new group could not complete: '+(error.message||error),false);}
       finally{window.fetch=originalFetch;document.querySelector('.opc-reply-close')?.click();}

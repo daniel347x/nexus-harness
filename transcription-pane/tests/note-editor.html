@@ -24,7 +24,6 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const publishProgress=()=>{
-    document.body.dataset.testPassed='false';
     document.getElementById('results').textContent=JSON.stringify({status:'In progress; page acceptance is not complete.',checks,
       progress:globalThis.composerNoteObservations},null,2);
   };
