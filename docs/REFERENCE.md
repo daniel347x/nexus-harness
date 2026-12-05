@@ -2161,14 +2161,21 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 ## The wall-clock optimizer: `oc.sh optimizer`
 
 A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1, Opus 5.5 or Neon at xhigh, by room) that a
-program's Conductor starts every two to six hours to find any way the program could finish sooner; it rewrites the
-program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority
-[ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
+program's Conductor starts in two modes: **clock mode** (default, every two to six hours to find any way the program
+could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`, clearing non-trivial
+specifications on mapped source at takeoff and landing; reports in its socket without touching the hot list or clock
+cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code:
+`scripts/oc_optimizer.py`.
 
-- `start "[ap:ROOT]" [--note-file F] [--agent A] [--dry-run]`: refuses while a pass runs (exit 2); builds the digest;
-  picks the first open rung (not closed by the program's allocator line, not at its wall; exit 3 when none); writes the
-  socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›` (#prog-recon, beneath `📁 Working notes` or the
-  root) with its prompt; starts `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait.
+- `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
+  while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
+  line, not at its wall; exit 3 when none); writes the socket `⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · ‹agent›`
+  (#prog-recon, beneath `📁 Working notes` or the root) with its prompt; starts
+  `oc_seat.sh quick … --row ANALYST.wallclock --no-wait` and prints the background wait. With `--mode tower`, picks from
+  the same frontier ladder (exit 3 when no rung is open) without blocking on a running clock pass, builds no telemetry
+  digest, writes `⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · ‹agent›` (#prog-recon) with a Tower
+  takeoff/landing prompt, records only `tower_history` in the program state file (leaving clock-mode `last_start`,
+  `last_done`, `skip`, `reminders`, hot list and `done` untouched), and prints the background wait.
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `release "[ap:ROOT]" --session ID --why-file F`, `status ["[ap:ROOT]"] [--json]`: the pass state, one
   JSON per program in `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads
