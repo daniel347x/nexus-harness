@@ -1402,42 +1402,54 @@ def _canonical_running_policy(policy):
 
 class _History:
     """The §4 walk and §5 classifier; authored independence only changes delivery. The leading
-    edge refuses; sealed history is read, and what fails there is reported as history_note."""
+    edge refuses; sealed history is read, and what fails in an absorbed account's own validation
+    is reported as history_note. The absorption chain itself (coverage()) is part of the leading
+    edge's standing: its findings are history_invalid for every account, wherever the account
+    sits in its scope's order ([ap:7HAQOY] item 1)."""
     def __init__(self, tree, assignment, policy):
         self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
         self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
         self.sealed = False  # True while checking an account behind its scope's leading edge
 
-    def invalid(self, scope, message):
-        code = "history_note" if self.sealed else "history_invalid"
+    def invalid(self, scope, message, code=None):
+        if code is None:
+            # The caller has not said: the account's own sealed state decides whether
+            # its finding is a stop or a note.
+            code = "history_note" if self.sealed else "history_invalid"
         self.diagnostics.append({"code": code, "scope": self.t.ref(scope), "message": message})
 
     def coverage(self, node, scope, stack=()):
+        # The absorption chain is what the leading edge's transitive coverage is built
+        # from, so its integrity findings are stops (history_invalid) for every account,
+        # wherever the account sits in its scope's order ([ap:7HAQOY] item 1). The sealed
+        # flag is deliberately not read here: passing the code keeps a memoized finding's
+        # label independent of whichever account's validate_consolidation ran when the
+        # coverage was first computed.
         if node["id"] in self.cover_cache:
             return self.cover_cache[node["id"]]
         if node["id"] in stack:
-            self.invalid(scope, "A consolidation absorption cycle exists.")
+            self.invalid(scope, "A consolidation absorption cycle exists.", code="history_invalid")
             return set()
         gate = self.t.consolidation(node) or {}
         covers = gate.get("covers") or {}
         covered = set()
         try:
             if self.t.resolve(covers.get("scope"))["id"] != scope["id"]:
-                self.invalid(scope, "The consolidation covers a different scope.")
+                self.invalid(scope, "The consolidation covers a different scope.", code="history_invalid")
             for handle in covers.get("rows", []):
                 covered.add(self.t.resolve(handle)["id"])
             for handle in covers.get("absorbs", []):
                 prior = self.t.resolve(handle)
                 prior_gate = self.t.consolidation(prior) or {}
                 if not self.t.accepted(prior) or prior_gate.get("kind") != "PREFIX":
-                    self.invalid(scope, "An absorption does not name an accepted PREFIX.")
+                    self.invalid(scope, "An absorption does not name an accepted PREFIX.", code="history_invalid")
                 if self.t.resolve((prior_gate.get("covers") or {}).get("scope"))["id"] != scope["id"]:
-                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.")
+                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.", code="history_invalid")
                 covered.add(prior["id"])
                 covered |= self.coverage(prior, scope, (*stack, node["id"]))
         except BookkeepingError as error:
-            self.invalid(scope, str(error))
+            self.invalid(scope, str(error), code="history_invalid")
         self.cover_cache[node["id"]] = covered
         return covered
 
@@ -1622,8 +1634,9 @@ class _History:
         for c in accepted:
             # An account a later accepted account absorbs is behind the leading edge: sealed, never
             # edited, an error there goes to the Ledger (CONSOLIDATION §3). Its own findings are
-            # reported, never a stop; its span is still checked, and refused, through the absorbing
-            # account's transitive coverage.
+            # reported, never a stop; the absorption chain's integrity findings (coverage()) are
+            # stops for every account ([ap:7HAQOY] item 1); its span is still checked, and
+            # refused, through the absorbing account's transitive coverage.
             self.sealed = any(c["id"] in self.coverage(other, scope) for other in accepted if other is not c)
             self.validate_consolidation(c, scope, rows)
         self.sealed = False
@@ -1690,7 +1703,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses only at each scope's leading edge, an absorbed account's own findings are history_note; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.

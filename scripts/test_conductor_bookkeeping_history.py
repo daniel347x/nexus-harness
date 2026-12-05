@@ -2888,9 +2888,14 @@ def test_chain3r2leg2_an_owed_barrier_still_holds_a_later_sibling_unit():
 # behind the leading edge: sealed history, never edited, an error there goes to the
 # Ledger (CONSOLIDATION §3). Its own findings are reported as history_note, never a
 # stop; its span is still checked, and refused, through the absorbing account's
-# transitive coverage. The leading-edge account's own findings keep refusing, and a
-# closed scope's FINAL still has to cover its scope. [ap:PBK29N] Desk-160
-# DR-20261205-028 item 2 (a); [ap:FF76ZT] §Handover for item 2.
+# transitive coverage. The absorption chain's own integrity findings (coverage():
+# a wrong covers scope, an unresolvable covers handle, an absorption cycle) are
+# history_invalid for every account, wherever the account sits in its scope's
+# order: they are part of judging the leading edge's transitive coverage. The
+# leading-edge account's own findings keep refusing, and a closed scope's FINAL
+# still has to cover its scope.
+# [ap:PBK29N] Desk-160 DR-20261205-028 item 2 (a); [ap:FF76ZT] §Handover for item 2;
+# WorkOrder [ap:7HAQOY] item 1.
 
 def sealed_prefix_tree(p1_rows, p2_rows, p3_rows=None):
     """A leading-edge PREFIX chain over rows R1..R4, accounts and their acceptance
@@ -2990,4 +2995,92 @@ def test_sealed_closed_scope_final_must_cover_its_scope():
     got = B.derive_inputs(tree, {"scope": "[ap:PROG]"}, {})
     assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
     assert any(d["message"] == "A FINAL does not cover the whole scope."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def sealed_patch_gate(consolidation_node, **changes):
+    """Rewrite fields of one consolidation node's covers gate record. WorkOrder
+    [ap:7HAQOY] item 1's fixtures need a covers.scope naming another scope and a
+    covers.absorbs naming an unresolvable handle; the shared consolidation helper
+    always writes the account's own scope and clean rows."""
+    gate = yaml.safe_load(consolidation_node["note"].split("```yaml\n", 1)[1].split("```", 1)[0])
+    gate["gate_record"].update(changes)
+    consolidation_node["note"] = block(gate)
+    return consolidation_node
+
+
+def test_sealed_leading_edge_wrong_covers_scope_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (a), the review's probe E7b: the leading edge,
+    # third of three (P1 <- P2 <- P3), names another scope in covers.scope. The
+    # absorption chain is what the edge's transitive coverage is built from, so the
+    # fault is part of judging the edge wherever the account sits: it refuses, never
+    # a note. At 32df0177 the flag leaked into coverage() from the previous account
+    # and the tree read valid, the fault a note.
+    B = engine()
+    p3 = sealed_patch_gate(
+        consolidation("[ap:P3]", "[ap:PROG]", ["[ap:R3]"], absorbs=["[ap:P2]"]),
+        covers={"scope": "[ap:OWN]", "rows": ["[ap:R3]"], "absorbs": ["[ap:P2]"]})
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R1]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+             accept("[ap:P2]", "[ap:PROG]"),
+             p3,
+             accept("[ap:P3]", "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "The consolidation covers a different scope."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_unresolvable_absorbs_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (b), the review's probe E8b: the leading edge,
+    # third of three, whose covers.absorbs is [P2, a handle that resolves to no
+    # node]. The unresolvable handle is a fault in the chain the edge stands for:
+    # it refuses. At 32df0177 the tree read valid, the finding labelled with the
+    # previous account's sealed flag.
+    B = engine()
+    tree = sealed_prefix_tree(["[ap:R1]"], ["[ap:R2]"], p3_rows=["[ap:R3]"])
+    p3 = next(n for n in tree["nodes"] if n["id"] == "[ap:P3]")
+    sealed_patch_gate(p3, covers={"scope": "[ap:PROG]", "rows": ["[ap:R3]"],
+                                  "absorbs": ["[ap:P2]", "[ap:GONE]"]})
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "History handle [ap:GONE] resolves to 0 nodes."
+               for d in got["diagnostics"]), got["diagnostics"]
+
+
+def test_sealed_leading_edge_absorption_cycle_still_refuses():
+    # WorkOrder [ap:7HAQOY] item 1 (c), the review's probe E4b: an absorption cycle
+    # at the tail of a chain — P0 <- P1, P2 absorbs [P1, P3], P3 absorbs [P2]. The
+    # cycle closes inside the leading edge's transitive coverage: it refuses. At
+    # 32df0177 every row was delivered as a leaf and the tree read valid, the cycle
+    # finding a note.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R1]", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:PROG]"),
+             result("[ap:R3]", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:PROG]"),
+             consolidation("[ap:P0]", "[ap:PROG]", ["[ap:R1]"]),
+             accept("[ap:P0]", "[ap:PROG]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R2]"], absorbs=["[ap:P0]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             consolidation("[ap:P2]", "[ap:PROG]", ["[ap:R3]"], absorbs=["[ap:P1]", "[ap:P3]"]),
+             accept("[ap:P2]", "[ap:PROG]"),
+             consolidation("[ap:P3]", "[ap:PROG]", ["[ap:R4]"], absorbs=["[ap:P2]"]),
+             accept("[ap:P3]", "[ap:PROG]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert any(d["code"] == "history_invalid"
+               and d["message"] == "A consolidation absorption cycle exists."
                for d in got["diagnostics"]), got["diagnostics"]
