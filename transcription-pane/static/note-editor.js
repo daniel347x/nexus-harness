@@ -434,9 +434,9 @@
   //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. The pill alone owns base Undo words and retained operation id. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver, distinguishes unreceived lost replies from decided refusals, and runs afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
   // ]
   function register(open) {
-    const c = composer(), core = globalThis.opcRefineCore;
+    const c = composer();
     async function provider(context, structure = false) {
-      const settings = refineSettings(), region = context.job.region;
+      const core = globalThis.opcRefineCore, settings = refineSettings(), region = context.job.region;
       if (!settings.apiKey) throw new Error('Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your note is unchanged.');
       if (!structure && !region.transcription.trim()) throw new Error(region.sinceBreak ? 'Nothing after the last break line; your note is unchanged.' : 'The selection is empty; your note is unchanged.');
       let data = null;

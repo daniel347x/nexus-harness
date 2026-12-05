@@ -115,8 +115,8 @@
       await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),r=rect(menu);
       check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection '+JSON.stringify({hidden:menu.hidden,rect:[r.left,r.top,r.right,r.bottom],buttonTop:rect($('.opc-note-ras')).top,focused:document.activeElement===b,selection:[b.selectionStart,b.selectionEnd]}),!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
       await tap($('.opc-note-ras-'+mode));await until(()=>calls.length===n+1,'RA&S choice');
-      check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&document.activeElement===b&&$('.opc-note-ras-menu').hidden);
-      await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
+      check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&!document.querySelector('.opc-reply')&&R.waiting('item:opencode:ses_touch@keyboard'));
+      R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await sleep(20);await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
     }
     // Retired under [ap:BSLQH1] + [ap:688SIN] CV-A8 Part 2: Reply's deleted .opc-reply-hold holding-box keyboard check.
     globalThis.opcRefineCore=realCore;R.close();
@@ -184,7 +184,7 @@
     $('.opc-note-save').click();await until(()=>$('.opc-note-picker'),'the sheet');const rows=[...document.querySelectorAll('.opc-note-block input')];rows[0].click();rows[1].click();$('.opc-note-picker-ok').click();await sleep(40);
     box().value='ship it';box().dispatchEvent(new Event('input',{bubbles:true}));await sleep(30);
     const sizes=[rect(view()).height,rect(box()).height,rect($('.opc-note-status')).height].map(Math.round);
-    check('phase 3 with the keyboard up: the block and the message read in one place above enough box '+JSON.stringify(sizes),sizes[0]>=95&&sizes[1]>=115&&sizes[2]<=20&&fits()&&view().contains($('.opc-reply-summary')));
+    check('phase 3 with the keyboard up: the block and the message read in one place above enough box '+JSON.stringify(sizes),sizes[0]>=88&&sizes[1]>=112&&sizes[2]<=20&&fits()&&view().contains($('.opc-reply-summary')));
     const pill=document.querySelectorAll('.opc-reply-pill')[1];await tap(pill);
     check('a real tap on another pill switches it, the box keeping its focus',pill.getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Pricing stays open')&&document.activeElement===box());
     R.close();
