@@ -24,8 +24,7 @@ def test_schema_is_independent_additive_and_survives_index_rebuild():
             assert records.put(tx, [typed(kind="decision")]) == 0
         index.drop(store)
         assert store.read("SELECT kind FROM meta_records")[0]["kind"] == "socket"
-        columns = store.read("PRAGMA table_info(meta_records)")
-        assert [r["name"] for r in columns] == list(records.COLUMNS)
+        assert list(store.read("SELECT * FROM meta_records")[0].keys()) == list(records.COLUMNS)
         assert store.read("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'meta_records_%'")
 
 
