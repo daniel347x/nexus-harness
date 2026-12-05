@@ -23,7 +23,7 @@ from test_agy_context import model_row, source_at
 
 
 class WarmHarness(Harness):
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, redirect_output=False, output_fault=None):
         super().__init__(tmp_path)
         # This peer alone exits on an explicit fixture disposal request. Official
         # session/close closes a conversation, not an O_RDWR ACP frontend.
@@ -39,12 +39,41 @@ class WarmHarness(Harness):
         while not gate.exists():
             time.sleep(.01)
 ''')
+        if redirect_output:
+            # Real agy preserves ACP output on duplicate descriptors, then sends
+            # fd 1 and fd 2 to its frontend log. Never assume alias numbers.
+            peer = peer.replace('native = str(uuid.uuid4())', '''
+import fcntl
+acp_out = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 30)
+acp_err = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 40)
+log = os.open(pathlib.Path(__file__).with_suffix(".log"), os.O_WRONLY | os.O_CREAT, 0o600)
+os.dup2(log, 1)
+os.dup2(log, 2)
+os.close(log)
+sys.stdout = os.fdopen(acp_out, "w", buffering=1)
+sys.stderr = os.fdopen(acp_err, "w", buffering=1)
+native = str(uuid.uuid4())
+''')
+            # Applied only after setup has really answered over the saved ACP
+            # channel, so failures test adoption rather than a dead bootstrap.
+            peer = peer.replace('        gate = pathlib.Path(os.environ["AGY_TEST_GATE"])', '''
+        fault = os.environ.get("AGY_TEST_OUTPUT_FAULT")
+        if fault == "duplicate":
+            extra_output = os.dup(acp_out)
+        elif fault == "missing":
+            os.close(acp_err)
+        elif fault == "flags":
+            fcntl.fcntl(acp_err, fcntl.F_SETFL, fcntl.fcntl(acp_err, fcntl.F_GETFL) & ~os.O_APPEND)
+        gate = pathlib.Path(os.environ["AGY_TEST_GATE"])''')
+        self.output_fault = output_fault
         self.peer.write_text(peer)
 
     def builder(self, record, binding):
         config = super().builder(record, binding)
         config['safe']['transport'] = 'channels'
         config['env']['AGY_TEST_GATE'] = str(self.tmp_path / 'continue')
+        if self.output_fault:
+            config['env']['AGY_TEST_OUTPUT_FAULT'] = self.output_fault
         return config
 
     async def start(self):
@@ -82,6 +111,119 @@ class WarmHarness(Harness):
 
 def controls(store, sid, method):
     return [row for row in store.agy_records('control', sid) if row.get('method') == method]
+
+
+@pytest.mark.parametrize('sync_mode', ['inline', 'group'])
+def test_redirected_stdio_keeps_the_same_live_acp_owner(tmp_path, monkeypatch, sync_mode):
+    """Reproduce the real agy fd relocation, not just an unchanged Python stdio peer."""
+    monkeypatch.setenv('CLAUDE_HOST_SYNC', sync_mode)
+    async def scenario():
+        rig = WarmHarness(tmp_path, redirect_output=True)
+        await rig.start()
+        _, first = await rig.launch()
+        real = first.process
+        run = Path(first.record['run_dir'])
+        mid = str(uuid.uuid4())
+        try:
+            assert first.record.get('setup_complete'), first.record
+            assert os.stat(f'/proc/{real.pid}/fd/1').st_ino != (run / 'stdout.bin').stat().st_ino
+            assert os.stat(f'/proc/{real.pid}/fd/30').st_ino == (run / 'stdout.bin').stat().st_ino
+            assert os.stat(f'/proc/{real.pid}/fd/40').st_ino == (run / 'stderr.bin').stat().st_ino
+            identity = {key: copy.deepcopy(first.record[key]) for key in (
+                'native_session_id', 'generation', 'pid', 'process_witness', 'context_binding_hash', 'choices')}
+            await rig.client.acall('antigravity', operation='send', execution_id=first.record['execution_id'],
+                                  generation=1, message_uuid=mid, original='ordinary work', submitted='ordinary work')
+            await until(lambda: (tmp_path / 'continue.waiting').exists())
+            before = (run / 'stdin.bin').read_bytes()
+            committed = copy.deepcopy(first.record['acp_offsets'])
+            await rig.depart()
+            await rig.replace()
+            state = rig.host.antigravity.state(first.record['execution_id'])
+            assert state['owner'] == 'owned', state['reasons']
+            second = rig.host.antigravity.sessions[first.sid]
+            assert {key: second.record[key] for key in identity} == identity
+            assert second.record['channel_identity'] == first.record['channel_identity']
+            assert second.record['channel_identity']['stdout']['inode'] == (run / 'stdout.bin').stat().st_ino
+            assert second.record['acp_offsets'] == committed
+            assert second.writes.empty() and not second.prompt_tasks
+            assert (run / 'stdin.bin').read_bytes() == before
+            assert len(controls(rig.host.store, first.sid, 'session/new')) == 1
+            assert len(controls(rig.host.store, first.sid, 'session/prompt')) == 1
+            assert len(controls(rig.host.store, first.sid, 'session/set_config_option')) == 2
+            (tmp_path / 'continue').write_text('Continue the original fixture.')
+            await until(lambda: rig.host.store.agy_get('receipt', first.sid, mid).get('completed'))
+            assert rig.host.antigravity.state(first.record['execution_id'])['phase'] == 'done'
+        finally:
+            # Also collect the peer when the fail-first baseline cannot adopt it.
+            (tmp_path / 'continue').touch()
+            if first.sid not in rig.host.antigravity.sessions:
+                fd = os.open(run / 'stdin.fifo', os.O_WRONLY | os.O_NONBLOCK)
+                os.write(fd, b'{"method":"fixture/exit"}\n')
+                os.close(fd)
+                await asyncio.to_thread(os.waitpid, real.pid, 0)
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('fault', ['duplicate', 'missing', 'flags', 'replaced path', 'recorded inode',
+                                  'unknown identity', 'legacy redirected'])
+def test_redirected_channel_mismatch_installs_no_writer(tmp_path, fault):
+    async def scenario():
+        rig = WarmHarness(tmp_path, redirect_output=True, output_fault=fault)
+        await rig.start()
+        _, first = await rig.launch()
+        real, run = first.process, Path(first.record['run_dir'])
+        try:
+            await rig.client.acall('antigravity', operation='send', execution_id=first.record['execution_id'],
+                                  generation=1, message_uuid=str(uuid.uuid4()),
+                                  original='ordinary work', submitted='ordinary work')
+            await until(lambda: (tmp_path / 'continue.waiting').exists())
+            if fault == 'replaced path':
+                (run / 'stdout.bin').rename(run / 'original.stdout')
+                (run / 'stdout.bin').write_bytes(b'x' * first.record['acp_offsets']['stdout'])
+            elif fault == 'recorded inode':
+                first.record['channel_identity']['stdout']['inode'] += 1
+            elif fault == 'unknown identity':
+                first.record['channel_identity'] = None
+            elif fault == 'legacy redirected':
+                first.record.pop('channel_identity')
+            first.save()
+            before = (run / 'stdin.bin').read_bytes()
+            await rig.depart()
+            await rig.replace()
+            state = rig.host.antigravity.state(first.record['execution_id'])
+            assert state['owner'] == 'unknown' and state['phase'] == 'unknown'
+            assert first.sid not in rig.host.antigravity.sessions
+            assert rig.host.antigravity.warm['uncertain'] == [first.record['execution_id']]
+            assert (run / 'stdin.bin').read_bytes() == before
+            assert witness(real.pid) == first.record['process_witness']
+        finally:
+            # Only this offline fixture's original input is used for disposal.
+            (tmp_path / 'continue').touch()
+            fd = os.open(run / 'stdin.fifo', os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b'{"method":"fixture/exit"}\n')
+            os.close(fd)
+            await asyncio.to_thread(os.waitpid, real.pid, 0)
+            await rig.depart()
+    asyncio.run(scenario())
+
+
+def test_legacy_channel_record_keeps_its_original_stdio_rule(tmp_path):
+    async def scenario():
+        rig = WarmHarness(tmp_path)
+        await rig.start()
+        try:
+            _, first = await rig.launch()
+            first.record.pop('channel_identity')
+            first.save()
+            await rig.depart()
+            await rig.replace()
+            second = rig.host.antigravity.sessions[first.sid]
+            assert second.record['owner'] == 'owned'
+            assert 'channel_identity' not in second.record
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('sync_mode', ['inline', 'group'])

@@ -255,7 +255,7 @@ def build_launch(record, binding):
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one official ACP writer on existing kernel channels or legacy pipes; atomically project complete raw frames and offsets, reconcile late prompt replies after same-owner attachment, and fence writes without replaying uncertain input or delivery.,
+#   comment=Own one official ACP writer on existing channels or legacy pipes; record actual spawn descriptor identities, atomically project complete raw frames and offsets, and reconcile late replies after same-owner attachment without replaying uncertain input or delivery.,
 # ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
@@ -301,7 +301,7 @@ class Native:
             await self.host.syncer.durable()
 
     async def setup(self):
-        """Initialize, new, bind, set choices, verify actual options, then admit prompts."""
+        """Record the spawned channels, initialize, bind and verify choices before admitting prompts."""
         try:
             self.record.update(state='starting')
             self.save()
@@ -341,7 +341,8 @@ class Native:
             self.record.update(pid=self.process.pid, process_witness=witness(self.process.pid),
                                state='initializing', transport='channels' if self.on_channels else 'pipes')
             if self.on_channels:
-                self.record.update(channels=CHANNELS_PROTOCOL, acp_offsets={'stdout': 0, 'stderr': 0})
+                self.record.update(channels=CHANNELS_PROTOCOL, acp_offsets={'stdout': 0, 'stderr': 0},
+                                   channel_identity=self.process.channel_identity)
             self.save()
             await self.start_io()
             initialized = await self.rpc('initialize', {
@@ -843,7 +844,7 @@ class Native:
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Launch and reattach the same ACP owner through the existing host and channel witness; restore committed raw offsets, hook references and Workflowy associations without a new frontend, input replay or delivery reinsertion; legacy pipes remain qualified.,
+#   comment=Launch and reattach the same ACP owner through exact process and recorded live descriptor identities, including redirected stdio aliases; restore committed offsets and provenance without a new frontend, replay or reinsertion. Legacy records keep their original strict checks.,
 # ]
 class Runtime:
     def __init__(self, host, builder=None):
@@ -893,7 +894,7 @@ class Runtime:
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
     def reconstruct(self, record):
-        """Attach only the witnessed same frontend; preserve uncertain owners without replay."""
+        """Attach the witnessed frontend through its exact current channels, never stored ids alone."""
         from .host import owner_lock, witness
         sid = record['host_uuid']
         if sid in self.sessions and record.get('channels') is not None:
@@ -924,8 +925,12 @@ class Runtime:
                 offsets = record['acp_offsets']
                 if any(type(offsets.get(name)) is not int or offsets[name] < 0 for name in ('stdout', 'stderr')):
                     raise ValueError('committed ACP offsets are unavailable')
+                identity = record.get('channel_identity')
+                if 'channel_identity' in record and not isinstance(identity, dict):
+                    raise ValueError('recorded native channel identities are unavailable')
                 process = channels.attach(record['pid'], run_dir=record['run_dir'], proof=record['process_witness'],
-                                          stdout_offset=offsets['stdout'], stderr_offset=offsets['stderr'])
+                                          stdout_offset=offsets['stdout'], stderr_offset=offsets['stderr'],
+                                          identity=identity)
                 session = Native(self, record, None, None)
                 session.process, session.on_channels, session.adopted = process, True, True
                 session.last_hook_reference = record.get('last_hook_reference')

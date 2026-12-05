@@ -51,7 +51,7 @@ class WriteProtocol(asyncio.streams.FlowControlMixin):
 
 
 class Input:
-    """Deferred connection for synchronous adoption; all buffering belongs to asyncio's pipe."""
+    """Deferred connection; a recorded native channel is rechecked before installing its writer."""
     def __init__(self, path):
         self.path, self.writer, self.closed = path, None, False
 
@@ -60,6 +60,9 @@ class Input:
             return
         loop = asyncio.get_running_loop()
         fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+        if getattr(self, 'identity', None) is not None and not _same_file(os.fstat(fd), self.identity):
+            os.close(fd)
+            raise ValueError('native input channel changed before writer connection')
         pipe = os.fdopen(fd, 'wb', buffering=0)
         try:
             transport, protocol = await loop.connect_write_pipe(WriteProtocol, pipe)
@@ -315,10 +318,12 @@ def stream_end(store, sid, generation, stream):
 #   id=opc@channels.spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Prepare private FIFO and append files and sync their directory before plain Popen with O_RDWR stdin and inherited UUID lock; only pre-spawn setup errors permit pipe fallback, and no asyncio subprocess transport can kill this child at host exit. Under group sync its parts are timed for the launch's spawn step (line R2, clarification 134(2)(iii)).,
+#   comment=Prepare private FIFO and append files and capture their exact descriptor identities before plain Popen with O_RDWR stdin and inherited UUID lock; only pre-spawn setup errors permit pipe fallback. Group sync retains the launch part timings.,
 # ]
 def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
-    """``timing`` (line R2, clarification 134(2)(iii); ``Host.launch`` passes one under group sync only): a dict that
+    """Capture channel device, inode, mode and status flags from the actual spawn descriptors.
+
+    ``timing`` (line R2, clarification 134(2)(iii); ``Host.launch`` passes one under group sync only): a dict that
     gets each part's wall time in milliseconds, ``setup`` (the FIFO and the two append files), ``sync_dir`` (their
     directory's sync), ``readers``, ``popen`` and ``witness``, so the launch's spawn step can be split by part."""
     run_dir = Path(run_dir)
@@ -350,6 +355,9 @@ def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
             lap('sync_dir')
             # Open readers before Popen too: a failure here is still eligible for pipe fallback.
             process = Process(0, run_dir, None)
+            process.channel_identity = {
+                name: _identity(os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL))
+                for name, fd in zip(('stdin', 'stdout', 'stderr'), fds)}
             lap('readers')
         except OSError as error:
             raise SetupError(*error.args) from error
@@ -384,31 +392,106 @@ async def spawn_pipes(argv, *, run_dir, cwd, env, lock_fd):
         start_new_session=True, pass_fds=(lock_fd,))
 
 
+def _identity(value, flags):
+    # FD_CLOEXEC may change on dup without changing the underlying channel or its
+    # open status flags. /proc/fdinfo includes it; F_GETFL does not.
+    return {'device': value.st_dev, 'inode': value.st_ino, 'mode': value.st_mode,
+            'flags': flags & ~os.O_CLOEXEC}
+
+
+def _same_file(value, identity):
+    return (value.st_dev, value.st_ino, value.st_mode) == (
+        identity['device'], identity['inode'], identity['mode'])
+
+
+# @beacon[
+#   id=opc@channels._retained_fds,
+#   slice_labels=opc-claude-restart,
+#   kind=ast,
+#   comment=Match each recorded ACP channel to exactly one current descriptor in its witnessed frontend by device inode mode and open status flags; redirected log descriptors are not ACP channels. Reads only proc metadata and refuses missing or ambiguous matches.,
+# ]
+def _retained_fds(pid, run_dir, identity):
+    """Find unique live descriptors for the recorded channels, never paths or fd numbers alone."""
+    names = ('stdin', 'stdout', 'stderr')
+    if not isinstance(identity, dict) or set(identity) != set(names):
+        raise ValueError('recorded native channel identities are unavailable')
+    for name, filename in zip(names, ('stdin.fifo', 'stdout.bin', 'stderr.bin')):
+        expected = identity[name]
+        if (not isinstance(expected, dict) or set(expected) != {'device', 'inode', 'mode', 'flags'} or
+                any(type(value) is not int or value < 0 for value in expected.values())):
+            raise ValueError('invalid recorded native channel identity: ' + name)
+        if not _same_file((run_dir / filename).stat(), expected):
+            raise ValueError('recorded native channel identity differs: ' + name)
+        if name == 'stdin':
+            valid = stat.S_ISFIFO(expected['mode']) and expected['flags'] & os.O_ACCMODE == os.O_RDWR
+        else:
+            valid = (stat.S_ISREG(expected['mode']) and
+                     expected['flags'] & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR) and
+                     expected['flags'] & os.O_APPEND)
+        if not valid:
+            raise ValueError('recorded native channel type or flags differ: ' + name)
+    matches = {name: [] for name in names}
+    for path in (Path('/proc') / str(pid) / 'fd').iterdir():
+        try:
+            value = path.stat()
+            # Skip unrelated sockets/files without reading their metadata.
+            candidates = [name for name in names if _same_file(value, identity[name])]
+            if not candidates:
+                continue
+            info = (Path('/proc') / str(pid) / 'fdinfo' / path.name).read_text()
+            flags = int(next(line.split()[1] for line in info.splitlines() if line.startswith('flags:')), 8)
+            current = _identity(path.stat(), flags)
+            for name in candidates:
+                if current == identity[name]:
+                    matches[name].append(int(path.name))
+        except FileNotFoundError:
+            continue  # An unrelated transient native descriptor can close during this walk.
+    for name, fds in matches.items():
+        if len(fds) != 1:
+            raise ValueError('native channel descriptor match is missing or ambiguous: ' + name)
+    return {name: fds[0] for name, fds in matches.items()}
+
+
 # @beacon[
 #   id=opc@channels.attach,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Build the same process seam synchronously during reconstruction from existing stream ends; live fds must stat-match all three generation paths and the exact PID witness, while a proved-dead owner drains files with an unknown code.,
+#   comment=Attach the exact live process and channels at committed offsets. Claude protocol 1 retains fd 0/1/2 checks; an ACP recorded identity requires one current descriptor per exact device/inode/mode/status-flags tuple even after stdio log redirection. No missing or ambiguous match installs a writer.,
 # ]
-def attach(pid, *, run_dir, proof, stdout_offset=0, stderr_offset=0):
+def attach(pid, *, run_dir, proof, stdout_offset=0, stderr_offset=0, identity=None):
+    """Verify current kernel facts, not stored equality; recorded ACP aliases may relocate stdio."""
     from .host import witness
     run_dir = Path(run_dir)
     alive = witness(pid)
     if alive is not None:
         if alive != proof:
             raise ValueError('native process witness differs')
-        for fd, name in enumerate(('stdin.fifo', 'stdout.bin', 'stderr.bin')):
-            actual, expected = os.stat(f'/proc/{pid}/fd/{fd}'), (run_dir / name).stat()
-            if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-                raise ValueError('native channel identity differs')
-            if not (stat.S_ISFIFO(expected.st_mode) if fd == 0 else stat.S_ISREG(expected.st_mode)):
-                raise ValueError('native channel type differs')
+        if identity is not None:
+            _retained_fds(pid, run_dir, identity)
+        else:
+            # Existing Claude protocol 1 and older ACP records keep their exact
+            # original read rule. No missing identity enables alias discovery.
+            for fd, name in enumerate(('stdin.fifo', 'stdout.bin', 'stderr.bin')):
+                actual, expected = os.stat(f'/proc/{pid}/fd/{fd}'), (run_dir / name).stat()
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+                    raise ValueError('native channel identity differs')
+                if not (stat.S_ISFIFO(expected.st_mode) if fd == 0 else stat.S_ISREG(expected.st_mode)):
+                    raise ValueError('native channel type differs')
         if witness(pid) != proof:
             raise ValueError('native process changed during channel check')
     if (run_dir / 'stdout.bin').stat().st_size < stdout_offset or (
             run_dir / 'stderr.bin').stat().st_size < stderr_offset:
         raise ShortFile('channel shorter than committed stream end')
     process = Process(pid, run_dir, proof, stdout_offset=stdout_offset, stderr_offset=stderr_offset)
+    if identity is not None:
+        try:
+            for name in ('stdout', 'stderr'):
+                if not _same_file(os.fstat(getattr(process, name).fd), identity[name]):
+                    raise ValueError('native output channel changed during attachment')
+            process.stdin.identity = identity['stdin']
+        except BaseException:
+            process.close_readers()
+            raise
     if alive is None:
         process.returncode, process.exit_code_unknown = 0, True
         process.gone.set()
