@@ -1077,53 +1077,79 @@ def test_claude_census_counts_native_processes_not_context_children_or_shell_men
     assert oc_engine.claude_processes() == 2
 
 
-def test_claude_answer_reads_health_then_every_live_page_and_existing_busy_population(tmp_path, monkeypatch):
+def collection_record(**changes):
+    """A natively settled owner with the host's existing collection metadata."""
+    return {"owner": "host", "state": "ready", "native_session_state": "idle", "primary_turn_open": False,
+            "background_level_known": True, "collection_eligible": True, "collection_check_in_progress": False,
+            "settled_age_seconds": 0, "collection_threshold_seconds": 10800, **changes}
+
+
+def test_claude_answer_reads_one_live_population_for_policy_and_busy_idle_facts(tmp_path, monkeypatch):
     import oc_backend
     import claude_headless.client as client
-    calls, connection, selections = [], [], []
+    calls, connection = [], []
 
     def call(method, **params):
         calls.append((method, params))
         assert method == "live"
-        return {"rows": [{"id": f"cc-{i}"} for i in range(12)], "has_more": True,
+        return {"rows": [collection_record(id=f"cc-{i}", native_session_state="running" if i < 2 else "idle")
+                         for i in range(12)], "has_more": True,
                 "cursor": "page two"} if not params.get("cursor") else {
-            "rows": [{"id": f"cc-{i}"} for i in range(12, 25)], "has_more": False, "cursor": None}
-
-    def listing(call, **params):
-        selections.append(params)
-        return [{"execution_id": "cc-running", "owner": "host", "native_session_state": "running"},
-                {"execution_id": "cc-idle", "owner": "host", "native_session_state": "idle"},
-                {"execution_id": "cc-unknown", "owner": "unknown"}]
+            "rows": [collection_record(id=f"cc-{i}") for i in range(12, 25)], "has_more": False, "cursor": None}
 
     # ask_live uses the host's question capability; the transport is the only fake edge here.
-    monkeypatch.setattr(oc_backend, "connect", lambda **kw: connection.append(kw) or SimpleNamespace(call=call))
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: connection.append(kw) or SimpleNamespace(
+        call=call, health={"collection_cadence_seconds": 180}))
     monkeypatch.setattr(client, "_ask", lambda call, question, **params: call(question, **params))
-    monkeypatch.setattr(client, "list_all", listing)  # real busy_sessions and host is_busy predicate, fake transport
+    monkeypatch.setattr(oc_backend, "busy_sessions", lambda *a, **kw: pytest.fail("no second live inventory"))
     monkeypatch.setattr(oc_engine, "PROC", tmp_path)
     for pid in range(23):
         put_proc(tmp_path, pid)
     heard = oc_engine.answer(watchdog("claude-host"))
     assert heard["ok"] is True and (heard["processes"], heard["live"], heard["busy"]) == (23, 25, 2)
+    assert (heard["idle"], heard["overdue"]) == (23, 0)
     assert (heard["gap_against_live"], heard["gap_against_busy"]) == (-2, 21)
     assert connection == [{"require_seats": False, "wait": False}]
     assert [params.get("cursor") for _, params in calls] == [None, "page two"]
-    assert all(params["fields"] == "card" and not params.get("role") for _, params in calls)
-    assert selections == [{"live": True, "summary": True}]
+    assert all(params["fields"] == "record" and not params.get("role") for _, params in calls)
     judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
-    assert judged["state"] == "watching" and "busy excess 21; live excess -2" in judged["reason"]
-    assert "against busy/active" in judged["reason"]  # idle owners cannot hide the returning process pile-up
+    assert judged["state"] == "ok" and "live excess -2; overdue 0; leaks 0" in judged["reason"]
+    assert "busy/idle counts are not an alarm" in judged["reason"]
 
 
-def test_an_unreadable_busy_population_is_not_a_zero_denominator(monkeypatch):
+@pytest.mark.parametrize("changes, expected", [
+    ({}, 0),
+    ({"settled_age_seconds": None}, 0),
+    ({"settled_age_seconds": 10979.9}, 0),  # give the existing collector one full cadence
+    ({"settled_age_seconds": 10980}, 1),
+    ({"settled_age_seconds": 50000, "collection_check_in_progress": True}, 0),
+    ({"settled_age_seconds": 50000, "collection_eligible": False}, 0),  # legacy refusal is not overdue policy work
+    ({"settled_age_seconds": 50000, "pending_recovery": {"id": "recovery"}}, 0),
+    ({"settled_age_seconds": 50000, "background_tasks": {"task": {}}}, 0),
+    ({"settled_age_seconds": 50000, "background_level_known": False}, 0),
+    ({"settled_age_seconds": 50000, "owner": "unknown"}, 0),
+])
+def test_only_native_settlement_past_the_existing_collection_policy_is_overdue(monkeypatch, changes, expected):
     import oc_backend
-    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(call=lambda *a, **kw: None))
-    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [{"id": "cc-idle"}])
-
-    def unavailable(*args, **kwargs):
-        raise ConnectionError("the fake busy count cannot be read")
-    monkeypatch.setattr(oc_backend, "busy_sessions", unavailable)
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(
+        call=lambda *a, **kw: None, health={"collection_cadence_seconds": 180}))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [collection_record(**changes)])
+    monkeypatch.setattr(oc_engine, "claude_processes", lambda: 1)
     heard = oc_engine.answer(watchdog("claude-host"))
-    assert heard["ok"] is False and "busy" not in heard and "gap_against_busy" not in heard
+    assert heard["ok"] is True and heard["overdue"] == expected
+
+
+@pytest.mark.parametrize("changes", [
+    {"collection_eligible": None}, {"collection_threshold_seconds": None},
+    {"collection_threshold_seconds": float("inf")}, {"settled_age_seconds": float("nan")},
+])
+def test_unreadable_collection_policy_is_not_a_zero_overdue_population(monkeypatch, changes):
+    import oc_backend
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(
+        call=lambda *a, **kw: None, health={"collection_cadence_seconds": 180}))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [collection_record(**changes)])
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is False and "overdue" not in heard
     judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
     assert judged["state"] == "watching" and judged["kind"] is None
 
@@ -1145,9 +1171,64 @@ def test_a_failed_host_or_unreadable_count_is_not_zero_live_or_a_healthy_gap(mon
 def test_claude_excess_boundary_is_inclusive_and_not_an_immediate_ring(gap, state, monkeypatch):
     job = watchdog("claude-host")
     monkeypatch.setattr(oc_engine, "JOBS", (job,))
-    heard = {"ok": True, "said": "the fake host answers", "processes": 8 + gap, "live": 1000, "busy": 8}
+    heard = {"ok": True, "said": "the fake host answers", "processes": 8 + gap, "live": 8, "busy": 1, "overdue": 0}
     verdict = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
     assert verdict["state"] == state and verdict["kind"] is None
+
+
+@pytest.mark.parametrize("native, live, overdue, leaks", [
+    (348, 347, 0, 1),  # the reported incident: hundreds retained, almost no live excess
+    (350, 350, 20, 20),  # the host owns them, but its collector should have closed them
+    (340, 350, 20, 20),  # a negative live gap cannot cancel overdue owners
+    (360, 350, 10, 20),  # unowned processes and overdue owned processes are disjoint
+])
+def test_leak_population_is_live_excess_plus_policy_overdue_not_busy_retention(
+        native, live, overdue, leaks, monkeypatch):
+    job = watchdog("claude-host")
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    heard = {"ok": True, "said": "fake host answers", "processes": native, "live": live, "busy": 17,
+             "overdue": overdue}
+    first = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
+    later = oc_engine.judge_jobs(T + oc_engine.FAILING_AFTER, {job.unit: {"answer": heard}}, None,
+                                 {job.unit: first["carry"]})[job.unit]
+    assert later["state"] == ("down" if leaks >= 20 else "ok")
+    assert later["carry"]["claude_count"]["leaks"] == leaks
+
+
+def test_normal_launch_growth_is_neither_a_climb_nor_a_retelling(world):
+    count_alarm(world)  # 20 leaks already told; new owned sessions are not additional leaks
+    for minute, native in enumerate((60, 100, 200, 350), start=16):
+        world.jobs = host(native, live=native - 20, busy=17)
+        result = watch(world, T + minute * M)
+        memory = oc_engine.recall()["jobs"]["claude-host"]
+        assert result["jobs_told"] == [] and "count rising" not in memory["reason"]
+        assert memory["count_told"]["count"] == 20
+
+
+def test_overdue_growth_reuses_the_same_retelling_with_no_new_native_processes(world):
+    world.jobs = host(350, live=350, busy=17, overdue=20)
+    for minute in range(16):
+        result = watch(world, T + minute * M)
+    assert result["jobs_told"] == [("claude-host", "alarm")]
+    world.jobs = host(350, live=350, busy=17, overdue=40)
+    result = watch(world, T + 16 * M)
+    assert result["jobs_told"] == [("claude-host", "alarm")]
+    assert "40 Claude leaks now, 20 above the 20" in world.sent[-1][1]
+
+
+def test_a_busy_denominator_alarm_recovers_without_a_new_alarm_on_the_new_basis(world):
+    count_alarm(world)
+    memory = oc_engine.recall()
+    row = memory["jobs"]["claude-host"]
+    row["count_told"] = {"count": 348, "at": T + 15 * M, "told": True}  # old raw-process basis
+    row["claude_count"] = {"minute": int((T + 15 * M) // M), "count": 348, "above": True, "rising_looks": 3}
+    oc_engine.remember(memory)
+    world.jobs = host(348, live=347, busy=17)
+    for minute in range(16, 30):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    result = watch(world, T + 30 * M)
+    assert result["jobs_told"] == [("claude-host", "recovery")]
+    assert len(world.sent) == 2 and oc_engine.recall()["jobs"]["claude-host"]["count_told"] is None
 
 
 def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monkeypatch):
@@ -1155,7 +1236,7 @@ def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monke
     monkeypatch.setattr(oc_engine, "JOBS", (job,))
 
     def count(minute, native, *, live=8, ok=True):
-        heard = {"ok": ok, "said": "fake count", "processes": native, "live": 1000, "busy": live}
+        heard = {"ok": ok, "said": "fake count", "processes": native, "live": live, "busy": 1, "overdue": 0}
         verdict = oc_engine.judge_jobs(T + minute * M, {job.unit: {"answer": heard}}, None, memory)[job.unit]
         memory[job.unit] = verdict["carry"]
         return verdict
@@ -1166,7 +1247,7 @@ def test_climbing_needs_three_consecutive_minute_looks_above_the_same_line(monke
     assert "rising across 3 consecutive minute looks" in count(2, 31)["reason"]
     assert "count rising" not in count(3, 31)["reason"]  # plateau resets the rising sequence, not the excess fault
     assert "count rising" not in count(5, 32)["reason"]  # a missed minute breaks consecutive looks
-    assert "count rising" not in count(6, 27)["reason"]  # below 20 above busy/active resets it
+    assert "count rising" not in count(6, 27)["reason"]  # fewer than 20 leaks resets it
     assert "count rising" not in count(7, 28)["reason"]
     assert "count rising" not in count(8, 29)["reason"]
     assert "rising across 3 consecutive minute looks" in count(9, 30)["reason"]
@@ -1221,7 +1302,7 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
         return {"opencode": part(good, "fake API answer" if good else "no real answer within 5 s"),
                 "nexus-daemon": part(good, "fake control answer" if good else "no real answer within 5 s"),
                 "claude-host": {"answer": {"ok": True, "said": "fake host answers",
-                                             "processes": 8 if good else 28, "live": 1000, "busy": 8}}}
+                                             "processes": 8 if good else 28, "live": 8, "busy": 8, "overdue": 0}}}
 
     world.jobs = readings(False)
     for minute in range(15):
@@ -1245,7 +1326,7 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
     engine.main(["status"])
     shown = capsys.readouterr().out
     assert "opencode: ok · fake API answer; CPU:" in shown
-    assert "claude-host: ok · fake host answers; busy excess 0; live excess -992" in shown
+    assert "claude-host: ok · fake host answers; live excess 0; overdue 0; leaks 0" in shown
     assert "nexus-daemon: ok · fake control answer" in shown
 
 
@@ -1445,19 +1526,20 @@ def test_watchdog_thresholds_are_the_managers_recorded_package():
 # ---------------------------------------------------------------------------------------------- host and count, apart
 # Desk-108 ([ap:R0UWHX]): the combined claude-host row let a standing count alarm hide a host that stopped answering
 # and any later surge. The host's one answer is now judged by two rows: HEALTH (answered in time) and claude-host (its
-# native processes against busy/active), which, while its alarm stands told, tells again at 20 above the count last
+# unowned processes plus policy-overdue owners), which, while its alarm stands told, tells again at 20 above the leaks last
 # told to the primary.
 
-def host(native=8, busy=8, *, ok=True):
+def host(native=8, busy=8, *, live=8, overdue=0, ok=True):
     """The Claude host's one answer at a look, as job_readings hands it to both of its rows: answered in time with its
     counts, or (ok=False) no answer within the deadline and so no count."""
-    heard = ({"ok": True, "elapsed_s": 0.2, "said": "fake host answers", "processes": native, "live": 1000,
-              "busy": busy} if ok else {"ok": False, "elapsed_s": 5.0, "said": "no real answer within 5 s"})
+    heard = ({"ok": True, "elapsed_s": 0.2, "said": "fake host answers", "processes": native, "live": live,
+              "busy": busy, "overdue": overdue} if ok else {
+                  "ok": False, "elapsed_s": 5.0, "said": "no real answer within 5 s"})
     return {"claude-host": {"answer": heard}, HEALTH: {"answer": heard}}
 
 
 def count_alarm(w, native=28):
-    """The count's first alarm, unchanged: 20 above busy/active through the sustained window, then told once."""
+    """The count's first alarm: 20 leaks through the sustained window, then told once."""
     w.jobs = host(native)
     for minute in range(15):
         assert watch(w, T + minute * M)["jobs_told"] == []
@@ -1471,13 +1553,14 @@ def test_the_host_is_asked_once_a_look_and_both_rows_judge_that_one_answer(monke
     asked = []
     monkeypatch.setattr(oc_engine, "JOBS", tuple(job for job in oc_engine.JOBS if job.answers == "claude-host"))
     monkeypatch.setattr(oc_engine, "answer", lambda job: asked.append(job.unit) or {
-        "ok": True, "said": "fake host answers", "processes": 50, "live": 60, "busy": 8})
+        "ok": True, "said": "fake host answers", "processes": 50, "live": 30, "busy": 8, "overdue": 0})
     readings = oc_engine.job_readings()
     assert asked == ["claude-host"] and set(readings) == {"claude-host", HEALTH}
     assert readings[HEALTH]["answer"] is readings["claude-host"]["answer"]
     verdicts = oc_engine.judge_jobs(T, readings, None, {})
     assert (verdicts["claude-host"]["state"], verdicts[HEALTH]["state"]) == ("watching", "ok")   # the count, not the host
-    late = {"ok": False, "elapsed_s": 5.2, "said": "it answered in 5.200 s", "processes": 8, "live": 9, "busy": 8}
+    late = {"ok": False, "elapsed_s": 5.2, "said": "it answered in 5.200 s", "processes": 8, "live": 9,
+            "busy": 8, "overdue": 0}
     verdicts = oc_engine.judge_jobs(T, {"claude-host": {"answer": late}, HEALTH: {"answer": late}}, None, {})
     assert (verdicts["claude-host"]["state"], verdicts[HEALTH]["state"]) == ("ok", "watching")   # the host, not the count
 
@@ -1536,7 +1619,8 @@ def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_f
     primary is told again and becomes the next baseline; 19 above is not, nor are seat-launch bursts that come and go
     below it."""
     count_alarm(world)                                                      # told at 28
-    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {"count": 28, "at": T + 15 * M, "told": True}
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {
+        "count": 20, "basis": "leaks", "at": T + 15 * M, "told": True}
     for minute, native in enumerate((30, 40, 47, 35, 29, 46, 47), start=16):   # bursts up to +19: quiet
         world.jobs = host(native)
         assert watch(world, T + minute * M)["jobs_told"] == []
@@ -1544,21 +1628,22 @@ def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_f
     result = watch(world, T + 23 * M)
     assert result["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 2
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the native Claude processes against the "
-        f"Claude host's busy/active sessions, every minute): 48 Claude processes now, 20 above the 28 it told you at "
-        f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; busy excess 40; live excess -952")
-    assert "The engine check tells you again if the count rises 20 above 48, and once more" in world.sent[1][1]
-    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {"count": 48, "at": T + 23 * M, "told": True}
+        "Engine check writes: BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the Claude processes not host-owned or "
+        f"overdue for collection, every minute): 40 Claude leaks now, 20 above the 20 it told you at "
+        f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; live excess 40; overdue 0; leaks 40")
+    assert "The engine check tells you again if the leak count rises 20 above 40, and once more" in world.sent[1][1]
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {
+        "count": 40, "basis": "leaks", "at": T + 23 * M, "told": True}
     for minute, native in enumerate((67, 50, 60), start=24):                 # +19 above the new baseline: quiet
         world.jobs = host(native)
         assert watch(world, T + minute * M)["jobs_told"] == []
     world.jobs = host(68)
     assert watch(world, T + 27 * M)["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 3
-    assert "68 Claude processes now, 20 above the 48 it told you at" in world.sent[2][1]
+    assert "60 Claude leaks now, 20 above the 40 it told you at" in world.sent[2][1]
     monkeypatch.setattr(oc_engine, "unit_state", lambda name=None, **kw: {**world.unit, "installed": True})
     monkeypatch.setattr(oc_engine.time, "time", lambda: T + 27 * M)
     oc_engine.main(["status"])
-    assert "told Manager-Session-345 at 2027-01-15 08:27:00 UTC · tells again at 88 processes" in capsys.readouterr().out
+    assert "told Manager-Session-345 at 2027-01-15 08:27:00 UTC · tells again at 80 leaks" in capsys.readouterr().out
 
 
 def test_a_refused_retelling_leaves_the_baseline_and_the_next_look_decides_again(world, monkeypatch):
@@ -1573,15 +1658,15 @@ def test_a_refused_retelling_leaves_the_baseline_and_the_next_look_decides_again
     assert (result["jobs_told"], result["jobs_sent"]["outcome"], result["owed"]) == (
         [("claude-host", "alarm")], "refused", True)
     memory = oc_engine.recall()["jobs"]["claude-host"]
-    assert memory["count_told"]["count"] == 28 and memory["last_failure"]["what"] == "alarm" and len(world.sent) == 1
+    assert memory["count_told"]["count"] == 20 and memory["last_failure"]["what"] == "alarm" and len(world.sent) == 1
     monkeypatch.setattr(oc_steer, "oc_sessions", real)
     world.jobs = host(45)                                                   # fell back under +20: nothing owed on
     assert watch(world, T + 17 * M)["jobs_told"] == [] and len(world.sent) == 1
     world.jobs = host(49)                                                   # 21 above the 28 still told: told now
     result = watch(world, T + 18 * M)
     assert (result["jobs_told"], result["jobs_sent"]["outcome"]) == ([("claude-host", "alarm")], "delivered")
-    assert len(world.sent) == 2 and "49 Claude processes now, 21 above the 28 it told you" in world.sent[1][1]
-    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"]["count"] == 49
+    assert len(world.sent) == 2 and "41 Claude leaks now, 21 above the 20 it told you" in world.sent[1][1]
+    assert oc_engine.recall()["jobs"]["claude-host"]["count_told"]["count"] == 41
 
 
 def test_memory_from_before_the_split_keeps_its_told_alarm_and_adopts_its_count_without_a_ring(world):
@@ -1604,13 +1689,13 @@ def test_memory_from_before_the_split_keeps_its_told_alarm_and_adopts_its_count_
     assert result["jobs_told"] == [] and world.sent == []
     assert (result["jobs"]["claude-host"], result["jobs"][HEALTH]) == ("down", "ok")
     memory = oc_engine.recall()["jobs"]["claude-host"]
-    assert memory["count_told"] == {"count": 305, "at": T, "told": False}
+    assert memory["count_told"] == {"count": 297, "basis": "leaks", "at": T, "told": False}
     assert memory["outage"]["told"] == told and memory["outage"]["since"] == T - 180 * M    # the same episode
     world.jobs = host(324, busy=7)
     assert watch(world, T + M)["jobs_told"] == [] and world.sent == []      # +19
     world.jobs = host(325, busy=7)
     assert watch(world, T + 2 * M)["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 1
-    assert f"325 Claude processes now, 20 above the 305 it counted at {hhmm(T)}" in world.sent[0][1]
+    assert f"317 Claude leaks now, 20 above the 297 it counted at {hhmm(T)}" in world.sent[0][1]
 
 
 def test_one_recovery_ends_a_count_episode_through_its_retelling_and_a_host_gap(world):
@@ -1626,8 +1711,8 @@ def test_one_recovery_ends_a_count_episode_through_its_retelling_and_a_host_gap(
     result = watch(world, T + 35 * M)
     assert result["jobs_told"] == [("claude-host", "recovery")] and len(world.sent) == 3
     assert world.sent[2][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: claude-host (the native Claude processes against the Claude host's "
-        f"busy/active sessions, every minute) runs well again (seen running again {hhmm(T + 21 * M)}), after 21 "
+        "Engine check writes: BACKGROUND JOB BACK: claude-host (the Claude processes not host-owned or overdue for "
+        f"collection, every minute) runs well again (seen running again {hhmm(T + 21 * M)}), after 21 "
         f"minutes ({hhmm(T)} to {hhmm(T + 21 * M)}; it was down).")
     for minute in range(36, 40):
         assert watch(world, T + minute * M)["jobs_told"] == []
@@ -1636,9 +1721,9 @@ def test_one_recovery_ends_a_count_episode_through_its_retelling_and_a_host_gap(
 
 def test_a_retelling_in_the_brief_form_still_names_the_rise():
     due = {"what": "alarm", "again": True, "outage": {"kind": "down", "since": T, "facts": {
-        "processes": 68, "baseline": {"count": 48, "at": T + 10 * M, "told": True}}}}
+        "leaks": 60, "processes": 68, "baseline": {"count": 40, "basis": "leaks", "at": T + 10 * M, "told": True}}}}
     brief = oc_engine._within_cap("x" * 5000, [("claude-host", due)], T + 20 * M)
-    assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 68 Claude processes (20 above 48)" in brief
+    assert f"- claude-host: DOWN since {hhmm(T)}, risen again to 60 Claude leaks (20 above 40)" in brief
 
 
 def test_the_wall_clock_optimizers_timer_is_watched_and_quiet_until_it_is_installed(world):

@@ -29,8 +29,8 @@
                                      tasks) by whether each answers, and tells the primary, once a job's runs keep
                                      failing, a run hangs, no run has ended well for too long, a service stays down, or
                                      the exporter's bookmark stands still, and once when it runs well again; the Claude
-                                     host's native processes standing 20 above its busy/active sessions are a row of
-                                     their own, told again at each 20 more than the count last told. With no Workflowy
+                                     host's unowned processes and policy-overdue owners are a row of their own,
+                                     told again at each 20 more leaks than last told. With no Workflowy
                                      page registered it opens one replacement tab, once while that lasts (stray pages
                                      count as a tab: Dan's accepted limitation). --dry-run looks and prints what it would
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
@@ -59,6 +59,7 @@ from datetime import datetime, timezone
 import fcntl
 import io
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -296,7 +297,7 @@ CLAUDE_HEALTH = "claude-host-health"
 # one left out, the sign-in task agent-ecosystem-start-after-reboot, runs once at sign-in, and whether it is switched on
 # only Task Scheduler can say, through Windows: the daily pass looks at it. The Claude host's answer is judged twice:
 # CLAUDE_HEALTH, whether the host answers in time (its row of ✅ A HEALTHY SYSTEM), and claude-host, its native
-# processes against its busy/active sessions (the count alarm, [ap:827QN4]).
+# processes against its live sessions, plus owners overdue under its collection policy ([ap:827QN4]).
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
@@ -325,7 +326,7 @@ JOBS = (
     Job("payload-proxy", "the payload proxy for OpenCode provider traffic, 127.0.0.1:4097, continuous",
         answers="127.0.0.1:4097"),
     Job("manager-app", "the Manager App, desktop and phone, 127.0.0.1:9911, continuous", answers="127.0.0.1:9911"),
-    Job("claude-host", "the native Claude processes against the Claude host's busy/active sessions, every minute",
+    Job("claude-host", "the Claude processes not host-owned or overdue for collection, every minute",
         answers="claude-host"),
     Job(CLAUDE_HEALTH, "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
     Job("nexus-daemon", "the Workflowy MCP daemon (NEXUS), port 8766 on Windows, continuous", answers="workflowy"),
@@ -344,7 +345,7 @@ POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (i
 ANSWER_WAIT = 3.0             # seconds a part with no systemd unit has to answer (start_after_reboot.sh gives 3 s)
 # Manager-Session-357's reading under Dan's approval, [ap:D21SGS]; not Dan's own numbers.
 REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a connection or response headers
-CLAUDE_PROCESS_EXCESS = 20   # native processes at least this far above the host's busy/active sessions ([ap:O1GL9M]);
+CLAUDE_PROCESS_EXCESS = 20   # unowned processes plus policy-overdue owners ([ap:827QN4], restored by [ap:T2NC4O]);
 #                              while that alarm stands told, also how far above the count it last told it tells again
 CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
 WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
@@ -413,7 +414,7 @@ def export_positions() -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The minute check's real answers: OpenCode API info with its PID; the daemon's read-only drain snapshot with existing bearer auth; Claude host health and its existing busy/active count as the alarm denominator against native processes from proc, with ask_live and both gaps also recorded, asked once a look and judged by two rows (claude-host-health: answered in time; claude-host: the count); the NEXUS broker's registered pages, of which only the workspace seam (oc_workflowy_tab.workspace_endpoints) says which count as Dan's workspace tab (every registered page: Dan's accepted interim rule, so stray pages count too), with seconds_since_seen shown and no freshness rule. Records elapsed time; job_readings bounds the entire request at REAL_ANSWER_WAIT including body reads. Other ports stay connection-only so the proxy never forwards a probe; Windows task files stay mtime checks. Never restarts or opens anything.,
+#   comment=The minute check's real answers: OpenCode API info and daemon control latency; Claude host health and one paged live inventory for live excess, busy/idle facts and owners overdue under the existing collection policy, judged separately as health and leaks; the broker's registered pages under the workspace seam. job_readings bounds the entire read at REAL_ANSWER_WAIT. Other ports stay connection-only and task files stay mtime checks. Never closes or restarts anything.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
@@ -421,8 +422,10 @@ def answer(job: Job) -> dict:
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
     only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
-    Claude's denominator is the existing busy_sessions reader and host-owned predicate, not ask_live's idle owners;
-    both populations and gaps remain observations in the answer ([ap:O1GL9M]). The workspace tab's row reads the
+    Claude's alarm population is live excess plus collector-eligible owners settled beyond the host's threshold
+    and one collection cadence, with no shared collection hold or readback in progress. These are native settlement
+    facts, not assignment-completion judgments. Refused envelopes and normal idle retention are not leaks. One live
+    record selection supplies both counts and policy facts; no second busy inventory is needed. The workspace tab reads the
     broker's roster (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered
     page is Dan's workspace tab; this read opens nothing (replace_workspace_tab acts, from check).
     """
@@ -468,18 +471,40 @@ def answer(job: Job) -> dict:
             except FileNotFoundError:
                 return {"written": None, "said": str(path)}
         if where == "claude-host":
-            from oc_backend import busy_sessions, connect, question_pages
+            from oc_backend import connect, question_pages, seat_busy
             from claude_headless.client import ask_live
+            from claude_headless.settlement import settlement_blockers
             host = connect(require_seats=False, wait=False)
-            live = len(question_pages(ask_live, host.call, fields="card"))
-            busy = len(busy_sessions(host, wait=False))
+            rows = question_pages(ask_live, host.call, fields="record")
+            live, busy = len(rows), sum(seat_busy(row) for row in rows)
+            cadence = (host.health or {}).get("collection_cadence_seconds")
+            if type(cadence) not in (int, float) or not math.isfinite(cadence) or cadence <= 0:
+                raise ValueError("the host returned no collection cadence")
+            overdue = 0
+            for row in rows:
+                eligible = row.get("collection_eligible")
+                if type(eligible) is not bool:
+                    raise ValueError("the host returned no collection eligibility")
+                if not eligible:
+                    continue
+                age, threshold = row.get("settled_age_seconds"), row.get("collection_threshold_seconds")
+                if ("settled_age_seconds" not in row or type(row.get("collection_check_in_progress")) is not bool
+                        or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0
+                        or (age is not None and
+                            (type(age) not in (int, float) or not math.isfinite(age) or age < 0))):
+                    raise ValueError("the host returned an unreadable collection age or threshold")
+                if (age is not None and age >= threshold + cadence
+                        and not row.get("collection_check_in_progress")
+                        and not settlement_blockers(row, require_native=True)):
+                    overdue += 1
             count = claude_processes()
             elapsed = time.monotonic() - started
             return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "processes": count, "live": live,
-                    "busy": busy, "gap_against_live": count - live, "gap_against_busy": count - busy,
+                    "busy": busy, "idle": live - busy, "overdue": overdue,
+                    "gap_against_live": count - live, "gap_against_busy": count - busy,
                     "said": f"its health and session counts answered in {elapsed:.3f} s; "
-                            f"{count} Claude processes against {busy} busy/active sessions (gap {count - busy}); "
-                            f"{live} host-live sessions (gap {count - live})"}
+                            f"{count} Claude processes; {live} host-live sessions "
+                            f"({busy} busy/active, {live - busy} idle); {overdue} overdue for collection"}
         if where == "opencode":
             from oc_client import oc_get
             info = oc_get("/api/info", timeout=REAL_ANSWER_WAIT)
@@ -732,7 +757,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
     switch) or halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, the
     Claude host's answer, CLAUDE_HEALTH, and its count, claude-host, and Dan's Workflowy workspace tab) use FAILING_AFTER
     and CALM_AFTER, not the older connection-only rows' five-minute rule; the count holds its episode at a look without
-    a count, and while its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the count last told
+    a count, and while its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the leaks last told
     (again). With no workspace tab registered, the workspace tab's verdict also carries launch, the route check opens
     once per episode (until the row is ok again)."""
     return {job.unit: _job_verdict(now, job, readings.get(job.unit) or {}, halt, memory.get(job.unit) or {})
@@ -743,7 +768,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict at each look under judge_jobs' rules. The Claude host's one answer is judged twice: claude-host-health by whether it answered in time (FAILING_AFTER and CALM_AFTER like the other real-answer watchdogs) and claude-host by its native processes against busy/active sessions (CLAUDE_PROCESS_EXCESS and the three-look climb); a look without a count holds the count's episode as it stands, so a host failure is never a second outage. While the count's alarm stands told, a look CLAUDE_PROCESS_EXCESS above the count last told (count_told) asks advance to tell it again; memory without that baseline adopts its look's count and never rings; the episode's end clears it.,
+#   comment=One job's verdict under judge_jobs: Claude health judges answer latency; its count row judges live excess plus policy-overdue owners, never busy/idle retention. CLAUDE_PROCESS_EXCESS, the three-look climb and retelling measure that leak population. Missing counts hold the episode, not a second host outage; old raw-count memory adopts the new basis without a ring. Other jobs retain their existing rules.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""
@@ -794,41 +819,43 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         count_row = job.answers == "claude-host" and job.unit != CLAUDE_HEALTH   # the host's own answer: CLAUDE_HEALTH
         again, counted = False, {}
         if count_row:
-            count, live, busy = heard.get("processes"), heard.get("live"), heard.get("busy")
+            count, live, overdue = heard.get("processes"), heard.get("live"), heard.get("overdue")
             previous = memory.get("claude_count") or {}
             carry["claude_count"] = None
-            if not all(type(value) is int and value >= 0 for value in (count, live, busy)):
+            if not all(type(value) is int and value >= 0 for value in (count, live, overdue)):
                 # No count at this look: the host did not answer (CLAUDE_HEALTH tells that) or answered without one. No
                 # outage begins or ends here: an episode stands as it was, its quiet minutes waiting for a count seen
                 # below the line again.
                 carry["trouble_since"] = memory.get("trouble_since")
                 if memory.get("outage") or memory.get("trouble_since") or memory.get("probe_bad_at"):
                     carry.update(probe_bad_at=now, probe_good_since=None)
-                return said("watching", f"{fact}; the process, live-session or busy-session count is unreadable at "
+                return said("watching", f"{fact}; the process, live-session or overdue count is unreadable at "
                                         f"this look (whether the host answers is {CLAUDE_HEALTH}'s to tell)",
                             answer=fact)
-            above = count - busy >= CLAUDE_PROCESS_EXCESS
+            leaks = max(0, count - live) + overdue
+            above = leaks >= CLAUDE_PROCESS_EXCESS
             minute = int(now // MINUTE)
-            consecutive = previous.get("minute") == minute - 1
+            consecutive = previous.get("minute") == minute - 1 and "leaks" in previous
             rises = (previous.get("rising_looks", 0) + 1 if consecutive and previous.get("above") and
-                     count > previous["count"] else 1) if above else 0
-            if previous.get("minute") == minute:
+                     leaks > previous["leaks"] else 1) if above else 0
+            if previous.get("minute") == minute and "leaks" in previous:
                 rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
-            carry["claude_count"] = {"minute": minute, "count": count, "above": above, "rising_looks": rises}
+            carry["claude_count"] = {"minute": minute, "leaks": leaks, "above": above, "rising_looks": rises}
             fresh = not above   # its count alone: an answer that came late but counted is CLAUDE_HEALTH's fault
-            fact += (f"; busy excess {count - busy}; live excess {count - live} "
-                     f"(alarm line {CLAUDE_PROCESS_EXCESS} against busy/active)")
+            fact += (f"; live excess {count - live}; overdue {overdue}; leaks {leaks} "
+                     f"(alarm line {CLAUDE_PROCESS_EXCESS}; busy/idle counts are not an alarm)")
             if rises >= CLAUDE_CLIMB_LOOKS:
-                fact += f"; count rising across {rises} consecutive minute looks above that line"
-            # While its alarm stands told, a count CLAUDE_PROCESS_EXCESS above the one it last told is told again; that
-            # baseline moves only with an alarm handed over (_settle). Memory kept before this rule holds none: this
-            # look's count becomes it, and never rings.
+                fact += f"; leak count rising across {rises} consecutive minute looks above that line"
+            # Retelling and climbing measure leaks, not ordinary launches. A handed-over alarm alone moves the
+            # baseline (_settle); old raw-process memory adopts this look's leak basis without a new ring.
             told = (memory.get("outage") or {}).get("told")
             base = memory.get("count_told") if told else None
+            if base and base.get("basis") != "leaks":
+                base = None
             if told and not base:
-                base = carry["count_told"] = {"count": count, "at": now, "told": False}
-            again = bool(base) and above and count >= base["count"] + CLAUDE_PROCESS_EXCESS
-            counted = {"processes": count, "baseline": base}
+                base = carry["count_told"] = {"count": leaks, "basis": "leaks", "at": now, "told": False}
+            again = bool(base) and above and leaks >= base["count"] + CLAUDE_PROCESS_EXCESS
+            counted = {"leaks": leaks, "processes": count, "baseline": base}
         if job.answers == WORKSPACE_TAB:
             # One replacement per episode: from the first look with no workspace tab until the row is ok again (a
             # workspace tab back for CALM_AFTER). A broker read that failed is no absence and opens nothing.
@@ -1081,21 +1108,21 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
 
 def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -> str:
     """One job's alarm: what is wrong since when, and where to look. The Claude count's says when it tells again, and
-    told again (``again``: CLAUDE_PROCESS_EXCESS above the count it last told) leads with the rise."""
+    told again (``again``: CLAUDE_PROCESS_EXCESS above the leaks it last told) leads with the rise."""
     user = " --user" if job.user else ""
     look = ("Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: its read-only check, and the guide that brings it back"
             if job.answers else
             f"Look: journalctl{user} -u {job.unit} -n 50 --no-pager · systemctl{user} status {job.unit}"
             + (f" · {LAUNCHER} export status" if job.bookmark else "") + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]")
     facts = outage.get("facts") or {}
-    count, base = facts.get("processes"), facts.get("baseline") or {}
+    count, base = facts.get("leaks"), facts.get("baseline") or {}
     head = f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
     if again and count is not None and base:
         head = (f"BACKGROUND JOB {outage['kind'].upper()}, RISEN AGAIN: {job.unit} ({job.what}): {count} Claude "
-                f"processes now, {count - base['count']} above the {base['count']} "
+                f"leaks now, {count - base['count']} above the {base['count']} "
                 f"{'it told you' if base.get('told') else 'it counted'} at {_when(base.get('at'), now)}; ")
     tail = ("The engine check tells you once more when it runs well again." if count is None else
-            f"The engine check tells you again if the count rises {CLAUDE_PROCESS_EXCESS} above {count}, and once "
+            f"The engine check tells you again if the leak count rises {CLAUDE_PROCESS_EXCESS} above {count}, and once "
             "more when it runs well again.")
     return "\n".join([head + f"{job_words(job, outage['kind'], facts, outage['since'], now)}.", look, tail])
 
@@ -1179,12 +1206,12 @@ def _family(kind: str) -> str:
 #   id=oc-engine@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The told-once machine for the keeper and every background job: the memory after a look and what is owed the primary. An alarm once per outage (owed until handed over), and again only when the verdict asks (the Claude count risen CLAUDE_PROCESS_EXCESS above the count last told; owed only at a look that still finds it so); one recovery when the outage ends. The keeper's silence, table, Workflowy and step outages are separate families; a job's faults are one outage.,
+#   comment=The told-once machine for the keeper and every background job: memory after a look and what is owed the primary. One alarm per outage until handed over, then only when the verdict asks (Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks last told); one recovery when the outage ends. Keeper fault families stay separate; each job's faults are one outage.,
 # ]
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
     """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
     outage, again (an alarm told once more)}. An alarm once per outage (owed until it is handed over), and once more
-    whenever a look's verdict asks for it (``again``: the Claude count risen CLAUDE_PROCESS_EXCESS above the count it
+    whenever a look's verdict asks for it (``again``: Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks it
     last told; a refused one is not owed on, the next look decides again), one recovery when it ends. A keeper that
     does not pass, one that cannot read its table, one whose passes cannot reach Workflowy and one with a step that
     keeps raising are four outages, each told: one that becomes another (a silence that becomes the table as it passes
@@ -1277,7 +1304,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain the keeper's silence/table/Workflowy/step alarms and one recovery through the primary's at-once send path. Then job_readings receives prior job memory for OpenCode CPU identity; real daemon and OpenCode replies, the Claude host's one answer and the broker's Workflowy pages use FAILING_AFTER and CALM_AFTER through the same job verdict and delivery machinery, the host's answer judged as two rows (claude-host-health: answered in time; claude-host: native processes against busy/active, told again at CLAUDE_PROCESS_EXCESS above the count last told while its alarm stands). When the workspace tab row's verdict asks, replace_workspace_tab opens one replacement tab before the jobs are told (once per episode). Other ports, systemd jobs and task files retain their checks. One message for every job owed; uncertain sends are never replayed. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus policy-overdue owners, retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -1322,16 +1349,16 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
 def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
     """What one send changes in a memory (the keeper's, or one job's): an alarm handed over is told, a recovery handed
     over is done; one refused before it was handed over stays owed, and says why (last_failure). An alarm handed over
-    that states the Claude count makes that count the one told (count_told), the baseline its next telling is measured
+    that states Claude leaks makes that count the one told (count_told), the baseline its next telling is measured
     from; a refused one leaves the baseline where it was."""
     record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
     if sent["outcome"] in ("delivered", "dispatched"):
         if owed["what"] == "alarm":
             memory["outage"] = {**memory["outage"], "told": record}
             memory["last_alarm"] = record
-            count = (owed["outage"].get("facts") or {}).get("processes")
+            count = (owed["outage"].get("facts") or {}).get("leaks")
             if count is not None:
-                memory["count_told"] = {"count": count, "at": now, "told": True}
+                memory["count_told"] = {"count": count, "basis": "leaks", "at": now, "told": True}
         else:
             memory["recovery"] = None
             memory["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
@@ -1361,12 +1388,12 @@ def _tell_jobs(now: float, verdicts: dict, memory: dict, *, dry_run: bool, patie
 
 
 def _risen(due: dict) -> str:
-    """The brief form's words for an alarm told again: the Claude count now, and the count it rose from."""
+    """The brief form's words for an alarm told again: Claude leaks now, and the leak count they rose from."""
     facts = due["outage"].get("facts") or {}
-    count, base = facts.get("processes"), facts.get("baseline") or {}
+    count, base = facts.get("leaks"), facts.get("baseline") or {}
     if not due.get("again") or count is None or not base:
         return ""
-    return f", risen again to {count} Claude processes ({count - base['count']} above {base['count']})"
+    return f", risen again to {count} Claude leaks ({count - base['count']} above {base['count']})"
 
 
 def _within_cap(text: str, owed: list, now: float) -> str:
@@ -1732,7 +1759,7 @@ def status(as_json: bool) -> int:
                                      f"{(o.get('told') or {}).get('to') or 'the primary'} at {_at(o['told']['at'])}"
                                      if o.get("told") else f" · ⚠️ outage since {_at(o['since'])}, NOT yet told")
             if o and o.get("told") and base:
-                told += f" · tells again at {base['count'] + CLAUDE_PROCESS_EXCESS} processes"
+                told += f" · tells again at {base['count'] + CLAUDE_PROCESS_EXCESS} leaks"
             print(f"  {job.unit}: {mine.get('state')} · {mine.get('reason')}{told}")
     print(f"Daily: {DAILY}.timer · installed {'yes' if daily_timer['installed'] else 'no'} · enabled "
           f"{daily_timer['enabled']} · active {daily_timer['active']} · "
