@@ -55,7 +55,7 @@ def put(tx, rows) -> int:
                           f"VALUES ({','.join('?' for _ in COLUMNS)})",
                           [tuple(json.dumps(row[c], ensure_ascii=False, sort_keys=True)
                                  if c == "refs" and row.get(c) is not None else row.get(c)
-                                 for c in COLUMNS) for row in rows]).rowcount if rows else 0
+                                  for c in COLUMNS) for row in rows]).rowcount if rows else 0
 
 
 def _row(value) -> dict:
@@ -395,3 +395,37 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
             report["inserted"] = put(tx, pending)
     report["elapsed_seconds"] = time.monotonic() - started
     return report
+# @beacon[
+#   id=engine-meta-records@reconcile_carriers,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Recount every typed AP's live UUID carriers from the hourly pass's shared nodes snapshot in linear time; update only carriers node and seen_at through the meta writer with no chosen duplicate carrier and no new kind judgment.,
+# ]
+def reconcile_carriers(store, nodes, *, now=None) -> int:
+    """Reconcile live placement only; ``nodes`` is the backfill's already read snapshot.
+
+    Group once before using the shared AP lookup, rather than searching the whole
+    cache for each stored AP. Archived and disappeared APs have zero live carriers.
+    """
+    from collections.abc import Mapping
+    import time
+
+    from anchor_ids import lookup_ap, own_ap
+
+    if not present(store):
+        return 0
+    now = time.time() if now is None else now
+    by_ap = {}
+    for node in nodes.values() if isinstance(nodes, Mapping) else nodes:
+        ap = own_ap(node.get("name") or node.get("nm"))
+        if ap is not None:
+            by_ap.setdefault(ap, []).append(node)
+    updates = []
+    for row in store.read("SELECT ap FROM meta_records"):
+        found = lookup_ap(row["ap"], by_ap.get(row["ap"], ()))
+        count = found["match_count"]
+        node = found["candidates"][0]["uuid"] if count == 1 else None
+        updates.append((count, node, now, row["ap"]))
+    with store.write("meta") as tx:
+        tx.executemany("UPDATE meta_records SET carriers=?, node=?, seen_at=? WHERE ap=?", updates)
+    return len(updates)

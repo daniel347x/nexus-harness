@@ -72,7 +72,7 @@ from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
 from . import feeds as _feeds
-from . import index, rules, vocab
+from . import index, kinds, records as record_kinds, rules, vocab
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, as_json, unread)
 
@@ -166,7 +166,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card and its resume: R7; Dan's pause record, U03, with pause.changed when a re-read finds it changed, never at a program's first sight), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once, and when one of those reads could not reach Workflowy (the keeper's PassDeadline) the journal's cursor stays, so the lines are read again next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
+    #   comment=The one look (spec VXED27 §6), first in the keeper's pass: each feed read from its cursor and caught on its own (a feed that fails reads silent and decides nothing); the OpenCode history through _backfill (a read that left older pages unread records the floor since which the index is whole, HISTORY, and those pages drain a few a pass, indexed as history and never announced, the floor lowering as they go until the list's end records the beginning, "0"; an index not known whole drains from the list's top), so every listing answer says when it is a lower bound; changed sessions get the ownership ladder (_owners, the one builder every cold read uses too; a registry read this pass binds its indexed sessions at once, _rebind), their new inputs (every one since the last seen, each with its cause; the doubt rule records an input that could not be read as unknown) and, only on a change to not busy, one detail read for the phase; journal lines under a tracked root re-read that root's registry and records (quick_state, the 📇 card and its resume: R7; Dan's pause record, U03, with pause.changed when a re-read finds it changed, never at a program's first sight), its children, its card alone (a write under it: a create's parent, or an edit's node above its target in its ancestors) or one socket (its status, landing marks and node) once; the existing children loop infers only absent AP kinds, with unknown stored once and typing errors caught separately; when a read could not reach Workflowy or typing failed the journal's cursor stays for the next pass; open legs whose status is still their title's (rows an earlier engine indexed, legs read from a listing) are read from their socket's note a few a pass as history (_rehydrate, W6); a turn end in a program reads its card's local file again (_turn_end_cards: oc.sh card publishes it after the edit the journal records, and the turn ends after the command returned, so a finish written in that turn is indexed before its turn end is decided, I0OST4); then every row, cursor and event is written in one meta transaction and the touched programs' diary and shape are exported. → {did, errors}.,
     # ]
     def step(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
@@ -176,6 +176,37 @@ class Meta:
         silent: dict[str, str] = {}
         moved: dict[str, tuple] = {}
         changed: dict[str, dict] = {}
+        inferred: dict[str, dict] = {}
+        carriers: dict[str, set] = {}
+        typed = None
+        typing_failed = False
+
+        # First-sight kinds belong to this step, not to a cold reader. The callback runs inside the existing
+        # children loop; no second inventory pass or Workflowy read, and never a new judgment of a stored AP.
+        def infer_record(child, program, ap):
+            nonlocal typed, typing_failed
+            try:
+                if typed is None:
+                    record_kinds.ensure(self.store)
+                    typed = {row["ap"] for row in self.store.read("SELECT ap FROM meta_records")}
+                if ap in typed:
+                    return
+                nodes = carriers.setdefault(ap, set())
+                if child.get("id"):
+                    nodes.add(child["id"])
+                if ap in inferred:
+                    inferred[ap].update(carriers=len(nodes), node=next(iter(nodes)) if len(nodes) == 1 else None)
+                    return
+                catalog = kinds.load_kinds()
+                answer = kinds.classify(child, ({"name": f"{program} #prog-root"},), catalog=catalog)
+                inferred[ap] = {"ap": ap, **answer, "list_version": catalog.list_version,
+                                "node": next(iter(nodes)) if len(nodes) == 1 else None, "carriers": len(nodes),
+                                "source": "inferred", "typed_at": now, "created_at": _epoch(child.get("created")),
+                                "seen_at": now}
+            except Exception as error:  # noqa: BLE001 — typing is Overlay information, never a failed keeper pass
+                typing_failed = True
+                report["errors"].append(f"record kinds {ap}: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
 
         def feed(name, work):
             try:
@@ -224,12 +255,12 @@ class Meta:
         self._silent_now = set(silent)                 # and this pass's silent feeds decide liveness (UNKNOWN)
         if journal is not None:
             mark = pass_mark()
-            plan.merge(self._records(journal.items, now, report))
+            plan.merge(self._records(journal.items, now, report, infer=infer_record))
             if missed_since(mark):   # a read the lines asked for could not reach Workflowy (the keeper's deadline):
                 moved.pop("workflowy", None)   # they are read again next pass, never skipped (each re-read is idempotent)
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
-        plan.merge(self._first_seen_programs(plan, now, report))
+        plan.merge(self._first_seen_programs(plan, now, report, infer=infer_record))
         self._rehydrate(plan, now, report)
         self._rebind(plan, now)
         plan.merge(self._turn_end_cards(plan, now))
@@ -237,6 +268,20 @@ class Meta:
 
         self._pending, self._silent_now = {}, None
         with self.store.write("meta") as tx:
+            if inferred:
+                # A put that raises after some inserts must not leave half a typing batch or roll back the index.
+                tx.execute("SAVEPOINT record_kinds")
+                try:
+                    record_kinds.put(tx, list(inferred.values()))
+                except Exception as error:  # noqa: BLE001 — the journal stays so the next pass reads it again
+                    tx.execute("ROLLBACK TO record_kinds")
+                    typing_failed = True
+                    report["errors"].append(f"record kinds put: {type(error).__name__}: "
+                                            f"{' '.join(str(error).split())[:200]}")
+                finally:
+                    tx.execute("RELEASE record_kinds")
+            if typing_failed:
+                moved.pop("workflowy", None)
             index.put_sessions(tx, list(plan.sessions.values()))
             for row in plan.programs.values():
                 index.put_program(tx, row)
@@ -574,7 +619,7 @@ class Meta:
                 out.setdefault(tenure.session, role)
         return out
 
-    def _records(self, lines: list[dict], now: float, report: dict) -> "_Plan":
+    def _records(self, lines: list[dict], now: float, report: dict, *, infer=None) -> "_Plan":
         """Journal lines under a tracked root: its registry and records, its children or one socket re-read once this
         pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only. An
         edit names no parent (the write journal's ``parent`` is a create's or a move's): the node above its target is
@@ -613,7 +658,7 @@ class Meta:
                 report["errors"].append(f"card {handle}: {type(error).__name__}")
         for handle in sorted(children):
             try:
-                self._read_children(handle, out, now)
+                self._read_children(handle, out, now, infer=infer)
             except Exception as error:  # noqa: BLE001
                 report["errors"].append(f"children {handle}: {type(error).__name__}")
         for socket in sorted(sockets):
@@ -623,7 +668,7 @@ class Meta:
                 report["errors"].append(f"socket {socket}: {type(error).__name__}")
         return out
 
-    def _first_seen_programs(self, plan: "_Plan", now: float, report: dict) -> "_Plan":
+    def _first_seen_programs(self, plan: "_Plan", now: float, report: dict, *, infer=None) -> "_Plan":
         """A program first seen (a tracked session names it) is read from its records, one a pass: this pass's
         touched programs first, then the backlog of every program indexed sessions name with no row yet."""
         out = _Plan()
@@ -636,7 +681,7 @@ class Meta:
                 if root is None:
                     continue
                 self._program_row(handle, root, out, now, first=True)
-                self._read_children(handle, out, now, announce=False)   # its legs so far are history, not news
+                self._read_children(handle, out, now, announce=False, infer=infer)   # existing legs are history
             except Exception as error:  # noqa: BLE001 — read again when it is next touched
                 report["errors"].append(f"program {handle}: {type(error).__name__}")
         return out
@@ -729,17 +774,20 @@ class Meta:
         out.touched.add(handle)
 
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
-                       every: bool = False) -> None:
+                       every: bool = False, infer=None) -> None:
         """A root's children by title: a child with its own leading AP and ``#prog-result`` is a leg (its title's
         status, else dispatched), never a citation of another page's AP;
         never read from its note here (``noted`` None: ``_rehydrate`` reads it); ``announce=False`` (a program first
         seen) indexes them without a ``leg.changed``. A leg already indexed is the journal's to re-read, but a row an
         earlier engine indexed without its node takes it from this listing (W6: its writes are matched again);
         ``every`` (the fresh read) gives every listed leg over its index row instead: its title's status, else the
-        index's."""
+        index's. The keeper's optional ``infer`` callback sees each AP-bearing child in this same loop; a cold read
+        has no callback and never types records."""
         for child in self.feeds["records"].children(handle):
             name = str(child.get("name") or "")
             socket = own_ap(name)
+            if socket and infer is not None:
+                infer(child, handle, socket)
             if not socket or "#prog-result" not in name:
                 continue
             title = rules.parse_title(name)
