@@ -21,7 +21,7 @@ import uuid
 
 from . import channels
 from .agy_context import Transcript, context_report
-from .agy_delivery import Delivery, canonical, original_error, sha, workflowy_call
+from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
 from .seat_prompt import QUICK_SOURCE, QUICK_OVERRIDES, SEPARATOR, adapt
 from .store import private_dir, private_file
 from .wire import member_raw
@@ -152,12 +152,14 @@ def phase(record, delivery):
         return 'unknown'
     if record.get('terminal_error'):
         return 'attention'
-    if record.get('protocol_unknown_reason'):
-        return 'unknown'
     bad = [r for r in delivery['results'] if r.get('required') and
            r['state'] in ('incomplete', 'unknown', 'compacted')]
     if bad:
         return 'attention'
+    if record.get('protocol_unknown_reason'):
+        return 'unknown'
+    if record.get('setup_complete') and not record.get('choices', {}).get('verified'):
+        return 'unknown'
     if record.get('state') in ('registered', 'starting', 'initializing'):
         return 'starting'
     if record.get('own_turn') == 'running':
@@ -234,6 +236,12 @@ def build_launch(record, binding):
                      'channels_off_reason': PIPES_REASON, 'auto_compact_request': '100%'}}
 
 
+# @beacon[
+#   id=opc@AntigravityNative,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Own one official ACP process and input writer inside the existing host, with independent raw drains, whole append setup, applied choice readback, exact input receipts and hook-supplied native observation; no Claude frame projection or semantic replay.,
+# ]
 class Native:
     """One ACP writer and independent raw drains under the existing Host owner."""
     def __init__(self, runtime, record, binding, lock_fd):
@@ -407,9 +415,18 @@ class Native:
     async def stdout(self):
         buffer = bytearray()
         offset = 0
+        retention_failed = False
         try:
             while raw := await self.process.stdout.read(65536):
-                _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
+                if retention_failed:
+                    self.record['unretained_stdout_bytes'] = self.record.get('unretained_stdout_bytes', 0) + len(raw)
+                    continue
+                try:
+                    _append(Path(self.record['run_dir']) / 'stdout.bin', raw)
+                except OSError as error:
+                    retention_failed = True
+                    self.retention_failure('stdout', raw, error)
+                    continue
                 buffer.extend(raw)
                 while b'\n' in buffer:
                     line, _, remainder = buffer.partition(b'\n')
@@ -422,9 +439,12 @@ class Native:
                         if not isinstance(frame, dict):
                             raise ValueError('ACP frame is not an object')
                         self.project(frame, cursor)
-                    except (UnicodeError, ValueError, TypeError, KeyError) as error:
+                    except Exception as error:
                         self.record['protocol_unknown_reason'] = type(error).__name__ + ': ' + str(error)
-                        self.save()
+                        try:
+                            self.save()
+                        except OSError:
+                            self.record['durability'] = 'unknown'
             if buffer:
                 self.event('unterminated ACP frame', {'offset': offset, 'bytes': len(buffer)})
                 self.record['protocol_unknown_reason'] = 'native stdout ended with an incomplete ACP frame'
@@ -435,14 +455,74 @@ class Native:
             self.save()
 
     async def stderr(self):
+        retention_failed = False
         try:
             while raw := await self.process.stderr.read(65536):
-                offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
-                self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
+                if retention_failed:
+                    self.record['unretained_stderr_bytes'] = self.record.get('unretained_stderr_bytes', 0) + len(raw)
+                    continue
+                try:
+                    offset = _append(Path(self.record['run_dir']) / 'stderr.bin', raw)
+                    self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
+                except OSError as error:
+                    retention_failed = True
+                    self.retention_failure('stderr', raw, error)
         except Exception as error:
             self.record.update(durability='unknown', protocol_unknown_reason='native stderr retention failed: ' +
                                type(error).__name__)
             self.save()
+
+    def retention_failure(self, stream, raw, error):
+        """Keep draining a pipe when storage fails; no lost suffix becomes complete evidence."""
+        self.record.update(durability='unknown', protocol_unknown_reason=(
+            'native ' + stream + ' retention failed: ' + type(error).__name__))
+        self.record['unretained_' + stream + '_bytes'] = len(raw)
+        try:
+            self.save()
+        except Exception:
+            pass  # Storage failure cannot stop drains or fabricate a durable claim.
+
+    def observe_other_boundary(self, payload, cursor):
+        """Non-Workflowy tools keep native output behavior and qualified boundary metadata."""
+        call = payload.get('toolCall') or {}
+        text = payload.get('result')
+        body = text.encode('utf-8') if isinstance(text, str) else None
+        boundary = {'state': 'observed native output', 'whole_delivery': 'unclaimed',
+                    'preview_bytes': len(body) if body is not None else None,
+                    'preview_sha256': sha(body) if body is not None else None,
+                    'original_error': original_error(payload), 'cursor': cursor}
+        try:
+            reference = retained_reference(payload)
+            if reference:
+                boundary.update(native_reference=reference[1], state='native preview and retained file')
+            else:
+                boundary.update(state='native inline output')
+        except (ValueError, OSError) as error:
+            boundary.update(state='unknown native boundary', reason=str(error))
+        prior = self.store.agy_get('call', self.sid, call.get('id')) or {}
+        prior['native_boundary'] = boundary
+        self.store.agy_put('call', self.sid, prior, call.get('id'))
+        args = call.get('args') or {}
+        if call.get('name') != 'manage_task' or not isinstance(args, dict):
+            return
+        tasks = copy.deepcopy(self.record.get('tasks') or {'coverage': 'unknown', 'items': []})
+        task_id = args.get('TaskId')
+        if isinstance(task_id, str):
+            known = {task['id']: task for task in tasks['items']}
+            known[task_id] = {'id': task_id, 'state': 'unknown', 'observed_action': args.get('Action'),
+                              'source_call': call.get('id'), 'cursor': cursor}
+            tasks['items'] = list(known.values())
+        try:
+            result = json.loads(text) if isinstance(text, str) else None
+        except ValueError:
+            result = None
+        if args.get('Action') == 'list' and isinstance(result, dict) and isinstance(result.get('tasks'), list):
+            rows = result['tasks']
+            if all(isinstance(row, dict) and isinstance(row.get('id'), str) and
+                   isinstance(row.get('status'), str) for row in rows):
+                tasks.update(coverage='complete', items=[
+                    {'id': row['id'], 'state': row['status'], 'cursor': cursor} for row in rows])
+        self.record['tasks'] = tasks
 
     def project(self, frame, cursor):
         """ACP events are native facts, never Claude frames or input acknowledgements."""
@@ -491,6 +571,11 @@ class Native:
                                                   'update': update, 'cursor': cursor}
         elif kind == 'config_option_update':
             self.record['native_config_update'] = {'update': update, 'cursor': cursor, 'arrival_at': time.time()}
+            if self.record.get('setup_complete'):
+                current = {item.get('id'): item.get('currentValue') for item in update.get('configOptions', [])}
+                if current.get('model') != self.record['model'] or current.get('thought_level') != self.record['effort']:
+                    self.record['choices'].update(verified=False,
+                        reason='native config update no longer matches the requested launch choices')
         elif kind in ('tool_call', 'tool_call_update'):
             call_id = update.get('toolCallId')
             if not isinstance(call_id, str):
@@ -565,6 +650,8 @@ class Native:
                 return previous
             if self.record.get('owner') != 'owned':
                 raise RuntimeError('native ownership is uncertain; no input was sent')
+            if self.record.get('durability') != 'verified':
+                raise RuntimeError('native logging durability is unknown; no durable input can be admitted')
             if self.record.get('pending_inputs'):
                 raise RuntimeError('another exact input is unresolved; inspect its receipt')
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
@@ -597,6 +684,7 @@ class Native:
         self.store.agy_put('receipt', self.sid, receipt, mid)
         self.record.update(own_turn='running', active_response=receipt['rpc_id'], final_response=None,
                            fully_idle=None, wake_pending=None, tasks={'coverage': 'unknown', 'items': []})
+        self.record['prompt_hook_baseline'] = dict(self.record['hook_coverage']['counts'])
         self.save()
         try:
             result = await self.rpc('session/prompt', {
@@ -611,6 +699,20 @@ class Native:
             if self.last_hook_reference:
                 source = self.transcript.observe(self.last_hook_reference)
                 self.delivery.reconcile(self.transcript.rows(), source)
+            # The ACP response is an independent observation. If a hook never
+            # ran, do not require that failed hook to report its own absence.
+            self.runtime.missing_hooks(self, self.event('prompt response boundary', {'message_uuid': mid}))
+            baseline = self.record.get('prompt_hook_baseline') or {}
+            counts = self.record['hook_coverage']['counts']
+            missing = [event for event in ('PreInvocation', 'PostInvocation', 'Stop')
+                       if counts.get(event, 0) <= baseline.get(event, 0)]
+            if not counts.get('SessionStart'):
+                missing.append('SessionStart')
+            if missing:
+                self.record['hook_coverage'].update(state='incomplete', missing=missing)
+                if 'Stop' in missing:
+                    self.record.update(own_turn='unknown',
+                        protocol_unknown_reason='native prompt response has no current Stop hook witness')
             self.reconcile_receipts()
         except asyncio.CancelledError:
             raise
@@ -683,6 +785,11 @@ class Runtime:
         if record is None:
             return None
         session = self.sessions.get(sid)
+        if session and session.last_hook_reference:
+            continuity = session.transcript.observe(session.last_hook_reference)
+            session.delivery.reconcile(session.transcript.rows(), continuity)
+            session.reconcile_receipts()
+            record = session.record
         delivery = session.delivery if session else Delivery(self.store, record)
         answer = copy.deepcopy(record)
         answer.pop('system_prompt', None)
@@ -825,6 +932,8 @@ class Runtime:
                     call = payload.get('toolCall') or {}
                     if workflowy_call(call):
                         response = session.delivery.retain(payload, cursor)
+                    else:
+                        session.observe_other_boundary(payload, cursor)
                     session.invocations.observe({'tool_use_id': call.get('id'),
                         'content': payload.get('result'), 'is_error': original_error(payload)['state'] == 'error'})
                     prior = self.store.agy_get('call', sid, call.get('id')) or {}
@@ -841,7 +950,12 @@ class Runtime:
                     if payload.get('fullyIdle') is True:
                         session.record.update(tasks={'coverage': 'complete', 'items': []}, wake_pending=False)
                     else:
-                        session.record.update(wake_pending=True if payload.get('fullyIdle') is False else None)
+                        session.record.update(wake_pending=None)
+                    if session.record.get('protocol_unknown_reason') == (
+                            'native prompt response has no current Stop hook witness'):
+                        session.record.pop('protocol_unknown_reason')
+                        session.record['hook_coverage'].pop('missing', None)
+                        session.record['hook_coverage']['state'] = 'observed'
                     if payload.get('terminationReason') == 'ERROR' or payload.get('error'):
                         session.record['terminal_error'] = payload.get('error') or payload.get('terminationReason')
                     self.missing_hooks(session, cursor)
@@ -934,6 +1048,10 @@ class Runtime:
                 if record is None or type(generation) is not int or generation != record['generation']:
                     raise ValueError('Antigravity context names no current generation')
             session = self.sessions.get(record['host_uuid'])
+            if session and session.last_hook_reference:
+                continuity = session.transcript.observe(session.last_hook_reference)
+                session.delivery.reconcile(session.transcript.rows(), continuity)
+                session.reconcile_receipts()
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':

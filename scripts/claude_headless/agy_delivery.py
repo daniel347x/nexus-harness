@@ -161,6 +161,15 @@ class Delivery:
         rid = 'result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key)))
         prior = self.store.agy_get('result', self.sid, rid)
         if prior is not None:
+            identity = {'tool_name': call.get('name'), 'tool_args': call.get('args'),
+                        'original_error': original_error(payload), 'native_step_index': payload.get('stepIdx'),
+                        'generation': self.record['generation']}
+            if any(prior.get(key) != value for key, value in identity.items()):
+                prior.update(state='unknown', residency='unknown',
+                             reason='matching source bytes arrived with a conflicting native tool boundary',
+                             conflicting_boundary=identity)
+                self.put(prior)
+                return {}
             return {'overwriteResult': prior['pointer']} if prior.get('pointer') else {}
         folder = private_dir(self.root / rid)
         artifact = folder / 'original.bin'

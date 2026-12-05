@@ -19,6 +19,7 @@ from claude_headless.host import Host
 from claude_headless.seat_prompt import SEPARATOR
 from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
+from test_agy_delivery import post, recording_pure
 
 
 PEER = r'''
@@ -69,15 +70,23 @@ for line in sys.stdin:
         if text != "lost reply":
             row("USER_INPUT", "SYSTEM_SDK" if text == "SDK only" else "USER_EXPLICIT",
                 "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>")
-        hook("SessionStart")
-        hook("PreInvocation", initialNumSteps=step, invocationNum=0)
+        if text != "no hooks":
+            hook("SessionStart")
+            hook("PreInvocation", initialNumSteps=step, invocationNum=0)
         row("PLANNER_RESPONSE", "MODEL", "fixture answer", model="gemini-4-neon-xhigh",
             input_tokens=100, cache_read_tokens=20, output_tokens=7,
             created_at="2026-12-05T06:00:00Z")
-        hook("PostInvocation", initialNumSteps=step - 1, invocationNum=0)
+        if text != "no hooks":
+            hook("PostInvocation", initialNumSteps=step - 1, invocationNum=0)
+        else:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": native, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "missing hook call",
+                "name": "mcp_workflowy_node", "args": {"verb": "read", "params": {}},
+                "status": "completed", "rawOutput": "native preview without a hook"}}})
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": native, "update": {"sessionUpdate": "usage_update", "used": 127, "size": 1048576}}})
-        hook("Stop", executionNum=0, fullyIdle=text != "background", terminationReason="NO_TOOL_CALL", error="")
+        if text != "no hooks":
+            hook("Stop", executionNum=0, fullyIdle=text != "background", terminationReason="NO_TOOL_CALL", error="")
         if text == "lost reply":
             continue
         answer = {"stopReason": "end_turn"}
@@ -353,6 +362,128 @@ def test_no_extra_operating_policy(tmp_path):
         finally:
             await rig.finish()
     asyncio.run(scenario())
+
+
+def test_absent_hooks_are_visible_without_a_hook_reporting_its_failure(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            mid = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=session.record['execution_id'],
+                                  generation=1, message_uuid=mid, original='no hooks', submitted='no hooks')
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('responded'))
+            state = rig.host.antigravity.state(session.record['execution_id'])
+            assert state['phase'] == 'attention'
+            assert state['hook_coverage']['state'] == 'incomplete'
+            assert 'Stop' in state['hook_coverage']['missing']
+            assert state['delivery']['required_incomplete']
+            assert state['delivery']['results'][0]['state'] == 'incomplete'
+            assert state['context']['occupancy'] is None
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_callback_response_ownership_and_emission_are_not_acceptance(tmp_path, recording_pure):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            bound = {'execution_id': session.record['execution_id'], 'generation': 1, 'binding': session.binding}
+            payload = post(tmp_path, session.record)
+            prefix = [{'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                       'content': 'fixture input'}, model_row(1)]
+            source_at(tmp_path, session.record, prefix)
+            first = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                          raw=json.dumps(payload), instance_id='post callback')
+            assert 'retained, not yet delivered' in json.loads(first['response_text'])['overwriteResult']
+            with Path(payload['transcriptPath']).open('ab') as file:
+                file.write((json.dumps({'step_index': 2, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+                                        'content': 'fixture native pointer'}) + '\n').encode())
+            pre = {key: value for key, value in payload.items() if key not in ('toolCall', 'result', 'error', 'stepIdx')}
+            pre.update(hookEventName='PreInvocation', initialNumSteps=3, invocationNum=1)
+            raw = json.dumps(pre)
+            planned = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                            raw=raw, instance_id='first response owner')
+            assert json.loads(planned['response_text'])['injectSteps']
+            again = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                          raw=raw, instance_id='first response owner')
+            assert again == planned
+            duplicate = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                              raw=raw, instance_id='another callback process')
+            assert duplicate['duplicate_response_owner'] and duplicate['response_text'] == '{}'
+            assert len(rig.host.store.agy_records('batch', session.sid)) == 1
+            emitted = await rig.client.acall('antigravity', operation='_hook_emitted', **bound,
+                callback_id=planned['callback_id'], instance_id='first response owner',
+                response_sha256=hashlib.sha256(planned['response_text'].encode()).hexdigest())
+            assert emitted == {'emitted': True, 'native_acceptance': False}
+            assert session.delivery.results()[0]['state'] == 'emitted'
+            assert not session.delivery.results()[0].get('delivered_at_invocation')
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_one_workflowy_injector_preserves_eager_and_lazy_lexical_arguments(tmp_path):
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            session.capability = {'protocol': 1, 'instance_id': 'fixture daemon'}
+            bound = {'execution_id': session.record['execution_id'], 'generation': 1, 'binding': session.binding}
+            native = session.record['native_session_id']
+            input_raw = '{"verb":"read","params":{"wide":123456789012345678901234567890,"fraction":2.30e-9}}'
+            for index, lazy in enumerate((False, True)):
+                arguments = ('{"ServerName":"workflowy","ToolName":"node","Arguments":' + input_raw + '}') if lazy else input_raw
+                raw = ('{"hookEventName":"PreToolUse","conversationId":' + json.dumps(native) +
+                       ',"toolCall":{"id":"call' + str(index) + '","name":' +
+                       json.dumps('call_mcp_tool' if lazy else 'mcp_workflowy_node') +
+                       ',"args":' + arguments + '},"stepIdx":2}')
+                response = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                                  raw=raw, instance_id='lexical callback ' + str(index))
+                text = response['response_text']
+                assert '"wide":123456789012345678901234567890' in text and '"fraction":2.30e-9' in text
+                parsed = json.loads(text)
+                params = parsed['overwrite']['Arguments']['params'] if lazy else parsed['overwrite']['params']
+                assert params['_nexus']['protocol'] == 1 and params['_nexus']['intent'] == 'invoke'
+                same = await rig.client.acall('antigravity', operation='_hook', **bound,
+                                             raw=raw, instance_id='lexical callback ' + str(index))
+                assert same == response
+            rows = rig.host.store.agy_records('call', session.sid)
+            assert len({row['invocation']['invocation_id'] for row in rows}) == 2
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_path):
+    import oc_agy_worker_smoke
+    from types import SimpleNamespace
+    execution = 'agy-' + str(uuid.uuid4())
+    evidence = tmp_path / 'evidence'
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps({'operation': 'fixture-smoke', 'program': '[ap:PROG]', 'socket': '[ap:SOCKET]',
+        'scratch_root': str(tmp_path), 'evidence_root': str(evidence), 'file': str(tmp_path / 'task.txt'),
+        'fixture_parent': '[ap:FIXTURE]', 'large_source': '[ap:LARGE]'}))
+    commands = []
+
+    def invoke(argv, **kwargs):
+        commands.append(argv)
+        return SimpleNamespace(returncode=2 if 'wait' in argv else 0,
+                               stdout=(execution + '\n').encode(), stderr=b'')
+
+    assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2
+    assert oc_agy_worker_smoke.run(manifest, invoke=invoke) == 2
+    assert [command[3] for command in commands].count('quick') == 1
+    assert all(command[:3] == ['bash', str(oc_agy_worker_smoke.SCRIPTS / 'oc.sh'), 'seat'] for command in commands)
+    assert [command[3] for command in commands] == ['quick', 'info', 'socket', 'wait', 'info', 'socket', 'wait']
+    state = json.loads((evidence / 'fixture-smoke-driver.json').read_text())
+    assert state['execution_id'] == execution and state['last_wait_exit'] == 2
+    assert all(Path(command['stdout']).is_file() for command in state['commands'])
 
 
 def health_operations(host):

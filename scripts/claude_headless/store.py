@@ -164,7 +164,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; raw fsync precedes each read batch and its committed caches. Session inventories omit undecodable rows without changing their bytes while exact lookup still raises; independent alarms and observations retain exact obligations.,
+#   comment=Private append-only bytes and exact Send receipts on one database and commit funnel; Antigravity records and native events use dedicated tables outside Claude Catalog, account and row walks. Raw fsync precedes projection. Claude inventories retain their undecodable-row isolation and exact lookups, with independent alarms and observations unchanged.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
