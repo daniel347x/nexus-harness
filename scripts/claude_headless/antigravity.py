@@ -146,8 +146,14 @@ def host_id(value):
     return sid
 
 
+# @beacon[
+#   id=opc@agy_phase,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Keep real native or delivery failures terminal while active work with a pending observation frontier remains observable; only positive settled work and complete delivery can be done.,
+# ]
 def phase(record, delivery):
-    """The sole native lifecycle oracle; P2 adds socket Result qualification, not another oracle."""
+    """One native oracle: pending observation is not failure or proof of settlement."""
     if record.get('owner') not in ('owned', 'gone') or record.get('durability') != 'verified':
         return 'unknown'
     if record.get('terminal_error'):
@@ -172,6 +178,8 @@ def phase(record, delivery):
     pending = record.get('pending_inputs') or []
     if pending:
         return 'running' if record.get('active_response') else 'unknown'
+    if delivery.get('observation_pending'):
+        return 'unknown'  # No active work or complete evidence proves an outcome yet.
     if delivery['required_incomplete']:
         return 'attention' if record.get('final_response') else 'unknown'
     if not delivery['complete']:
