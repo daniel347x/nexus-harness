@@ -6,7 +6,8 @@ these owners; neither implements a second parser, group rule or pin store.
 
 ## Card and ownership
 
-One **plain node**, no AP-ID, is the program root's first child. Its title is
+One **plain node** is the program root's first child. New cards pass
+`ap_id: 'auto'` and `record_kind: 'card'` at creation; existing AP-less cards remain usable. The ordinary title is
 `📇 Card · ‹root title without ⚡ QUICK PROGRAM · or PROGRAM ·›`, with `prog-card`
 passed through the **tags parameter**. Discovery checks exact trailing tags on
 all direct children, including completed/suppressed children. With duplicates,
