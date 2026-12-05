@@ -1296,13 +1296,19 @@ renderer/parser and exact raw hash witnesses still read every body; nothing is c
 Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
 the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
 path, so the pane works before the host's next guarded restart too.
-A transport read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
+A transport read deadline returns 502 `read-failure` (*the App did not answer in 12 s*,
+with the host's answer time when already observed):
 it publishes nothing, discards no stored row set and never starts replay from event zero. Last-good
 history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
 Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
 observer budget. A completed answer is returned even if the App finished it after that budget;
 there is no after-the-fact deadline discard, including after the replay retry.
 Neither path changes native execution or Refine's frozen-prose checks.
+The browser's own abort names the App too, never a host outage. An explicit host gap keeps the last
+list with *Claude host not answering since HH:MM:SS (a restart takes about 10 s)* and its list-as-of
+time; a network or App error alone does not claim the host is down. A departed card reader is not a
+broken card store. New Manager shows *Loading OpenCode models…* while the catalog is pending and
+the actual request error on failure, with no added timeout.
 History has its own lane, separate from Manager Send, state, selection and controls. Each operation
 owns its observer deadline and row/frame staging; the host transport receives a per-call budget,
 never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.

@@ -128,6 +128,22 @@ test('failed inventory polls wait ten seconds, and the existing clock skips a pe
     assert.equal(f.api.state.inventoryBusy,false);
   }
 });
+test('a host gap keeps the last list with true times, while an App failure never calls the host down',async()=>{
+  let error=null;
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions') && error)
+      return new Response(JSON.stringify(env({status:'read-failure',error})),{status:502});
+  },{sidebarOnly:true});
+  f.setNow(100000);await f.api.list();const rows=f.api.state.inventory;
+  error='Claude host not answering; retained history is independent';
+  f.setNow(110000);await f.api.list();
+  assert.equal(f.api.state.inventory,rows);
+  assert.match(f.el('sessions-status').textContent,/Claude host not answering since \d\d:\d\d:\d\d \(a restart takes about 10 s\) · showing the list as of \d\d:\d\d:\d\d/);
+  error='the App did not answer in 12 s; the host answered in 5 ms';
+  f.setNow(120000);await f.api.list();
+  assert.match(f.el('sessions-status').textContent,/the App did not answer in 12 s; the host answered in 5 ms/);
+  assert.doesNotMatch(f.el('sessions-status').textContent,/host (?:down|unavailable|not answering)/);
+});
 test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
   const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
   const f=fixture(url=>url.startsWith('/api/claude/events')?page(rows):undefined,{limits:{}});

@@ -299,7 +299,7 @@ class RowsPaneTests(unittest.TestCase):
                         with self.assertRaises(ReaderError) as error:
                             reader.events(**args)
                         self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
-                        self.assertEqual(str(error.exception), 'pane host read deadline; native execution untouched')
+                        self.assertRegex(str(error.exception), r'^the App did not answer in 12 s(?:; the host answered in \d+ ms)?$')
                     self.assertEqual([c.args[0] for c in discard.call_args_list],
                                      [EX] if fault == 'replay-failure' else [])
                     self.assertEqual(publish.call_count, int(fault == 'final-deadline'))

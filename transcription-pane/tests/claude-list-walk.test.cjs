@@ -195,7 +195,7 @@ test('a Programs walk accepts pages of more than 100 rows, still accepts 100-row
   }
   const bad=fixture(async(url,q)=>q.get('live')==='1'?noLive():env({sessions:{},status:'complete',hasMore:false}));
   await bad.api.list();
-  assert.match(bad.el('sessions-status').textContent,/List unavailable: invalid inventory page/,'the page shape is checked as before');
+  assert.match(bad.el('sessions-status').textContent,/List read: invalid inventory page/,'the page shape is checked as before');
 });
 
 test('the live lane (pollHostActivity) accepts pages of more than 100 rows, as the Programs walk does',async()=>{

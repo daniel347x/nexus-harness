@@ -161,7 +161,7 @@ class PhoneInventoryTests(unittest.TestCase):
                 code, result = self.request(role='Manager')
                 self.assertEqual(code, 502, result)
                 self.assertEqual(result['status'], 'read-failure')
-                self.assertIn('host unavailable', result['error'])
+                self.assertIn('the App could not read the Claude host response', result['error'])
                 history_scan.assert_not_called()
 
     def test_more_than_64_managers_continuations_bound_to_role_and_independent_scans(self):

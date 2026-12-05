@@ -348,6 +348,7 @@ class PaneHostClient:
         connection.close()
 
     def call(self, method, *, reader_deadline=None, **params):
+        started = time.monotonic()
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
         data = json.dumps({'method': method, 'params': params}).encode()
@@ -379,7 +380,8 @@ class PaneHostClient:
                     # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
                     # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
                     # _through_gap and run again receipt first; observers report it unavailable.
-                    raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent'
+                    raise HostGap(502, 'read-failure',
+                                  f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms'
                                   ) from RuntimeError('ReaderUnavailable: ' + message)
                 if reply.get('error') in ('ValueError', 'RuntimeError'):
                     raise ReaderError(409, 'refused', message)
@@ -523,6 +525,7 @@ class _OperationState(threading.local):
         self.rows_unreadable = set()
         self.frames, self.host_methods = {}, None
         self.start_check = None
+        self.last_host_ms = None
 
 
 def _operation_field(name):
@@ -535,7 +538,7 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Nested reads share their thread-local transport budget and staging; queued observation checks its viewer before starting, only real rows failures retry, and completed answers are returned even when late. Unfinished reads never publish or discard retained indexes.,
+#   comment=Nested reads share their thread-local transport budget and staging; completed answers return even when late, and a deadline names the App with an already observed host answer time. Only real rows failures retry; unfinished reads never publish or discard retained indexes.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
     """Own one transport budget on the chosen lane; never discard a completed answer for lateness."""
@@ -553,6 +556,7 @@ def reader_operation(fn=None, *, lane='history'):
                     raise HistoryRequestGone()
             self._read_depth = depth + 1
             if depth == 0:
+                self._operation.last_host_ms = None
                 self._row_reads, self._rows_failed = {}, set()
                 self._row_origins = {}
                 self._rows_unreadable = set()
@@ -575,7 +579,9 @@ def reader_operation(fn=None, *, lane='history'):
                             # RowsUnavailable. Time says nothing about projection integrity:
                             # publish nothing, keep every retained index and try rows next poll.
                             raise ReaderError(502, 'read-failure',
-                                'pane host read deadline; native execution untouched') from error
+                                 'the App did not answer in 12 s' +
+                                 (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
+                                  if self._operation.last_host_ms is not None else '')) from error
                         cause = cause.__cause__
                     if not isinstance(error, RowsUnavailable):
                         raise
@@ -774,7 +780,9 @@ class ClaudeFacade:
             deadline = getattr(self, '_deadline', None)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
+            started = time.monotonic()
             value = self._client_call(self.client, method, deadline=deadline, **params)
+            self._operation.last_host_ms = (time.monotonic() - started) * 1000
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
             if method in ('state', 'list') and self.names is not None:
@@ -783,9 +791,13 @@ class ClaudeFacade:
         except ReaderError:
             raise
         except (HostNotSent, ConnectionError) as error:
-            raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
+        except TimeoutError as error:
+            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s' +
+                (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
+                 if self._operation.last_host_ms is not None else '')) from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._through_gap,
@@ -1258,7 +1270,10 @@ class ClaudeFacade:
         held mirror keeps, which get them per answer), failures as ReaderError."""
         try:
             def call(method, **request):
-                return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
+                started = time.monotonic()
+                value = self._client_call(client, method, deadline=started + 12, **request)
+                self._operation.last_host_ms = (time.monotonic() - started) * 1000
+                return value
             value = list_all(call, **params) if method == 'list' else call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
@@ -1268,8 +1283,12 @@ class ClaudeFacade:
             return value
         except ReaderError:
             raise
+        except (HostNotSent, ConnectionError) as error:
+            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
+        except TimeoutError as error:
+            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s') from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     def _held_read(self, health):
         """This Programs request's held rows (HeldRows.begin: the live set, then changes to its end), or None for

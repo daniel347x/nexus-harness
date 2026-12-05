@@ -2612,7 +2612,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claude accounts, controls and viewer reads share their origin funnel. Departed viewers skip queued history without cancelling native work. Manager list labels use independent display-head caches and no transcript turn ledger, never the conversation lock. Inventory adds launchRow and lean events feed the rounds map.,
+    #   comment=Claude accounts, controls and viewer reads share their origin funnel; App read errors never declare the host down and departed readers are not store failures. Manager labels use independent head caches without a turn ledger or conversation lock. Inventory adds launchRow and lean events feed the rounds map.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -2716,10 +2716,10 @@ class Handler(BaseHTTPRequestHandler):
                 args.pop("view")
             if not isinstance(reader, ClaudeFacade) and "live" in args:
                 if args.pop("live"):
-                    raise ReaderError(502, "read-failure", "Claude host inventory unavailable")
+                    raise ReaderError(502, "read-failure", "the App has no Claude host inventory reader")
             if path == "/api/claude/sessions" and native_history == "0":
                 if not isinstance(reader, ClaudeFacade):
-                    raise ReaderError(502, "read-failure", "Claude host inventory unavailable")
+                    raise ReaderError(502, "read-failure", "the App has no Claude host inventory reader")
                 if "storeRef" in args and args["storeRef"] != reader.store_ref:
                     raise ReaderError(400, "schema", "native=0 requires the host store")
                 args["storeRef"] = reader.store_ref
@@ -2809,8 +2809,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return  # The reader left; neither the host nor an App store failed.
         except (OSError, UnicodeError, ValueError) as e:
-            return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
+            return self._json(502, envelope(status="read-failure", error="the App could not finish the Claude read"))
 
     def _claude_manager_route(self, path, query):
         action = path.rsplit('/', 1)[1]
@@ -3929,7 +3932,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The /m-guarded card API joins ACTIVE stars and local cards with existing universe/seal evidence and Program Core's pauses (U03: _pauses, program_cards.pauses over every program the answer and rows can show; the answer's pauses block, and Clear all forgettable never clears a paused program) through the shared group rule; only a single deliberate fresh read heals with a two-second fail-soft deadline. SessionPins owns lossless Clear/restar and full-entry Undo without clobbering an active star; neither seals. Clear and restore take an optional operationId (echoed, else server-named): a lost reply is reconciled by repeating it, with reconciled carrying the whole retained entries of requested cores an earlier clear or unstar had already made inactive, so Undo stays exact. GET /api/program-cards/progress?cores=… answers the listed programs' progress lines from local cards for the Running strip, never Workflowy.,
+    #   comment=The guarded local card API joins active stars with universe/seal evidence and Program Core pauses; Clear all never clears a paused program. Deliberate fresh alone heals through Workflowy within two seconds; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a card or pin store failure.,
     # ]
     def _program_cards_route(self, path, query):
         """Active favorite cards, local progress, one bounded fresh read, and lossless program Clear/Undo."""
@@ -4026,6 +4029,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'request', 'error': str(error)})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return  # The answer's client left; do not relabel it as a store failure.
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'card or pin store unavailable'})
 

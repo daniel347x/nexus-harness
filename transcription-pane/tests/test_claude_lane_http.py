@@ -636,7 +636,7 @@ class LaneDeadlineIsolationTests(unittest.TestCase):
         if history_error is not None:
             lane_check((history_error[0], history_error[1]) == (502, 'read-failure'),
                        f'the history deadline surfaced as {history_error!r}')
-            lane_check(history_error[2] == 'pane host read deadline; native execution untouched',
+            lane_check(history_error[2].startswith('the App did not answer in 12 s'),
                        f'the history deadline message changed: {history_error[2]!r}')
 
     def test_concurrent_send_and_history_see_distinct_operation_deadlines(self):

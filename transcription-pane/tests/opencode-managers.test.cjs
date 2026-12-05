@@ -54,6 +54,16 @@ test('desktop OpenCode Manager Send works without watcher while busy, with full 
   const r=server.records.get(posts[0].body.operationId);assert.equal(r.intent.original,original);assert.equal(r.intent.submitted,original.trim());assert.equal(r.intent.delivery,'steer');
   assert.equal(f.box.value,'');assert.ok(!server.calls.some(c=>c.path.startsWith('/oc')||c.path==='/api/send'));
 });
+test('New Manager shows the pending OpenCode catalog and its actual error without a new timeout',async()=>{
+  const {f}=setup();let fail;
+  f.el('manager-new-runtime').value='opencode';
+  f.ctx.fetch=async()=>new Promise((resolve,reject)=>{fail=reject;});
+  const pending=f.api.newManagerRuntime();
+  assert.match(f.el('claude-new-status').textContent,/Loading OpenCode models/);
+  fail(new Error('inert catalog request failed'));
+  assert.equal(await pending,false);
+  assert.match(f.el('claude-new-status').textContent,/OpenCode catalog: inert catalog request failed/);
+});
 test('delayed A receipt neither clears nor holds B; away/back target revisions retain identical draft',async()=>{
   const {f,server,draft,select}=setup({defer:true});await select();draft('keep same text');const sending=f.api.send();await tick();
   assert.equal(typeof server.release,'function');await select(B);draft('B draft');server.release();await sending;assert.equal(f.box.value,'B draft');
