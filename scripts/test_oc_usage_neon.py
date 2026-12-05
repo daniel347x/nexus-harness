@@ -214,3 +214,7 @@ def test_zero_cost_calls_do_not_open_an_allowance_window():
 def test_neon_entry_point_never_uses_an_api_key_or_a_network_reader(source, monkeypatch):
     monkeypatch.setattr(neon.api, "active_api_key", lambda *a, **kw: pytest.fail("No credential read"))
     assert read(source, fetch=lambda *a, **kw: pytest.fail("No network read"))["ok"]
+
+
+def test_the_posture_reader_does_not_enrol_itself_in_ordinary_usage():
+    assert "neon" not in neon.api.active_providers()

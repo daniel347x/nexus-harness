@@ -265,7 +265,8 @@ def neon_usage(**kwargs):
 
 
 api.register_provider({
-    "id": "neon", "read": _read_neon, "render": render_neon, "source": SOURCE,
+    "id": "neon", "registry_only": True,  # Explicit posture reader; ordinary usage enrolment is not part of this job.
+    "read": _read_neon, "render": render_neon, "source": SOURCE,
     "capabilities": {
         "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
