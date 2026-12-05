@@ -28,7 +28,7 @@ start_server() {
   # Keep $! as the server PID: the EOF-owned pipe reader only bounds its diagnostics.
   local host_launch="$HERE/../scripts/memory_cap_host.py"
   setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" python3 "$HERE/server.py" \
-    > >(setsid nohup awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' | setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
+    > >(exec >/dev/null 2>&1; setsid nohup awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' | setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
     2>&1 < /dev/null &
   echo $! > "$PID"
   sleep 1
