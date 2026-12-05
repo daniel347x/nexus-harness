@@ -1707,7 +1707,19 @@ The native composer is `claude_headless.antigravity.compose_quick_worker_prompt`
 and source/hash manifests. Scalar JSON labels `prompt_manifest` and `native_context_reference` retain that
 provenance and the alias's 498,303-token planning reference (separate from the reported native window).
 The CLI records its first message and UUID before launch, reconciles that exact receipt after a lost reply and
-never repeats a possible Send. `ready` means setup and applied choices verified, not work done. The host's `phase`
+never repeats a possible Send. Before first input, the host checks the fresh native owner's private
+`--log-file` and its `.PID` worker log, bound by the front PID and native session id. A native
+`Failed to preload the session's MCP servers: context deadline exceeded` warning is written before
+`session/new` replies. That exact failure closes through `Native.close` and reports
+`start_failure.code: mcp_preload_failed` with a never-written first input. The quick starter retains
+that failed input record and retries once with a fresh execution and message UUID; a second failure
+surfaces the same typed reason. A lost reply, possible input write or unverified close never takes
+this retry. There is no added sleep or turn deadline.
+
+This is a negative failure check, **not positive tool-catalog certification**: the native build
+exposes no catalog receipt over ACP. Missing or changed diagnostic formats remain visibly
+unavailable in `mcp_preload`, and normal successful setup retains that qualification.
+`ready` means setup and applied choices verified, not work done. The host's `phase`
 owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
 delivery. Ordinary wait emits one bounded final summary, not per-lap delivery inventories: host/native identities,
 generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
@@ -1784,6 +1796,14 @@ projected state commit with `acp_offsets`; a partial UTF-8/frame suffix remains 
 The successor restores hook transcript references, Workflowy invocation associations and the existing
 per-call delivery records. Accepted ranges and historical consuming invocations remain evidence, not
 new input or permission to inject again. A late response reconciles its original input receipt.
+
+The `session/new` response binds native conversation identity in frame order, before the RPC waiter
+resumes, so a same-chunk update cannot be mistaken for a foreign conversation. An update alone does
+not establish identity; once known, a different conversation still latches unknown. At reconstruction,
+only the exact old mismatch reason can be retracted: the complete retained stdout snapshot must name
+no foreign conversation, with no missing committed prefix or known retention loss. Missing, partial or
+unreadable evidence leaves the reason unchanged. Retraction journals the snapshot hash and frame counts;
+it replays no frame or input and changes no ownership, delivery or completion fact.
 
 Hooks and bound context calls wait before connecting across the host gap; a possibly written request
 is never retried. Missing replies, unwritten input and partial or uncertain insertion retain their actual

@@ -297,28 +297,6 @@ def test_wait_attention_names_the_escalation_and_resolve_command(tmp_path):
     assert f"resolve {eid} --incident {iid[:12]}" in text and "ended on an error" in text
 
 
-@pytest.mark.parametrize("result,reason", [
-    ({"terminal_error": True, "category": "context", "subtype": "error_during_execution"}, "context window exceeded"),
-    ({"terminal_reason": "interrupted"}, "the answering turn was interrupted"),
-    ({"permission_denials": [{"tool": "Bash"}]}, None),
-])
-def test_wait_carries_only_the_requested_sockets_native_terminal_reason(tmp_path, result, reason):
-    host = FakeHost(tmp_path, live())
-    eid = eid_of()
-    mid = done_receipt(host, eid, **result)
-    host.receipts[mid]["submitted"] = "Your socket is [ap:CURRENT]: its note is your prompt."
-    previous = {"socket": "[ap:PREVIOUS]"}
-    terminal = {"socket": "[ap:CURRENT]"}
-
-    def wait(**kwargs):
-        lines = []
-        code = oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock(), **kwargs)
-        return code, lines
-    assert wait() == wait(terminal=terminal) == wait(terminal=previous)
-    assert "reason" not in previous
-    assert terminal.get("reason") == reason
-
-
 def test_wait_blocked_recovery_and_scheduled_quota_recovery(tmp_path):
     host = FakeHost(tmp_path, live(last_input_uuid="m", pending_recovery="r1"))
     eid = eid_of()

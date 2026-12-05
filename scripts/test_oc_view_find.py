@@ -872,3 +872,14 @@ def test_sweep_removes_week_old_receipts_and_their_run_folders(tmp_path):
     assert find.sweep(force=True) == 1
     assert not Path(old["scratch"]).exists()
     assert find.load_run(keep["runId"]) and not find.load_run(old["runId"])
+
+
+def test_an_unknown_claim_remains_joinable_and_is_not_swept_by_age(tmp_path):
+    run = find.save_run({"runId": "find-000000000003", "key": "pending", "state": "searching",
+                         "startedAt": NOW - 30 * 86400, "sessionId": None,
+                         "seats": {"finder": [{"session": None, "socket": "[ap:CLAIM]", "end": None}]},
+                         "scratch": str(find.SCRATCH / "find-000000000003")})
+    Path(run["scratch"]).mkdir(parents=True)
+    assert find.reusable("pending", now=NOW)["runId"] == run["runId"]
+    assert find.sweep(force=True, now=NOW) == 0
+    assert find.load_run(run["runId"]) and Path(run["scratch"]).exists()

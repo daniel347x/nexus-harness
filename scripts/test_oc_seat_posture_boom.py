@@ -66,3 +66,10 @@ def test_no_open_answerer_does_not_spend_a_gatherer(reading, monkeypatch):
     with pytest.raises(research.ResearchError, match="No open rung"):
         import asyncio
         asyncio.run(research.prepare_seats({}, ["answerer", "gatherer"]))
+
+
+def test_a_legacy_claim_stays_rung_zero_even_if_the_family_is_now_at_a_wall(reading):
+    import asyncio
+    run = {"seats": {"gatherer": [{"agent": "quick-grok47sub-xhigh", "session": "ses_existing"}]}}
+    asyncio.run(research.prepare_seats(run, ["gatherer"]))
+    assert run["seatChoices"]["gatherer"] == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]

@@ -1422,17 +1422,16 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Native wait retains running attention UNKNOWN and handover codes with bounded fast observations and generation evidence; each lap is the Claude adapter's turn end (_read_turn), so a turn the host recorded as ended on an error is attention naming the error, and an archived session is gone (an error exit, as OpenCode's deleted one). Fork doorbells can collect the final text; the boom can collect a matched socket's terminal reason. A Manager's or a Conductor's fork with no final Result needs attention, as does a pending input no process will answer (item 108). Manager CLI notification exits are normalized outside this wait.,
+#   comment=Wait through the Claude typed turn end with running attention UNKNOWN and handover codes, bounded observations and generation evidence. Preserve final text for fork doorbells and attention for a missing fork Result or unanswerable pending input. Typed facts use seat_turn directly; no socket prompt-wording binding remains. Manager notification exits normalize outside this wait.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-          superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None,
-          terminal: dict | None = None) -> int:
+          superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None) -> int:
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
     doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
     Quota lines describe this generation's account, including after a default-only switch.
-    Opt-in `terminal` names a socket; use its current receipt, not older results or tool errors."""
+    Typed end facts are available through seat_turn.turn_end, not a prompt-bound side channel."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
@@ -1463,20 +1462,6 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         if notice and notice != channel_notice:
             out("   " + notice)
             channel_notice = notice
-        if terminal is not None and phase in ("done", "attention") and receipt:
-            socket = terminal["socket"]
-            head = str(receipt.get("submitted") or "").partition("\n\n")[0]
-            if f"Your socket is {socket}:" in head or f"current socket {socket} and follow it" in head:
-                result = _last_result(receipt)
-                # A wake result can only follow this prompt once its primary result is recorded.
-                native = ((_wake_result(record) or result) if result else {})
-                category = native.get("category")
-                reason = str(native.get("terminal_reason") or "")
-                if category == "interrupted" or reason in ("interrupted", "aborted") or reason.startswith("aborted_"):
-                    terminal["reason"] = "the answering turn was interrupted"
-                elif native.get("terminal_error") or native.get("is_error"):
-                    terminal["reason"] = ("context window exceeded" if category == "context" else
-                                          reason or str(category or native.get("subtype") or "native error").replace("_", " "))
         if phase == "done":
             result = _last_result(receipt)
             final = str((turn.evidence.get("result") or {}).get("result") or "").strip()

@@ -297,7 +297,8 @@ def test_the_same_words_under_another_thread_s_key_are_the_stored_answer_only_wh
                                       combiner=lambda *a, **k: picks(later))["update"]
 
 
-def test_an_owner_restarted_mid_answer_collects_the_same_delta_seat_without_a_second_scry(tools_env):
+@pytest.mark.parametrize("claimed", [False, True])
+def test_an_owner_restarted_mid_answer_collects_the_same_delta_seat_without_a_second_scry(tools_env, claimed):
     cache = tools_env.cache
     key, _ = stored(cache, at=1000)
     run = tool_observe(cache, now=1000 + HOUR)["update"]
@@ -305,16 +306,22 @@ def test_an_owner_restarted_mid_answer_collects_the_same_delta_seat_without_a_se
 
     async def dies(run, prompt, *, wf=None, progress=None):
         first.prompts.append(prompt)
-        await progress(answerSocket="[ap:ANSWR1]", answerSessionId="cc-answer")
+        if claimed:
+            await progress(seats={"answerer": [{"socket": "[ap:ANSWR1]", "session": None, "startedAt": 10}]})
+        else:
+            await progress(answerSocket="[ap:ANSWR1]", answerSessionId="cc-answer")
         raise RuntimeError("Fixture: the owner stopped while the seat answered")
     first.answer = dies
     assert first.owner(cache, run)["state"] == "failed"
     R._save_run(cache, run, state="summarizing", error=None, finishedAt=None)  # the owner died, the receipt did not
     second = ToolBuild(delta_packet())
-    result = second.owner(cache, run)
+    result = second.owner(cache, run, quota=never)
     assert result["state"] == "ready" and result["resumeAnswer"] is True, result.get("error")
     assert second.gathers == [] and second.prompts == first.prompts  # the same material, the same seat collected
-    assert second.answer_runs[0]["answerSessionId"] == "cc-answer"
+    if claimed:
+        assert second.answer_runs[0]["seats"]["answerer"][0]["socket"] == "[ap:ANSWR1]"
+    else:
+        assert second.answer_runs[0]["answerSessionId"] == "cc-answer"
     assert cache.load_entry(key)["build"]["kind"] == "delta"
 
 
@@ -322,9 +329,11 @@ def test_the_boom_s_own_sockets_are_never_program_records_but_their_q_and_as_sta
     """E2's finding: a 🧰 Boom answer socket (its agent's brief) reached a delta's changes. The packet, its changes and
     the probe leave the boom's sockets out, as B1 leaves out 🧾 Answer nodes; the 💬 Q&As under one stay."""
     rows = [{"id": "root", "title": "⚡ QUICK PROGRAM · X"},
-            {"id": "s1", "parent_id": "root", "title": "🧰 Boom answer · X"},
+             {"id": "s1", "parent_id": "root", "title": "🧰 Boom answer · X"},
+             {"id": "n1", "parent_id": "s1", "title": "🧰 Boom answer · finish the deliverable"},
             {"id": "q1", "parent_id": "s1", "title": "💬 Q&A · the Conductor's answer"},
-            {"id": "s2", "parent_id": "root", "title": "🔬 Boom research · X"},
+             {"id": "s2", "parent_id": "root", "title": "🔬 Boom research · X"},
+             {"id": "n2", "parent_id": "s2", "title": "🔬 Boom research · finish the deliverable"},
             {"id": "a1", "parent_id": "root", "title": "🧾 Answer · run · words"},
             {"id": "a2", "parent_id": "a1", "title": "under a kept answer"},
             {"id": "leg", "parent_id": "root", "title": "⚖️ RESULT · Leg 1"}]

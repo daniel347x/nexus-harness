@@ -31,7 +31,7 @@ path. A restarted collector adopts the claimed seat. The finder answers from the
 file. run_find waits for it (--wait, default 540 s, a Manager's own foreground wait 30 s; past it, one
 --wait-on line and exit 0 for a proven Manager, 2 for other callers; a Manager re-arms in the background), renders each match
 from the index, and keeps the answer: the same question within the hour shows it again, --refresh searches anew.
-Receipts live in STATE, run files (the index, the answer, the finder's log) in SCRATCH; both are swept after a week.
+Receipts live in STATE and files in SCRATCH. Finished runs are swept after a week; unended claims stay joinable.
 """
 from __future__ import annotations
 
@@ -679,15 +679,15 @@ def find_key(question, *, since=None, agent=None, no_chinese=False) -> str:
 
 def reusable(key, *, now=None) -> dict | None:
     """The newest same-key run still searching, or answered within the hour (a failure is never reused). Called
-    under the key's lock, which every start holds: a run without its finder's session there is a start that died."""
+    under the key's lock. A claim is live even before its session id is known; age never proves its turn ended."""
     now = time.time() if now is None else now
     best = None
     for path in (STATE / "runs").glob("find-*.json"):
         run = _load(path)
         if not run or run.get("key") != key:
             continue
-        searching = (run.get("state") not in TERMINAL and run.get("sessionId")
-                     and now - (run.get("startedAt") or 0) < 3 * 3600)
+        searching = (run.get("state") not in TERMINAL and
+                     (run.get("sessionId") or (run.get("seats") or {}).get("finder")))
         fresh = run.get("state") == "ready" and now - (run.get("finishedAt") or 0) < REUSE_SECONDS
         if (searching or fresh) and (best is None or (run.get("startedAt") or 0) > (best.get("startedAt") or 0)):
             best = run
@@ -710,7 +710,7 @@ def sweep(*, now=None, force=False) -> int:
     for path in (STATE / "runs").glob("find-*.json"):
         run = _load(path) or {}
         clock = run.get("finishedAt") or run.get("startedAt") or path.stat().st_mtime
-        if now - clock < KEEP_SECONDS or (run.get("state") not in TERMINAL and now - clock < 2 * KEEP_SECONDS):
+        if now - clock < KEEP_SECONDS or run.get("state") not in TERMINAL:
             continue
         with contextlib.suppress(OSError):
             path.unlink()
