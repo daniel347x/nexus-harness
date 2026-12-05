@@ -4,7 +4,9 @@ on the next message that reaches it, costing no wake and no call.
 What a caller learns:
 
 - ``add(store, program, text, *, held=False)``: one line queued for the program's Conductor (``held``: a landing kept
-  while nobody was home, carried into the next Conductor's first message under ``While nobody was here:``).
+  while nobody was home, carried into the next Conductor's first message under ``While nobody was here:``; ``key``:
+  the retried step's idempotence, contract [ap:YTGG90] §5.2 — the first write wins, and a repeat with the same key
+  returns the first call's id without touching its text, ``held``, ``at`` or taken state).
 - ``attach(session, message, *, program=None, stamp=None) → (message, taken)``: the one function the three places that
   compose a message to a Conductor call (the Door's injected hook, installed by the keeper; ``oc_steer.run``'s send to
   a program; ``oc_launch``'s ignitions). When ``session`` is ``program``'s current Conductor (or the caller names the
@@ -27,6 +29,7 @@ insertion before the label grammar's tail (``oc_steer.LABEL_TAIL``), and which p
 """
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from ..store import Store
@@ -36,6 +39,8 @@ SCHEMA = (
     ("CREATE TABLE sb_digest(id INTEGER PRIMARY KEY AUTOINCREMENT, program TEXT NOT NULL, at REAL NOT NULL, "
      "text TEXT NOT NULL, held INTEGER NOT NULL DEFAULT 0, taken_key TEXT, taken_at REAL)",
      "CREATE INDEX sb_digest_open ON sb_digest(program) WHERE taken_key IS NULL"),
+    ("ALTER TABLE sb_digest ADD COLUMN source_key TEXT",
+     "CREATE UNIQUE INDEX sb_digest_source_key ON sb_digest(source_key) WHERE source_key IS NOT NULL"),
 )
 HEADER = "From the Switchboard, not Dan · since you last looked:"
 HELD = "While nobody was here:"
@@ -53,12 +58,33 @@ def _core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
-def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None) -> int:
+# @beacon[
+#   id=engine-sb@add,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Queues one line for a program's Conductor: no key, today's plain insert; with key, the first write wins — a keyed repeat (also when a concurrent insert wins the unique non-null index on sb_digest.source_key) returns the existing row's id and never overwrites its text, held, at or taken state (contract YTGG90 §5.2: every U2 line still enters here; no caller passes a key yet).,
+# ]
+def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None,
+        key: str | None = None) -> int:
     ensure(store)
+    if key is None:
+        with store.write("sb") as tx:
+            return int(tx.execute("INSERT INTO sb_digest(program, at, text, held) VALUES (?,?,?,?)",
+                                  (f"[ap:{_core(program)}]", time.time() if now is None else now, " ".join(text.split()),
+                                   1 if held else 0)).lastrowid)
+    prog, line, at = f"[ap:{_core(program)}]", " ".join(text.split()), (time.time() if now is None else now)
     with store.write("sb") as tx:
-        return int(tx.execute("INSERT INTO sb_digest(program, at, text, held) VALUES (?,?,?,?)",
-                              (f"[ap:{_core(program)}]", time.time() if now is None else now, " ".join(text.split()),
-                               1 if held else 0)).lastrowid)
+        row = tx.execute("SELECT id FROM sb_digest WHERE source_key=?", (key,)).fetchone()
+        if row is not None:
+            return int(row["id"])
+        try:
+            return int(tx.execute("INSERT INTO sb_digest(program, at, text, held, source_key) VALUES (?,?,?,?,?)",
+                                  (prog, at, line, 1 if held else 0, key)).lastrowid)
+        except sqlite3.IntegrityError:   # a concurrent insert won the unique index: its row is the first write
+            row = tx.execute("SELECT id FROM sb_digest WHERE source_key=?", (key,)).fetchone()
+            if row is None:
+                raise
+            return int(row["id"])
 
 
 def queued(store: Store, program: str | None = None) -> list[dict]:
