@@ -13,15 +13,20 @@ non-integer, repeated or reordered step index, two rows with one cursor, a wrong
 returns a proof; well-formed but insufficient evidence is a non-success dict, never an exception.
 
 Rows are P1's normalized complete records for one verified native trajectory, supplied in native
-order and never sorted here: ``{cursor, step_index, type, source, content_texts, model}`` (further
-facts on a row are ignored). Only rows with ``step_index > after_step`` (normally
-``initialNumSteps - 1``) can prove the batch. A content item counts for a range only when it is that
-range's whole exact frame, or that whole frame at the payload boundary of the native USER_REQUEST
-wrapper observed in the accepted captures: ``<USER_REQUEST>\\n`` + frame + ``\\n</USER_REQUEST>``,
-then nothing or a ``\\n<ADDITIONAL_METADATA>\\n…\\n</ADDITIONAL_METADATA>`` tail (its text is not
-read, only checked to hold no wrapper tag). A frame inside other text, inside another frame's source
-data, after a mismatching outer payload, or twice-wrapped in one item is not a payload boundary. That
-wrapper form is an observation, not a documented native API; unknown framing is not silently accepted.
+order and never sorted here: ``{cursor, step_index, type, source, content_texts, model}`` (optional
+additive typed ``payload_texts: list[str]`` is preferred when supplied; further facts on a row are
+ignored). Only rows with ``step_index > after_step`` (normally ``initialNumSteps - 1``) can prove
+the batch. When a row supplies typed ``payload_texts``, only exact whole-frame items in
+``payload_texts`` count (no text wrapper parsing). Otherwise (the single flagged external-runtime
+fallback for native ``agy`` 1.5.25, which emits no typed payload field on ``SYSTEM_SDK``
+``USER_INPUT`` rows), a ``content_texts`` item counts for a range only when it is that range's
+whole exact frame, or that whole frame at the payload boundary of the native USER_REQUEST wrapper
+observed in the accepted captures: ``<USER_REQUEST>\\n`` + frame + ``\\n</USER_REQUEST>``, then
+nothing or a ``\\n<ADDITIONAL_METADATA>\\n…\\n</ADDITIONAL_METADATA>`` tail (its text is not read,
+only checked to hold no wrapper tag). A frame inside other text, inside another frame's source
+data, after a mismatching outer payload, or twice-wrapped in one item is not a payload boundary.
+That wrapper form is an observation, not a documented native API; unknown framing is not silently
+accepted.
 
 The proof has exactly these keys::
 
@@ -133,6 +138,21 @@ def _payloads(text, by_frame):
         cut = text.find(_BOUNDARY, cut + 1)
 
 
+def _row_payloads(row, by_frame):
+    """Typed-first payload reader: exact frames from optional `payload_texts`, else the flagged wrapper fallback."""
+    typed = row.get("payload_texts")
+    if typed is not None:
+        for content_position, text in enumerate(typed):
+            found = by_frame.get(text)
+            if found is not None:
+                yield content_position, found, text
+        return
+    # Flagged external-runtime fallback: native agy 1.5.25 emits no typed payload field on SYSTEM_SDK USER_INPUT rows.
+    for content_position, text in enumerate(row["content_texts"]):
+        for index, payload in _payloads(text, by_frame):
+            yield content_position, index, payload
+
+
 def _validated_rows(rows):
     if not isinstance(rows, list):
         raise ValueError("rows must be a list of normalized native records")
@@ -152,6 +172,10 @@ def _validated_rows(rows):
         if not isinstance(row["content_texts"], list) or not all(
                 isinstance(text, str) for text in row["content_texts"]):
             raise ValueError(f"row {position} content_texts must be a list of strings")
+        if "payload_texts" in row and row["payload_texts"] is not None:
+            if not isinstance(row["payload_texts"], list) or not all(
+                    isinstance(text, str) for text in row["payload_texts"]):
+                raise ValueError(f"row {position} payload_texts must be a list of strings or null")
         if row["model"] is not None and not isinstance(row["model"], str):
             raise ValueError(f"row {position} model must be a string or null")
         if previous is not None and row["step_index"] <= previous:
@@ -172,7 +196,7 @@ def _invocation(row):
 #   id=opc@agy_delivery_evidence.verify_native_delivery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure per-result proof over P1's normalized native rows after a step watermark; counts each exact section 3.5.2 frame only as a whole content item or at the USER_REQUEST payload boundary; returns state accepted delivered reason per-range occurrences native order next invocation intervening checkpoint and the actually recovered prefix; a plan stdout pointer echo crop or checkpoint never becomes delivered and malformed rows raise ValueError.,
+#   comment=Pure per-result proof over P1's normalized native rows after a step watermark; typed-first exact match on optional additive payload_texts with one flagged USER_REQUEST wrapper fallback over content_texts while native agy lacks a typed payload field; returns state accepted delivered reason per-range occurrences native order next invocation intervening checkpoint and the actually recovered prefix; malformed rows raise ValueError.,
 # ]
 def verify_native_delivery(origin: dict, chunks: list[dict], rows: list[dict], after_step: int) -> dict:
     """Return the ten-key proof described in the module docstring; never reads, waits or writes."""
@@ -188,9 +212,8 @@ def verify_native_delivery(origin: dict, chunks: list[dict], rows: list[dict], a
                 or row["source"] != ELIGIBLE_SOURCE):
             continue
         eligible += 1
-        for content_position, text in enumerate(row["content_texts"]):
-            for index, payload in _payloads(text, by_frame):
-                occurrences.append((position, content_position, index, payload))
+        for content_position, index, payload in _row_payloads(row, by_frame):
+            occurrences.append((position, content_position, index, payload))
 
     return _proof(origin, chunks, rows, after_step, occurrences, eligible)
 

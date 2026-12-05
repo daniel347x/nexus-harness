@@ -2118,7 +2118,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; emit an optional allocated callback with session socket and agent immediately after creation before delivery. Helper pool choice and admissions stay unchanged.,
+#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; emit an optional allocated callback with session socket and agent immediately after creation before delivery; optional socket_result=False omits Antigravity's ## Result attribution instruction for file-only seats (boom answerer). Helper pool choice and admissions stay unchanged.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2126,7 +2126,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 lookup_conductor: bool = True, conductor_n: int | None = None,
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
-                allow_gpt62: bool = False, line: str | None = None, allocated=None) -> str:
+                allow_gpt62: bool = False, line: str | None = None, allocated=None,
+                socket_result: bool = True) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2166,7 +2167,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                 force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
                                 map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
                                 attachment=attachment, line=line, parent=parent,
-                                **({"allocated": allocated} if allocated is not None else {}))
+                                **({"allocated": allocated} if allocated is not None else {}),
+                                **({"socket_result": False} if not socket_result else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2356,12 +2358,12 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with exact first input and Result attribution persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Preserve composition title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias with exact first input and Result attribution persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Optional socket_result=False omits the ## Result attribution prompt text for file-only seats while keeping result_boundary on launch records. Preserve composition title map stamp and parent owners.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
-                    line=None, parent=None, allocated=None, _mcp_retry=True) -> str:
+                    line=None, parent=None, allocated=None, socket_result: bool = True, _mcp_retry=True) -> str:
     """Retry a closed never-written MCP failure once; publish only the ready execution before its exact input.
 
     allocated receives session, socket and agent after matched registration and
@@ -2387,9 +2389,12 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     import uuid
     mid = str(uuid.uuid4())
     boundary = oc_agy.result_boundary(eid, socket, mid)
-    result_attachment = oc_agy.result_instructions(boundary)
-    if attachment and not attachment.isspace():
-        result_attachment += "\n\n" + attachment
+    if socket_result:
+        result_attachment = oc_agy.result_instructions(boundary)
+        if attachment and not attachment.isspace():
+            result_attachment += "\n\n" + attachment
+    else:
+        result_attachment = attachment
     first = record_first_input(eid, "antigravity",
                                quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                             as_said="as your instructions say", map_handles=map_handles,
@@ -2462,7 +2467,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             target=target, parent_seat=parent_seat, helper=helper, force=force,
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
-            parent=parent, allocated=allocated, _mcp_retry=False)
+            parent=parent, allocated=allocated, socket_result=socket_result, _mcp_retry=False)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -6262,6 +6267,28 @@ def follow_up_prompt(sid: str, socket: str) -> str:
     return (f"FOLLOW-UP from your conductor (session {sid}). Your earlier work is above; the socket named here is "
             f"this run's instruction. First read {FOLLOW_UP_CLAUSE} and check your context with context_status. "
             f"Then read your current socket {socket} and follow it; it may be a new flat leg or the same interrupted piece.")
+
+
+# Typed follow-up capability table owned beside cmd_resume: flipped here when a backend gains follow-up support.
+BACKEND_CAPABILITIES = {
+    "opencode": {"resume": True},
+    "claude": {"resume": True},
+    "antigravity": {"resume": False},
+}
+
+
+def session_backend(sid: str | None) -> str:
+    """Backend owning a live session handle (`agy-` -> antigravity, `cc-`/UUID -> claude, else opencode)."""
+    if oc_backend.is_agy_handle(sid):
+        return "antigravity"
+    if oc_backend.is_claude_handle(sid):
+        return "claude"
+    return "opencode"
+
+
+def backend_supports_resume(sid: str | None) -> bool:
+    """Typed capability fact: whether cmd_resume supports follow-ups for `sid`'s backend."""
+    return bool(BACKEND_CAPABILITIES.get(session_backend(sid), {}).get("resume"))
 
 
 # @beacon[

@@ -48,7 +48,7 @@ RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
 NO_CHINESE_PROGRAMS = {"SWSMP1": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"}  # Sample Swarm
 NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
 COMPANY_HELPER_AGENT = "quick-haiku55-high"
-NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai")
+NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai", "antigravity")
 # The gatherer's legwork helpers keep their own CAST rule.
 DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
 HELPER_AGENT_ENV = "OC_VIEW_HELPER_AGENT"
@@ -79,8 +79,12 @@ class ResearchError(RuntimeError):
         self.details = details
 
 
+def _agents_dir() -> Path:
+    return seat.REPO / "agents" / "agent"
+
+
 def _registered_quick(agent: str) -> bool:
-    return bool(_QUICK_AGENT.fullmatch(agent or "")) and bool(posture.model_of_agent(agent))
+    return bool(_QUICK_AGENT.fullmatch(agent or "")) and bool(posture.model_of_agent(agent, _agents_dir()))
 
 
 def non_chinese_model(model) -> bool:
@@ -94,7 +98,7 @@ def non_chinese_model(model) -> bool:
 
 
 def non_chinese_agent(agent) -> bool:
-    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent))
+    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent, _agents_dir()))
 
 
 def company_facing(*handles) -> bool:
@@ -146,12 +150,12 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
             print(f"⚠️ Boom ladder {name} is unreadable; using its built-in default.", file=sys.stderr)
         builtin = COMPANY_HELPER_AGENT if role == "finder" and no_chinese else default
         ladders = {**ladders, name: {"preferred": [builtin]}}
-    families, chosen = posture.call_families(), []
+    families, chosen, agents = posture.call_families(), [], _agents_dir()
     for agent in (value, os.environ.get(env)):
         agent = str(agent or "").strip()
         if agent and _registered_quick(agent):
             chosen.append(agent)
-            if bands.get(posture.family_of(posture.model_of_agent(agent), families)) == "wall":
+            if bands.get(posture.family_of(posture.model_of_agent(agent, agents), families)) == "wall":
                 print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
             break
         if agent:
@@ -160,8 +164,11 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     while len(chosen) < 2:
         remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
         available = {name: {"preferred": remaining}}
-        first_model = posture.seat_model(remaining[0]) if remaining else None
-        pick = posture.step_down("", (), available, families, ladder_name=name,
+        open_rungs = [r for r in remaining
+                      if (fam := posture.family_of(posture.seat_model(r, agents), families)) and bands.get(fam) != "wall"]
+        first_model = posture.seat_model(open_rungs[0], agents) if open_rungs else None
+        pick = posture.step_down("", (), available, families, company_facing=no_chinese, ladder_name=name,
+                                 agents=agents,
                                  model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
                                  else None, bands=bands)
         if not pick:
@@ -1292,7 +1299,7 @@ def _session_on_socket(row):
 
 
 async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
-    """Only typed done, attention or gone closes a turn; exits 2 and 5 always re-arm without a decision."""
+    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; running and unknown re-arm without a decision."""
     while True:
         try:
             code = await asyncio.to_thread(_quiet_call, log, seat.wait_any, row["session"], seconds)
@@ -1301,7 +1308,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
             row["waitError"] = str(error) or type(error).__name__
         turn = await asyncio.to_thread(turn_end, row["session"])
         row["observed"] = {"phase": turn.phase, "at": time.time(), "waitExit": code, "reasons": list(turn.reasons)}
-        if code not in (2, 5) and ((code in (0, 4) and turn.phase in ("done", "attention")) or turn.phase == "gone"):
+        if turn.phase in ("done", "attention", "gone"):
             reasons = list(row.get("reasons") or [])
             row.update(end={"phase": turn.phase, "category": (turn.error or {}).get("category")},
                        reasons=reasons + [r for r in turn.reasons if r not in reasons],
@@ -1323,7 +1330,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
 #   id=oc-view-research@seat_lifecycle,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat; otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
 # ]
 async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
                          seconds=WAIT_SECONDS, rearm=True, start_only=False):
@@ -1396,6 +1403,13 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
         if row["usable"]:
             return row, value  # done uses it; attention or gone uses it labelled incomplete by the caller
         if row["end"]["phase"] == "done" and not row["nudged"]:
+            if not seat.backend_supports_resume(row["session"]):
+                backend = seat.session_backend(row["session"])
+                row["resumeCapability"] = {"backend": backend, "supported": False}
+                row["reasons"].append(f"Backend {backend} does not support follow-up turns; skipping nudge.")
+                row["failed"] = True
+                await save()
+                continue
             prefix = {"gatherer": "🔬 Boom research", "answerer": "🧰 Boom answer", "finder": "✍️ Boom finder"}[role]
             row["nudgeSocket"] = await _capture_socket(
                 wf, row["socket"], prefix + " · finish the deliverable",
@@ -1419,9 +1433,11 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
 
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
-               attachment=None, target=None):
+               attachment=None, target=None, socket_result=True):
     """One boom start with a structured allocation callback, pinned agent and optional inline material."""
     extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
+    if not socket_result:
+        extra["socket_result"] = False
     if not oc_backend.native_quick_worker(launch["agent"]):
         extra.update(model=launch["model"], variant=launch["variant"])
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
@@ -1545,7 +1561,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter. Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
+#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
     """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
@@ -1596,6 +1612,13 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
             "Then put a one-line receipt under ## Result in this socket."])
     try:
         if not turn["socket"]:
+            if not seat.backend_supports_resume(sid):
+                backend = seat.session_backend(sid)
+                turn["resumeCapability"] = {"backend": backend, "supported": False}
+                turn["reasons"].append(f"Backend {backend} does not support follow-up turns; skipping trim.")
+                await save()
+                raise ResearchError(f"Backend {backend} does not support follow-up turns; the owner drops oldest-first.",
+                                    trim=turn)
             turn["socket"] = await _capture_socket(wf, socket, "✂️ Boom trim · " + str(run.get("title") or "program"), content)
             await save()  # claim before resume; a restarted owner collects, never repeats the turn
             args = SimpleNamespace(sid=sid, socket=turn["socket"], model=None, variant=None, extend=False,

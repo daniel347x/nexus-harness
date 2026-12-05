@@ -52,7 +52,8 @@ class RecordingHost:
             assert first["backend"] == "antigravity" and first["session"] == eid
             assert first["result_boundary"] == json.loads(params["labels"]["result_boundary"])
             assert first["result_boundary"]["message_uuid"] == first["message_id"]
-            assert first["result_boundary"]["marker"] in first["text"]
+            if getattr(self, "require_result_marker", True):
+                assert first["result_boundary"]["marker"] in first["text"]
             self.rows.setdefault(eid, {
                 **params, "execution_id": eid, "host_uuid": params["host_uuid"], "generation": 1,
                 "backend": "antigravity", "role": "worker", "phase": "running" if self.setup else "starting",
@@ -277,6 +278,26 @@ def test_allocation_callback_records_native_identity_before_delivery(host):
     eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM, allocated=allocated)
     assert events == [{"session": eid, "socket": SOCKET, "agent": ALIAS}]
     assert len(host.writes) == 1
+
+
+def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
+    host.require_result_marker = False
+    brief = "**Never** write in Workflowy (no `## Result`: write answer.md only)."
+    eid = oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM,
+                              attachment=brief, socket_result=False)
+    first = json.loads(oc_seat.first_input_path(eid).read_text())
+    row = host.rows[eid]
+    assert brief in first["text"]
+    assert "When you land this assignment's ## Result or PARTIAL" not in first["text"]
+    assert "Result execution:" not in first["text"]
+    assert first["result_boundary"]["execution_id"] == eid
+    assert json.loads(row["labels"]["result_boundary"]) == first["result_boundary"]
+
+
+def test_backend_resume_capability_fact():
+    assert oc_seat.backend_supports_resume("ses_abc123") is True
+    assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True
+    assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is False
 
 
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):

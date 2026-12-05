@@ -720,7 +720,7 @@ its typed end and size check return directly to oldest-first drops, spending no 
 **The standing account's gatherer** uses that same lifecycle and ladder as a question.
 `--research-agent` or `OC_VIEW_RESEARCH_AGENT` names a registered quick agent; model and level come from its file.
 **Under the no-Chinese rule** (read again by the owner, so an old receipt cannot drop it) only allow-listed
-providers start (`anthropic`, `openai`, `xai`); a disallowed explicit agent does not start. The company-facing
+providers start (`anthropic`, `openai`, `xai`, `antigravity`); a disallowed explicit agent does not start. The company-facing
 gatherer ladder uses Haiku instead of GLM. The brief allows helpers only on `quick-haiku55-high`, and a helper
 seen on another provider is named on the account's
 investigator line; a request under the rule never joins a build started without it. Its socket (`🔬 Boom research · …`) goes under

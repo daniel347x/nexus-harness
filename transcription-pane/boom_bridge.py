@@ -72,19 +72,37 @@ def _description_pointer(path):
     return match[1].strip().strip('"\'').strip() if match else None
 
 
+def _agent_spec(agent):
+    """(provider/model, level) for a host-only native alias or an agent file; never requires a .md file for native."""
+    import oc_backend
+    import oc_seat as seat
+    native = oc_backend.native_quick_worker(agent)
+    if native:
+        return f"{native['backend']}/{native['model']}", native.get('effort')
+    return seat.agent_model(agent), seat.agent_variant(agent)
+
+
+def _env_agent(role):
+    """Explicit registered quick agent from the role's environment override, or None when left to the run owner."""
+    from oc_view_research import BOOM_ROLES, _registered_quick
+    _, _, env_name, _ = BOOM_ROLES[role]
+    value = (os.environ.get(env_name) or '').strip()
+    return value if value and _registered_quick(value) else None
+
+
 def _cast_problem(agent, *, chinese_ok):
     """Why this registered quick agent may not run in the question boom, or None when it may. Only Dan's standing
     model rulings refuse anything: GPT-6.2 for every role ([ap:TP7NN2], named by gpt62_launch_guard.gpt61_twin —
     the guard's own function, never a re-derived pattern), retired agent files (their own description markers),
     and — on a company-facing program — a Chinese-provider model. Nothing else is filtered and there is no second
-    approval list; one predicate serves the offered entries and the resolved defaults alike."""
+    approval list; one predicate serves the offered entries, host-only native aliases, and explicit overrides alike."""
     import oc_seat as seat
     from gpt62_launch_guard import gpt61_twin
     from oc_view_research import _registered_quick, non_chinese_agent
     if not _registered_quick(agent):
         return f'{agent} is not a registered quick agent.'
     try:
-        model = seat.agent_model(agent)
+        model, _ = _agent_spec(agent)
     except SystemExit as error:
         return f'{agent} cannot be started: {error}'
     twin = gpt61_twin(model)
@@ -109,23 +127,21 @@ def _cast_pair(field, agent):
 
 
 def _ask_agent(body, field, handle):
-    """Validate one ask's optional cast choice — or, when the role is omitted, its resolved Default — and return the
-    CLI's flag pair, or None when the role keeps the boom's own default. A choice is never silently dropped or
-    swapped: a forbidden or retired name is refused in plain words before any child, and so is a Default that
-    resolves to one (the environment override is not launched; Dan picks a permitted entry instead)."""
-    from oc_view_answer import answer_agent_choice
-    from oc_view_research import company_facing, research_agent_choice
+    """Validate one ask's optional cast choice — or, when omitted, any explicit environment override — and return the
+    CLI's flag pair, or None when the role stays on Default (deferring live ladder/posture choice to the run owner).
+    A choice is never silently dropped or swapped: a forbidden or retired explicit choice or environment override is
+    refused in plain words before any child."""
+    from oc_view_research import company_facing
+    role_key = 'answerer' if field == 'answerAgent' else 'gatherer'
     role = 'answering agent' if field == 'answerAgent' else 'question gatherer'
     company = company_facing(None, handle)
-    if field not in body:  # absent means Default: the boom's own default, resolved and checked, sends no flag
-        if field == 'answerAgent':
-            agent = answer_agent_choice(None, no_chinese=company)
-        else:
-            agent = research_agent_choice(None, no_chinese=company, tools=True)
-        problem = _cast_problem(agent, chinese_ok=not company)
-        if problem:
-            raise BoomError(400, f'The {role} default resolves to {agent}, which is not permitted: {problem} '
-                                 'No question was started; pick a permitted agent for it in the question window.')
+    if field not in body:  # absent means Default: validate an env override if set, else defer ladder choice to the owner
+        agent = _env_agent(role_key)
+        if agent:
+            problem = _cast_problem(agent, chinese_ok=not company)
+            if problem:
+                raise BoomError(400, f'The {role} default resolves to {agent}, which is not permitted: {problem} '
+                                     'No question was started; pick a permitted agent for it in the question window.')
         return None
     value = body[field]
     if not isinstance(value, str) or not value.strip():
@@ -230,7 +246,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv, with optional answer/research agent choices validated against the CLI's registry and Dan's standing model rulings; the read-only cast mode lists the permitted agents and the environment-aware defaults, computed fresh per request. Stable operation ids join the same request, cast included, and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
+#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv, with optional answer/research agent choices (file-backed and host-only native quick aliases alike) validated against the CLI's registry and Dan's standing model rulings while Default defers live ladder and posture selection to the run owner; the read-only cast mode lists permitted agents and environment-aware defaults without running posture or Workflowy. Stable operation ids join the same request, cast included, and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -323,20 +339,24 @@ class BoomBridge:
         return (200 if mode == 'operation' else 202), self._served(payload, False)
 
     def _cast(self, handle):
-        """One program's permitted question-boom cast, computed fresh per request in its worker thread: the CLI's
-        own registry read through the same predicates that guard a start, each role's environment-aware default
-        resolved through the same choice functions an ask uses, and nothing kept between requests."""
+        """One program's permitted question-boom cast, computed fresh per request in its worker thread: file-backed
+        and host-only native quick aliases read through the same predicates that guard a start, plus each role's
+        environment override or built-in default without running live posture or Workflowy (actual ladder selection
+        belongs to the run owner)."""
+        import oc_backend
         import oc_seat as seat
-        from oc_view_answer import answer_agent_choice
-        from oc_view_research import _registered_quick, company_facing, non_chinese_agent, research_agent_choice
+        from oc_view_research import BOOM_ROLES, _registered_quick, company_facing, non_chinese_agent
         company = company_facing(None, handle)
+        candidates = [path.stem for path in sorted((seat.REPO / 'agents' / 'agent').glob('quick-*.md'))]
+        for agent in sorted(oc_backend.native_quick_workers()):
+            if agent not in candidates:
+                candidates.append(agent)
         entries = []
-        for path in sorted((seat.REPO / 'agents' / 'agent').glob('quick-*.md')):
-            agent = path.stem
+        for agent in candidates:
             if not _registered_quick(agent) or _cast_problem(agent, chinese_ok=True):
                 continue
             try:
-                model, level = seat.agent_model(agent), seat.agent_variant(agent)
+                model, level = _agent_spec(agent)
             except SystemExit:
                 continue
             allowed = non_chinese_agent(agent)
@@ -345,16 +365,13 @@ class BoomBridge:
             entries.append({'agent': agent, 'model': model, 'level': level, 'nonChinese': allowed})
         entries.sort(key=lambda row: (row['model'], row['level'] or '', row['agent']))
         defaults = {}
-        for role, field in (('answerer', 'answerAgent'), ('gatherer', 'researchAgent')):
-            if field == 'answerAgent':
-                agent = answer_agent_choice(None, no_chinese=company)
-            else:
-                agent = research_agent_choice(None, no_chinese=company, tools=True)
+        for role in ('answerer', 'gatherer'):
+            agent = _env_agent(role) or BOOM_ROLES[role][3]
             problem = _cast_problem(agent, chinese_ok=not company)
             row = {'agent': agent, 'model': None, 'level': None, 'nonChinese': None,
                    'runnable': problem is None, 'reason': problem}
             if problem is None:
-                row['model'], row['level'] = seat.agent_model(agent), seat.agent_variant(agent)
+                row['model'], row['level'] = _agent_spec(agent)
                 row['nonChinese'] = non_chinese_agent(agent)
             defaults[role] = row
         return {'schemaVersion': SCHEMA, 'mode': 'cast', 'status': 'ok', 'handle': handle,
