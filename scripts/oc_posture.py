@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh posture: the allocator's one reading. Measured burn against each subscription's line; read-only.
+"""oc.sh posture: the allocator's one reading. Measured burn and labelled estimates against each pool's line.
 
     oc.sh posture                              # family table, login proposals, per-program spend, drift
     oc.sh posture --json                       # the same, for the allocator agent and the forklift
@@ -11,7 +11,8 @@ Per subscription family (the posture design A4 [ap:XGR7BU] §4): each login's us
 10 points a day), a planned spike's lowered line, the ratio and the band: cold < 0.7 · on line 0.7–1.3
 · hot > 1.3 · wall. Per program: six-hour spend by family and by role group (contract W1), `landed`
 beside a group with no call in 15 minutes. Logins: A4 §5d's sort, as a proposal. Drift between the
-status page [ap:153CP4] and what the machines see. It writes nothing anywhere.
+status page [ap:153CP4] and what the machines see. No account or allocator state is changed;
+the local Neon reader may update its scalar-only file cache.
 
 Points are percent points of one login's meter. A program's points are the meter's measured burn
 shared out by the program's API-dollar share of that family's calls in the same six hours.
