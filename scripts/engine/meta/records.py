@@ -44,18 +44,78 @@ def present(store) -> bool:
     return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_records'"))
 
 
-def put(tx, rows) -> int:
-    """Insert first judgments only; a concurrently typed row is never replaced.
+def put(tx, rows, *, findings=None) -> int:
+    """Insert first judgments; births replace guesses, never births or retypes.
 
     The caller owns ``Store.write('meta')``. ``refs`` in input rows is a mapping
-    or None, not JSON text. Piece 2 can join these inserts to its existing step
-    transaction without opening a second writer.
+    or None, not JSON text. A second birth is a finding, not a retype. The caller
+    can join all judgments to the existing step transaction.
     """
-    return tx.executemany(f"INSERT OR IGNORE INTO meta_records({','.join(COLUMNS)}) "
-                          f"VALUES ({','.join('?' for _ in COLUMNS)})",
-                          [tuple(json.dumps(row[c], ensure_ascii=False, sort_keys=True)
-                                 if c == "refs" and row.get(c) is not None else row.get(c)
-                                  for c in COLUMNS) for row in rows]).rowcount if rows else 0
+    count = 0
+    for row in rows:
+        if row.get("source") == "birth" and findings is not None:
+            prior = tx.execute("SELECT source FROM meta_records WHERE ap=?", (row["ap"],)).fetchone()
+            if prior is not None and prior["source"] == "birth":
+                findings.append(f"record kinds {row['ap']}: second birth not applied")
+        values = tuple(json.dumps(row[c], ensure_ascii=False, sort_keys=True)
+                       if c == "refs" and row.get(c) is not None else row.get(c) for c in COLUMNS)
+        count += tx.execute(
+            f"INSERT INTO meta_records({','.join(COLUMNS)}) VALUES ({','.join('?' for _ in COLUMNS)}) "
+            "ON CONFLICT(ap) DO UPDATE SET "
+            + ",".join(f"{c}=excluded.{c}" for c in COLUMNS if c != "ap")
+            + " WHERE excluded.source='birth' AND meta_records.source IN ('inferred','backfill')",
+            values).rowcount
+    return count
+
+
+# @beacon[
+#   id=engine-meta-records@birth_rows,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read accepted journal births into durable kind rows in creation order; explicit words win and derivatives reuse the source's stored kind. Malformed facts leave inference alone; the existing put writer owns replacement and duplicate findings.,
+# ]
+def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
+    """Project birth facts only, with no source writes or Workflowy calls."""
+    catalog = load_kinds()
+    out, pending = [], {}
+    for line in lines:
+        if line.get("outcome") != "accepted" or not isinstance(line.get("births"), list):
+            continue
+        for birth in line["births"]:
+            try:
+                if not isinstance(birth, dict):
+                    raise ValueError("birth must be an object")
+                ap = canonical_ap(birth.get("ap"))
+                if ap is None:
+                    continue
+                word, refs = birth.get("record_kind"), birth.get("refs")
+                if word is not None and (not isinstance(word, str) or not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", word)):
+                    raise ValueError("malformed record_kind")
+                if refs is not None and (not isinstance(refs, dict) or
+                                         any(not isinstance(k, str) or not isinstance(v, str) for k, v in refs.items())):
+                    raise ValueError("refs must be an object of strings")
+                if word is not None:
+                    kind, rule = (word, "birth") if word in catalog.records else ("unknown", f"birth:{word}")
+                else:
+                    source_ap = canonical_ap(birth.get("derived_from"))
+                    source = pending.get(source_ap) or record(store, source_ap)
+                    if source is None:
+                        continue
+                    kind, rule = source["kind"], "derived"
+                chain = [nodes[uid] for uid in reversed(line.get("ancestors") or []) if uid in nodes]
+                program = classify({}, chain, catalog=catalog)["program"]
+                row = {"ap": ap, "kind": kind, "list_version": catalog.list_version, "program": program,
+                       "node": birth.get("node"), "carriers": 1, "refs": refs, "source": "birth", "rule": rule,
+                       "typed_at": now, "typed_by": json.dumps(line["caller"], ensure_ascii=False, sort_keys=True)
+                       if isinstance(line.get("caller"), dict) else line.get("caller"),
+                       "created_at": _epoch(line.get("t")), "seen_at": now}
+                out.append(row)
+                # A repeated birth cannot become the source of a later derivative.
+                held = record(store, ap)
+                pending.setdefault(ap, held if held and held["source"] in ("birth", "retype") else row)
+            except (ValueError, TypeError, KeyError) as error:
+                findings.append(f"record kinds birth unreadable: {error}")
+    return out
 
 
 def _row(value) -> dict:

@@ -122,11 +122,15 @@ def read_backfill(port, token: str | None, floor: float | None = None, *,
 
 
 def read_journal(port, cursor: str | None) -> FeedRead:
-    """Whole journal lines after the cursor. An empty cursor (a cold start) starts at the journal's end."""
+    """Whole journal lines, including birth facts unchanged; cold starts begin at the end.
+
+    Non-object lines cannot be read as writes and are ignored. A malformed birth
+    never removes the enclosing write: its existing inference still runs.
+    """
     if not cursor:
         return FeedRead([], port.end())
     lines, after = port.read(cursor)
-    return FeedRead([entry for _, entry in lines], after)
+    return FeedRead([entry for _, entry in lines if isinstance(entry, dict)], after)
 
 
 def _after(message: dict, after: float | None) -> bool:
