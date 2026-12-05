@@ -187,7 +187,7 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert not pidfile.exists()
         assert len(set(Path(env["COLLECTOR_PIDS"]).read_text().splitlines())) == 2
     finally:
-        for pid in servers:
+        for pid in {*servers, *(int(p) for p in ([pidfile.read_text().strip()] if pidfile.exists() else []) if p.isdigit())}:
             try:
                 os.kill(pid, 15)
             except ProcessLookupError:

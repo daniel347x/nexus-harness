@@ -672,7 +672,7 @@ class NativeSession:
         self.context_revision = 0
         self.context_stream = None
         self.call_timings = CallTimings(getattr(host, 'root', None), self.sid, self.generation)
-        self.settled_since = None  # monotonic, never restored across host/process generations
+        self.settled_since = None  # monotonic; persisted on the record and restored on same-boot live adoption
         # Fix θ: supervision's own silence clock (the supervisor's clock): the last chunk read from this process or input
         # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
         # session's own activity (supervision.activity_event).
@@ -693,8 +693,8 @@ class NativeSession:
             self.settled_since = None
         elif self.settled_since is None:
             self.settled_since = self.host.monotonic()
-        self.record['settled_age_seconds'] = (max(0, self.host.monotonic() - self.settled_since)
-            if self.settled_since is not None else None)
+        self.record['settled_since'] = self.settled_since
+        self.record.pop('settled_age_seconds', None)
         self.store.put('sessions', self.sid, self.record)
 
     def completed_call(self, call):
@@ -707,8 +707,13 @@ class NativeSession:
     def reset_settlement(self):
         self.work_revision += 1
         self.settled_since = None
+        if self.record.get('settled_since') is not None:
+            self.record['settled_since'] = None
+            store = getattr(self, 'store', None) or getattr(self.host, 'store', None)
+            if store is not None:
+                store.put('sessions', self.sid, self.record)
         if getattr(self.host, 'catalog', None) is not None:
-            self.host.catalog.touch(self.sid)  # the card's settled_at, with no record write here (contract rev 1 §2)
+            self.host.catalog.touch(self.sid)  # the card's settled_at when no record write ran (contract rev 1 §2)
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
@@ -4069,7 +4074,7 @@ class Host:
                     # A resume starts a fresh native generation; the old generation's retry and
                     # background markers are dead evidence and are never copied into it.
                     'background_tasks': {}, 'background_unsettled': False, 'native_wake_pending': False,
-                    'background_level_known': False, 'native_session_state': 'unknown',
+                    'background_level_known': False, 'settled_since': None, 'native_session_state': 'unknown',
                     'native_state_required': (not bool(self.launch_builder) or
                         bool(spec['safe'].get('collector_envelope'))),
                     'pending_native_requests': {}, 'pending_control_requests': [],

@@ -142,7 +142,7 @@ IN_MODIFY, IN_Q_OVERFLOW, IN_ONESHOT = 0x2, 0x4000, 0x80000000
 # R2.13's volatile keys (clarification 91): nothing durable is decided from their stored value after a crash, and
 # rederive restores them. last_subagent_cursor is volatile only between two non-null values: its one reader
 # (settlement's never_tasked) decides None against not-None, so None to a cursor (or back) always writes.
-VOLATILE = frozenset(('last_native_cursor', 'settled_age_seconds', 'last_activity_at'))
+VOLATILE = frozenset(('last_native_cursor', 'last_activity_at'))
 SUBAGENT_CURSOR = 'last_subagent_cursor'
 
 _override = None
@@ -577,7 +577,7 @@ def attach(host):
 #   id=opc@syncer.rederive,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13 and fix θ: a record's volatile keys from what the store committed. last_activity_at is the journal's answer, the session's newest activity-kind event (supervision.newest_activity: its launch, an input, a frame of its own; never host traffic). At every start, either sync mode, every record the start walks (Host.reconstruct: adopted or not) has a stamp later than it lowered to it (an older host's restart, readback, collection or control stamp). A record that may trail (after a group run that did not stop cleanly, records that had a live process; a rolled-back read under group sync, restore_committed) has one before it raised to it, last_native_cursor from the generation's newest native or unknown frame event, settled_age_seconds from the live session. last_subagent_cursor keeps its stored nullness, exact by its write rule.,
+#   comment=R2.13 and fix θ: a record's volatile keys from what the store committed. last_activity_at is the journal's answer, the session's newest activity-kind event (supervision.newest_activity: its launch, an input, a frame of its own; never host traffic). At every start, either sync mode, every record the start walks (Host.reconstruct: adopted or not) has a stamp later than it lowered to it (an older host's restart, readback, collection or control stamp). A record that may trail (after a group run that did not stop cleanly, records that had a live process; a rolled-back read under group sync, restore_committed) has one before it raised to it, last_native_cursor from the generation's newest native or unknown frame event. last_subagent_cursor keeps its stored nullness, exact by its write rule.,
 # ]
 def rederive(host, record, session=None):
     """R2.13 (clarification 91) and fix θ (DECISION [ap:NAH43J]): restore the volatile keys of ``record`` (in place)
@@ -629,8 +629,6 @@ def rederive(host, record, session=None):
         record['last_activity_at'] = newest  # fix θ: lowered at every start, raised only where the record may trail
         changed = True
     if session is not None:
-        record['settled_age_seconds'] = (max(0, host.monotonic() - session.settled_since)
-                                         if session.settled_since is not None else None)
         records = store.record_filter
         if isinstance(records, _Records):
             records.hold(sid, record)  # memory now differs from the table in volatile keys only: flushed in 250 ms
@@ -664,7 +662,7 @@ def _volatile_only(record, last):
 #   id=opc@syncer._Records,
 #   slice_labels=opc-claude-restart,opc-basic,
 #   kind=ast,
-#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, settled_age_seconds, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write. A held write never holds the card's live fields (clarification 137(5)): when the session's settled clock or collection check moved since the filter's last answer for it, Cards.touch writes them into the batch's own transaction, in that step.,
+#   comment=R2.13's record filter, Store.batch's record_filter under group sync only: a session record is written only when it changed beyond the volatile keys (last_native_cursor, last_activity_at; last_subagent_cursor between two non-null values, since its one reader, settlement's never_tasked, decides None against not-None) since the record as the table holds it (the store's record cache; none cached: written); a held record is written by its next real change, by its session's own next batch once due (held 200 ms), by a flush step (clarification 110(2): about 5 ms of writing a step, overdue records first, at most the count the measured cost of a write allows, and, clarification 129, a time check record by record as Store.batch asks this filter, so a step that runs slower than its estimate still ends at its budget, the rest held for the next step at once) so within about 250 ms, or at a clean stop; record_hook and the cache follow the write. A held write never holds the card's live fields (clarification 137(5)): when the session's settled clock or collection check moved since the filter's last answer for it, Cards.touch writes them into the batch's own transaction, in that step.,
 # ]
 class _Records:
     """``Store.batch``'s ``record_filter`` under group sync (R2.13, clarification 91): ``__call__(sid, record)``
