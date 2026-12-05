@@ -133,6 +133,17 @@ must fail visibly. A sanctioned account quota fraction, reset and matching token
 interval would replace these provisional allowances and anchors. Details and the
 later audit handoff: [ap:NVRZK6].
 
+`oc.sh neon_statusline` is a passive recorder for the documented native
+`statusLine` stdin payload. It atomically writes only quota bucket fields,
+email, plan tier and callback receipt metadata to
+`~/.local/state/opencode-companion/neon-statusline.json` (private permissions);
+malformed callbacks write an explicit unknown snapshot. It emits no display text
+and performs no native command, provider request or credential read. The receipt
+clock is separate from `provider_observed_at`, which remains unknown because the
+documented payload supplies no provider observation timestamp. This command does
+not install itself. Native-owner agreement and a gated headless firing proof are
+required before treating it as a working quota source; see [ap:T17ILD].
+
 All three are quiet on success; `journalctl --user -u usage-db-sample -u usage-db-build -u usage-db-backup`
 shows their runs. The meter readings exist only here, and old calls cannot be
 rebuilt once their sessions are trimmed, so the backup matters. `usage_db backup`
