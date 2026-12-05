@@ -72,8 +72,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const key=row=>({names:managerNames(row), created:createdMs(row), id:mid(row)});
     return compare(key(a),key(b));
   }
-  // A Manager's last activity in seconds, from what the list already carries: a Claude row's host activity stamp,
-  // its transcript's last turn or its creation; an OpenCode row's update, idle or creation time. null = unknown.
+  // A Manager's last activity in seconds, from what the list already carries: a Claude row's host activity stamp
+  // or its creation; an OpenCode row's update, idle or creation time. Host lists carry no transcript turn facts.
   function lastActive(row) {
     const stamps=backendOf(row) === 'opencode' ? [row.updatedAt,row.idleAt,row.createdAt] :
       [row.liveState?.last_activity_at,row.createdAt];

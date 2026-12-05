@@ -639,6 +639,9 @@ claims unknown; an App transport failure never invents a host outage.
 Stored native history is a separate, deliberate scan: host deltas continue while it reads,
 and its late answer adds native rows without replacing current host facts.
 Every Claude list GET carries a stable page-local `X-Pane-Tab` for diagnostics only, never stored.
+The ＋ New Manager OpenCode picker shows **Loading OpenCode models…** immediately. Its catalog
+GET has a 12 s browser signal and says **OpenCode catalog: the App did not answer in 12 s**
+if that expires; no model catalog is saved on the device, and journaled Send POSTs are unchanged.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
 and the unchanged program-header **☆/★** keep that whole unit in the live universe, without a confirmation,
 limit or expiry; it is distinct from the selected Manager's placement at the top.
