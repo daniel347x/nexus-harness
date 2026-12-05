@@ -25,11 +25,12 @@ mkdir -p "$STATE"
 running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
 start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
-  # Keep $! as the server PID: the EOF-owned pipe reader only bounds its diagnostics.
+  # Keep $! as the server PID: the EOF-owned pipe readers format and bound its diagnostics.
   local host_launch="$HERE/../scripts/memory_cap_host.py"
   setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" python3 "$HERE/server.py" \
-    > >(exec >/dev/null 2>&1; setsid nohup awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' | setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
-    2>&1 < /dev/null &
+    3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
+    > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
+    3>&- 2>&1 < /dev/null &
   echo $! > "$PID"
   sleep 1
   if running; then echo "started (pid $(cat "$PID")): http://127.0.0.1:9911"; else echo "failed to start; see $LOG"; tail -5 "$LOG"; exit 1; fi

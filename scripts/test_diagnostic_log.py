@@ -3,6 +3,7 @@ import ctypes
 import gzip
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -169,6 +170,10 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert "running" in call("status").stdout
         assert log.stat().st_size <= D.MAX_BYTES
         assert log.read_bytes().endswith(b"newest server diagnostic\n")
+        assert re.fullmatch(
+            rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} newest server diagnostic",
+            log.read_bytes().splitlines()[-1],
+        )
         Path(env["REFUSE"]).touch()
         assert call("restart", "--max", "0").returncode == 3
         assert int(pidfile.read_text()) == first
