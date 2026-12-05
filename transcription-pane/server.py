@@ -2614,7 +2614,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claude accounts controls and viewer reads share their origin funnel. Host lists come from ClaudeList snapshots with since and exact-row selectors; native rows keep their own display attachments. Timed list lines separate delta bytes App time host age and per-tab full-list counts; conversation locking and native execution stay unchanged.,
+    #   comment=Claude accounts controls and viewer reads share their origin funnel. Host lists come from ClaudeList snapshots with since and exact-row selectors; native rows keep their own display attachments. Timed list lines separate delta bytes App time host age and per-tab full-list counts; client departure is checked before sending so delivered replies never log client_gone true; conversation locking and native execution stay unchanged.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -2819,8 +2819,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/claude/tool-record":
                     raise ReaderError(413, "response-limit", "native selected response exceeds 16 MiB; not cropped")
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
+            if path != '/api/claude/target' and not self._history_connected():
+                raise HistoryRequestGone()
+            self._send(200, body)
             outcome = 'answered'
-            return self._send(200, body)
+            return
         except HistoryRequestGone:
             outcome, client_gone = 'client left', True
             self.close_connection = True
@@ -2831,6 +2834,10 @@ class Handler(BaseHTTPRequestHandler):
             if list_request and timed_reader is not None:
                 store = timed_reader.claude_list
                 extra['host'] = store.host_status(store.snapshot) if store.snapshot is not None else dict(store.host)
+            if list_request and not self._history_connected():
+                outcome, client_gone = 'client left', True
+                self.close_connection = True
+                return
             try:
                 return self._json(e.code, envelope(status=e.status, error=str(e), **extra))
             except (BrokenPipeError, ConnectionResetError):
@@ -2850,7 +2857,6 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if list_request:
                 elapsed_ms = (time.monotonic() - started) * 1000
-                client_gone = client_gone or not self._history_connected()
                 tab = self.headers.get('X-Pane-Tab') or self.headers.get('X-Four-Tab') or 'unknown'
                 full = result.get('delta') is False and not any(k in args for k in ('cursor', 'executionId', 'uuid'))
                 with _claude_list_log_lock:

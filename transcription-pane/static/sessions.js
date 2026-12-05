@@ -5227,12 +5227,11 @@
       const source=sourceText();
       $('history-window').textContent=`${run.accounting.residentRows} resident events · viewer memory ${run.accounting.residentBytes} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded by 16 MiB, no row limit. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
     }
-    const LIST_PAINT_MS=500; // a first load's repaints while its walk runs (list): at most two a second
     // @beacon[
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Read the page-local Claude view once with first-page/coalesced painting, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle.,
+    //   comment=Read the page-local Claude view once, painting the first page at once and the whole list when the walk completes, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle.,
     // ]
     async function list(withHistory=false) {
       if(withHistory)return loadNativeHistory();
@@ -5248,11 +5247,6 @@
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       let since=state.listView===selectedView?state.listVersion:null;
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,requestedAt=Date.now();let cursor=null,pages=0,status='',listWindowDays=null,last=null,delta=false;
-      // A first load repaints the whole sidebar for what it has so far: its first page at once, then at most once every
-      // LIST_PAINT_MS. A page that arrives sooner waits for one coalesced repaint (due), which only this walk, still
-      // current and still walking, runs: the walk's end, failure or supersession drops it.
-      let paintedAt=0,due=null;
-      const paint=()=>{due=null;state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();paintedAt=Date.now();};
       // A fallback full answer matches each page against one key set (known) for the list it last read (knownOf): each page is matched against
       // the list as it stands, including the sessions this walk's earlier pages added.
       const key=row=>(row.source || '')+':'+(row.executionId || row.uuid || row.sessionRef);let known=null,knownOf=null;
@@ -5283,13 +5277,12 @@
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           pages++;
           if(delta)break; // deltas are one answer, never a paged walk
-          // The first scan fills the list as it arrives; a refresh replaces it only when complete, but a session it has
-          // not listed yet is added as soon as its page arrives (new sessions come first; a walk can take a minute, or
-          // fail on a later page): nothing is removed or replaced until the walk completes.
-          if(first && cursor) {
-            const wait=pages===1?0:paintedAt+LIST_PAINT_MS-Date.now();
-            if(wait<=0)paint();
-            else if(!due){const mine=due={};setTimeout(()=>{if(due===mine && generation===state.listGeneration)paint();},wait);}
+          // The first scan paints its first page at once (highest-priority rows first), then collects the remaining
+          // pages without mid-walk rebuilds and paints the whole list when the walk completes (or fails). A refresh
+          // replaces it only when complete, but a session it has not listed yet is added as soon as its page arrives:
+          // nothing is removed or replaced until the walk completes.
+          if(first && cursor && pages===1) {
+            state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();
           }
           else if(!first && cursor) {
             if(knownOf!==state.inventory){known=new Set(state.inventory.map(key));knownOf=state.inventory;}
@@ -5298,7 +5291,6 @@
           }
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
-        due=null; // the complete list paints now, never a coalesced repaint after it
         let changed=!delta || rows.length>0;
         if(delta) {
           const held=new Map(state.inventory.filter(row=>row.source==='host').map(row=>[row.executionId,row]));
@@ -5315,7 +5307,7 @@
         state.listView=selectedView;if(changed)inventory();
         const note=listHostText(last?.host);
         message('sessions-status',note || `${status} · ${state.inventory.length} sessions · host inventory; stored native history loads on request (${delta?'following changes':pages+' server page'+(pages===1?'':'s')})\n`+diagnostics.map(x=>x.status||x.error).join('\n'),!!note);
-      } catch(e) {due=null;if(generation===state.listGeneration){
+      } catch(e) {if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         state.hostActivityFailure={at:Date.now(),error:'List read: '+String(e.message || e)};inventory();

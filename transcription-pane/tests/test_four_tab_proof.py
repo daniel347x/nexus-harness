@@ -913,11 +913,13 @@ def _text(report):
                      f"during the run; rigs running before: {len(report.get('rigs_running_before') or [])}")
     for name, sweep in (report.get('sweeps') or {}).items():
         for route, item in sweep.items():
-            if item.get('met') is None:
+            if not isinstance(item, dict) or item.get('met') is None:
                 continue
             lines.append(f"sweep {name} · {route}: delta p99 {item['low']} → {item['high']} s = {item['ratio']}x "
                          f"({'flat' if item['met'] else 'GREW'}; design §8 allows {item['limit']}x)")
     for label, item in (report.get('host_rate_comparison') or {}).items():
+        if not isinstance(item, dict) or item.get('met') is None:
+            continue
         lines.append(f"host rate {label}: one tab {item['one']} a minute, four tabs {item['four']} a minute "
                      f"(ratio {item['ratio']}; {'same' if item['met'] else 'DIFFERENT'})")
     lines.append('per tab: ' + ' · '.join(
@@ -984,17 +986,27 @@ def test_four_tab_proof():
     (receipts / 'requests.jsonl').write_text(''.join(
         json.dumps({**entry, **({} if len(runs) == 1 else {'run': label})}) + '\n'
         for label, log in logs for entry in log.requests))
-    text = '\n\n'.join(_text(run) for run in runs)
-    for name, sweep_result in (report.get('sweeps') or {}).items():
-        for route, item in sweep_result.items():
-            text += (f"\nsweep {name} · {route}: delta p99 {item['low']} → {item['high']} s = {item['ratio']}x "
-                     f"({'flat' if item['met'] else 'GREW'}; design §8 allows {item['limit']}x)")
-    for label, item in (report.get('host_rate_comparison') or {}).items():
-        text += (f"\nhost rate {label}: one tab {item['one']} a minute, four tabs {item['four']} a minute "
-                 f"(ratio {item['ratio']}; {'same' if item['met'] else 'DIFFERENT'})")
+    text = _combined_text(report, runs)
     (receipts / 'summary.txt').write_text(text + '\n')
     print('\n' + text, flush=True)
     _assert_runs(report, seconds, logs)
+
+
+def _combined_text(report, runs):
+    """Combined multi-run summary, skipping sweep metadata entries ('low'/'high') and unmeasured comparisons."""
+    text = '\n\n'.join(_text(run) for run in runs)
+    for name, sweep_result in (report.get('sweeps') or {}).items():
+        for route, item in sweep_result.items():
+            if not isinstance(item, dict) or item.get('met') is None:
+                continue
+            text += (f"\nsweep {name} · {route}: delta p99 {item['low']} → {item['high']} s = {item['ratio']}x "
+                     f"({'flat' if item['met'] else 'GREW'}; design §8 allows {item['limit']}x)")
+    for label, item in (report.get('host_rate_comparison') or {}).items():
+        if not isinstance(item, dict) or item.get('met') is None:
+            continue
+        text += (f"\nhost rate {label}: one tab {item['one']} a minute, four tabs {item['four']} a minute "
+                 f"(ratio {item['ratio']}; {'same' if item['met'] else 'DIFFERENT'})")
+    return text
 
 
 def _tabs_for(count):
@@ -1049,8 +1061,18 @@ def _run_once(config, names, seconds, warmup, *, receipts, label, base):
     private = Path(os.environ['HOME'])
     work = Path(tempfile.mkdtemp(prefix=f'ftp-{label}-', dir='/tmp/opencode'))
     profile = private / f'four-tab-chrome-{label}'
-    standin = rig = None
+    standin = rig = facade = None
     servers = []
+
+    def _close_follower():
+        store = getattr(facade, 'claude_list', None)
+        if store is None:
+            return
+        store.close()
+        thread = getattr(store, 'thread', None)
+        if thread is not None and thread.is_alive():
+            thread.join(15)
+
     try:
         if rig_mode:
             run['rigs_running_before'] = _rigs_running()  # full-scale rigs run one at a time on this machine
@@ -1163,6 +1185,7 @@ def _run_once(config, names, seconds, warmup, *, receipts, label, base):
                     httpd.shutdown()
                     httpd.server_close()
                 servers = []
+                _close_follower()
             used = os.times()
             run['machine'] = {'before': machine_before, 'after': _machine(machine_before)}
             if rig is not None:
@@ -1209,6 +1232,7 @@ def _run_once(config, names, seconds, warmup, *, receipts, label, base):
         print('\n' + text, flush=True)
         return run, log
     finally:
+        _close_follower()
         if standin is not None:
             standin.kill()
             standin.wait(10)
@@ -1451,6 +1475,46 @@ def test_proof_sweep_and_host_rate_comparisons():
     assert both['retained']['programs']['met'] and not both['week']['programs']['met']  # one shared low run
     assert _host_rate_results(by_label, [{'label': 'base'}])['base']['met']
     assert _host_rate_results(by_label, [{'label': 'missing'}]) == {}
+    # Combined summary formatting skips sweep metadata ('low'/'high') and unmeasured (met: None) routes without KeyError.
+    unmeasured = {'week': {'low': {'kept': 5400, 'windowed': 3400}, 'high': {'kept': 34000, 'windowed': 34000},
+                           'programs': flatness(0.02, None), 'managers': flatness(0.02, 0.021)}}
+    combined = _combined_text({'sweeps': {**both, **unmeasured},
+                               'host_rate_comparison': _host_rate_results(by_label, [{'label': 'base'}])}, [])
+    assert 'sweep retained · programs:' in combined
+    assert 'sweep week · managers:' in combined
+    assert 'sweep week · programs:' not in combined
+    assert 'sweep retained · low:' not in combined and 'sweep retained · high:' not in combined
+    assert 'host rate base:' in combined
+
+
+def test_proof_follower_close_stops_thread_cleanly():
+    """Closing a run's ClaudeList follower exits its thread before the next run patches PaneHostClient.call."""
+    import claude_live as live
+    from claude_reader import ClaudeReader
+    from unittest.mock import patch
+
+    calls = []
+    entered = threading.Event()
+
+    def fake_call(client, method, **params):
+        calls.append(method)
+        entered.set()
+        if method == 'health':
+            return {'ok': True, 'questions': False, 'process_witness': 'w1', 'list_window_days': 7}
+        return {'sessions': [], 'has_more': False}
+
+    facade = live.ClaudeFacade(ClaudeReader([]), live.PaneHostClient('/tmp/opencode/nonexistent-f2.sock'))
+    with patch.object(live.PaneHostClient, 'call', fake_call):
+        facade.claude_list.clock = lambda: 1000.0
+        facade.claude_list.last_asked = 1000.0
+        facade.claude_list._start()
+        assert entered.wait(5), 'follower thread started and issued a call'
+        facade.claude_list.close()
+        facade.claude_list.thread.join(5)
+        assert not facade.claude_list.thread.is_alive()
+        count_after_close = len(calls)
+        time.sleep(0.05)
+        assert len(calls) == count_after_close
 
 
 def _stop_own_chrome(pid_file, profile):
