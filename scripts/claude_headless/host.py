@@ -4951,7 +4951,7 @@ class Host:
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
-                     'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
+                     'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',

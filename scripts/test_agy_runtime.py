@@ -321,6 +321,7 @@ def test_existing_host_and_backend_isolation(tmp_path):
             _, session = await rig.launch()
             health = await rig.client.acall('health')
             assert health['antigravity'] == 1 and health['seat_interface'] == 1
+            assert health['antigravity_interface'] == 1 and 'antigravity' in health['implemented']
             assert rig.host.store.sessions() == [] and rig.host.store.cached_sessions() == []
             assert list(rig.host.store.records_by_key()) == []
             assert session.sid not in rig.host.sessions
@@ -484,6 +485,45 @@ def test_smoke_driver_uses_only_ordinary_commands_and_never_repeats_quick(tmp_pa
     state = json.loads((evidence / 'fixture-smoke-driver.json').read_text())
     assert state['execution_id'] == execution and state['last_wait_exit'] == 2
     assert all(Path(command['stdout']).is_file() for command in state['commands'])
+
+
+def test_bootstrap_snapshot_excludes_bearer_and_generation_capability():
+    from claude_headless.antigravity import _redacted
+    secret, binding = 'fixture broker bearer', 'fixture private generation capability'
+    frame = {'params': {'mcpServers': [
+        {'name': 'workflowy', 'headers': [{'name': 'Authorization', 'value': secret}]},
+        {'name': 'context', 'env': [{'name': 'AGY_CONTEXT_BINDING', 'value': binding}]}],
+        '_meta': {'antigravity': {'systemPrompt': {'append': 'whole unchanged fixture doctrine'}}}}}
+    redacted = _redacted(frame)
+    assert secret not in json.dumps(redacted) and binding not in json.dumps(redacted)
+    assert redacted['params']['_meta'] == frame['params']['_meta']
+    assert frame['params']['mcpServers'][0]['headers'][0]['value'] == secret
+
+
+def test_native_launch_reuses_broker_binding_without_parent_or_api_identity(tmp_path, monkeypatch):
+    from claude_headless import antigravity, launch
+    binary = tmp_path / 'official-cli-fixture'
+    binary.write_bytes(b'official binary identity fixture')
+    monkeypatch.setattr(antigravity, 'CLI', str(binary))
+    monkeypatch.setattr(launch, 'resolve_workflowy_endpoint', lambda: {
+        'url': 'http://127.0.0.1:8766/mcp', 'source': 'fixture gateway'})
+    monkeypatch.setattr(launch, '_resolve_bearer', lambda env: 'fixture broker token')
+    monkeypatch.setenv('OPENCODE_SESSION_ID', 'another runtime caller')
+    monkeypatch.setenv('CC_CONTEXT_BINDING', 'another runtime binding')
+    monkeypatch.setenv('GEMINI_API_KEY', 'an API fallback that must not propagate')
+    monkeypatch.setenv('GOOGLE_GENAI_USE_VERTEXAI', 'true')
+    record = record_at(tmp_path)
+    record['host_socket'] = str(tmp_path / 'host.sock')
+    config = antigravity.build_launch(record, 'this generation binding')
+    assert config['argv'] == [str(binary), 'acp', '--process-per-session', '--dangerously-skip-permissions']
+    assert config['env']['AGY_CONTEXT_EXECUTION_ID'] == record['execution_id']
+    assert config['env']['AGY_CONTEXT_BINDING'] == 'this generation binding'
+    for name in ('OPENCODE_SESSION_ID', 'CC_CONTEXT_BINDING', 'GEMINI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI'):
+        assert name not in config['env'] and name in config['safe']['removed_env_names']
+    assert 'fixture broker token' not in json.dumps(config['safe'])
+    assert config['mcp_servers'][0]['headers'][0]['value'] == 'Bearer fixture broker token'
+    assert config['mcp_servers'][1]['name'] == 'context'
+    assert config['env']['AGY_CLI_AUTO_COMPACT_OVERRIDE'] == '100%'
 
 
 def health_operations(host):

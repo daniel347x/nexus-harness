@@ -21,6 +21,7 @@ def record_at(tmp_path, *, generation=1, native=None):
             'native_session_id': native, 'run_dir': str(run), 'model': 'gemini-4-neon',
             'effort': 'xhigh', 'owner': 'owned', 'durability': 'verified',
             'context_epoch': 0, 'choices': {'verified': True, 'native_model_id': 'gemini-4-neon-xhigh'},
+            'hook_coverage': {'state': 'observed', 'counts': {}},
             'reported_window': 1048576, 'reported_window_cursor': 'fixture usage update',
             'context_target': .90}
 
@@ -122,6 +123,10 @@ def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
         result = context_report(store, record, Delivery(store, record))
         assert result['ok'] is False and result['occupancy'] is None
         assert result['reason'] and result['input_tokens'] is None
+        if fault == 'model':
+            from claude_headless.antigravity import phase
+            assert record['native_model_mismatch']['actual'] == 'another native model'
+            assert phase(record, Delivery(store, record).report()) == 'attention'
     finally:
         store.db.close()
 

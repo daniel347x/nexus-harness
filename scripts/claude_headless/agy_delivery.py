@@ -342,6 +342,31 @@ class Delivery:
                               'summary only' if state == 'compacted' else 'not proven')
                 self.put(result)
             states = [self.store.agy_get('result', self.sid, rid)['state'] for rid in batch['result_ids']]
+            batch_results = [self.store.agy_get('result', self.sid, rid) for rid in batch['result_ids']]
+            if (rows and batch_results and all(state in ('accepted', 'delivered') for state in states) and
+                    all(r.get('proof', {}).get('accepted') for r in batch_results)):
+                # P3 proves each result. P1 additionally owns the queue's
+                # cross-result order. Read proof cursors in observed row order;
+                # never sort conflicting native evidence into the prepared plan.
+                at_cursor, expected = {}, []
+                for result in batch_results:
+                    expected.extend((result['result_id'], chunk['index'])
+                                    for chunk in result['manifest']['chunks'])
+                    for occurrence in result['proof']['range_occurrences']:
+                        if occurrence['count'] == 1 and len(occurrence['cursors']) == 1:
+                            at_cursor.setdefault(occurrence['cursors'][0], []).append(
+                                (result['result_id'], occurrence['index']))
+                observed = [identity for row in rows for identity in at_cursor.get(row.get('cursor'), [])]
+                ambiguous = any(len(identities) != 1 for identities in at_cursor.values())
+                if ambiguous or observed != expected:
+                    failed_state = 'unknown' if ambiguous else 'incomplete'
+                    reason = ('cross-result native order is ambiguous at a shared proof cursor' if ambiguous else
+                              'native cross-result order differs from the committed batch')
+                    states = [failed_state] * len(states)
+                    batch.update(state=failed_state, reason=reason, native_batch_order=observed)
+                    for result in batch_results:
+                        result.update(state=failed_state, reason=reason, native_batch_order=observed)
+                        self.put(result)
             invocations = [self.store.agy_get('result', self.sid, rid).get('proof', {}).get('next_invocation')
                            for rid in batch['result_ids']]
             if (states and all(state == 'delivered' for state in states) and
@@ -390,5 +415,10 @@ class Delivery:
                     ('tool_args', 'pointer', 'manifest')} for result in self.results()]
         incomplete = [r['result_id'] for r in results if r.get('required') and
                       r['state'] not in ('delivered',)]
+        coverage = self.record.get('hook_coverage') or {}
+        coverage_known = coverage.get('state') == 'observed' and not coverage.get('missing')
         return {'results': results, 'required_incomplete': incomplete,
-                'complete': not incomplete, 'source': 'native boundary receipts, not hook stdout'}
+                'complete': not incomplete and coverage_known,
+                'hook_coverage_known': coverage_known,
+                'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
+                'source': 'native boundary receipts, not hook stdout'}

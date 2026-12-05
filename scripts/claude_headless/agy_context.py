@@ -115,6 +115,8 @@ class Transcript:
                     raise ValueError('native complete records repeat or reorder a step')
                 if row.get('status') != 'DONE':
                     raise ValueError('native record is not complete')
+                if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
+                    raise ValueError('native record explicitly marks incomplete or cropped content')
                 kind, origin = row.get('type'), row.get('source')
                 if not isinstance(kind, str) or not isinstance(origin, str):
                     raise ValueError('native record lacks type or source provenance')
@@ -130,6 +132,14 @@ class Transcript:
                          'input_tokens': row.get('input_tokens'),
                          'cache_read_tokens': row.get('cache_read_tokens'),
                          'output_tokens': row.get('output_tokens')}
+                if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
+                    expected = self.record['choices'].get('native_model_id')
+                    if expected and row.get('model') != expected:
+                        self.record['native_model_mismatch'] = {
+                            'expected': expected, 'actual': row.get('model'), 'cursor': cursor,
+                            'reason': 'native invocation model differs from this generation applied readback'}
+                    else:
+                        self.record.pop('native_model_mismatch', None)
                 parsed.append(entry)
                 last_step, position = step, next_position
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
@@ -238,7 +248,8 @@ def context_report(store, record, delivery, *, now=None):
         'context_epoch': record.get('context_epoch', 0), 'source': source,
         'reported_window': window, 'reported_window_source': record.get('reported_window_cursor'),
         'reported_window_room': window - occupancy if window is not None and occupancy is not None else None,
-        'planning_reference': {'tokens': reference, 'clean_recall': 498303, 'first_checkpoint': edge,
+        'planning_reference': {'tokens': reference, 'model': 'gemini-4-neon-xhigh',
+                               'clean_recall': 498303, 'first_checkpoint': edge,
                                'source': reference_source, 'scope': 'measured planning evidence, not a capacity promise'},
         'advisory': {'target_fraction': target, 'target_tokens': int(reference * target),
                      'preparation_fraction': .90, 'strong_landing_fraction': .95,

@@ -152,6 +152,8 @@ def phase(record, delivery):
         return 'unknown'
     if record.get('terminal_error'):
         return 'attention'
+    if record.get('native_model_mismatch'):
+        return 'attention'
     bad = [r for r in delivery['results'] if r.get('required') and
            r['state'] in ('incomplete', 'unknown', 'compacted')]
     if bad:
@@ -172,6 +174,8 @@ def phase(record, delivery):
         return 'running' if record.get('active_response') else 'unknown'
     if delivery['required_incomplete']:
         return 'attention' if record.get('final_response') else 'unknown'
+    if not delivery['complete']:
+        return 'unknown'
     if (record.get('final_response') and record.get('own_turn') == 'idle' and
             tasks.get('coverage') == 'complete' and not tasks.get('items') and
             record.get('wake_pending') is False and record.get('fully_idle') is True):
@@ -207,7 +211,10 @@ def build_launch(record, binding):
     env = dict(os.environ)
     removed = []
     for name in list(env):
-        if name in _PARENT_SESSION_ENV_NAMES or name.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_')):
+        if (name in _PARENT_SESSION_ENV_NAMES or name.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_')) or
+                name in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI',
+                         'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_ACCESS_TOKEN',
+                         'GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL')):
             env.pop(name)
             removed.append(name)
     # The current login stays native. No key, account store or copied login is read.
@@ -281,6 +288,17 @@ class Native:
             self.config = config
             self.record['launch'] = config.get('safe', {})
             self.record['channels_off_reason'] = config.get('safe', {}).get('channels_off_reason', PIPES_REASON)
+            snapshot = {'argv': config['argv'], 'cwd': self.record['cwd'],
+                        'mcp_servers': _redacted({'params': {
+                            'mcpServers': config.get('mcp_servers', [])}})['params']['mcpServers'],
+                        'system_prompt_sha256': self.record['prompt_sha256'],
+                        'binding': 'inherited private generation environment; only its hash is retained',
+                        'auto_compact_request': '100%', 'scope': 'redacted native launch configuration'}
+            config_path = Path(self.record['run_dir']) / 'native-config.json'
+            private_file(config_path, (canonical(snapshot) + '\n').encode())
+            self.record['native_config_sha256'] = sha(config_path.read_bytes())
+            self.record['snapshots'].append({'path': str(config_path),
+                                            'sha256': self.record['native_config_sha256']})
             self.save()
             self.process = await channels.spawn_pipes(
                 config['argv'], run_dir=self.record['run_dir'], cwd=self.record['cwd'],
@@ -313,6 +331,7 @@ class Native:
             if self.record.get('setup_native_candidate') not in (None, native):
                 raise RuntimeError('SessionStart and session/new returned different native identities')
             self.record.update(native_session_id=native)
+            self.record['native_tier'] = (new.get('_meta') or {}).get('antigravity', {}).get('tier')
             self.save()
             await self.ensure_choices(new)
             if config.get('workflowy_url'):
@@ -800,7 +819,8 @@ class Runtime:
                                not record.get('terminal_error'))
         answer['pending_message_uuids'] = list(record.get('pending_inputs') or [])
         answer['reasons'] = [reason for reason in (
-            record.get('terminal_error'), record.get('protocol_unknown_reason'), record.get('ownership_reason'))
+            record.get('terminal_error'), record.get('protocol_unknown_reason'), record.get('ownership_reason'),
+            (record.get('native_model_mismatch') or {}).get('reason'))
             if reason]
         answer['reasons'].extend(r['reason'] for r in answer['delivery']['results'] if
                                   r.get('required') and r['state'] in ('incomplete', 'unknown', 'compacted'))
@@ -1035,7 +1055,8 @@ class Runtime:
             if session is None:
                 # Even without a live owner an exact duplicate is a read, not a Send.
                 previous = self.store.agy_get('receipt', sid, params['message_uuid'])
-                if previous and previous['original'] == params['original'] and previous['submitted'] == params['submitted']:
+                if (previous and previous['generation'] == params.get('generation') and
+                        previous['original'] == params['original'] and previous['submitted'] == params['submitted']):
                     return previous
                 raise RuntimeError('native owner is unavailable; no replacement or uncertain input replay')
             return await session.send(**params)
