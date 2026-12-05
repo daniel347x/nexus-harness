@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 from claude_headless.antigravity import (
-    HOOK_EVENTS, NATIVE_RUNTIME, OVERRIDES, PREAMBLE, QUICK_SOURCE, Runtime,
+    HOOK_EVENTS, NATIVE_RUNTIME, OVERRIDES, PREAMBLE, QUICK_SOURCE, Native, Runtime,
     compose_quick_worker_prompt, phase)
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host
@@ -20,6 +20,9 @@ from claude_headless.seat_prompt import SEPARATOR
 from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post, recording_pure
+from claude_headless.agy_context import Transcript
+from claude_headless.agy_delivery import Delivery, canonical, sha
+from types import SimpleNamespace
 
 
 PEER = r'''
@@ -213,6 +216,184 @@ class Harness:
         await asyncio.gather(self.serving, return_exceptions=True)
         self.host.store.db.close()
         os.close(self.host.host_lock)
+
+
+@pytest.fixture
+def observation_owner(tmp_path):
+    """Real native projection and delivery proofs, with no process or input writer."""
+    store = Store(tmp_path / 'observation-store')
+    record = record_at(tmp_path)
+    mid = str(uuid.uuid4())
+    record.update(state='ready', setup_complete=True, own_turn='running',
+                  active_response='synthetic response RPC', pending_inputs=[mid],
+                  last_input_uuid=mid, fully_idle=None, wake_pending=None, final_response=None,
+                  tasks={'coverage': 'unknown', 'items': []}, socket='[ap:OFFLINE]')
+    import oc_agy
+    boundary = oc_agy.result_boundary(record['execution_id'], record['socket'], mid)
+    record['labels'] = {'result_boundary': json.dumps(boundary)}
+    prefix = [
+        {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+         'content': 'synthetic exact input'},
+        {'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+         'content': 'synthetic retained pointer'},
+    ]
+    payload = source_at(tmp_path, record, prefix)
+    transcript, delivery = Transcript(store, record), Delivery(store, record)
+    source = transcript.observe(payload)
+    delivery.retain(post(tmp_path, record, b'synthetic required source', step=1), 1)
+    response = delivery.prepare({'initialNumSteps': 2, 'invocationNum': 1},
+                                'synthetic insertion boundary', continuity=source, watermark=1)
+    delivery.emitted('synthetic insertion boundary', sha(canonical(response).encode()), 1)
+    prefix += [{'step_index': 2, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+                'content': response['injectSteps'][0]['userMessage']}, model_row(3)]
+    source_at(tmp_path, record, prefix)
+    receipt = {'generation': 1, 'message_uuid': mid, 'submitted': 'synthetic exact input',
+               'native_before_step': -1, 'responded': False}
+    store.agy_put('receipt', record['host_uuid'], receipt, mid)
+    session = SimpleNamespace(sid=record['host_uuid'], record=record, transcript=transcript,
+                              delivery=delivery, last_hook_reference=payload, store=store)
+    session.save = lambda: store.agy_put('execution', record['host_uuid'], record)
+    session.reconcile_receipts = lambda: Native.reconcile_receipts(session)
+    runtime = Runtime(SimpleNamespace(store=store))
+    runtime.sessions[record['host_uuid']] = session
+    session.save()
+    before = runtime.state(record['execution_id'])
+    assert before['phase'] == 'running'
+    assert before['delivery']['results'][0]['proof']['delivered']
+    try:
+        yield SimpleNamespace(runtime=runtime, session=session, record=record, prefix=prefix,
+                              path=Path(payload['transcriptPath']), mid=mid, boundary=boundary)
+    finally:
+        store.db.close()
+
+
+def observation_wait(owner, monkeypatch, tmp_path):
+    """Ordinary CLI wait with the repository's real private engine/caller fixtures."""
+    import oc_agy
+    import oc_doorbell
+    import oc_seat
+    import oc_socket_wait
+    assert Path(os.environ['OC_ENGINE_DIR']) == tmp_path / 'engine'
+    assert os.environ['OC_ENGINE_SENDS'] == 'off'
+    assert not any(os.environ.get(key) for key in (
+        'OPENCODE_SESSION_ID', 'CC_CONTEXT_EXECUTION_ID', 'CLAUDE_PID'))
+    assert oc_doorbell.identify_caller('offline observation') == (None, None)
+
+    class OfflineHost:
+        def call(self, method, **params):
+            assert method == 'antigravity' and params.pop('operation') == 'state'
+            return owner.runtime.state(**params)
+
+    monkeypatch.setattr(oc_agy, 'connect', lambda **kwargs: OfflineHost())
+    note = '## Result\n' + owner.boundary['marker'] + '\nSynthetic current result.\n'
+    monkeypatch.setattr(oc_socket_wait, 'read_socket', lambda socket: note)
+    return lambda: oc_seat.main(['wait', owner.record['execution_id'], '--max', '0'])
+
+
+@pytest.mark.parametrize('condition', ['ERROR', 'RUNNING', 'partial JSON'])
+def test_observation_frontier_keeps_ordinary_wait_and_later_settlement(
+        observation_owner, monkeypatch, tmp_path, condition):
+    owner = observation_owner
+    wait = observation_wait(owner, monkeypatch, tmp_path)
+    tool = {'step_index': 4, 'type': 'GENERIC', 'source': 'MODEL',
+            'status': condition, 'content': 'synthetic tool activity'}
+    with owner.path.open('ab') as file:
+        file.write(b'{"step_index":4' if condition == 'partial JSON' else (
+            json.dumps(tool) + '\n' + json.dumps(model_row(5, input_tokens=300)) + '\n').encode())
+    assert wait() == 2
+    state = owner.runtime.state(owner.record['execution_id'])
+    result = state['delivery']['results'][0]
+    assert state['own_turn'] == 'running' and state['active_response']
+    assert state['pending_message_uuids'] == [owner.mid] and not state.get('terminal_error')
+    assert result['state'] == 'delivered' and result['proof']['delivered']
+    assert result['proof']['range_occurrences'][0]['count'] == 1
+    historical = copy.deepcopy(result['delivered_at_invocation'])
+    if condition == 'ERROR':
+        assert state['context']['source']['ok'] and state['context']['source']['last_step'] == 5
+        assert not state['delivery']['observation_pending'] and state['usage']['qualified']
+        assert owner.session.transcript.rows()[-2]['status'] == 'ERROR'
+    else:
+        assert state['context']['source']['pending'] and state['context']['source']['last_step'] == 3
+        assert [row['step_index'] for row in owner.session.transcript.rows()] == [0, 1, 2, 3]
+        assert state['delivery']['observation_pending'] and state['delivery']['required_incomplete']
+        assert not state['delivery']['complete'] and not state['usage']['qualified']
+        assert result['observation_pending'] and result['residency'] != 'full original observed'
+        # Native completion changes only the uncommitted mutable suffix.
+        stable = owner.path.read_bytes()[:state['context']['source']['offset']]
+        owner.path.write_bytes(stable + (json.dumps({**tool, 'status': 'DONE'}) + '\n' +
+                                        json.dumps(model_row(5, input_tokens=300)) + '\n').encode())
+    progressed = owner.runtime.state(owner.record['execution_id'])
+    assert progressed['context']['source']['ok'] and progressed['context']['source']['last_step'] == 5
+    assert progressed['usage']['input_tokens'] == 300 and progressed['usage']['qualified']
+    assert progressed['delivery']['results'][0]['delivered_at_invocation'] == historical
+    assert not progressed['delivery']['observation_pending']
+    owner.record.update(own_turn='idle', active_response=None, fully_idle=False, wake_pending=True,
+                        final_response={'stopReason': 'end_turn'},
+                        tasks={'coverage': 'complete', 'items': [{'id': 'synthetic task', 'state': 'running'}]})
+    receipt = owner.runtime.store.agy_get('receipt', owner.record['host_uuid'], owner.mid)
+    receipt['responded'] = True
+    owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
+    owner.session.save()
+    assert wait() == 2  # Positive response does not settle native task/wake work.
+    owner.record['tasks']['items'] = []
+    assert wait() == 2  # The remaining completion wake still matters.
+    owner.record.update(wake_pending=False, fully_idle=True)
+    settled = owner.runtime.state(owner.record['execution_id'])
+    assert settled['pending_message_uuids'] == [] and settled['phase'] == 'done'
+    assert wait() == 0
+    import oc_socket_wait
+    monkeypatch.setattr(oc_socket_wait, 'read_socket', lambda socket: 'No current output.')
+    assert wait() == 4  # Missing current output never becomes success.
+
+
+@pytest.mark.parametrize('failure', ['terminal native error', 'required delivery', 'lost prefix',
+                                    'unknown owner', 'transport', 'malformed row', 'model ERROR'])
+def test_pending_observation_never_hides_real_failure_or_unknown(
+        observation_owner, monkeypatch, tmp_path, failure):
+    owner = observation_owner
+    wait = observation_wait(owner, monkeypatch, tmp_path)
+    with owner.path.open('ab') as file:
+        file.write(b'{"step_index":4')
+    assert owner.runtime.state(owner.record['execution_id'])['delivery']['observation_pending']
+    expected = 4
+    if failure == 'terminal native error':
+        owner.record['terminal_error'] = 'synthetic terminal native failure'
+    elif failure == 'required delivery':
+        result = owner.session.delivery.results()[0]
+        result.update(state='incomplete', reason='synthetic required delivery failed')
+        owner.session.delivery.put(result)
+    elif failure == 'lost prefix':
+        owner.path.write_bytes(owner.path.read_bytes().replace(b'synthetic exact input', b'changed exact input'))
+    elif failure == 'unknown owner':
+        owner.record['owner'] = 'unknown'
+        expected = 5
+    elif failure == 'transport':
+        import oc_agy
+
+        def unavailable(**kwargs):
+            raise OSError('synthetic transport unavailable')
+        monkeypatch.setattr(oc_agy, 'connect', unavailable)
+        expected = 5
+    else:
+        source = owner.session.transcript.source()
+        stable = owner.path.read_bytes()[:source['offset']]
+        suffix = (b'{"step_index":4,broken}\n' if failure == 'malformed row' else
+                  (json.dumps(model_row(4, status='ERROR')) + '\n').encode())
+        owner.path.write_bytes(stable + suffix)
+    assert wait() == expected
+
+
+def test_settled_pending_frontier_is_unknown_not_done(observation_owner, monkeypatch, tmp_path):
+    owner = observation_owner
+    wait = observation_wait(owner, monkeypatch, tmp_path)
+    with owner.path.open('ab') as file:
+        file.write(b'{"step_index":4')
+    owner.record.update(own_turn='idle', active_response=None, fully_idle=True, wake_pending=False,
+                        final_response={'stopReason': 'end_turn'}, tasks={'coverage': 'complete', 'items': []})
+    receipt = owner.runtime.store.agy_get('receipt', owner.record['host_uuid'], owner.mid)
+    receipt['responded'] = True
+    owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
+    assert wait() == 5
 
 
 def test_complete_append_and_private_hooks(tmp_path):

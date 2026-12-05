@@ -1326,11 +1326,33 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   (gone). After
   Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
   after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
-  (logged), or it halted again on the same open question that already rang: then it only rested (logged). In doubt
+  (logged), or it stopped again on the same open waits (without a typed identity, the same open question) that already
+  rang: then it only rested (logged). In doubt
   (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
   cause; a turn that ended on an error its backend recorded (a provider's refusal, a context overflow; a deliberate
   interrupt is only attention) is an error stop, its error named. A relay, an `oc.sh ask`, a resume or a notice that
-  changed nothing is logged, never rung; a repeat never rings. Each turn end is one journal event (`socket.landed`,
+  changed nothing is logged, never rung; a repeat never rings. **A halt is told once per typed open wait** (U04, spec
+  [ap:06TT8A] §6.7). What a program waits on is Program Core's reading (`rules.open_waits`), never its `status`, which
+  keeps its word: open work still reads `running`, and `running` never means nothing is waited on. Where every open
+  wait has a typed identity (a quick program's halt question, or a decision the Docket wrote), a halt rings only when a
+  new open wait joins (a removal or a reorder never does): a changed question rings, and on the same open waits a
+  net-new Owed row still rings while an Owed only reworded or shrunk does not. Each new wait rings once, its once key
+  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's stop, its
+  once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a Conductor handover
+  or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the watch's to tell. A
+  full program halted on its card and a quick halt naming no question have no typed identity, and a program whose
+  waits do not read `ok` cannot show one: their stops are classified exactly as before (a full program's re-stop after
+  Dan's or a Manager's word still rings `stalled`; a new matter on its card is never silenced). Then every readable
+  Conductor stop on open waits that read `ok` (no death, error stop, attention or background wait; a card wait counts;
+  the program neither finished nor sealed) is recorded through `ProgramCards.stop`, the card record's one writer, as
+  the halt's episode in its local `stop` (when the halt began, else unknown; how many stops; the last; its open
+  waits: [program cards](program-cards.md)). Restores: losing the engine store alone re-tells nothing; losing the card
+  record alone re-tells nothing while the watch still holds the halt; after a restore of the card record to before the
+  halt's first stop plus a stretch back at work, that one halt can be told once more, and a program with no card record
+  has the same limitation (accepted risk, [ap:JCAAXD]). Any re-telling with no card restore (a handover, a keeper
+  restart, a store-only restore), or any halt left untold, is outside that risk and must be reported. It is an open
+  seam for the Docket, the later owner of typed telling ([ap:5LF7GV]): a told identity that survives a card restore
+  belongs with its typed records. Each turn end is one journal event (`socket.landed`,
   `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.failed` for an error stop, `seat.stalled`,
   `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question,
   death or error stop of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at
@@ -1451,15 +1473,24 @@ table|workflowy|step|recovered` composes that message as of now and routes it th
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the six parts with no systemd
-unit. Three must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
+and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the seven parts with no
+systemd unit. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
-daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); and the Claude
-host's health with its session counts, set against the native `claude` processes counted in `/proc`: 20 or more
-processes above the host's busy/active sessions (`CLAUDE_PROCESS_EXCESS`) is trouble, and a count rising across three
-consecutive looks above that line is named; the host-live count and both gaps are shown beside it ([ap:O1GL9M]). One of
-these three that stays bad for fifteen minutes (`FAILING_AFTER`) is down, told once; once good again it reads `watching`
-until fifteen quiet minutes have passed (`CALM_AFTER`). The other three are watched only by whether each answers, within
+daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
+host's health with its session counts, set against the native `claude` processes counted in `/proc` and judged as two
+rows (`claude-host-health`: answered in time; `claude-host`: 20 or more processes above the host's busy/active sessions,
+`CLAUDE_PROCESS_EXCESS`, is trouble, a count rising across three consecutive looks above that line is named, and while
+its alarm stands it tells again each time the count reaches 20 above the count it last told); the host-live count and
+both gaps are shown beside it ([ap:O1GL9M]); and Dan's Workflowy workspace tab (`workflowy-tab`, [ap:CJAZVV]): the
+NEXUS broker's registered pages (`system.broker.status`, read through `scripts/oc_workflowy_tab.py`), of which only
+`oc_workflowy_tab.workspace_endpoints` says which is the workspace tab. Every registered page counts for now, so a
+stray Workflowy page hides a missing workspace tab (Dan's accepted limitation, [ap:BQXKNA]). With none registered, the
+check opens one replacement tab (`replace_workspace_tab`: read the broker again so a returning tab wins, resolve the
+one enabled personal NEXUS Chrome profile, then one `open_tab`), once per episode until the row is ok again; a failure
+before the launch is said and tried at the next look, a failed launch is said and never repeated, and a dry run or a
+tripwire halt opens nothing. It never closes or changes a tab. One of these four that stays bad for fifteen minutes
+(`FAILING_AFTER`) is down, told once; once good again it reads `watching` until fifteen quiet minutes have passed
+(`CALM_AFTER`). The other three are watched only by whether each answers, within
 3 s: the payload proxy (4097) and the Manager App (9911) take a connection, and the two Windows tasks' files are fresh
 (`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every 5 minutes; `wsl-backup-watchdog`'s
 `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
@@ -1523,6 +1554,17 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   `backfill [--dry-run]`; `export "[ap:P]"` (rewrites that program's diary and shape); `compare ‹reader› ‹handle›`.
   Every verb takes `--json`. Exit 0 known · 3 a source silent · 4 not found. A count it can read only in part says
   `at least N, unread: ‹backends›`, never 0.
+- **Waits, milestones and stop** (U04, spec [ap:06TT8A]): beside its unchanged `status`, a program's `records` carry
+  `waits` and `milestones` (each `{items, coverage, revision, read_at}`, coverage `ok`, `stale`, `unknown` or
+  `conflict`) and `stop`, its halt episode from the card record ([program cards](program-cards.md)). `program` prints
+  them under its status line: `Stop: since ‹time or unknown› · N stop(s) · last ‹time› · waiting on N open wait(s)`
+  (`Stop: none recorded` when the card record holds none), `Waits: N open · coverage ‹state›[: ‹why›]` and
+  `Milestones: N · coverage ‹state›`; what Program Core cannot read prints `unknown`, never 0, and `--json` carries
+  all three in `records`. A wait ends only on a positive record (applied, withdrawn, resumed, superseded, finished);
+  old records are read, never rewritten, and what they cannot say reads `unknown`. The shape (`--shape`,
+  `shape.json`) takes each leg's status from the same leg rows as the program view, the journal giving only its times;
+  a leg known only from the rows is listed in `unplaced`, never drawn, and `shape.journal` and the `coverage` sentence
+  name where the program's journal begins (the store keeps 30 days) instead of claiming its first day.
 - **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
   `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
   never read to decide anything; backed up as group L ([backup](backup.md)).
