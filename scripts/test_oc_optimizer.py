@@ -942,3 +942,109 @@ def test_a_newer_unfinished_start_keeps_the_last_finished_hot_list_visible(state
     assert O.main(["status", "ROOTAA"]) == 0
     out = capsys.readouterr().out
     assert "hot list [ap:HOTNEW]" in out and "from the pass done at" not in out
+
+
+# ------------------------------------------------------------------------------ Tower mode (--mode tower)
+
+def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(start_env, state, capsys):
+    existing = {
+        "last_start": {"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]", "agent": "quick-sol61-xhigh"},
+        "history": [{"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]"}],
+        "last_done": {"at": NOW - HOUR, "hot_list": "[ap:HOTHOT]", "next": NOW + 3 * HOUR, "none": False,
+                      "why": None, "session": "cc-clock1"},
+        "skip": {"at": NOW - 30 * 60, "until": NOW + 2 * HOUR, "until_done": False, "why": "short pause"},
+        "reminders": {"due": NOW - 2 * HOUR, "sent": [NOW - 90 * 60], "inbox": None},
+    }
+    O.save_state("[ap:ROOTAA]", dict(existing))
+    note = state / "tower-note.txt"
+    note.write_text("Takeoff grill for Unit 2 spec [ap:SPEC02]; author session cc-author1\n")
+    assert O.main(["start", "ROOTAA", "--mode", "tower", "--note-file", str(note)]) == 0
+    out = capsys.readouterr().out
+    assert "digest_since" not in start_env
+    assert start_env["agent"] == "quick-opus55-xhigh" and start_env["parent"] == "[ap:ROOTAA]"
+    assert start_env["name"] == "⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · 08:00 UTC · quick-opus55-xhigh"
+    assert O.is_pass_session({"title": start_env["name"]})
+    prompt = start_env["content"]
+    assert prompt.startswith("session_role: WALLCLOCK_OPTIMIZER\n")
+    for line in (
+        "Tower mode",
+        "[ap:3XGMY1]",
+        "cleared",
+        "not cleared",
+        "Program: [ap:ROOTAA] · quick · The composer",
+        "Plan: the job [ap:JOBJOB]",
+        "[ap:K8FSEV]",
+        "From the Conductor: Takeoff grill for Unit 2 spec [ap:SPEC02]; author session cc-author1",
+        "never call `oc.sh optimizer done`",
+    ):
+        assert line in prompt, line
+    assert "Digest:" not in prompt and "Hot list:" not in prompt
+    assert 'End with: oc.sh optimizer done' not in prompt
+    st = O.load_state("[ap:ROOTAA]")
+    assert st["last_start"] == existing["last_start"]
+    assert st["history"] == existing["history"]
+    assert st["last_done"] == existing["last_done"]
+    assert st["skip"] == existing["skip"]
+    assert st["reminders"] == existing["reminders"]
+    assert len(st["tower_history"]) == 1
+    assert st["tower_history"][0]["session"] == "cc-12345678-1234-1234-1234-123456789abc"
+    assert st["tower_history"][0]["socket"] == "[ap:SOCKET]"
+    assert "oc_seat.sh wait cc-12345678-1234-1234-1234-123456789abc --max 3000" in out
+    assert "Tower started:" in out
+
+
+def test_tower_start_dry_run_agent_override_wall_and_running_clock_pass(start_env, state, monkeypatch, capsys):
+    import oc_seat_posture as P
+    # Dry run writes nothing and does not build a digest
+    assert O.main(["start", "ROOTAA", "--mode", "tower", "--agent", "neon-xhigh", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "quick-neon-xhigh" in out and "THE TOWER" in out and "dry run: nothing written" in out
+    assert "--row ANALYST.wallclock --no-wait" in out
+    assert "digest_since" not in start_env and "content" not in start_env and not (state / "programs").exists()
+    # A running clock pass never blocks starting Tower mode
+    monkeypatch.setattr(O, "program_facts",
+                        lambda p, fresh=True, known=(): facts([{"sid": "cc-clockrun", "started": NOW, "state": "busy"}]))
+    assert O.main(["start", "ROOTAA", "--mode", "tower"]) == 0
+    assert "already runs" not in capsys.readouterr().out and start_env["socket"] == "[ap:SOCKET]"
+    # Closed / walled ladder still returns exit 3 in Tower mode
+    start_env.clear()
+    monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "wall", "claude": "wall"}, "22:00 UTC", None))
+    assert O.main(["start", "ROOTAA", "--mode", "tower"]) == 3 and "content" not in start_env
+
+
+def test_tower_pass_never_corrupts_clock_pass_timing_or_hot_list(start_env, state, monkeypatch, capsys):
+    clock_state = {
+        "last_start": {"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]", "agent": "quick-sol61-xhigh"},
+        "history": [{"at": NOW - 2 * HOUR, "session": "cc-clock1", "socket": "[ap:CLK001]"}],
+        "last_done": {"at": NOW - HOUR, "hot_list": "[ap:HOTHOT]", "next": NOW + 3 * HOUR, "none": False,
+                      "why": None, "session": "cc-clock1"},
+    }
+    O.save_state("[ap:ROOTAA]", dict(clock_state))
+    tower_sid = "cc-99999999-1234-1234-1234-123456789abc"
+    monkeypatch.setattr(O, "start_seat", lambda a, s, p: (tower_sid, "🚀 …", 0))
+    assert O.main(["start", "ROOTAA", "--mode", "tower"]) == 0
+    st = O.load_state("[ap:ROOTAA]")
+    assert tower_sid not in O.pass_sessions(st)
+    # While Tower runs on ANALYST.wallclock, clock pass_timing stays "later" and hot list stays intact
+    clock_row = {"sid": "cc-clock1", "started": NOW - 2 * HOUR, "state": "idle", "at": NOW - HOUR}
+    tower_running = {"sid": tower_sid, "started": NOW, "state": "busy", "at": NOW}
+    t_busy = O.pass_timing(st, facts([tower_running, clock_row]), NOW)
+    assert t_busy["state"] == "later" and t_busy["running"] is None and t_busy["due_at"] == NOW + 3 * HOUR
+    assert t_busy["hot_list"]["handle"] == "[ap:HOTHOT]" and t_busy["last"]["session"] == "cc-clock1"
+    # After Tower finishes without calling optimizer done, clock cadence is still untouched
+    tower_done = {"sid": tower_sid, "started": NOW, "state": "idle", "at": NOW + 600}
+    t_idle = O.pass_timing(st, facts([tower_done, clock_row]), NOW + 900)
+    assert t_idle["state"] == "later" and t_idle["due_at"] == NOW + 3 * HOUR
+    assert t_idle["last"]["session"] == "cc-clock1" and t_idle["hot_list"]["handle"] == "[ap:HOTHOT]"
+    assert "ended without done" not in t_idle["why"]
+    # And starting a clock pass is not refused while the Tower pass is busy
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts([tower_running, clock_row]))
+    monkeypatch.setattr(O, "start_seat", lambda a, s, p: ("cc-22222222-1234-1234-1234-123456789abc", "🚀 …", 0))
+    assert O.main(["start", "ROOTAA"]) == 0
+
+
+def test_clock_mode_explicit_and_updated_prompt_wording(start_env, state):
+    assert O.main(["start", "ROOTAA", "--mode", "clock"]) == 0
+    prompt = start_env["content"]
+    assert "accept no rule as fixed" not in prompt
+    assert "specific doubts" in prompt and "L1/L2" in prompt
