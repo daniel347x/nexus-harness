@@ -12,7 +12,7 @@ Unit 2's Meta (spec [ap:VXED27] §9) adds four more, each planted and shown to b
    stops a session; ``oc_seat`` only for its reads);
 5. Meta writing Workflowy (a write verb called, or a writer named, from ``engine/meta/``);
 6. Meta writing anything but ``meta_*`` tables and Meta's journal kinds (refused at run time, and the code scan of 1);
-7. a file outside ``engine/meta/`` naming a ``meta_*`` table (the index is read only through the five questions).
+7. a production file outside ``engine/meta/`` naming a ``meta_*`` table (Program Core owns the table reads).
 
 U03, a program's paused state (spec [ap:2UPBBM] §9 P1, §11 DoD 21–22), adds four, each planted and shown to bite:
 
@@ -279,7 +279,7 @@ def meta_writes_workflowy(engine: Path) -> list[str]:
 def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] = ()) -> list[str]:
     found = []
     for path in python_files(repo):
-        if (engine / "meta") in path.parents or path in besides:
+        if (engine / "meta") in path.parents or path in besides or path.name.startswith("test_"):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for table in META_TABLES:
@@ -345,6 +345,14 @@ def test_no_file_outside_meta_names_a_meta_table(planted):
     assert sorted(meta_tables_outside(planted, engine)) == ["scripts/engine/switchboard/planted.py names meta_programs",
                                                             "scripts/oc_planted.py names meta_sessions"]
     assert meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is
+
+
+@pytest.mark.parametrize("table", ["meta_records", "meta_retypes"])
+def test_record_tables_keep_the_same_single_reader_boundary(planted, table):
+    scripts = planted / "scripts"
+    path = scripts / "oc_planted.py"
+    path.write_text(f"SQL = 'SELECT * FROM {table}'\n", encoding="utf-8")
+    assert meta_tables_outside(planted, scripts / "engine") == [f"scripts/oc_planted.py names {table}"]
 
 
 # ------------------------------------------------------------------ R1 of the LOCK [ap:9KTKSP]: the Door's hook

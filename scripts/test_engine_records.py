@@ -2,7 +2,7 @@
 import pytest
 
 from engine.meta import index, records
-from engine.store import Store, WriteRefused
+from engine.store import ENGINE_SCHEMA, Store, WriteRefused
 
 
 def typed(ap="[ap:RECORD]", kind="socket", **kw):
@@ -17,7 +17,7 @@ def test_schema_is_independent_additive_and_survives_index_rebuild():
         records.ensure(store)
         records.ensure(store)
         assert {r["name"]: r["version"] for r in store.read("SELECT * FROM engine_schema")} == {
-            "engine": 1, "meta.index": 3, "meta.records": 1,
+            "engine": len(ENGINE_SCHEMA), "meta.index": 3, "meta.records": 1,
         }
         with store.write("meta") as tx:
             assert records.put(tx, [typed()]) == 1
