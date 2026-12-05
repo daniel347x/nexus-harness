@@ -359,6 +359,8 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
           e.sends.rows.length === 0 && e.pills().some(p => p.role === 'block' && p.text === 'Accounted source words.') &&
           (stop === 'blank block' ? e.pills().some(p => p.role === 'block' && !p.text && p.meta.summary === '### Unanswered topic')
             : e.pills().some(p => p.text === 'Later words not in the captured request.')));
+        check(label + ' · Reply core stages · a closed stopped chain reports its actual reason on the existing host status without a toast · ' + stop,
+          e.notices.some(row => row.text.includes('RA&B → Send stopped')) && !e.d.querySelector('.opc-note-toast'));
       });
     }
     await test(label + ' · Reply core stages · Cancel', async () => {

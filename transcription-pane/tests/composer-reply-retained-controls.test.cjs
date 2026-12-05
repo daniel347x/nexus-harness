@@ -205,3 +205,21 @@ test('Reply whole-text Refine leaves its caret at the result end rather than the
     assert.equal(box.selectionEnd, box.value.length);
   }
 });
+
+test('Reply a closed through chain reports its actual stopped or failed outcome without a toast or a Send', async () => {
+  for (const failure of [false, true]) {
+    const f = open({
+      refineText: 'Exact captured words.',
+      writerText: '<<<NOTE-BLOCK>>>\n### Answered\n<<<REPLY-DRAFT>>>\n["Exact captured words."]\n<<<NOTE-BLOCK>>>\n### Unanswered',
+      ...(failure ? {beforeWriter: () => {throw new Error('writer failed');}} : {}),
+    });
+    f.input('Exact captured words.');
+    f.q('.opc-note-ras').click(); f.q('.opc-reply-rab-whole-short-send').click();
+    await f.c.settled();
+    assert.equal(f.ctx.opcReply.isOpen(), false);
+    assert.equal(f.state.sends.length, 0);
+    assert.ok(Object.values(f.c.state().pills).some(p => p.text === 'Exact captured words.'));
+    assert.ok(f.state.notices.some(row => row.text.includes(failure ? 'writer failed' : 'RA&B → Send stopped')));
+    assert.ok(!f.q('.opc-note-toast'));
+  }
+});

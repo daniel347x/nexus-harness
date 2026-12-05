@@ -215,7 +215,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine keeps source wording emoji feedback and the existing billed cost/cache disclosure. Writer progress and completion observe the actual job and never acknowledge Send. Each request uses its captured pill and signal; writerBlocks accounts for source. Direct delivery keeps the retained id and actual host acknowledgement. A refused submission stays on its named colour pill; no text store recorder lane or queue lives here.,
+    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Keep source wording emoji feedback and billed work. Actual job completion reports stopped or failed work on the existing status owner even when Reply is closed; user Cancel stays neutral. Writer completion never acknowledges Send. Captured pills signals source accounting retained ids and exact host acknowledgement keep their owners; no text store recorder lane or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine(), core = globalThis.opcRefineCore;
@@ -228,6 +228,10 @@
         stop();
         if (!context.signal.aborted) finished(s.pills[context.pill]);
       });
+    };
+    const report = (text, error = false) => {
+      if (view?.key === r.key) said(r, text, error);
+      else E.notify('Reply · ' + turnName(r) + ': ' + text, {error});
     };
     const ports = {
       capture: () => choiceOf(r),
@@ -296,12 +300,11 @@
         const blocks = writerBlocks(reply.text, context.text, turn.kind === 'call');
         if (!blocks.length) throw new Error('Claude answered with no usable blocks; your instruction stays.');
         afterJob(context, p => {
-          if (p?.note) return;
+          if (p?.note) return report(p.note, /failed:/i.test(p.note));
           const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
           const done = blocks.length === 1 ? 'One ' + mode + ' block, in ' + seconds + ' s: open its pill, read your words, then Send.'
             : 'Claude wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.';
-          if (view?.key === r.key) said(r, done);
-          else E.notify('Reply · ' + turnName(r) + ': ' + done, { error: false });
+          report(done);
         });
         return blocks.map(({ summary, draft, kind }) => ({ text: draft, meta: { summary, ...(kind ? { kind } : {}), ticked: true, chosen: context.job.through || blocks.length === 1,
           ...(draft && kind !== 'words' ? { unread: true } : {}), cleanedVersion: 0,
@@ -316,7 +319,15 @@
     };
     for (const kind of ['refine','structure','write','send']) {
       const run=ports[kind];
-      ports[kind]=async context=>{const release=E.holdAwake();try{return await run(context);}finally{release();}};
+      ports[kind]=async context=>{
+        const release=E.holdAwake();
+        try { return await run(context); }
+        catch (error) {
+          if (!context.signal.aborted && !error.userCanceled)
+            afterJob(context, p => { if (p?.note) report(p.note, true); });
+          throw error;
+        } finally { release(); }
+      };
     }
     c.register(r.box,ports);
   }
