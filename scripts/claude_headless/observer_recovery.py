@@ -159,10 +159,11 @@ async def index_parent(workflowy):
     return found[1]['uuid']
 
 
-async def create_page(workflowy, page, note):
-    """Explicit retained AP-ID, not an invented caller-UUID/idempotency guarantee."""
+async def create_page(workflowy, page, note, *, record_kind=None):
+    """Use the retained AP-ID and caller's optional kind, without inventing idempotency."""
     reply = _reply(await workflowy.call('anchor', 'point.capture', {
-        'parent_handle': page['parent'], 'name': page['name'], 'content': note, 'ap_id': page['ap_id']}))
+        'parent_handle': page['parent'], 'name': page['name'], 'content': note, 'ap_id': page['ap_id'],
+        **({'record_kind': record_kind} if record_kind is not None else {})}))
     roots = reply.get('root_node_ids') or []
     if reply.get('success') is not True or not (reply.get('uuid') or len(roots) == 1):
         raise RuntimeError('Workflowy capture acknowledgement did not confirm exactly one root')
@@ -492,7 +493,7 @@ class ObserverRecovery:
                     page = self._patch_page(operation_id, key, parent=await index_parent(workflowy))['pages'][key]
                 self._patch_page(operation_id, key, create_state='issued', create_intended_hash=_digest(body),
                                  create_intended_at=self.clock(), problem='Capture issued; exact content readback pending.')
-                await create_page(workflowy, page, body)
+                await create_page(workflowy, page, body, record_kind='log' if key != 'master' else None)
             live = await read_page(workflowy, page['ap_id'])
             if live is None or live['note'] != body:
                 self._patch_page(operation_id, key, problem='Publication reply/readback did not confirm the exact submitted note.')

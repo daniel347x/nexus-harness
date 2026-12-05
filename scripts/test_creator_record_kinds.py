@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_claude_observer_recovery import store as observer_store
 
 
 HERE = Path(__file__).resolve().parent
@@ -159,9 +160,13 @@ def test_next_create_forwards_the_authors_kind_without_guessing(tmp_path, kind):
 def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path):
     from test_oc_handoff import HandoffRuntime, execute, request_for
     runtime = HandoffRuntime(tmp_path)
+    del runtime.notes["[ap:ARTIFACTS]"]
+    del runtime.parents["[ap:ARTIFACTS]"]
     request = request_for(runtime)
     request["chat_only_notes"] = [{"class": "fact", "speaker": "Conductor", "time": "2026-12-01T06:00:00Z",
                                    "text": "The original supporting fact.", "at": "[ap:PROG]"}]
+    request["development_artifacts"] = [{"root": "/tmp/opencode/record-kind-fixture",
+                                         "needs": "The next worker.", "release": "At integration."}]
     result = execute(runtime, request)
     assert result["outcome"] == "completed"
     captures = [p for f, v, p, _ in runtime.calls if (f, v) == ("anchor", "point.capture")]
@@ -170,6 +175,7 @@ def test_handoff_names_report_human_log_and_working_note_at_the_daemon(tmp_path)
     assert any(name.startswith("Conductor Report") and kind == "report" for name, kind in kinds.items())
     assert any(name.startswith("🗣️ For the human") and kind == "human" for name, kind in kinds.items())
     assert any(name.startswith("Conductor log") and kind == "log" for name, kind in kinds.items())
+    assert kinds["🧹 Development artifacts"] == "note"
     assert all(p["ap_id"] == "auto" for p in captures)
 
 
@@ -222,6 +228,21 @@ def test_ledger_bundle_is_supporting_note_with_auto_id():
     assert captures[0]["record_kind"] == "note" and captures[0]["ap_id"] == "auto"
 
 
+def test_observer_program_pages_are_logs_but_the_master_index_stays_unchanged(observer_store):
+    from test_claude_observer_recovery import SESSION_DOCK, WorkflowyFixture, observation, service
+    daemon = WorkflowyFixture(observer_store)
+    recovery = service(observer_store, daemon)
+    original = recovery.stage("switch-1", [observation()], master_parent=SESSION_DOCK)
+    asyncio.run(recovery.publish("switch-1"))
+    captures = [p for f, v, p in daemon.calls if (f, v) == ("anchor", "point.capture")]
+    assert len(captures) == 2
+    program = next(p for p in captures if p["parent_handle"] == "[ap:PROG1]")
+    master = next(p for p in captures if p["parent_handle"] == SESSION_DOCK)
+    assert program["record_kind"] == "log" and "record_kind" not in master
+    assert program["ap_id"] == original["pages"]["[ap:PROG1]"]["ap_id"]
+    assert master["ap_id"] == original["pages"]["master"]["ap_id"]
+
+
 # These are concrete program-record creators, not a generic call router. The
 # census supplements the runtime checks and catches a newly added untyped door.
 CREATE_FILES = [
@@ -229,7 +250,7 @@ CREATE_FILES = [
     "oc_archive_cut.py", "oc_optimizer.py", "oc_view_answer.py", "oc_view_research.py",
     "oc_view_find.py", "oc_view_run.py", "oc_runon_alert.py", "oc_inbox_agent.py",
     "program_cards.py", "engine/seats/handover.py", "engine/switchboard/mirror.py",
-    "conductor_bookkeeping.py",
+    "conductor_bookkeeping.py", "claude_headless/observer_recovery.py",
 ]
 
 
@@ -256,7 +277,8 @@ def test_every_concrete_create_payload_names_a_kind(filename):
         payload = call.args[offset + 2]
         candidates = [payload] if isinstance(payload, ast.Dict) else assignments.get(getattr(payload, "id", None), [])
         assert candidates, (filename, call.lineno, "No create payload found.")
-        assert any("record_kind" in [k.value for k in p.keys if isinstance(k, ast.Constant)] for p in candidates), (
+        assert any("record_kind" in [k.value for k in nested.keys if isinstance(k, ast.Constant)]
+                   for p in candidates for nested in ast.walk(p) if isinstance(nested, ast.Dict)), (
             filename, call.lineno, "The creator omitted its record kind.")
         seen += 1
     # capture_artifact persists its params through keyed_effect, whose arguments
