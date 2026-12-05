@@ -210,7 +210,13 @@ history, never independent calibration meters. Failed reads retain unknown confi
   usage endpoint, a reader module (4a) replaces the ledger account.
 
 Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
-50% windows, and purchase anchor `2026-11-18T04:30:00-05:00`. Open Design's `ledger:opendesign`
+50% windows, and purchase anchor `2026-11-18T04:30:00-05:00`. Command Code also serves its own billing meter,
+outside the documented Provider API (probed 2026-12-05, [ap:R5H27U]): `GET https://api.commandcode.ai/v1/billing/credits`
+with the saved key and a descriptive `User-Agent` (the edge refuses library defaults) returns the first-use 5-hour
+and weekly counters in GOAT credits (caps 14 and 35) and the remaining monthly credits; `/alpha/billing/credits` is
+its deprecated predecessor (sunset 2027-01-31). A reader module (4a) on it would replace the estimate, which read
+about twice the real windows that day. Per-call usage needs nothing from it: every Command Code stream ends with `usage`.
+Open Design's `ledger:opendesign`
 retains only Flash's estimated $600 billing-month allowance because the real endpoint has no monthly
 Coding Plan counter. Its anchor follows the provider's reported subscription period start, not a guessed
 purchase clock. Its weekly estimate is removed; the separate $300 subscription wallet and recharge balance

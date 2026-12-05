@@ -359,6 +359,7 @@ until the normal idle-only restart, then need post-activation certification.
 
 Forms, HOME, explicit per-job carry, receipts/recovery, observation output and
 measuring-only sizes: [conductor-bookkeeping.md](conductor-bookkeeping.md).
+Completed passes freeze only their final receipt when its block equals `journal.summary()`; stale receipts are logged and left writable, changed repeats unfreeze/edit/refreeze, and return pages and their human children stay writable.
 The commands carry decisions, never make them; no running program adopts them
 merely because the scripts or Toolkit wording changed.
 
@@ -971,7 +972,7 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request
+bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
                              [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
@@ -983,11 +984,16 @@ program X sits in (a sealed, archived or missing one needs `--under`), mints the
 folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+
+On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
+(keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
+other reports without one land with a warning and no lead.
 
 `land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
 without `deterministicIds` warns) and publishes nothing when a check fails. Then it commits the folder to nexus-data,
@@ -1982,10 +1988,12 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
   `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
-  session stamped `ANALYST.wallclock`.
+  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
+  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
-- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program with a live Conductor,
+- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
   notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
