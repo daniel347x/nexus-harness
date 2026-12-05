@@ -114,12 +114,16 @@ class ProgramView:
     problems: tuple = ()
     coverage: dict = field(default_factory=dict)
     version: int = 0
-    # the root's records a ring reads (R7 of [ap:2QSGA4]): {quick: {state, result, question} | None (a full program),
-    # card: {state, at, text, owed, resumed_at, seal_request} | None (the 📇 card's Result part and its typed seal
-    # request), resumed_at: the 📇 card's resume stamp whatever its Result (U03: a resume ends a pause in every card
-    # state), seal: the root's seal pointer, pause: Dan's pause record as the root holds it (rules.pause_record: None,
-    # the record, or {problem}), pause_dropped: a pause record the root lost without an unpause (rules.pause_dropped),
-    # why: [a record unread], read_at}; None until the step has read the root
+    # the root's records a ring reads (R7 of [ap:2QSGA4]), eleven keys: {quick: {state, result, question, updated} |
+    # None (a full program; updated quick_state's time, U04), card: {state, at, text, owed, resumed_at, seal_request} |
+    # None (the 📇 card's Result part and its typed seal request), resumed_at: the 📇 card's resume stamp whatever its
+    # Result (U03: a resume ends a pause in every card state), seal: the root's seal pointer, pause: Dan's pause record
+    # as the root holds it (rules.pause_record: None, the record, or {problem}), pause_dropped: a pause record the root
+    # lost without an unpause (rules.pause_dropped), why: [a record unread], read_at, and U04's three readings
+    # ([ap:06TT8A] §6.1, rules.program_records then rules.finish_records): waits and milestones, each an envelope
+    # {items, coverage: {state: ok · stale · unknown · conflict · not_read, since, why, sources}, revision, read_at},
+    # and stop: {since, stops, last_at, anchor, identity, ended} | None (no stop recorded)}; None until the step has
+    # read the root (the three readings with it). A list whose coverage is not ok is never "nothing" (rules.open_waits)
     records: dict | None = None
     # its lifecycle from the seal records (R8 of [ap:R8L9XH], rules.lifecycle): {sealed: completed | stopped | None,
     # seal, sealed_at, seal_requested: {by, at, why, fulfilled} | None, problems}

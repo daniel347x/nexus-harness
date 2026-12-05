@@ -122,21 +122,24 @@ class NoSuchSocket(LookupError):
 #   id=engine-meta@Meta,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM); step(now) is the keeper's one look at the three feeds (Claude cards, OpenCode sessions, the write journal) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
+#   comment=Meta, the engine's read model (spec VXED27 §3-§9): five read-only questions (session, socket, program, overview, changes) answered from its index through one set of rules, with coverage and problems instead of guesses (a program's status paused, and its pause, from rules.pause_now: U03 2UPBBM; what it waits on, its milestones and its stop episode in records.waits, .milestones and .stop: rules.program_records at index time from the same card read, rules.finish_records at view time with the optional waits hand-in, U04 06TT8A); step(now) is the keeper's one look at the three feeds (Claude cards, OpenCode sessions, the write journal) that updates the index and records seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated · conductor.gone · pause.changed in the same meta transaction.,
 # ]
 class Meta:
     """The read model over one store. ``feeds`` (tests): ``{claude, opencode, journal, records}`` adapters (default:
     the live ones, ``feeds.production()``); ``watched() → session ids`` and ``open_work(program) → bool | None`` are
-    the keeper's (the Switchboard's watches), so Meta never reads another module's tables; ``library`` is the folder
-    the diary and shape files go under (default: the Library's ``engine/programs``)."""
+    the keeper's (the Switchboard's watches), so Meta never reads another module's tables; ``waits(program) → list |
+    None`` is the Docket's current waits for a program (U04 [ap:06TT8A] §5: None, no Docket; the keeper passes none in
+    U04), merged into ``records.waits`` at view time; ``library`` is the folder the diary and shape files go under
+    (default: the Library's ``engine/programs``)."""
 
     def __init__(self, store: Store, seats=None, *, feeds: dict | None = None, watched=None, open_work=None,
-                 library=None, clock=time.time):
+                 waits=None, library=None, clock=time.time):
         self.store = store
         self.seats = seats
         self._feeds = dict(feeds) if feeds is not None else None
         self.watched = watched or (lambda: set())
         self.open_work = open_work
+        self.waits = waits
         self.library = library
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
@@ -642,21 +645,29 @@ class Meta:
         """A program's index row from its root read now: its registry and the records a ring reads (R7), Dan's pause
         record among them (U03, ``rules.pause_record``: read here, decided only by ``rules.pause_now``). A re-read that
         finds the pause record changed records ``pause.changed`` ({now, before}); never ``first`` (a program's first
-        sight, a fresh read). A record the root lost without an unpause stays named (``rules.pause_dropped``)."""
+        sight, a fresh read). A record the root lost without an unpause stays named (``rules.pause_dropped``). Its
+        waits, milestones and stop (U04, ``rules.program_records``) come from the same card read, over the row's
+        earlier records."""
         note = root.get("note") or ""
         rows = self.feeds["records"].registry(handle, note)
         old = index.program(self.store, handle) or {}
+        # held: the row's earlier records, the one previous state every keeper below reads. Its owners stay apart: this
+        # function keeps U03's resume (an unread card keeps the one last read) and pause (pause_dropped, pause.changed);
+        # rules.program_records keeps only U04's three readings (an unread card's last good reading, stale)
         held = old.get("records") or {}
         pause = rules.pause_record(note)
+        quick = rules.quick_records(note)
+        card, raw = self._card(handle)                  # one card read: its Result part and resume, and the raw record
+        records = {"quick": quick, "resumed_at": held.get("resumed_at"), **card, "seal": rules.seal_pointer(note),
+                   "pause": pause,
+                   "pause_dropped": rules.pause_dropped(held.get("pause"), pause, held.get("pause_dropped")),
+                   "read_at": now}
+        records.update(rules.program_records(quick, raw, card["why"], held, core=_core(handle), read_at=now))
         row = {**old, "handle": handle, "core": _core(handle), "root_id": root.get("id") or old.get("root_id"),
                "name": _name(root.get("name")) or old.get("name"), "kind": rules.program_kind(note),
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
-               # a card that cannot be read now keeps the resume last read (_card names it, and leaves it out)
-               "records": {"quick": rules.quick_records(note), "resumed_at": held.get("resumed_at"),
-                           **self._card(handle), "seal": rules.seal_pointer(note), "pause": pause,
-                           "pause_dropped": rules.pause_dropped(held.get("pause"), pause, held.get("pause_dropped")),
-                           "read_at": now}}
+               "records": records}
         if not first and old and held.get("pause") != pause:
             out.events.append(("pause.changed", now, {"program": handle, "now": pause, "before": held.get("pause")}))
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
@@ -678,22 +689,28 @@ class Meta:
         if root is not None:
             self._program_row(handle, root, out, now)
 
-    def _card(self, handle: str) -> dict:
-        """The 📇 card's Result part (``rules.card_records``) and its resume stamp whatever its Result (``resumed_at``:
-        U03, a resume ends a pause in every card state) from its local file; an unread card is named in ``why`` (a ring
-        decided on it says so), never guessed, and its resume is left out (the row keeps the one last read)."""
+    def _card(self, handle: str) -> tuple[dict, dict | None]:
+        """One read of the 📇 card's local file → (the records' card fields, the raw record). The fields: its Result
+        part (``rules.card_records``) and its resume stamp whatever its Result (``resumed_at``: U03, a resume ends a
+        pause in every card state); an unread card is named in ``why`` (a ring decided on it says so), never guessed,
+        and its resume is left out (the row keeps the one last read). The raw record (None when unread or absent) is
+        what ``rules.program_records`` reads its typed sections and ``resumed_how`` from (U04): no second read."""
         try:
             card = self.feeds["records"].card(handle)
-            return {"card": rules.card_records(card),
-                    "resumed_at": card.get("resumed_at") if isinstance(card, dict) else None, "why": []}
+            return ({"card": rules.card_records(card),
+                     "resumed_at": card.get("resumed_at") if isinstance(card, dict) else None, "why": []},
+                    card if isinstance(card, dict) else None)
         except Exception as error:  # noqa: BLE001 — named: doubt, never a pick
             return {"card": None, "why": [f"its card could not be read ({type(error).__name__}: "
-                                          f"{' '.join(str(error).split())[:100]})"]}
+                                          f"{' '.join(str(error).split())[:100]})"]}, None
 
     def _read_card(self, handle: str, out: "_Plan", now: float, *, row: dict | None = None) -> None:
         """A write under the root, not to it: only the card is read again; the row moves only when it changed. A row
         whose records were never read (indexed before them) is read whole from its root once instead. ``row``: the
-        program's row as this pass already holds it (a turn end's re-read builds on the pass's rows, not the index's)."""
+        program's row as this pass already holds it (a turn end's re-read builds on the pass's rows, not the index's).
+        Its waits, milestones and stop are computed again from this one card read (U04, ``rules.program_records``)
+        over the row's earlier records, the same previous state ``_program_row`` reads; the merge below still keeps an
+        unread card's earlier resume (U03)."""
         row = row or out.programs.get(handle) or index.program(self.store, handle)
         if not row:
             return
@@ -701,9 +718,13 @@ class Meta:
         if not records:
             self._read_registry(handle, out, now)
             return
-        fresh = self._card(handle)
-        if all(records.get(k) == v for k, v in fresh.items()):
+        card, raw = self._card(handle)
+        quick, core = records.get("quick"), _core(handle)
+        # unchanged when the card's fields and the readings it gives, as of the row's own read time, are the row's
+        same = rules.program_records(quick, raw, card["why"], records, core=core, read_at=records.get("read_at") or now)
+        if all(records.get(k) == v for k, v in {**card, **same}.items()):
             return
+        fresh = {**card, **rules.program_records(quick, raw, card["why"], records, core=core, read_at=now)}
         out.programs[handle] = {**row, "records": {**records, **fresh, "read_at": now}, "updated_at": now}
         out.touched.add(handle)
 
@@ -1220,6 +1241,22 @@ class Meta:
         if status == "sealed" and busy:
             problems.append("a member of this sealed program is busy: " + ", ".join(
                 m["id"] for m in members if m.get("busy"))[:200])
+        # U04 ([ap:06TT8A] §6.4): its waits, milestones and stop finished once here (rules.finish_records) with the
+        # waits hand-in's answer for it (None with no hand-in; the exception when it raised), its lifecycle and this
+        # view's actual status: paused while a pause is in force, never its underlying status (a pause ends no wait)
+        finished = row.get("records")
+        if finished is not None:
+            hand_in = None
+            if self.waits is not None:
+                try:
+                    hand_in = self.waits(handle)
+                except Exception as error:  # noqa: BLE001 — the hand-in failed: the keeper source reads unknown
+                    hand_in = error
+            finished = rules.finish_records(finished, keeper=hand_in, lifecycle=lifecycle, status=status,
+                                            read_at=records.get("read_at"))
+            coverage_ = (finished.get("waits") or {}).get("coverage") or {}
+            if coverage_.get("state") == "conflict":
+                problems.append(f"its waits read conflict: {coverage_.get('why')}"[:300])
         view_shape = None
         if shape:
             from . import fold
@@ -1229,7 +1266,7 @@ class Meta:
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
-                           int(row.get("version") or 0), row.get("records"), lifecycle,
+                           int(row.get("version") or 0), finished, lifecycle,
                            rules.program_activity(status, conductor, why, busy=busy), pause=pause)
 
     # ------------------------------------------------------------------ the cold paths (read-only)
@@ -1266,13 +1303,15 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its legs, and its members judged by the same ladder as the index (point 2 of XIQ2GU). Its legs (W6): every #prog-result child the listing gives now, an indexed one over its index row (its title's status, else the index's), and the index's legs the listing no longer has; an open leg's note decides its status, at most FRESH_NOTES read, those whose status is still their title's first, then newest first; one left unread keeps noted empty, so the view says it may have landed. Its members: the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Nothing is written.,
+    #   comment=One program read from its sources now (program(p, fresh=True), and an unindexed program): its root and registry, its legs, and its members judged by the same ladder as the index (point 2 of XIQ2GU). Its legs (W6): every #prog-result child the listing gives now, an indexed one over its index row (its title's status, else the index's), and the index's legs the listing no longer has; an open leg's note decides its status, at most FRESH_NOTES read, those whose status is still their title's first, then newest first; one left unread keeps noted empty, so the view says it may have landed. Its members: the sessions both backends hold under its launch-stamp key, the sessions its registry binds (each read by id, the index first), the index's own members and every session the index links to those (a child by its parent, transitively: the step may have judged it before its parent's binding was read), through _owners with this registry read now; only a session the ladder gives this program is a member (a child stamped for another program stays there). Its records, waits, milestones and stop included (U04), are _program_row's over this read's one card read, the index row's records as their previous. Nothing is written.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
         the index's unlisted ones, an open leg's note read up to ``FRESH_NOTES``), and its members: the sessions its
         launch stamps name on both backends, the sessions its registry binds (read by id) and the index's members, each
-        judged by the one ladder (``_owners``, with this registry) as the step judges it. Nothing is written."""
+        judged by the one ladder (``_owners``, with this registry) as the step judges it. Its row's records, waits,
+        milestones and stop included (U04), are ``_program_row``'s over this read's card, the index row's records its
+        previous. Nothing is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)
