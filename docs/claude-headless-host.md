@@ -1694,7 +1694,11 @@ provenance and the alias's 498,303-token planning reference (separate from the r
 The CLI records its first message and UUID before launch, reconciles that exact receipt after a lost reply and
 never repeats a possible Send. `ready` means setup and applied choices verified, not work done. The host's `phase`
 owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
-delivery. Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
+delivery. Ordinary wait emits one bounded final summary, not per-lap delivery inventories: host/native identities,
+generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
+run/artifact paths. Full proof arrays stay in the existing host records and explicit `seat info agy-UUID`
+inspection (potentially large; redirect to a file). Result tails and numeric wait outcomes are unchanged.
+Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
