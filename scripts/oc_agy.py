@@ -98,6 +98,17 @@ def matched_receipt(receipt, eid: str, mid: str, text: str) -> dict:
     return receipt
 
 
+class McpPreloadFailed(SeatError):
+    """A positively logged, closed native start whose first prompt was never written."""
+    reason_code = "mcp_preload_failed"
+
+    def __init__(self, eid, failure):
+        self.execution_id, self.failure = eid, failure
+        super().__init__(
+            f"❌ {eid}: mcp_preload_failed: native MCP preload exceeded its deadline; "
+            "the failed start is closed and its first prompt was never written.", EXIT_ATTENTION)
+
+
 # @beacon[
 #   id=oc-agy@deliver,
 #   slice_labels=opc-claude-seats,
@@ -123,11 +134,21 @@ def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp
 
 
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
-    """Observe the same registered launch until native setup/readback is ready; no turn deadline."""
+    """Observe the same launch; a closed, never-written MCP preload failure has its own typed outcome."""
     while True:
         record = state(host, eid)
         if record is None:
             raise SeatError(f"❌ no Antigravity host session {eid}")
+        failure = record.get("start_failure") or {}
+        if (failure.get("code") == "mcp_preload_failed" and failure.get("never_written") is True
+                and failure.get("closed") is True):
+            raise McpPreloadFailed(eid, failure)
+        if failure and not failure.get("closed") and not record.get("ready"):
+            # Native.close is still the sole owner. Do not replace an owner
+            # until its own close and process-absence witnesses are committed.
+            if record.get("state") == "closing failed start":
+                sleep(poll)
+                continue
         if record.get("ready") is True:
             return record
         phase = record.get("phase") or "unknown"

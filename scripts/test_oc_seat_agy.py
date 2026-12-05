@@ -149,6 +149,65 @@ def eid_of(host):
     return next(iter(host.rows))
 
 
+@pytest.mark.parametrize("failures", [1, 2])
+def test_logged_preload_failure_retries_only_one_never_written_start(host, monkeypatch, capsys, failures):
+    original = host.call
+    launches = []
+
+    def call(method, **params):
+        answer = original(method, **params)
+        if params.get("operation") == "launch":
+            launches.append(answer["execution_id"])
+            if len(launches) <= failures:
+                witness = {"pid": 100 + len(launches), "start_ticks": "fixture"}
+                run = "/fixture/" + answer["host_uuid"]
+                answer.update(
+                    ready=False, phase="attention", owner="gone", state="setup failed",
+                    run_dir=run, process_witness=witness,
+                    owner_evidence={"process_witness": witness, "generation": 1, "run_dir": run,
+                                    "process_checked": True, "process_absent": True, "lock_held": False},
+                    start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": True})
+        return answer
+
+    monkeypatch.setattr(host, "call", call)
+    if failures == 2:
+        with pytest.raises(oc_agy.McpPreloadFailed) as caught:
+            launch()
+        assert caught.value.reason_code == "mcp_preload_failed"
+        assert caught.value.execution_id == launches[-1]
+    else:
+        assert launch() == launches[-1]
+    assert len(launches) == 2 and launches[0] != launches[1]
+    assert len(host.writes) == 2 - failures
+    assert capsys.readouterr().out.count("retrying once") == 1
+    for eid in launches[:failures]:
+        first = json.loads(oc_seat.first_input_path(eid).read_text())
+        assert first["state"] == "never written" and first["start_failure"]["closed"] is True
+        assert first["result_boundary"]["execution_id"] == eid
+        assert not any(key[0] == eid for key in host.receipts)
+    if failures == 1:
+        first = json.loads(oc_seat.first_input_path(launches[-1]).read_text())
+        assert host.writes[0]["message_uuid"] == first["message_id"]
+        assert first["result_boundary"]["marker"] in host.writes[0]["submitted"]
+
+
+def test_unclosed_preload_failure_never_replaces_a_possible_owner(host, monkeypatch):
+    original = host.call
+
+    def call(method, **params):
+        answer = original(method, **params)
+        if params.get("operation") == "launch":
+            answer.update(ready=False, phase="attention", state="setup failed",
+                          start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False})
+        return answer
+
+    monkeypatch.setattr(host, "call", call)
+    with pytest.raises(oc_backend.SeatError) as caught:
+        launch()
+    assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
+    assert len(host.rows) == 1 and not host.writes
+
+
 def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
                          "--map", "[ap:MAP001]", "[ap:MAP002]", "--title", "CLI task",

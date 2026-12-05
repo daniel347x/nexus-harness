@@ -2292,13 +2292,13 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias through ordinary quick seats. Persist the exact first input and its current Result attribution before host contact, retain that boundary in launch labels, and consume the single native composer plus existing title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias with its exact first input and Result attribution persisted before host contact; retry once only after a typed closed MCP preload failure proves that no prompt was written, preserving ordinary composition title stamp and parent owners.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
-                    line=None, parent=None) -> str:
-    """Fresh host registration and one exact input with current Result attribution; no native owner/composer here."""
+                    line=None, parent=None, _mcp_retry=True) -> str:
+    """Register and send one exact first input; a closed never-written MCP preload failure gets one fresh start."""
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
@@ -2373,7 +2373,27 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                                    oc_backend.EXIT_UNKNOWN, lost=True)
     print(f"⚡ QUICK {who.upper()} {eid} · {agent} ({choice['model']} · {choice['effort']} · Antigravity) · "
           f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
-    ready = oc_agy.wait_ready(host, eid)
+    try:
+        ready = oc_agy.wait_ready(host, eid)
+    except oc_agy.McpPreloadFailed as error:
+        # This is not semantic replay: the native owner has closed and positively
+        # recorded that this execution wrote no prompt. Keep its exact input and
+        # failed attribution rather than rewriting the old execution as the retry.
+        first.update(state="never written", start_failure=error.failure)
+        path = first_input_path(eid)
+        part = path.with_suffix(".part")
+        part.write_text(json.dumps(first, ensure_ascii=False), encoding="utf-8")
+        part.replace(path)
+        if not _mcp_retry:
+            raise
+        print(f"   {eid}: mcp_preload_failed · first prompt never written · retrying once with a fresh start",
+              flush=True)
+        return start_quick_agy(
+            agent=agent, socket=socket, program=program, title=title, model=model, variant=variant,
+            target=target, parent_seat=parent_seat, helper=helper, force=force,
+            lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
+            launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
+            parent=parent, _mcp_retry=False)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
     print(f"   registered · first message {first['message_id']} · {oc_agy.receipt_state(receipt)} "
           "(durable admission and native consumption are separate)", flush=True)
