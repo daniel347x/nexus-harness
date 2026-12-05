@@ -219,6 +219,10 @@ verbs, with no production caller yet. `write`, `sync` and `resume` carry all fou
 written. Program Core reads them (`engine.meta.rules.program_records`) and never writes them. An episode ends only
 when each of its waits has a positive ending (applied, withdrawn, resumed, superseded, finished), never on a wake,
 the program's `running` status, a card rewrite that leaves its Result halted, an Owed rewording or a delivery stamp.
+Program Core keeps an ending it has read until the next stop closes the episode, so a later halt opens a new one: a
+full program's later running or done Result or accepted resume, and a quick program's `quick_state` running or done
+once it no longer names that question (an answer clears it); a quick program back at work while its `quick_state`
+still names the question has not left that halt.
 What losing or restoring this record means for the watch's one telling of a halt: [REFERENCE](REFERENCE.md) § *The
 inbox agent*, *Watches*.
 
