@@ -341,9 +341,12 @@ Sealing also cleans the exact roots on the program's own child titled
 `🧹 Development artifacts`, after the live quiescence check and seal writes.
 Its note has one `absolute path · what needs it · when it can go` line per root
 (bullets and backticks are fine; Windows drive paths are translated for WSL).
-Omitted release means at seal. `at seal`, `now`, `released` or a reached ISO date
-releases a root; a named later event stays kept until the list records its release.
-A line marked `handed on to …` stays and names the receiving program.
+The third field is exactly `at seal`, `keep`, a calendar date `YYYY-MM-DD`, or
+`handed on to [ap:CORE]` naming the receiving program (uppercase ASCII base36 core).
+Only `at seal` or a reached date releases a root; `keep`, future dates and handoffs
+stay. Missing, empty or any other release stays **kept**, reported as
+`release not readable: ‹text›`; neither need prose nor case or punctuation variants
+decide release.
 No list is reported as **unaccounted**, never reconstructed from filenames or age.
 
 Each seal reply also carries `development_artifacts: {status, list, paths,

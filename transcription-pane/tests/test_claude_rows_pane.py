@@ -281,14 +281,17 @@ class RowsPaneTests(unittest.TestCase):
                     result = info(*args, **kwargs)
                     if staged() and fault == 'final-deadline':
                         attempts.append(fault)
-                        clock.offset += 13  # after nested checks: expire the outer operation's final check
+                        clock.offset += 13  # the finished answer is late, not an unfinished transport read
                     return result
                 with patch.object(live, 'time', clock), patch.object(self.host, 'call', side_effect=call), \
                         patch.object(reader, '_rows_activity_tail', side_effect=activity), \
                         patch.object(reader, 'target_info', side_effect=target_info), \
                         patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard, \
                         patch.object(reader, '_publish_rows', wraps=reader._publish_rows) as publish:
-                    if fault == 'replay-failure':
+                    if fault == 'final-deadline':
+                        result = reader.events(**args)
+                        self.assertEqual((result['rowSource'], len(result['events'])), ('host', 3))
+                    elif fault == 'replay-failure':
                         with self.assertRaises(ReaderError) as error:
                             reader.events(**args)
                         self.assertEqual(str(error.exception), 'synthetic replay failure')
@@ -296,11 +299,11 @@ class RowsPaneTests(unittest.TestCase):
                         with self.assertRaises(ReaderError) as error:
                             reader.events(**args)
                         self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
-                        self.assertEqual(str(error.exception), 'pane host read deadline; native execution untouched')
+                        self.assertRegex(str(error.exception), r'^the App did not answer in 12 s(?:; the host answered in \d+ ms)?$')
                     self.assertEqual([c.args[0] for c in discard.call_args_list],
                                      [EX] if fault == 'replay-failure' else [])
-                    self.assertEqual(publish.call_count, 0)
-                    if fault != 'replay-failure':
+                    self.assertEqual(publish.call_count, int(fault == 'final-deadline'))
+                    if fault not in ('replay-failure', 'final-deadline'):
                         self.assertIs(reader.indexes[EX], retained)
                 self.assertEqual(attempts, [fault])
                 self.assertEqual(len(replay), int(fault == 'replay-failure'))

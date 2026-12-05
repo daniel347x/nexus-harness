@@ -178,7 +178,7 @@ test('a failed first page clears the caption instead of leaving a stale "catchin
   shown(f,'host catching up · 5 conversations');
   fail=true;await f.api.list();await f.flush();
   cleared(f);
-  assert.match(f.el('sessions-status').textContent,/List unavailable/);
+  assert.match(f.el('sessions-status').textContent,/List read:/);
 });
 test('📦 History hides the caption and reads no live inventory while it is the source',async()=>{
   const f=fixture(async(url,opts,q)=>q.get('live')==='1'?undefined:env({sessions:[host],status:'complete',hasMore:false,hostLoad:{rows_behind_sets:2,loop_lag_ms_max_60s:0}}));

@@ -22,6 +22,17 @@ from oc_history_settings import load
 
 
 class CardsRoutes(unittest.TestCase):
+    def test_departed_client_is_not_reported_as_a_broken_store(self):
+        handler = object.__new__(server.Handler)
+        handler.server = self.httpd
+        handler.command = 'GET'
+        with patch.object(handler, '_claude_origin'), \
+                patch.object(handler, '_json', side_effect=BrokenPipeError('inert departed client')) as reply:
+            handler._program_cards_route('/api/program-cards', '')
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(reply.call_count, 1)
+        self.assertEqual(reply.call_args.args[0], 200)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),

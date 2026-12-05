@@ -547,6 +547,9 @@ class ClaudeReader:
         self.label_cache = OrderedDict()
         self.label_paths = OrderedDict()
         self.created_cache = OrderedDict()
+        # Display-head caches are independent of conversation indexing. Protect only
+        # their maps, never disk IO or a whole page, so a list cannot convoy history.
+        self.label_lock = threading.RLock()
         self.turn_ledgers = OrderedDict()
         # model -> context window the CLI itself reported (host records' context_windows);
         # display fallback for transcripts with no host record of their own (subagents, history).
@@ -1078,7 +1081,7 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.session_label,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Display-only sidebar name: the Manager-Session-NNN token from a transcript's first human messages, one bounded contained head read cached per file size; never identity or authority.,
+    #   comment=Display-only Manager-Session-NNN including sub-session letters from a bounded contained transcript head; a found label is cached without another file read. Only short display-cache sections are locked, never the conversation lane or head IO.,
     # ]
     def session_label(self, sid, path):
         """The `Manager-Session-NNN[-x]` token of a transcript's first human messages, or None.
@@ -1086,46 +1089,55 @@ class ClaudeReader:
         Display only. One bounded head read (LABEL_SCAN_BYTES) through open_contained; a
         found label is cached for the file, a miss is cached until the file grows.
         """
-        with self.lock:
-            try:
-                size = path.stat().st_size
-            except OSError:
-                return None
+        with self.label_lock:
+            cached = self.label_cache.get(path)
+            if cached is not None and cached[1] is not None:
+                self.label_cache.move_to_end(path)
+                return cached[1]
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        with self.label_lock:
             cached = self.label_cache.get(path)
             if cached is not None and (cached[1] is not None or cached[0] == size):
                 self.label_cache.move_to_end(path)
                 return cached[1]
+        try:
+            with open_contained(self.stores[sid]["root"], path) as source:
+                head = source.read(LABEL_SCAN_BYTES)
+        except ReaderError:
+            return None
+        label, seen = None, 0
+        for line in head.split(b"\n"):
             try:
-                with open_contained(self.stores[sid]["root"], path) as source:
-                    head = source.read(LABEL_SCAN_BYTES)
-            except ReaderError:
-                return None
-            label, seen = None, 0
-            for line in head.split(b"\n"):
-                try:
-                    record = json.loads(line)
-                except (ValueError, UnicodeError, RecursionError):
-                    continue  # the bounded head may end mid-record
-                if not isinstance(record, dict) or record.get("type") != "user" or record.get("isMeta") is True:
-                    continue
-                message = record.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-                if isinstance(content, str):
-                    prose = content
-                elif isinstance(content, list):
-                    prose = "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
-                                      and isinstance(b.get("text"), str))
-                else:
-                    continue
-                if not prose.strip() or prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>")):
-                    continue  # tool results and command echoes are not the launch message
-                seen += 1
-                match = MANAGER_SESSION.search(prose)
-                if match:
-                    label = match.group(0)
-                    break
-                if seen >= LABEL_PROSE_MESSAGES:
-                    break
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue  # the bounded head may end mid-record
+            if not isinstance(record, dict) or record.get("type") != "user" or record.get("isMeta") is True:
+                continue
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str):
+                prose = content
+            elif isinstance(content, list):
+                prose = "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                                  and isinstance(b.get("text"), str))
+            else:
+                continue
+            if not prose.strip() or prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>")):
+                continue  # tool results and command echoes are not the launch message
+            seen += 1
+            match = MANAGER_SESSION.search(prose)
+            if match:
+                label = match.group(0)
+                break
+            if seen >= LABEL_PROSE_MESSAGES:
+                break
+        with self.label_lock:
+            cached = self.label_cache.get(path)
+            if cached is not None and cached[1] is not None:
+                return cached[1]  # a concurrent found label always wins over an older miss
             self.label_cache[path] = (size, label)
             self.label_cache.move_to_end(path)
             while len(self.label_cache) > LABEL_CACHE_FILES:
@@ -1136,7 +1148,7 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.transcript_created,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar order: a session's creation time is its own transcript's first timestamped record (a native fork's own FORK launch message outranks the base records it copied above), one bounded contained head read cached per file; never identity or authority.,
+    #   comment=Native history creation comes from its own first timestamped record or native FORK launch, cached behind the short display lock with head IO outside it. Host inventory uses its own launch fields instead; never identity or authority.,
     # ]
     def transcript_created(self, sid, path):
         """Epoch seconds of a transcript's own first timestamped record, or None (display order only).
@@ -1146,37 +1158,41 @@ class ClaudeReader:
         fork's own launch message (its FORK prompt, naming this transcript's session) outranks
         the copied records above it: its stamp is the creation, never the base's first record.
         """
-        with self.lock:
-            try:
-                size = path.stat().st_size
-            except OSError:
-                return None
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        with self.label_lock:
             cached = self.created_cache.get(path)
             if cached is not None and (cached[1] is not None or cached[0] == size):
                 self.created_cache.move_to_end(path)
                 return cached[1]
+        try:
+            with open_contained(self.stores[sid]["root"], path) as source:
+                head = source.read(CREATED_SCAN_BYTES)
+        except ReaderError:
+            return None
+        session = _transcript_session(path)
+        stamp = None
+        shared = _shared_context()
+        for line in head.split(b"\n"):
             try:
-                with open_contained(self.stores[sid]["root"], path) as source:
-                    head = source.read(CREATED_SCAN_BYTES)
-            except ReaderError:
-                return None
-            session = _transcript_session(path)
-            stamp = None
-            shared = _shared_context()
-            for line in head.split(b"\n"):
-                try:
-                    record = json.loads(line)
-                except (ValueError, UnicodeError, RecursionError):
-                    continue  # the bounded head may end mid-record
-                if not isinstance(record, dict) or shared is None:
-                    continue
-                if session is not None and _fork_prompt_session(record) == session:
-                    found = shared.timestamp_seconds(record["timestamp"]) if isinstance(record.get("timestamp"), str) else None
-                    if found is not None:
-                        stamp = found
-                        break  # the fork's own launch message is its creation
-                elif stamp is None and isinstance(record.get("timestamp"), str):
-                    stamp = shared.timestamp_seconds(record["timestamp"])
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue  # the bounded head may end mid-record
+            if not isinstance(record, dict) or shared is None:
+                continue
+            if session is not None and _fork_prompt_session(record) == session:
+                found = shared.timestamp_seconds(record["timestamp"]) if isinstance(record.get("timestamp"), str) else None
+                if found is not None:
+                    stamp = found
+                    break  # the fork's own launch message is its creation
+            elif stamp is None and isinstance(record.get("timestamp"), str):
+                stamp = shared.timestamp_seconds(record["timestamp"])
+        with self.label_lock:
+            cached = self.created_cache.get(path)
+            if cached is not None and cached[1] is not None:
+                return cached[1]
             self.created_cache[path] = (size, stamp)
             self.created_cache.move_to_end(path)
             while len(self.created_cache) > LABEL_CACHE_FILES:
@@ -1187,57 +1203,67 @@ class ClaudeReader:
         """(store, path) of a host session's native transcript, cached; a miss retries after a minute."""
         if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
             return None, None
-        found = self.label_paths.get(uuid)
+        with self.label_lock:
+            found = self.label_paths.get(uuid)
         if found is None or (found[0] is None and time.monotonic() - found[2] > LABEL_MISS_SECONDS):
             sid, path = self.transcript_path(uuid, cwd)
             found = (sid, path, time.monotonic())
-            self.label_paths[uuid] = found
-            while len(self.label_paths) > LABEL_CACHE_FILES:
-                self.label_paths.popitem(last=False)
+            with self.label_lock:
+                existing = self.label_paths.get(uuid)
+                if existing is not None and existing[0] is not None:
+                    return existing[0], existing[1]
+                self.label_paths[uuid] = found
+                while len(self.label_paths) > LABEL_CACHE_FILES:
+                    self.label_paths.popitem(last=False)
         return found[0], found[1]
 
     def created_for_uuid(self, uuid, cwd=None):
         """A host session's creation time from its own native transcript, or None."""
-        with self.lock:
-            sid, path = self._host_transcript(uuid, cwd)
-            return self.transcript_created(sid, path) if sid is not None else None
+        sid, path = self._host_transcript(uuid, cwd)
+        return self.transcript_created(sid, path) if sid is not None else None
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.label_sessions,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Keep transcript-derived Manager sub-session letters using independent display-head caches; host rows never acquire history_lock or replace their host creation stamp. Native handle lookup alone takes the conversation lock briefly.,
+    # ]
     def label_sessions(self, rows):
         """Attach `sessionLabel` and `createdAt` to primary inventory rows in place (display only).
 
         Native rows use their own contained transcript; host rows locate the native
         transcript of their UUID (cwd hint first; a miss is retried after a minute).
         Children are named by their parent in the sidebar and are skipped. A host row that
-        already carries `createdAt` (the host facade's ordering stamp) keeps it.
+        carries its host `createdAt` unchanged. Host labels never acquire the conversation lock.
         """
-        with self.lock:
-            for row in rows:
-                if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
-                    continue  # children are named and placed by their parent
-                try:
-                    if row.get("source") == "host":
-                        sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
-                        if sid is None:
-                            continue
-                    else:
+        for row in rows:
+            if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
+                continue  # children are named and placed by their parent
+            try:
+                if row.get("source") == "host":
+                    sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
+                    if sid is None:
+                        continue
+                else:
+                    with self.lock:
                         sid, path = self._get(row.get("sessionRef"), "session")
-                    if row.get("createdAt") is None:
-                        created = self.transcript_created(sid, path)
-                        if created is not None:
-                            row["createdAt"] = created
-                    # A worker's or Conductor's first message often names the Manager Session it
-                    # serves: that token names Managers (and unknown-role history) only.
-                    if not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown"):
-                        label = self.session_label(sid, path)  # a launch name already wins
-                        if label:
-                            row["sessionLabel"] = label
-                    if row.get("displayRole") is None:
-                        role = folder_role(row.get("cwd"), bool(row.get("sessionLabel")))
-                        if role:
-                            row["displayRole"], row["roleSource"] = role, "folder"
-                except (ReaderError, OSError, KeyError, TypeError):
-                    continue  # a name is cosmetic: never fail the inventory page for it
-            return rows
+                if row.get("source") != "host" and row.get("createdAt") is None:
+                    created = self.transcript_created(sid, path)
+                    if created is not None:
+                        row["createdAt"] = created
+                # A worker's or Conductor's first message often names the Manager Session it
+                # serves: that token names Managers (and unknown-role history) only.
+                if not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown"):
+                    label = self.session_label(sid, path)  # a launch name already wins
+                    if label:
+                        row["sessionLabel"] = label
+                if row.get("displayRole") is None:
+                    role = folder_role(row.get("cwd"), bool(row.get("sessionLabel")))
+                    if role:
+                        row["displayRole"], row["roleSource"] = role, "folder"
+            except (ReaderError, OSError, KeyError, TypeError):
+                continue  # a name is cosmetic: never fail the inventory page for it
+        return rows
 
     # @beacon[
     #   id=opc-pane@ClaudeReader.turn_ledger,

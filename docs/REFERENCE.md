@@ -1155,6 +1155,12 @@ long history. Delivery proof/residency qualifications remain visible; a pointer 
 Viewer timeout never stops work. Public native resume/load/fork are deferred in this fresh-worker release;
 they retain the old id, Result and evidence, with no replacement, replay or fallback. Host activation and production
 qualification remain the integration owner's, not a side effect of a seat command.
+After `health.antigravity_feed: 1`, host consumers can read stored native `changes`, `select` and `inputs`
+through the same `antigravity` method, including while stopping. Cards expose their native version and
+stored last-write time; feed reads never observe transcripts or compute context. Gone owners report
+settled done or unsettled attention, never historical running; socket release still requires stored
+positive process absence and an unheld owner lock. Wire shapes and freshness semantics:
+`docs/claude-headless-host.md`, *Seats through the oc_* scripts*.
 Use a fresh socket each time and keep one large Workflowy read pending at a time. Its private bound context tool
 reports a measured planning reference of 498,303 tokens, advisory preparation at 90% (448,472) and strong landing
 concern at 95% (about 473,388), separately from the reported 1,048,576 native window. These are advice, not refusals.
@@ -1995,8 +2001,9 @@ fork exclusion, unknown account provenance and the limits of quota fitting.
 ## Telemetry: context and wall clock per phase
 
 `oc.sh telemetry "[ap:PROG]"` prints one line per implementer job segment; `--sid SID` does one session
-(`ses_…` prefix or `cc-` + ≥8 hex). Both backends; read-only (OpenCode's database and the Claude host's
-database with `mode=ro`, native transcripts); **no Workflowy calls**.
+(`ses_…` prefix, or `cc-` or `agy-` + ≥8 hex). All three backends (OpenCode, Claude, and Neon on Antigravity in the
+same host); read-only (OpenCode's database and the host's database with `mode=ro`, native Claude transcripts);
+**no Workflowy calls**.
 
     N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2
 
@@ -2104,7 +2111,15 @@ phase lines and exact CLI windows, including when a job-context segment spans se
 seat waits require matching generation/task/run and successful exit receipts; timeout/unmatched gaps stay idle.
 Transcript-only history explicitly says `phases unavailable · no host stream recording`; no starts are invented.
 Method: [ap:H8JUSO] §2 (OpenCode); the native clocks use the same `phase_measure` accounting funnel.
-Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
+
+**Neon (Antigravity)** reads the host database's own Antigravity tables read-only (`oc_telemetry.agy_steps`): the
+execution record (program, socket, parent, launch labels with title and stamp row) and every native hook, timed by
+its `native hook` event. One PreInvocation→PostInvocation model invocation is one step; tools run
+PreToolUse→PostToolUse with their paths, commands and Workflowy handles; the model's own time inside an invocation
+(wait, thinking, writing) has no separate clock and stays **other** (`agy_model_unsplit`). A program's sessions include
+the Neon executions whose own host record names it (Meta's membership does not list them yet). A Neon session with no
+hook records reports unavailable; a tool call whose PostToolUse never came stays `missing_tool_time`.
+Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry_agy.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
 
 ## Stall telemetry
 
@@ -2145,7 +2160,10 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
   time and reason). A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
-  test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
+  test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
+  session of the program on OpenCode, Claude and Neon (Antigravity, read from the host's own hook records). A primary
+  worker has no parent seat and an IMPL row, or a RESEARCH, PROSE or unknown row on a leg or unit RESULT socket
+  (`#prog-result`); each session row says why.
 - `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one

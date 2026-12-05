@@ -57,18 +57,69 @@ def test_protected_roots_refused(path):
     assert status == "failed" and "protected root" in detail
 
 
-def test_rows_handoff_later_date_and_default_release():
+def test_rows_preserve_missing_releases_and_do_not_classify_empty_list_prose():
     rows = dev.listed_roots("# List\n- `/tmp/opencode/a` · receipt · at seal\n"
                             "/tmp/opencode/b · another program · handed on to [ap:OTHER1]\n"
                             "/tmp/opencode/c · audit · after Dan's review\n"
                             "/tmp/opencode/d\nnone created\n")
-    assert [dev.release_status(row)[0] for row in rows] == ["due", "handed_on", "kept", "due"]
-    assert dev.release_status({"need": "receipt", "release": "2000-01-01"})[0] == "due"
-    assert dev.release_status({"need": "receipt", "release": "2999-01-01"})[0] == "kept"
+    assert [dev.release_status(row)[0] for row in rows] == ["due", "handed_on", "kept", "kept", "kept"]
+    assert rows[-2] == {"path": "/tmp/opencode/d", "need": "", "release": ""}
+    assert rows[-1] == {"path": "none created", "need": "", "release": ""}
+    assert dev.listed_roots("# No roots\n\n```\n") == []
+
+
+def test_path_spellings_and_relative_root():
     assert dev.local_path("C:\\tmp\\program\\lab") == Path("/mnt/c/tmp/program/lab")
     assert dev.remove_root("relative/path")[0] == "failed"
-    for release in ("after seal", "when the owning program is sealed", "upon program seal", "until sealing"):
-        assert dev.release_status({"need": "receipt", "release": release})[0] == "due"
+
+
+@pytest.mark.parametrize("release,status", [
+    ("at seal", "due"),
+    ("keep", "kept"),
+    ("handed on to [ap:OTHER1]", "handed_on"),
+])
+def test_fixed_release_values(release, status):
+    outcome, detail = dev.release_status({"need": "receipt", "release": release})
+    assert outcome == status and release in detail
+
+
+@pytest.mark.parametrize("release,status", [
+    ("2026-12-04", "due"), ("2026-12-05", "due"), ("2026-12-06", "kept"),
+])
+def test_calendar_release_date_boundary(monkeypatch, release, status):
+    class FixedDate(dev.date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 5)
+
+    monkeypatch.setattr(dev, "date", FixedDate)
+    assert dev.release_status({"need": "receipt", "release": release}) == (
+        status, ("release date not reached: " if status == "kept" else "") + release)
+
+
+@pytest.mark.parametrize("release", [
+    "", "seal", "now", "released", "after seal", "when the owning program is sealed",
+    "upon program seal", "until sealing", "at the program's seal", "at seal.", "At seal",
+    " at seal", "at seal ", "KEEP", "after 2000-01-01", "on 2000-01-01",
+    "20000101", "2000-W01-1", "2000-1-01", "2000-02-30", "0000-01-01",
+    "handed on", "handed-on to [ap:OTHER1]", "handed on to another program",
+    "handed on to [ap:]", "handed on to [ap:other1]", "handed on to [ap:OTHER-1]",
+    "handed on to [ap:OTHER1] after review", "after Dan's review",
+])
+def test_unreadable_release_is_kept_without_phrase_matching(release):
+    assert dev.release_status({"need": "receipt", "release": release}) == (
+        "kept", "release not readable: " + release)
+
+
+def test_missing_release_key_is_kept():
+    assert dev.release_status({"need": "receipt"}) == ("kept", "release not readable: ")
+
+
+def test_need_prose_never_decides_release_or_handoff():
+    assert dev.release_status({"need": "handed on to [ap:OTHER1]", "release": "at seal"}) == (
+        "due", "at seal")
+    assert dev.release_status({"need": "at seal or now", "release": ""}) == (
+        "kept", "release not readable: ")
 
 
 def test_non_directory_root_not_limited_to_regular_files(tmp_path, monkeypatch):
@@ -163,6 +214,25 @@ def test_seal_routes_remove_and_record_every_outcome(env, tmp_path, capsys, via)
     assert index()["seal"] == result["seal"] and "state: sealed" in note
 
 
+@pytest.mark.parametrize("suffix,release", [
+    ("", ""), (" · receipt", ""), (" · receipt · ", ""), (" · receipt · after seal", "after seal"),
+])
+def test_seal_keeps_and_reports_missing_empty_and_unreadable_releases(
+        env, tmp_path, capsys, monkeypatch, suffix, release):
+    root = lab(tmp_path)
+    register(env, str(root) + suffix)
+    monkeypatch.setattr(dev, "remove_root", lambda *a, **k: pytest.fail("A kept root reached deletion"))
+    assert env.run() == 0
+    result = reply(capsys)
+    row, = result["development_artifacts"]["paths"]
+    detail = "release not readable: " + release
+    assert row["status"] == "kept" and row["release"] == release and row["detail"] == detail
+    assert root.exists() and result["development_artifacts"]["status"] == "accounted"
+    assert any(f"{root} · kept · {detail}" in line for line in result["notes"])
+    assert f"`{root}` · kept · {detail}" in env.wf.nodes[result["seal"]]["note"]
+    assert result["ok"] and result["refusal"] is None
+
+
 def test_failure_stays_sealed_and_repeat_retries_without_capture(env, tmp_path, capsys, monkeypatch):
     root = lab(tmp_path)
     register(env, f"{root} · receipt · at seal")
@@ -235,13 +305,17 @@ def test_missing_list_unaccounted_no_guess_and_account_failure_reported(env, tmp
     assert not unrelated.exists() and index()["seal"] == result["seal"]
 
 
-def test_parent_release_never_overrides_listed_child_handoff(env, tmp_path, capsys):
+@pytest.mark.parametrize("release,status", [
+    ("handed on to [ap:OTHER1]", "handed_on"), ("", "kept"), ("after seal", "kept"),
+    ("keep", "kept"), ("2999-01-01", "kept"),
+])
+def test_parent_release_never_overrides_retained_child(env, tmp_path, capsys, release, status):
     root = lab(tmp_path)
     child = lab(root, "shared")
-    register(env, f"{root} · lab · at seal", f"{child} · live job · handed on to [ap:OTHER1]")
+    register(env, f"{root} · lab · at seal", f"{child} · live job · {release}")
     assert env.run() == 0
     result = reply(capsys)
-    assert [p["status"] for p in result["development_artifacts"]["paths"]] == ["kept", "handed_on"]
+    assert [p["status"] for p in result["development_artifacts"]["paths"]] == ["kept", status]
     assert child.exists()
 
 
@@ -419,7 +493,7 @@ def test_archived_unsealed_claim_found_through_library(clone_env, clone, capsys)
     other = clone_env.wf.add("[ap:OTHER1]", "Archived program", root_note(), archived=True)
     clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other, archived=True)
     clone_env.state["known"] = {"OTHER1"}
-    register(clone_env, str(clone.parent))
+    register(clone_env, f"{clone.parent} · lab · at seal")
     assert clone_env.run() == 0
     row = reply(capsys)["development_artifacts"]["paths"][0]
     assert row["status"] == "failed" and "OTHER1" in row["clones"][0]["detail"] and clone.exists()
@@ -427,7 +501,7 @@ def test_archived_unsealed_claim_found_through_library(clone_env, clone, capsys)
 
 @pytest.mark.parametrize("condition", ["live", "map", "unavailable"])
 def test_external_clone_condition_keeps_then_repeat_seal_retries(clone_env, clone, capsys, condition):
-    register(clone_env, str(clone.parent))
+    register(clone_env, f"{clone.parent} · lab · at seal")
     if condition == "live":
         clone_env.state["live"] = [(dev.path_key(clone / "src"), "cc-live")]
     elif condition == "map":
@@ -448,7 +522,7 @@ def test_external_clone_condition_keeps_then_repeat_seal_retries(clone_env, clon
 
 
 def test_clone_dry_run_and_retained_clone_accounts(clone_env, clone, capsys):
-    listed = register(clone_env, str(clone.parent))
+    listed = register(clone_env, f"{clone.parent} · lab · at seal")
     assert clone_env.manager("--dry-run") == 0
     assert "would remove" in capsys.readouterr().out
     assert not clone_env.wf.writes and clone.exists()
@@ -515,7 +589,7 @@ def test_project_map_paths_are_exact_and_accept_windows_spellings(clone_env, clo
     else:
         value += "-another"
     clone_env.state["map_text"] = f"Repository: `{value}`"
-    register(clone_env, str(clone.parent))
+    register(clone_env, f"{clone.parent} · lab · at seal")
     assert clone_env.run() == 0
     row = reply(capsys)["development_artifacts"]["paths"][0]
     protected = form not in ("subpath", "similar_name")
@@ -530,7 +604,7 @@ def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clo
     other = clone_env.wf.add("[ap:OTHER1]", "Other program", root_note())
     child = clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other)
     clone_env.wf.nodes[child]["completed"] = True  # same witness in either scry transport
-    register(clone_env, str(clone.parent))
+    register(clone_env, f"{clone.parent} · lab · at seal")
     assert clone_env.run() == 0
     row = reply(capsys)["development_artifacts"]["paths"][0]
     assert row["clones"][0]["status"] == "kept" and "OTHER1" in row["clones"][0]["detail"]

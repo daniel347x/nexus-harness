@@ -602,6 +602,13 @@ a guarded host restart, then the guarded pane-server restart and a desktop/phone
 Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
 recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
 arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
+Manager projection and host-row labels never take the conversation's `history_lock`.
+Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
+not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
+display-head caches use only their own short map lock, never held across file IO or conversation reads.
+The Programs inventory's existing poll skips a tick while that inventory is in flight.
+A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
+there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
 The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
 (`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session
@@ -1289,11 +1296,25 @@ renderer/parser and exact raw hash witnesses still read every body; nothing is c
 Refine context is unchanged. Bytes live only for this reader operation. An older host is never sent
 the verb; a refusal, skipped large frame or incomplete hint uses the existing paged per-frame `raw`
 path, so the pane works before the host's next guarded restart too.
-A read deadline returns 502 `read-failure` (*pane host read deadline; native execution untouched*):
+A transport read deadline returns 502 `read-failure` (*the App did not answer in 12 s*,
+with the host's answer time when already observed):
 it publishes nothing, discards no stored row set and never starts replay from event zero. Last-good
 history stays on screen with the quiet catching-up line; the next poll tries stored rows again.
 Only a genuine rows availability/integrity failure keeps the one replay retry with a renewed
-observer budget. Neither path changes native execution or Refine's frozen-prose checks.
+observer budget. A completed answer is returned even if the App finished it after that budget;
+there is no after-the-fact deadline discard, including after the replay retry.
+Neither path changes native execution or Refine's frozen-prose checks.
+The browser's own abort names the App too, never a host outage. An explicit host gap keeps the last
+list with *Claude host not answering since HH:MM:SS (a restart takes about 10 s)* and its list-as-of
+time; a network or App error alone does not claim the host is down. A departed card reader is not a
+broken card store. New Manager shows *Loading OpenCode models…* while the catalog is pending and
+the actual request error on failure, with no added timeout.
+Every new App log line, including printed diagnostics and traceback continuations, carries a local
+ISO timestamp and UTC offset at the existing startup log pipe. Each Claude list request writes one
+`claude list` line with its route, rows, `host_ms`, `app_ms`, `waited_ms`, outcome and `client_gone`.
+`host_ms` measures observed host IPC calls, including transport and response decoding, not host CPU;
+`waited_ms` is the Programs projection's history-lock wait, and `app_ms` is the remaining request time.
+Manager lists take no history-lock wait. Existing log retention and restart policy are unchanged.
 History has its own lane, separate from Manager Send, state, selection and controls. Each operation
 owns its observer deadline and row/frame staging; the host transport receives a per-call budget,
 never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.

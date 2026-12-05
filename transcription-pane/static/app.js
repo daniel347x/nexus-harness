@@ -2392,7 +2392,7 @@ async function openNewManager(here = false) {
 //   id=opc-pane@newManagerRuntime,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The runtime choice shared by ＋ New Manager and ↳ Sub-session selects native Claude or real OpenCode catalog/persona/variant choices through the shared searchable subscription-labelled saved/recent picker; chosen model and thinking survive re-reads. MCP status is informational and the current Manager is untouched. False when the catalog read failed.,
+//   comment=New Manager and sub-session share the runtime picker; an OpenCode catalog read visibly loads and reports its true failure without a new timeout. Model and thinking survive re-reads, MCP status stays informational and the current Manager is untouched.,
 // ]
 async function newManagerRuntime() {
   const openCode=nm('manager-new-runtime')?.value === 'opencode';
@@ -2400,6 +2400,7 @@ async function newManagerRuntime() {
   for (const id of ['claude-new-model','claude-new-effort']) { const label=nm(id)?.closest?.('label'); if (label) label.hidden=openCode; }
   if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
   if (!openCode) return true;
+  newManagerStatus('Loading OpenCode models…');
   try {
     const data=await openCodeManagerApi().request('launch-defaults'); state.ocLaunchCatalog=data.models;
     fillOpenCodeModels(nm('opencode-new-model'),nm('opencode-new-variant'),data.models);
@@ -3199,6 +3200,9 @@ async function claudeRequest(url, body, budgetMs = 12000, onTransport) {
     const data = JSON.parse(wire);
     if (!resp.ok) { const error = new Error(data.message || data.error || ('HTTP '+resp.status)); error.status = resp.status; throw error; }
     return data;
+  } catch(e) {
+    if(ctrl.signal.aborted && budgetMs!==null)throw Object.assign(new Error('the App did not answer in '+budgetMs/1000+' s'),{name:'AbortError'});
+    throw e;
   } finally { clearTimeout(timer); }
 }
 // @beacon[

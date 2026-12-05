@@ -531,12 +531,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return data;
   }
   async function request(url, body, {signal, budget=12000, backend='claude', onTransport}={}) {
+    let timedOut=false;
     // This observes HTTP, never cancels host work or permits a repeated Send.
     const controller = new AbortController(), cancel = () => controller.abort();
     signal?.addEventListener('abort',cancel,{once:true});
     if (signal?.aborted) cancel();
     // budget null sets no browser timer: an unjournaled required POST the server waits out a host restart for.
-    const timer = budget === null ? null : setTimeout(cancel,budget);
+    const timer = budget === null ? null : setTimeout(()=>{timedOut=true;cancel();},budget);
     try {
       const transport = reader ? fetch : globalThis.fetch.bind(globalThis), options = {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:controller.signal,
         ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})};
@@ -553,6 +554,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       envelope(data,null,backend);
       return data;
+    } catch(e) {
+      if(timedOut)throw Object.assign(new Error('the App did not answer in '+budget/1000+' s'),{name:'AbortError'});
+      throw e;
     } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
   }
   // Where a conversation's pages and tool bodies are read, and whose pages they must be: the selected
@@ -1001,7 +1005,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain, then merges the genuine OpenCode Manager rows (kind manager / manager true, never a title) from GET /api/opencode/programs?role=Manager, the list's Manager rows alone (a server without it answers 400 and is read whole), so both runtimes share one chip strip in managerOrder (Manager-Session number highest first, each primary before its sub-sessions; liveness never reorders). A saved/selected Manager is rebound by its own id whatever the window shows without downgrading an already newer bound Claude generation on the same targetRef: an OpenCode ses_ id is revalidated through GET /api/opencode/manager even when absent from the list. A good Claude read's Manager names are kept on the phone for ↳ (rememberClaudeNames). Refresh never wakes or selects a successor; a ＋ New Manager launch is adopted the moment its own id exists, and choosing another Manager meanwhile wins.,
+  //   comment=Complete the host Manager cursor chain and independently merge genuine OpenCode Managers in numbered-family order, preserving the selected exact identity without downgrading an already newer bound Claude generation on the same targetRef and keeping remembered Claude names. A failed read keeps the last rows with their as-of time and distinguishes an explicit host gap from App slowness. Refresh never wakes or chooses a successor; launch adoption and newer Manager choices keep their existing ownership.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -1018,7 +1022,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
         } while (cursor);
       } catch (e) { claudeError=e; }
-      state.claudeListError=claudeError ? claudeError.message : null;
+      if(claudeError) {
+        const gap=/(?:Claude host(?: reader)? not answering|host unavailable|connection refused)/i.test(claudeError.message);
+        if(gap)state.claudeListGapSince ??= Date.now();
+        state.claudeListError=(gap?'Claude host not answering since '+new Date(state.claudeListGapSince).toTimeString().slice(0,8)+' (a restart takes about 10 s)':claudeError.message)+
+          (state.claudeListAt?' · showing the list as of '+new Date(state.claudeListAt).toTimeString().slice(0,8):' · no earlier complete list read');
+      } else {state.claudeListError=null;state.claudeListGapSince=null;state.claudeListAt=Date.now();}
       if (!claudeError) rememberClaudeNames([...rows.values()]);
       // A Claude inventory failure must never hide first-class OpenCode Managers or drop the native cached/partial
       // rows: keep the last native list and continue with the independent OpenCode read.
@@ -1065,7 +1074,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         }
       }
       const notes=[];
-      if (claudeError) notes.push('Claude Managers unavailable: '+claudeError.message);
+      if (claudeError) notes.push(state.claudeListError);
       if (ocError) notes.push('OpenCode Managers unavailable: '+ocError);
       if (notes.length) notice(notes.join(' · ')+' · retrying',true,'list-status');
       else if (!state.managers.length) notice('No Managers found.',false,'list-status');
@@ -4355,12 +4364,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Phone sub-session opening keeps the existing newest-primary naming template and shared runtime choices. Its reason is a core box with the shared recorder Refine After-break Undo and RA&S; closing cuts before returning to the front box. Start captures the opening and launch choices without reading an old input store.,
+  //   comment=Phone sub-session opening keeps the newest-primary naming template, retains remembered Claude names when an App list read fails without declaring the host down, and shares runtime/model/thinking choices. Its reason is a core box with the shared recorder Refine After-break Undo and RA&S; closing cuts before returning to the front box. Start captures the opening and launch choices without reading an old input store; OpenCode/GPT remains available.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
     notice('',false,'new-status');
-    // Claude host down and no Claude chip listed: number from the Claude Managers this phone last saw as well.
+    // A failed App list read and no Claude chip listed: also use the names this phone last saw.
     const remembered=state.claudeListError && !state.managers.some(t=>backendOf(t) === 'claude') ? rememberedClaudeNames() : [];
     const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames).concat(remembered), next=order?.nextSub?.(names), form=$('sub-form');
     if (!next) {
@@ -4377,7 +4386,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     form.dataset.name=next.name;
     // An OpenCode catalog failure already said so here (newStatus writes this box while it is open): keep it in view.
     if ($('sub-status').dataset.error !== 'true')
-      subStatus((remembered.length ? 'Claude Managers are unavailable, so the number also counts the ones this phone last saw. ' : '')+
+      subStatus((remembered.length ? state.claudeListError+' · the number also counts the Managers this phone last saw. ' : '')+
         'Say the reason in its own box (Refine, After --- and RA&S work there as in the text box), choose the runtime, model and thinking, then Send: it starts '+next.name+' with the first message and your reason after it.');
     // Dan dictates the reason into its own box (a page without it: at the end of the first message, as before).
     const words=$('sub-added') || box;

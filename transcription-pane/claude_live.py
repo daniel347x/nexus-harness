@@ -348,6 +348,7 @@ class PaneHostClient:
         connection.close()
 
     def call(self, method, *, reader_deadline=None, **params):
+        started = time.monotonic()
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
         data = json.dumps({'method': method, 'params': params}).encode()
@@ -379,7 +380,8 @@ class PaneHostClient:
                     # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
                     # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
                     # _through_gap and run again receipt first; observers report it unavailable.
-                    raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent'
+                    raise HostGap(502, 'read-failure',
+                                  f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms'
                                   ) from RuntimeError('ReaderUnavailable: ' + message)
                 if reply.get('error') in ('ValueError', 'RuntimeError'):
                     raise ReaderError(409, 'refused', message)
@@ -523,6 +525,8 @@ class _OperationState(threading.local):
         self.rows_unreadable = set()
         self.frames, self.host_methods = {}, None
         self.start_check = None
+        self.last_host_ms = None
+        self.list_timing = None
 
 
 def _operation_field(name):
@@ -535,10 +539,10 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Nested reads share only their own thread-local budget and staging; queued observation checks its viewer at the history start, only real rows failures retry, and deadlines never discard retained indexes or publish unfinished reads.,
+#   comment=Nested reads share their thread-local transport budget and staging; completed answers return even when late, and a deadline names the App with an already observed host answer time. Only real rows failures retry; unfinished reads never publish or discard retained indexes.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
-    """Own one observer budget on the history, control, or lock-free observation lane."""
+    """Own one transport budget on the chosen lane; never discard a completed answer for lateness."""
     if fn is None:
         return lambda operation: reader_operation(operation, lane=lane)
     @wraps(fn)
@@ -553,6 +557,7 @@ def reader_operation(fn=None, *, lane='history'):
                     raise HistoryRequestGone()
             self._read_depth = depth + 1
             if depth == 0:
+                self._operation.last_host_ms = None
                 self._row_reads, self._rows_failed = {}, set()
                 self._row_origins = {}
                 self._rows_unreadable = set()
@@ -562,8 +567,6 @@ def reader_operation(fn=None, *, lane='history'):
             try:
                 try:
                     value = fn(self, *args, **kwargs)
-                    if time.monotonic() > self._deadline:
-                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 except (RowsUnavailable, TimeoutError, ReaderError) as error:
                     if depth != 0:
                         raise
@@ -577,7 +580,9 @@ def reader_operation(fn=None, *, lane='history'):
                             # RowsUnavailable. Time says nothing about projection integrity:
                             # publish nothing, keep every retained index and try rows next poll.
                             raise ReaderError(502, 'read-failure',
-                                'pane host read deadline; native execution untouched') from error
+                                 'the App did not answer in 12 s' +
+                                 (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
+                                  if self._operation.last_host_ms is not None else '')) from error
                         cause = cause.__cause__
                     if not isinstance(error, RowsUnavailable):
                         raise
@@ -586,8 +591,6 @@ def reader_operation(fn=None, *, lane='history'):
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)
                     value = fn(self, *args, **kwargs)
-                    if time.monotonic() > self._deadline:
-                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 if depth == 0:
                     self._publish_rows(value, fn.__name__)
                 return value
@@ -778,7 +781,9 @@ class ClaudeFacade:
             deadline = getattr(self, '_deadline', None)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
+            started = time.monotonic()
             value = self._client_call(self.client, method, deadline=deadline, **params)
+            self._operation.last_host_ms = (time.monotonic() - started) * 1000
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
             if method in ('state', 'list') and self.names is not None:
@@ -787,9 +792,13 @@ class ClaudeFacade:
         except ReaderError:
             raise
         except (HostNotSent, ConnectionError) as error:
-            raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
+        except TimeoutError as error:
+            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s' +
+                (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
+                 if self._operation.last_host_ms is not None else '')) from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._through_gap,
@@ -1262,7 +1271,15 @@ class ClaudeFacade:
         held mirror keeps, which get them per answer), failures as ReaderError."""
         try:
             def call(method, **request):
-                return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
+                started = time.monotonic()
+                try:
+                    value = self._client_call(client, method, deadline=started + 12, **request)
+                    self._operation.last_host_ms = (time.monotonic() - started) * 1000
+                    return value
+                finally:
+                    timing = self._operation.list_timing
+                    if timing is not None:
+                        timing['host_ms'] += (time.monotonic() - started) * 1000
             value = list_all(call, **params) if method == 'list' else call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
@@ -1272,8 +1289,12 @@ class ClaudeFacade:
             return value
         except ReaderError:
             raise
+        except (HostNotSent, ConnectionError) as error:
+            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
+        except TimeoutError as error:
+            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s') from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     def _held_read(self, health):
         """This Programs request's held rows (HeldRows.begin: the live set, then changes to its end), or None for
@@ -1459,7 +1480,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.sessions,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Page the ONE whole-unit inventory with each generation's public actual login and optional existing-read host-load facts; source/health reads stay outside control/history lanes, with unchanged cursors, universe, Manager/live rules and explicit native history.,
+    #   comment=Page the whole-unit inventory with unchanged cursors and membership; Manager summaries never take the conversation history lane and use host launch stamps, while Programs retains its existing projection lane. Public actual login and optional host-load facts ride the existing reads.,
     # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week'):
         """Read inventory sources independently, then issue the existing snapshot handles."""
@@ -1493,7 +1514,8 @@ class ClaudeFacade:
         Live mode excludes terminal records before ordering/paging, not after a history walk.
         host_row_fields supplies every record-derived display field; refs and live
         augmentation stay here and in _inventory_record.
-        Inventory and mirror host reads hold neither lane; only snapshot map access is locked.
+        Manager projection holds no history lane and reads no native creation stamp.
+        Inventory and mirror host reads hold neither lane; snapshot map access is short.
         View windows come from the one settings loader; the Manager picker's cosmetic host
         window still tolerates an older host or health outage without blocking rows.
         """
@@ -1546,9 +1568,12 @@ class ClaudeFacade:
                         pass
                     records = [r for r in records if r.get('role') == role]
                 placed = self._placed(records)   # Meta's index, read once, outside the history lane
-                # These native display seams may read files, never the host. They use
-                # only the history lane, not the maps/control lock.
-                with self.history_lock:
+                # Manager display projection uses host facts only. The Programs path
+                # retains its existing history lane; conversation correctness is unchanged.
+                waiting = time.monotonic()
+                with self.history_lock if role is None else nullcontext():
+                    if role is None and self._operation.list_timing is not None:
+                        self._operation.list_timing['waited_ms'] += (time.monotonic() - waiting) * 1000
                     self._learn_windows(records)
                     if role is None:
                         records = self._order_records(records)
@@ -2024,24 +2049,18 @@ class ClaudeFacade:
                         known[model] = window
 
     def _record_created(self, record):
-        """When the session was created (display order only): its own transcript's first record (a
-        fork's own launch message, never the base records it copied), else its generation start,
-        else its last activity; 0 when nothing is known."""
-        try:
-            stamp = self.history.created_for_uuid(record.get('native_uuid'), record.get('cwd'))
-        except Exception:  # noqa: BLE001 - an order stamp is cosmetic; never fail the list
-            stamp = None
-        if stamp is None:
-            stamp = self._host_generation_cutoff(record)
-        if stamp is None:
-            stamp = record.get('last_activity_at')
-        return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 else 0.0
+        """The host's own session launch stamp, then generation start or activity; never a transcript read."""
+        for key in ('first_launched_at', 'context_generation_started_at', 'last_activity_at'):
+            stamp = record.get(key)
+            if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
+                return float(stamp)
+        return 0.0
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar summary order: writable Managers then busy/waiting work and its launch ancestors before historical rows; newest activity/creation first within each priority. Creation remains the session's own transcript launch stamp, never copied fork history or its name.,
+    #   comment=Sidebar summary order: writable Managers then busy/waiting work and its launch ancestors before historical rows; newest activity/creation first within each priority. Creation comes from the host's own first launch, then generation start or activity, never a transcript scan or name.,
     # ]
     def _order_records(self, records):
         """Current work and its launch ancestors before history; Managers keep their first-page place.

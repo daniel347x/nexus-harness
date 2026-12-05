@@ -162,13 +162,15 @@ def turn(frame):
         if case == 'quota':
             info = {'status': 'rejected', 'rateLimitType': 'seven_day', 'resetsAt': int(time.time()) + 7200}
             emit({'type': 'rate_limit_event', 'session_id': sid, 'rate_limit_info': info})
-            complete(frame, 'Authentication refused; weekly quota rejected', True, rate_limit_info=info)
+            complete(frame, 'Authentication refused; weekly quota rejected', True, rate_limit_info=info,
+                     terminal_reason='api_error', api_error_status=429)
         elif case == 'transport':
-            complete(frame, 'Request timed out', True)
+            complete(frame, 'Request timed out', True, terminal_reason='api_error', api_error='no_response')
         elif case == 'monthly':
             complete(frame, 'Failed to authenticate: this login reached its time limit and cannot be renewed', True)
         else:
-            complete(frame, 'Authentication failed (401): private native detail', True)
+            complete(frame, 'Authentication failed (401): private native detail', True, terminal_reason='api_error',
+                     **({'api_error_status': 401} if case in ('generic', 'child', 'stale') else {}))
         return
     emit({'type': 'assistant', 'session_id': sid, 'message': {
         'id': 'fixture-call', 'model': model, 'stop_reason': 'end_turn', 'content': [],

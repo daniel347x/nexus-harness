@@ -246,10 +246,11 @@
       } catch(_) {return clock(seconds);}
     }
     async function pageTransport(url, options = {}, responseLimit = snapshot().limits.pageBytes) {
+      let timedOut=false;
       const ctrl = new AbortController(), abort = () => ctrl.abort(), {budgetMs=12000,...fetchOptions}=options;
       options.signal?.addEventListener('abort',abort,{once:true});
       if (options.signal?.aborted) ctrl.abort();
-      const timer=setTimeout(abort,budgetMs);
+      const timer=setTimeout(()=>{timedOut=true;abort();},budgetMs);
       try {
         const response=await fetch(url,{...fetchOptions,signal:ctrl.signal,cache:'no-store'});
         let text='';
@@ -260,8 +261,11 @@
             text+=decoder.decode();
           } catch(e) { await reader.cancel().catch(()=>{}); throw e; }
         } else { text=await response.text(); if(bytes(text)>responseLimit)throw new Error('history response limit; not cropped'); }
-        if(ctrl.signal.aborted)throw new Error('history request cancelled or timed out');
+        if(ctrl.signal.aborted)throw Object.assign(new Error('history request cancelled'),{name:'AbortError'});
         return {ok:response.ok,status:response.status,text:()=>text};
+      } catch(e) {
+        if(timedOut)throw Object.assign(new Error('the App did not answer in '+budgetMs/1000+' s'),{name:'AbortError'});
+        throw e;
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
     async function json(url,options,responseLimit) {
@@ -5211,7 +5215,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement and History's trimmed counts (loadTrimmed) (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A page may hold any number of rows. A first load paints its first page at once, then at most once every LIST_PAINT_MS while it walks (one coalesced repaint); a refresh matches its pages against one key set per walk, taken again only when another lane has replaced the list. A walk that completes paints at once and records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the poll skips an in-flight inventory and failures wait ten seconds without a retry burst. Last-good rows stay with distinct App slowness or host-gap words and their as-of time. Cards, Manager-family and trimmed counts keep independent reads; first-page/coalesced painting, native history and old-server fallback stay unchanged.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -5266,20 +5270,21 @@
         } while(cursor);
         due=null; // the complete list paints now, never a coalesced repaint after it
         if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
-        else {state.hostActivityAt=at;state.hostActivityFailure=null;}
+        else {state.hostActivityAt=at;state.hostActivityFailure=null;state.listHostGapSince=null;}
         const ids=new Set(rows.map(row=>row.sessionRef));
-        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;
+        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.inventoryAt=at;
         state.listView=selectedView;inventory(); // the view this whole list was read for (🔒's count trusts only a whole Everything live)
         message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {due=null;if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
-        // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
-        if(e.code===409)state.listRetry=(state.listRetry || 0)+1;
-        message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}
+        const gap=slowRead(e)==='host';
+        if(gap)state.listHostGapSince ??= Date.now();
+        const reason=gap?'Claude host not answering since '+clock(state.listHostGapSince/1000)+' (a restart takes about 10 s)':'List read: '+e.message;
+        message('sessions-status',reason+(state.inventoryAt?' · showing the list as of '+clock(state.inventoryAt/1000):' · no earlier complete list read')+' · ⟳ starts a new scan.',true);}}
       if(generation===state.listGeneration){
-        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+(state.listRetry>0 && state.listRetry<4?500:10000);controls();}
+        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();}
     }
     // @beacon[
     //   id=opc-pane@pollHostActivity,
@@ -5895,9 +5900,14 @@
     // ------------------------------------------------------------- resync in place
     // A read the server refused (identity, schema, a limit), as opposed to one that was slow or went unanswered.
     function refusedRead(e) { return [400,403,404,409,413].includes(e?.code) || /schema|identity|limit/.test(e?.message || ''); }
-    // A read that was slow or went unanswered (a 5xx: the server's own deadline or the host unavailable; a timed-out
-    // or cancelled request; the network). Only these are "catching up"; any other failure keeps its own wording.
-    function slowRead(e) { return (Number.isInteger(e?.code) && e.code >= 500) || ['AbortError','TypeError'].includes(e?.name) || /timed out/.test(e?.message || ''); }
+    // Distinguish an explicit host gap from the App's unanswered request; both remain transient
+    // for conversation catching-up. A network failure alone proves nothing about the host.
+    function slowRead(e) {
+      const text=e?.message || '';
+      if(/(?:Claude host(?: reader)? not answering|host unavailable|connection refused)/i.test(text))return 'host';
+      if(e?.name==='AbortError' || /(?:the App did not answer|pane host read deadline|timed out)/i.test(text))return 'app';
+      return ((Number.isInteger(e?.code) && e.code>=500) || e?.name==='TypeError')?'transport':false;
+    }
     // @beacon[
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,

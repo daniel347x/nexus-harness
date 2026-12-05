@@ -1357,7 +1357,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Keeps initialized route evidence distinct from native Max proof and stamps each rate observation with its own generation and account. Extra usage is not API billing.,
+    #   comment=Projects primary lifecycles and same-key Workflowy outcomes while isolating Agent scopes. Retains typed assistant errors with their generation and turn for terminal supervision; rate observations keep their generation and account. Initialized route evidence is distinct from native Max proof and extra usage is not API billing.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1647,6 +1647,13 @@ class NativeSession:
                     self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'assistant':
             from .context import input_tokens
+            # The CLI's result repeats API status/kind, but not the generic assistant
+            # error discriminant or its parameters. A later ordinary assistant clears it.
+            assistant_error = {
+                'generation': self.generation, 'turn_start': turn_start, 'cursor': cursor,
+                **{key: event[key] for key in ('error', 'api_error', 'api_error_status',
+                    'api_error_type', 'api_error_code', 'api_error_params') if key in event},
+            } if event.get('is_api_error_message') is True or event.get('error') else None
             if annual:
                 self.host.supervisor.observe_annual_auth(self, event, cursor, turn_start)
             message = event.get('message') or {}
@@ -1682,7 +1689,7 @@ class NativeSession:
                     'measured_at': prior.get('measured_at') if same else time.time(),
                     'cursor': cursor, 'source': 'host completed assistant model-call usage'})
             self.update(last_assistant_model=event.get('message', {}).get('model'),
-                        last_assistant_cursor=cursor)
+                        last_assistant_cursor=cursor, last_assistant_error=assistant_error)
             self.verify_model_witness(event.get('message', {}).get('model'), cursor)
         elif typ == 'rate_limit_event':
             if (annual and (not (self.record.get('annual_initialize') or {}).get('accepted')
@@ -4930,7 +4937,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=Route one additive antigravity operation through the existing service and dedicated ACP owner before Claude dispatch; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts. Health merges attached capabilities. After SIGTERM only read-only verbs enter while already admitted writers drain.,
+#   comment=Route Antigravity through its dedicated owner before Claude dispatch, including stored changes select and inputs while stopping; existing Catalog reads, native controls, accounts, observations and exact Send barriers retain their contracts and health merges attached capabilities.,
     # ]
     async def dispatch(self, packet, reply=None):
         method, params = packet.get('method'), packet.get('params', {})
@@ -4938,7 +4945,7 @@ class Host:
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
-            if self.stopping and operation not in ('state', 'list', 'receipt', 'context'):
+            if self.stopping and operation not in ('state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs'):
                 raise RuntimeError('host stopping; mutating work not admitted')
             return await self.antigravity.dispatch(**params)
         if self.stopping and method not in {

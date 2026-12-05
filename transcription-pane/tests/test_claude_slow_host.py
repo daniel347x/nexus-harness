@@ -121,7 +121,7 @@ class SlowHostSelectionTests(unittest.TestCase):
             with self.assertRaises(ReaderError) as error:
                 self.reader.events(targetRef=self.row['targetRef'])
             self.assertEqual((error.exception.code, error.exception.status), (502, 'read-failure'))
-            self.assertEqual(str(error.exception), 'pane host read deadline; native execution untouched')
+            self.assertRegex(str(error.exception), r'^the App did not answer in 12 s(?:; the host answered in \d+ ms)?$')
             self.assertEqual((discard.call_count, publish.call_count), (0, 0))
         self.assertIs(self.reader.indexes[EX], retained)
         self.assertGreater(self.clock.now-start, 12)

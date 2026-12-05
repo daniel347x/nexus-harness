@@ -4,8 +4,10 @@ Each periodic pass of the host runs once, directly, on an in-process ``Host`` (n
 fixture store of N finished records whose journal tables grow with them in the live store's proportion, while the
 cost test's ``Meter`` counts SQLite's steps and the host code's Python events, wall time beside them. B8's bound:
 the same work at 100,000 as at 1,000 (``test_claude_cost_reads.check``: within 1.2 times plus 1,000, and at most
-``b`` at every size). ``start`` measures ``Host(...)`` itself on each store (B7's "independent of history"; Python
-events and wall time: the store's connection does not exist yet to count steps on).
+``b`` at every size). ``start`` measures ``Host(...)`` itself on each store as a later start, once ``hosts`` has built
+every card (B7's "independent of history": a first start is owed a whole walk by design): the metered start's Python
+events (the store's connection does not exist yet to count steps on) and the least wall of three further starts, taken
+on a memory-backed copy when the machine has one (``timed_copies``).
 
 The journal tables, per 5,459 records (read-only census of the live store, 2026-11-28 07:10 EST): ``recoveries`` 7
 rows, ``quota_checks`` 63, ``observer_recoveries`` 59; and, for line E's passes and start (asked at [ap:BQKQDF]
@@ -26,10 +28,13 @@ import json
 import math
 import os
 import random
+import shutil
 import sqlite3
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -177,6 +182,41 @@ def hosts(stores):
         close(host)
 
 
+def memory_backed(path):
+    """True when ``path`` lies on a tmpfs (``/proc/mounts``), where a file's sync costs no disk latency."""
+    try:
+        name = os.path.realpath(path)
+        mounts = [line.split() for line in Path('/proc/mounts').read_text().splitlines()]
+    except (OSError, ValueError):
+        return False
+    covering = [mount for mount in mounts if len(mount) >= 3
+                and (name == mount[1] or name.startswith(mount[1].rstrip('/') + '/'))]
+    return bool(covering) and max(covering, key=lambda mount: len(mount[1]))[2] == 'tmpfs'
+
+
+@pytest.fixture
+def timed_copies(tmp_path, stores):
+    """A private directory for ``start``'s timed copies: on the machine's memory-backed filesystem when it has one with
+    room (Linux ``/dev/shm``, a tmpfs), else ``tmp_path``; never a skip. Its name is this test's own (no shared name
+    under ``--parallel``), and teardown removes it, a failure too.
+
+    Why: the test asks whether a start's WORK scales with the store. A start's disk syncs (the commits, the start
+    receipt, the directory syncs) are a fixed cost, one the events leg already counts; on a loaded ext4 temp root they
+    add 12 to 85 ms of random latency at both sizes, noise for that question and enough to red the wall at one size and
+    not the other ([ap:Y2L1BM]). On tmpfs the wall is the start's own work."""
+    shared, made = Path('/dev/shm'), None
+    try:
+        room = os.statvfs(shared)
+        need = 3 * max(os.path.getsize(root / 'host.sqlite3') for root in stores.values())  # a copy, its WAL, and room
+        if memory_backed(shared) and room.f_bavail * room.f_frsize > need:
+            made = Path(tempfile.mkdtemp(prefix='claude-cost-passes-', dir=shared))
+    except OSError:
+        made = None
+    yield made or tmp_path
+    if made is not None:
+        shutil.rmtree(made, ignore_errors=True)
+
+
 def inside_loop(work):
     """Run ``work()`` (a coroutine or a plain call) in a fresh loop; tasks it creates are cancelled unrun."""
     async def run():
@@ -208,10 +248,17 @@ def test_a_clock_pass_costs_the_same_whatever_is_kept(item, hosts, record_proper
 # reads no history (no requeue, no result-copy scan, no stream-end count): 233 events at 1,000 against 3,443 at 100,000,
 # where the cache made 1.7 million. Line E leg 5 ([ap:BQKQDF] 128(2)): the start admission reads the operation rows the
 # agenda's transition kind names and those past its position, each by key, never every operation row.
-def test_start_costs_the_same_whatever_is_kept(stores, tmp_path, record_property):
+# A later start only: ``hosts`` has opened each store once and built every card, so this start walks by index. A store
+# no host has opened is owed its first start, which by design reads every record (a first build is pending, so
+# ``Host.walk_at_start`` answers None), and that start's work grows with the store ([ap:4L7C80]).
+# Its wall is the least of three further starts on the copy, as every other pass's is (``Meter.measure``: ``walls=3``,
+# its ``before`` closing the previous host outside the timer): one sample of this sync-bound start is noise in either
+# direction under load ([ap:TQC0PB]). The copies live where ``timed_copies`` puts them, and for the reason it gives
+# ([ap:Y2L1BM]).
+def test_start_costs_the_same_whatever_is_kept(hosts, stores, timed_copies, record_property):
     measured = {}
     for n, root in stores.items():
-        copy = tmp_path / f'start-{n}' / 'state'  # its own copy: the pass meter's hosts hold each store's host lock
+        copy = timed_copies / f'start-{n}' / 'state'  # its own copy: the pass meter's hosts hold each store's host lock
         copy.mkdir(parents=True)
         source = sqlite3.connect(f'file:{root / "host.sqlite3"}?mode=ro', uri=True)
         target = sqlite3.connect(copy / 'host.sqlite3')
@@ -222,9 +269,14 @@ def test_start_costs_the_same_whatever_is_kept(stores, tmp_path, record_property
             target.close()
         meter = cost.Meter([])
         opened = []
-        _, work = meter.measure(lambda: opened.append(host_on(copy)), walls=0)
-        for host in opened:
-            close(host)
+
+        def shut():  # the host an earlier run left open holds the copy's host lock: closed outside every timer
+            for host in opened:
+                close(host)
+            opened.clear()
+
+        _, work = meter.measure(lambda: opened.append(host_on(copy)), walls=3, before=shut)
+        shut()
         measured[n] = (0, work)
     record_property('cost', json.dumps({n: work for n, (_, work) in measured.items()}))
     problems = cost.check(cost.Case('start', ask=None, rows=None, a=0, b=float('inf')), measured)

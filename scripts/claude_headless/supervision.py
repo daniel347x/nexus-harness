@@ -115,9 +115,16 @@ def clear_stale_native_markers(record: dict) -> dict:
 #   id=opc@classify_native_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies terminal envelopes only. The native sign-in time limit is a typed fact, distinct from ordinary auth and quota. An authorized abort remains an interrupt; tool errors and denials are not task verdicts.,
+#   comment=Chooses terminal handlers from native result fields and the same turn's primary assistant and rate evidence. Unknown failures escalate. The existing sign-in time-limit and untyped configuration wording remain explicit CLI schema gaps; tool receipts are not task verdicts.,
 # ]
-def classify_result(event, explicit_interrupt=False):
+def classify_result(event, explicit_interrupt=False, *, assistant_error=None, rate_limit_info=None):
+    """Classify native terminal facts, never general failure prose.
+
+    Claude Code 2.1.332 repeats API status/kind on a success-subtype error result, but its
+    primary assistant owns the generic error discriminant and API parameters. Only a
+    result ending on ``api_error`` can use that same-turn assistant evidence. The two
+    existing wording rows without a complete native discriminant stay unchanged below.
+    """
     subtype = str(event.get('subtype', ''))
     terminal = str(event.get('terminal_reason', ''))
     errors = event.get('errors')
@@ -125,37 +132,69 @@ def classify_result(event, explicit_interrupt=False):
     if not error:
         return {'category': 'turn_receipt', 'handler': 'retain', 'terminal_error': False,
                 'task_acceptance': 'unjudged'}
-    text = '\n'.join([str(event.get('result') or ''), json.dumps(errors or [])]).lower()
+    assistant = assistant_error if terminal == 'api_error' and isinstance(assistant_error, dict) else {}
+    # These fields are copied from the ending assistant by the CLI. A different explicit
+    # result cause cannot borrow an earlier assistant's generic error discriminant.
+    if any(event.get(key) is not None and event[key] != assistant.get(key)
+           for key in ('api_error', 'api_error_status', 'api_error_type')):
+        assistant = {}
+    status = event.get('api_error_status')
+    if type(status) is not int:
+        status = assistant.get('api_error_status')
+    api_kind = event.get('api_error') or assistant.get('api_error')
+    api_type = event.get('api_error_type') or assistant.get('api_error_type')
+    error_kind = assistant.get('error')
+    params = assistant.get('api_error_params')
+    params = params if isinstance(params, dict) else {}
+    rate = rate_limit_info if isinstance(rate_limit_info, dict) else {}
     fields = [event.get('result'), *(errors if isinstance(errors, list) else [errors])]
+    # No stream discriminant distinguishes a time-limited login from another auth failure.
+    # Keep this exact existing row until the CLI carries that distinction.
     expiry = any(isinstance(value, str) and
                 (value.lower().strip() in (LOGIN_TIME_LIMIT, 'failed to authenticate: ' + LOGIN_TIME_LIMIT)
                  or value.lower().lstrip().startswith(
                      (LOGIN_TIME_LIMIT + '.', 'failed to authenticate: ' + LOGIN_TIME_LIMIT + '.')))
                  for value in fields)
-    if explicit_interrupt and (terminal in ('interrupted', 'aborted') or terminal.startswith('aborted_')
-                               or 'interrupt' in text):
+    if explicit_interrupt and terminal in ('interrupted', 'aborted', 'aborted_streaming', 'aborted_tools'):
         category, handler = 'interrupted', 'record_only'
     elif expiry:
         return {'category': 'login_expiry', 'handler': 'alert_no_retry', 'terminal_error': True,
                 'expiry_basis': 'native_time_limit', 'task_acceptance': 'unjudged'}
-    elif re.search(r'not logged in|authentication|failed to authenticate|unauthorized|\b401\b|invalid api.?key|oauth|token expired', text):
+    elif (status == 401 or api_type == 'authentication_error'
+          or error_kind in ('authentication_failed', 'oauth_org_not_allowed')):
         category, handler = 'auth', 'alert_no_retry'
-    elif re.search(r'usage credits|extra usage|credit balance|billing|payment|spend limit|entitlement|not entitled|\b402\b|\b403\b', text):
+    elif (status in (402, 403) or error_kind == 'billing_error' or api_type == 'billing_error'
+          or api_kind in ('model_requires_usage_credits', 'long_context_credits_required')):
         category, handler = 'financial_entitlement', 'alert_no_retry'
-    elif re.search(r'context|prompt is too long|too many tokens', text) or 'context' in subtype:
+    elif (terminal in ('blocking_limit', 'prompt_too_long', 'rapid_refill_breaker')
+          or api_kind in ('message_over_context_limit', 'autocompact_thrashing')
+          or event.get('stop_reason') == 'model_context_window_exceeded'
+          or api_kind == 'max_output_tokens' and params.get('cut') == 'context_window'):
         category, handler = 'context', 'continuation_needed'
-    elif 'max_turns' in subtype or re.search(r'maximum number of turns|turn limit', text):
+    elif subtype == 'error_max_turns' or terminal == 'max_turns':
         category, handler = 'turn_limit', 'continuation_needed'
-    elif 'budget' in subtype or re.search(r'budget|maximum cost', text):
+    elif subtype == 'error_max_budget_usd' or terminal == 'budget_exhausted':
         category, handler = 'budget', 'configuration_needed'
-    elif re.search(r'unknown option|invalid (?:config|argument|setting)|configuration error', text):
+    elif event.get('startup_failure_reason') in (
+            'managed_settings_invalid', 'proxy_invalid', 'config_file_invalid',
+            'initialize_not_first', 'managed_settings_not_delivered', 'initialize_fields_not_delivered'):
         category, handler = 'invalid_config', 'configuration_needed'
-    elif re.search(r'\b429\b|\b529\b|overloaded|hit your .*limit|quota|rate.?limit', text):
+    elif (status in (429, 529) or error_kind in ('rate_limit', 'overloaded')
+          or api_kind == 'usage_limit_reached' or api_type == 'rate_limit_error'
+          or terminal == 'api_error' and rate.get('status') == 'rejected'
+             and not (status or api_kind or api_type or error_kind)):
         category, handler = 'capacity_quota', 'wait_continue_once'
-    elif re.search(r'\b500\b|request timed out|response stream was malformed', text):
+    elif (status == 500 or error_kind == 'server_error' or api_type == 'timeout_error'
+          or api_kind in ('no_response', 'connection_failed', 'stream_idle_timeout', 'gateway_content_type')):
         category, handler = 'native_api', 'escalate'
     else:
-        category, handler = 'unknown', 'escalate'
+        # Unknown CLI options can exit on stderr alone. There is no typed result equivalent
+        # for this whole legacy row; retain its existing match, only after native facts.
+        text = '\n'.join([str(event.get('result') or ''), json.dumps(errors or [])]).lower()
+        if re.search(r'unknown option|invalid (?:config|argument|setting)|configuration error', text):
+            category, handler = 'invalid_config', 'configuration_needed'
+        else:
+            category, handler = 'unknown', 'escalate'
     return {'category': category, 'handler': handler, 'terminal_error': True,
             'task_acceptance': 'unjudged'}
 
@@ -381,7 +420,7 @@ class Supervisor:
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Classifies the terminal result. Stored sign-in expiry and a confirmed primary annual auth failure can enter exact recovery. An auth hint alone is not a failure; weekly lockout and ordinary capacity keep their own paths.,
+    #   comment=Classifies terminal results with current-generation and same-turn typed primary assistant and rate facts. Stored sign-in expiry and confirmed annual auth retain exact recovery; unknown errors escalate and weekly lockout keeps its existing halt.,
     # ]
     def result(self, session, event, cursor, mids, summary, *, turn_start=None):
         from .accounts import ANNUAL_AUTH_FAILED, ANNUAL_OAUTH
@@ -390,7 +429,15 @@ class Supervisor:
         binding = record.get('credential_binding') or {}
         annual = binding.get('mode') == ANNUAL_OAUTH
         interrupted = bool(session.record.get('interrupt_authorized'))
-        classification = classify_result(event, interrupted)
+        assistant = record.get('last_assistant_error') or {}
+        if not (turn_start and assistant.get('generation') == session.generation
+                and assistant.get('turn_start') == turn_start):
+            assistant = {}
+        rate_cursor = record.get('last_rate_limit_cursor')
+        rate = record.get('last_rate_limit_info') if (
+            rate_cursor and turn_start and record.get('last_rate_limit_generation') == session.generation
+            and self.store.parse_cursor(rate_cursor) > self.store.parse_cursor(turn_start)) else None
+        classification = classify_result(event, interrupted, assistant_error=assistant, rate_limit_info=rate)
         candidate = record.get('annual_auth_candidate') if annual else None
         if candidate:
             session.update(annual_auth_candidate=None)
@@ -400,12 +447,11 @@ class Supervisor:
             classification.pop('expiry_basis')
         # The result itself can carry an explicit rejected usage window. Do not treat that
         # outcome as a failed login, even if its prose also mentions authentication.
-        result_rate = event.get('rate_limit_info')
+        params = assistant.get('api_error_params') if event.get('terminal_reason') == 'api_error' else None
+        result_rate = event.get('rate_limit_info') or (
+            params.get('rate_limit_info') if isinstance(params, dict) else None)
         lockout = usage_lockout(result_rate, self.clock())
-        rate_cursor = record.get('last_rate_limit_cursor')
-        rate = record.get('last_rate_limit_info') if annual and rate_cursor and turn_start and (
-            self.store.parse_cursor(rate_cursor) > self.store.parse_cursor(turn_start)) else None
-        quota = (lockout or (annual and (event.get('error_status') in (429, 529) or any(
+        quota = (lockout or (annual and (event.get('api_error_status') in (429, 529) or any(
             isinstance(info, dict) and info.get('status') == 'rejected' for info in (result_rate, rate)))))
         if (candidate and self.host.sessions.get(session.sid) is session
                 and candidate['generation'] == session.generation and candidate['binding'] == binding
@@ -466,7 +512,7 @@ class Supervisor:
         background = not user_origin(event.get('origin'))
         incident = self.incident(session.record, category, handler, cursor, mids, summary,
                                 attention=handler not in ('record_only', 'wait_continue_once') or background)
-        lockout = (usage_lockout(event.get('rate_limit_info') or session.record.get('last_rate_limit_info'),
+        lockout = (usage_lockout(result_rate or session.record.get('last_rate_limit_info'),
                                  self.clock()) if handler == 'wait_continue_once' else None)
         if lockout:
             # A usage-limit turn halts; nothing continues it.
@@ -474,6 +520,8 @@ class Supervisor:
             return
         if handler == 'wait_continue_once' and not background and mids and all(self.store.get('receipts', session.sid, m) for m in mids):
             metadata = dict(event)
+            if result_rate:
+                metadata.setdefault('rate_limit_info', result_rate)
             rate_info = session.record.get('last_rate_limit_info') or {}
             if rate_info.get('status') in ('rejected', 'limited', 'rate_limited', 'blocked'):
                 metadata.setdefault('rate_limit_info', rate_info)

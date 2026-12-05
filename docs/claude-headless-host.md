@@ -653,19 +653,34 @@ Only a failure no session explains (the recovery journal unreadable) sets health
 the guarded restart reports it, never refuses on it. A collection that fails on storage marks only its
 own session; any other collection failure is its supervision attention.
 
-Registry (`supervision.classify_result`), applied only to terminal result error envelopes:
+Registry (`supervision.classify_result`), applied only to terminal result error envelopes.
+Native result fields choose the handler. The latest primary assistant's typed error and
+parameters are used only for the same generation and turn ending with `terminal_reason:api_error`;
+child frames, earlier turns, an intervening ordinary assistant or a different explicit result
+API cause cannot supply that evidence.
+Only a rejected rate observation from this turn can supply a missing API cause, never an
+allowed/warning observation or a rejection overriding another typed failure.
 
 | Match | Handler |
 |---|---|
 | authorized interruption + interrupted/aborted/`aborted_*` native reason (2.1.300 ends an interrupted retry with `aborted_streaming`) | record; no continue |
 | native sign-in time limit, or terminal auth plus matching native grant clearance | retain typed expiry; only an exact bound failure can hand off |
-| not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
-| entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
-| context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
-| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
-| observed 500/timeout/malformed response, or unknown terminal error | durable escalation |
+| `api_error_status:401`, `api_error_type:authentication_error`, or primary assistant `error:authentication_failed/oauth_org_not_allowed` | alert Dan; no auth changes/respawn |
+| typed billing error, status 402/403, or `api_error:model_requires_usage_credits/long_context_credits_required` | alert Dan; no purchase/overage/fallback |
+| `terminal_reason:blocking_limit/prompt_too_long/rapid_refill_breaker`, typed context API kind or context-window stop/cut | continuation needed; escalate, never auto-compact |
+| `subtype:error_max_turns` / `terminal_reason:max_turns`; `subtype:error_max_budget_usd` / `terminal_reason:budget_exhausted` | continuation / configuration needed |
+| known configuration `startup_failure_reason`, including `config_file_invalid` | configuration needed |
+| status 429/529, typed rate-limit/overload error, `api_error:usage_limit_reached`, or this turn's rejected rate observation with no other typed API cause | wait, one new UUID `continue`; a usage-limit lockout (below) halts instead |
+| typed native API/transport error, or an unrecognised terminal failure | durable escalation |
 
-Both `result` text and `errors[]` matter; `subtype:success` may have `is_error:true`. Denials/tool errors
+`subtype:success` may have `is_error:true`; a nonempty `errors[]` also denotes an error.
+General `result` / `errors[]` wording never chooses a handler. Two existing wording rows
+remain because CLI 2.1.332 has no complete stream discriminant: the exact native sign-in
+time-limit sentence (ordinary authentication failure does not distinguish expiry), and
+the legacy invalid-config/unknown-option match (unknown options can exit on stderr without
+a typed result). The configuration fallback runs only when native fields did not decide.
+These are unresolved schema gaps, not new regexes, retries or refusals.
+Denials/tool errors
 remain beside results, never algorithmic task failure (negative tests may expect them).
 `origin.kind:task-notification` synthetic results are separate; first main result is not background
 settlement. Every result has `task_acceptance:unjudged`.
@@ -1700,6 +1715,59 @@ run/artifact paths. Full proof arrays stay in the existing host records and expl
 inspection (potentially large; redirect to a file). Result tails and numeric wait outcomes are unchanged.
 Operator output retains delivery and context qualifications. Fresh workers are this release's scope:
 public native resume/load/fork are deferred, with the original record, Result and evidence retained.
+
+A gone native owner never reports its historical own turn as running: positive settled completion
+still gives `done`, otherwise `attention` explains the unsettled exit. `own_turn` remains history.
+Socket occupancy is the stored-fact projection `oc_agy.socket_occupied(record)`, not another phase
+oracle. Gone releases only with matching host `owner_evidence`: the recorded process witness was
+checked absent and the existing run-directory owner lock was checked unheld. A missing witness,
+run directory or lock supplies no absence proof; unknown ownership remains occupied. These checks
+belong to native exit and reconstruction, never to a feed or CLI read.
+
+**Stored Antigravity feed** (`health.antigravity_feed: 1`, contract [ap:BSHD66]): the same
+`antigravity` method adds three read-only operations, also admitted while the host is stopping:
+
+| Operation | Parameters | Answer |
+| --- | --- | --- |
+| `changes` | `since=0`, `limit=200` (nonnegative version, positive row limit; no additional cap) | `{store, version, has_more, rows: [AgyCard]}` |
+| `select` | `by: program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
+| `inputs` | exact `execution_id`, optional receipt UUIDs `seen`, `newest` | `{complete, inputs}` |
+
+`agy_put` atomically advances a backend-only version on every native record kind, including
+plain execution saves that have no event. `agy_meta` and `agy_versions` are separate from Claude's
+Catalog, cards and sessions. Changes are ordered by `(version, host_uuid)`; the returned `version`
+is complete through the last row while `has_more`, otherwise through the store's head, exactly
+like Catalog `changes`. Pass it as the next `since`; a different `store` identity needs a full resync.
+Selection compares the stored program AP handle and parent launch string verbatim (Claude and
+OpenCode parents work); only socket uses Catalog `socket_core` normalization. Selection has no age window.
+
+An AgyCard carries `id`, `execution_id`, `backend`, `native_session_id`, `generation`, `role`, `agent`,
+`model`, `effort`, `program`, `socket`, `parent`, `labels`, `created`, `recency`, `last_input_uuid`,
+`last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
+`own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,
+`delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known, source}`,
+`terminal_error` and `reasons`. Freshness is explicit: `version` and `agy_version` are the row's native
+change version; `updated_at` is the stored execution's last-write time in epoch seconds, null for
+pre-feed history until its next write. `created` and `recency` also use epoch seconds.
+`busy` means phase starting or running; attention can be not busy yet still occupied.
+Phase keeps its six native values; a missing id is an empty selection, never a new native phase.
+
+Cards project stored host facts and `Delivery.report` only, even for live rows: no transcript stat/read,
+context report, observation, reconciliation, receipt mutation or delivery refresh. Hooks, ACP and the
+existing explicit state/context operations retain observation ownership; file progress alone does not
+advance a feed card until an owner stores it. Delivery `source` is `stored host delivery report`, read
+with the card's version and last-write time. `Delivery(create=False)` makes no filesystem calls and leaves
+the report unchanged: unknown stored coverage is incomplete, while positive stored receipts retain their
+qualification even if an artifact directory is now absent. Input rows are ordered by `(accepted_at, message_uuid)`,
+strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).
+Each row is `{id, generation, accepted_at, status, consumed, completed, stamp, read}`, with `read`
+projecting native consumption. Missing or reversed boundaries, or an absent execution, return
+`complete: false` and no inputs; no input text is exposed.
+
+Terminal errors are `{category, message}` or null. Categories are `provider`, `protocol`, `runtime`,
+`delivery`, `interrupted` and `unknown`; legacy strings still read as runtime errors, never inferred
+interruptions. Explicit native cancellation can report interrupted. Existing operation defaults and
+shapes otherwise remain unchanged.
 
 Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
 **same live ACP process**, native conversation, generation, private context binding and applied choices;

@@ -472,6 +472,12 @@ def test_attention_keeps_independent_live_or_uncertain_socket_occupancy(host, mo
 @pytest.mark.parametrize("owner", ["owned", "gone"])
 def test_positively_settled_attention_releases_its_socket(host, monkeypatch, owner):
     record = attention_record(owner=owner)
+    if owner == "gone":
+        record.update(generation=1, run_dir="/fixture/native run",
+                      process_witness={"pid": 123456, "start_ticks": "123", "boot_id": "fixture boot"})
+        record["owner_evidence"] = {
+            "process_witness": dict(record["process_witness"]), "generation": 1,
+            "run_dir": record["run_dir"], "process_checked": True, "process_absent": True, "lock_held": False}
     assert record["phase"] == "attention"
     monkeypatch.setattr(oc_agy, "sessions_on_socket", lambda socket: [record])
     row, = oc_seat.agy_session_rows(SOCKET)
