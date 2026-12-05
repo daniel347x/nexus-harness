@@ -36,6 +36,7 @@
 /* The phone reads in one place: the block's summary heads the message's scroller in its pill's colour, and the pills share one row with the tick and Drop. */
 .opc-reply-strip { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .opc-reply-strip[hidden] { display: none; }
+.opc-note-editor[data-layout="sheet"].opc-reply .opc-note-panel[data-message="large"] > .opc-reply-strip { display: none; }
 .opc-reply-strip .opc-reply-pills { flex: 1 1 0; }
 .opc-reply-strip .opc-reply-card { flex: none; max-height: none; padding: 0; border: 0; background: none; }
 .opc-reply-strip .opc-reply-tick-words { display: none; }

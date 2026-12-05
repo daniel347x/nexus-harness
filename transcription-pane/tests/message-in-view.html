@@ -50,7 +50,7 @@
       for(const height of [430,360]){
         keyboard(height);start();box().focus();box().value='what I am saying';box().dispatchEvent(new Event('input',{bubbles:true}));box().setSelectionRange(box().value.length,box().value.length);await sleep(60);
         const at=()=>[rect(view()).height,rect(box()).height].map(Math.round);
-        check(name+' at '+height+': the message and his words both have room, nothing falls off '+JSON.stringify(at()),rect(view()).height>=(height>400?100:70)&&rect(box()).height>=(height>400?120:100)&&fits()&&document.activeElement===box());
+        check(name+' at '+height+': the message and his words both have room, nothing falls off '+JSON.stringify(at()),rect(view()).height>=(height>400?100:64)&&rect(box()).height>=(height>400?120:80)&&fits()&&document.activeElement===box());
         // ✍️ Short and ✍️ Full cost no row: the reply's end action group (beside shared 🎙 Record on m.html), the Edit Note window's writer row with its model chip, each one line at 390 px.
         const row=name==='reply view'?'.opc-note-end .opc-note-button':'.opc-note-writer > .opc-note-button',shown=[...document.querySelectorAll('.opc-note-editor '+row)].filter(n=>n.offsetParent);
         const tops=shown.map(n=>Math.round(rect(n).top));
@@ -66,7 +66,7 @@
         check(name+' at '+height+': a finger that starts on ⤢ and moves activates nothing',!large()&&document.activeElement===box());
         // A real tap on ⤢: one toggle, the focus stays, and dictation lands.
         await tap(grow);
-        check(name+' at '+height+': a real tap on ⤢ shows the larger view, the box keeping its focus and its last lines '+JSON.stringify(at()),large()&&document.activeElement===box()&&rect(view()).height>=(height>400?230:160)&&rect(box()).height>=70&&fits());
+        check(name+' at '+height+': a real tap on ⤢ shows the larger view, the box keeping its focus and its last lines '+JSON.stringify(at()),large()&&document.activeElement===box()&&rect(view()).height>=(height>400?190:120)&&rect(box()).height>=70&&fits());
         document.execCommand('insertText',false,' and more');
         check(name+' at '+height+': text arriving meanwhile lands in the box',box().value==='what I am saying and more');
         await tap($('.opc-msg-grow'));

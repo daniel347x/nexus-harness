@@ -632,7 +632,7 @@
   //   id=opc-pane@noteComposerPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Paint the shared note's controls from its core pill and ownership. Keep the completed writer outcome visible while its block picker awaits selection; format open-window writer failures and lost-reply saves plainly while preserving closed-window RA&S Refine & Save stopped host notices and local-save feedback.,
+  //   comment=Paint the shared note's controls from its core pill and ownership. Keep the completed writer outcome visible while its block picker awaits selection; format open-window writer failures and lost-reply saves plainly while preserving closed-window RA&S Refine & Save stopped host notices and local-save feedback; hide idle structure-bar and empty local-save chrome.,
   // ]
   function paint() {
     if (!current) return;
@@ -670,7 +670,10 @@
       say(open, text, true);
     }
     else if (p?.work.length && !open.picker) say(open, c.status(p.id));
+    const list = boxPills(open.boxId), waiting = list.some(x => x.phase === 'waiting'), failed = list.some(x => x.phase === 'failed');
+    if (open.structureBar) open.structureBar.hidden = !waiting && !failed && !p?.work.length && !p?.note && p?.undo == null;
     open.local.textContent = c.storageError() ? 'not kept locally' : '';
+    open.local.hidden = !open.local.textContent;
     open.takeBack.hidden = s.owner;
     if (!open.microphone.title.includes('ElevenLabs')) open.microphone.title += ' · ElevenLabs Scribe';
     count(open);
@@ -823,7 +826,7 @@
     structureNode.append(structureText, structureCancel);
     tools.append(controls.node, refineButton, after, undo, restore); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
     const retained = retainedPills(c, boxId), entry = textEntry(box); work.append(retained.node, entry.node, structureNode, ownerStatus, takeBack, local, status, actions); layer.append(panel);
-    Object.assign(state, { retained, entry, takeBack, microphone: controls.microphone, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
+    Object.assign(state, { retained, entry, structureBar: structureNode, takeBack, microphone: controls.microphone, refine: refineButton, after, undo, ras, rasChoices, saveButton, deleteButton, write, writeFull, writeThen, writerChip, writerPanel });
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation(); if (state.picker) state.cancelPicker?.(); else if (!rasMenu.hidden) menu(false); else close();
