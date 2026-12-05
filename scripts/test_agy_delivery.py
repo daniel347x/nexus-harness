@@ -483,3 +483,30 @@ def test_complete_prefix_proves_new_delivery_before_a_later_mutable_gap(tmp_path
         assert owner.report()['required_incomplete'] and not owner.report()['complete']
     finally:
         store.db.close()
+
+
+def test_pending_frontier_does_not_hide_a_checkpoint_before_complete_acceptance(tmp_path, recording_pure):
+    _, proof = recording_pure
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'partial checkpoint',
+                      continuity={'ok': True}, watermark=1)
+        proof.update(state='incomplete', accepted=False, delivered=False, native_order=[0],
+                     range_occurrences=[{'index': 0, 'count': 1, 'cursors': ['partial range']}],
+                     intervening_checkpoint={'cursor': 'checkpoint', 'step_index': 4},
+                     reason='synthetic checkpoint before complete acceptance')
+        rows = [
+            {'type': 'USER_INPUT', 'source': 'SYSTEM_SDK', 'step_index': 3},
+            {'type': 'CHECKPOINT', 'source': 'SYSTEM', 'step_index': 4},
+        ]
+        owner.reconcile(rows, {'ok': False, 'pending': True, 'prefix_ok': True,
+                               'reason': 'synthetic later mutable record'})
+        assert owner.results()[0]['state'] == 'incomplete'
+        from claude_headless.antigravity import phase
+        record['own_turn'] = 'running'
+        assert phase(record, owner.report()) == 'attention'
+    finally:
+        store.db.close()

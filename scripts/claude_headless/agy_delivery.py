@@ -372,7 +372,8 @@ class Delivery:
                 later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
                                       row['step_index'] > batch['after_step'] for row in rows)
                 observed = proof.get('native_order') or []
-                pending_ranges = (pending and observed == list(range(len(observed))) and
+                pending_ranges = (pending and not proof.get('intervening_checkpoint') and
+                                  observed == list(range(len(observed))) and
                                   all(entry['count'] <= 1 for entry in proof['range_occurrences']))
                 if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
                         (not later_sdk_input or pending_ranges) and
