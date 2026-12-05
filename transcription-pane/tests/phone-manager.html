@@ -205,8 +205,8 @@
             const work=q.account==='work',at=s=>new Date(fixture.now+s*1000).toISOString();
             data={schemaVersion:1,backend:'usage',ageSeconds:fixture.accountUsage[q.account]?.age_seconds ?? 70,refreshing:false,now:fixture.now/1000,
               claude:fixture.accountUsage[q.account]||{ok:true,account:{label:q.account},windows:[
-                {label:'weekly',percent:work?81:45,resets_at:at(work?172800:50400)},
-                {label:'Fable weekly',percent:work?63:40,resets_at:at(work?259200:50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]}};
+                {label:'weekly',kind:'weekly_all',percent:work?81:45,resets_at:at(work?172800:50400)},
+                {label:'Fable weekly',kind:'weekly_scoped',percent:work?63:40,resets_at:at(work?259200:50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]}};
             return new Response(JSON.stringify(data));
           }
           fixture.usageReads.push(u.search);
@@ -1490,7 +1490,7 @@
     phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
       retry_at:nowSeconds()+600,note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
       observed_at:nowSeconds()-700,age_seconds:700,
-      windows:[{label:'weekly',percent:88,resets_at:nowSeconds()+3600},{label:'Fable weekly',percent:12,resets_at:nowSeconds()+86400}]};
+      windows:[{label:'weekly',kind:'weekly_all',percent:88,resets_at:nowSeconds()+3600},{label:'Fable weekly',kind:'weekly_scoped',percent:12,resets_at:nowSeconds()+86400}]};
     el('account').querySelector('[data-account-refresh]').click();
     await settle('stale account quota',()=>el('claude').textContent.includes('88% used'));
     check('phone: a rate-limited Claude quota keeps its stale windows and provider as-of age, says why and waits instead of a red unknown ['+el('claude').textContent+']',
