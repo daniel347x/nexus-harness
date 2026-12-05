@@ -52,11 +52,11 @@ KEEP_DIGESTS = 6                      # per program; older digest folders are pr
 GAP_MS = 10 * 60 * 1000               # a primary-idle interval shorter than this is ordinary turn-taking
 REPEAT_SESSIONS = 3                   # read or run by at least this many sessions = worth preparing once
 # A program's primary sockets: a leg's or unit's RESULT socket (the Toolkit tags each one #prog-result; a quick
-# program's root, where its first leg reports, carries the tag too). The socket's title line is the session's own read.
-PRIMARY_SOCKET_TAG = re.compile(r"#prog-result\b")
-PRIMARY_RULE = ("Primary = no parent seat, and an IMPL row (Program Core's `doing` group), or a RESEARCH or PROSE row "
-                "(the allocator's other `implementers`) or no known row on a leg or unit RESULT socket (#prog-result); "
-                "every other row is support.")
+# program's root, where its first leg reports, carries the tag too), classified from the current Workflowy cache
+# title and tags when resolved (falling back to telemetry's socket_title), never a SUPPORT socket.
+PRIMARY_RULE = ("Primary = no parent seat, not on a SUPPORT socket, and an IMPL row (Program Core's `doing` group), "
+                "or a RESEARCH or PROSE row (the allocator's other `implementers`) or no known row on a leg or unit "
+                "RESULT socket (current Workflowy cache `#prog-result`, else telemetry fallback); every other row is support.")
 WF_READ_VERBS = {"read", "scry", "search", "point.read", "dock.peek", "dock.render", "dock.get_description",
                  "estate", "run", "render", "sift", "render_tags", "render_search", "render_symbols", "render_nodes",
                  "snippet", "ancestors"}
@@ -85,50 +85,131 @@ def _union(spans: list[list[int]]) -> list[list[int]]:
     return out
 
 
-def primary_socket(session: dict) -> bool:
-    """Whether the session's own socket is one of the program's primary sockets: its title line (the session's read of
-    it, oc_telemetry's socket_title) carries the typed #prog-result tag."""
-    title = str(session.get("socket_title") or "")
-    return bool(PRIMARY_SOCKET_TAG.search(title))
+def _socket_key(handle) -> str | None:
+    """Canonical lookup key for a socket handle: [ap:CORE], full lowercase UUID, or 8-hex prefix."""
+    from anchor_ids import canonical_ap
+    raw = str(handle or "").strip().strip("`'\"")
+    if not raw:
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]+)?", raw):
+        return raw.lower()
+    return canonical_ap(raw) or raw
+
+
+def _socket_title(session: dict, sockets: dict[str, str] | None = None) -> str:
+    """Current Workflowy socket title and tags when resolved in `sockets`, else telemetry's `socket_title` fallback."""
+    if sockets:
+        from anchor_ids import own_ap
+        handle = session.get("socket") or own_ap(
+            re.sub(r"^\[name:[^\]]*\]\s*", "", str(session.get("socket_title") or "")))
+        if handle:
+            raw = str(handle).strip()
+            if raw in sockets:
+                return str(sockets[raw] or "")
+            key = _socket_key(raw)
+            if key:
+                if key in sockets:
+                    return str(sockets[key] or "")
+                if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]+", key) and key[:8] in sockets:
+                    return str(sockets[key[:8]] or "")
+                matches = []
+                for k, v in sockets.items():
+                    norm = _socket_key(k)
+                    if norm == key or (
+                        norm and len(key) == 8 and re.fullmatch(r"[0-9a-f]{8}", key) and norm.startswith(key + "-")
+                    ):
+                        matches.append(str(v or ""))
+                if len(matches) == 1:
+                    return matches[0]
+    return str(session.get("socket_title") or "")
+
+
+def _socket_parts(title: str) -> tuple[str, set[str]]:
+    """Split a socket title line into (plain heading without [name:]/[ap:]/trailing tags, lowercased trailing tags)."""
+    import html
+    from anchor_ids import leading_ap
+    text = html.unescape(str(title or "")).strip()
+    text = re.sub(r"^\[name:[^\]]*\]\s*", "", text)
+    if match := leading_ap(text):
+        text = text[match.end():].strip()
+    tokens = text.split()
+    tags: set[str] = set()
+    while tokens and re.fullmatch(r"#[\w-]+", tokens[-1]):
+        tags.add(tokens.pop()[1:].lower())
+    return " ".join(tokens), tags
+
+
+def _is_support_title(heading: str) -> bool:
+    """Whether a socket's heading names a SUPPORT socket (e.g. `🔎 SUPPORT · …` or `⚡ QUICK · SUPPORT · …`),
+    never matching ordinary prose like `authorized support fix` or `Support native quick aliases`."""
+    segments = [re.sub(r"^[^\w]+", "", seg).strip() for seg in heading.split("·")]
+    segments = [seg for seg in segments if seg]
+    if not segments:
+        return False
+    first = segments[0]
+    candidates = [first]
+    if first.casefold() in ("quick", "dispatched", "result", "partial") and len(segments) > 1:
+        candidates.append(segments[1])
+    for seg in candidates:
+        lead = re.split(r"[:—–]|\s+-\s+", seg, maxsplit=1)[0].strip()
+        if lead.casefold() in ("support", "support dispatch") or re.match(r"^SUPPORT\b", lead):
+            return True
+    return False
+
+
+def primary_socket(session: dict, sockets: dict[str, str] | None = None) -> bool:
+    """Whether the session's own socket is one of the program's primary sockets: classifies from the current Workflowy
+    cache title and tags in `sockets` when resolved (never trusting a missing or stale telemetry `socket_title`), else
+    falls back to telemetry's `socket_title`. Excludes SUPPORT sockets and `#prog-recon`; requires `#prog-result`."""
+    heading, tags = _socket_parts(_socket_title(session, sockets))
+    if _is_support_title(heading):
+        return False
+    has_result = any(t in ("prog-result", "prog-result--expand") for t in tags)
+    has_recon = any(t == "prog-recon" or t.startswith("prog-recon--") for t in tags)
+    return has_result and not has_recon
 
 
 # @beacon[
 #   id=oc-optimizer@primary_reason,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decides a primary worker from what the session is, never by elimination: no parent seat; its codebook row (the launch stamp's, else Program Core's one derived reading of its role words, rules.role_reading) in Program Core's doing group (IMPL) is primary; a RESEARCH or PROSE row (the allocator's other implementers block) or no known row is primary only on a leg or unit RESULT socket (#prog-result); every other row is support. → (primary, why).,
+#   comment=Decides a primary worker from what the session is, never by elimination: no parent seat; never on a SUPPORT socket (checked against the current Workflowy cache title when resolved, else telemetry's socket_title); its codebook row (the launch stamp's, else Program Core's one derived reading of its role words, rules.role_reading) in Program Core's doing group (IMPL) is primary; a RESEARCH or PROSE row (the allocator's other implementers block) or no known row is primary only on a leg or unit RESULT socket (current Workflowy cache #prog-result, not #prog-recon, else telemetry fallback); every other row is support. → (primary, why).,
 # ]
-def primary_reason(session: dict, parent: str | None) -> tuple[bool, str]:
+def primary_reason(session: dict, parent: str | None, sockets: dict[str, str] | None = None) -> tuple[bool, str]:
     """(primary, why) for one digest session: Program Core's tables (oc_stamp's codebook rows, rules.role_group's doing
-    group and rules.role_block's implementers block), not a word list of this module's own."""
+    group and rules.role_block's implementers block), using current Workflowy socket titles/tags when resolved."""
     if parent:
         return False, "helper (has a parent seat)"
     from engine.meta.rules import role_block, role_group, role_reading
     role = session.get("role")
     row, derived = role_reading(session.get("row"), None if role in (None, "", "UNKNOWN") else role)
     seen = f"{row}{' (from its role words)' if derived and row != 'unknown' else ''}"
+    if role_block(row) != "implementers" and row != "unknown":
+        return False, f"support row {seen}"
+    heading, _tags = _socket_parts(_socket_title(session, sockets))
+    if _is_support_title(heading):
+        return False, f"row {seen} on a SUPPORT socket"
     if role_group(row) == "doing":
         return True, f"row {seen}"
-    if role_block(row) == "implementers" or row == "unknown":
-        if primary_socket(session):
-            return True, f"row {seen} on a leg or unit RESULT socket"
-        return False, f"row {seen}, not on a leg or unit RESULT socket"
-    return False, f"support row {seen}"
+    if primary_socket(session, sockets):
+        return True, f"row {seen} on a leg or unit RESULT socket"
+    return False, f"row {seen}, not on a leg or unit RESULT socket"
 
 
-def is_primary(session: dict, parent: str | None) -> bool:
+def is_primary(session: dict, parent: str | None, sockets: dict[str, str] | None = None) -> bool:
     """A line's own worker, decided from what the session is (primary_reason)."""
-    return primary_reason(session, parent)[0]
+    return primary_reason(session, parent, sockets)[0]
 
 
 def _steps(session: dict) -> list[list[int]]:
     return [[r["start"], r["end"]] for r in session.get("step_details") or [] if r.get("wall_ms") is not None]
 
 
-def critical_path(sessions: list[dict], parents: dict, since: int | None, until: int | None) -> dict:
+def critical_path(sessions: list[dict], parents: dict, since: int | None, until: int | None,
+                  sockets: dict[str, str] | None = None) -> dict:
     """When no primary worker had a step running: the intervals of at least GAP_MS, each with the other sessions
     that worked inside it (role and active minutes), and the window's minutes split once (no double counting)."""
-    primary = [s for s in sessions if is_primary(s, parents.get(s["sid"]))]
+    primary = [s for s in sessions if is_primary(s, parents.get(s["sid"]), sockets)]
     busy = _union([x for s in primary for x in _steps(s)])
     all_steps = [x for s in sessions for x in _steps(s)]
     start = since or min((a for a, _b in all_steps), default=None)
@@ -157,12 +238,12 @@ def critical_path(sessions: list[dict], parents: dict, since: int | None, until:
             "primary_busy_ms": busy_ms, "idle_ms": sum(g["ms"] for g in gaps), "gaps": gaps}
 
 
-def transitions(sessions: list[dict], parents: dict) -> list[dict]:
+def transitions(sessions: list[dict], parents: dict, sockets: dict[str, str] | None = None) -> list[dict]:
     """Primary worker to primary worker (a hand-over or a landing): into each primary's first step from the primary
     that finished last before it, and only when no earlier primary was still working then (a parallel line that
     keeps running hands nothing over, so two lines never pair across each other)."""
     spans = sorted((min(a for a, _b in st), max(b for _a, b in st), s["sid"])
-                   for s in sessions if is_primary(s, parents.get(s["sid"])) and (st := _steps(s)))
+                   for s in sessions if is_primary(s, parents.get(s["sid"]), sockets) and (st := _steps(s)))
     out = []
     for n, (start, _end, sid) in enumerate(spans):
         before = spans[:n]
@@ -204,13 +285,13 @@ def repetition(sessions: list[dict]) -> dict:
     return {"reads": top(reads, REPEAT_SESSIONS), "commands": top(cmds, REPEAT_SESSIONS)}
 
 
-def session_rows(sessions: list[dict], parents: dict) -> list[dict]:
+def session_rows(sessions: list[dict], parents: dict, sockets: dict[str, str] | None = None) -> list[dict]:
     rows = []
     for s in sessions:
         side = s.get("test_side") or {}
         calls = s.get("step_calls") or []
         tooled = [c for c in calls if c]
-        primary, why = primary_reason(s, parents.get(s["sid"]))
+        primary, why = primary_reason(s, parents.get(s["sid"]), sockets)
         rows.append({"sid": s["sid"], "role": s.get("role"), "row": s.get("row"), "backend": s.get("backend"),
                      "primary": primary, "primary_by": why,
                      "title": (s.get("title") or "")[:90], "wall_min": _min(s.get("wall_ms")),
@@ -239,13 +320,13 @@ def _meta_now(program: str) -> str:
 #   id=oc-optimizer@build_digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The wall-clock optimizer's one file: from oc_telemetry.phase_run(calls=True) over the program's sessions (every role, helpers included, all three backends: OpenCode, Claude and Neon/Antigravity), the critical path (primary-idle intervals ≥10 min and what else ran then; primary decided by primary_reason from each session's row and socket), transitions between primary workers, per-session time with test-side model minutes, single-tool round trips and why each is or is not primary, test runs, and reads/commands repeated across sessions. Pure over its inputs; Program Core's live account is passed in.,
+#   comment=The wall-clock optimizer's one file: from oc_telemetry.phase_run(calls=True) over the program's sessions (every role, helpers included, all three backends: OpenCode, Claude and Neon/Antigravity), the critical path (primary-idle intervals ≥10 min and what else ran then; primary decided by primary_reason from each session's row and current Workflowy cache socket title/tags with telemetry fallback), transitions between primary workers, per-session time with test-side model minutes, single-tool round trips and why each is or is not primary, test runs, and reads/commands repeated across sessions. Pure over its inputs; Program Core's live account and current socket titles are passed in.,
 # ]
 def build_digest(res: dict, program: str, since: int | None, until: int | None, parents: dict,
-                 meta_text: str = "") -> dict:
+                 meta_text: str = "", sockets: dict[str, str] | None = None) -> dict:
     sessions = res.get("sessions") or []
-    path = critical_path(sessions, parents, since, until)
-    primary = [s for s in sessions if is_primary(s, parents.get(s["sid"]))]
+    path = critical_path(sessions, parents, since, until, sockets)
+    primary = [s for s in sessions if is_primary(s, parents.get(s["sid"]), sockets)]
     side = defaultdict(int)
     for s in primary:
         for k, v in (s.get("test_side") or {}).items():
@@ -253,13 +334,13 @@ def build_digest(res: dict, program: str, since: int | None, until: int | None, 
     total = res.get("total") or {}
     return {"schema": "wallclock-digest/1", "program": program, "generated_at": int(time.time() * 1000),
             "window": {"since": path.get("start"), "until": path.get("end")},
-            "critical_path": path, "transitions": transitions(sessions, parents),
+            "critical_path": path, "transitions": transitions(sessions, parents, sockets),
             "primary_test_side": dict(side), "total_test_side": total.get("test_side") or {},
             "tests": {"foreground_tool_min": _min((total.get("tool_execution") or {}).get("tests")),
                       "background": total.get("background_tests") and {
                           k: total["background_tests"].get(k) for k in ("matched", "unmatched")}
                       | {"elapsed_min": _min(total["background_tests"].get("elapsed_ms"))}},
-            "sessions": session_rows(sessions, parents), "repetition": repetition(sessions),
+            "sessions": session_rows(sessions, parents, sockets), "repetition": repetition(sessions),
             "program_core_now": meta_text, "problems": res.get("problems") or [], "unsupported": res.get("unsupported") or []}
 
 
@@ -320,11 +401,53 @@ def _prune(folder: Path) -> None:
         old.rmdir()
 
 
+async def _cached_socket_titles(program: str) -> dict[str, str]:
+    """One cache-only headings inventory of `program`'s subtree → {handle: current name with tags}."""
+    from anchor_ids import own_ap
+    from oc_common import WorkflowyHTTP, note_json
+    async with WorkflowyHTTP() as wf:
+        txt = await wf.call("glimpse", "run", {
+            "root_handle": program, "recursive": True, "descend_policy": "all",
+            "allow_anchor_dock": True, "headings_only": True, "include_rows": True,
+        })
+    j = note_json(txt)
+    if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("rows"), list):
+        raise RuntimeError(f"cache subtree inventory of {program} failed: {str(txt)[:200]}")
+    short_counts: dict[str, int] = defaultdict(int)
+    for row in j["rows"]:
+        uuid = str(row.get("uuid") or "").strip().lower()
+        if len(uuid) >= 8:
+            short_counts[uuid[:8]] += 1
+    names: dict[str, str] = {}
+    for row in j["rows"]:
+        name = str(row.get("name") or "")
+        if not name:
+            continue
+        uuid = str(row.get("uuid") or "").strip().lower()
+        if uuid:
+            names[uuid] = name
+            if len(uuid) >= 8 and short_counts[uuid[:8]] == 1:
+                names[uuid[:8]] = name
+        ap = own_ap(name)
+        if ap:
+            names[ap] = name
+    return names
+
+
+def socket_titles(program: str) -> dict[str, str]:
+    """Current Workflowy cache titles/tags under `program` in one bounded read, or {} when unreadable."""
+    from oc_common import run_bounded
+    try:
+        return run_bounded(lambda: _cached_socket_titles(program), WORKFLOWY_READ_S)
+    except Exception:  # noqa: BLE001 — unreadable cache falls back to telemetry's socket_title per row
+        return {}
+
+
 # @beacon[
 #   id=oc-optimizer@digest,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (OpenCode, Claude and Neon/Antigravity, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their launch stamp row ANALYST.wallclock, never a primary worker), reads Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
+#   comment=oc.sh optimizer digest "[ap:ROOT]" [--since/--until ISO] [--out DIR] [--json]: runs oc_telemetry over every session of the program (OpenCode, Claude and Neon/Antigravity, helpers included) with each step's calls kept, reads the optimizer's own earlier passes as support (their launch stamp row ANALYST.wallclock, never a primary worker), reads the program's current Workflowy socket titles/tags once from cache (falling back to telemetry's socket_title when unreadable) plus Program Core's live account, and writes digest.md + digest.json into ~/.local/state/opencode-companion/optimizer/‹core›/‹stamp›/ (the newest KEEP_DIGESTS kept), printing the path. --since defaults (on the command line) to the last pass's start in the state file. Read-only otherwise.,
 # ]
 def digest(program: str, since: int | None = None, until: int | None = None, out: Path | None = None,
            use_cache: bool = True) -> tuple[Path, dict]:
@@ -334,10 +457,12 @@ def digest(program: str, since: int | None = None, until: int | None = None, out
     parents = {t["sid"]: t.get("parent") for t in targets}
     res = T.phase_run(inv, targets, use_cache, since, until, calls=True)
     by_sid = {t["sid"]: t for t in targets}
-    for s in res.get("sessions") or []:            # the engine's title words do not know this role yet
+    sessions = res.get("sessions") or []
+    for s in sessions:                             # the engine's title words do not know this role yet
         if s.get("role") in (None, "UNKNOWN") and is_pass_session(s, by_sid.get(s["sid"])):
             s["role"] = "WALL-CLOCK OPTIMIZER"
-    d = build_digest(res, program, since, until, parents, _meta_now(program))
+    sockets = socket_titles(program) if any(s.get("socket") or s.get("socket_title") for s in sessions) else {}
+    d = build_digest(res, program, since, until, parents, _meta_now(program), sockets=sockets)
     core = re.sub(r"[^0-9A-Za-z]", "", program.replace("[ap:", "")) or "program"
     folder = out or STATE / core / time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     folder.mkdir(parents=True, exist_ok=True)

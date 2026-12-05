@@ -2197,8 +2197,9 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
   session of the program on OpenCode, Claude and Neon (Antigravity, read from the host's own hook records). A primary
-  worker has no parent seat and an IMPL row, or a RESEARCH, PROSE or unknown row on a leg or unit RESULT socket
-  (`#prog-result`); each session row says why.
+  worker has no parent seat, is not on a SUPPORT socket, and has an IMPL row, or a RESEARCH, PROSE or unknown row on a
+  leg or unit RESULT socket (classified from the current Workflowy cache title and tags when resolved, falling back to
+  telemetry's socket title); each session row says why.
 - `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
