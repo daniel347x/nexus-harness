@@ -301,3 +301,40 @@ test('all four saved prompt overrides stay intact; the fixed draft fences cannot
   for (const [key, value] of Object.entries(overrides)) assert.equal(f.storage.get(key), value);
   assert.equal(vm.runInContext('PARTS.length', f.ctx), 4);
 });
+
+test('replayExclusions counts typed kind replay_diagnostic regardless of reason wording', async () => {
+  const f = fixture();
+  assert.equal(f.api.replayExclusions(null), '');
+  assert.equal(f.api.replayExclusions({ exclusions: [] }), '');
+  assert.equal(f.api.replayExclusions({
+    exclusions: [
+      { uuid: null, kind: 'replay_diagnostic', reason: 'reworded frame damage notice' },
+      { uuid: 'u1', kind: 'replay_diagnostic', reason: 'another reworded notice' },
+      { uuid: 'u2', kind: 'body_limit', reason: 'replay diagnostic decoy wording' },
+      { uuid: 'u3', kind: 'filtered', reason: 'replay diagnostic: filtered decoy' },
+      { uuid: 'u4', reason: 'replay diagnostic: missing typed kind' },
+    ],
+  }), ' · 2 left out (replay diagnostic)');
+  assert.equal(f.api.replayExclusions({
+    exclusions: [
+      { uuid: 'u2', kind: 'body_limit', reason: 'body-limit' },
+      { uuid: 'u3', kind: 'filtered', reason: 'partial/internal/recovery/tool/unknown' },
+      { uuid: 'u4', reason: 'replay diagnostic: legacy prose only' },
+    ],
+  }), '');
+  // End-to-end through context-service and refreshContext: typed kind survives to the context line.
+  const ref = c => c.repeat(32), uuid = '22222222-2222-4222-8222-222222222222';
+  const t = {schemaVersion:1, backend:'claude', targetRef:ref('T'), storeRef:ref('S'), sessionRef:ref('J'), scopeRef:ref('M'),
+    leafRef:ref('L'), fileEpoch:ref('E'), uuid, leafUuid:null, source:'host', scope:'main', title:'Manager', executionId:'cc-'+uuid,
+    generation:1, role:'Manager', capabilities:{nativeInput:true, controls:true}};
+  const text = '[USER]\nMain prose.';
+  const context = {...t, status:'stored', targetRevision:0, contextIdentity:ref('C'), text, bytes:Buffer.byteLength(text),
+    turns:1, users:1, readAt:10, exclusions:[
+      { uuid: null, kind: 'replay_diagnostic', reason: 'skipped frame (reworded)' },
+      { uuid: 'u2', kind: 'filtered', reason: 'replay diagnostic decoy' },
+    ]};
+  f.ctx.fetch = async () => ({ ok: true, text: async () => JSON.stringify(context) });
+  f.api.state.backend = 'claude'; f.api.state.claudeTarget = t;
+  await f.api.refreshContext(false);
+  assert.match(f.el('ctx-info').textContent, / · 1 left out \(replay diagnostic\)$/);
+});

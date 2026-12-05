@@ -1375,7 +1375,7 @@ async function buildContext(sid, signal) {
 
 // Rows a replay diagnostic kept out of the context: named on the context line, never silent.
 function replayExclusions(ctx) {
-  const n = Array.isArray(ctx?.exclusions) ? ctx.exclusions.filter(e => /^replay diagnostic/.test(String(e?.reason || ''))).length : 0;
+  const n = Array.isArray(ctx?.exclusions) ? ctx.exclusions.filter(e => e?.kind === 'replay_diagnostic').length : 0;
   return n ? ' · ' + n + ' left out (replay diagnostic)' : '';
 }
 async function refreshContext(announce = true) {

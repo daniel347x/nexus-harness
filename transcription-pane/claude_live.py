@@ -4038,7 +4038,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
+    #   comment=History-lane exact-generation Refine admits through conversation_rows.context_prose using _event's facts: row kind, no isMeta field (frame prose already excludes metadata), extracted prose and its UTF-8 bytes, partial exactly when row status is partial. An unsettled native body stays unread and reaches that rule as partial, preserving the shared body batches. A genuine, stored row with empty extracted prose (a tool-only or thinking-only turn) is skipped with no exclusion entry, as before P4. Replay diagnostics and BODY_LIMIT stay first; each exclusion carries a typed kind (replay_diagnostic, body_limit, filtered) beside its human reason; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
@@ -4084,10 +4084,10 @@ class ClaudeFacade:
                 hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
                 if hit is not None:
                     touched.update(c for c in self._row_frames(row) if c in damaged)
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'replay diagnostic: ' + str(hit)[:160]})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic: ' + str(hit)[:160]})
                     continue
                 if row['prose_bytes'] > BODY_LIMIT:
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'body-limit'})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
                     continue
                 # A streaming row has no settled context body. Keep its frames unread, as the
                 # batch hint does, and still let the shared rule see its original partial fact.
@@ -4100,7 +4100,7 @@ class ClaudeFacade:
                     'kind': row['kind'], 'isMeta': False, 'text': prose,
                     'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
                 if admitted is None:
-                    exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
+                    exclusions.append({'uuid': row['uuid'], 'kind': 'filtered', 'reason': 'partial/internal/recovery/tool/unknown'})
                     continue
                 label, prose = admitted
                 status = history.add(row['uuid'] or row['origin'], label, prose)
@@ -4114,7 +4114,7 @@ class ClaudeFacade:
             if not found:
                 raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
             # Diagnostics no context row carries (an event skipped whole) are listed first.
-            exclusions[:0] = [{'uuid': None, 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
+            exclusions[:0] = [{'uuid': None, 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
                               for cursor, status in damaged.items() if cursor not in touched][:20]
             self._authority_state(execution, generation, archived)
             changed = self._rows_changes(idx, 'main', revision) if stored else rows
