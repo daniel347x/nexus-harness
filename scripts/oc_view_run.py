@@ -1762,7 +1762,9 @@ def _gatherer_asks(sid):
 
 
 def _claude_answerer(run) -> bool:
-    """Whether the up-front answering rung is Claude; only that rung gets the existing Max quota precheck."""
+    """Whether a fresh answering rung needs the initial Claude quota check; claimed seats are only collected."""
+    if run.get("answerSessionId") or (run.get("seats") or {}).get("answerer"):
+        return False
     try:
         from oc_view_answer import answer_agent_choice, answer_launch
         from oc_view_research import run_no_chinese
@@ -1791,7 +1793,7 @@ async def _generation_marker(cache, run, wf):
 #   id=oc-view-run@delta_generation,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=A question's update on an earlier answer ([ap:NO3P6I] §1.8, E2 [ap:X2YFT0]): the six triggers first (question_full_reason: --refresh, a partial or failed base, three deltas, a swept cut, a wider scope), then one scry with the change finder against the base's cut (gather_program changes_cut, select_sources delta), no model call: the same words with nothing changed mark the stored answer checked (UNCHANGED_LINE), keep its --keep-under nodes and end the run; changes over the size's ceiling go on to a full build on the same packet; otherwise the delta: no gatherer, the changes file (changes.md, its table of contents by packet_toc) and the whole current packet in the run's scratch, the material (delta_prompt: the earlier answer under DELTA_HEAD, the table of contents, the changes inline when at most DELTA_INLINE_TOKENS, the related answers, the question) within the ceiling, the Max quota, then one answering seat on the delta brief (prepare_answer with run delta); an owner restarted mid-answer collects the same seat.,
+#   comment=Update an earlier answer through the existing six-trigger change-finder and ceiling path, without a gatherer. Unchanged records mark the stored answer checked; otherwise prepare the delta material and its answering seat. A frozen input with a claimed answerer row is adopted even before allocation, with no new quota admission or rewritten inputs on restart.,
 # ]
 async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current, clock, agent):
     """One update run's work → None (it ended here: nothing changed, or the Max quota refused), (account, bundle,
@@ -1807,7 +1809,8 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
     info = run.get("base") if isinstance(run.get("base"), dict) else {}
     frozen = load_json(scratch / "delta-input.json")
     prompt_path = scratch / "prompt.txt"
-    if frozen and run.get("answerSessionId") and run.get("answerSocket") and prompt_path.is_file():
+    if frozen and ((run.get("seats") or {}).get("answerer") or
+                   (run.get("answerSessionId") and run.get("answerSocket"))) and prompt_path.is_file():
         # An owner restarted mid-answer: the same seat is collected (answer), never a second one started.
         packet, base, prompt = frozen["packet"], frozen["base"], prompt_path.read_text(encoding="utf-8")
         _save_run(cache, run, resumeAnswer=True)
@@ -1906,7 +1909,8 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
     if _claude_answerer(run):
         refusal, quota_line = await asyncio.to_thread(quota)
     else:
-        refusal, quota_line = None, "Max quota not checked: the answering agent is not a Claude seat."
+        refusal, quota_line = None, (run.get("quota") or
+                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
     _save_run(cache, run, quota=quota_line)
     if refusal:
         with cache.lock():
@@ -2028,7 +2032,8 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     if _claude_answerer(run):
         refusal, quota_line = await asyncio.to_thread(quota)
     else:
-        refusal, quota_line = None, "Max quota not checked: the answering agent is not a Claude seat."
+        refusal, quota_line = None, (run.get("quota") or
+                                    "Max quota not checked: no fresh Claude answering seat (not a Claude seat, or already claimed).")
     _save_run(cache, run, quota=quota_line)
     if refusal:
         with cache.lock():

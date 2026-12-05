@@ -5326,10 +5326,10 @@ def _turn_end(sid: str):
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Native active/inbox/paged-idle wait with unchanged numeric codes own-spend frozen fork accounting and shell settle, each lap the OpenCode adapter's turn end (_turn_end); optionally return the final text to the fork doorbell or the requested socket's terminal facts to the boom. A turn that ended on an error its server recorded (the assistant's, the idle marker's own, or a failed outcome) needs attention (exit 4, the error named); a Manager fork also on an interruption or no final result. One proxy read per lap and one relay marker on returns before a turn end; no wake.,
+#   comment=Native active inbox and paged-idle wait through the OpenCode typed turn end. Preserve numeric codes own-spend fork accounting shell settle and optional final text; recorded errors need attention and Manager forks also require a final Result. One proxy read per lap and one relay marker before a turn end; no socket prompt-wording binding or wake.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
-            result_text: list[str] | None = None, terminal: dict | None = None) -> int:
+            result_text: list[str] | None = None) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
@@ -5341,7 +5341,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
     A turn that ended on an error is attention, exit 4, as on Claude (seat_turn.turn_end's reading, its error printed);
     `tail` is the result budget on either runtime; Manager forks also signal interrupted work with exit 4.
-    Opt-in `terminal` names a socket; fill it only from that input's deciding idle snapshot."""
+    Callers that need typed end facts read seat_turn.turn_end; no prompt text binds an outcome."""
     from oc_relay_marker import relay_marker
     from oc_stream_status import retry_lines
     t0 = time.time()
@@ -5389,27 +5389,6 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 return 2
             time.sleep(5)
         api_err = turn.error["text"] if turn.error else None
-        if terminal is not None:
-            # Bind to the latest actual prompt, but do not borrow an error from an earlier idle/wake cycle.
-            user = next((m for m in reversed(msgs) if msg_type(m) == "user"), {})
-            socket = terminal["socket"]
-            head = msg_text(user).partition("\n\n")[0]
-            if f"Your socket is {socket}:" in head or f"current socket {socket} and follow it" in head:
-                start = next(i for i in range(len(msgs) - 2, -1, -1)
-                             if msg_type(msgs[i]) in ("idle", "user"))
-                current = msgs[start + 1:-1]
-                reply = next((m for m in reversed(current) if msg_type(m) == "assistant"), {})
-                outcome = outcome_of(msgs)
-                idle_error = msgs[-1].get("error") or {}
-                native_error = (idle_error.get("message") or idle_error.get("type")) if isinstance(
-                    idle_error, dict) else str(idle_error)
-                reason = native_error or _last_api_error(current)
-                if outcome == "interrupted":
-                    reason = f"the answering turn was interrupted ({reason})" if reason else "the answering turn was interrupted"
-                elif outcome == "failed" and not reason:
-                    reason = "OpenCode reported that the answering turn failed"
-                terminal.update(inputId=user.get("id"), replyId=reply.get("id"), reason=reason,
-                                finish=reply.get("finish"))
         if api_err:
             print(f"❌ {sid} idle on {api_err}")
         code, session = oc_request("GET", f"/api/session/{sid}")
@@ -5461,14 +5440,12 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Route ordinary waits to their explicit native owner before OpenCode fallback. Preserve numeric outcomes handover optional tail and terminal facts across existing backends and fresh Antigravity workers.,
+#   comment=Route waits to their explicit native owner before OpenCode fallback. Preserve numeric outcomes handover optional tail and final text across backends. Typed end facts have their own seat_turn entry; no prompt-wording terminal side channel remains.,
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
-             result_text: list[str] | None = None, terminal: dict | None = None) -> int:
-    """Wait through the id's own backend, optionally returning final text or socket terminal facts."""
+             result_text: list[str] | None = None) -> int:
+    """Wait through the id's backend, optionally returning final text; typed facts use seat_turn.turn_end."""
     extra = {"result_text": result_text} if result_text is not None else {}
-    if terminal is not None:
-        extra["terminal"] = terminal
     if oc_backend.is_agy_handle(sid):
         return oc_agy.wait(sid, max_s=max_s, superseded=superseded, **extra,
                            **({"tail": tail} if tail is not None else {}))

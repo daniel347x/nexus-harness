@@ -172,8 +172,14 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     return chosen
 
 
+# @beacon[
+#   id=oc-view-research@prepare_seats,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=Freeze one posture and ladder reading and both up-front role choices before any spend. Preserve saved choices on restart; a pre-lifecycle claimed seat remains rung zero when its snapshot is missing. Unreadable readings warn and use available ladder order or the role default.,
+# ]
 async def prepare_seats(run, roles, *, progress=None):
-    """Freeze one posture/ladders reading and each role's choices on the run before spending any seat."""
+    """Freeze role choices once; a legacy claim remains rung zero instead of being rejected by a newer wall."""
     plans = run.setdefault("seatChoices", {})
     missing = [role for role in roles if role not in plans]
     if not missing:
@@ -183,7 +189,9 @@ async def prepare_seats(run, roles, *, progress=None):
     if why or (source != posture.LADDERS_PAGE and not posture.disabled()):
         print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
     for role in missing:
-        plans[role] = seat_choices(role, run.get(BOOM_ROLES[role][1]), no_chinese=run_no_chinese(run),
+        claimed = (run.get("seats") or {}).get(role) or []
+        requested = claimed[0]["agent"] if claimed else run.get(BOOM_ROLES[role][1])
+        plans[role] = seat_choices(role, requested, no_chinese=run_no_chinese(run),
                                    reading=(bands, ladders))
     await _notify(progress, seatChoices=plans, seatPosture={"bands": bands, "at": at, "warning": why, "ladders": source})
 
@@ -407,7 +415,7 @@ def _toc(bundle: dict, scratch: Path, packet_text: str, packet_path: str) -> dic
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Writes one gatherer hand-off (the deterministic packet, identities inventory, current context in whole rounds; on the standing account's delta the base account and the deterministic changes file; on a follow-up the earlier questions and answers), the packet's table of contents (packet_toc, built from exactly the text written; whole in packet-toc.md), its brief, and its first message's attachment: the frame inline (frame_part over the packet's orientation, the card whole, the SkyView and the current Briefs, as the writer gets them), then for the gatherer alone the references block (Part A and the curated DECISIONs, oc_view_sources.references; never the writer's) and the inline table of contents. The sealed boom's brief is select-never-answer, question-led for a question, in Dan's order of evidence (the consolidators' FINALs first and whole, primary and above the Conductor Reports; leg Results secondary but watched for what only they hold; then reports, decisions and the Ledger), the FINALs and leg Results counted and found through the table (a leg with no Result one count line), the table's conventions (TOC_CONVENTIONS), the symbol line's arguments (SYMBOL_LINE), the rule to read every assistant message of each round it looks at, and the selection target (SELECTION_TOKENS, 450K, less only what the writer's frame leaves under the 700K ceiling); earlier boom accounts, fork Results and human-readable accounts are commentary, so it selects the records they cite; under the no-Chinese rule its helpers may only be quick-haiku55-high. With tools (tool mode, spec Appendix B) it is the gather-never-answer brief instead (_prepare_tool_research): the job by route (outside: the packet goes whole, gather what lies outside it, and a packet of at most INLINE_PACKET_CHARACTERS also inline under # The packet, byte for byte the file; select: today's selection order plus the same outside work), the frame with the references block and the index, the table of contents, the earlier questions and the question inline in the first message (the attachment), who is waiting on the answer (the asking prompt author or program session: never asked or paused, also in the chained-ask request), Dan's words on asking with the exact ask line and the chained-ask request, labelled summaries, the dossier and earlier N, the budget from the run's numbers (C, P, H; the selection aim S, never below S/2) and the view_run --measure step, helpers by the no-Chinese rule.,
+#   comment=Prepare the standing or tool gatherer's existing packet inventory current rounds frame references and table of contents, with the appropriate select-never-answer or gather-never-answer brief. Keep FINALs first and whole, leg Results watched, asking and company-facing helper rules, earlier questions and measured budgets. Each fallback has a distinct manifest and dossier path; source inputs remain shared.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
                      tools: dict | None = None) -> dict:
@@ -1465,8 +1473,9 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
             wf = await owned.__aenter__()
         if run.get("resumeGatherer") and not (run.get("seats") or {}).get("gatherer"):
             inputs = _existing_inputs(run)  # adopt pre-lifecycle receipts as well
+            legacy_agent = (run.get("investigator") or {}).get("agent") or run.get("researchAgent") or DEFAULT_RESEARCH_AGENT
             run.setdefault("seats", {})["gatherer"] = [{
-                "rung": 0, **research_launch(run.get("researchAgent") or DEFAULT_RESEARCH_AGENT),
+                "rung": 0, **research_launch(legacy_agent),
                 "session": run["sessionId"], "socket": run["gathererSocket"], "startedAt": time.time(),
                 "end": None, "deliverable": inputs["manifestPath"], "inputs": inputs, "nudged": False, "reasons": []}]
 

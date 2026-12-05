@@ -87,15 +87,15 @@ def test_large_delivery_wait_is_bounded_and_keeps_settlement_and_detail_routes(m
 
 @pytest.mark.parametrize("phase, code", [("attention", 4), ("unknown", 5), ("running", 2),
                                         ("waiting", 2), ("starting", 2)])
-def test_non_success_output_is_bounded_and_preserves_host_phase_and_terminal_facts(phase, code):
+def test_non_success_output_is_bounded_and_preserves_host_phase(phase, code):
     row = record(phase)
     reasons = ["Native qualifier " + str(n) + ": " + "Long diagnostic text " * 1000 for n in range(50)]
     row["reasons"] = reasons
     row["owner"], row["own_turn"], row["wake_pending"] = "unknown", "running", True
     row["tasks"] = {"coverage": "unknown", "items": [{"id": "PRIVATE TASK " * 1000}]}
     row["pending_inputs"] = [MID] * 500
-    out, terminal = [], {}
-    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0, terminal=terminal) == code
+    out = []
+    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=0) == code
     text = "\n".join(out)
     assert len(text.encode()) < 12000
     assert f"host phase {phase}" in text and "owner unknown" in text and "own turn running" in text
@@ -105,11 +105,9 @@ def test_non_success_output_is_bounded_and_preserves_host_phase_and_terminal_fac
     assert "PRIVATE TASK" not in text and "PRIVATE RANGE" not in text
     if phase == "attention":
         assert "NEEDS ATTENTION" in text
-        assert terminal["reason"] == "; ".join(reasons)  # Internal caller contract is not a display.
     else:
         assert "Native work was not stopped." in text and f"wait {EID} --max 0" in text
         assert ("UNKNOWN" in text) == (phase == "unknown")
-        assert terminal == {}
 
 
 @pytest.mark.parametrize("state", ["retained", "prepared", "emitted", "accepted", "incomplete",
@@ -202,7 +200,7 @@ def test_host_gap_missing_and_handover_keep_existing_numeric_outcomes(monkeypatc
     ("agy", EID, 4), ("claude", "cc-11111111-1111-4111-8111-111111111111", 5),
     ("opencode", "ses_other", 2)])
 def test_wait_any_backend_isolation_and_optional_collection_arguments(monkeypatch, backend, sid, code):
-    result_text, terminal = [], {}
+    result_text = []
     superseded = lambda: None
     calls = []
     def chosen(actual_sid, max_s, **kw):
@@ -214,6 +212,6 @@ def test_wait_any_backend_isolation_and_optional_collection_arguments(monkeypatc
     monkeypatch.setattr(oc_seat.oc_claude, "wait", chosen if backend == "claude" else forbidden)
     monkeypatch.setattr(oc_seat, "do_wait", chosen if backend == "opencode" else forbidden)
     assert oc_seat.wait_any(sid, 17, superseded=superseded, tail=19,
-                            result_text=result_text, terminal=terminal) == code
+                            result_text=result_text) == code
     assert calls == [(sid, 17, {"superseded": superseded, "tail": 19,
-                               "result_text": result_text, "terminal": terminal})]
+                               "result_text": result_text})]

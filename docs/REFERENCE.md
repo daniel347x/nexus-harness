@@ -484,8 +484,8 @@ socket, `🔎 Boom find · …`, goes untagged into the caller's Manager-Session
 seconds (default 540; still searching prints one `--wait-on find-…` line, exit 0 for a proven Manager and 2 for other callers); a search usually takes one to two minutes (one took 11), so a Manager
 runs it in the background like a verbose boom (below). The same
 question within the hour shows the stored answer (`--refresh` searches again); `--since 30d` narrows the index.
-Receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
-after seven days.
+Finished receipts (`~/.local/state/opencode-companion/view-find/`) and run files (`oc-scratch/…/boom-find/`) are swept
+after seven days. A running or unknown claim remains joinable and is not expired by age.
 
 **One verbose boom, look or ask.** `-v` with no question shows the program's **standing account** (the empty
 question): the latest stored account plus live context. A look checks its records for eligible changes; nothing
@@ -701,19 +701,19 @@ entry whose record could not be written. It protects the standing fallback (or n
 active owners and waits. The boom's seat sockets (the gatherer's and the answering agent's, with their 💬 Q&As),
 `🧾 Answer` nodes, older answer APs, marker APs and native History are not cache garbage.
 
-**The gatherer's and finder's seat lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
+**Every boom seat's lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
 `boom_gatherers` (initially `grok47sub-xhigh`, then `glm54sub-max`; company-facing: Grok, then `haiku55-xhigh`),
 `boom_answerers` (Opus alone), and `helpers` for the finder. One posture reading skips walled families before any
 seat spends. An explicit agent or its environment twin is rung 0, even at a wall, with a warning. Unreadable
 readings warn and use available ladder order or one built-in default. No open rung starts nothing.
 The answering rung is resolved before the gatherer and keeps its existing Max quota precheck.
 
-The gatherer in both modes and the finder wait for typed done, attention or gone, then check their actual
-deliverable: at least one usable item in the owner's manifest render, or parseable match/none lines.
+Every role waits for typed done, attention or gone, then checks its actual deliverable: at least one usable item
+in the owner's manifest render, a nonblank `answer.md`, or parseable finder match/none lines.
 Usable output is used; attention or gone labels it incomplete with the typed category. A clean end without usable
 output gets one nudge on the same seat; otherwise the next open rung is tried once. Running and unknown
 observations re-arm, never fail or start another seat. Error words are diagnosis only. Claimed rows in
-`seats.gatherer` and `seats.finder` are adopted after an owner restart; each role has at most two
+`seats.gatherer`, `seats.answerer` and `seats.finder` are adopted after an owner restart; each role has at most two
 seats, and a second seat has its own child socket and output path. A trim is a further turn of the same gatherer;
 its typed end and size check return directly to oldest-first drops, spending no nudge or fallback.
 
@@ -800,9 +800,9 @@ fresh programless **answering agent** (`quick-opus55-xhigh`; launcher `oc_view.a
 (C + 150K) ÷ its window) starts with its brief (the sealed writer's `SYSTEM` and `FOCUS_SYSTEM` verbatim), three
 worker clauses and the material inline: orientation with the index, the packet or selection, the outside hand-off
 under `## Gathered for this question`, the newest Conductor messages, the thread and the question. It reads
-anything, read-only, and never writes, steers, starts helpers or a summary build; every assistant message of its
-turn is the answer, labelled `*assistant message 0*` … `*assistant message final*` when there are several (one
-comes unlabelled; under 600 characters in all, one completion turn follows). Both agents are told to ask the program's agents (the Conductor first;
+anything, read-only, and writes only its `answer.md` and optional `unchecked.md`; it never steers, starts helpers or
+a summary build. The answer file, not chat, is what Dan receives. The presence of `unchecked.md` marks it partial
+and its contents are shown verbatim; chat markers and answer length decide nothing. Both agents are told to ask the program's agents (the Conductor first;
 `oc.sh ask … --max 540 --when-idle 300 --check-answer`), a running one through its Conductor (a chained ask), each
 answer labelled as that agent's word. Their sockets, `🔬 Boom research · …` and `🧰 Boom answer · …`, go in the
 caller's receipt Dock, each with its brief and its asks' 💬 Q&As; inside the program only a chained ask writes, the
@@ -842,16 +842,17 @@ A complete answer opens `🧰 Answer · ‹model› (‹agent›) on Max · … 
 call; 15.5% of a 1.0M window) · total input: 1.3M tokens summed over all 9 model calls · 17K out`, then the
 gatherer's `Investigated by …` line (its job and asks). Both input figures include cache reads and writes. The
 window share appears only when known; older answers report that the largest single call was not recorded.
-`Partial answer` labels useful text when the agent leaves important work unchecked or the reply hits a length
-limit. `No new answer` names a confirmed stop without a usable reply; any previous saved answer stays available.
+`Partial answer` labels a usable answer with an unchecked file, or one whose typed turn ended in attention or
+gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
 Overrides, each flag beating its environment
 twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses): `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
 (the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
 `OC_VIEW_COMBINER_MODEL`, `--check-model` · `OC_VIEW_CHECK_MODEL` (the answer checker the agents' ask lines name,
 `claude-haiku-5-5:xhigh`). Gatherer fallbacks use the shared lifecycle and named ladder, not a refusal word list.
-The Max quota is checked only for a Claude
-answering agent; with every Claude seat taken it waits up to 10 minutes. A boom seat (launcher `oc_view.answer` or
+The Max quota is checked before gathering only for a fresh Claude
+answering rung; a claimed seat is collected without another admission check. A failed start, including a full
+seat cap, follows the same one-fallback table; there is no separate cap retry loop. A boom seat (launcher `oc_view.answer` or
 `oc_view.research`) is refused any summary build, because a build from inside one would recurse; it looks at a
 program only with `-v --no-summary`.
 
