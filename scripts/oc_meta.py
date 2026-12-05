@@ -1131,7 +1131,8 @@ def main(argv=None) -> int:
                 elif verb == "retype":
                     value = record_store.retype(meta.store, args.ap, args.kind, args.by, args.why)
                 else:
-                    value = record_store.backfill_kinds(meta.store, snapshot=args.snapshot, archives=args.archives,
+                    value = record_store.backfill_kinds(meta.store, snapshot=args.snapshot,
+                                                        archives=args.archives if args.archives is not None else True,
                                                         dry_run=args.dry_run)
                 if args.json:
                     print(json.dumps(value, ensure_ascii=False))

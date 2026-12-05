@@ -159,7 +159,8 @@ def evidence(node, catalog=None) -> dict:
         votes["tag"] = "qa"  # prog-steer historically marks the entire message family
     if votes.get("tag") == "socket" and votes.get("title") == "note":
         votes.pop("title")  # recon and prompt-author icons do not contradict a socket tag
-    votes.update(_note_votes(node.get("note") or node.get("no")))
+    if not votes:
+        votes.update(_note_votes(node.get("note") or node.get("no")))
     return votes
 
 
