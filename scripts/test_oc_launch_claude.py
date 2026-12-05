@@ -409,6 +409,7 @@ def test_claude_conductor_title_keeps_the_complete_program_label(env, explicit):
 
 def test_launched_by_names_whoever_runs_the_launch(env, monkeypatch):
     """A forklift (its oc.sh quick runs oc_launch with the inherited env) is found by this label (UnitSpec P8)."""
+    monkeypatch.delenv("AGY_CONTEXT_EXECUTION_ID", raising=False)
     monkeypatch.setattr(oc_doorbell, "nearest_runtime", lambda env: "claude")
     L, cc = oc_launch.launched_by, eid_of(5)
     assert L({"CC_CONTEXT_EXECUTION_ID": cc, "OPENCODE_SESSION_ID": "ses_x"}) == cc

@@ -2741,15 +2741,18 @@ def _startup_facts(plan, state, *, observation_file, carried_ids=(), registry=No
 def _handoff_report_body(plan, *, sizes, recorded_at, author, human=None, continuation=False):
     request, session = plan["input"], plan["session"]
     from oc_binding import row_session_id
+    sid = row_session_id(session)
     header = {
         "schema_version": 1, "program": plan["program"], "session_number": request["session_number"],
-        "opencode_session_id": row_session_id(session) if row_session_id(session).startswith("ses_") else None,
+        "opencode_session_id": sid if sid.startswith("ses_") else None,
         "recorded_at": recorded_at, "author": author,
         "reconstructed": False, "occasion": request["occasion"],
         "observed_state": request["report"]["observed_state"], "conductor_state": plan["state"]["handle"],
     }
-    if row_session_id(session).startswith("cc-"):
-        header["execution"] = {"backend": "claude", "id": row_session_id(session)}
+    if sid.startswith("cc-"):
+        header["execution"] = {"backend": "claude", "id": sid}
+    elif sid.startswith("agy-"):
+        header["execution"] = {"backend": "antigravity", "id": sid}
     pointer = f"For the human → {human}" if human else "<!-- handoff-human:" + request["id"] + " -->"
     text = (f"## Continuation · {recorded_at}\n\n" if continuation else "") + pointer + "\n\n"
     text += _fenced({"conductor_report_update" if continuation else "conductor_report": header})
@@ -4944,14 +4947,17 @@ async def _handoff_successor_record(journal, *, runtime):
              "The live hand-over block changed before successor recording; preserve it and reconcile the bound successor.",
              code="state_conflict", step="record successor", outcome="unknown")
     desired = copy.deepcopy(live)
+    target_backend = ("claude" if receipt["target"].startswith("cc-")
+                      else "antigravity" if receipt["target"].startswith("agy-")
+                      else "opencode")
     desired["handoff"]["successor"] = {
         "number": receipt["number"], "session_id": receipt["target"], "seated_at": receipt.get("seated_at") or _clock(runtime),
-        "by": "self-resume", "backend": "claude" if receipt["target"].startswith("cc-") else "opencode",
+        "by": "self-resume", "backend": target_backend,
     }
-    if receipt["target"].startswith("ses_"):
+    if target_backend == "opencode":
         desired["handoff"]["successor"]["opencode_session_id"] = receipt["target"]
     else:
-        desired["handoff"]["successor"]["execution"] = {"backend": "claude", "id": receipt["target"]}
+        desired["handoff"]["successor"]["execution"] = {"backend": target_backend, "id": receipt["target"]}
     await _state_phase(journal, "record successor", desired, runtime=runtime, baseline=live)
     if not receipt.get("predecessor_archived"):
         await _handoff_owner(journal, "predecessor archive", lambda: runtime.close_handoff_row(
@@ -5774,6 +5780,27 @@ class BookkeepingRuntime:
                         record.get("role") == "conductor")
             return {"identity_verified": identity, "first_send": record.get("last_input_uuid"),
                     "record": record, "phase": value.get("phase")}
+        if target.startswith("agy-"):
+            import oc_agy
+
+            def _read_agy():
+                host = oc_agy.connect(wait=False)
+                return oc_agy.state(host, target)
+
+            record = await asyncio.to_thread(_read_agy)
+            if not isinstance(record, dict):
+                return {"identity_verified": False, "first_send": None, "record": None, "phase": "gone"}
+            labels = record.get("labels") or {}
+            identity = (
+                labels.get("registry_n") == number
+                and str(labels.get("program_core") or "").upper() == (ap_core(program) or "").upper()
+                and record.get("role") == "worker"
+                and labels.get("standing_role") == "conductor"
+                and str(labels.get("result_required") or "").strip().lower() == "false"
+                and "kind" not in labels
+            )
+            return {"identity_verified": identity, "first_send": record.get("last_input_uuid"),
+                    "record": record, "phase": record.get("phase")}
         from oc_client import oc_get, oc_messages, msg_type
         import oc_stamp
         record = await asyncio.to_thread(oc_get, f"/api/session/{target}")
@@ -5846,6 +5873,22 @@ class BookkeepingRuntime:
                     unverified = [r["execution_id"] for r in records.values()
                                   if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
                                   and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))
+                                  and ((r.get("labels") or {}).get("launched_by") == predecessor
+                                       or ((r.get("labels") or {}).get("registry_n") is None
+                                           and (str((r.get("labels") or {}).get("program_core") or "").upper() == core
+                                                or (ap_core(str(r.get("program") or "")) or "").upper() == core)))]
+                elif predecessor.startswith("agy-"):
+                    import oc_launch
+                    _, records, why = await asyncio.to_thread(
+                        oc_launch.agy_records, None, required=True, program=journal.program)
+                    _require(records is not None and not why, why or "The Antigravity inventory is unavailable.",
+                             step="seat the successor", outcome="unknown")
+                    candidates = [r["execution_id"] for r in records.values() if
+                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, antigravity=True)]
+                    unverified = [r["execution_id"] for r in records.values()
+                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
+                                  and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"),
+                                                               (r.get("labels") or {}).get("standing_role"))
                                   and ((r.get("labels") or {}).get("launched_by") == predecessor
                                        or ((r.get("labels") or {}).get("registry_n") is None
                                            and (str((r.get("labels") or {}).get("program_core") or "").upper() == core

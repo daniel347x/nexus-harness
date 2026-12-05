@@ -501,39 +501,64 @@ def test_launch_result_recognises_every_conductor_id_and_rejects_prose():
     assert oc_quick.launch_result(f"CREATED {agy}  title: 't'\n")[:2] == (None, None)
 
 
-def test_antigravity_conductor_dry_run_admits_and_real_launch_explicitly_refuses_until_piece_b(tmp_path, monkeypatch):
+def test_antigravity_conductor_dry_run_and_real_launch_invoke_oc_launch_and_confirm_agy_sid(tmp_path, monkeypatch):
     import oc_agy
     import oc_seat_posture
+    agy = "agy-12345678-1234-4234-8234-1234567890ab"
     job = tmp_path / "job.md"
-    job.write_text("## Task\nCheck admission.\n", encoding="utf-8")
+    job.write_text("## Task\nCheck Neon Conductor launch.\n", encoding="utf-8")
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: object())
     monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
 
     async def fake_check(a, text):
         return {"parent": {"uuid": "parent-uuid"}, "maps": [], "skyview": None}
 
+    async def fake_home(a, text):
+        return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
+
+    async def fake_write(root, text, **kw):
+        return None
+
+    seen_cmds = []
+
+    def fake_run(cmd, **kw):
+        import oc_receipt
+        seen_cmds.append(cmd)
+        rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session=agy, agent="conductor", root="[ap:ROOT01]", row=1,
+            allocation="created", ignited=True, bound=True))
+        return argparse.Namespace(returncode=0, stdout=f"LAUNCHED · neon-check\n  sid: {agy}\n{rec}\n", stderr="")
+
     monkeypatch.setattr(oc_quick, "check", fake_check)
     monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "362"})
-    monkeypatch.setattr(oc_quick, "create_home", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
-    monkeypatch.setattr(oc_quick, "write_root", lambda *a, **k: pytest.fail("must not write on dry-run or refusal"))
-    monkeypatch.setattr(oc_quick.subprocess, "run", lambda *a, **k: pytest.fail("must not invoke oc_launch until Piece B"))
+    monkeypatch.setattr(oc_quick, "create_home", fake_home)
+    monkeypatch.setattr(oc_quick, "write_root", fake_write)
+    monkeypatch.setattr(oc_quick.subprocess, "run", fake_run)
 
     base_argv = ["oc_quick.py", "--full", "--parent", "[ap:DOCK01]", "--title", "neon-check",
                  "--job", str(job), "--row", "IMPL.primary", "--authority", AUTH,
-                 "--purpose", "Check Neon Conductor admission.", "--no-map",
+                 "--purpose", "Check Neon Conductor launch.", "--no-map",
                  "--model", "antigravity/gemini-4-neon", "--variant", "xhigh"]
 
-    # Dry run succeeds after admitting via agy_launch_choice + oc_agy.connect
+    # Dry run succeeds after admitting via agy_launch_choice + prompt composition + oc_agy.connect
     out = io.StringIO()
     monkeypatch.setattr(sys, "argv", base_argv + ["--dry-run"])
     with contextlib.redirect_stdout(out):
         assert oc_quick.main() == 0
     assert "Conductor antigravity/gemini-4-neon#xhigh" in out.getvalue() and "DRY RUN" in out.getvalue()
+    assert not seen_cmds
 
-    # Non-dry-run refuses explicitly before any Workflowy write or oc_launch call
+    # Non-dry-run invokes oc_launch.py with antigravity/gemini-4-neon and confirms the agy- sid
+    out = io.StringIO()
     monkeypatch.setattr(sys, "argv", base_argv)
-    with pytest.raises(SystemExit, match="Antigravity Conductor launch is not yet supported"):
-        oc_quick.main()
+    with contextlib.redirect_stdout(out):
+        assert oc_quick.main() == 0
+    assert len(seen_cmds) == 1
+    assert "--model" in seen_cmds[0] and "antigravity/gemini-4-neon" in seen_cmds[0]
+    assert "--variant" in seen_cmds[0] and "xhigh" in seen_cmds[0]
+    assert "--json" in seen_cmds[0]
+    assert f"Conductor {agy}" in out.getvalue()
+    assert "FULL PROGRAM LAUNCHED · neon-check" in out.getvalue()
 
 
 class LaunchOrder(unittest.TestCase):

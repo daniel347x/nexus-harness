@@ -600,11 +600,33 @@ def _metadata(session):
     return meta if isinstance(meta, dict) else {}
 
 
+def agy_in_flight(record):
+    """Read-only liveness of one Antigravity record for oc_freeze.live_sessions: None when safely idle/settled,
+    else the reason it counts as live/unclear (A-3)."""
+    import oc_agy
+    phase = str(record.get("phase") or "unknown")
+    occupied = record["occupied"] if isinstance(record.get("occupied"), bool) else oc_agy.socket_occupied(record)
+    if phase in ("starting", "running"):
+        return "turn running"
+    if phase == "waiting":
+        return "background work pending"
+    if phase == "unknown" or record.get("durability") != "verified" or record.get("owner") not in ("owned", "gone"):
+        return "unclear"
+    if occupied:
+        if record.get("own_turn") == "running":
+            return "turn running"
+        tasks = record.get("tasks") or {}
+        if (isinstance(tasks, dict) and tasks.get("items")) or record.get("wake_pending"):
+            return "background work pending"
+        return "unclear"
+    return None
+
+
 # @beacon[
 #   id=oc-freeze@live_sessions,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program, asked never read off every record (its registry sessions by id, then its members by program core and by parent to closure: oc_claude_view.program_members), read field by field (claude_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation (its incident read from the host only for a record that would otherwise read landed).,
+#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (oc_claude_view.program_members, read via claude_in_flight), every Antigravity record of the program (registry agy- rows via oc_agy.state and program select when supported, read via agy_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation.,
 # ]
 def live_sessions(program, registry=()):
     """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
@@ -613,7 +635,7 @@ def live_sessions(program, registry=()):
     from oc_common import ap_core
     core, notes, out, readable = ap_core(program) or program, [], [], True
     bound = [row_binding(row) for row in registry or ()]
-    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode")}
+    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode", "antigravity")}
     host, mine = None, {}
     try:
         import oc_claude
@@ -635,6 +657,36 @@ def live_sessions(program, registry=()):
         why = claude_in_flight(record, incident=lambda incident_id, eid=eid: host.call(
             "incident", execution_id=eid, incident_id=incident_id, wait=False))
         out.append({"id": eid, "backend": "claude", "role": record.get("role"), "socket": record.get("socket"),
+                    "live": why is not None, "why": why or "landed, nothing pending"})
+    agy_ids = sorted(sid for sid in known if sid.startswith("agy-"))
+    agy_mine = {}
+    try:
+        import oc_agy
+        agy_host = None
+        if host is not None and oc_agy.supported(host):
+            agy_host = host
+        elif agy_ids:
+            agy_host = oc_agy.connect(wait=False)
+        if agy_host is not None:
+            for sid in agy_ids:
+                record = oc_agy.state(agy_host, sid)
+                if isinstance(record, dict):
+                    agy_mine[sid] = record
+            if oc_agy.supports_operation(agy_host, "select"):
+                canonical_prog = f"[ap:{core.upper()}]" if ap_core(program) else program
+                selected = oc_agy.call(agy_host, "select", by="program", value=canonical_prog)
+                for record in (selected.get("rows") if isinstance(selected, dict) else None) or ():
+                    if isinstance(record, dict) and record.get("execution_id"):
+                        agy_mine.setdefault(record["execution_id"], record)
+    except Exception as error:  # noqa: BLE001 - an unread Antigravity host is unclear, never idle
+        readable = False
+        notes.append(f"the Antigravity host does not answer ({' '.join(str(error).split())[:160]}): its sessions are unclear")
+        agy_mine = {}
+    for eid, record in agy_mine.items():
+        why = agy_in_flight(record)
+        labels = record.get("labels") or {}
+        role = "conductor" if labels.get("standing_role") == "conductor" else record.get("role")
+        out.append({"id": eid, "backend": "antigravity", "role": role, "socket": record.get("socket"),
                     "live": why is not None, "why": why or "landed, nothing pending"})
     try:
         from oc_view_now import session_status, window_inventory

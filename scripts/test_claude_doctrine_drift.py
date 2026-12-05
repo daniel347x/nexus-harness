@@ -23,6 +23,7 @@ def drift_of(composed: dict) -> list[str]:
 @pytest.mark.parametrize("compose", [
     pytest.param(lambda: sp.compose_cast_worker_prompt("opus55"), id="dispatched seat: agents/AGENTS.md"),
     pytest.param(sp.compose_conductor_prompt, id="conductor: agents/agent/conductor.md + agents/AGENTS.md"),
+    pytest.param(sp.compose_agy_conductor_prompt, id="antigravity conductor: agents/agent/conductor.md + agents/AGENTS.md"),
     pytest.param(manager.compose_manager_prompt, id="manager: agents/agent/manager.md"),
 ])
 def test_no_doctrine_drift_in_this_repository(compose):
@@ -40,7 +41,8 @@ def test_no_quick_worker_doctrine_drift():
 
 def test_every_override_anchor_names_its_composer():
     """The warning a launch prints must point at the file that holds the anchor."""
-    for overrides in (sp.QUICK_OVERRIDES, sp.CAST_OVERRIDES, sp.CONDUCTOR_OVERRIDES):
+    for overrides in (sp.QUICK_OVERRIDES, sp.CAST_OVERRIDES, sp.CONDUCTOR_OVERRIDES,
+                      sp.AGY_CONDUCTOR_OVERRIDES, sp.AGY_CAST_OVERRIDES):
         for name, anchor, _replacement in overrides:
             line = sp.drift_warning("x", name, sp.CAST_SOURCE, 0)
             assert "seat_prompt.py" in line and repr(name) in line and anchor
