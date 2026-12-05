@@ -8,7 +8,7 @@
   const until = async (fn, name) => { for (let i = 0; i < 400; i++) { if (fn()) return; await sleep(5); } throw Error(name + ' did not settle'); };
   const read = async name => (await fetch('/transcription-pane/static/' + name)).text(), safe = s => s.replace(/<\/script/gi, '<\\/script');
   const names = ['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','structure-pass.js',
-    'dictation.js','dictation-flow.js','note-editor.js','reply.js'];
+    'dictation.js','dictation-flow.js','composer-core.js','composer.js','composer-view.js','note-editor.js','reply.js'];
   const [noteCss, replyCss, micCss, ...scripts] = await Promise.all(['note-editor.css','reply.css','dictation-flow.css',...names].map(read));
   window.scopeFixtures = {};
   try {

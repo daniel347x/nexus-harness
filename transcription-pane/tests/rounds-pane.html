@@ -27,6 +27,7 @@
       'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','edit-records.js','note-editor.js',
       '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
     const [html,app,defaults,core,refineSettings,contextService,refineView,hhtml,sessionSource,hcss,marked,purify,markdown,marks,seen,stars,editRecords,note,records,previews,conversation,selectionSource]=await Promise.all([...names,'conversation.js','conversation-selection.js'].map(read));
+    const composerScripts = await Promise.all(['structure-pass.js','dictation.js','composer-core.js','composer.js','composer-view.js'].map(read));
     const [raDoc,raJs,raCss]=await Promise.all(['read-aloud-doc.js','read-aloud.js','read-aloud.css'].map(read));
     const hjs=conversation+'\n'+selectionSource+'\n'+sessionSource;
     const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
@@ -146,13 +147,13 @@
       };`;
     const scripts=xs=>xs.map(x=>'<script>'+safe(x)+'<\/script>').join('');
     const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings+'\n'+contextService,refineView,reader,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineSettings+'\n'+contextService,refineView,reader,...composerScripts,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
     const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
-      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,core,refineSettings+'\n'+contextService,editRecords,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,defaults,core,refineSettings+'\n'+contextService,editRecords,...composerScripts,note,marks,stars,seen,reader,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     // Preserve the original timing fixture's asset/DOM inputs. U27's new arms
     // additionally load the actual listening assets, never a test-owned player.
     const u27Viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+raCss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
-      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),fixtureAudio,records,previews,marked,purify,markdown,defaults,core,refineSettings+'\n'+contextService,editRecords,note,marks,stars,seen,reader,raDoc,raJs,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),fixtureAudio,records,previews,marked,purify,markdown,defaults,core,refineSettings+'\n'+contextService,editRecords,...composerScripts,note,marks,stars,seen,reader,raDoc,raJs,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;
     const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),button=p=>d.querySelector(`[data-pane-toggle="${p}"]`);
     const loadViewer=async({aloud=false}={})=>{inner=el('claude-sessions-frame');inner.srcdoc=aloud?u27Viewer:viewer;await new Promise(r=>inner.onload=r);hw=inner.contentWindow;hd=hw.document;api=hw.fixture.api;await frames();};
