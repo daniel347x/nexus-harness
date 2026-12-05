@@ -526,6 +526,7 @@ class _OperationState(threading.local):
         self.frames, self.host_methods = {}, None
         self.start_check = None
         self.last_host_ms = None
+        self.list_timing = None
 
 
 def _operation_field(name):
@@ -1271,9 +1272,14 @@ class ClaudeFacade:
         try:
             def call(method, **request):
                 started = time.monotonic()
-                value = self._client_call(client, method, deadline=started + 12, **request)
-                self._operation.last_host_ms = (time.monotonic() - started) * 1000
-                return value
+                try:
+                    value = self._client_call(client, method, deadline=started + 12, **request)
+                    self._operation.last_host_ms = (time.monotonic() - started) * 1000
+                    return value
+                finally:
+                    timing = self._operation.list_timing
+                    if timing is not None:
+                        timing['host_ms'] += (time.monotonic() - started) * 1000
             value = list_all(call, **params) if method == 'list' else call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
@@ -1564,7 +1570,10 @@ class ClaudeFacade:
                 placed = self._placed(records)   # Meta's index, read once, outside the history lane
                 # Manager display projection uses host facts only. The Programs path
                 # retains its existing history lane; conversation correctness is unchanged.
+                waiting = time.monotonic()
                 with self.history_lock if role is None else nullcontext():
+                    if role is None and self._operation.list_timing is not None:
+                        self._operation.list_timing['waited_ms'] += (time.monotonic() - waiting) * 1000
                     self._learn_windows(records)
                     if role is None:
                         records = self._order_records(records)

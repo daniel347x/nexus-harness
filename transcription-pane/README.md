@@ -1309,6 +1309,12 @@ list with *Claude host not answering since HH:MM:SS (a restart takes about 10 s)
 time; a network or App error alone does not claim the host is down. A departed card reader is not a
 broken card store. New Manager shows *Loading OpenCode models…* while the catalog is pending and
 the actual request error on failure, with no added timeout.
+Every new App log line, including printed diagnostics and traceback continuations, carries a local
+ISO timestamp and UTC offset at the existing startup log pipe. Each Claude list request writes one
+`claude list` line with its route, rows, `host_ms`, `app_ms`, `waited_ms`, outcome and `client_gone`.
+`host_ms` measures observed host IPC calls, including transport and response decoding, not host CPU;
+`waited_ms` is the Programs projection's history-lock wait, and `app_ms` is the remaining request time.
+Manager lists take no history-lock wait. Existing log retention and restart policy are unchanged.
 History has its own lane, separate from Manager Send, state, selection and controls. Each operation
 owns its observer deadline and row/frame staging; the host transport receives a per-call budget,
 never shared mutable deadline state. Shared handle/index maps use only short sections, never IPC.

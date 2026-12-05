@@ -2612,10 +2612,13 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claude accounts, controls and viewer reads share their origin funnel; App read errors never declare the host down and departed readers are not store failures. Manager labels use independent head caches without a turn ledger or conversation lock. Inventory adds launchRow and lean events feed the rounds map.,
+    #   comment=Claude accounts, controls and viewer reads share their origin funnel with true App errors and independent Manager labels. Every list request logs its route, rows, observed host and App times, history wait, outcome and client departure; conversation locking and native execution stay unchanged.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
+        started = time.monotonic()
+        list_request, rows, outcome, client_gone = path == '/api/claude/sessions', 0, 'failed', False
+        timing, timed_reader = {'host_ms': 0.0, 'waited_ms': 0.0}, None
         try:
             self._claude_origin()
             if path in ('/api/claude/accounts', '/api/claude/account-renewal', '/api/claude/account-default',
@@ -2709,6 +2712,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
+            if list_request and isinstance(reader, ClaudeFacade):
+                timed_reader = reader
+                reader._operation.list_timing = timing
             if "view" in args and (args.get("role") == "Manager" or args.get("live") is True
                                    or not isinstance(reader, ClaudeFacade)):
                 # Only the facade's windowed inventory is view-bound: the Manager picker read,
@@ -2794,6 +2800,8 @@ class Handler(BaseHTTPRequestHandler):
                 from lean_rows import lean_page
                 result = lean_page(result)
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if list_request:
+                rows = len(result.get('sessions', []))
             # Same selected-snapshot wire allowance as the desktop /api/tool-record:
             # JSON escaping can expand the reader's existing 8 MiB stored-text bound.
             response_limit = TOOL_UPSTREAM_LIMIT if path == "/api/claude/tool-record" else TOOL_PART_LIMIT
@@ -2801,19 +2809,38 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/claude/tool-record":
                     raise ReaderError(413, "response-limit", "native selected response exceeds 16 MiB; not cropped")
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
+            outcome = 'answered'
             return self._send(200, body)
         except HistoryRequestGone:
+            outcome, client_gone = 'client left', True
             self.close_connection = True
             return  # No answer is needed, and no host/history work was started for this viewer.
         except ReaderError as e:
+            outcome = f'HTTP {e.code} {e.status}'
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
+            outcome = f'HTTP {e.code}'
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
         except (BrokenPipeError, ConnectionResetError):
+            outcome, client_gone = 'client left', True
             self.close_connection = True
             return  # The reader left; neither the host nor an App store failed.
         except (OSError, UnicodeError, ValueError) as e:
+            outcome = 'App read failed'
             return self._json(502, envelope(status="read-failure", error="the App could not finish the Claude read"))
+        finally:
+            if list_request:
+                elapsed_ms = (time.monotonic() - started) * 1000
+                client_gone = client_gone or not self._history_connected()
+                print('claude list ' + json.dumps({
+                    'route': path + ('?' + query if query else ''), 'rows': rows,
+                    'host_ms': round(timing['host_ms'], 1),
+                    'app_ms': round(max(0, elapsed_ms - timing['host_ms'] - timing['waited_ms']), 1),
+                    'waited_ms': round(timing['waited_ms'], 1), 'outcome': outcome,
+                    'client_gone': client_gone,
+                }), file=sys.stderr, flush=True)
+                if timed_reader is not None:
+                    timed_reader._operation.list_timing = None
 
     def _claude_manager_route(self, path, query):
         action = path.rsplit('/', 1)[1]

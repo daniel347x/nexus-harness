@@ -2,6 +2,7 @@
 import scratch_settings
 import http.client
 import json
+from io import StringIO
 from pathlib import Path
 import sys
 import tempfile
@@ -153,6 +154,20 @@ class PhoneInventoryTests(unittest.TestCase):
                                  ({'context_generation_started_at': 200, 'last_activity_at': 300}, 200),
                                  ({'last_activity_at': 300}, 300), ({}, 0)):
             self.assertEqual(self.reader._record_created(fields), expected)
+
+    def test_list_request_logs_one_timing_line_without_changing_the_answer(self):
+        self.install([record(1)])
+        output = StringIO()
+        with patch.object(server.sys, 'stderr', output):
+            code, result = self.request(role='Manager', details='0', native='0')
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        timing = json.loads(lines[0].removeprefix('claude list '))
+        self.assertEqual((code, len(result['sessions'])), (200, 1))
+        self.assertEqual((timing['rows'], timing['outcome'], timing['client_gone']), (1, 'answered', False))
+        self.assertEqual(timing['waited_ms'], 0)
+        self.assertGreaterEqual(timing['host_ms'], 0)
+        self.assertGreaterEqual(timing['app_ms'], 0)
 
     def test_host_failure_is_an_error_never_empty_success_or_native_fallback(self):
         self.native_transcript(str(uuid.UUID(int=99)))
