@@ -2668,6 +2668,15 @@ def _x1_sweep_install(runtime, fanout):
         install(runtime, run_block(next=full_job(), start=start_for()))
 
 
+@pytest.fixture
+def _no_fsync(monkeypatch):
+    """X1 fault sweep only: `os.fsync` is a no-op for one test's duration. The sweep injects its
+    faults at Workflowy calls and judges counts and residuals, never durability, so it loses no
+    coverage; production `_atomic_json` and every explicit durability test keep the real fsync."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+
+
+@pytest.mark.usefixtures("_no_fsync")
 @pytest.mark.parametrize("fanout", [False, True])
 @pytest.mark.parametrize("mode", ["unreachable", "lost"])
 def test_x1_outcome_single_fault_sweep_every_position_completes(tmp_path_factory, mode, fanout):
