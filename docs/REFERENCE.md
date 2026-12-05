@@ -1585,7 +1585,13 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
-  (only one live carrier) and `seen_at`, never its kind. Typing failures are reported without stopping the pass.
+  (only one live carrier) and `seen_at`, never its kind. The step also reads NEXUS journal `births`: explicit
+  `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
+  birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
+  stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists
+  kindless program births from the journal, grouped by creator; TIME is epoch seconds or ISO time. It is the
+  evidence for changing NEXUS's `record_kind_policy` from `warn` to `require`. Typing failures are reported without
+  stopping the pass.
   Reads return no
   stored answer when the Overlay is missing or unreadable, so a caller retains its own Workflowy reading. Nothing
   writes kinds into Workflowy. `anchor_ids` supplies the shared leading-only, case-insensitive AP reader and its

@@ -72,7 +72,7 @@ def put(tx, rows, *, findings=None) -> int:
 #   id=engine-meta-records@birth_rows,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Read accepted journal births into durable kind rows in creation order; explicit words win and derivatives reuse the source's stored kind. Malformed facts leave inference alone; the existing put writer owns replacement and duplicate findings.,
+#   comment=Read accepted journal births into durable kind rows in creation order using recorded landing ancestry when present; explicit words win and derivatives reuse the source's stored kind. Malformed facts leave inference alone; put owns replacement and duplicate findings.,
 # ]
 def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
     """Project birth facts only, with no source writes or Workflowy calls."""
@@ -102,7 +102,8 @@ def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
                     if source is None:
                         continue
                     kind, rule = source["kind"], "derived"
-                chain = [nodes[uid] for uid in reversed(line.get("ancestors") or []) if uid in nodes]
+                ancestry = line.get("parent_ancestors") if "parent_ancestors" in line else line.get("ancestors")
+                chain = [nodes[uid] for uid in reversed(ancestry or []) if uid in nodes]
                 program = classify({}, chain, catalog=catalog)["program"]
                 row = {"ap": ap, "kind": kind, "list_version": catalog.list_version, "program": program,
                        "node": birth.get("node"), "carriers": 1, "refs": refs, "source": "birth", "rule": rule,

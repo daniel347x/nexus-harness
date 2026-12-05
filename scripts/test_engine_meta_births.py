@@ -78,6 +78,22 @@ def test_feed_preserves_births_and_skips_non_object_lines():
     assert feed_rules.read_journal(port, None).items == []
 
 
+def test_extract_birth_and_kindless_use_destination_ancestry():
+    meta, feeds = tracked()
+    destination = "[ap:DESTINATION]"
+    meta.snapshot = lambda: (None, [
+        {"id": "root-uuid", "name": f"{P} Source #prog-root"},
+        {"id": "destination", "name": f"{destination} Destination #prog-root"}])
+    feeds["journal"].append({**line("EXTRACTED"), "kind": "extract",
+                             "parent_ancestors": ["destination"]})
+    assert meta.step(T0 + 5)["errors"] == []
+    assert records.record(meta.store, "extracted")["program"] == destination
+    feeds["journal"].append({**line("KINDLESS", None), "kind": "extract",
+                             "parent_ancestors": ["destination"]})
+    value = oc_meta.kindless(meta)
+    assert value["creators"][0]["births"][0]["program"] == destination
+
+
 def test_kindless_is_grouped_filtered_and_read_only(monkeypatch, capsys):
     meta, feeds = tracked()
     meta.snapshot = lambda: (None, [{"id": "root-uuid", "name": f"{P} Program #prog-root"}])

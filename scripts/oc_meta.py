@@ -1054,7 +1054,7 @@ def backfill(meta, *, dry_run: bool = False, pages: int | None = None, as_json: 
 #   id=oc-meta@kindless,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=List accepted program births with no kind or derivative source from the existing journal, grouped by caller; optional since is an epoch or ISO time. Read local ancestry and indexed roots only and never write the store or Workflowy.,
+#   comment=List accepted program births with no kind or derivative source from the existing journal, grouped by caller; optional since is an epoch or ISO time. Recover the recorded landing ancestry from local records and indexed roots only; never write the store or Workflowy.,
 # ]
 def kindless(meta, since=None) -> dict:
     """Warn-mode evidence from the journal, not a count inferred from stored kinds."""
@@ -1080,7 +1080,8 @@ def kindless(meta, since=None) -> dict:
         moment = _epoch(line.get("t"))
         if floor is not None and (moment is None or moment < floor):
             continue
-        chain = [nodes[uid] for uid in reversed(line.get("ancestors") or []) if uid in nodes]
+        ancestry = line.get("parent_ancestors") if "parent_ancestors" in line else line.get("ancestors")
+        chain = [nodes[uid] for uid in reversed(ancestry or []) if uid in nodes]
         program = kinds.classify({}, chain)["program"]
         if program is None or not isinstance(line.get("births"), list):
             continue
