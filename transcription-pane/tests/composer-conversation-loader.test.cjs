@@ -21,3 +21,13 @@ test('conversation-notes binds the real composer engines and both styles to thei
   })) assert.equal(bindings[name], file, name);
   for (const script of source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new Function(script[1]);
 });
+
+test('the desktop parent loads the actual composer stack before the shared Note and Reply modules', () => {
+  const source = fs.readFileSync(path.join(__dirname, 'conversation-notes.html'), 'utf8');
+  const match = source.match(/for\(const src of \[([^\]]+)\]\)/);
+  assert.ok(match);
+  const stack = ['opcLoaderStructurePass', 'opcLoaderDictation', 'opcLoaderComposerCore',
+    'opcLoaderComposer', 'opcLoaderComposerView', 'noteEditor', 'replyJs'];
+  const names = match[1].split(',').map(s => s.trim());
+  assert.deepEqual(names.slice(-stack.length), stack);
+});
