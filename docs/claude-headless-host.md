@@ -1726,6 +1726,15 @@ untouched and unknown. Existing pipe generations cannot be converted in place: t
 qualification, and a host departure can interrupt them. Source installation alone is not live survival
 proof; the bounded warm extension's record is [ap:RFGYOT], with its identity repair at [ap:T6QI4W].
 
+Native transcript continuity belongs to `claude_headless.agy_context.Transcript`. Ordinary `RUNNING`
+rows and partial tails stay outside its pinned prefix. A background command can leave a permanent
+`GENERIC / RUNNING` async start. Its exact native background-task marker must name the same
+conversation and start step. The owner admits those original bytes once later contiguous complete
+progress can join the pinned prefix, or a complete native `SYSTEM_MESSAGE` matches that task as
+finished or canceled. Later steps without the marker, or the start alone, are not that evidence.
+Every admitted byte still participates in strict prefix SHA-256 continuity. This frontier correction does not settle native
+turns, input receipts, tasks or wakes; the existing phase and required-delivery checks still do that.
+
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
 lives in `oc_client.py`. Two modules:
