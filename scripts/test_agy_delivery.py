@@ -276,6 +276,55 @@ def test_accepted_ranges_then_checkpoint_without_invocation_are_compacted(tmp_pa
         store.db.close()
 
 
+def test_inline_delivery_keeps_historical_proof_but_not_false_current_residency(tmp_path):
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        payload = post(tmp_path, record)
+        payload['result'] = 'small complete source'
+        assert owner.retain(payload, 1) == {}
+        rows = [{'cursor': 'inline native boundary', 'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL',
+                 'content_texts': ['native timestamps\nsmall complete source'], 'model': None},
+                {'cursor': 'consuming model', 'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                 'content_texts': [], 'model': 'gemini-4-neon-xhigh'}]
+        owner.reconcile(rows, {'ok': True})
+        original = owner.results()[0]
+        assert original['state'] == 'delivered'
+        historical = copy.deepcopy(original['delivered_at_invocation'])
+        owner.reconcile(rows, {'ok': False, 'reason': 'lost native prefix'})
+        unknown = owner.results()[0]
+        assert unknown['state'] == 'unknown' and unknown['delivered_at_invocation'] == historical
+        assert owner.report()['required_incomplete'] is True
+        Path(original['artifact_path']).write_bytes(b'')
+        owner.reconcile(rows, {'ok': True})
+        changed = owner.results()[0]
+        assert changed['state'] == 'incomplete' and changed['delivered_at_invocation'] == historical
+    finally:
+        store.db.close()
+
+
+def test_observed_partial_sdk_input_does_not_revert_to_emitted(tmp_path, recording_pure):
+    _, proof = recording_pure
+    store = Store(tmp_path / 'store')
+    record = record_at(tmp_path)
+    try:
+        owner = Delivery(store, record)
+        owner.retain(post(tmp_path, record), 1)
+        response = owner.prepare({'initialNumSteps': 3, 'invocationNum': 1}, 'partial boundary',
+                                 continuity={'ok': True}, watermark=1)
+        owner.emitted('partial boundary', sha(canonical(response).encode()), 1000)
+        proof.update(state='incomplete', accepted=False, delivered=False,
+                     reason='partial or malformed native range input', next_invocation=None)
+        rows = [{'cursor': 'partial native input', 'step_index': 3, 'type': 'USER_INPUT',
+                 'source': 'SYSTEM_SDK', 'content_texts': ['partial fixture envelope'], 'model': None}]
+        owner.reconcile(rows, {'ok': True})
+        assert owner.results()[0]['state'] == 'incomplete'
+        assert owner.report()['required_incomplete'] is True
+    finally:
+        store.db.close()
+
+
 def test_non_workflowy_outputs_keep_native_behavior(tmp_path):
     store = Store(tmp_path / 'store')
     record = record_at(tmp_path)

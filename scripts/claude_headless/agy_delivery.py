@@ -350,8 +350,11 @@ class Delivery:
                 # While a callback is still before any model call, zero accepted ranges
                 # are pending, not a fictional failure and not permission to re-emit.
                 later_model = any(row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL' and
-                                  row['step_index'] > batch['after_step'] for row in rows)
+                                   row['step_index'] > batch['after_step'] for row in rows)
+                later_sdk_input = any(row['type'] == 'USER_INPUT' and row['source'] == 'SYSTEM_SDK' and
+                                      row['step_index'] > batch['after_step'] for row in rows)
                 if (not proof['accepted'] and not later_model and state in ('unknown', 'incomplete') and
+                        not later_sdk_input and
                         result['state'] in ('prepared', 'emitted')):
                     state, reason = result['state'], result['reason']
                 result.update(state=state, reason=reason, proof=proof,
@@ -409,7 +412,13 @@ class Delivery:
 
     def reconcile_inline(self, rows, continuity):
         for result in self.results():
-            if result.get('route') != 'inline' or not continuity.get('ok'):
+            if result.get('route') != 'inline':
+                continue
+            if not continuity.get('ok'):
+                result.update(state='unknown', residency='unknown',
+                              reason='inline native source continuity is unavailable: ' +
+                              continuity.get('reason', 'unknown'))
+                self.put(result)
                 continue
             step = result.get('native_step_index')
             boundary = next((row for row in rows if row['step_index'] == step and
@@ -417,9 +426,12 @@ class Delivery:
             invocation = next((row for row in rows if boundary and row['step_index'] > step and
                                row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
             try:
-                text = Path(result['artifact_path']).read_bytes().decode('utf-8')
-            except (OSError, UnicodeError):
-                result.update(state='incomplete', reason='inline original is unavailable')
+                raw = Path(result['artifact_path']).read_bytes()
+                if len(raw) != result['source_bytes'] or sha(raw) != result['source_sha256']:
+                    raise ValueError('inline original bytes changed')
+                text = raw.decode('utf-8')
+            except (OSError, UnicodeError, ValueError):
+                result.update(state='incomplete', reason='inline original is unavailable or changed')
                 self.put(result)
                 continue
             if boundary and any(text in value for value in boundary['content_texts']) and invocation:
