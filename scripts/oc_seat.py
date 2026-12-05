@@ -1923,7 +1923,7 @@ def armed_commitment(socket: str) -> dict | None:
 #   id=oc-seat@guard_socket,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The one socket guard every socket-bound start meets (cmd_fork's copy folded in, spec VXED27 §16): P9 first, a live Switchboard commitment on the socket refuses every start that is not that commitment's own (OC_SB_COMMITMENT), --force included, naming its cancel line (an unreadable commitments table refuses unless --force); then one running session per socket, an unreadable OpenCode list refusing an OpenCode start and warning a Claude one.,
+#   comment=The one socket guard every socket-bound start meets (cmd_fork's copy folded in, spec VXED27 §16): P9 first, a live Switchboard commitment on the socket refuses every start that is not that commitment's own (OC_SB_COMMITMENT), --force included, naming its cancel line; an unreadable commitments table warns and proceeds without --force. Then one running session per socket, an unreadable OpenCode list refusing an OpenCode start and warning a Claude one.,
 # ]
 def guard_socket(socket: str, force: bool, *, claude: bool = False, exclude: str | None = None) -> None:
     """P9 (spec [ap:VXED27] §16): while a live Switchboard commitment targets this socket, every start not made by that
@@ -1931,16 +1931,14 @@ def guard_socket(socket: str, force: bool, *, claude: bool = False, exclude: str
     running session per socket: refuse while another is busy on it. An OpenCode start also refuses when OpenCode's
     busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need OpenCode: an
     unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an OpenCode start
-    whose Claude host does not answer. --force overrides the refusals, never a commitment's.
+    whose Claude host does not answer. An unreadable commitments table warns and proceeds without --force.
+    --force overrides the busy-list refusals, never a live commitment's.
     `exclude` is a native starter's preallocated id, whose first-input recovery record already exists."""
     try:
         armed = armed_commitment(socket)
-    except Exception as e:  # noqa: BLE001 — whether the socket is armed is unknown: doubt refuses, --force overrides
-        if not force:
-            raise SystemExit(f"❌ refusing to start: the Switchboard's commitments could not be read ({str(e)[:160]}), "
-                             f"so whether {socket} is armed is unknown: nothing started (`--force` only if you are "
-                             "certain)") from None
-        print(f"⚠️  the Switchboard's commitments could not be read ({str(e)[:160]}); starting anyway (--force)",
+    except Exception as e:  # noqa: BLE001 — a program must still run from Workflowy without the engine store
+        reason = " ".join(str(e).split())[:160]
+        print(f"⚠️  the Switchboard's commitments table could not be read ({reason}); proceeding with the socket check",
               flush=True)
         armed = None
     if armed is not None and armed.get("label") != os.environ.get("OC_SB_COMMITMENT"):

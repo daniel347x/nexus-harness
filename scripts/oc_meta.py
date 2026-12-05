@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh meta: the session and program record (unit 2's spec [ap:VXED27] §3), read-only on the live engine store.
+"""oc.sh meta: Program Core's session, program and durable record-kind questions and explicit writers.
 
     oc.sh meta                              the overview: every program as a card, every session outside programs
     oc.sh meta me                           the calling session (CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID)
@@ -10,6 +10,10 @@
     oc.sh meta changes [--since N]          Meta's journal events after a cursor
     oc.sh meta rebuild [--dry-run]          empty Meta's index and cursors (the keeper's next pass rebuilds them)
     oc.sh meta backfill [--dry-run] [--pages N]   fill the index's OpenCode history now, beside the running keeper
+    oc.sh meta kind "[ap:X]"                one stored record kind and its provenance
+    oc.sh meta kinds ["[ap:P]"] [--unknown]  stored kinds, optionally one program or only unknowns
+    oc.sh meta retype "[ap:X]" KIND --by WHO --why-file F   intentionally change a kind, with history
+    oc.sh meta backfill-kinds [--dry-run]    type absent APs from the nodes snapshot and export archives
     oc.sh meta export "[ap:P]" [--library DIR]   rewrite that program's diary and shape in the Library
     oc.sh meta compare ‹reader› ‹handle›    each old reader's answer beside Meta's, on the live fleet (M1's check)
 
@@ -17,8 +21,9 @@ A count of listed sessions (a program's members, a socket's sessions, the overvi
 ‹backends›`` when Meta lists them only in part (``engine.meta.unread``: a backend silent, or the index's OpenCode
 history not whole: ``backfill incomplete`` in the coverage), never 0 as if there were none.
 
-Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Every verb but ``rebuild`` and ``backfill``
-opens the store read-only (``Store.reader``): it never writes it; ``export`` writes only the Library's files;
+Every verb takes --json. Exit 0 known · 3 a source silent · 4 not found. Reads and dry runs open the store read-only
+(``Store.reader``); only ``rebuild``, ``backfill``, ``retype`` and ``backfill-kinds`` write it.
+``export`` writes only the Library's files;
 ``rebuild`` empties the index (``--dry-run`` says what it would empty); ``backfill`` adds only the OpenCode sessions the
 index lacks and the history's record, pass after pass until drained (``--dry-run`` says what it would add).
 """
@@ -40,13 +45,20 @@ def _at(ts) -> str:
 
 
 def open_meta(*, write: bool = False):
-    """Meta on the live store: a read-only view unless ``write``; with no store yet, an empty one in memory (every
-    answer then comes fresh from the sources). Seats only when it can read the holders without writing."""
+    """Meta on the live store: reads fall back to memory when unavailable, never writers.
+
+    A source reader then retains its own reading. A writer must return its real
+    Store error, not report a successful change to a discarded memory store.
+    Seats only when it can read the holders without writing.
+    """
+    import sqlite3
     from engine.meta import Meta
     from engine.store import Store, StoreError
     try:
         store = Store.open() if write else Store.reader()
-    except StoreError:
+    except (StoreError, sqlite3.Error, OSError):
+        if write:
+            raise
         store = Store.memory()
     seats = None
     try:
@@ -1041,7 +1053,7 @@ def backfill(meta, *, dry_run: bool = False, pages: int | None = None, as_json: 
 #   id=oc-meta@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh meta (spec VXED27 §3): the overview, me, session, program (--now, --shape with --svg or --mermaid, --fresh), socket, changes --since, rebuild (--dry-run), backfill (--dry-run, --pages), export and compare ‹reader› ‹handle›, every verb --json; read-only on the live engine store (Store.reader) except rebuild and backfill; exit 0 known, 3 a source silent, 4 not found.,
+#   comment=oc.sh meta: overview me session program socket changes rebuild backfill export and compare plus stored record kind and kinds intentional retype with prose file twins and backfill-kinds over cache and archives; every verb supports JSON and every read or dry run opens the store read-only.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1073,6 +1085,25 @@ def main(argv=None) -> int:
     b.add_argument("--dry-run", action="store_true")
     b.add_argument("--pages", type=int, default=None, help="older pages a pass (default: the keeper's own budget)")
     b.add_argument("--json", action="store_true")
+    rk = verbs.add_parser("kind", help="one stored record kind")
+    rk.add_argument("ap")
+    rk.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    rks = verbs.add_parser("kinds", help="stored record kinds, optionally unknowns only")
+    rks.add_argument("program", nargs="?")
+    rks.add_argument("--unknown", action="store_true")
+    rks.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    rt = verbs.add_parser("retype", help="intentionally type or retype a record, with history")
+    rt.add_argument("ap")
+    rt.add_argument("kind")
+    from oc_common import prose_flag
+    prose_flag(rt, "--by", required=True, help="who is recording the retype")
+    prose_flag(rt, "--why", required=True, help="why the kind is changing")
+    rt.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    bk = verbs.add_parser("backfill-kinds", help="type absent records from the nodes cache and archives")
+    bk.add_argument("--snapshot", help="read this snapshot instead of the daemon's manifest-named one")
+    bk.add_argument("--archives", help="read this archives directory instead of the Library's Workflowy folder")
+    bk.add_argument("--dry-run", action="store_true")
+    bk.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     e = verbs.add_parser("export")
     e.add_argument("handle")
     e.add_argument("--library", help="write under this folder instead of the Library's engine/programs (a check)")
@@ -1086,6 +1117,39 @@ def main(argv=None) -> int:
     from engine.meta import NoSuchProgram, NoSuchSession, NoSuchSocket, as_json, index
     verb = args.verb or "overview"
     try:
+        if verb in ("kind", "kinds", "retype", "backfill-kinds"):
+            from engine.meta import records as record_store
+            from engine.store import StoreError
+            import sqlite3
+            try:
+                meta = open_meta(write=verb == "retype" or verb == "backfill-kinds" and not args.dry_run)
+                if verb == "kind":
+                    value = record_store.record(meta.store, args.ap)
+                elif verb == "kinds":
+                    value = (record_store.unknown(meta.store, args.program) if args.unknown else
+                             record_store.records(meta.store, args.program))
+                elif verb == "retype":
+                    value = record_store.retype(meta.store, args.ap, args.kind, args.by, args.why)
+                else:
+                    value = record_store.backfill_kinds(meta.store, snapshot=args.snapshot,
+                                                        archives=args.archives if args.archives is not None else True,
+                                                        dry_run=args.dry_run)
+                if args.json:
+                    print(json.dumps(value, ensure_ascii=False))
+                elif verb == "backfill-kinds":
+                    print(json.dumps(value, ensure_ascii=False, indent=2))
+                else:
+                    for row in value if isinstance(value, list) else [value] if value else []:
+                        print(f"{row['ap']}: {row['kind']} · {row['family']} · program {row['program'] or 'none'} · "
+                              f"source {row['source']} · rule {row['rule'] or 'none'} · carriers {row['carriers']}")
+                    if value is None:
+                        print(f"{args.ap}: no stored kind; retain the Workflowy reading")
+                return (4 if verb == "kind" and value is None else
+                        3 if verb == "backfill-kinds" and value.get("errors") else 0)
+            except (StoreError, sqlite3.Error, OSError, ValueError) as error:
+                print(json.dumps({"error": str(error)}) if args.json else f"oc.sh meta: {error}",
+                      file=sys.stdout if args.json else sys.stderr)
+                return 1
         if verb == "rebuild":
             meta = open_meta(write=not args.dry_run)
             counts = {t: (meta.store.read(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] if index.present(meta.store)

@@ -217,7 +217,7 @@ def put_tenures(tx, program: str, rows: list[dict]) -> None:
 # ------------------------------------------------------------------ rebuild and housekeeping
 
 def drop(store) -> int:
-    """Empty every ``meta_*`` table (``oc.sh meta rebuild``): the next pass starts the feeds afresh (§6 cold start)."""
+    """Empty the rebuildable index tables, never durable kinds (``oc.sh meta rebuild``); the next pass starts afresh."""
     ensure(store)
     with store.write("meta") as tx:
         return sum(tx.execute(f"DELETE FROM {table}").rowcount for table in TABLES)

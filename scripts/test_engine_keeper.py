@@ -29,6 +29,7 @@ def keeper(s, **world) -> Keeper:
     """A keeper whose world is fake: ready at once, every session alive and no family at its wall unless a test says
     otherwise (no test reads the live host, OpenCode or the posture)."""
     world.setdefault("meta", {"feeds": memory_feeds()})
+    world["meta"].setdefault("snapshot", lambda: (None, []))
     world.setdefault("ready", lambda: None)
     world.setdefault("gone", lambda session: False)
     seats = world.setdefault("seats", {})
