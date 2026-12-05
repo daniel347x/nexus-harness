@@ -2381,114 +2381,96 @@ and size checks run as for typing. Ctrl+V still pastes plain text. A copy that p
 
 ### Several drafts, each refining in the background (desktop and phone)
 
-The `/m` main composer, ↳ reason and ＋ New Manager paragraphs use `composer-core.js`,
-`composer.js` and `composer-view.js`: one current text per pill, one ordered work list and
-one snapshot under `pane_composer_v1`, without importing or deleting old drafts. A Send freezes
-its pill and captures its destination; the box moves on, while chunks and Refine finish before
-that Send. A second Send waits for the first. Failed or uncertain delivery keeps the words and
-retained id; only the adapter acknowledgement removes them. Refine's Cancel stops its core job
-and continuation without losing words. Refused or unapplied chunk cleanup keeps the raw words
-and downgrades that recording's Finish to stop without sending; ordinary Send stays usable.
-Session-start words leave only once the launch holds
-their captured opening. Reply's instruction, block and meanwhile-word pills now use the same
-core on both devices. Its writer is core work, and Manager delivery uses that page's Send slot
-directly rather than staging another main draft. Shared note windows and Boom questions use that same core, recorder and
-snapshot; their Send adapters remain the existing note saver and program bridge.
-Until the deferred desktop migration, only Reply to a non-Manager OpenCode follow/manual
-session transfers its joined words to the legacy desktop owner after accepted staging;
-the text-only legacy bridge has no retained-id delivery guarantee.
+One page owns every unsent word. On `/m` the main composer (with the ↳ reason and ＋ New Manager
+paragraphs), ↩ Reply's instruction, blocks and meanwhile words, and every shared note window and Boom
+question are views of one composer: `static/composer-core.js` (the pure state and its effects),
+`static/composer.js` (the page shell), `static/composer-view.js` (one box: its textarea, strip, recorder
+controls and status) and `static/composer-delivery.js` (the Send adapters the phone boxes and the desktop
+Reply call). Its one snapshot is `pane_composer_v1`. A box never holds words of its own; it shows the pill
+the composer gives it.
 
-The strip keeps the pill's colour and stable position. Its ✕ asks once when words are present;
-the labelled **Delete draft** remains direct. **Restore deleted draft** restores the one bin slot.
-With a phone keyboard open or a short landscape screen, the toolbar shares a compact row so
-the conversation keeps its room. Maximize puts the recorder and Delete/Restore in its thumb
-margin; restoring the normal view brings the picker back. Idle state stays on the pill,
-while work, failure and Undo have a status line.
-The one Undo holds the complete text before the last applied Refine (including chunk cleanup)
-or structure pass in that pill's snapshot. There is no parked-result menu, idle structure pass
-or old-original history.
-One tab owns the snapshot; another offers one tap to take it back, never a merge.
-The build's complete page proof and remaining surface work are recorded in [ap:M3HAJR].
+**A pill is one unsent message.** The strip above the box holds that box's pills in a stable order, eight
+fixed colours cycling from yellow, each showing its first words. The box shows exactly one pill; a tap
+moves it, and the strip scrolls only when the box itself moves. **＋** opens a fresh pill. An empty pill
+that is not shown goes; an empty pill that is shown stays. **✕** asks once when the pill holds words;
+the labelled **Delete draft** on `/m`, and Reply's **Delete pill**, delete without asking. **Restore
+deleted draft** brings back the one bin slot. A pill that is waiting to send or is on its way cannot be
+deleted. There is no hold menu, whole-reply delete, parked "Use Refine result" or expiry in the core; the
+deferral of each is named below.
 
-**Deferred desktop main box:** the versioned-store details below apply to that unchanged path,
-not to the phone core.
+**Send freezes its pill.** The tap captures the destination (the selected Manager for the main box, the
+box's own choice for Reply, Save, Start or Answer) and saves a send id before the first adapter call, then
+the box shows a fresh pill and the right to type moves there. A second Send says it waits: one Send at a
+time per page. Typing into a pill clears its id, so a changed message is a new message. A failed or
+uncertain Send keeps the words, the destination and the id; Send again reuses that id, and the Claude host
+answers a repeated id with the receipt it already has. Only the adapter's explicit acknowledgement removes
+the words and the pill. The guarantee is per retained id, never content. A Manager reconnected meanwhile is
+adopted by the real `targetRef`, `lifecycle` or `sessionRef` change with a non-decreasing `generation`
+(never a bare local generation bump), on the phone and on the desktop, so a waiting Send follows the
+Manager's new identity when it is the same Manager.
 
-A row of colour chips above the text box, one per draft, each showing its first words (`static/drafts.js` /
-`drafts.css`, mounted by `app.js` `wire()`). A tap puts that draft in the box; Refine, After
----, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
-colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
-the box. Click or tap a chip's **✕** to delete it without opening it; since 2026-12-03 (Dan's request: the ✕ sits
-where a tap meant for the pill lands) a pill holding words asks first, naming it and its word count, and only OK deletes
-it; an empty pill goes at once. On `/m`, **Delete draft** below
-the chip strip deletes the active draft even when its chip is scrolled out of sight; **Restore deleted draft** appears
-beside it when there is a draft to recover. Neither needs a hold or asks. A draft awaiting a Send receipt still cannot be
-deleted. The row slides the active pill into view only when the box moves to another pill, never because a chunk or a
-mark landed in another one, so no pill moves under a finger. Press and hold (or right-click) the label for its menu: preview, **↶ Undo Refine** /
-**✨ Use Refine result**, **Copy text**, **Delete draft** and **Restore deleted draft** (the last deleted draft with
-words, including its original or waiting Refine result). The active chip is lit and the box wears its colour as a ring; a Send on its way shows on
-the box apart from it (a band inside its bottom edge, see *Phone Manager page*), never on the ring.
+**Refine, the structure pass and Undo run on the pill's one work list**, one job at a time, in the order
+they were asked for: a chunk landing and its cleanup, Refine, the structure pass, a Reply or note writer,
+then the Send. A Refine applies its result only if the text is still the text it was given; an edit made
+while it ran drops the result and keeps the words, with a note, never a parked copy. **Cancel** stops a
+manual Refine and keeps the words; a dictated chunk still landing is not a manual Refine and does not put
+Cancel on the box. The one **Undo** holds the complete text from before the last applied Refine or
+structure pass on that pill. The structure pass runs at Finish (or an explicit Structure choice), not on a
+timer.
 
-**↩ Reply has its own core strip.** Its turn's gold ↩ reopens the current instruction and blocks.
-Reply chips in the main strip are LATER, not another store or import. Its pill's ✕ asks once,
-the labelled **Delete pill** is direct, and **Restore deleted pill** returns the core's one deleted
-pill; there is no whole-reply Delete. Shared note windows hold their words as core pills on both
-devices; the desktop Recent-root inline note stays deferred (*The Edit Note window*).
+**Chunks are cut, not copied.** The one recorder belongs to the page and holds no pill. At every cut
+(⏎, ⏸, 📤, or a change of the pill or box in front) it asks the composer which pill is shown right now and
+stamps that chunk to it; a change of front cuts first, so words land where they were said. Chunks are
+transcribed side by side but land strictly in order. A chunk that does not come back holds that pill's
+later jobs until **↻** (hold ↻ to discard it, audio kept on the server); a cleanup that fails keeps the raw
+words and makes **Finish and send** a plain Finish. The phone's Finish and send captures the Manager at the
+tap and keeps it while the remaining chunks drain.
 
-**＋ during background work.** New words never replace a frozen core pill: each job stays on
-its stamped owner, and Reply's instruction, generated blocks and words spoken meanwhile have
-their own pills. The deferred desktop main box keeps its existing draft-id behavior.
+**One tab owns the snapshot.** Another tab offers **Take the pills back**: it loads the latest snapshot
+and keeps only the boxes still open, never a merge. An explicit take-back reads the current words even
+before a storage event arrives. **A reload** restores the words and nothing else: a pill that was waiting
+comes back as writing with *It was waiting when the page reloaded. Tap Send again.*; a pill that was
+sending comes back failed with *It may have arrived. Send again uses the same saved id.*; a chunk still on
+its way does not land. Nothing runs, re-sends or re-POSTs by itself.
 
-Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
-another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
-Refine freezes its draft, passage and Manager and applies its complete result to **that draft**, in the box when shown,
-else in the stored draft (chip ✨). Keep dictating during a plain Refine: after edits elsewhere, its exact submitted
-passage is replaced if it has at least **80 characters and 12 words** and occurs **once** in the current draft.
-Later words, focus, caret/selection and scroll stay put; an active IME composition finishes first. **Undo Refine**
-restores the whole draft just before replacement, later edits included. A short, altered or repeated passage, or a
-failed Manager/frozen-context check, still parks as *Use Refine result*. The same rule covers a phone 🎙 chunk.
-The box is never read-only during Refine. **An edited RA&S still parks and sends nothing.** RA&S sends
-the draft it began on, by id, even from the background; its stops send nothing (as before). Chip marks: pulse = refining, ✨ = refined, not
-sent, → = sent, awaiting its receipt, ✓ = delivered (the chip then goes; the others close up and keep their colours),
-! = stopped (a failed Refine, a stopped RA&S, a refused Send, or a Refine a reload cut off; text kept). The exact-receipt
-clear is unchanged in substance but clears **the draft that was sent**, by id, even after another draft took the box;
-if the box showed it, the box moves to the empty draft. Turning **Refine without conversation context** on or off still
-cancels every running Refine.
+**Storage failure never gates the words.** A snapshot write that fails says so once (the page's problem
+notice and `opcComposer.get().storageError()`), and typing, Refine and Send stay usable in memory. The
+accepted limitation: if every write fails through an acknowledged delivery and a reload restores old words
+without that id, a later explicit Send mints a new id and can duplicate the message. There is no
+persistence gate and no alternate unsent-words store ([ap:JTKCJ5]).
 
-**Bound to where it started (2026-11-18, Manager-Session-305).** A background Refine is bound at submit time to the
-Manager selected then, and delivers there whatever Dan does next. Choosing another Manager or sub-session (or another
-backend), ＋ and dictating a new message, a second Refine or RA&S on another Manager, a Reply or an Edit Note window
-meanwhile neither stops, retargets nor relabels it: it reads its own Manager's conversation, applies to its own draft, and
-RA&S sends to that Manager (`freezeRefineTarget(…, origin)` / `originWitness` on the desktop, `originHolds` / `phoneSend`'s
-origin on the phone), never selecting, checking or blocking the Manager now on screen. A Send already in flight or
-unresolved to its Manager makes it wait, as Reply's automatic Send does (*Refined; waiting for the earlier Send, then it
-sends by itself to …*), instead of stopping. Its exact receipt clears its draft by id whichever Manager is selected.
-Only a genuinely impossible origin fails, plainly and keeping the words: the host refusing that conversation (gone, or a
-new generation that rewrote the context Refine read), or the page itself reloaded. The session-start boxes (↳'s reason,
-＋'s paragraphs) refine the same way; their launch was already the form's own. The one-box page without `drafts.js` keeps
-the old rule (a target change cancels its read-only Refine). Checks: `tests/background-refine-origin.test.cjs` (the actual
-`app.js` and `m.js`: the worked case 305 → 305-a → ＋, plain Refine, two Managers finishing out of order, RA&S waiting for a
-Send in flight, the session-start box) and `reply-send-activity`'s `retarget` case.
+**↩ Reply** opens a box per turn and holds its instruction, the blocks Claude writes and any words said
+meanwhile as separate pills. Starting a writer advances the box to a fresh pill, so meanwhile words never
+join the frozen instruction. The block writer is a job on the instruction's list; its blocks become pills,
+several on the existing checkbox sheet, and each related pill's words are its own. **Send** joins the
+ticked, read pills into one message with `---` between sections, freezes it and sends it with one retained
+id, through the desktop's direct adapter (`deliverCoreReply`) or the phone's `composer-delivery.js`. On the
+desktop, a Reply waits while an earlier main-box Send is still unresolved, through the one admission port
+(`wireReplyAdmission`); a steer the host has already confirmed as queued to Claude no longer holds it. The
+main Send keeps its own call and promise, and both it and Refine-and-Send are disabled while a core Reply
+owns the page's Send slot. While a dictated chunk is still on its way the RA&B and Refine menus stay open
+(only a manual Refine shows Cancel). There is no whole-reply Delete; pills are deleted one at a time and
+the bin holds the last one.
 
-Storage is per browser profile and origin, as the one draft was (no sync between devices yet). Each main draft's current
-text and its one Undo Refine or parked alternate are one verified version under the existing prefix
-(`pane_drafts_v1:<id>~<owner>~<rev>`, phone `pane_m_v1:drafts:<id>~<owner>~<rev>`). The index only orders and names;
-colour travels on the version. A version another tab wrote is its own key, so a late receipt cannot erase it, and load
-adds a key the index misses. After a successor is durably written and read back, its own superseded revisions retire;
-foreign versions and exact snapshots still named by Send journals stay. Older phone drafts with accumulated originals
-first hand their longest original to the existing Last originals holder, then recover space on reload. A failed
-hand-off keeps those stored words. Notes and Reply keep their existing retention. An old single-key
-draft is read before the first new write. A reload claims the stored version without a new key, so the first edit still
-saves and a receipt observed after the reload still clears those words. A Send receipt settles the acknowledged
-version, whichever tab wrote or captured it, only after the words from before Refine, including ones held only by an
-older revision of that same version, and a result still waiting in the menu, have gone to the bounded originals list
-(desktop ↩ originals, phone `pane_m_v1:original`); if that write does not stick, the draft stays. A draft edited after
-Send stays on its chip and is not described as cleared. A version another tab wrote that this page displayed and then
-edited, sent or deleted is taken over or cleared exactly, including that version's own earlier line, after the originals hand-off. The saved version remembers that line, so a later Send or Delete still clears it after a reload. A colour or stopped-mark repair of a draft another tab wrote stays on this page until the next edit. A version written independently, beside or after the displayed one,
-is left alone and shown. Two documents that share a tab's session do not republish each other's drafts.
-Checks:
-`tests/drafts.test.cjs` (with the one restore slot for every pill kind), `tests/u07-exact.test.cjs` and browser suite `reply-send-activity`
-(the chip controls, hold gesture, Delete and Restore on both pages; the ↩ reply pill's ✕, menu, the view's Delete and Restore, through
-a reload and a Send after one). Activation: a page reload (desktop and `/m`).
+**📝 Note windows, 💥 Boom, ↳ and ＋** use the same pills. A note's **Save** is its Send: it closes at once
+and queues behind the pill's work, and only the note saver's acknowledgement removes it, runs `afterSave`
+and lets the next note open. A pill keeps its own `afterSave` and its done status across a reopen. **Delete
+note** is an empty Save (it asks once); **Cancel** closes and puts changed words in the bin (an unchanged
+Cancel discards nothing); **✕ Close** and Escape keep the words. RA&S and ✍️ Short / Full, then Save queue
+on the same list; a failed writer, a stopped Refine & Save and a reply that did not arrive each say so in
+plain words, and a lost reply is named as not having arrived rather than as a refusal. A Boom answer and a
+↳ or ＋ launch use their existing bridges as adapters, and a launch is acknowledged only once it holds its
+captured opening. The phone's launch box closes synchronously.
+
+**The desktop main box is deferred.** `drafts.js` and its versioned store (`pane_drafts_v1:<id>~<owner>~<rev>`)
+still own the desktop main draft and the desktop session-start boxes, with `dictation-flow.js`; they do not
+write `pane_composer_v1`, have no retained send id and keep their text-only delivery. A desktop background
+Refine is still bound at submit time to the Manager selected then, and waits for an earlier unresolved Send
+to that Manager instead of stopping. Until that migration, a desktop Reply to a non-Manager OpenCode
+follow/manual session transfers its joined words to the legacy owner after accepted staging, with no
+retained-id guarantee, and the desktop Recent-root inline note keeps its old owner. The phone writes none of
+the old `pane_m_v1:drafts` keys. Activation for every composer surface: a desktop and `/m` page reload; no
+pane-server restart. The ElevenLabs Scribe tooltip is kept on the Reply and launch microphones.
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -6125,23 +6107,17 @@ second is ignored). Chunks are transcribed side by side
 but reach the draft **strictly in the order recorded, one at a time** (`deliverDictated` in `m.js`): at the very end of
 the draft the recording began on, after a blank line (none in an empty draft), then straight on to the ordinary Refine
 as a highlighted passage, the chunks above it its context, so its headings continue theirs; the next chunk waits until
-that Refine is through. **Since Leg 18 the wait after 📤 is detached:** ＋ may open the next turn's pill and 🎙 may start
-it at once while the sent turn still finishes — each finished recording owns its drain (its draft id, its queue share,
-its cancel), its remaining chunks land and refine in its own draft by id (`phoneRefine`'s background passage), its final
-pass runs and it sends exactly once; the pill a recording began on is never swept while its words are in flight
-(`drafts.hold`), ✕ Cancel send follows the pill on screen (tap back on a busy pill to cancel that turn), several turns
-may wait at once, and a Send that finds another Send's POST still open waits for it and then goes, by its own draft
-(`tests/dictation.test.cjs`, `tests/structure-pass.test.cjs`, `--suite phone-plus-during-wait`). **Since 2026-12-03 a
-live recording writes into the draft in the box:** ＋, a pill's tap, a delete or Restore while it records or is paused
-moves it at a chunk boundary (`dictation.js` `follow`, called from `m.js` `showActiveDraft`): what was said before lands
-in the draft it was said into, which then takes a plain Finish (its final structure pass, nothing sent), and the same
-recording goes on into the box's draft in the same state, so 📤 sends the box's draft. The recorder also re-reads the box
-at every chunk boundary it makes itself (`toBox`: ▶, ⏎, ⏸, a finish), and `showActiveDraft` moves it before any
-painting, so a box move whose `follow` was lost (Dan's phone, 12-03 07:40: paused, ＋, ▶, and every later word stayed in
-pill 1) costs at most the words in flight at that moment (`--suite phone-dictation-taps`). Only a pill whose finish will
-still send (or whose Send waits at the gate) is frozen for 🎙 and for a recording following the box (`sendingOn`); a
-plain finish still draining no longer refuses a recording. Dan's report of text landing in the old pill after ＋
-(Manager-Session-355) is `--suite phone-pills`.
+that Refine is through. **The wait after 📤 is per pill, not per draft.** ＋ may open the next turn's pill and 🎙 may start it at
+once while the sent turn still finishes: each pill owns its drain (its chunk list, its cancel), its
+remaining chunks land and refine into it, its final pass runs and it sends exactly once. The pill a
+recording began on is not swept while its words are in flight, **✕ Cancel send** follows the pill on screen
+(tap back on a busy pill to cancel that turn), several turns may wait at once, and a Send that finds
+another Send on its way waits for it and then goes. A chunk is stamped, at its cut, with the pill shown in
+the box in front; ＋, a pill tap, a delete or Restore while recording cuts first, so what was said before
+lands in the pill it was said into and the same recording goes on into the new pill. The old store's
+per-draft follow marker is gone: the box, the pill and the one recorder cannot disagree about where the next
+words go. The phone's controlled checks: `tests/dictation.test.cjs`,
+`tests/structure-pass.test.cjs`, `--suite phone-dictation-taps` and `--suite phone-pills`.
 
 **The Manager at the 📤 tap stays the destination.** Finish and send captures the selected composer
 Manager synchronously, before the remaining chunks drain. Later chunk Refines, the final structure pass
