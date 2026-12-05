@@ -1804,16 +1804,18 @@ def finish_records(records: dict, *, keeper, lifecycle: dict | None, status: str
 #   id=engine-meta@open_waits,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U04 (06TT8A §5, §6.7): THE rule every consumer uses for what a program waits on: the sorted ids of its open waits when records.waits' coverage reads ok, else None (unknown is never an empty set); typed_identity=True also answers None while a full program's card wait is open, which has no typed identity (R1 of Z0UC6S).,
+#   comment=U04 (06TT8A §5, §6.7): THE rule every consumer uses for what a program waits on: the sorted ids of its open waits when records.waits' coverage reads ok, else None (unknown is never an empty set); typed_identity=True also answers None while a full program's card wait is open, or a quick program's halt that names no question (its key's hash -), neither of which has a typed identity (R1 of Z0UC6S; the Conductor's G3.1 ruling S7R6PC).,
 # ]
 def open_waits(records: dict | None, *, typed_identity: bool = False) -> tuple[str, ...] | None:
     """The sorted ids of the open waits when ``records["waits"]["coverage"]["state"] == "ok"``, else None; with
-    ``typed_identity=True``, also None while any open wait is a full program's ``card`` wait (§6.3)."""
+    ``typed_identity=True``, also None while any open wait is a full program's ``card`` wait (§6.3), or a quick program's
+    halt that names no question (its key's hash ``-``: no question, no identity; ruling [ap:S7R6PC])."""
     envelope = records.get("waits") if isinstance(records, dict) else None
     if not isinstance(envelope, dict) or (envelope.get("coverage") or {}).get("state") != "ok":
         return None
     waiting = [w for w in envelope.get("items") or () if isinstance(w, dict) and w.get("ended") is None]
-    if typed_identity and any(w.get("source") == "card" for w in waiting):
+    if typed_identity and any(w.get("source") == "card" or (w.get("source") == "quick_state" and _source_of(w["id"])
+                                                              and _key_parts(w["id"])[3] == "-") for w in waiting):
         return None
     return tuple(sorted({w["id"] for w in waiting}))
 
