@@ -193,3 +193,109 @@ def test_resume_part_way_through_a_phase_completes_with_one_write(tmp_path, boun
     key = result["effects"]["state before start field batch"]["invocation_id"]
     sends = [invocation for params, invocation in _batch_writes(runtime) if invocation == key]
     assert len(sends) == 1, "the resumed phase sent its batch exactly once"
+
+
+# --- W1 ([ap:6ZY3DD], item W1): the readback and reconcile decide on the phase's own
+# --- fields only. A change to a top-level record field no phase edits must never wedge
+# --- the step. Shapes copied from the focused audit's adversarial cases
+# --- (cost-plan-039/step-state-batching-focused), never imported. ---
+
+
+def _state_note_write(verb, params):
+    return verb == "edit" and params.get("node_handle") == "[ap:STATE]" and (
+        params.get("note_edits") is not None or params.get("note_search") is not None)
+
+
+def _live_state(runtime):
+    return B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")
+
+
+class HookRuntime(StepRuntime):
+    """The shipped double, plus one one-shot hook that runs just before the first
+    state-note write reaches the daemon (after the phase's planning read)."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.before_state_write = None
+
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if _state_note_write(verb, params) and self.before_state_write:
+            hook, self.before_state_write = self.before_state_write, None
+            hook()
+        return await super().call(family, verb, params, invocation_id=invocation_id)
+
+
+def test_disjoint_in_record_field_between_planning_and_send_completes(tmp_path):
+    """(W1 B1) RED at 809ed51e: a concurrent writer changes a top-level field no phase
+    edits (cost_so_far) between the phase's planning read and its batch send; the step
+    completes with exactly one start and the changed value survives."""
+    runtime = HookRuntime(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    other = "A concurrent writer recorded a new cost."
+    runtime.before_state_write = lambda: _chain2_replace_state(
+        runtime, "[ap:STATE]", "conductor_state", "cost_so_far", other)
+    first = execute(runtime)
+    second = execute(runtime)
+    assert _live_state(runtime)["cost_so_far"] == other
+    assert first["outcome"] == "completed" and len(runtime.started) == 1
+    assert second["outcome"] == "completed" and len(runtime.started) == 1
+
+
+class StopAfterPlanning(HookRuntime):
+    def checkpoint(self, boundary, effect, journal):
+        if boundary == "before intent" and effect.startswith("state before start field") and not self.stopped:
+            self.stopped = True
+            raise Interrupted(f"Stopped at {boundary} for {effect}.")
+        return super().checkpoint(boundary, effect, journal)
+
+
+def test_disjoint_in_record_field_while_stopped_after_planning_then_resume(tmp_path):
+    """(W1 B2) RED at 809ed51e: the step stops at the batch's before intent, the disjoint
+    in-record field changes while it is stopped, and the same id resumes; it completes
+    with exactly one start and the changed value survives ('preserving disjoint live
+    fields on resume')."""
+    runtime = StopAfterPlanning(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    with pytest.raises(Interrupted):
+        execute(runtime)
+    assert runtime.stopped
+    other = "A concurrent writer recorded a new cost while the step was stopped."
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "cost_so_far", other)
+    first = execute(runtime)
+    second = execute(runtime)
+    assert _live_state(runtime)["cost_so_far"] == other
+    assert first["outcome"] == "completed" and len(runtime.started) == 1
+    assert second["outcome"] == "completed" and len(runtime.started) == 1
+
+
+class UnreachableOnce(HookRuntime):
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.refuse = 1
+
+    async def call(self, family, verb, params, *, invocation_id=None):
+        if self.refuse and _state_note_write(verb, params):
+            self.refuse -= 1
+            raise ConnectionError("Constructed outage: the first state-note write never reached the daemon.")
+        return await super().call(family, verb, params, invocation_id=invocation_id)
+
+
+def test_unsent_batch_resends_under_its_stored_key_after_a_disjoint_in_record_field(tmp_path):
+    """(W1 C) RED at 809ed51e: the batch send never reaches the daemon (the call raises),
+    the disjoint in-record field changes, and the same id resumes; the batch is resent
+    under its stored invocation key, completes, and starts exactly once."""
+    runtime = UnreachableOnce(tmp_path)
+    install(runtime, run_block(next=full_job(), start=start_for()))
+    first = execute(runtime)
+    assert first["outcome"] == "unknown" and not runtime.started
+    key = first["effects"]["state before start field batch"]["invocation_id"]
+    other = "A concurrent writer recorded a new cost after the lost send."
+    _chain2_replace_state(runtime, "[ap:STATE]", "conductor_state", "cost_so_far", other)
+    second = execute(runtime)
+    third = execute(runtime)
+    assert _live_state(runtime)["cost_so_far"] == other
+    assert second["outcome"] == "completed" and len(runtime.started) == 1
+    assert third["outcome"] == "completed" and len(runtime.started) == 1
+    assert second["effects"]["state before start field batch"]["invocation_id"] == key
+    sends = [invocation for params, invocation in _batch_writes(runtime) if invocation == key]
+    assert len(sends) == 1, "the batch traveled exactly once under its stored invocation key"

@@ -3040,11 +3040,37 @@ async def exact_edit(journal, name, *, runtime, target, search, replacement):
                                   witness=witness, reconcile=reconcile, verify=verify)
 
 
+_ABSENT = object()
+
+
+def _phase_field_states(live, saved, key):
+    """Classify the phase's own top-level record fields on the live note: 'after', 'before' or 'neither'.
+
+    The readback and reconcile decide on the phase's own fields only (W1): an
+    `in_flight row N` edit counts as the `in_flight` field, a retired field proves
+    its after-state by being absent and its before-state by holding its planned
+    old value, and fields the phase does not edit — like any text outside the
+    record — take no part in the decision.
+    """
+    value = _record(live, key) if live is not None else None
+    value = value if isinstance(value, dict) else {}
+    states = {}
+    for field in sorted({edit["field"].split(" row ")[0] for edit in saved["edits"]}):
+        shown = value.get(field, _ABSENT)
+        if shown == saved["after_value"].get(field, _ABSENT):
+            states[field] = "after"
+        elif shown == saved["before_value"].get(field, _ABSENT):
+            states[field] = "before"
+        else:
+            states[field] = "neither"
+    return states
+
+
 # @beacon[
 #   id=conductor-bookkeeping@batch_state_edits,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Send one planned state phase as a single governed note_edits write: every edit acknowledges one matched applied result, an unknown outcome reconciles field by field from the live note and a half-proved batch stays unknown.,
+#   comment=Send one planned state phase as a single governed note_edits write: every edit acknowledges one matched applied result, the readback and reconcile prove or resend on the phase's own fields only, and a half-proved batch stays unknown.,
 # ]
 async def batch_state_edits(journal, phase, *, runtime, target, saved):
     """Apply one phase's planned edits as one governed note_edits write proving every field's after-state."""
@@ -3058,24 +3084,26 @@ async def batch_state_edits(journal, phase, *, runtime, target, saved):
 
     async def reconcile(effect):
         _, live = await runtime.wf.read_note(target)
-        value = _record(live, key)
-        if value is not None and (_digest(live) == saved["after_sha256"] or value == saved["after_value"]):
+        states = _phase_field_states(live, saved, key)
+        if _digest(live) == saved["after_sha256"] or all(state == "after" for state in states.values()):
             return {"target": target, "readback": {"note_sha256": _digest(live)},
                     "reconciliation": "Every field's intended after-state is proved on the live note; no write was repeated."}
-        if value == saved["before_value"]:
+        if all(state == "before" for state in states.values()):
             return None
-        fields = {edit["field"] for edit in saved["edits"]}
-        half = sorted(field for field in fields
-                      if value is None or value.get(field) not in (saved["before_value"].get(field),
-                                                                   saved["after_value"].get(field)))
-        _require(False, f"The {name} batch outcome is half-proved on the live note "
-                        f"({', '.join(half) or 'the record'}); reconcile field by field, never certify the phase whole.",
+        neither = sorted(field for field, state in states.items() if state == "neither")
+        after = sorted(field for field, state in states.items() if state == "after")
+        before = sorted(field for field, state in states.items() if state == "before")
+        detail = (f"in neither state: {', '.join(neither)}" if neither else
+                  f"after: {', '.join(after)}; before: {', '.join(before)}")
+        _require(False, f"The {name} batch outcome is half-proved on the live note ({detail}); "
+                        f"reconcile field by field, never certify the phase whole.",
                  code="state_conflict", step=name, outcome="unknown")
 
     async def verify(effect):
         _batch_edit_ack(effect["result"], name, len(saved["edits"]))
         _, live = await runtime.wf.read_note(target)
-        _require(_digest(live) == saved["after_sha256"] or _record(live, key, required=True) == saved["after_value"],
+        states = _phase_field_states(live, saved, key)
+        _require(_digest(live) == saved["after_sha256"] or all(state == "after" for state in states.values()),
                  f"The {name} readback does not prove every field's after-state.",
                  code="state_readback", step=name, outcome="unknown")
         return {"target": target, "readback": {"note_sha256": _digest(live)}}
