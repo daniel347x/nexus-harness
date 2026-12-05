@@ -61,6 +61,23 @@
           if(u.pathname==='/api/item-stars/note-context')return json({schemaVersion:1,item:'The assistant turn: first topic.',history:'[USER] Earlier words.',after:'',historyBytes:20});
           if(u.pathname==='/api/claude/sessions')return json(env(null,{sessions:managers,hasMore:false,status:'complete'}));
           if(u.pathname==='/api/claude/target'){const t=by(q.targetRef||q.sessionRef),targetInfo={...t,storeRef:'S'.repeat(32),leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,status:'authority'};return json(env(t,{status:'authority',targetInfo}));}
+          if(u.pathname==='/api/claude/context'){
+            const t=by(q.targetRef),text='[USER]\\nEarlier words.';
+            return json(env(null,{targetRef:t.targetRef,targetRevision:Number(q.targetRevision),storeRef:'S'.repeat(32),
+              sessionRef:t.sessionRef,scopeRef:t.scopeRef,leafRef:'L'.repeat(32),fileEpoch:'e'.repeat(32),leafUuid:null,
+              indexRevision:1,executionId:t.executionId,generation:t.generation,source:t.source,rowSource:'host',
+              contextIdentity:'C'.repeat(32),text,bytes:new TextEncoder().encode(text).length,turns:1,users:1,
+              historyMode:q.historyMode||'whole',historyBoundaries:[{id:'activity-main-user',end:text.length}],
+              readAt:Date.now(),exclusions:[],status:'stored'}));
+          }
+          if(u.pathname==='/api/claude/events'&&q.leafRef){
+            const t=by(q.targetRef),targetInfo={schemaVersion:1,backend:'claude',targetRef:t.targetRef,storeRef:'S'.repeat(32),
+              sessionRef:t.sessionRef,scopeRef:t.scopeRef,scope:t.scope,uuid:t.uuid,title:t.title,source:t.source,role:t.role,
+              executionId:t.executionId,generation:t.generation,capabilities:t.capabilities,leafRef:'L'.repeat(32),
+              fileEpoch:'e'.repeat(32),leafUuid:null,contextIdentity:'C'.repeat(32),status:'complete'};
+            return json(env(t,{fileEpoch:'e'.repeat(32),leafRef:'L'.repeat(32),events:[],eventUpdates:[],
+              deltaCursor:'delta',hasMore:false,status:'complete',targetInfo}));
+          }
           if(u.pathname==='/api/claude/events')return json(env(by(q.sessionRef),{fileEpoch:'epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'}));
           if(u.pathname==='/api/claude/state'){
             const t=by(q.executionId),data=()=>env(t,{liveState:{native_session_state:fx.busy?'running':'idle',primary_turn_open:fx.busy,owner:'live',pending_message_uuids:[]}});

@@ -44,7 +44,7 @@
   try {
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'mv'};await until(()=>window.deviceApplied==='mv','phone metrics');await sleep(200);}
     localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');
-    R.configure({sheet:true,host:{target:()=>({session:'opencode:ses_touch',name:'Manager-Session-247'}),send:t=>sent.push(t)}});R.shelf(document.getElementById('row'));E.configure({sheet:true});
+    R.configure({sheet:true,host:{target:()=>({session:'opencode:ses_touch',name:'Manager-Session-247'}),origin:()=>({backend:'opencode',sessionId:'ses_touch'}),deliver:async value=>{sent.push(value.text);return {acknowledged:true,handedOver:true};}}});E.configure({sheet:true});
     for(const [name,start] of [['reply view',()=>R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG})],
       ['Edit Note window',()=>E.open({title:'📝 Note · 💬 Manager-Session-247',subtitle:'Where it is',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true})]]){
       for(const height of [430,360]){

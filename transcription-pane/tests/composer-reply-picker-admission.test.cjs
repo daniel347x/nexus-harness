@@ -31,3 +31,16 @@ test('Reply go and its Send shortcuts keep the existing picker choice boundary w
   assert.equal(f.state.sends.length, 1);
   assert.equal(f.state.sends[0], source);
 });
+
+test('Reply phone Help still names ElevenLabs Record separately from Wispr input', () => {
+  const f = page();
+  f.ctx.opcReply.configure({sheet: true});
+  f.ctx.opcReply.open({star: {key: 'item:claude:sess1@record-help'}, text: 'Earlier turn.'});
+  f.q('.opc-reply-help').click();
+  const help = f.q('.opc-reply-help-sheet').textContent;
+  assert.match(help, /🎙 Record/);
+  assert.match(help, /ElevenLabs/);
+  assert.match(help, /Wispr/);
+  assert.equal(f.state.sends.length, 0);
+  assert.equal(f.state.writers.length, 0);
+});

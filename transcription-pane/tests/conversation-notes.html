@@ -265,9 +265,16 @@
     const shown16=editor().querySelector('.opc-msg-text')?.textContent || '',prose16=rowText(row16);
     check('phone: the window shows that message from the row itself, whole, with no read of its own '+JSON.stringify({shown16:shown16.slice(0,80),reads:contextReads()-reads16}),shown16.includes(prose16)&&editor().querySelector('.opc-msg').dataset.state==='shown'&&contextReads()===reads16);
     const box16=editor().querySelector('textarea');box16.value=NOTE16;box16.dispatchEvent(new w.Event('input',{bubbles:true}));
+    const noteCore=w.opcComposer.get(),noteBox=Object.values(noteCore.state().boxes).find(b=>b.kind==='note'&&b.to?.key===K16),
+      note16Id=noteCore.state().shown[noteBox.id];
     const posts16=PS.posts.length;editor().querySelector('.opc-note-save').click();await sleep(40);
-    check('phone: Save while that star is still being saved waits for it: no note posted yet, the window still open',PS.posts.length===posts16&&!!editor());
-    release();PS.gate=null;await until(()=>!editor(),'saved once the star landed');await sleep(40);
+    const note16Pill=noteCore.state().pills[note16Id],note16Snapshot=JSON.parse(w.localStorage.getItem('pane_composer_v1')).snapshot;
+    check('phone: Save while the star is still being saved closes at admission and keeps the exact pending note without a note POST',
+      PS.posts.length===posts16&&!editor()&&w.opcNoteEditor.pending().includes(K16)&&
+      headAdd(row16).dataset.notePending==='pending'&&note16Pill.text===NOTE16&&!!note16Pill.sendId&&!('alt' in note16Pill)&&
+      Object.values(noteCore.state().pills).filter(p=>p.box===noteBox.id&&p.text===NOTE16).length===1&&
+      note16Snapshot.pills.filter(p=>p.id===note16Id&&p.text===NOTE16&&p.sendId===note16Pill.sendId).length===1);
+    release();PS.gate=null;await until(()=>!w.opcNoteEditor.pending().includes(K16),'saved once the star landed');await sleep(40);
     const line16=row16.querySelector(':scope > .opc-item-note');
     check('phone: once the star lands the note is posted, the window closes, the note shows on its row and the 📝 leaves; the reading line stays put '+JSON.stringify({moved:top(readRow)-y,line:line16?.textContent}),
       PS.posts.length===posts16+1&&PS.posts.at(-1).key===K16&&PS.posts.at(-1).text===NOTE16&&PS.stars[K16]?.note===NOTE16&&shownLine(line16)&&noteText(line16)===NOTE16&&

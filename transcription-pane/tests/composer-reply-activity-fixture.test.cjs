@@ -105,3 +105,38 @@ test('Reply activity new reload case shares the declared host ledger rather than
   assert.equal(protocol.delivered.size, 1);
   assert.equal(next.fx.posts.length, 1);
 });
+
+test('Reply activity main Refine uses the real context service and its pin request, not a Reply context or generic events reply', async t => {
+  const f = fixture(), requests = [], fetch = f.ctx.fetch;
+  f.ctx.TextEncoder = TextEncoder;
+  f.ctx.URLSearchParams = URLSearchParams;
+  vm.runInContext(fs.readFileSync(path.join(root, 'context-service.js'), 'utf8'), f.ctx);
+  const service = f.ctx.opcContextService.create({claude: async (url, options) => {
+    requests.push(String(url));
+    const response = await fetch(url, options);
+    assert.equal(response.ok, true);
+    return response.json();
+  }});
+  const slice = await service.readConversation({backend: 'claude', target: plain(f.target), targetRevision: 0},
+    {mode: 'whole', budgetBytes: 51200}, {});
+  assert.equal(slice.text, '[USER]\nEarlier words.');
+  assert.equal(slice.bytes, Buffer.byteLength(slice.text, 'utf8'));
+  assert.equal(slice.sourceWitness.kind, 'claude-host');
+  assert.match(slice.sourceWitness.leafRef, /^[A-Za-z0-9_-]{32}$/);
+  assert.match(slice.sourceWitness.contextIdentity, /^[A-Za-z0-9_-]{32}$/);
+  await service.validateSnapshot(slice, plain(f.target), {});
+  assert.deepEqual(requests.map(url => new URL(url, 'http://fixture.invalid').pathname),
+    ['/api/claude/context', '/api/claude/events']);
+  assert.ok(new URL(requests[1], 'http://fixture.invalid').searchParams.has('leafRef'));
+  assert.equal(f.fx.providers.length, 0);
+  assert.equal(f.fx.posts.length, 0);
+  t.diagnostic('New main Refine forms only: ' + JSON.stringify(requests));
+});
+
+test('Reply activity ordinary events still use the exact existing generic response', async t => {
+  const {ctx, target} = fixture(), url = '/api/claude/events?sessionRef=' + target.sessionRef;
+  const data = plain(await (await ctx.fetch(url)).json());
+  assert.deepEqual(data, {schemaVersion: 1, backend: 'claude', ...plain(target),
+    fileEpoch: 'epoch', events: [], eventUpdates: [], deltaCursor: 'delta', hasMore: false, status: 'complete'});
+  t.diagnostic('Existing generic route, with no pin: ' + url);
+});

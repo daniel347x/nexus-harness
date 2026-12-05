@@ -404,7 +404,7 @@
   const HELP = {
     instruction: {
       title: 'Asking for summary blocks',
-      lead: 'Say what you are replying to, or leave the box empty for one block per topic. Short and Full change the summaries, never your source words. Words said while the writer runs have their own pill. Pause and tap 📤 to continue to Short blocks; hold 📤 → Finish only stops and structures.',
+      lead: 'Use 🎙 Record for ElevenLabs dictation; Wispr Flow remains separate typed input. Say what you are replying to, or leave the box empty for one block per topic. Short and Full change the summaries, never your source words. Words said while the writer runs have their own pill. Pause and tap 📤 to continue to Short blocks; hold 📤 → Finish only stops and structures.',
     },
     pill: {
       title: 'Replying to this block',

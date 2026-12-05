@@ -2166,14 +2166,23 @@
       observations.push({matrix:'short-partial-pages',snapshots:actors.map(a=>a.snapshot())});
       check('actual presenters consumed scheduled byte-short/partial page envelopes',actors.every(a=>reader.requests.some(r=>r.rule==='short-'+a.id&&r.reply.events.length===7&&r.reply.status==='indexing')));
       await drive([{type:'open',source:'host-stored'}]);
-      // U11 Leg 2 · two actual phone tabs on one fixture host, and a pane reset during the pin read.
+      // U11 independent-storage target proof, [ap:V3LNJI]: two real phone inputs
+      // share the fixture server and Manager, not a writable same-origin words
+      // owner. Native ownership/take-back is proved separately under R2.
       // The transport above now carries the real /api/claude/context and the pinned events targetInfo wire,
       // so these run the shipped phoneRefine/phoneRefineAndSend end to end with an inert provider.
       window.conversationFixtureEvidence.phase='faults:u11-two-tabs';
-      const phoneB=await mountConversationShell({device:'phone',id:'phone-B',reader,storage:phone.storage});
+      const independentSeed=Object.fromEntries(Object.entries(phone.storage.snapshot().entries).filter(([key])=>key!=='pane_composer_v1'));
+      const phoneBStorage=H.makeStorage(independentSeed),readKeys={A:new Set(),B:new Set()},aWritesAt=phone.storage.log.length;
+      const originalAGet=phone.w.localStorage.getItem,originalBGet=phoneBStorage.getItem;
+      phone.w.localStorage.getItem=key=>{readKeys.A.add(String(key));return originalAGet.call(phone.w.localStorage,key);};
+      phoneBStorage.getItem=key=>{readKeys.B.add(String(key));return originalBGet.call(phoneBStorage,key);};
+      const phoneB=await mountConversationShell({device:'phone',id:'phone-B',reader,storage:phoneBStorage});
       const pinReads=tab=>reader.requests.filter(r=>r.tab===tab&&r.method==='GET'&&r.path==='/api/claude/events'&&r.query.targetRef&&r.query.leafRef);
       const sendsOf=tab=>reader.requests.filter(r=>r.tab===tab&&r.method==='POST'&&r.path==='/api/claude/send');
-      const activeDraft=actor=>actor.api.drafts().get(actor.api.drafts().activeId());
+      const phoneCore=actor=>actor.w.opcComposer.get();
+      const activeDraft=(actor,id=phoneCore(actor).state().shown.main)=>phoneCore(actor).state().pills[id];
+      const savedPhonePill=(actor,id)=>JSON.parse(actor.w.localStorage.getItem('pane_composer_v1')).snapshot.pills.find(p=>p.id===id);
       await phoneB.dispatch({type:'open',source:'host-stored'});
       await phone.dispatch({type:'chooseManager'});
       await phoneB.dispatch({type:'chooseManager'});
@@ -2212,6 +2221,7 @@
         pinReads(phone.id).every(r=>r.status===200));
       // (ii) Tab B's Send reconnects the Manager to a new generation while tab A's Refine is held.
       await phone.dispatch({type:'draft',text:'Tab A words over a reconnect'});
+      const reconnectPill=activeDraft(phone).id;
       reader.plan({id:'u11-provider-ii',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const rasA2=phone.api.refineSend('refine');
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-ii'),'(ii) tab A provider held');
@@ -2219,33 +2229,36 @@
       await phoneB.dispatch({type:'send'});
       reader.renew('host-stored',{generation:2});
       reader.release('u11-provider-ii');
-      await rasA2;await sleep(200);
-      const parkedOverReconnect=activeDraft(phone);
+      await rasA2;await phoneCore(phone).settled();await sleep(200);
+      const parkedOverReconnect=activeDraft(phone,reconnectPill);
       check('(ii) another tab reconnecting the generation: A not applied, RA&S sends nothing, words and original kept',
-        sendsOf(phone.id).length===1&&phone.snapshot().draftText==='Tab A words over a reconnect'&&
+        sendsOf(phone.id).length===1&&savedPhonePill(phone,reconnectPill).text==='Tab A words over a reconnect'&&
         parkedOverReconnect.text==='Tab A words over a reconnect'&&
-        parkedOverReconnect.alt?.text==='Refined fixture note — complete inert response.'&&
+        parkedOverReconnect.phase==='writing'&&!('alt' in parkedOverReconnect)&&!!parkedOverReconnect.note&&
         pinReads(phone.id).at(-1).status===409);
       // (iii) Each tab keeps its own selection and draft through the other's Refine.
       await phone.dispatch({type:'inventory'});
       await until(()=>phone.api.state.target?.generation===2,'(iii) A rebound to the current generation');
       await phone.dispatch({type:'draft',text:'A refining while B untouched'});
+      const appliedPill=activeDraft(phone).id;
       reader.plan({id:'u11-provider-iii',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const refineA3=phone.api.refine();
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-iii'),'(iii) A provider held');
-      const bBefore={selected:phoneB.api.state.selected,active:phoneB.api.drafts().activeId(),
+      const bBefore={selected:phoneB.api.state.selected,active:phoneCore(phoneB).state().shown.main,
         text:activeDraft(phoneB)?.text ?? null,box:phoneB.snapshot().draftText,sends:sendsOf(phoneB.id).length};
       reader.release('u11-provider-iii');
-      const appliedThree=await refineA3;
-      const bAfter={selected:phoneB.api.state.selected,active:phoneB.api.drafts().activeId(),
+      const appliedThree=await refineA3;await phoneCore(phone).settled();
+      const bAfter={selected:phoneB.api.state.selected,active:phoneCore(phoneB).state().shown.main,
         text:activeDraft(phoneB)?.text ?? null,box:phoneB.snapshot().draftText,sends:sendsOf(phoneB.id).length};
       check('(iii) through the other tab’s Refine a tab keeps its own selection, active draft and box ['+
         JSON.stringify([appliedThree,bBefore,bAfter])+']',
-        appliedThree==='applied'&&JSON.stringify(bBefore)===JSON.stringify(bAfter));
+        activeDraft(phone,appliedPill).text==='Refined fixture note — complete inert response.'&&
+        activeDraft(phone,appliedPill).undo==='A refining while B untouched'&&JSON.stringify(bBefore)===JSON.stringify(bAfter));
       // Pane reset during the pin read: hold checkpoint 2, restart the fixture host, answer the way the
       // restarted server answers an old handle (the real 409 body), then rebind through the list and Refine fresh.
       window.conversationFixtureEvidence.phase='faults:u11-pane-reset';
       await phone.dispatch({type:'draft',text:'Words across a pane restart'});
+      const resetPill=activeDraft(phone).id;
       reader.plan({id:'u11-provider-iv',path:'/__fixture__/refine',tab:phone.id,hold:true});
       const rasA4=phone.api.refineSend('refine');
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-provider-iv'),'(reset) A provider held');
@@ -2254,17 +2267,17 @@
       await until(()=>[...reader.pending.values()].some(p=>p.request.rule==='u11-pin-iv'),'(reset) checkpoint-2 pin read held');
       reader.restart('host-stored');
       reader.release('u11-pin-iv',{reply:{schemaVersion:1,status:'stale',error:'host handle expired; reselect'},status:409});
-      await rasA4;await sleep(200);
-      const parkedOverReset=activeDraft(phone);
+      await rasA4;await phoneCore(phone).settled();await sleep(200);
+      const parkedOverReset=activeDraft(phone,resetPill);
       check('pane reset during the pin read: not applied, nothing sent, words kept, honest stopped mark ['+
-        JSON.stringify(parkedOverReset?.mark)+' · '+JSON.stringify(parkedOverReset?.note)+']',
-        sendsOf(phone.id).length===1&&phone.snapshot().draftText==='Words across a pane restart'&&
+        JSON.stringify(parkedOverReset?.phase)+' · '+JSON.stringify(parkedOverReset?.note)+']',
+        sendsOf(phone.id).length===1&&savedPhonePill(phone,resetPill).text==='Words across a pane restart'&&
         parkedOverReset.text==='Words across a pane restart'&&
-        parkedOverReset.alt?.text==='Refined fixture note — complete inert response.'&&
-        parkedOverReset.mark==='failed'&&/Manager or its frozen context changed/.test(parkedOverReset.note)&&
+        !('alt' in parkedOverReset)&&parkedOverReset.phase==='writing'&&/host handle expired; reselect/.test(parkedOverReset.note)&&
         !/after an edit/.test(parkedOverReset.note)&&pinReads(phone.id).at(-1).status===409);
       await phone.dispatch({type:'inventory'});
       await until(()=>phone.api.state.target?.targetRef===managerRef(),'(reset) phone rebound to the reissued handle');
+      phoneCore(phone).tapPill(resetPill);
       const rasFresh=phone.api.refineSend('refine');
       await rasFresh;
       await until(()=>sendsOf(phone.id).length===2,'(reset) fresh RA&S sent');
@@ -2272,7 +2285,11 @@
         JSON.stringify(sendsOf(phone.id).at(-1).body.original)+']',
         sendsOf(phone.id).length===2&&sendsOf(phone.id).at(-1).body.original==='Refined fixture note — complete inert response.');
       observations.push({matrix:'u11-two-tabs-pane-reset',after:{A:phone.snapshot(),B:phoneB.snapshot()},
+        proof:'independent-storage target proof',seededNonComposerKeys:Object.keys(independentSeed),
+        storageKeys:{A:{read:[...readKeys.A],written:[...new Set(phone.storage.log.slice(aWritesAt).map(row=>row.key))]},
+          B:{read:[...readKeys.B],written:[...new Set(phoneBStorage.log.map(row=>row.key))]}},
         pinReads:pinReads(phone.id).map(r=>({status:r.status,rule:r.rule})),sends:sendsOf(phone.id).map(r=>r.body.original)});
+      phone.w.localStorage.getItem=originalAGet;
       phoneB.dispose();
       await drive([{type:'open',source:'host-stored'}]);
       reader.plan({id:'authority-A',lane:'validation',tab:desktop.id,path:'/api/claude/target',hold:true});

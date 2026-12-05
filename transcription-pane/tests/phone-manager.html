@@ -3,7 +3,7 @@
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
 (async()=>{
-  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(RUNNING_ONLY)console.info('Phone Running check',name,!!ok);if(!ok)throw new Error(name);};
+  const checks=[],record=(name,ok,details)=>checks.push({name,passed:!!ok,...(!ok&&details?{details:details()}: {})}),check=(name,ok,details)=>{record(name,ok,details);if(RUNNING_ONLY)console.info('Phone Running check',name,!!ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const RUNNING_ONLY=new URLSearchParams(location.search).has('running');
   const STORAGE_ONLY=new URLSearchParams(location.search).has('storage'),BASELINE=new URLSearchParams(location.search).has('baseline');
@@ -1902,7 +1902,11 @@
       shownPill()===generationPill&&corePill(generationPill).text==='Use [ap:ABC123] and buildContext.'&&
       corePill(generationPill).undo==='Keep the whole input.'&&box.value===corePill(generationPill).text&&
       phoneFixture.builder.history===capturedHistory&&phoneFixture.contexts.at(-1)===capturedContext&&
-      capturedContext.targetRef===A.targetRef&&capturedContext.targetRevision===String(revision)&&api.state.target.generation===2);
+      capturedContext.targetRef===A.targetRef&&capturedContext.targetRevision===String(revision)&&api.state.target.generation===2,
+      ()=>({shown:shownPill(),generationPill,pill:{text:corePill(generationPill)?.text,undo:corePill(generationPill)?.undo,
+        note:corePill(generationPill)?.note,phase:corePill(generationPill)?.phase},textarea:box.value,
+        history:phoneFixture.builder.history,capturedHistory,context:phoneFixture.contexts.at(-1),capturedContext,
+        revision,generation:api.state.target.generation}));
     api.bindManager({...A,backend:'claude',scope:'main'});
     phoneFixture.providerMode='defer';phoneFixture.providerRelease=null;const refining=api.refine();await until(()=>phoneFixture.providerRelease);edit('Edited during Refine.');phoneFixture.providerRelease();await refining;await currentComposer().settled();
     check('Refine cannot overwrite a changed box',box.value==='Edited during Refine.');

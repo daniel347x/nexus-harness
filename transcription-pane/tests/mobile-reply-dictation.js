@@ -180,7 +180,7 @@ async function mobileReplyDictationFixture() {
         if (width===428 && attempt==='first open') {
           check('428 × 748 starts in the photographed ordinary empty instruction state',
             document.querySelector('.opc-reply textarea').value==='' &&
-            document.querySelector('.opc-reply textarea').dataset.holding==='false' &&
+            (()=>{const s=opcComposer.get().state();return Object.values(s.pills).some(p=>p.id===s.shown[p.box]&&p.box.startsWith('reply:')&&p.role==='instruction'&&p.phase==='writing'&&p.text==='');})() &&
             !document.querySelector('.opc-reply .opc-note-actions').hidden);
           await tap(document.querySelector('.opc-reply-help'));
           const help = document.querySelector('.opc-reply-help-sheet');
