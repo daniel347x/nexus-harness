@@ -3345,3 +3345,227 @@ def test_a_dispatch_past_a_pending_nonrunning_prefix_is_invalid(next_row):
                        target={"ap": "[ap:PENDING]", "version": "rev 2"})
     assert got["history_status"] == "history_invalid", got
     assert not got["permitted"]
+# --- piece 7: Dan's M4 "once frozen" --------------------------------------------
+# Once a scope is frozen — its node, or an ancestor through the virtual placement
+# model (a moved root's recorded original parent chain, so archived records count:
+# the archive cut moves only frozen pages) — carries the #frozen tag, its account
+# cannot change: the check reads it and never judges it again. Every finding raised
+# while judging inside a frozen scope — its accounts, spans, exit witness, competing
+# consolidations, unresolvable handles, at any scope kind (a frozen chain as well as
+# a frozen unit) — is a history_note, never a stop; a problem found there goes to the
+# Ledger. A frozen scope whose final account is owed lifts its own owed barrier once
+# execution has already advanced past it (U17 [ap:PWI0GY]); while nothing has been
+# dispatched past it, it stays a barrier. The advancement note names the frozen scope
+# and its missing final account in words a Conductor can copy into a Ledger row
+# (DR-20261205-111). What stays judged: the leading edge of every open scope exactly
+# as before, a parent's "covers a child without its accepted FINAL" in the parent's
+# frame, and the absorption chain's integrity for every account. Tags are read from
+# the inventory's own name parse of the same snapshot: no kinds store, no new read.
+# [ap:9I6ZUZ]; [ap:4KJOJA] §3; Ledger SHA-L1 [ap:SM7WLR].
+
+ONCE_FROZEN_NOTE = "A FINAL does not cover the whole scope."
+
+
+def once_frozen_fault_unit(frozen):
+    """PROGRAM › Unit 1 whose accepted FINAL omits the unit's certification row from
+    its covers span (a span fault): optionally the unit page itself is frozen (the
+    tag in the name, the inventory's own parse)."""
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1" + (" #frozen" if frozen else ""), "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:FINAL1]", "[ap:UNIT]", ["[ap:R1]", "[ap:R2]"], kind="FINAL"),
+             accept("[ap:FINAL1]", "[ap:UNIT]")]
+    return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+
+
+def test_once_frozen_unit_final_span_fault_is_a_note_and_reads_valid():
+    # A frozen unit whose FINAL has a span fault: the account is read, and its fault
+    # goes to the Ledger as a history_note; the program reads valid and permitted.
+    B = engine()
+    got = B.derive_inputs(once_frozen_fault_unit(frozen=True), assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:UNIT]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_the_same_unit_unfrozen_still_refuses():
+    # The identical tree without the tag: the unit's leading edge (its own FINAL is
+    # the leading edge of a closed scope) refuses exactly as before, never a note.
+    B = engine()
+    got = B.derive_inputs(once_frozen_fault_unit(frozen=False), assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_chain_inside_an_open_unit_reports_notes():
+    # Reading 1 at chain kind: a frozen chain's own span fault is a Ledger note; the
+    # open unit around it stays valid. A frozen chain is judged like a frozen unit.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:CHAIN]", "📁 Chain 1 #frozen", "[ap:UNIT]"),
+             result("[ap:CR1]", "[ap:CHAIN]"),
+             result("[ap:CR2]", "[ap:CHAIN]"),
+             node("[ap:EXIT]", "⚖️ DECISION · exit · bound reached", "[ap:CHAIN]"),
+             consolidation("[ap:CFINAL]", "[ap:CHAIN]", ["[ap:CR1]"], kind="FINAL"),
+             accept("[ap:CFINAL]", "[ap:CHAIN]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:CHAIN]", ONCE_FROZEN_NOTE)], got["diagnostics"]
+
+
+def test_once_frozen_owed_final_advanced_past_is_a_note_and_permitted():
+    # Reading 2, U17's shape ([ap:PWI0GY]): a frozen unit owes its FINAL, later units
+    # have already run past it. The advancement is a history_note judged in the frozen
+    # child's frame, the unit's owed barrier lifts (its reach to the later sibling's
+    # dispatch with it), and the program reads valid and permitted. Before this rule
+    # the same tree refused with history_invalid at the open parent's frame.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             node("[ap:UNIT2]", "📁 Unit 2", "[ap:PROG]"),
+             result("[ap:R2]", "[ap:UNIT2]"),
+             node("[ap:OWN]", "📁 Chain 1", "[ap:UNIT2]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:OWN]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:OWN]"), {})
+    assert got["history_status"] == "valid" and got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_note", "[ap:PROG]",
+          "Frozen scope [ap:UNIT] closed without its final account; execution has moved "
+          "past it: record in the Ledger.")], got["diagnostics"]
+    # DR-20261205-111: the note is a Ledger row in waiting — it names the frozen
+    # scope and says its final account is missing, in copyable words.
+    assert all("[ap:UNIT]" in d["message"] and "final account" in d["message"]
+               and "record in the Ledger" in d["message"] for d in got["diagnostics"]), \
+        got["diagnostics"]
+    # The frozen unit contributes nothing to the reading set; the live frontier (U2's
+    # leaf) is all that is derived.
+    assert [i["ap"] for i in got["inputs"]] == ["[ap:R2]"], got["inputs"]
+
+
+def test_once_frozen_owed_final_with_nothing_dispatched_past_stays_a_barrier():
+    # Reading 2's other half: while nothing has been dispatched past a frozen scope's
+    # owed FINAL, it stays a barrier — the classifier's owed state, not invalid.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]", "[ap:UNIT]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:UNIT]"), {})
+    assert got["history_status"] == "owed" and not got["permitted"], got["diagnostics"]
+    assert got["diagnostics"] == [], got["diagnostics"]
+
+
+def test_once_frozen_open_leading_edge_skip_beside_a_frozen_sibling_still_refuses():
+    # The frozen sibling (processed first, its own fault a note) neither launders the
+    # open unit's real leading-edge skip nor catches its refusal: the open unit's
+    # frame is restored exactly, and the skip refuses as before.
+    B = engine()
+    frozen_sibling = once_frozen_fault_unit(frozen=True)["nodes"][1:]
+    nodes = [node("[ap:PROG]", "PROGRAM"), *frozen_sibling,
+             node("[ap:UNIT2]", "📁 Unit 2", "[ap:PROG]"),
+             result("[ap:R4]", "[ap:UNIT2]"),
+             result("[ap:R5]", "[ap:UNIT2]"),
+             result("[ap:R6]", "[ap:UNIT2]"),
+             consolidation("[ap:P1]", "[ap:UNIT2]", ["[ap:R4]", "[ap:R6]"]),
+             accept("[ap:P1]", "[ap:UNIT2]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert ("history_invalid", "[ap:UNIT2]", "The covers span skips an activity row.") \
+        in [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]], got["diagnostics"]
+    assert ("history_note", "[ap:UNIT]", ONCE_FROZEN_NOTE) \
+        in [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]], got["diagnostics"]
+
+
+def test_once_frozen_parent_covering_frozen_child_without_final_still_refuses():
+    # What stays judged (B.4): a parent account whose covers span names a child
+    # without its accepted FINAL refuses in the parent's own frame, even when the
+    # child is frozen — with nothing dispatched past it, the child's owed barrier
+    # stands too.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R0]", "[ap:PROG]"),
+             node("[ap:UNIT]", "📁 Unit 1 #frozen", "[ap:PROG]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R0]", "[ap:UNIT]"]),
+             accept("[ap:P1]", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert got["history_status"] == "history_invalid" and not got["permitted"], got["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:PROG]",
+          "The covers span contains a child without its accepted FINAL.")], got["diagnostics"]
+
+
+def test_once_frozen_sha_l1_duplicate_two_finals_note_is_gone():
+    # Ledger SHA-L1 ([ap:SM7WLR], probe E5b): an absorbed PREFIX covers a child scope
+    # with two accepted FINALs. The child scope's own frame reports the duplicate
+    # FINALs once, as history_invalid; the duplicate read from the sealed parent
+    # frame adds no second, note-labelled line beside it.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             result("[ap:R0]", "[ap:PROG]"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             node("[ap:EXITP]", "⚖️ DECISION · exit · bound reached", "[ap:PROG]"),
+             result("[ap:UR1]", "[ap:UNIT]"),
+             node("[ap:EXIT]", "⚖️ DECISION · unit CERTIFIED", "[ap:UNIT]"),
+             consolidation("[ap:F1]", "[ap:UNIT]", ["[ap:UR1]", "[ap:EXIT]"], kind="FINAL"),
+             accept("[ap:F1]", "[ap:UNIT]"),
+             consolidation("[ap:F2]", "[ap:UNIT]", ["[ap:UR1]", "[ap:EXIT]"], kind="FINAL"),
+             accept("[ap:F2]", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:PROG]", ["[ap:R0]", "[ap:UNIT]"]),
+             accept("[ap:P1]", "[ap:PROG]"),
+             sealed_patch_gate(
+                 consolidation("[ap:P2]", "[ap:PROG]", [], absorbs=["[ap:P1]"], kind="FINAL"),
+                 covers={"scope": "[ap:PROG]", "rows": ["[ap:EXITP]"], "absorbs": ["[ap:P1]"]},
+                 evidence=["[ap:EXITP]"]),
+             accept("[ap:P2]", "[ap:PROG]")]
+    tree = {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": nodes}
+    got = B.derive_inputs(tree, assignment(scope="[ap:PROG]"), {})
+    assert [(d["code"], d["scope"], d["message"]) for d in got["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", "Two accepted FINALs exist in one scope.")], \
+        got["diagnostics"]
+
+
+def test_once_frozen_broken_absorption_chain_inside_a_frozen_scope_is_a_note():
+    # The coverage() seam between B.2 and B.4: an unresolvable covers handle inside a
+    # frozen scope's absorption chain is a Ledger note, like every finding there; the
+    # identical chain at an open scope still refuses for every account ([ap:7HAQOY]
+    # item 1 unchanged there). The reconnaissance's probe could not see this seam: it
+    # ran on the pin's reader, before item 2 (a) gave coverage() its explicit codes.
+    B = engine()
+    nodes = [node("[ap:PROG]", "PROGRAM"),
+             node("[ap:UNIT]", "📁 Unit 1", "[ap:PROG]"),
+             result("[ap:R1]", "[ap:UNIT]"),
+             result("[ap:R2]", "[ap:UNIT]"),
+             consolidation("[ap:P1]", "[ap:UNIT]", ["[ap:R1]"]),
+             accept("[ap:P1]", "[ap:UNIT]"),
+             sealed_patch_gate(
+                 consolidation("[ap:P2]", "[ap:UNIT]", ["[ap:R2]"], absorbs=["[ap:P1]"]),
+                 covers={"scope": "[ap:UNIT]", "rows": ["[ap:R2]"],
+                         "absorbs": ["[ap:P1]", "[ap:GONE]"]}),
+             accept("[ap:P2]", "[ap:UNIT]")]
+
+    def tree_with(tag):
+        rows = [n for n in nodes]
+        rows[1] = node("[ap:UNIT]", "📁 Unit 1" + tag, "[ap:PROG]")
+        return {"root": "[ap:PROG]", "scope_path": ["[ap:PROG]"], "nodes": rows}
+
+    frozen = B.derive_inputs(tree_with(" #frozen"), assignment(scope="[ap:PROG]"), {})
+    assert frozen["history_status"] == "valid" and frozen["permitted"], frozen["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in frozen["diagnostics"]] == \
+        [("history_note", "[ap:UNIT]", "History handle [ap:GONE] resolves to 0 nodes.")], \
+        frozen["diagnostics"]
+    unfrozen = B.derive_inputs(tree_with(""), assignment(scope="[ap:PROG]"), {})
+    assert unfrozen["history_status"] == "history_invalid" and not unfrozen["permitted"], \
+        unfrozen["diagnostics"]
+    assert [(d["code"], d["scope"], d["message"]) for d in unfrozen["diagnostics"]] == \
+        [("history_invalid", "[ap:UNIT]", "History handle [ap:GONE] resolves to 0 nodes.")], \
+        unfrozen["diagnostics"]

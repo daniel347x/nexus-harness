@@ -1499,53 +1499,96 @@ def _canonical_running_policy(policy):
 class _History:
     """The §4 walk and §5 classifier; authored independence only changes delivery. The leading
     edge refuses; sealed history is read, and what fails in an absorbed account's own validation
-    is reported as history_note. The absorption chain itself (coverage()) is part of the leading
-    edge's standing: its findings are history_invalid for every account, wherever the account
-    sits in its scope's order ([ap:7HAQOY] item 1)."""
+    is reported as history_note. Once a scope is frozen — its node, or an ancestor through the
+    virtual placement model (archived records included: the archive cut moves only frozen
+    pages), carries #frozen, read from the inventory's own name parse of the same snapshot —
+    it is read, never judged again ([ap:9I6ZUZ]; [ap:4KJOJA] §3): every finding raised while
+    judging inside it is a history_note, at any scope kind, and its owed handoff that execution
+    has already advanced past lifts the owed barrier, its note naming the scope for the Ledger
+    (U17 [ap:PWI0GY]; DR-20261205-111); with nothing dispatched past it, the barrier stands.
+    What stays judged: the leading edge of every open scope exactly as before, a parent's
+    "covers a child without its accepted FINAL" in the parent's frame, and the absorption chain
+    itself (coverage()), whose findings refuse at open scopes for every account, wherever the
+    account sits in its scope's order ([ap:7HAQOY] item 1), and are Ledger notes inside a frozen
+    scope like every finding there."""
     def __init__(self, tree, assignment, policy):
         self.t, self.assignment, self.policy = tree, assignment, _canonical_running_policy(policy)
         self.diagnostics, self.frontiers, self.barriers = [], [], []
         self.cover_cache, self.scope_cache, self.visiting = {}, {}, set()
         self.sealed = False  # True while checking an account behind its scope's leading edge
+        self.frozen = False  # True while judging inside a #frozen scope: read, never judged
+        self.frozen_cache = {}      # node id -> is the node or a virtual ancestor #frozen
+        self.double_finals = set()  # scopes whose duplicate-FINALs finding was reported once
 
     def invalid(self, scope, message, code=None):
         if code is None:
-            # The caller has not said: the account's own sealed state decides whether
-            # its finding is a stop or a note.
-            code = "history_note" if self.sealed else "history_invalid"
+            # The caller has not said: the account's own sealed state and the frozen
+            # frame decide whether its finding is a stop or a Ledger note. A finding
+            # raised while judging inside a frozen scope — its accounts, spans, exit
+            # witness, competing consolidations, unresolvable handles — is a note at
+            # any scope kind ([ap:9I6ZUZ]; [ap:4KJOJA] §3); the absorption chain's
+            # integrity never is (it passes an explicit code).
+            code = "history_note" if (self.sealed or self.frozen) else "history_invalid"
         self.diagnostics.append({"code": code, "scope": self.t.ref(scope), "message": message})
+
+    def is_frozen(self, node):
+        """Whether this page is finished: the node itself, or any ancestor through the
+        virtual placement model (a moved root's recorded original parent chain, so a
+        record under an earlier-record Dock still reads its true ancestors — the cut
+        moves only frozen pages), carries the #frozen tag. Tags come from the
+        inventory's own name parse of the same snapshot (inventory_row's trailing-tag
+        read, its record tags as fallback): no kinds store, no new read, Workflowy
+        alone. [ap:9I6ZUZ]; [ap:4KJOJA] §3."""
+        if node["id"] in self.frozen_cache:
+            return self.frozen_cache[node["id"]]
+        seen, frozen = set(), False
+        current = node
+        while current is not None and current["id"] not in seen:
+            seen.add(current["id"])
+            if "frozen" in {str(tag).lstrip("#") for tag in current.get("tags") or ()}:
+                frozen = True
+                break
+            parent = self.t.vparent.get(current["id"])
+            current = self.t.index.rows.get(parent) if parent else None
+        self.frozen_cache[node["id"]] = frozen
+        return frozen
 
     def coverage(self, node, scope, stack=()):
         # The absorption chain is what the leading edge's transitive coverage is built
-        # from, so its integrity findings are stops (history_invalid) for every account,
-        # wherever the account sits in its scope's order ([ap:7HAQOY] item 1). The sealed
-        # flag is deliberately not read here: passing the code keeps a memoized finding's
-        # label independent of whichever account's validate_consolidation ran when the
-        # coverage was first computed.
+        # from, so its integrity findings are stops (history_invalid) for every account
+        # at an open scope, wherever the account sits in its scope's order ([ap:7HAQOY]
+        # item 1) — the sealed flag is deliberately not read here, so a memoized
+        # finding's label never depends on whichever account's validate_consolidation
+        # ran when the coverage was first computed. The frozen frame is read,
+        # deliberately (Dan's M4, [ap:9I6ZUZ]; [ap:4KJOJA] §3; DR-20261205-111): inside
+        # a #frozen scope every finding is a Ledger note, coverage's included — its
+        # label still depends only on the frame of the scope the account belongs to,
+        # which is the frame that computes it.
+        label = "history_note" if self.frozen else "history_invalid"
         if node["id"] in self.cover_cache:
             return self.cover_cache[node["id"]]
         if node["id"] in stack:
-            self.invalid(scope, "A consolidation absorption cycle exists.", code="history_invalid")
+            self.invalid(scope, "A consolidation absorption cycle exists.", code=label)
             return set()
         gate = self.t.consolidation(node) or {}
         covers = gate.get("covers") or {}
         covered = set()
         try:
             if self.t.resolve(covers.get("scope"))["id"] != scope["id"]:
-                self.invalid(scope, "The consolidation covers a different scope.", code="history_invalid")
+                self.invalid(scope, "The consolidation covers a different scope.", code=label)
             for handle in covers.get("rows", []):
                 covered.add(self.t.resolve(handle)["id"])
             for handle in covers.get("absorbs", []):
                 prior = self.t.resolve(handle)
                 prior_gate = self.t.consolidation(prior) or {}
                 if not self.t.accepted(prior) or prior_gate.get("kind") != "PREFIX":
-                    self.invalid(scope, "An absorption does not name an accepted PREFIX.", code="history_invalid")
+                    self.invalid(scope, "An absorption does not name an accepted PREFIX.", code=label)
                 if self.t.resolve((prior_gate.get("covers") or {}).get("scope"))["id"] != scope["id"]:
-                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.", code="history_invalid")
+                    self.invalid(scope, "An absorbed PREFIX belongs to another scope.", code=label)
                 covered.add(prior["id"])
                 covered |= self.coverage(prior, scope, (*stack, node["id"]))
         except BookkeepingError as error:
-            self.invalid(scope, str(error), code="history_invalid")
+            self.invalid(scope, str(error), code=label)
         self.cover_cache[node["id"]] = covered
         return covered
 
@@ -1579,7 +1622,12 @@ class _History:
     def final(self, scope):
         finals = [n for n in self.t.rows(scope) if self.t.accepted(n) and
                   (self.t.consolidation(n) or {}).get("kind") == "FINAL"]
-        if len(finals) > 1:
+        if len(finals) > 1 and scope["id"] not in self.double_finals:
+            # The finding belongs to the scope's own frame — scope() reports it when it
+            # walks the scope; a later read of the same scope from a sealed or frozen
+            # parent frame must not add a second, note-labelled line beside it
+            # (SHA-L1, [ap:SM7WLR]).
+            self.double_finals.add(scope["id"])
             self.invalid(scope, "Two accepted FINALs exist in one scope.")
         return finals[-1] if finals else None
 
@@ -1728,10 +1776,17 @@ class _History:
             self.invalid(scope, "A scope/consolidation cycle exists.")
             return []
         self.visiting.add(scope["id"])
+        outer = (self.sealed, self.frozen)
+        # Once frozen, read ([ap:9I6ZUZ]; [ap:4KJOJA] §3): a scope whose page — or an
+        # ancestor's, through the virtual placement model, so archived records count —
+        # carries #frozen is judged inside a frozen frame: every finding raised while
+        # judging it is a history_note, at any scope kind, and a frozen scope above
+        # stays frozen all the way down. Sealed resets here exactly as before; both
+        # flags restore on every return path (SHA-L1, [ap:SM7WLR]).
+        self.sealed, self.frozen = False, outer[1] or self.is_frozen(scope)
         rows = self.t.rows(scope)
         consolidations = [n for n in rows if self.t.consolidation(n)]
         accepted = [n for n in consolidations if self.t.accepted(n)]
-        outer, self.sealed = self.sealed, False
         for c in accepted:
             # An account a later accepted account absorbs is behind the leading edge: sealed, never
             # edited, an error there goes to the Ledger (CONSOLIDATION §3). Its own findings are
@@ -1753,6 +1808,9 @@ class _History:
         final = self.final(scope)
         exits = [n for n in rows if self.exit_witness(n, scope)]
         if exits and not final:
+            # A frozen scope's owed handoff stays a barrier while nothing has been
+            # dispatched past it; once execution has advanced past it, the child loop
+            # below lifts it ([ap:4KJOJA] §3 reading 2; DR-20261205-111).
             self.barriers.append(("owed", scope, None, False))
         for c in consolidations:
             if not self.t.accepted(c) and (self.t.consolidation(c) or {}).get("kind") == "PREFIX":
@@ -1793,14 +1851,33 @@ class _History:
                     if any(self.t.result(n) or self.t.row_in_flight(n) or
                            self.t.is_scope(n) and self.t.rows(n) or
                            self.t.audit_row(n) for n in later):
-                        self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
+                        # Reading 2 ([ap:4KJOJA] §3; DR-20261205-111): a frozen scope's
+                        # owed handoff that execution has already advanced past is a
+                        # Ledger note, judged in the frozen child's frame, and the
+                        # child's own owed barrier lifts; its message names the scope
+                        # and the missing final account in words a Conductor can copy
+                        # into a Ledger row. An open scope keeps today's refusal and
+                        # its barrier, and is never turned into a note here.
+                        frozen_child = self.is_frozen(row)
+                        if frozen_child:
+                            keep, self.frozen = self.frozen, True
+                            self.invalid(scope, f"Frozen scope {self.t.ref(row)} closed without "
+                                                "its final account; execution has moved past it: "
+                                                "record in the Ledger.")
+                            self.frozen = keep
+                            self.barriers = [b for b in self.barriers
+                                             if not (b[0] == "owed" and b[1]["id"] == row["id"])]
+                        else:
+                            self.invalid(scope, f"Execution advanced past the owed handoff of {self.t.ref(row)}.")
                 # An open active child is read by placement, never exported as an invented handoff.
         self.frontiers.append({"scope": self.t.ref(scope), "prefix": self.t.ref(prefix) if prefix else None,
                                "covered": [self.t.ref(self.t.index.rows[i]) for i in self.t.index.rows if i in covered],
                                "leaves": copy.deepcopy(leaves)})
         self.scope_cache[scope["id"]] = leaves
         self.visiting.remove(scope["id"])
-        self.sealed = outer
+        # SHA-L1 ([ap:SM7WLR]): both flags restore on every return path, so a parent
+        # frame never inherits this scope's sealed or frozen state.
+        self.sealed, self.frozen = outer
         return leaves
 
 
@@ -1817,7 +1894,7 @@ def _input(value):
 #   id=conductor-bookkeeping@derive_inputs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket that is only its dispatch pending of the kind its dispatch names; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
+#   comment=Derive the ordered standing scope and accepted history core by exact covers and transitive absorption; the scope chain adds only anchored spec-class artifacts; one predicate reads each row's kind and status — typed record first, then the anchored canonical title head, a DECISION never a RESULT, an in-flight RESULT socket neither a completed row, a leaf nor a row a covers span can skip yet still dispatched work for the owed and advanced-past checks, a CONSOLIDATION socket that is only its dispatch pending of the kind its dispatch names; preserve owed pending running-PREFIX blindness and authored independence semantics — an owed handoff bars a planned dispatch at its own scope and unit and at later siblings, the owed barrier's reach alone; a pending PREFIX holds back only its own scope and its children, a pending running PREFIX only its scope's next PREFIX and FINAL, never a child scope or a later sibling; never an earlier sibling chain, a wave or the program root; history_invalid refuses at each scope's leading edge, an absorbed account's own validation findings are history_note while the absorption chain's coverage findings are history_invalid for every account at an open scope; a frozen scope (its node or a virtual ancestor carries #frozen, tags from the inventory's own name parse) is read, never judged — every finding there is a history_note, coverage's included, and its owed handoff that execution has advanced past lifts the owed barrier with a note that names the scope for the Ledger, while nothing-past keeps the barrier; a moved root without usable recorded placement is the named history_unreadable failure, never a root or creation-time guess.,
 # ]
 def derive_inputs(tree: dict, assignment: dict, policy: dict) -> dict:
     """Return the tree-derived core and the existing four-state history classification.
