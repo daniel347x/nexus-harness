@@ -2188,7 +2188,7 @@
     async function loadManagerFamily() {
       if(sidebarOnly || state.archive)return;
       const source=state.sourceGeneration,key='all';
-      if(state.familyLoad?.key===key || state.familyRead?.key===key && Date.now()-state.familyRead.at<10000)return;
+      if(state.familyLoad?.key===key)return; // the independent sidebar cycle owns the ten-second cadence
       const load={key};state.familyLoad=load;
       const current=()=>!state.archive && source===state.sourceGeneration;
       const previous=state.managerFamilyRows || {claude:[],opencode:[]};

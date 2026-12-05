@@ -255,6 +255,7 @@ test('cards, Manager family and trimmed are outside the three-second list lane o
   assert.equal(side().length,3,'the first list bootstraps the independent sidebar cycle once');
   await f.api.poll();await f.flush();
   assert.equal(side().length,3);
+  f.api.state.familyRead.at+=100; // its reply finished just after the sidebar cycle started
   for(const now of [103000,106000,109000]){f.setNow(now);await f.api.poll();await f.flush();}
   assert.equal(side().length,3,'only the delta lane runs at three seconds');
   f.setNow(110000);await f.api.poll();await f.flush();

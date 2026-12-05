@@ -1235,7 +1235,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (state.listBusy) return;
     state.listBusy=true;
     try {
-      const rows=new Map(); let cursor=null, claudeError=null,last=null;
+      const rows=new Map(),previousClaude=state.managers.filter(row=>backendOf(row)==='claude');let cursor=null, claudeError=null,last=null;
       const first=!state.claudeListAt;
       try {
         do {
@@ -1275,7 +1275,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (!claudeError) rememberClaudeNames([...rows.values()]);
       // A Claude inventory failure must never hide first-class OpenCode Managers or drop the native cached/partial
       // rows: keep the last native list and continue with the independent OpenCode read.
-      if (claudeError) for (const t of state.managers) if (backendOf(t) === 'claude' && !rows.has(mid(t))) rows.set(mid(t),t);
+      if (claudeError) {
+        rows.clear();
+        for (const t of previousClaude) rows.set(mid(t),t);
+      }
       // Genuine OpenCode Managers: the same read-only programs inventory Programs shows, filtered by the server's
       // actual manager/manager-gpt authority (an unavailable read never removes the Claude Managers already listed).
       // Only its Manager rows (role=Manager, a few KB, not the whole multi-megabyte list) on this every-few-seconds
@@ -1723,14 +1726,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@findClaudeSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Read one host conversation by executionId or UUID, a subagent through its exact parent. A native-only UUID uses the existing exact binding route instead of an inventory walk; identity checks and parent-scoped subagent discovery are retained.,
+    //   comment=Read one host conversation by executionId or UUID, a subagent through its exact parent. A native-only UUID or an explicitly selected transcript source uses the existing exact binding route instead of an inventory walk; identity checks and parent-scoped subagent discovery are retained.,
   // ]
   async function findClaudeSession(v) {
     const uuid=v.agentId?v.parentUuid:v.uuid;
     const data=await request('/api/claude/sessions?'+new URLSearchParams(v.executionId && !v.agentId?{executionId:v.executionId}:{uuid}));
     if (!Array.isArray(data.sessions)) throw new Error('session list missing');
     const rows=data.sessions;
-    if(!rows.length){
+    if(!rows.length || !v.executionId && !v.agentId && !v.anySource && v.source && v.source!=='host'){
       const found=await conversationReader().resolveBinding({projection:'native',
         sessionKey:'claude:cc-'+uuid+(v.agentId?'/agent-'+v.agentId:'')},{scope:'main'});
       if(found.outcome==='missing')return null;

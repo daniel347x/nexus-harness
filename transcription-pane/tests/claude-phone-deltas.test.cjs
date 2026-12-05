@@ -65,6 +65,7 @@ test('phone expired cursors do not retry, clear their token and restart at the n
   await f.api.load();fail=true;await f.api.load();
   assert.equal(f.queries.length,3,'one failed continuation, no immediate restart');
   assert.equal(f.state.claudeListVersion,null);
+  assert.deepEqual([...f.state.managers].map(row=>row.executionId),['cc-1'],'an incomplete full answer never replaces the last complete list');
   assert.equal(f.state.nextList,103000);
   fail=false;f.setNow(f.state.nextList);await f.api.load();
   assert.equal(f.queries[3].has('since'),false);
@@ -103,6 +104,16 @@ test('phone one-row finder uses executionId or uuid and native UUIDs use exact b
   assert.equal(f.bindingCalls[0].identity.projection,'native');
   assert.equal(f.bindingCalls[0].identity.sessionKey,'claude:cc-native-uuid');
   assert.equal(f.queries.length,2);
+});
+test('an explicitly opened native transcript keeps its source even when the same UUID has a host twin',async()=>{
+  const f=fixture(()=>answer([manager(2)]));
+  f.context.bindingReply={outcome:'ok',binding:{sessionRef:'native-twin',scopeRef:'native-main'},
+    descriptor:{roleFacts:{role:'unknown',provenance:'native'}}};
+  const row=await f.api.find({uuid:'2',source:'linux-history'});
+  assert.equal(row.sessionRef,'native-twin');
+  assert.equal(row.source,'linux-history');
+  assert.equal(f.queries.length,1);
+  assert.equal(f.bindingCalls.length,1);
 });
 test('phone list transport shares one page-local tab header across full, delta and one-row reads, not POSTs',async()=>{
   const requests=[];
