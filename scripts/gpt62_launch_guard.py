@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 
+from allocator_providers import model_twin
 from oc_client import model_ref_str, parse_model_ref
 
 # The live model A/B program [ap:58NKE4] still names 6.2 workers in its cast.
@@ -17,14 +18,8 @@ def gpt61_twin(model: str | dict | None) -> str | None:
     if not model:
         return None
     ref = parse_model_ref(model) if isinstance(model, str) else model
-    provider, name = ref.get("providerID"), ref.get("id") or ""
-    prefix = "openai/" if provider == "openrouter" else ""
-    if provider not in ("openai", "openrouter") or not name.startswith(prefix + "gpt-6.2-"):
-        return None
-    family = name.removeprefix(prefix).removeprefix("gpt-6.2-")
-    # GPT-6 Astra is the installed Astra twin; there is no GPT-6.1 Astra.
-    twin = "gpt-6-astra" + family[len("astra"):] if family.startswith("astra") else "gpt-6.1-" + family
-    return model_ref_str({**ref, "id": prefix + twin})
+    twin = model_twin(ref)
+    return model_ref_str(twin) if twin is not None else None
 
 
 # @beacon[

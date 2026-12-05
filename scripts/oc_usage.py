@@ -192,6 +192,16 @@ class UsageHTTPError(RuntimeError):
         super().__init__(f"HTTP {status}" + (f" ({code})" if code else ""))
 
 
+class CodexAuthError(RuntimeError):
+    """Typed Codex login/renewal failure carrying needs_login and optional provider error_code/http_status."""
+
+    def __init__(self, message: str, *, code: str = "", status: int | None = None, needs_login: bool = True):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.needs_login = needs_login
+
+
 def _retry_after(value: str | None) -> float | None:
     """Retry-After's delta seconds or HTTP date; malformed/non-finite values are absent."""
     if value is None:
@@ -280,7 +290,7 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
         if auth.get("auth_mode", "chatgpt") != "chatgpt" or not isinstance(tokens.get("access_token"), str):
             raise ValueError()
     except Exception:
-        raise RuntimeError("no usable Codex ChatGPT login; `codex login` creates it") from None
+        raise CodexAuthError("no usable Codex ChatGPT login; `codex login` creates it") from None
     exp = jwt_exp(tokens["access_token"])
     try:
         old_refresh = datetime.fromisoformat(auth["last_refresh"].replace("Z", "+00:00")).timestamp() < now - 8 * 86400
@@ -292,7 +302,7 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
         message = "Codex login cannot renew: missing refresh token; run `codex login`"
         if exp is not None and exp > now:
             return auth, [message + "; trying the still-valid access token"], False
-        raise RuntimeError(message + (f" (access token expired at {when(exp)})" if exp is not None else ""))
+        raise CodexAuthError(message + (f" (access token expired at {when(exp)})" if exp is not None else ""))
     attempted = False
     pending = Path(str(auth_path) + ".usage-pending.json")
     try:
@@ -324,8 +334,8 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
                 if not isinstance(saved_key, str) or len(saved_key) != 64 or any(c not in "0123456789abcdef" for c in saved_key):
                     raise RuntimeError(f"invalid renewal journal needs manual review: {pending}")
                 if saved_key == fingerprint:
-                    raise RuntimeError(f"previous Codex renewal outcome is uncertain; NOT retrying its refresh token; "
-                                       f"review {pending} or run `codex login`")
+                    raise CodexAuthError(f"previous Codex renewal outcome is uncertain; NOT retrying its refresh token; "
+                                         f"review {pending} or run `codex login`")
                 pending.unlink()  # an actually different refresh token, not merely a reformatted auth file
             _atomic_private(Path(str(auth_path) + ".usage.bak"), raw)
             _atomic_private(pending, json.dumps({"refresh_sha256": fingerprint, "started_at": now}).encode())
@@ -360,7 +370,7 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
             return updated, ["Codex access token renewed automatically"], True
     except Exception as e:
         # Our errors are fixed text; never stringify arbitrary refresh/IO exceptions (they may carry secrets).
-        detail = str(e) if type(e) in (RuntimeError, UsageHTTPError) and refresh is refresh_codex_token else type(e).__name__
+        detail = str(e) if isinstance(e, (RuntimeError, UsageHTTPError)) and refresh is refresh_codex_token else type(e).__name__
         message = f"Codex renewal failed: {detail}; revoked/expired refresh credentials require `codex login`"
         recovery = Path(str(auth_path) + ".usage-recovery.json")
         if recovery.exists():
@@ -369,7 +379,10 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
             message += f"; renewal outcome uncertain, automatic refresh retry blocked by {pending}"
         if exp is not None and exp > now:
             return auth, [message + "; trying the still-valid access token"], attempted
-        raise RuntimeError(message) from None
+        err_code = e.code if isinstance(e, (UsageHTTPError, CodexAuthError)) else ""
+        err_status = e.status if isinstance(e, (UsageHTTPError, CodexAuthError)) else None
+        needs_login = (isinstance(e, CodexAuthError) and e.needs_login) or bool(err_code) or err_status in (400, 401, 403)
+        raise CodexAuthError(message, code=err_code, status=err_status, needs_login=needs_login) from None
 
 
 def when(value: Any, now: float | None = None) -> str:
@@ -872,13 +885,19 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             continue
         if kind == "weekly_all":
             label = "weekly"
+            row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
         elif kind == "weekly_scoped":
             scope = lim.get("scope") or {}
-            model = (scope.get("model") or {}).get("display_name") or (scope.get("surface") or "scoped")
+            model_obj = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            model = model_obj.get("display_name") or (scope.get("surface") or "scoped")
+            model_id = model_obj.get("id") or model_obj.get("name")
             label = f"{model} weekly"
+            row = {"label": label, "kind": kind, "scope": "model", "model": model,
+                   **({"model_id": model_id} if model_id else {}),
+                   "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
         else:
             label = str(kind or "?")
-        row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
+            row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
         share = shares.get(i)
         if kind == "weekly_scoped" and share:
             row["allowance_percent_of_weekly"] = share.get("allowance_percent_of_weekly")
@@ -899,7 +918,8 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
             short = candidate
     if short is not None:
         windows.append(short)
-    opus_scoped = any("opus" in w["label"].lower() for w in windows)
+    from allocator_providers import is_opus_scoped_window
+    opus_scoped = any(is_opus_scoped_window(w) for w in windows)
     if not windows:
         return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}
     extra = _claude_extra_usage(data)
@@ -1401,12 +1421,16 @@ def _window(w: Any, now: float) -> dict | None:
     if not isinstance(w, dict):
         return None
     secs = w.get("limit_window_seconds")
+    kind = "weekly" if secs == 604800 else "rolling_5h" if secs == 18000 else "period"
     label = ("weekly" if secs == 604800 else "five-hour" if secs == 18000 else
              f"{round(secs / 3600)}-hour" if isinstance(secs, (int, float)) else "window")
     reset = w.get("reset_at")
     if reset is None and isinstance(w.get("reset_after_seconds"), (int, float)):
         reset = now + w["reset_after_seconds"]
-    return {"label": label, "percent": w.get("used_percent"), "resets_at": reset}
+    out = {"label": label, "kind": kind, "scope": "account", "percent": w.get("used_percent"), "resets_at": reset}
+    if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0:
+        out["seconds"] = int(secs)
+    return out
 
 
 def _chatgpt_payload(data: Any, now: float) -> dict:
@@ -1425,7 +1449,7 @@ def _chatgpt_payload(data: Any, now: float) -> dict:
             for w in (_window((item.get("rate_limit") or {}).get("primary_window"), now),
                       _window((item.get("rate_limit") or {}).get("secondary_window"), now)):
                 if w:
-                    windows.append({**w, "label": f"{name} {w['label']}"})
+                    windows.append({**w, "label": f"{name} {w['label']}", "scope": "model", "model": name})
     models = {name: {"available": m.get("available"), "available_at": m.get("available_at")}
               for name, m in (data.get("model_usage") or {}).items() if isinstance(m, dict)}
     return {"ok": True, "plan": data.get("plan_type"), "windows": windows, "models": models,
@@ -1499,7 +1523,7 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
         try:
             before = json.loads(auth_path.read_text())
         except Exception:
-            raise RuntimeError("no usable Codex ChatGPT login; run `codex login`") from None
+            raise CodexAuthError("no usable Codex ChatGPT login; run `codex login`") from None
         account = (before.get("tokens") or {}).get("account_id")
         if account:
             account_key = hashlib.sha256(account.encode()).hexdigest()
@@ -1507,7 +1531,7 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
         tokens = auth["tokens"]
         account = tokens.get("account_id")
         if not account:
-            raise RuntimeError("Codex login has no account ID; run `codex login`")
+            raise CodexAuthError("Codex login has no account ID; run `codex login`")
         account_key = hashlib.sha256(account.encode()).hexdigest()
         for attempt in range(2):
             headers = {"Authorization": f"Bearer {tokens['access_token']}", "User-Agent": "codex_cli_rs/0.161.0",
@@ -1540,8 +1564,19 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
                 reading["notes"].append("could not save last-good usage snapshot")
         return reading
     except Exception as e:
-        error = str(e) if type(e) in (RuntimeError, UsageHTTPError) else f"usage unavailable ({type(e).__name__}); check Codex login/network"
+        error = str(e) if isinstance(e, (RuntimeError, UsageHTTPError)) else f"usage unavailable ({type(e).__name__}); check Codex login/network"
         reading = _cached_chatgpt(cache_path, now, error, account_key, cache_tag)
+        if isinstance(e, CodexAuthError):
+            if e.needs_login:
+                reading["needs_login"] = True
+            if e.code:
+                reading["error_code"] = e.code
+            if e.status is not None:
+                reading["http_status"] = e.status
+        elif isinstance(e, UsageHTTPError):
+            reading["http_status"] = e.status
+            if e.code:
+                reading["error_code"] = e.code
         reading["notes"] = notes + reading.get("notes", [])
         return reading
 
@@ -1569,7 +1604,8 @@ def chatgpt_account_usage(label: str | None = None, fetch: Fetch = http_json, no
         try:
             account = chatgpt_accounts.lookup_account(registry, label)
         except chatgpt_accounts.RegistryError as e:
-            return {"ok": False, "error": str(e), "account": chatgpt_accounts.account_stamp(detail=str(e))}
+            return {"ok": False, "error": str(e), "unenrolled": True,
+                    "account": chatgpt_accounts.account_stamp(detail=str(e))}
         active = chatgpt_accounts.opencode_active(get)
         reading = chatgpt_usage(fetch=fetch, auth_path=account.auth_path, now=now, cache_path=account.cache_path,
                                 force_refresh=force_refresh, refresh=refresh, cache_tag=account.cache_tag)

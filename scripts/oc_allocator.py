@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from allocator_providers import load_provider_data
+from allocator_providers import load_provider_data, model_family as _shared_model_family, resolve_pool_group
 
 _PROVIDERS = load_provider_data()
 
@@ -194,14 +194,7 @@ class Agents:
 
 def model_family(model: str) -> str:
     """The model's maker family (claude, gpt, deepseek, glm, kimi, qwen, grok, gemini), whatever route it takes."""
-    name = model.split("#", 1)[0].lower()
-    last = name.rsplit("/", 1)[-1]
-    for text in (last, name):
-        for family, keys in FAMILY_KEYS:
-            if any(key in text for key in keys):
-                return family
-    parts = name.split("/")
-    return parts[-2] if len(parts) > 1 else last
+    return _shared_model_family(model)
 
 
 def provider_families() -> dict[str, tuple[str, ...]]:
@@ -587,8 +580,8 @@ def _prefix_table(groups: list) -> list:
 
 
 def _group_of(table: list, model: str):
-    """The pool group an agent's model draws on: the longest model-id prefix among the problem's groups."""
-    return next((g for prefix, g in table if model.startswith(prefix)), None)
+    """The pool group an agent's model draws on, via the shared provider/model resolver."""
+    return resolve_pool_group(table, model)
 
 
 def _pool_side(problem: dict, families: dict) -> tuple:

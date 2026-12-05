@@ -421,12 +421,21 @@ def test_normalize_chatgpt_stale_unverified_and_auth():
     assert unverified["provider_data"]["quota_state"] == "unverified"
     auth = subs.normalize_chatgpt(make_account("chatgpt", "work"),
                                   {"ok": False, "error": "no usable Codex ChatGPT login; run `codex login`",
-                                   "stale": True, "observed_at": NOW - 100},
+                                   "needs_login": True, "stale": True, "observed_at": NOW - 100},
                                   subs.Context(now=NOW))
     assert auth["status"] == "auth_needed"  # auth precedence outranks the last-good stale reading
     assert auth["stale"] is True
+    coded = subs.normalize_chatgpt(make_account("chatgpt", "work"),
+                                   {"ok": False, "error": "HTTP 400 (invalid_grant)", "error_code": "invalid_grant"},
+                                   subs.Context(now=NOW))
+    assert coded["status"] == "auth_needed"
+    prose_only = subs.normalize_chatgpt(make_account("chatgpt", "work"),
+                                        {"ok": False, "error": "transient error mentioning refresh token"},
+                                        subs.Context(now=NOW))
+    assert prose_only["status"] == "unavailable"  # prose alone never decides auth_needed
     missing = subs.normalize_chatgpt(make_account("chatgpt", "missing"),
-                                     {"ok": False, "error": "missing is not a configured ChatGPT account"},
+                                     {"ok": False, "error": "missing is not a configured ChatGPT account",
+                                      "unenrolled": True},
                                      subs.Context(now=NOW))
     assert missing["status"] == "auth_needed" and "codex login" in missing["error"]
 

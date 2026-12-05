@@ -220,8 +220,15 @@ def selected_account(*, for_launch=False):
 
 
 def max_plan(name):
-    """auth status's plan name is a Max plan: ``max``, or ``ultra``, Anthropic's new name for Max."""
-    return str(name or '').lower() in ('max', 'ultra')
+    """auth status / initialize subscriptionType names an enrolled Max/Ultra plan, via the shared provider table."""
+    from allocator_providers import is_claude_max_plan
+    return is_claude_max_plan(name)
+
+
+def is_api_key_auth(auth):
+    """Whether auth status facts carry an API key (API billing), via the shared provider table."""
+    from allocator_providers import is_claude_api_key_auth
+    return is_claude_api_key_auth(auth)
 
 
 def _expiry(value, *, millis=False):

@@ -131,8 +131,8 @@ function operation(phase, account = 'work', detail = '') {
 
 function quota(label, percent = label === 'work' ? 12 : 76) {
   return { schemaVersion: 1, backend: 'usage', now: Date.now()/1000, ageSeconds: 120, refreshing: false,
-    claude: { ok:true, account:{label}, windows:[{label:'weekly',percent,resets_at:Date.now()/1000+7200},
-      {label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
+    claude: { ok:true, account:{label}, windows:[{kind:'weekly_all',label:'weekly',percent,resets_at:Date.now()/1000+7200},
+      {kind:'weekly_scoped',label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
 }
 
 const meterNow = 1800000000;
@@ -147,7 +147,7 @@ function quotaLimited(label) {
     claude: { ok:false, stale:true, rate_limited:true, retry_at: now + 600, observed_at: now - 700,
       note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
       error:'usage endpoint: HTTP 429', account:{label},
-      windows:[{label:'weekly',percent:88,resets_at:now+3600},{label:'Fable weekly',percent:12,resets_at:now+86400}] } };
+      windows:[{kind:'weekly_all',label:'weekly',percent:88,resets_at:now+3600},{kind:'weekly_scoped',label:'Fable weekly',percent:12,resets_at:now+86400}] } };
 }
 
 function quotaNoGood(label) {
@@ -881,6 +881,11 @@ test('weekly-only readings show both weekly windows; either missing weekly stays
   await tick();
   assert.match(scopedOnly.ui.quotas.outerHTML,/Weekly.*— used.*Reset time unknown.*Fable weekly.*56% used/);
   assert.doesNotMatch(scopedOnly.ui.quotas.outerHTML,/5-hour/);
+  const relabeled=boot({quotaRoute:label=>{const q=quota(label);q.claude.windows=[
+    {kind:'weekly_all',label:'All-models cap',percent:44,resets_at:Date.now()/1000+7200},
+    {kind:'weekly_scoped',label:'Mythos cap',percent:19,resets_at:Date.now()/1000+172800}];return {status:200,body:q};}});
+  await tick();
+  assert.match(relabeled.ui.quotas.outerHTML,/Weekly.*44% used.*Fable weekly.*19% used/);
 });
 
 test('annual fallback shows the inactive label, native clocks and separately stale monthly detail', async () => {

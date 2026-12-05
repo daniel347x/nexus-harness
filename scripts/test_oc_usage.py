@@ -69,7 +69,8 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
     chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW, cache_path=None)
     assert [w["label"] for w in claude["windows"]] == ["weekly", "Fable weekly"]
     assert claude["windows"][1]["allowance_percent_of_weekly"] == 50 and not claude["opus_separate"]
-    assert chatgpt["windows"] == [{"label": "weekly", "percent": 17, "resets_at": 1792682884}]
+    assert chatgpt["windows"] == [{"label": "weekly", "kind": "weekly", "scope": "account", "seconds": 604800,
+                                   "percent": 17, "resets_at": 1792682884}]
     assert [h for u, h in seen if "chatgpt" in u][0]["ChatGPT-Account-Id"] == "acct"
     text = "\n".join(oc_usage.render(claude, chatgpt))
     assert "Fable weekly" in text and "9%" in text and "Opus: no separate limit" in text

@@ -212,31 +212,25 @@ def safe_auth(value):
 def subscription_problems(auth):
     """What stands between this native login and a Max-only launch (an empty list = admitted).
 
-    The property is real: no API billing. So exactly what matters is checked: logged in, the
-    first-party provider, no API key in play, and a Max subscription (``max`` or its new name
-    ``ultra`` in subscriptionType, as initialize confirms it). Any other field, or a new spelling of
-    one (a renamed auth method, a ``max_20x`` tier), is not a refusal."""
+    The property is real: no API billing. Checks logged in, first-party provider, no API key in
+    play, and an enrolled Max/Ultra plan through the one shared reader in accounts.py."""
+    from .accounts import is_api_key_auth, max_plan
     problems = []
     if auth.get('loggedIn') is not True:
         problems.append('not logged in')
     if auth.get('apiProvider') != 'firstParty':
         problems.append('API provider is not firstParty')
-    method = str(auth.get('authMethod') or '').lower()
-    if auth.get('apiKey') or ('api' in method and 'key' in method):
+    if is_api_key_auth(auth):
         problems.append('an API key is in play (API billing)')
-    if not any(word in str(auth.get('subscriptionType') or '').lower() for word in ('max', 'ultra')):
+    if not max_plan(auth.get('subscriptionType')):
         problems.append('the subscription is not Max')
     return problems
 
 
 def initialize_confirms_subscription(account):
-    """Does the native initialize's account block confirm a subscription login (no API billing)?
-
-    Unlike auth status's short ``max``, initialize reports the plan's display name, which Anthropic
-    renames: ``Claude Max`` until 2026-10-31, then ``Claude Ultra`` for the same Max login. The
-    property is no API billing, so a first-party account naming a Max or Ultra plan is confirmed."""
-    name = str(account.get('subscriptionType') or '').lower()
-    return account.get('apiProvider') in (None, 'firstParty') and any(word in name for word in ('max', 'ultra'))
+    """Does the native initialize's account block confirm a subscription login (no API billing)?"""
+    from .accounts import max_plan
+    return account.get('apiProvider') in (None, 'firstParty') and max_plan(account.get('subscriptionType'))
 
 
 def _annual_native_identity(email):
@@ -245,16 +239,16 @@ def _annual_native_identity(email):
 
 
 def _annual_account_evidence(facts, expected):
+    from .accounts import max_plan
     email, plan = facts.get('email'), facts.get('subscriptionType')
     identity = 'unknown'
     if email not in (None, ''):
         identity = ('matches' if isinstance(email, str) and _annual_native_identity(email) == expected
                     else 'mismatch')
-    max_plan = 'unconfirmed'
+    max_plan_state = 'unconfirmed'
     if plan not in (None, ''):
-        max_plan = ('confirmed' if isinstance(plan, str)
-                    and re.search(r'\b(max|ultra)\b', plan.lower().replace('_', ' ')) else 'mismatch')
-    return {'native_identity': identity, 'max_plan': max_plan}
+        max_plan_state = 'confirmed' if max_plan(plan) else 'mismatch'
+    return {'native_identity': identity, 'max_plan': max_plan_state}
 
 
 def _annual_auth(raw, returncode, credential):

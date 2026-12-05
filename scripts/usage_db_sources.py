@@ -321,12 +321,9 @@ def ingest_opencode(db, source, since, until):
             completed = clock.get("completed")
             first_output_ms = (first - start * 1000 if isinstance(first, (int, float)) and first >= start * 1000
                                and (completed is None or first <= completed) else None)
-            error_code = None
-            if error:
-                text = json.dumps(error)
-                found = re.search(r'\b(1308|1310|1313|1311|1302|429|QuotaExceeded)\b', text)
-                error_code = found.group(0) if found else (error.get("name") or "provider error" if isinstance(error, dict) else str(error)[:120])
-            tier = provider_state.get("serviceTier") or ("priority" if str(model.get("id", "")).endswith("-fast") else None)
+            from allocator_providers import error_code_of, model_service_tier
+            error_code = error_code_of(error, provider=model.get("providerID")) if error else None
+            tier = model_service_tier(model.get("id"), service_tier=provider_state.get("serviceTier"))
             call = {"id": "opencode:" + row["id"], "session_id": row["session_id"], "timestamp": start,
                 "step_index": row["seq"], "provider": model.get("providerID"), "model": model.get("id"),
                 "thinking_level": model.get("variant"), "input_uncached": usage.get("input"),

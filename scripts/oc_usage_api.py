@@ -113,8 +113,10 @@ def active_api_key(integration_id: str, credential_id: str | None = None,
 
 
 def _base_reading(spec: dict[str, Any], account: dict | None, error: str | None,
-                  status: str = "unavailable", retry_at: float | None = None) -> dict:
+                  status: str = "unavailable", retry_at: float | None = None,
+                  error_status: int | None = None) -> dict:
     account = account or _account(label="main")
+    provider_data = {"error_status": error_status} if isinstance(error_status, int) else {}
     return {
         "schemaVersion": 1,
         "id": f"{spec['id']}:{account.get('label') or 'main'}",
@@ -133,7 +135,7 @@ def _base_reading(spec: dict[str, Any], account: dict | None, error: str | None,
         "banked_resets": None,
         "models": None,
         "capabilities": _capabilities(spec, None),
-        "provider_data": {},
+        "provider_data": provider_data,
         "notes": [],
     }
 
@@ -202,14 +204,21 @@ def _carry_plan(good: dict, account: dict) -> dict:
 
 
 def _cached(good: dict | None, spec: dict[str, Any], account: dict, now: float,
-            error: str, retry_at: float | None = None, status: str = "stale") -> dict:
+            error: str, retry_at: float | None = None, status: str = "stale",
+            error_status: int | None = None) -> dict:
     if not isinstance(good, dict):
-        return _base_reading(spec, account, error, status=status, retry_at=retry_at)
+        return _base_reading(spec, account, error, status=status, retry_at=retry_at, error_status=error_status)
     account = _carry_plan(good, account)
     result = copy.deepcopy(good)
     observed = result.get("observed_at")
+    provider_data = dict(result.get("provider_data") or {})
+    if isinstance(error_status, int):
+        provider_data["error_status"] = error_status
+    else:
+        provider_data.pop("error_status", None)
     result.update(id=f"{spec['id']}:{account.get('label') or 'main'}", account=account,
                   ok=False, status=status, stale=True, error=error, retry_at=retry_at,
+                  provider_data=provider_data,
                   age_seconds=max(0.0, now - observed) if isinstance(observed, (int, float)) else None)
     _mask_expired(result, now)
     return result
@@ -219,7 +228,10 @@ def _fresh(good: dict, account: dict, now: float) -> dict:
     account = _carry_plan(good, account)
     result = copy.deepcopy(good)
     observed = result.get("observed_at")
+    provider_data = dict(result.get("provider_data") or {})
+    provider_data.pop("error_status", None)
     result.update(account=account, ok=True, status="ok", stale=False, error=None, retry_at=None,
+                  provider_data=provider_data,
                   age_seconds=max(0.0, now - observed) if isinstance(observed, (int, float)) else None)
     _mask_expired(result, now)
     return result
@@ -342,7 +354,8 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
             state.update(retry_at=0)
         else:
             state.update(retry_at=0)
-        reading = _cached(good, spec, account, now, detail, retry, status=status)
+        error_status = error.status if isinstance(error, UsageHTTPError) and isinstance(error.status, int) else None
+        reading = _cached(good, spec, account, now, detail, retry, status=status, error_status=error_status)
         state.update(identity=identity, latest=reading)
         try:
             _save(path, state)

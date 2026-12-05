@@ -186,3 +186,61 @@ def test_peak_days_come_from_the_same_data_row(monkeypatch):
     monkeypatch.setitem(prices.PEAK_CLOCKS["opencode-go"], "days", [5])
     assert prices.is_go_peak(MON_0730) is False
     assert prices.peak_clock("opencode-go", MON_0730)["now"] is False
+
+
+def test_unified_refusal_table_covers_every_provider_kind_and_xai_spending_limit():
+    xai_body = (
+        '{"error":{"message":"gRPC error: You have run out of credits or need a Grok subscription.",'
+        '"type":"api_error","code":"personal-team-blocked:spending-limit"}}'
+    )
+    assert providers.extract_provider_code(xai_body, provider="xai") == "personal-team-blocked:spending-limit"
+    assert providers.is_refusal_error("provider.internal", None, xai_body, provider="xai") is True
+    assert providers.classify_refusal("xai", None, "personal-team-blocked:spending-limit", xai_body) == "window_used_up"
+    assert providers.classify_refusal("xai", 429, None, "spending limit reached") == "window_used_up"
+    # Provider codes win across proxy and refusal log; every refusal table provider is exercised.
+    assert providers.proxy_refusal_kind("zai", 429, '{"error":{"code":"1313","message":"x"}}') == "fair_use"
+    assert providers.proxy_refusal_kind("kimi", 429, '{"error":{"type":"exceeded_current_quota_error"}}') == "account_limit"
+    assert providers.proxy_refusal_kind("go", 400, '[prefill_cap_refused] busy') == "capacity"
+    assert providers.proxy_refusal_kind("ollama", 429, '{"error":"monthly usage limit"}') == "account_limit"
+    assert providers.proxy_refusal_kind("cmdcode", 403, '{"error":{"code":"upgrade_required"}}') == "account_limit"
+    assert providers.proxy_refusal_kind("opendesign", 400, '{"code":"tier_limit_exceeded"}') == "capacity"
+    assert providers.classify_refusal("anthropic", 529, "overloaded_error", "") == "capacity"
+    assert providers.is_auth_error_code("openai", "invalid_grant") is True
+    assert providers.is_auth_error_code("openai", "server_is_overloaded") is False
+    assert providers.body_retry_after_seconds("retry shortly (after 12 s)", route="go") == 12.0
+    assert providers.error_code_of({"type": "provider.internal", "response": {"body": xai_body}}, provider="xai") == (
+        "personal-team-blocked:spending-limit"
+    )
+    assert providers.login_failure_category({
+        "type": "provider.auth", "status": 400,
+        "response": {"body": '{"error":{"code":"invalid_grant"}}'},
+    }) == "grant_rejected"
+
+
+def test_unified_model_window_and_subscription_readers():
+    assert providers.model_family_known("claude-opus-5-5") == "claude"
+    assert providers.model_family_known("<synthetic>") is None
+    assert providers.agent_model_family("quick-astra-max") == "gpt"
+    assert providers.agent_model_family("conductor") is None
+    assert providers.ignition_family("openai/gpt-6.1-sol") == "GPT"
+    assert providers.ignition_family("claude-gpt-hybrid") is None
+    assert providers.model_service_tier("gpt-6.1-sol-fast") == "priority"
+    assert providers.model_service_tier("gpt-6.1-sol", service_tier="priority") == "priority"
+    assert providers.model_twin({"providerID": "openai", "id": "gpt-6.2-astra", "variant": "max"}) == {
+        "providerID": "openai", "id": "gpt-6-astra", "variant": "max",
+    }
+    assert providers.normalize_window_identity("claude", {"kind": "weekly_scoped", "model": "Fable"})["id"] == "weekly:fable"
+    assert providers.normalize_window_identity("chatgpt", {"seconds": 18000, "scope": "model", "model": "Codex"})["id"] == "5h:codex"
+    assert providers.window_period_hours({"window_seconds": 18000}) == 5.0
+    assert providers.window_period_hours("weekly") == 168.0
+    assert providers.window_period_hours("five-things") is None
+    assert providers.is_model_scoped_window({"window": "weekly:fable"}) is True
+    assert providers.is_model_scoped_window({"window": "weekly"}) is False
+    assert providers.is_opus_scoped_window({"kind": "weekly_scoped", "model": "Opus", "label": "Model A"}) is True
+    assert providers.is_opus_scoped_window({"kind": "weekly_all", "label": "opus"}) is False
+    # Claude subscription reader rejects substring traps.
+    assert providers.is_claude_max_plan("Max_20x") is True
+    assert providers.is_claude_max_plan("Claude Ultra") is True
+    assert providers.is_claude_max_plan("maximum_trial") is False
+    assert providers.is_claude_api_key_auth({"authMethod": "api_key"}) is True
+    assert providers.is_claude_api_key_auth({"authMethod": "my_api_hotkey"}) is False
