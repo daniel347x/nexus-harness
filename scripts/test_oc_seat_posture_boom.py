@@ -1,0 +1,68 @@
+"""Named boom ladders reuse the helper selector; no live readings."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_seat_posture as posture
+import oc_view_research as research
+import pytest
+
+
+@pytest.fixture
+def reading(monkeypatch):
+    ladders = {
+        "boom_gatherers": {"preferred": ["grok47sub-xhigh"], "acceptable": ["glm54sub-max"],
+                           "company_facing": {"preferred": ["grok47sub-xhigh"], "acceptable": ["haiku55-xhigh"]}},
+        "boom_answerers": {"preferred": ["opus55-xhigh"]},
+        "helpers": {"preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41opendesign-flash"],
+                    "acceptable": ["haiku55-max"], "company_facing": {"preferred": ["haiku55-max"]}},
+    }
+    monkeypatch.setattr(posture, "disabled", lambda: False)
+    monkeypatch.setattr(posture, "read_ladders", lambda: (ladders, posture.LADDERS_PAGE))
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"grok": "wall", "glm": "cold", "claude": "cold"}, "now", None))
+    for _, _, env, _ in research.BOOM_ROLES.values():
+        monkeypatch.delenv(env, raising=False)
+    return ladders
+
+
+def test_named_ladder_and_company_order(reading):
+    assert posture.helper_rungs(reading, ladder_name="boom_gatherers") == ["grok47sub-xhigh", "glm54sub-max"]
+    assert posture.helper_rungs(reading, ladder_name="boom_gatherers", company_facing=True) == [
+        "grok47sub-xhigh", "haiku55-xhigh"]
+    picked = posture.step_down("", (), reading, posture.call_families(), ladder_name="boom_gatherers",
+                               bands={"grok": "wall"})
+    assert picked.agent == "quick-glm54sub-max"
+
+
+def test_walls_are_skipped_up_front_for_both_gatherer_modes(reading):
+    assert research.research_agent_choice() == "quick-glm54sub-max"
+    assert research.research_agent_choice(tools=True) == "quick-glm54sub-max"
+    assert research.seat_choices("gatherer", no_chinese=True) == ["quick-haiku55-xhigh"]
+
+
+def test_explicit_agent_is_rung_zero_even_at_a_wall(reading, capsys):
+    assert research.seat_choices("gatherer", "quick-grok47sub-xhigh") == [
+        "quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    assert "reads wall; starting as asked" in capsys.readouterr().err
+
+
+def test_finder_uses_coldest_subscription_pool_and_then_next_pool(reading, monkeypatch):
+    monkeypatch.setattr(posture, "read_bands", lambda: (
+        {"go": "wall", "ollama": "hot", "cmdcode": "cold", "opendesign": "on line"}, "now", None))
+    assert research.seat_choices("finder") == ["quick-ds41cmdcode-flash", "quick-ds41opendesign-flash"]
+    assert research.seat_choices("finder", no_chinese=True) == ["quick-haiku55-max"]
+
+
+def test_unreadable_readings_warn_and_keep_ladder_order_or_one_default(reading, monkeypatch, capsys):
+    monkeypatch.setattr(posture, "read_bands", lambda: (None, None, "No meter reading."))
+    assert research.seat_choices("gatherer") == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    monkeypatch.setattr(posture, "read_ladders", lambda: (None, posture.LADDERS_PAGE))
+    assert research.seat_choices("gatherer") == [research.DEFAULT_RESEARCH_AGENT]
+    assert "No meter reading." in capsys.readouterr().err
+
+
+def test_no_open_answerer_does_not_spend_a_gatherer(reading, monkeypatch):
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "wall"}, "now", None))
+    with pytest.raises(research.ResearchError, match="No open rung"):
+        import asyncio
+        asyncio.run(research.prepare_seats({}, ["answerer", "gatherer"]))

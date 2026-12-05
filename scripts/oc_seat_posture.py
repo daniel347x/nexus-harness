@@ -426,10 +426,10 @@ class Rung:
     passed: tuple = ()       # each rung passed over: "seat (why)"
 
 
-def helper_rungs(ladders: dict, *, company_facing: bool = False) -> list[str]:
-    """The helpers ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
+def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: str = HELPERS) -> list[str]:
+    """The named ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
     ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat."""
-    ladder = (ladders or {}).get(HELPERS)
+    ladder = (ladders or {}).get(ladder_name)
     if not isinstance(ladder, dict):
         return []
     if company_facing and isinstance(ladder.get("company_facing"), dict):
@@ -446,11 +446,11 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False) -> list[str]:
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=One helper choice for starts and admission: with bands a DeepSeek subscription request takes the coldest open subscription pool on the helpers ladder with ladder order breaking ties; wall and program-closed families are skipped. Otherwise retain the existing next-open-rung refusal order and the company-facing ladder. Unknown bands are named and never treated as a wall; no usable rung returns None.,
+#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise retain the next-open-rung order and company-facing ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]
 def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
-              model: str | None = None, agents: Path = AGENTS, bands=None) -> Rung | None:
-    """A helper's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
+              model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS) -> Rung | None:
+    """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
     existing refusal order. Program closures always bind; company-facing programs use only their own ladder.
     A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
     def quick(seat: str) -> str:
@@ -464,7 +464,7 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
             found = None
         return found, family_of(found, families)
 
-    seats = helper_rungs(ladders, company_facing=company_facing)
+    seats = helper_rungs(ladders, company_facing=company_facing, ladder_name=ladder_name)
     own = family_of(model or model_of_agent(agent, agents), families)
     checked = [(seat, *family(seat)) for seat in seats]
     closed = set(closed)

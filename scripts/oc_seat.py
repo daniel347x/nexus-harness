@@ -2118,7 +2118,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; helper pool choice and existing admissions stay unchanged.,
+#   comment=Start a quick worker through its explicit native alias or existing Claude/OpenCode owner. Preserve maps title stamps parent identity and preallocated first input; emit an optional allocated callback with session socket and agent immediately after creation before delivery. Helper pool choice and admissions stay unchanged.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2126,7 +2126,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 lookup_conductor: bool = True, conductor_n: int | None = None,
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
-                allow_gpt62: bool = False, line: str | None = None) -> str:
+                allow_gpt62: bool = False, line: str | None = None, allocated=None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2149,7 +2149,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     program; an explicit --model keeps a deliberate pool choice unless closed. A move can cross backends.
     A worker never comes there.
     Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input.
-    The host-only Neon alias uses start_quick_agy before any OpenCode agent/provider admission."""
+    The host-only Neon alias uses start_quick_agy before any OpenCode agent/provider admission.
+    Optional allocated(session=…, socket=…, agent=…) records identity after creation and before delivery."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -2162,15 +2163,17 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if seat_backend(agent, model) == "antigravity":
         return start_quick_agy(agent=agent, socket=socket, program=program, title=title, model=model,
                                variant=variant, target=target, parent_seat=parent_seat, helper=helper,
-                               force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
-                               map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
-                               attachment=attachment, line=line, parent=parent)
+                                force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
+                                map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
+                                attachment=attachment, line=line, parent=parent,
+                                **({"allocated": allocated} if allocated is not None else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
                                   force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n,
                                   map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
-                                  attachment=attachment, line=line, parent=parent)
+                                  attachment=attachment, line=line, parent=parent,
+                                  **({"allocated": allocated} if allocated is not None else {}))
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2213,6 +2216,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                     id=sid)
         if code != 200 or not isinstance(s, dict) or s.get("id") != sid:
             raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
+        if allocated is not None:
+            allocated(session=sid, socket=socket, agent=agent)
         print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
         send(sid, first["text"], stamp=first["stamp"], id=first["message_id"])
@@ -2274,7 +2279,7 @@ def prompt_labels(composed: dict) -> dict:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A QUICK worker/helper on Claude Code Max: model/level, socket guard, composed system prompt and immutable labels with the launch stamp (as start_quick's); supplied maps and an optional attachment (appended verbatim after a blank line: the boom's brief and material) reach its first message without resolution or inference here; preserve title numbering; oc_claude.start guards quota/cap, launches and acknowledges → cc-…. Labels and record fields through engine.meta.vocab, with the line (--line, else its socket's title). A helper's lead comes as start_quick read it (parent), never read twice; its seat was already bound there (helper_seat). Its preallocated cc- id and the first message's UUID are recorded with that message before the launch (record_first_input), and the message goes under that UUID, so finish_first_input can complete an interrupted start.,
+#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2282,7 +2287,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        lookup_conductor: bool = True, conductor_n: int | None = None,
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
-                       parent: tuple[str, str | None] | None = None) -> str:
+                       parent: tuple[str, str | None] | None = None, allocated=None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2293,7 +2298,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     through engine.meta.vocab, as start_quick's metadata. Before the launch the preallocated id, the first message, its
     stamp and its pinned UUID are recorded (record_first_input), and deliver sends it under that UUID, so a start cut
     off after the launch, or whose send's reply is lost, is finished by finish_first_input, never repeated.
-    `parent`: the lead as start_quick already read it (quick_parent's (id, program)); None reads it here."""
+    `parent`: the lead as start_quick already read it (quick_parent's (id, program)); None reads it here.
+    Optional allocated receives the session, socket and agent at native registration, before delivery."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
@@ -2325,6 +2331,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
+        if allocated is not None:
+            allocated(session=execution_id, socket=socket, agent=agent)
         print(f"⚡ QUICK {who.upper()} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · "
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
 
@@ -2348,13 +2356,13 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias through ordinary quick seats. Persist the exact first input and its current Result attribution before host contact, retain that boundary in launch labels, and consume the single native composer plus existing title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias through ordinary quick seats. Persist the exact first input and Result attribution before host contact, retain that boundary in launch labels, and optionally emit session socket and agent to allocated after matched registration before delivery. Preserve the native composer title map stamp and parent owners.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
-                    line=None, parent=None) -> str:
-    """Fresh host registration and one exact input with current Result attribution; no native owner/composer here."""
+                    line=None, parent=None, allocated=None) -> str:
+    """Fresh host registration and exact input; optional allocated receives session, socket and agent before delivery."""
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
@@ -2427,6 +2435,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     if not isinstance(record, dict) or record.get("execution_id") != eid:
         raise oc_backend.SeatError(f"❓ {eid}: launch did not return its matched registration",
                                    oc_backend.EXIT_UNKNOWN, lost=True)
+    if allocated is not None:
+        allocated(session=eid, socket=socket, agent=agent)
     print(f"⚡ QUICK {who.upper()} {eid} · {agent} ({choice['model']} · {choice['effort']} · Antigravity) · "
           f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
     ready = oc_agy.wait_ready(host, eid)
