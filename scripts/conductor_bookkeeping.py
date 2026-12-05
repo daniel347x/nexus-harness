@@ -3032,6 +3032,7 @@ async def exact_edit(journal, name, *, runtime, target, search, replacement):
 
 
 async def _freeze_artifact(journal, name, *, runtime, target, source):
+    """Freeze one write-once artifact through its existing keyed effect and readback."""
     params = {"handles": [target], "basis": "write_once", "basis_ref": source,
               "by": "Conductor bookkeeping"}
 
@@ -3039,7 +3040,7 @@ async def _freeze_artifact(journal, name, *, runtime, target, source):
         reply = effect["result"]
         detail = reply.get("detail", reply)
         _require(not detail.get("refused") and bool(detail.get("frozen")),
-                 "The log freeze was not acknowledged.", code="freeze_refused", step=name, outcome="unknown")
+                 "The artifact freeze was not acknowledged.", code="freeze_refused", step=name, outcome="unknown")
         return {"target": target, "readback": {"frozen": copy.deepcopy(detail["frozen"])}}
 
     async def reconcile(effect):
@@ -3048,7 +3049,7 @@ async def _freeze_artifact(journal, name, *, runtime, target, source):
         roots = detail.get("frozen_roots") or []
         if len(roots) == 1 and not roots[0].get("contested"):
             return {"target": target, "readback": {"frozen": roots},
-                    "reconciliation": "The existing freeze owner reports the log frozen and uncontested."}
+                    "reconciliation": "The existing freeze owner reports the artifact frozen and uncontested."}
         return None
 
     return await keyed_effect(journal, name, runtime=runtime, family="node", verb="freeze", params=params,
@@ -3098,10 +3099,10 @@ def _receipt_note(journal):
 #   id=conductor-bookkeeping@publish_receipt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Publish one citable administrative receipt beneath the submitted page or live state; preserve the exact input snapshot and update only its current receipt block with honest local progress.,
+#   comment=Publish one citable administrative receipt beneath the submitted page or live state; preserve the input snapshot and create its intended receipt step before serializing the current block. A changed frozen receipt is unfrozen before its exact edit. The final publication of a completed pass freezes only a block equal to journal.summary; stale text stays writable with a process-log explanation. Return pages and their human children never freeze here.,
 # ]
-async def publish_receipt(journal, *, runtime, create_only=False):
-    """A failed publication leaves local evidence; it is never reported as a published AP."""
+async def publish_receipt(journal, *, runtime, create_only=False, final=False):
+    """Prepare the receipt row before publishing; only a completed pass's final exact readback freezes it alone."""
     async with journal.executing():
         journal.initialize()
         parent = journal.plan.get("page") or journal.plan["state"]["handle"]
@@ -3113,11 +3114,11 @@ async def publish_receipt(journal, *, runtime, create_only=False):
             receipt = await capture_artifact(journal, "receipt capture", runtime=runtime, parent=parent,
                                              title=f"Conductor run · {journal.operation}", content=content)
             journal.data["produce"]["receipt"] = receipt
-            journal.data["steps"].get("receipt", {})["status"] = "completed"
+            journal.data["steps"].setdefault("receipt", {"effects": []})["status"] = "completed"
             journal.save()
         if create_only:
             return receipt
-        _, note = await runtime.wf.read_note(receipt)
+        receipt_name, note = await runtime.wf.read_note(receipt)
         matches = [block for block in _fence_blocks(note)
                    if block[0] in RECORD_INFOS and re.search(r"^conductor_run:", block[1], re.M)]
         _require(len(matches) == 1, "The citable receipt block is missing or ambiguous.",
@@ -3129,12 +3130,38 @@ async def publish_receipt(journal, *, runtime, create_only=False):
             name = base if base not in journal.data["effects"] else base + ": " + _digest(replacement)
             # A pending publication retains its exact stored request and stable key.
             pending = next((n for n, e in journal.data["effects"].items()
-                            if n.startswith(base) and e["status"] != "completed"), None)
+                            if n.startswith(base) and e["verb"] == "edit" and e["status"] != "completed"), None)
             if pending:
                 name = pending
                 params = journal.data["effects"][name]["params"]
                 old, replacement = params["note_search"], params["note_replace"]
+            if re.search(r"(?:^|\s)#frozen\b", receipt_name):
+                async def verify(effect):
+                    detail = effect["result"].get("detail", effect["result"])
+                    _require(not detail.get("refused") and detail.get("thawed"), "The owned receipt was not unfrozen.",
+                             step="receipt publication unfreeze", outcome="unknown")
+                    return {"target": receipt}
+                unfreeze = next((n for n, e in journal.data["effects"].items()
+                                 if n.startswith("receipt publication unfreeze:") and e["status"] != "completed"), None)
+                await keyed_effect(
+                    journal, unfreeze or f"receipt publication unfreeze: {len(journal.data['effects'])}",
+                    runtime=runtime, family="node", verb="unfreeze",
+                    params={"handles": [receipt], "reason": "The same operation updates its receipt.",
+                            "by": "Conductor bookkeeping"}, verify=verify)
             await exact_edit(journal, name, runtime=runtime, target=receipt, search=old, replacement=replacement)
+        if final and journal.data["outcome"] == "completed":
+            receipt_name, live = await runtime.wf.read_note(receipt)
+            if _record(live, "conductor_run") != journal.summary():
+                with journal.process_log.open("a", encoding="utf-8") as stream:
+                    stream.write("Receipt remains writable: its conductor_run block differs from journal.summary().\n")
+                return receipt
+            # Publication's own effects stay outside summary(), including these freeze/thaw effects.
+            freeze = next((n for n, e in journal.data["effects"].items()
+                           if n.startswith("receipt publication freeze:") and e["status"] != "completed"), None)
+            if freeze or not re.search(r"(?:^|\s)#frozen\b", receipt_name):
+                await _freeze_artifact(
+                    journal, freeze or f"receipt publication freeze: {len(journal.data['effects'])}", runtime=runtime,
+                    target=receipt, source=journal.plan.get("page") or journal.plan["state"]["handle"])
         return receipt
 
 
@@ -4056,10 +4083,10 @@ async def _saved_step(page, *, runtime):
 #   id=conductor-bookkeeping@execute_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute one authored full or quick return with resumable sockets write-ahead rows frozen logs human projection native-owner starts cards parse checks bounded waits and measuring-only observations; never decide work or run U2 slots.,
+#   comment=Execute one authored full or quick return with resumable sockets write-ahead rows frozen logs human projection native-owner starts cards parse checks bounded waits and measuring-only observations; freeze only its exact receipt after the completed pass's settled final publication, never the submitted return page or human child. Never decide work or run U2 slots.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Run or resume the one return command, retaining unknown effects and every known waiter."""
+    """Run or resume one return; freeze its exact completed receipt after settling, never its writable return page."""
     plan = await _saved_step(page, runtime=runtime)
     plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
@@ -4068,7 +4095,7 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
         plan = journal.plan
         if journal.data.get("outcome") == "completed":
             await _flush_observations(journal)
-            await publish_receipt(journal, runtime=runtime)
+            await publish_receipt(journal, runtime=runtime, final=True)
             return copy.deepcopy(journal.data)
         try:
             async with journal.mutating_program():
@@ -4211,11 +4238,11 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
             journal.failure(error.step, error.outcome, str(error))
         else:
             settled = _step_outcome(journal)
-            if settled != journal.data["outcome"]:
+            if settled != journal.data["outcome"] or settled == "completed":
                 journal.data["outcome"] = settled
                 journal.save()
                 try:
-                    await publish_receipt(journal, runtime=runtime)
+                    await publish_receipt(journal, runtime=runtime, final=True)
                 except BookkeepingError as error:
                     journal.failure(error.step, error.outcome, str(error))
         return copy.deepcopy(journal.data)
@@ -4615,10 +4642,10 @@ async def _handoff_mutation_section(journal, step):
 #   id=conductor-bookkeeping@execute_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute or resume the authored stop through frozen log tidy baton Report human registry HTML before freeze and existing self-resume outside the short mutation section; retain uncertain successors carried return ids and measuring-only sizes without deciding what to keep or replacing a doubtful launch.,
+#   comment=Execute or resume the authored stop through frozen log tidy baton Report human registry HTML before freeze and existing self-resume outside the short mutation section; after card, freeze only a completed pass's final receipt equal to its journal summary. Retain uncertain successors carried return ids and measuring-only sizes without deciding what to keep or replacing a doubtful launch.,
 # ]
 async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
-    """Resume each stored effect; release the short mutation section across native launch waits."""
+    """Resume stored effects; after card and final publication, freeze only the exact completed receipt."""
     submitted = getattr(request, "submitted_text", None) or yaml.safe_dump({"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted, program)
     plan = await _saved_handoff(program, request, runtime=runtime)
@@ -4632,7 +4659,7 @@ async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
         plan = journal.plan
         if journal.data["outcome"] == "completed":
             await _carry_handoff_observations(journal, runtime=runtime)
-            await publish_receipt(journal, runtime=runtime)
+            await publish_receipt(journal, runtime=runtime, final=True)
             return copy.deepcopy(journal.data)
         try:
             for step in plan["steps"]:
@@ -4694,7 +4721,7 @@ async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
             else "Reconcile the named unfinished effect and the preserved successor evidence; do not start a replacement.")
         journal.save()
         try:
-            await publish_receipt(journal, runtime=runtime)
+            await publish_receipt(journal, runtime=runtime, final=True)
         except BookkeepingError as error:
             journal.failure(error.step, error.outcome, str(error))
         return copy.deepcopy(journal.data)

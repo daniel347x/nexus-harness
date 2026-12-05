@@ -1,5 +1,7 @@
 # Script-side MCP adapter, usage-ledger and allocator test dependencies.
 pytest==9.1.1
+# run_tests.sh --parallel N: file-level processes (--dist loadfile).
+pytest-xdist==3.8.0
 fastmcp==4.0.5
 mcp==2.2.0
 PyYAML>=6,<7

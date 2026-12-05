@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-import threading
 from typing import Any, Callable
 
 import oc_usage_api as api
@@ -11,7 +10,6 @@ KEY_URL = "https://openrouter.ai/api/v1/key"
 CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
 DEFAULT_WARN_BELOW_USD = 50.0
-_INJECTED = threading.local()
 
 
 def _number(value: Any) -> float | None:
@@ -46,12 +44,8 @@ def _read_endpoints(fetch: Callable[[str, dict], Any], headers: dict) -> dict:
     return {"key": key_body, "credits": credits_body, "credits_error": None}
 
 
-def _fetch_openrouter(_url: str, headers: dict) -> dict:
-    """The registry's composite-fetch entry; an injected fetch is local to this calling thread."""
-    fetch = getattr(_INJECTED, "fetch", None)
-    if fetch is None:
-        from oc_usage import http_json
-        fetch = lambda url, request_headers: http_json(url, request_headers, timeout=api.API_TIMEOUT)
+def _fetch_openrouter(fetch: Callable[[str, dict], Any], _url: str, headers: dict, _context: dict) -> dict:
+    """The registry's composite-fetch entry: /key first through the seam's own GET (injected or default)."""
     return _read_endpoints(fetch, headers)
 
 
@@ -235,19 +229,7 @@ def render_openrouter(reading: dict) -> list[str]:
 def openrouter_usage(**kwargs: Any) -> dict:
     """Read OpenRouter through the shared cache/backoff seam, with a configurable low-balance warning."""
     warn_below = kwargs.pop("warn_below_usd", DEFAULT_WARN_BELOW_USD)
-    injected = kwargs.pop("fetch", None)
-    previous = getattr(_INJECTED, "fetch", None)
-    _INJECTED.fetch = injected
-    try:
-        reading = api.read_provider("openrouter", **kwargs)
-    finally:
-        if previous is None:
-            try:
-                del _INJECTED.fetch
-            except AttributeError:
-                pass
-        else:
-            _INJECTED.fetch = previous
+    reading = api.read_provider("openrouter", **kwargs)
     _apply_warning(reading, warn_below)
     return reading
 

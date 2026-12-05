@@ -138,8 +138,12 @@ A real reader covers its account without requiring per-call dollar prices. A led
 covers only its configured providers, models with a limit (or `"*"`) and priced calls.
 Findings distinguish missing allowances, recorded usage without a price, unknown
 usage (often a failed call), absent routes, unmatched billing identities, disabled
-meters and ambiguous account attribution. Credential references reuse the billing
-hook's mapping; the active login is never used to guess an old call's account.
+meters and ambiguous account attribution. A call whose step is still open at its
+source (no finish, completion or error yet: OpenCode writes a step's usage when it
+closes) is none of these; the next build reads its usage. One left open longer than
+a day has lost its process mid-step and is counted again. Credential references
+reuse the billing hook's mapping; the active login is never used to guess an old
+call's account.
 Provider-wide ledgers ignore billing identity, exactly as their existing meter does.
 A singleton reader with an unlabelled call proves route coverage only. This is a
 check of declared coverage, not of live reader health, correct prices or outside use.

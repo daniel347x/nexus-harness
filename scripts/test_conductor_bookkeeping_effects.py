@@ -77,8 +77,17 @@ class EffectRuntime(ReadRuntime):
         elif (family, verb) == ("node", "freeze"):
             for target in params["handles"]:
                 self.frozen.add(target)
+                name, note = self.notes[target]
+                if " #frozen" not in name:
+                    self.notes[target] = name + " #frozen", note
             reply = {"success": True, "detail": {"frozen": [{"ap_id": h, "fingerprint": "proved"} for h in params["handles"]],
                                                   "refused": []}}
+        elif (family, verb) == ("node", "unfreeze"):
+            for target in params["handles"]:
+                self.frozen.discard(target)
+                name, note = self.notes[target]
+                self.notes[target] = name.replace(" #frozen", ""), note
+            reply = {"success": True, "detail": {"thawed": [{"root": h} for h in params["handles"]], "refused": []}}
         else:
             raise AssertionError(f"Unexpected effect: {family}.{verb}")
         self.applied[(family, verb)] += 1

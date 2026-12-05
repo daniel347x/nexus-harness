@@ -89,6 +89,7 @@ def test_digest_cli_writes_its_folder(tmp_path, monkeypatch):
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -176,11 +177,133 @@ def test_skip_until_a_time_and_until_done():
     assert O.pass_timing(st, facts(), NOW + 2 * HOUR)["state"] == "due"
     st = {"skip": {"at": NOW, "until": None, "until_done": True, "why": "short"}}
     assert O.pass_timing(st, facts(), NOW)["state"] == "skipped"
-    assert O.pass_timing(st, facts(status="done"), NOW)["state"] == "due"
+    assert O.pass_timing(st, facts(status="done"), NOW)["state"] == "finished"     # done: finished, never due
+
+
+# ------------------------------------------------------------- a program finished by its own record (Leg 6)
+
+def view(**over):
+    """A Program Core program view: running by its sessions (leftover LIVE ones), its own records as given."""
+    base = {"handle": "[ap:ROOTAA]", "kind": "quick", "name": "PROGRAM · x", "status": "running",
+            "activity": "resting", "conductor": {"session": "cc-cond", "number": 1, "state": "idle"},
+            "lifecycle": {"sealed": None}, "members": ("ses_live",), "records": None}
+    return SimpleNamespace(**{**base, **over})
+
+
+def card(state, at=NOW - 100 * HOUR, resumed_at=None):
+    return {"state": state, "at": at, "text": "t", "owed": [], "resumed_at": resumed_at, "seal_request": None}
+
+
+@pytest.mark.parametrize("over, declared", [
+    ({"records": {"quick": {"state": "done"}, "card": None}}, "done"),                       # quick_state done
+    ({"records": {"quick": {"state": "halted"}, "card": None}}, "halted"),                   # quick_state halted
+    ({"kind": "full", "records": {"quick": None, "card": card("done")}}, "done"),            # a full program's card
+    ({"kind": "full", "records": {"quick": None, "card": card("halted")}}, "halted"),
+    ({"lifecycle": {"sealed": "completed"}, "records": None}, "sealed"),                     # the seal
+    ({"records": {"quick": {"state": "done"}, "card": card("done", resumed_at=NOW)}}, "done"),   # a resume stamp aside
+    ({"records": {"quick": {"state": "running"}, "card": None}}, "running"),
+    ({"kind": "full", "records": {"quick": None, "card": card("done", resumed_at=NOW)}}, "UNKNOWN"),  # superseded
+    ({"records": {"quick": {}, "card": None}}, "UNKNOWN"),                                   # no quick_state: today's
+    ({"records": None}, None),                                                               # the root not read yet
+])
+def test_declared_status_is_program_cores_rule_without_liveness(over, declared):
+    assert O.declared_status(view(**over)) == declared
+
+
+class FakeMeta:
+    """oc_meta.open_meta() for program_facts: one program view and its sessions (a fresh read may differ)."""
+
+    def __init__(self, program_view, sessions, fresh=None):
+        self.view, self.index, self.fresh = program_view, sessions, fresh or {}
+
+    def program(self, handle):
+        return self.view
+
+    def sessions(self, ids, fresh=False):
+        source = {**self.index, **self.fresh} if fresh else self.index
+        return {i: source[i] for i in ids if i in source}
+
+
+def sess(sid, state, role=None, started=NOW - HOUR, at=NOW - 60):
+    return SimpleNamespace(id=sid, role=role, started=started, state=SimpleNamespace(value=state, at=at))
+
+
+@pytest.fixture
+def meta(monkeypatch):
+    import oc_meta
+    holder = {}
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_k: holder["meta"])
+    return holder
+
+
+@pytest.mark.parametrize("over", [
+    {"records": {"quick": {"state": "done"}, "card": None}},
+    {"records": {"quick": {"state": "halted"}, "card": None}},
+    {"lifecycle": {"sealed": "completed"}},
+    {"kind": "full", "records": {"quick": None, "card": card("done")}},
+])
+def test_a_finished_program_with_live_looking_sessions_is_never_rung_counted_or_due(over, meta, state, monkeypatch,
+                                                                                    capsys):
+    meta["meta"] = FakeMeta(view(**over), {"ses_live": sess("ses_live", "busy")})
+    facts_ = {**O.program_facts("[ap:ROOTAA]"), "first_started": NOW - 3 * HOUR, "last_active": NOW}   # working "now"
+    assert facts_["status"] == "running" and O.finished_reason(facts_)
+    action, why, _ = O.doorbell({}, facts_, NOW)
+    assert action == "none" and why.startswith("finished: its own record says")
+    assert O.pass_timing({}, facts_, NOW)["state"] == "finished"
+    # the sweep: never rung, never active for the once-over; a running program beside it is unchanged
+    monkeypatch.setattr(O, "STATE", state)
+    monkeypatch.setattr(O, "halted", lambda: None)
+    monkeypatch.setattr(O, "running_programs", lambda: (["[ap:ROOTAA]", "[ap:ROOTBB]"], None))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts_ if p == "[ap:ROOTAA]" else live())
+    sent = {"ring": [], "inbox": [], "fleet": []}
+    result = O.sweep(NOW, **stubs(sent))
+    assert [(r["program"], r["action"]) for r in result["programs"]] == [("[ap:ROOTAA]", "none"), ("[ap:ROOTBB]", "ring")]
+    assert [p for p, _ in sent["ring"]] == ["[ap:ROOTBB]"] and result["fleet"]["active"] == ["[ap:ROOTBB]"]
+    assert "1 active program" in result["fleet"]["why"]
+    # status: finished, never DUE, with Program Core's reading beside it
+    O.cmd_status(None)
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if x.startswith("[ap:ROOTAA]"))
+    assert "by its record (Program Core reads running)" in line and "finished: no pass due" in line and "DUE" not in line
+    # the once-over's brief lists only the running program
+    rows = [O.program_status(p, NOW) for p in ("[ap:ROOTAA]", "[ap:ROOTBB]")]
+    assert [r["program"] for r in rows if not r["finished"]] == ["[ap:ROOTBB]"]
+
+
+def test_a_running_program_is_unchanged(meta):
+    meta["meta"] = FakeMeta(view(records={"quick": {"state": "running"}, "card": None}),
+                            {"ses_live": sess("ses_live", "busy")})
+    facts_ = O.program_facts("[ap:ROOTAA]")
+    assert facts_["declared"] == "running" and O.finished_reason(facts_) is None
+    assert O.doorbell({}, {**facts_, "first_started": NOW - 3 * HOUR, "last_active": NOW}, NOW)[0] == "ring"
+
+
+def test_a_pass_still_busy_reads_running_though_program_core_has_no_stamp_row(meta, state, capsys):
+    """Leg 6's second item: an OpenCode pass reaches Program Core with no ANALYST.wallclock role; the state file's own
+    record of the start finds it, read fresh, so start refuses (exit 2), the sweep rings nothing and status says so."""
+    st = {"last_start": {"at": NOW - 600, "session": "ses_pass", "socket": "[ap:SOCKET]"}}
+    O.save_state("[ap:ROOTAA]", st)
+    meta["meta"] = FakeMeta(view(records={"quick": {"state": "running"}, "card": None},
+                                 members=("ses_live", "ses_pass")),
+                            {"ses_live": sess("ses_live", "busy"), "ses_pass": sess("ses_pass", "idle")},
+                            fresh={"ses_pass": sess("ses_pass", "busy", started=NOW - 600)})
+    assert O.pass_sessions(st) == ["ses_pass"]
+    assert O.program_facts("[ap:ROOTAA]")["passes"] == []                         # by the role alone: not found
+    facts_ = O.program_facts("[ap:ROOTAA]", known=O.pass_sessions(st))
+    assert [(p["sid"], p["state"]) for p in facts_["passes"]] == [("ses_pass", "busy")]
+    timing = O.pass_timing(st, facts_, NOW)
+    assert timing["state"] == "running" and timing["running"] == "ses_pass"
+    assert O.doorbell(st, {**facts_, "first_started": NOW - 3 * HOUR, "last_active": NOW}, NOW)[0] == "none"
+    assert O.program_status("[ap:ROOTAA]", NOW)["timing"]["state"] == "running"
+    assert O.cmd_start("[ap:ROOTAA]") == 2 and "already runs" in capsys.readouterr().out
+    # once its session ends, it reads ended at Program Core's time, never "ended —"
+    meta["meta"].fresh = {"ses_pass": sess("ses_pass", "idle", started=NOW - 600, at=NOW - 60)}
+    timing = O.pass_timing(st, O.program_facts("[ap:ROOTAA]", known=["ses_pass"]), NOW)
+    assert timing["state"] == "later" and timing["last"]["ended"] == NOW - 60
 
 
 def test_done_skip_status_round_trip(state, monkeypatch, capsys):
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: facts())
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts())
     assert O.main(["done", "ROOTAA", "--hot-list", "HOTHOT", "--next", "3h"]) == 0
     st = json.loads((state / "programs" / "ROOTAA.json").read_text())
     assert st["last_done"]["next"] == NOW + 3 * HOUR and st["last_done"]["hot_list"] == "[ap:HOTHOT]"
@@ -218,7 +341,7 @@ RECORDS = {"name": "[ap:ROOTAA] ⚡ QUICK PROGRAM · The composer", "quick": Tru
 def start_env(state, agents, monkeypatch):
     import oc_seat_posture as P
     seen = {}
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: facts())
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts())
     monkeypatch.setattr(O, "program_records", lambda p: dict(RECORDS))
     monkeypatch.setattr(O, "allocator_line", lambda p: ([("[ap:ROOTAA] quick_state", {"last_line": "lines 2 · closed: go"})], None))
     monkeypatch.setattr(P, "look_closed", lambda p: set())
@@ -275,9 +398,9 @@ def test_start_dry_run_writes_nothing(start_env, state, capsys):
 
 def test_start_refuses_while_a_pass_runs_and_when_no_rung_is_open(start_env, monkeypatch, capsys):
     import oc_seat_posture as P
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: facts([{"sid": "cc-run", "started": NOW, "state": "busy"}]))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts([{"sid": "cc-run", "started": NOW, "state": "busy"}]))
     assert O.main(["start", "ROOTAA"]) == 2 and "cc-run" in capsys.readouterr().out
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: facts())
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): facts())
     monkeypatch.setattr(P, "read_bands", lambda: ({"chatgpt": "wall", "claude": "wall"}, "22:00 UTC", None))
     assert O.main(["start", "ROOTAA"]) == 3 and "content" not in start_env
 
@@ -381,7 +504,7 @@ def sweep_env(state, monkeypatch):
     monkeypatch.setattr(O, "STATE", state)
     monkeypatch.setattr(O, "halted", lambda: None)
     monkeypatch.setattr(O, "running_programs", lambda: (["[ap:ROOTAA]", "[ap:ROOTBB]"], None))
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: live(name=f"PROGRAM · {p}"))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): live(name=f"PROGRAM · {p}"))
     return sent
 
 
@@ -425,7 +548,7 @@ def test_sweep_tells_the_inbox_after_two_reminders(sweep_env, state, monkeypatch
         O.save_state(f"[ap:{core}]", {"reminders": {"due": due, "sent": [due + 1800, due + 1800 + O.REMIND_EVERY_S],
                                                     "inbox": None}})
     later = due + 1800 + 2 * O.REMIND_EVERY_S
-    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True: live(last_active=later - 60))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): live(last_active=later - 60))
     result = O.sweep(later, **stubs(sweep_env))
     assert [r["action"] for r in result["programs"]] == ["inbox", "inbox"] and len(sweep_env["inbox"]) == 2
     assert "two doorbells to its Conductor" in sweep_env["inbox"][0]

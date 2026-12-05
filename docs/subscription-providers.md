@@ -160,6 +160,21 @@ disable `ledger:go`; its old settings and samples remain history, not a second
 live meter. The five-minute sampler needs no change. Go's real windows replace
 the estimate even when the call ledger has missing allowances or prices.
 
+Command Code uses `scripts/oc_usage_cmdcode.py` and the `commandcode` adapter, with the
+existing OpenCode credential reference (`commandcode:main`). Its saved key reads
+`GET https://api.commandcode.ai/v1/billing/credits`: `windowLimits.fiveHour` and `.weekly`
+(`used`, `cap`, `exceeded`, `resetAt` in epoch milliseconds) become the `5h` and `weekly`
+windows in plan credits with their exact resets, and `credits.monthlyCredits` is the month's
+remaining. `GET /v1/usage/summary` (`totalMonthlyCredits`, the period's used) makes the `monthly`
+window, its allowance being that used plus the remaining from the same read, never a constant.
+`GET /v1/billing/subscriptions` (`data.currentPeriodEnd`) gives it a reset, read again only
+once the last good period end has passed. A failed later read leaves its own window unknown
+with a note and the earlier windows fresh; a 429 on any route hands the reader to the seam's
+usual backoff. The edge refuses library-default User-Agents (Cloudflare 1010), so the reader
+sends a descriptive one, as every reader does. Disable `ledger:commandcode` as `ledger:go` is:
+the estimate read 2x high on the windows (peak-rate prices) and about 7x low on the month,
+because most of that period's credits were spent outside this harness ([ap:JGXWNA]).
+
 ### b · No usage endpoint: a `ledger` account, no code
 
 `scripts/oc_usage_ledger.py` estimates a plan's windows from the usage database: for each window it sums
@@ -209,15 +224,19 @@ history, never independent calibration meters. Failed reads retain unknown confi
 `capabilities.model_families` is `["‹provider›/"]` for each provider named. When the provider later adds a
   usage endpoint, a reader module (4a) replaces the ledger account.
 
-Command Code's `ledger:commandcode` has Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
-50% windows, and purchase anchor `2026-11-18T04:30:00-05:00`. Open Design's `ledger:opendesign`
+Command Code's `ledger:commandcode` (Flash $100 and Fast $60 monthly limits, first-use 5-hour 20% and weekly
+50% windows, purchase anchor `2026-11-18T04:30:00-05:00`) is disabled since the real reader
+above replaced it; its settings and samples remain history. `/alpha/billing/credits` is the
+meter's deprecated predecessor (sunset 2027-01-31). Per-call usage needs nothing from the
+meter: every Command Code stream ends with `usage`.
+Open Design's `ledger:opendesign`
 retains only Flash's estimated $600 billing-month allowance because the real endpoint has no monthly
 Coding Plan counter. Its anchor follows the provider's reported subscription period start, not a guessed
 purchase clock. Its weekly estimate is removed; the separate $300 subscription wallet and recharge balance
 come from the real reader.
-Posture recognizes Go's real windows, Ollama's monthly meter and Command Code's estimate as separate
-families (`go`, `ollama`, `cmdcode`). While an enabled Go or Open Design reader is configured, that
-provider's retained ledger rows never feed an allocator band. Removing or disabling the real reader
+Posture recognizes Go's and Command Code's real windows and Ollama's monthly meter as separate
+families (`go`, `ollama`, `cmdcode`). While an enabled Go, Open Design or Command Code reader is
+configured, that provider's retained ledger rows never feed an allocator band. Removing or disabling the real reader
 restores the ledger source. The worst-window formulas and allocator policy data are unchanged.
 The normalized live usage snapshot keeps schema version 1 and honestly labelled sources.
 

@@ -34,7 +34,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "ledger")
+PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "ledger")
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -52,6 +52,7 @@ SOURCE = {
     "ollama": "api/balance · OpenCode credential",
     "opendesign": "Open Design funding-check + billing summary · saved Vela control login",
     "opencode-go": "inference/go/v1/usage · OpenCode saved credential",
+    "commandcode": "v1/billing/credits + v1/usage/summary · OpenCode saved credential",
     "ledger": "usage ledger estimate · this machine's calls at list prices",
 }
 ALLOWED_PROVIDER_DATA = {
@@ -68,6 +69,7 @@ ALLOWED_PROVIDER_DATA = {
     "opendesign": {"funding", "funding_check", "model_covered", "eligible", "reset_modes",
                     "wallet_total_usd", "wallet_period_start", "wallet_period_end"},
     "opencode-go": {"window_statuses"},
+    "commandcode": {"window_statuses", "period_start", "period_end", "purchased_credits", "free_credits"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -762,7 +764,7 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 #   id=oc-subscriptions@static_capabilities,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Declare each adapter's meter scope and account semantics; OpenCode Go covers its whole opencode-go route with real windows while extra-usage and concurrency remain unknown unless the provider reports them.,
+#   comment=Declare each adapter's meter scope and account semantics; OpenCode Go and Command Code cover their whole routes with real windows while extra-usage and concurrency remain unknown unless the provider reports them.,
 # ]
 def _static_capabilities(provider: str, account: Account, raw: dict | None = None) -> dict:
     """Static reader coverage with only provider-supported dynamic account capabilities."""
@@ -802,7 +804,7 @@ def _static_capabilities(provider: str, account: Account, raw: dict | None = Non
                 "at_limit": "extra_usage" if wallet else "unknown",
                 "concurrency_limit": 50, "model_families": ["opendesign/"]}
     families = {"kimi": "kimi-code-plan-global/", "zai": "zai-coding-plan/", "grok": "xai/",
-                "openrouter": "openrouter/", "opencode-go": "opencode-go/"}
+                "openrouter": "openrouter/", "opencode-go": "opencode-go/", "commandcode": "commandcode/"}
     quota = "both" if provider == "kimi" else "balance" if provider == "openrouter" else "windows"
     at_limit = "unknown" if provider == "opencode-go" else "stop"
     if provider == "kimi" and isinstance(raw, dict):
@@ -1171,6 +1173,8 @@ def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Co
         raw = oc_usage.oc_usage_opendesign.opendesign_usage(force=options.force)
     elif provider == "opencode-go":
         raw = oc_usage.oc_usage_go.go_usage(credential_id=credential_id, force=options.force)
+    elif provider == "commandcode":
+        raw = oc_usage.oc_usage_cmdcode.cmdcode_usage(credential_id=credential_id, force=options.force)
     elif provider == "ledger":
         raw = oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     else:
@@ -1213,7 +1217,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Built-in adapters in display order with saved credential references; OpenCode Go reads its actual account windows and Open Design uses Vela control login. The final ledger adapter remains an explicitly estimated source for configured coverage only.,
+#   comment=Built-in adapters in display order with saved credential references; OpenCode Go and Command Code read their actual account windows and Open Design uses the Vela control login. The final ledger adapter remains an explicitly estimated source for configured coverage only.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1238,6 +1242,9 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("opencode-go", "OpenCode Go", "opencode", "opencode-go", {}, "opencode-go",
             _new_discover("opencode-go"), _new_active("opencode-go"), _new_reader("opencode-go"),
             _new_normalize, _new_capabilities("opencode-go")),
+    Adapter("commandcode", "Command Code", "opencode", "commandcode", {}, "commandcode",
+            _new_discover("commandcode"), _new_active("commandcode"), _new_reader("commandcode"),
+            _new_normalize, _new_capabilities("commandcode")),
     Adapter("ledger", "Usage-ledger estimate", "ledger", None,
             {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
             lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
@@ -1399,6 +1406,7 @@ UNSUPPORTED_SWITCH_REASONS = {
     "ollama": "no second Ollama Cloud subscription is enrolled to prove activation and rollback",
     "opendesign": "the meter reads the saved Vela prod control login; inference keeps its separate OpenCode key",
     "opencode-go": "no second Go subscription is enrolled to prove activation and rollback",
+    "commandcode": "no second Command Code subscription is enrolled to prove activation and rollback",
     "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
 }
 

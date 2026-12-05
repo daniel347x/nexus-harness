@@ -95,7 +95,7 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
   warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
   that balance unknown rather than zero while `/key` usage still shows.
-- **A plan with no usage endpoint** (OpenCode Go, Command Code, StepFun, Copilot): a `ledger` account in the registry
+- **A plan with no usage endpoint** (StepFun, Copilot; OpenCode Go and Command Code have real readers): a `ledger` account in the registry
   (`--account ledger:LABEL`) estimates its windows from the usage database, our own calls at list prices against the
   plan's per-model allowance; it says it is an estimate, names unpriced calls, and is stale when calls have not loaded
   for 45 minutes.
@@ -258,8 +258,17 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   The launcher disables bytecode and pytest's cache, uses a short private ext4 temp root, and removes that root
   on exit. For another WSL venv, install the same requirements and set `OC_PY` to its Python.
   Only when assigned, the broad run is `bash scripts/run_tests.sh scripts --ignore=scripts/test_opencode_server.py
-  --ignore=scripts/oc_mcp_silence_test.py` (about 10 minutes), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
+  --ignore=scripts/oc_mcp_silence_test.py` (about an hour serially), then `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
   `oc_mcp_silence_test.py` is a live check, not a suite test. Windows cannot collect the suite (`os.getuid` and `fcntl`).
+  **`--parallel N` (opt-in; needs the pinned `pytest-xdist`):** pass 1 runs everything not marked `exclusive` in N
+  processes, a whole file each (`--dist loadfile`), each with its own basetemp and `TMPDIR`; pass 2 then runs the
+  exclusive group alone and serially: the files and tests in `EXCLUSIVE` (`scripts/conftest.py`, each with its reason:
+  wall-clock bounds of 2 s or less, performance budgets, loop lag, real-process proofs, ids that change per collection)
+  and any test marked `@pytest.mark.exclusive`; `test_run_tests.py` fails on an entry that names nothing. A caller's
+  `-m` narrows both passes; each pass prints its own summary, the runner a last stderr line with both exits, and the
+  exit is the first failing pass's. Test ids must be the same in every collection, or xdist refuses the whole parallel
+  pass and names the difference: give the parametrize fixed ids, or list the test. A new tight timing assertion goes
+  in the exclusive group too. Without the flag the run is serial.
 - **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
@@ -359,6 +368,7 @@ until the normal idle-only restart, then need post-activation certification.
 
 Forms, HOME, explicit per-job carry, receipts/recovery, observation output and
 measuring-only sizes: [conductor-bookkeeping.md](conductor-bookkeeping.md).
+Completed passes freeze only their final receipt when its block equals `journal.summary()`; stale receipts are logged and left writable, changed repeats unfreeze/edit/refreeze, and return pages and their human children stay writable.
 The commands carry decisions, never make them; no running program adopts them
 merely because the scripts or Toolkit wording changed.
 
@@ -971,7 +981,7 @@ reports a failed destination; exit 2 means no unique program). Script-only activ
 ## HTML reports: `oc.sh html`
 
 ```bash
-bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request
+bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most›"|--name-file F --trigger stop|wave|discretion|request|desk
                              [--brief-file ‹file | -›] [--human "[ap:‹For the human page›]" …] [--also "[ap:‹program›]" …]
                              [--under "[ap:‹page›]"] [--reuse "[ap:‹a report to take up again›]"]
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
@@ -983,11 +993,16 @@ program X sits in (a sealed, archived or missing one needs `--under`), mints the
 folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
 Between the head and the brief, `open` (and each `--reuse`, afresh) lists Dan's recorded words: his `↪ Follow-up` and
 `Ruling` nodes and the recorded steers labelled `Dan rules:` / `Dan writes:` in the program, since its last report
 landed, newest first, dated, with handles, each marked when another report's brief quotes it or it was sent to another
 report's writer, and the older ones on one `Earlier` line; the briefing tells the writer to begin there.
+For card-linked reports, use `oc.sh desk explain`: [Manager memory](memory.md#grill-me-and-explanation-reports).
+
+On every landing, `land` copies a usable `<section id="lead">` to `lead.json` beside the page
+(keys: `schema`, `markdown`, `chars`, `sha256`, `at`). A `desk` page without a usable lead is refused;
+other reports without one land with a warning and no lead.
 
 `land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
 without `deterministicIds` warns) and publishes nothing when a check fails. Then it commits the folder to nexus-data,
@@ -1391,8 +1406,8 @@ answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-r
 minute) watches the keeper from outside it. When the keeper has not been seen passing for five minutes (the heartbeat's
 own rule), counted from its newest pass or a deliberate start of its unit, the check tells the primary Manager at once,
 once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
-standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart. It tells once
-more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
+standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart (a hung keeper
+or a held store: `oc.sh engine restart`, which captures it first, below). It tells once more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
 of its own (`table`), told once, and once more when a restart reads a table again. So is a keeper whose heartbeat has
 said at every look for fifteen minutes that its passes cannot reach Workflowy (`workflowy`, counted from the first look
 that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
@@ -1422,6 +1437,21 @@ until fifteen quiet minutes have passed (`CALM_AFTER`). The other three are watc
 `E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
 answered for five minutes is down, told once. Answering is not health: their own status commands are the daily pass's to
 read. `oc.sh engine status` lists every job not ok.
+
+**Capture before a restart** (`oc.sh engine capture`, `oc.sh engine restart`, `scripts/engine/capture.py`; Dan's
+authorization [ap:16HJLP], after a restart lost what a hung keeper was stuck on, [ap:NQ8WW9]). `oc.sh engine run` arms
+the keeper before its first pass (its first journal line says so, or why not): on SIGUSR2, `faulthandler` writes every
+thread's stack from C into its spool, `captures/keeper-‹pid›.spool` beside the store, then a Python handler appends, once
+the main thread runs Python, every thread by name, every loop's pending asyncio tasks with their await chains, and the
+keeper's pass, step and that pass's Workflowy deadline. `oc.sh engine capture` takes one: the heartbeat's pid and
+systemd's MainPID, each verified from `/proc` (alive, running `oc_engine.py run`), signalled through a pidfd and only
+when armed (a keeper started before the capture landed is never signalled: SIGUSR2 would end it). What the signal added
+within 10 s goes to `captures/‹UTC stamp›-pid‹pid›/` (`faulthandler.txt`, `python.txt` and `capture.json`, the record);
+the command prints that folder or precisely why it failed, never a stack (exit 0 captured or partial, 1 failed).
+`oc.sh engine restart` is the remedy the `hung` and `unreadable` alarms name: the capture first, then `sudo -n systemctl
+restart oc-engine`, its outcome added to the capture's record. A failed capture is said first and never holds the
+restart (exit 0 captured and restarted, 3 restarted with the capture failed, 2 not restarted). Nothing prunes the
+captures but the empty spools of keepers gone.
 
 **The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
 persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
@@ -1799,7 +1829,7 @@ exactly the solver's pool-unit `rates` list (`--json --detail`: the whole report
 `allocator pools` reads); rows without a meter fit remain
 API-dollar-only in Markdown rather than mixing units in the solver input.
 `usage_db sample` records one snapshot, including explicitly estimated ledger windows for
-Go, Command Code and Open Design. `oc.sh posture` bands those separate pools by the same
+any pool still on a ledger account (Open Design's month today; Go and Command Code read real meters). `oc.sh posture` bands those separate pools by the same
 worst-window rule as provider meters; their source data age and estimate labels stay visible.
 Posture treats a meter older than 15 minutes, or one reporting a failed or stale status, as unknown:
 it contributes no usage, room or burn. A family's bands use only its fresh logins, and read unknown when
@@ -1967,10 +1997,12 @@ program's `🏎️ Wall-clock hot list`. Design [ap:G6ZET3]; manual [ap:3XGMY1];
 - `done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none`, `skip "[ap:ROOT]" --until UTC|duration|done --why-file F`
   (`--clear`), `status ["[ap:ROOT]"] [--json]`: the pass state, one JSON per program in
   `~/.local/state/opencode-companion/optimizer/programs/`; with no `done` on record, `status` reads the program's newest
-  session stamped `ANALYST.wallclock`.
+  session stamped `ANALYST.wallclock`. A pass is running while its session, stamped or recorded by `start` in that file,
+  reads busy or waiting now. A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
+  or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`.
-- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program with a live Conductor,
+- `sweep [--dry-run] [--no-fleet]`: the doorbell, `oc-optimizer.timer` every 30 minutes (`--no-fleet` switches the once-over off; the installed unit runs it). A running program (never one finished by its own record) with a live Conductor,
   work in the last 30 minutes, no pass running, no skip and no allocator pause gets one steer labelled `Wall-clock
   doorbell writes:` once its pass is 30 minutes overdue, one per two-hour period; after two unanswered reminders, one
   notice to the inbox, then silence until a pass, a skip or a new due. It starts nothing inside a program and does
