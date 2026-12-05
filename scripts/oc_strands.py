@@ -41,9 +41,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import fcntl
+import errno
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -65,9 +65,18 @@ FIRST_RUN_FRESH_S = 3600.0  # with no ledger, only losses this recent are acted 
 KEEP_S = 30 * 86400         # ledger entries outlive their evidence by this long
 MAX_WAKES = 50              # notices per sweep, a bound on any surprise
 EASTERN = ZoneInfo("America/New_York")
-# A held shell notice's opening line: `<shell id=…>` through OpenCode 2.3, `<background-result kind="shell" id=…>` from 2.4.
-NOTICE = re.compile(r'<(?:shell|background-result kind="shell") id="([^"]+)" state="([a-z_]+)" command="(.*?)">\n',
-                    re.S)
+
+
+def _is_connection_refused(error: BaseException | None) -> bool:
+    """True when an exception or its wrapped urllib/cause chain is ECONNREFUSED."""
+    seen: set[int] = set()
+    cur: object = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ConnectionRefusedError) or getattr(cur, "errno", None) == errno.ECONNREFUSED:
+            return True
+        cur = getattr(cur, "reason", None) if getattr(cur, "reason", None) is not None else getattr(cur, "__cause__", None)
+    return False
 
 
 class Unreadable(RuntimeError):
@@ -124,13 +133,20 @@ def held_notices(db: Path, now_ms: float, grace_s: float = GRACE_S) -> list[Loss
     losses = []
     for sid, payload, created in rows:
         try:
-            text = json.loads(payload).get("text") or ""
-        except (TypeError, ValueError, AttributeError):
+            data = json.loads(payload)
+        except (TypeError, ValueError):
             continue
-        match = NOTICE.match(text) if isinstance(text, str) else None
-        if not match or not isinstance(created, (int, float)) or now_ms - created < grace_s * 1000:
+        if not isinstance(data, dict) or not isinstance(created, (int, float)) or now_ms - created < grace_s * 1000:
             continue
-        losses.append(Loss(match.group(1), str(sid), "restart", match.group(3), int(created), match.group(2)))
+        meta = data.get("metadata")
+        if not isinstance(meta, dict) or meta.get("source") != "shell":
+            continue
+        key = meta.get("jobID") or meta.get("shellID")
+        state = meta.get("state")
+        if not isinstance(key, str) or not key or not isinstance(state, str) or not state:
+            continue
+        command = data.get("description") if isinstance(data.get("description"), str) else meta.get("command")
+        losses.append(Loss(key, str(sid), "restart", command if isinstance(command, str) else "", int(created), state))
     return losses
 
 
@@ -477,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     except Unreadable as error:
         if args.wake:
             write_last(STATE, None, str(error)[:300])
-        if args.quiet and "Connection refused" in str(error):
+        if args.quiet and _is_connection_refused(error):
             return 0                                     # OpenCode is down: its restart sweeps when it is back
         print(f"strand sweep: OpenCode's records are unreadable, nothing done: {error}", file=sys.stderr)
         return 1

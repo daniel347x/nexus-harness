@@ -373,15 +373,8 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
         await delete_one(p, row, export=p["file"])
     if after_refresh is not None:
         await after_refresh(refresh)
-    states = {}
-    try:
-        listing = await wf.call("system", "archives.list", {})
-        for line in listing.splitlines():
-            match = re.match(r"^(\S+\.json) · (\w+)", line)
-            if match:
-                states[match[1]] = match[2]
-    except Exception as error:  # noqa: BLE001 — the listing is a report, never a reason to fail the run
-        states["_error"] = str(error)[:200]
+    from workflowy_read import archive_states
+    states = await archive_states(wf)
     for row in rows:
         if row.get("file"):
             row["state"] = states.get(Path(row["file"].replace("\\", "/")).name)

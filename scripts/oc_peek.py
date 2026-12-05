@@ -43,9 +43,15 @@ from datetime import datetime, timedelta
 
 from oc_backend import EXIT_RUNNING, is_claude_handle
 from oc_claude_view import inventory as claude_inventory
-from oc_claude_view import is_claude_id, phase_note, resolve_claude_session
+from oc_claude_view import (
+    ClaudeSessionNotFound,
+    is_claude_id,
+    phase_note,
+    resolve_claude_session,
+)
 from oc_claude_view import archived_sessions, conversation, CopyUnavailable
 from oc_client import msg_tools, tool_output_text
+from workflowy_read import split_node_read
 from oc_common import (
     AP_RE,
     WorkflowyHTTP,
@@ -99,9 +105,12 @@ def utc_deadline(value: str) -> datetime:
 async def _live_note(wf, handle: str) -> tuple[str, str]:
     # Do not silently promote an archived record to a live disposition.
     raw = await wf.read_note_text(handle)
-    name, _, body = raw.partition("\n")
-    if not name or (note_json(raw) or {}).get("error") or "ARCHIVED NODE" in name:
-        raise RuntimeError(f"could not read {handle} live: {name or 'no note returned'}")
+    if (note_json(raw) or {}).get("error"):
+        first, _, _ = raw.partition("\n")
+        raise RuntimeError(f"could not read {handle} live: {first or 'no note returned'}")
+    archived, name, body = split_node_read(raw)
+    if archived or not name:
+        raise RuntimeError(f"could not read {handle} live: {'archived node' if archived else 'no note returned'}")
     return name, body
 
 
@@ -308,10 +317,8 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
         if is_claude_handle(args.sid):
             try:
                 return [resolve_claude_session(args.sid, sessions)]
-            except SystemExit as error:
-                if 'ambiguous' in str(error):
-                    raise
-            return [resolve_claude_session(args.sid, history_only())]
+            except ClaudeSessionNotFound:
+                return [resolve_claude_session(args.sid, history_only())]
         found, how, _ = match_session_id(args.sid, [s['id'] for s in sessions])
         if found or how == 'ambiguous':
             return [resolve_sid_prefix(args.sid, sessions)]

@@ -27,6 +27,7 @@ import time
 sys.dont_write_bytecode = True
 import oc_history_settings
 from claude_headless.store import FORGET_TABLES
+from sqlite_errors import is_sqlite_notadb
 
 RESULT_SCHEMA = 'oc-archive-measure'
 RESULT_VERSION = 1
@@ -768,7 +769,7 @@ def read_db_part(path, query, defaults, *, history=False):
             if con:
                 con.close()
                 con = None
-            if isinstance(error, sqlite3.DatabaseError) and 'not a database' in str(error):
+            if is_sqlite_notadb(error):
                 raise SourceError('malformed', error) from error
             fallback_error = short(error)
             result['main_file_only'] = True
@@ -785,7 +786,7 @@ def read_db_part(path, query, defaults, *, history=False):
     except OSError as error:
         result.update(status='unreadable', detail=short(error))
     except sqlite3.DatabaseError as error:
-        status = 'unreadable' if opened or (isinstance(error, sqlite3.OperationalError) and 'not a database' not in str(error)) else 'malformed'
+        status = 'unreadable' if opened or (isinstance(error, sqlite3.OperationalError) and not is_sqlite_notadb(error)) else 'malformed'
         result.update(status=status, detail=short(error))
     finally:
         if con:

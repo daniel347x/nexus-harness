@@ -278,11 +278,15 @@ def timers(action):
     return 0
 
 
+# Exit code returned when SQLite rejects a build/query due to SQLITE_BUSY/SQLITE_LOCKED (EX_TEMPFAIL).
+EXIT_LOCKED = 75
+
+
 # @beacon[
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The usage database CLI retains its build sample report and maintenance commands; after each committed call build it runs the nonfatal deduplicated meter coverage alert through the existing Manager route. Pace rates and labels retain their existing data-owned semantics.,
+#   comment=The usage database CLI retains its build sample report and maintenance commands; after each committed call build it runs the nonfatal deduplicated meter coverage alert through the existing Manager route. Pace rates and labels retain their existing data-owned semantics. Exits EXIT_LOCKED (75) on SQLite BUSY/LOCKED errors.,
 # ]
 def main(argv=None):
     """Dispatch ledger commands and check meter coverage after committed call builds."""
@@ -496,8 +500,9 @@ def main(argv=None):
                 print(text, end="")
             return 0
     except (OSError, ValueError, sqlite3.Error) as error:
+        from sqlite_errors import is_sqlite_locked
         print(f"usage_db: {type(error).__name__}: {error}", file=sys.stderr)
-        return 1
+        return EXIT_LOCKED if is_sqlite_locked(error) else 1
 
 
 if __name__ == "__main__":

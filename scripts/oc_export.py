@@ -62,7 +62,19 @@ class NotSetUp(RuntimeError):
 
 
 class ExportFailed(RuntimeError):
-    pass
+    """Workflowy export or render failure, preserving any structured daemon error code."""
+
+    def __init__(self, message: str, *, code: str | None = None, error: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.error = error
+
+
+class EmptyExport(ExportFailed):
+    """node.export succeeded without error but returned no records."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="empty_records")
 
 
 # ============================================================================= settings
@@ -158,7 +170,9 @@ class Source:
         except (TypeError, ValueError):
             raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}") from None
         if not isinstance(data, dict) or data.get("error") or data.get("success") is False:
-            raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}")
+            err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), dict) else None
+            code = err.get("code") if err and isinstance(err.get("code"), str) else None
+            raise ExportFailed(f"{family}.{verb}: {str(text)[:300]}", code=code, error=err)
         return data
 
     async def records(self, handle: str) -> list[dict]:
@@ -175,7 +189,7 @@ class Source:
             target.unlink(missing_ok=True)
         rows = data.get("nodes")
         if not isinstance(rows, list) or not rows:
-            raise ExportFailed(f"node.export {handle}: no records")
+            raise EmptyExport(f"node.export {handle}: no records")
         return rows
 
     async def render(self, node_id: str, *, alone: bool = False) -> str:

@@ -1890,6 +1890,8 @@ class Runtime:
 
     def ledger(self, sid: str, started: str, worktree: str, scratch: str, *, roots=None, _attempt=0) -> Evidence:
         """The approved shared build, then only this leg's transitive session rows."""
+        from oc_usage_db import EXIT_LOCKED
+        from sqlite_errors import is_sqlite_locked
         from usage_db_store import DEFAULT_DB
         from urllib.parse import quote
         path = Path(os.environ.get("OC_USAGE_DB", str(DEFAULT_DB))).expanduser().resolve()
@@ -1900,7 +1902,7 @@ class Runtime:
             for attempt in range(_attempt, 2):
                 result = subprocess.run(command, capture_output=True, text=True)
                 error = result.stdout + result.stderr
-                collision = "database is locked" in error.lower() or "database table is locked" in error.lower()
+                collision = result.returncode == EXIT_LOCKED
                 if result.returncode == 0 or not collision or attempt:
                     break
             if result.returncode:
@@ -1943,8 +1945,7 @@ class Runtime:
                               "scratch": scratch, "backend": by_id[sid]["backend"], "process_owners": owners,
                               "refresh": receipt, "refreshed_at": build["completed_at"]})
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-            if _attempt == 0 and locals().get("attempt", 0) == 0 and (
-                    "database is locked" in str(exc).lower() or "database table is locked" in str(exc).lower()):
+            if _attempt == 0 and locals().get("attempt", 0) == 0 and is_sqlite_locked(exc):
                 return self.ledger(sid, started, worktree, scratch, roots=roots, _attempt=1)
             return Evidence("unknown", detail=f"Ledger refresh or read failed: {exc}")
 

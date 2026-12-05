@@ -315,9 +315,18 @@ def phase_note(session: dict) -> str:
     return ("⚠ needs attention: " if info["phase"] == "attention" else "claude: ") + reasons
 
 
+class ClaudeSessionAmbiguous(SystemExit):
+    """A Claude session handle prefix matched more than one session."""
+
+
+class ClaudeSessionNotFound(SystemExit):
+    """No Claude session matched the given handle."""
+
+
 def resolve_claude_session(handle: str, sessions: list[dict]) -> dict:
     """`cc-<uuid>`, a bare canonical UUID, or `cc-` + a unique ≥8-hex prefix among the listed Claude sessions → the
-    session dict. Never fuzzy (oc_backend's cc- rule); SystemExit on no or several matches."""
+    session dict. Never fuzzy (oc_backend's cc- rule); raises ClaudeSessionAmbiguous or ClaudeSessionNotFound
+    (both SystemExit subclasses) on several or no matches."""
     h = (handle or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     claude = {s["id"]: s for s in sessions if is_claude_id(s.get("id"))}
@@ -329,10 +338,12 @@ def resolve_claude_session(handle: str, sessions: list[dict]) -> dict:
         if len(hits) == 1:
             return hits[0]
         if len(hits) > 1:
-            raise SystemExit(f"❌ {handle!r} is ambiguous ({len(hits)} Claude sessions start with it); give more "
-                             "characters:\n" + "\n".join(f"  {s['id']}  {(s.get('title') or '')[:70]}" for s in hits[:8]))
-    raise SystemExit(f"❌ no Claude session on the host matches {handle!r} (exact cc-… id, a bare UUID, or cc- plus at "
-                     "least 8 hex characters). Copy the id from the tool output rather than retyping it.")
+            raise ClaudeSessionAmbiguous(
+                f"❌ {handle!r} is ambiguous ({len(hits)} Claude sessions start with it); give more "
+                "characters:\n" + "\n".join(f"  {s['id']}  {(s.get('title') or '')[:70]}" for s in hits[:8]))
+    raise ClaudeSessionNotFound(
+        f"❌ no Claude session on the host matches {handle!r} (exact cc-… id, a bare UUID, or cc- plus at "
+        "least 8 hex characters). Copy the id from the tool output rather than retyping it.")
 
 
 # ------------------------------------------------------------------------------------ history

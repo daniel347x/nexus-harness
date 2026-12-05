@@ -116,6 +116,10 @@ class GuardError(RuntimeError):
     """A guard refused. Nothing was deleted or written."""
 
 
+class SyncBackWindowError(GuardError):
+    """The Library job was invoked inside SyncBack's 08:45-09:15 local mirror window."""
+
+
 class SnapshotError(RuntimeError):
     """One database or file could not be copied safely."""
 
@@ -323,7 +327,7 @@ def refuse_in_syncback_window(now=None):
     (h1, m1), (h2, m2) = SYNCBACK_WINDOW
     minutes = local.hour * 60 + local.minute
     if h1 * 60 + m1 <= minutes < h2 * 60 + m2:
-        raise GuardError(f"{local:%H:%M} is inside SyncBack's window 08:45-09:15: the Library job waits")
+        raise SyncBackWindowError(f"{local:%H:%M} is inside SyncBack's window 08:45-09:15: the Library job waits")
 
 
 # ---------------------------------------------------------------- small file helpers
@@ -3221,11 +3225,9 @@ def _library_locked(cfg, root, started, entry, weekly, dry_run):
             try:
                 _move_in(tmpdir, final)
                 entry["moved"].append(name)
-            except GuardError as error:
-                if "window" in str(error):
-                    refused = str(error)  # kept in staging; the next run builds afresh
-                    break
-                raise
+            except SyncBackWindowError as error:
+                refused = str(error)  # kept in staging; the next run builds afresh
+                break
     finally:
         _drop_staged([ctx.get("b_staged")], cfg, zl["stage"])
     entry["thinning"] = {"removed": [], "skipped": None}
