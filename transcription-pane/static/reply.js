@@ -487,8 +487,8 @@
     view.menu.classList.toggle('opc-reply-rab-menu',isInstruction);
     for (const row of view.rabRows) row.hidden = !isInstruction;
     view.rasRefine.hidden = view.rasBreak.hidden = isInstruction;
-    const refining = ['refine', 'chunk'].includes(job?.kind);
-    view.chain.textContent = refining || writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
+    const manualRefine = job?.kind === 'refine', refining = ['refine', 'chunk'].includes(job?.kind);
+    view.chain.textContent = manualRefine || writer?.phase === 'waiting' && isInstruction ? 'Cancel' : isInstruction ? 'RA&B' : 'RA&S';
     view.box.dataset.ring = String(p?.role === 'block');
     view.box.dataset.refining = String(refining);
     if (view.mic && !view.mic.title.includes('ElevenLabs')) view.mic.title += ' · ElevenLabs Scribe';
@@ -508,10 +508,10 @@
       chip.title = (item.meta?.unread ? 'A draft of your words: tap to read it, and it goes with Send.\n' : '') +
         summary.replace(/^\s*#{1,6}[ \t]+/, '').replace(/[`*_]/g, '').slice(0, 200);
     }
-    view.refine.textContent = refining && !job.afterBreak ? 'Cancel' : 'Refine';
-    view.after.textContent = refining && job.afterBreak ? 'Cancel' : 'After ---';
-    view.refine.disabled = refining && !!job.afterBreak;
-    view.after.disabled = refining && !job.afterBreak;
+    view.refine.textContent = manualRefine && !job.afterBreak ? 'Cancel' : 'Refine';
+    view.after.textContent = manualRefine && job.afterBreak ? 'Cancel' : 'After ---';
+    view.refine.disabled = manualRefine && !!job.afterBreak;
+    view.after.disabled = manualRefine && !job.afterBreak;
     // Undo/Redo is presentation of the one swap, not another saved text. The
     // existing metadata-only trace identifies public Undo, typing and job
     // completion even when a touch acts on lift rather than on a later click.
@@ -528,13 +528,13 @@
     view.remove.disabled = !state().owner || ['waiting', 'sending'].includes(p?.phase);
     view.remove.title = 'Delete only this pill. Its words stay in the one Restore slot; other pills are untouched.';
     const ordinary = isInstruction ? 'the instruction you will give Claude' : 'your words about this block';
-    view.refine.title = refining && !job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
+    view.refine.title = manualRefine && !job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
       : 'Tidy ' + ordinary + (isInstruction ? ', including what you want to ask' : '') + ': the selection, else the whole text; the turn and its conversation go as context. ' +
         (isInstruction ? 'This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
-    view.after.title = refining && job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
+    view.after.title = manualRefine && job.afterBreak ? 'Stop this Refine; your words stay and nothing sends.'
       : 'Tidy only the text after the last break line (---, ... or …) or the selection. ' +
         (isInstruction ? 'Nothing goes to that agent until ✍️ Short or ✍️ Full.' : 'Nothing is sent yet.');
-    view.chain.title = view.chain.textContent === 'Cancel' ? refining ? 'Stop this Refine; your words stay and nothing sends.' : 'Stop this waiting continuation; nothing is sent and your words stay.'
+    view.chain.title = view.chain.textContent === 'Cancel' ? manualRefine ? 'Stop this Refine; your words stay and nothing sends.' : 'Stop this waiting continuation; nothing is sent and your words stay.'
       : isInstruction ? 'Refine and Blocks in one tap: Refine → Short blocks, Refine → Full blocks, After --- → Short blocks, After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else its last passage outside code fences. The writer uses the complete instruction with only that passage replaced. Full keeps the full summary. → Send beside a choice goes on to Send only if every block has words and no words arrived meanwhile. Close keeps the work running; later words have their own pill.'
         : 'Choose Refine, then Send, or After ---, then Send. EVERY checked pill goes together after its own work; the passage choice applies to the pill shown here.';
     const destination = choiceOf(r).target?.name || 'the Manager';
@@ -671,12 +671,12 @@
     remove.addEventListener('click', () => c.dispatch({ type: 'delete', pill: state().shown[box], confirmed: true }));
     destinationSwitch.addEventListener('click', () => c.boxMeta(box, { destination: { toCurrent: !choiceOf(r).toCurrent } }));
     tick.addEventListener('change', () => c.annotate(state().shown[box], { ticked: tick.checked }));
-    const doRefine = mode => { const p = shown(box); if (!p) return; if (['refine', 'chunk'].includes(p.work[0]?.kind)) return c.cancelRefine(p.id); return c.refine(p.id, scope(mode)); };
+    const doRefine = mode => { const p = shown(box); if (!p) return; if (p.work[0]?.kind === 'refine') return c.cancelRefine(p.id); return c.refine(p.id, scope(mode)); };
     refine.addEventListener('click', () => doRefine('whole')); after.addEventListener('click', () => doRefine('break'));
     full.addEventListener('click', () => writeBlocks(r, 'full')); go.addEventListener('click', () => goReply(r));
     chain.addEventListener('click', () => {
       const p = shown(box), source = instruction(box);
-      if (['refine', 'chunk'].includes(p?.work[0]?.kind)) c.cancelRefine(p.id);
+      if (p?.work[0]?.kind === 'refine') c.cancelRefine(p.id);
       else if (source?.phase === 'waiting') c.cancelSend(source.id);
       else { menu.hidden = !menu.hidden; paint(); }
     });

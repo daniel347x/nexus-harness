@@ -210,7 +210,7 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-editor[data-layout="sheet"] .opc-note-title { font-size: 17px; }
 .opc-note-editor[data-layout="sheet"] .opc-note-text { font-size: 17px; }
 .opc-note-editor[data-layout="sheet"] .opc-note-button { min-height: 40px; padding: 6px 12px; font-size: 15px; }
-body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel { padding-bottom: 6px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: 6px; }
 
 /* The phone with the message in view: it shares the room above the buttons with the box, 4 to 5, and the box never goes under about two lines, so he
    always sees what he is dictating; on a very short screen the view gives way first. With the keyboard up what is only a label goes (the where line;

@@ -10,7 +10,7 @@
   const LIMIT = 16000;
   const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', awake: null, notify: null };
   let current = null, serial = 0, subscribed = false, unobserve = null;
-  const statuses = new Map(), watchers = new Set(), announced = new Map(), descriptors = new Map();
+  const statuses = new Map(), watchers = new Set(), announced = new Map(), descriptors = new Map(), pillAfterSave = new Map();
   const DONE_MS = 1600;
   const WRITER_MODELS = opcRefineResolver.WRITER_MODEL_OPTIONS;
   const WRITER_THINKING = opcRefineResolver.WRITER_THINKING_OPTIONS;
@@ -490,7 +490,9 @@
           throw error;
         }
         if (result === false || result?.ok === false) throw new Error(result?.error || 'Not saved.');
-        try { open.afterSave?.(result && result !== true ? result : { ok: true }); } catch (error) { console.error('note after-save', error); }
+        const afterSave = pillAfterSave.has(context.pill) ? pillAfterSave.get(context.pill) : open.afterSave;
+        pillAfterSave.delete(context.pill);
+        try { afterSave?.(result && result !== true ? result : { ok: true }); } catch (error) { console.error('note after-save', error); }
         return { acknowledged: true };
       },
     };
@@ -615,6 +617,7 @@
   function save(open, refineFirst = false, mode = 'whole') {
     const c = composer(), p = shownPill(open); if (!p) return;
     flush(open);
+    if (open.afterSave) pillAfterSave.set(p.id, open.afterSave);
     const out = c.send(p.id, { refineFirst, ...scope(open, mode) });
     if (out.refused) say(open, out.refused, true);
     return out;
@@ -626,6 +629,7 @@
     }
     open.undoWhat = 'writer'; open.redo = false;
     flush(open);
+    if (through && open.afterSave) pillAfterSave.set(p.id, open.afterSave);
     const out = c.write(p.id, { mode, through }); if (out.refused) say(open, out.refused, true); return out;
   }
   // @beacon[
@@ -696,7 +700,7 @@
           const prefix = failed.note.startsWith('Refine failed:') ? 'Refine & Save stopped · ' : '';
           announced.set(failed.id, failed.note); notify(prefix + open.name + ': ' + kept + ' Open the note to save it again.', { error: true });
         }
-      } else if (current?.boxId === boxId) mark(open.key, '', null);
+      } else if (current?.boxId === boxId) { if (statuses.get(open.key)?.status !== 'done') mark(open.key, '', null); }
       else if (statuses.get(open.key)?.status === 'pending') mark(open.key, '', null);
       const recent = s.recent.find(r => r.box === boxId);
       if (!pending && !failed && recent && announced.get(boxId) !== recent.id) {
@@ -797,6 +801,7 @@
       if (!globalThis.confirm('Delete this note?')) return;
       const p = shownPill(state); if (!p) return;
       flush(state);
+      if (state.afterSave) pillAfterSave.set(p.id, state.afterSave);
       const out = c.send(p.id, { empty: true }); if (out.refused) say(state, out.refused, true);
     });
     deleteButton.hidden = !saved.trim();
