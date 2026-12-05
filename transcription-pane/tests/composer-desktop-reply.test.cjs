@@ -271,3 +271,46 @@ test('desktop wireReplyAdmission repaints renderTarget while a core Reply owns s
   await f.core.settled();
   assert.equal(repaints.at(-1), false, 'renderTarget saw coreSending()===false after Reply settled');
 });
+
+test('desktop Reply claude admission exempts a confirmed queued steer while still holding uncertain, cancelled or non-steer priors', async () => {
+  // Confirmed queued steer: Reply enters transport immediately without waiting on renderTarget.
+  const queued = fixture('claude');
+  queued.ctx.state.backend = 'claude';
+  queued.ctx.state.claudeTarget = queued.target;
+  queued.ctx.pendingConversationSend = () => ({
+    id: 'queued-steer', steer: true, uncertain: false, receipt: { queued: true, cancelled: false },
+  });
+  queued.ctx.wireReplyAdmission();
+  queued.control.ack = true;
+  queued.core.send(queued.id);
+  await Promise.race([
+    queued.core.settled(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('confirmed queued steer parked Reply in admission')), 300)),
+  ]);
+  assert.equal(queued.accepted.length, 1, 'confirmed queued steer must not block desktop core Reply');
+  assert.equal(queued.core.state().pills[queued.id], undefined);
+
+  // Uncertain, cancelled, or non-steer prior must still hold Reply in admission until cleared.
+  for (const [label, priorObj] of [
+    ['uncertain queued steer', { id: 'u', steer: true, uncertain: true, receipt: { queued: true, cancelled: false } }],
+    ['cancelled queued steer', { id: 'c', steer: true, uncertain: false, receipt: { queued: true, cancelled: true } }],
+    ['non-steer queued send', { id: 'n', steer: false, uncertain: false, receipt: { queued: true, cancelled: false } }],
+  ]) {
+    const f = fixture('claude');
+    let pending = priorObj;
+    f.ctx.state.backend = 'claude';
+    f.ctx.state.claudeTarget = f.target;
+    f.ctx.pendingConversationSend = () => pending;
+    f.ctx.wireReplyAdmission();
+    f.control.ack = true;
+    f.core.send(f.id);
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    assert.equal(f.core.state().pills[f.id]?.phase, 'waiting', label + ' must keep Reply waiting');
+    assert.equal(f.accepted.length, 0, label + ' must not post before settlement');
+    pending = null;
+    f.ctx.renderTarget();
+    await f.core.settled();
+    assert.equal(f.accepted.length, 1, label + ' releases once after settlement');
+    assert.equal(f.core.state().pills[f.id], undefined);
+  }
+});

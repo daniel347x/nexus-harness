@@ -1233,7 +1233,7 @@ function coreSending() { return !!globalThis.opcComposer?.get?.().state?.().send
 //   id=opc-pane@wireReplyAdmission,
 //   slice_labels=opc-pane,opc-composer,
 //   kind=ast,
-//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track their in-flight completion and any unresolved durable main Send (pendingConversationSend or openCodeManagerApi().pending) so the core keeps a later Reply Waiting until delivery or release settles on the ordinary renderTarget repaint; a first message also releases when its checked release clears state.sending. Also repaint renderTarget whenever the core's sendingNow flips so Send and Refine-and-Send stay disabled while a core Reply owns the page Send slot. No main words owner transport or timer changes.,
+//   comment=Forward desktop main Send and the OpenCode first message synchronously with identical arguments this and result. Track their in-flight completion and any unresolved durable main Send (pendingConversationSend or openCodeManagerApi().pending, exempting a confirmed queued Claude steer as paintSendCue and composer-delivery do) so the core keeps a later Reply Waiting until delivery or release settles on the ordinary renderTarget repaint; a first message also releases when its checked release clears state.sending. Also repaint renderTarget whenever the core's sendingNow flips so Send and Refine-and-Send stay disabled while a core Reply owns the page Send slot. No main words owner transport or timer changes.,
 // ]
 function wireReplyAdmission() {
   if (replyAdmissionWired) return;
@@ -1266,6 +1266,9 @@ function wireReplyAdmission() {
         : state.backend === 'claude' && state.claudeTarget && !reconnectableManager(state.claudeTarget) && typeof pendingConversationSend === 'function'
           ? pendingConversationSend(state.claudeTarget) : null;
     } catch (_) { prior = null; }
+    // A confirmed queued steer already waits at the Manager (paintSendCue's own exemption, app.js:1163);
+    // a later Reply steers behind it. An accepted-but-unacknowledged Send still holds the slot.
+    if (prior && prior.steer && prior.receipt?.queued && !prior.uncertain && !prior.receipt?.cancelled) prior = null;
     return prior ? new Promise(wake => replySendWaiters.add(wake)) : null;
   });
   let coreWasSending = !!c.state().sendingNow;
