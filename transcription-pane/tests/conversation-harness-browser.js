@@ -199,7 +199,7 @@
       //   comment=Observes real keyed state and mounted nodes including raw words coverage accounting outline focus scroll flash drafts target commands and receipts; missing phone accounting stays explicitly unavailable.,
       // ]
       function snapshotConversationShell(){
-        const state=api.state,c=chat(),raw=device==='desktop'?state.order.map(key=>state.rows.get(key)).filter(Boolean):[...(c?.rows.values() || [])].sort((a,b)=>a.event.seq-b.event.seq);
+        const state=api.state,c=chat(),raw=device==='desktop'?state.order.map(key=>state.rows.get(key)).filter(Boolean):[...(c?.rows.values() || [])].sort((a,b)=>a.event.seq-b.event.seq),composer=device==='phone'?w.opcComposer.get().state():null;
         const actualSession=device==='desktop'?state.session:c;
         const actual=[...reader.datasets.values()].find(f=>f.descriptor.sessionRef===actualSession?.sessionRef&&
           f.descriptor.backend===(device==='desktop'?state.session?.backend==='history'?'history':state.session?.backend==='opencode'?'opencode':'claude':c?.reader.backend));
@@ -230,7 +230,7 @@
           focus:{id:active?.id || '',tag:active?.tagName || '',selectionStart:active?.selectionStart ?? null,selectionEnd:active?.selectionEnd ?? null},
           target:device==='phone'?{selected:state.selected,executionId:state.target?.executionId || null}:editor?HClone(editor.w.eval('({backend:state.backend,targetRevision:state.targetRevision,claudeTarget:state.claudeTarget,ocManagerTarget:state.ocManagerTarget})')):null,
           draftText:(device==='phone'?el('draft'):editor?.d.getElementById('transcript'))?.value || '',storage:storage.snapshot(),
-          draftRecords:device==='phone'?HClone(api.drafts()?.list() || []):HClone(editor?.w.eval('drafts?.list() || []') || []),
+          draftRecords:device==='phone'?HClone((composer.order.main || []).map(id=>composer.pills[id]).filter(Boolean)):HClone(editor?.w.eval('drafts?.list() || []') || []),
           reads:reader.requests.filter(r=>r.tab===id&&r.method==='GET').length,writes:reader.requests.filter(r=>r.tab===id&&r.method==='POST').length,
           noteEditor:(()=>{const doc=device==='desktop'?editor.d:d,box=doc.querySelector('.opc-note-text');return {open:!!box,text:box?.value ?? null,readOnly:box?.readOnly ?? null,
             pending:(device==='desktop'?editor.w:w).opcNoteEditor?.pending?.() || []};})(),

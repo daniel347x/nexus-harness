@@ -283,7 +283,7 @@
       await advance(0);
     };
     function snapshot() {
-      const current = chat(), model = current?.model?.snapshot(), c = el('conversation');
+      const current = chat(), model = current?.model?.snapshot(), c = el('conversation'), composer = w.opcComposer.get().state();
       const rowList = [...(current?.rows.values() || [])].map(row => ({
         key: row.key, rowId: row.event.rowId ?? row.event.uuid ?? row.event.recordRef,
         uuid: row.event.uuid, seq: row.event.seq, kind: row.event.kind, text: row.event.text,
@@ -299,8 +299,8 @@
         renewal: model?.renewal ?? null, following: api.state.follow,
         scroll: {top: c.scrollTop, height: c.scrollHeight, client: c.clientHeight},
         anchor: anchor(), selected: api.state.selected, target: api.state.target?.executionId ?? api.state.target?.sessionId ?? null,
-        draft: el('draft').value, activeDraft: api.drafts()?.activeId() ?? null,
-        drafts: api.drafts()?.list() ?? [], focus: d.activeElement?.id ?? '',
+        draft: el('draft').value, activeDraft: composer.shown.main ?? null,
+        drafts: (composer.order.main || []).map(id => copy(composer.pills[id])).filter(Boolean), focus: d.activeElement?.id ?? '',
         selection: [el('draft').selectionStart, el('draft').selectionEnd],
         reads: reads().length, writes: writes().length, emptyFrames, mutations: [...mutations], errors});
     }
