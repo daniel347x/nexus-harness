@@ -12,6 +12,7 @@
     oc.sh meta backfill [--dry-run] [--pages N]   fill the index's OpenCode history now, beside the running keeper
     oc.sh meta kind "[ap:X]"                one stored record kind and its provenance
     oc.sh meta kinds ["[ap:P]"] [--unknown]  stored kinds, optionally one program or only unknowns
+    oc.sh meta kindless [--since TIME]      journal births missing a kind, grouped by creator
     oc.sh meta retype "[ap:X]" KIND --by WHO --why-file F   intentionally change a kind, with history
     oc.sh meta backfill-kinds [--dry-run]    type absent APs from the nodes snapshot and export archives
     oc.sh meta export "[ap:P]" [--library DIR]   rewrite that program's diary and shape in the Library
@@ -1050,10 +1051,55 @@ def backfill(meta, *, dry_run: bool = False, pages: int | None = None, as_json: 
 # ------------------------------------------------------------------ the command
 
 # @beacon[
+#   id=oc-meta@kindless,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=List accepted program births with no kind or derivative source from the existing journal, grouped by caller; optional since is an epoch or ISO time. Recover the recorded landing ancestry from local records and indexed roots only; never write the store or Workflowy.,
+# ]
+def kindless(meta, since=None) -> dict:
+    """Warn-mode evidence from the journal, not a count inferred from stored kinds."""
+    from engine.meta import index, kinds
+    from engine.meta.records import _epoch, read_snapshot
+    floor = _epoch(since)
+    if since is not None and floor is None:
+        raise ValueError("--since must be an epoch or ISO time")
+    nodes, errors = {}, []
+    try:
+        _, rows = (getattr(meta, "snapshot", None) or read_snapshot)()
+        nodes = {row["id"]: row for row in rows}
+    except (OSError, ValueError) as error:
+        errors.append(f"ancestry snapshot: {error}")
+    if index.present(meta.store):
+        for row in index.programs(meta.store):
+            nodes.setdefault(row["root_id"], {"name": f"{row['handle']} #prog-root"})
+    lines, _ = meta.feeds["journal"].read(None)
+    groups = {}
+    for _, line in lines:
+        if not isinstance(line, dict) or line.get("outcome") != "accepted":
+            continue
+        moment = _epoch(line.get("t"))
+        if floor is not None and (moment is None or moment < floor):
+            continue
+        ancestry = line.get("parent_ancestors") if "parent_ancestors" in line else line.get("ancestors")
+        chain = [nodes[uid] for uid in reversed(ancestry or []) if uid in nodes]
+        program = kinds.classify({}, chain)["program"]
+        if program is None or not isinstance(line.get("births"), list):
+            continue
+        for birth in line["births"]:
+            if not isinstance(birth, dict) or birth.get("record_kind") is not None or birth.get("derived_from"):
+                continue
+            caller = line.get("caller")
+            key = json.dumps(caller, ensure_ascii=False, sort_keys=True)
+            group = groups.setdefault(key, {"caller": caller, "births": []})
+            group["births"].append({"time": line.get("t"), "program": program, "seam": line.get("seam"), **birth})
+    return {"since": since, "creators": list(groups.values()),
+            "count": sum(len(g["births"]) for g in groups.values()), "errors": errors}
+
+# @beacon[
 #   id=oc-meta@main,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh meta: overview me session program socket changes rebuild backfill export and compare plus stored record kind and kinds intentional retype with prose file twins and backfill-kinds over cache and archives; every verb supports JSON and every read or dry run opens the store read-only.,
+#   comment=oc.sh meta: overview me session program socket changes rebuild backfill export and compare plus stored record kind and kinds intentional retype with prose file twins backfill-kinds and the journal's kindless births grouped by creator; every verb supports JSON and every read or dry run opens the store read-only.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1092,6 +1138,9 @@ def main(argv=None) -> int:
     rks.add_argument("program", nargs="?")
     rks.add_argument("--unknown", action="store_true")
     rks.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    kl = verbs.add_parser("kindless", help="journal births missing a kind, grouped by creator")
+    kl.add_argument("--since", help="epoch seconds or ISO time")
+    kl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     rt = verbs.add_parser("retype", help="intentionally type or retype a record, with history")
     rt.add_argument("ap")
     rt.add_argument("kind")
@@ -1117,6 +1166,13 @@ def main(argv=None) -> int:
     from engine.meta import NoSuchProgram, NoSuchSession, NoSuchSocket, as_json, index
     verb = args.verb or "overview"
     try:
+        if verb == "kindless":
+            value = kindless(open_meta(), args.since)
+            print(json.dumps(value, ensure_ascii=False) if args.json else
+                  f"Kindless births: {value['count']}\n" + "\n".join(
+                      f"{json.dumps(group['caller'], ensure_ascii=False)}: {len(group['births'])}"
+                      for group in value["creators"]) + "\n".join(f"\n! {e}" for e in value["errors"]))
+            return 3 if value["errors"] else 0
         if verb in ("kind", "kinds", "retype", "backfill-kinds"):
             from engine.meta import records as record_store
             from engine.store import StoreError
