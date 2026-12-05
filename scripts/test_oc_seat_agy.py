@@ -220,6 +220,52 @@ def test_unclosed_preload_failure_never_replaces_a_possible_owner(host, monkeypa
     assert len(host.rows) == 1 and not host.writes
 
 
+@pytest.mark.parametrize("interrupted", [
+    {"owner": "gone", "phase": "attention"},
+    {"owner": "unknown", "phase": "unknown"},
+    {"owner": "owned", "phase": "attention",
+     "protocol_unknown_reason": "observer attached during incomplete native setup; setup is not replayed"},
+], ids=["owner gone", "owner unknown", "protocol unknown reason"])
+def test_wait_ready_stops_polling_interrupted_closing_failed_start(host, interrupted):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False},
+        reasons=["Native MCP preload failed before first input: context deadline exceeded"],
+        **interrupted)
+    sleeps = []
+
+    def no_spin(_):
+        sleeps.append(1)
+        if len(sleeps) >= 3:
+            raise AssertionError("wait_ready spun on an interrupted closing failed start")
+
+    with pytest.raises(oc_backend.SeatError) as caught:
+        oc_agy.wait_ready(host, eid, sleep=no_spin)
+    assert not isinstance(caught.value, oc_agy.McpPreloadFailed)
+    assert sleeps == []
+
+
+def test_wait_ready_polls_owned_closing_failed_start_until_closed(host):
+    eid = launch()
+    host.rows[eid].update(
+        ready=False, owner="owned", phase="attention", state="closing failed start",
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": False})
+    laps = []
+
+    def progress(_):
+        laps.append(1)
+        if len(laps) == 2:
+            host.rows[eid]["start_failure"]["closed"] = True
+            host.rows[eid]["owner"] = "gone"
+            host.rows[eid]["state"] = "setup failed"
+
+    with pytest.raises(oc_agy.McpPreloadFailed) as caught:
+        oc_agy.wait_ready(host, eid, sleep=progress)
+    assert caught.value.execution_id == eid
+    assert len(laps) == 2
+
+
 def test_allocation_callback_records_native_identity_before_delivery(host):
     events = []
 
