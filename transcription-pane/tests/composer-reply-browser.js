@@ -978,6 +978,43 @@ globalThis.runComposerReplyBrowser = async function runComposerReplyBrowser(chec
         e.sends.rows[1].text.includes('It began: “Should we ship Friday?”') &&
         e.sends.rows[1].text.endsWith('**Summary of what I am following up on:**\n\n> ### Shipping Friday\n> Dan asked whether to ship Friday.\n\n**User says:**\n\nYes, Friday.'));
     });
+    await test(label + ' · Reply core controls and layout · independent message read', async () => {
+      const e = await create(layout);
+      const waitForMessage = async node => {
+        if (node.dataset.state !== 'reading') return;
+        await new Promise(resolve => {
+          const observer = new e.w.MutationObserver(() => {if (node.dataset.state !== 'reading') {observer.disconnect(); resolve();}});
+          observer.observe(node, {attributes: true});
+        });
+      };
+      e.open(TURN + '-message-read', {text: ''});
+      let message = e.q('.opc-msg');
+      check(label + ' · Reply core controls and layout · without row text the message reads independently while the box is already focused',
+        message.dataset.state === 'reading' && e.d.activeElement === e.box());
+      await waitForMessage(message);
+      const query = e.reads[0];
+      check(label + ' · Reply core controls and layout · the independent message uses its own exact key ref whole subject and smallest display budget',
+        e.reads.length === 1 && query.searchParams.get('key') === TURN + '-message-read' &&
+        query.searchParams.get('ref') === 'r.grouped' && query.searchParams.get('subject') === 'whole' &&
+        query.searchParams.get('budgetBytes') === '5120' &&
+        e.q('.opc-msg-text').textContent.includes('The retry bug is fixed.') &&
+        !e.q('.opc-msg-text').textContent.includes('A message from'));
+      e.close(); e.reopen();
+      check(label + ' · Reply core controls and layout · reopening uses only the existing page message memory and makes no second display read',
+        e.reads.length === 1 && e.q('.opc-msg').dataset.state === 'shown');
+      e.close(); e.contextFailure(409, {schemaVersion: 1, error: 'the item could not be read again'});
+      e.open(TURN + '-message-unavailable', {text: '', excerpt: 'It began like this'});
+      message = e.q('.opc-msg'); await waitForMessage(message);
+      check(label + ' · Reply core controls and layout · an unreadable message states the exact reader reason and its kept excerpt',
+        message.dataset.state === 'failed' &&
+        /can’t be shown here: the item could not be read again/.test(e.q('.opc-msg-said').textContent) &&
+        e.q('.opc-msg-text').textContent.includes('It began: “It began like this”'));
+      e.input('Still my exact current words.');
+      check(label + ' · Reply core controls and layout · a failed display read never stops input or removes its snapshot words',
+        e.d.activeElement === e.box() && e.shown().text === 'Still my exact current words.' &&
+        e.saved().pills.find(p => p.id === e.shown().id).text === 'Still my exact current words.' &&
+        e.models.rows.length === 0 && e.writers.rows.length === 0 && e.sends.rows.length === 0);
+    });
     await test(label + ' · Reply core controls and layout · pill switching and Plus', async () => {
       const e = await create(layout); e.open();
       await write(e, 'First words. Second words.', related('First topic', 'First words.') + '\n' + related('Second topic', 'Second words.'));
