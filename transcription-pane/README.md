@@ -602,6 +602,9 @@ a guarded host restart, then the guarded pane-server restart and a desktop/phone
 Under host load the inventory stays one walk: the Manager lists (desktop and phone) and the editor's target
 recovery ask the host for `role=Manager` only, and identical broad list walks share one host walk in the server (`ClaudeFacade._inventory_call`: a request
 arriving meanwhile waits for it; a walk slower than a second also answers identical requests for three seconds).
+The Programs inventory's existing poll skips a tick while that inventory is in flight.
+A failed inventory poll, including an expired snapshot, waits the ordinary ten seconds;
+there is no half-second retry burst. Deliberate refresh and the independent activity read are unchanged.
 The Programs and Manager list reads (and the phone's session finder) wait up to 45 s in the browser
 (`INVENTORY_BUDGET_MS`; `m.js` passes `budget:45000`), not 12 s, so a slow walk finishes instead of aborting and retrying.
 The live-scope selector is page-local (no URL/storage preference); reloading returns to 7 days. **⋯ → Star / Unstar** on a session

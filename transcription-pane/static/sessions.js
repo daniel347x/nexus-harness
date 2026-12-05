@@ -5211,7 +5211,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement and History's trimmed counts (loadTrimmed) (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A page may hold any number of rows. A first load paints its first page at once, then at most once every LIST_PAINT_MS while it walks (one coalesced repaint); a refresh matches its pages against one key set per walk, taken again only when another lane has replaced the list. A walk that completes paints at once and records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the existing poll skips an in-flight inventory and every failure waits the ordinary ten-second cadence, with no retry burst. Cards, Manager-family placement and trimmed counts retain their independent reads. A first load paints its first page at once then coalesces at LIST_PAINT_MS; a refresh matches pages against the current key set and a completed walk paints at once with state.listView. Native history and old-server fallback stay unchanged.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -5268,18 +5268,16 @@
         if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
         else {state.hostActivityAt=at;state.hostActivityFailure=null;}
         const ids=new Set(rows.map(row=>row.sessionRef));
-        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;
+        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.inventoryAt=at;
         state.listView=selectedView;inventory(); // the view this whole list was read for (🔒's count trusts only a whole Everything live)
         message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {due=null;if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         if(!withHistory && !rows.length)state.hostActivityFailure={at:Date.now(),error:String(e.message || e)};
-        // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
-        if(e.code===409)state.listRetry=(state.listRetry || 0)+1;
         message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}
       if(generation===state.listGeneration){
-        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+(state.listRetry>0 && state.listRetry<4?500:10000);controls();}
+        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();}
     }
     // @beacon[
     //   id=opc-pane@pollHostActivity,

@@ -103,6 +103,31 @@ function assertRenewalObserved(f,before){
       assert.ok(Object.hasOwn(run.renewal,field));
   }else assert.equal(run.lastError?.outcome,'changedBinding','The actual refused read starts the base repair path');
 }
+
+test('failed inventory polls wait ten seconds, and the existing clock skips a pending inventory',async()=>{
+  for(const failure of [409,502,'AbortError']) {
+    let reads=0,release;
+    const f=fixture(url=>{
+      if(!url.startsWith('/api/claude/sessions'))return;
+      reads++;
+      if(reads===1) {
+        if(failure==='AbortError'){const error=new Error('inert aborted read');error.name='AbortError';throw error;}
+        return new Response(JSON.stringify(env({error:'inert list failure',status:'read-failure'})),{status:failure});
+      }
+      return new Promise(resolve=>release=()=>resolve(env({sessions:[],status:'complete',hasMore:false})));
+    },{sidebarOnly:true});
+    f.setNow(100000);await f.api.list();
+    assert.equal(f.api.state.inventoryNextPoll,110000);
+    for(const now of [100500,101000,109999]){f.setNow(now);await f.api.poll();await f.flush();}
+    assert.equal(reads,1,'no retry burst after '+failure);
+    f.setNow(110000);await f.api.poll();await f.flush();
+    assert.equal(reads,2);assert.equal(f.api.state.inventoryBusy,true);
+    for(const now of [120000,122000,130000]){f.setNow(now);await f.api.poll();await f.flush();}
+    assert.equal(reads,2,'a slow inventory never stacks a second full-list poll');
+    release();await f.flush();
+    assert.equal(f.api.state.inventoryBusy,false);
+  }
+});
 test('U21 Show does not reopen or land on a different host row at the same sequence',async()=>{
   const rows=Array.from({length:100},(_,i)=>({...event(i),rowId:'uuid'+i,seq:i}));
   const f=fixture(url=>url.startsWith('/api/claude/events')?page(rows):undefined,{limits:{}});
