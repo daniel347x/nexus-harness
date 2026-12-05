@@ -180,6 +180,46 @@ class ErrorParts(unittest.TestCase):
         self.assertEqual(rows[0]["source"], "proxy+opencode")
         self.assertIn("Usage limit reached", rows[0]["detail"])
 
+    def test_xai_statusless_spending_limit_reingests_after_rules_change(self):
+        from usage_db_store import state_put
+        sdb = sqlite3.connect(self.src)
+        body = json.dumps({
+            "error": {
+                "message": "gRPC error: You have run out of credits or need a Grok subscription.",
+                "type": "api_error",
+                "code": "personal-team-blocked:spending-limit",
+            }
+        })
+        sdb.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)", (
+            "msg_xai_limit", "ses_xai", 1, int((T0 + 10) * 1000), int((T0 + 10) * 1000), "assistant", json.dumps({
+                "model": {"providerID": "xai", "id": "grok-4.7"}, "finish": "error",
+                "error": {"type": "provider.internal", "message": "personal-team-blocked:spending-limit: gRPC error",
+                          "response": {"body": body}}})))
+        sdb.commit()
+        sdb.close()
+        # Simulate a cursor that already scanned past T0+10 under older rules (no rules fingerprint).
+        state_put(self.db, "refusals-errors:" + str(self.src), {"since": T0 - 86400, "until": T0 + 3600})
+        receipt = refusals.ingest_error_parts(self.db, self.src, T0 - 600, T0 + 3600)
+        self.assertEqual(receipt["events"], 2)
+        xai = dict(self.db.execute("SELECT * FROM refusals WHERE id='opencode:msg_xai_limit'").fetchone())
+        self.assertEqual(xai["provider"], "xai")
+        self.assertIsNone(xai["http_status"])
+        self.assertEqual(xai["provider_code"], "personal-team-blocked:spending-limit")
+        self.assertEqual(xai["kind"], "window_used_up")
+        self.assertEqual(xai["model"], "grok-4.7")
+        # Re-running with the same rules fingerprint stays incremental and idempotent.
+        receipt2 = refusals.ingest_error_parts(self.db, self.src, T0 - 600, T0 + 3600)
+        self.assertEqual(receipt2.get("events", 0), 0)
+        # Re-scanning an earlier window after a narrow post-upgrade timer build still backfills.
+        state_put(self.db, "refusals-errors:" + str(self.src), {
+            "since": T0 + 1000, "until": T0 + 3600,
+            "rules": refusals.provider_table.refusal_rules_fingerprint(),
+        })
+        self.db.execute("DELETE FROM refusals WHERE id='opencode:msg_xai_limit'")
+        receipt3 = refusals.ingest_error_parts(self.db, self.src, T0 - 600, T0 + 3600)
+        self.assertEqual(receipt3["events"], 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM refusals WHERE provider='xai' AND kind='window_used_up'").fetchone()[0], 1)
+
 
 class GuardJournal(unittest.TestCase):
     def setUp(self):

@@ -288,10 +288,14 @@ def dump(args):
         store.db.close()
 
 
-def rows_eligibility(store, sid):
-    """Name sessions the pane cannot serve from rows in THIS snapshot, including pruned raw."""
+UNNAMED_EXCLUSION_KINDS = frozenset({
+    'replay-unreadable', 'rows-unreadable', 'rows-state-unreadable', 'rows-behind', 'rows-absent'})
+
+
+def rows_eligibility_detail(store, sid):
+    """Return (kind, reason) for sessions the pane cannot serve from rows in THIS snapshot."""
     if not store.get('sessions', sid):
-        return 'session-record-unavailable'
+        return 'session-record-unavailable', 'session-record-unavailable'
     # Check indexed stdout extents read-only, including unfinished sets. A pruned file is
     # reported as unreadable rather than disguising it as a still-running backfill.
     for generation, extent in store.db.execute(
@@ -300,23 +304,29 @@ def rows_eligibility(store, sid):
         try:
             with store.path(sid, generation, 'stdout').open('rb') as raw:
                 if extent is not None and os.fstat(raw.fileno()).st_size < extent:
-                    return 'raw-unreadable:short-stdout'
+                    return 'raw-unreadable', 'raw-unreadable:short-stdout'
         except OSError as error:
-            return 'raw-unreadable:' + type(error).__name__
+            return 'raw-unreadable', 'raw-unreadable:' + type(error).__name__
     row = store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
     if row is None:
-        return 'rows-absent'
+        return 'rows-absent', 'rows-absent'
     try:
         state = json.loads(row[0])
         status, built = state['status'], state['built_through']
     except (ValueError, KeyError, TypeError):
-        return 'rows-state-unreadable'
+        return 'rows-state-unreadable', 'rows-state-unreadable'
     if status != 'complete':
-        return 'rows-' + str(status)
+        return 'rows-status', 'rows-' + str(status)
     newest = store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
     if built != newest:
-        return 'rows-behind'
+        return 'rows-behind', 'rows-behind'
     return None
+
+
+def rows_eligibility(store, sid):
+    """Name sessions the pane cannot serve from rows in THIS snapshot, including pruned raw."""
+    detail = rows_eligibility_detail(store, sid)
+    return detail[1] if detail is not None else None
 
 
 def file_sha256(path):
@@ -362,29 +372,32 @@ def live_read_only(args):
     store = open_copy(storage.Store, directory, raw_root)
     try:
         sids = session_ids(store, args.sessions)
-        included, excluded = [], []
+        included, excluded_items = [], []
         for sid in sids:
-            reason = rows_eligibility(store, sid)
-            if reason is None:
+            detail = rows_eligibility_detail(store, sid)
+            if detail is None:
                 included.append(sid)
             else:
-                excluded.append({'sid': sid, 'reason': reason})
+                kind, reason = detail
+                excluded_items.append((kind, {'sid': sid, 'reason': reason}))
                 print(f'EXCLUDED {sid}: {reason}', flush=True)
         replay, rows = out_dir / 'replay.jsonl', out_dir / 'rows.jsonl'
-        unreadable = {}
-        write_dump(reader, live, store, included, 'replay', replay, unreadable)
-        write_dump(reader, live, store, included, 'rows', rows, unreadable)
+        replay_unreadable, rows_unreadable = {}, {}
+        write_dump(reader, live, store, included, 'replay', replay, replay_unreadable)
+        write_dump(reader, live, store, included, 'rows', rows, rows_unreadable)
+        unreadable = {**replay_unreadable, **rows_unreadable}
+        unreadable_kinds = {**{sid: 'replay-unreadable' for sid in replay_unreadable},
+                            **{sid: 'rows-unreadable' for sid in rows_unreadable}}
         if unreadable:
             for sid, reason in sorted(unreadable.items()):
-                excluded.append({'sid': sid, 'reason': reason})
+                excluded_items.append((unreadable_kinds[sid], {'sid': sid, 'reason': reason}))
                 print(f'EXCLUDED {sid}: {reason}', flush=True)
             included = [sid for sid in included if sid not in unreadable]
             for path in (replay, rows):
                 omit_unreadable(path, unreadable)
         result = compare(replay, rows) if included else 1
-        unnamed = [item for item in excluded if
-            item['reason'].startswith(('replay-unreadable:', 'rows-unreadable:')) or
-            item['reason'] in ('rows-state-unreadable', 'rows-behind', 'rows-absent')]
+        excluded = [item for _, item in excluded_items]
+        unnamed = [item for kind, item in excluded_items if kind in UNNAMED_EXCLUSION_KINDS]
         if unnamed:
             print('FAILED: exclusions health does not name: ' + json.dumps(unnamed, sort_keys=True), flush=True)
             if result == 0:

@@ -19,6 +19,7 @@ Attempts are kept in ``seats_recoveries`` (role · at · tenure · outcome · de
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import time
@@ -78,20 +79,28 @@ class Walls:
         return family if family and self.bands.get(family) == "wall" else None
 
 
+@dataclass(frozen=True)
+class StepResult:
+    """Typed outcome of one recovery pass: rendered lines, per-role outcome codes, and whether any start failed."""
+    lines: list[str]
+    failed: bool
+    outcomes: tuple[tuple[str, str], ...] = ()
+
+
 # @beacon[
 #   id=engine-seats@recover,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing, nor does a hand-over that could not reach Workflowy under the keeper's deadline before it wrote anything (it waits for the next look); a stood-down role is left alone.,
+#   comment=The keeper's recovery step (§14.2): a held role's holder proved gone (the host's gone or archived with nothing to resume, OpenCode 404) or at its family's wall is handed over (ladder seat, template page, start; ending recovered; compare-and-swap on the tenure read), at most once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside that window, or a failed start, goes to the primary at once. Unknown liveness decides nothing, nor does a hand-over that could not reach Workflowy under the keeper's deadline before it wrote anything (it waits for the next look); a stood-down role is left alone. step_result returns the typed StepResult; step returns its lines.,
 # ]
-def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None, dry_run: bool = False) -> list[str]:
-    """One recovery look over the held roles → what it did (``dry_run``: what it would do, writing and sending
-    nothing). ``alive(session) → (bool | None, why, model)`` and ``wall(model, agent) → family | None`` replace the
-    backend and posture reads; ``starter`` the world of handover."""
+def step_result(seats, *, now: float | None = None, alive=None, wall=None, starter=None,
+                dry_run: bool = False) -> StepResult:
+    """One recovery look over the held roles → typed :class:`StepResult` (``lines``, ``failed``, ``outcomes``)."""
     now = time.time() if now is None else now
     alive, wall = alive or _alive, wall if wall is not None else Walls()
     ensure(seats.store)
     did: list[str] = []
+    outcomes: list[tuple[str, str]] = []
     for name, decl in seats.roles.roles.items():
         if decl.how != "held":
             continue
@@ -100,11 +109,13 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
             continue   # stood down (the Manager's stop) or never held: left alone
         live, why, model = alive(holder.session)
         if live is None:
+            outcomes.append((name, "unknown_liveness"))
             if dry_run:
                 did.append(f"{name}: {holder.title} left alone: {why} (an unreadable source decides nothing)")
             continue   # an unreadable source decides nothing
         family = wall(model, holder.agent) if live else None
         if live and not family:
+            outcomes.append((name, "alive"))
             if dry_run:
                 did.append(f"{name}: {holder.title} left alone: {why}")
             continue
@@ -112,6 +123,7 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
         last = next(iter(attempts(seats.store, name)), None)
         if dry_run:
             inside = last is not None and now - last["at"] < WINDOW
+            outcomes.append((name, "dry_run_told" if inside else "dry_run_recover"))
             did.append(f"{name}: {holder.title} {reason}; would " + ("tell the primary (a second failure inside 30 "
                        "minutes)" if inside else "hand it over (recovered)"))
             continue
@@ -123,13 +135,17 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
                         f"stop {name}`).")
                 _record(seats, name, now, holder.number, "told", {"reason": reason, "told": _now(seats, name, text,
                                                                                                holder, "twice")})
+                outcomes.append((name, "told"))
                 did.append(f"{name}: {holder.title} {reason}; second failure inside 30 minutes, told the primary")
+            else:
+                outcomes.append((name, "suppressed"))
             continue
         try:
             done = seats.hand_over(name, expect=holder.number, ending="recovered", starter=starter, now=now)
         except Exception as error:  # noqa: BLE001 — a failed start changes nothing; the Manager hears of it at once
             if isinstance(error, WorkflowyUnreachable) and not error.outcome_unknown:
                 # the keeper's deadline before anything was written: no attempt, nobody told; the next look tries again
+                outcomes.append((name, "waits"))
                 did.append(f"{name}: {holder.title} {reason}; recovery waits: {error}")
                 continue
             why_not = " ".join(str(error).split())[:300]
@@ -138,14 +154,23 @@ def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None
                     "when the cause is fixed.")
             _record(seats, name, now, holder.number, "failed", {"reason": reason, "error": why_not,
                                                                  "told": _now(seats, name, text, holder, "failed")})
+            outcomes.append((name, "failed"))
             did.append(f"{name}: {holder.title} {reason}; the successor's start failed, told the primary")
             continue
         seat = f" on {done.agent}" + (f" ({done.pick})" if done.pick else "") if done.agent else ""
         text = f"The {name} was recovered: {holder.title} {reason}; {done.title} holds it now{seat}."
         _record(seats, name, now, holder.number, "recovered", {"reason": reason, "successor": done.title,
                                                                 "told": _later(seats, text, now)})
+        outcomes.append((name, "recovered"))
         did.append(f"{name}: {holder.title} {reason}; recovered: {done.title}{seat}")
-    return did
+    return StepResult(lines=did, failed=any(status == "failed" for _role, status in outcomes), outcomes=tuple(outcomes))
+
+
+def step(seats, *, now: float | None = None, alive=None, wall=None, starter=None, dry_run: bool = False) -> list[str]:
+    """One recovery look over the held roles → what it did (``dry_run``: what it would do, writing and sending
+    nothing). ``alive(session) → (bool | None, why, model)`` and ``wall(model, agent) → family | None`` replace the
+    backend and posture reads; ``starter`` the world of handover."""
+    return step_result(seats, now=now, alive=alive, wall=wall, starter=starter, dry_run=dry_run).lines
 
 
 def _record(seats, role, at, tenure, outcome, detail) -> None:

@@ -431,3 +431,13 @@ def test_collection_reclassifies_counts_without_calling_an_allocator(tmp_path, m
     assert report["totals"]["critical_pause_executions"] == 1
     assert report["totals"]["candidate_fundable_pauses"] == 0
     assert (tmp_path / "collection-receipt.json").is_file()
+
+
+def test_whole_look_fallback_uses_typed_solver_and_native_fields_not_notes():
+    from allocator_stability.chain import _whole_look_fallback
+    assert _whole_look_fallback({"decider": "solver", "notes": ["solver: fallback"]}, [{"allocation": False}]) is False
+    assert _whole_look_fallback({"decider": "greedy", "solver": {"status": "infeasible", "fallback": True}, "notes": []}) is True
+    assert _whole_look_fallback({"decider": "last", "solver": {"status": "no_solver", "fallback": True}, "notes": ["reworded"]}) is True
+    assert _whole_look_fallback({"decider": "greedy", "solver": {"status": "ok", "fallback": False}, "notes": ["solver: x"]}) is False
+    assert _whole_look_fallback({"decider": "greedy", "notes": ["reworded"]}, [{"allocation": False}]) is True
+    assert _whole_look_fallback({"decider": "greedy", "notes": ["reworded"]}, [{"allocation": True}]) is False

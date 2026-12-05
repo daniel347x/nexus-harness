@@ -24,7 +24,8 @@
 const opcTeamsBreak = (() => {
   const SLOTS = 10;
   const KEYS = {speakers:'teams_message_speakers', active:'teams_message_active_speakers', date:'teams_message_date',
-    last:'teams_message_last_speaker_index', known:'teams_message_known_speakers'};
+    last:'teams_message_last_speaker_index', known:'teams_message_known_speakers',
+    defaultSlot:'teams_message_default_speaker_index'};
   const ADD = ' add';  // the "＋ Add new…" option of a slot's dropdown (names are trimmed, so never this)
   const ui = {};        // the one dialog and its parts, built on first open
   // chosen: position in `active`; chosenSlot: its slot, so a re-render keeps the same speaker.
@@ -48,12 +49,15 @@ const opcTeamsBreak = (() => {
     }
     return out;
   }
-  // Which active speaker the popover preselects (the widget's rule): two → the one not used last;
-  // three or more → the first whose name contains "dan", else the first; one → it; none → -1.
-  function pickSpeaker(list, lastIndex) {
+  // Which active speaker the popover preselects: two → the one not used last;
+  // three or more → the stored default slot when active, else the first; one → it; none → -1.
+  function pickSpeaker(list, lastIndex, defaultIndex = -1) {
     if (!list.length) return -1;
     if (list.length === 2) { const at = list.findIndex(s => s.index === lastIndex); return at === -1 ? 0 : (at + 1) % 2; }
-    if (list.length >= 3) { const at = list.findIndex(s => s.name.toLowerCase().includes('dan')); return at === -1 ? 0 : at; }
+    if (list.length >= 3 && Number.isInteger(defaultIndex) && defaultIndex >= 0) {
+      const at = list.findIndex(s => s.index === defaultIndex);
+      if (at !== -1) return at;
+    }
     return 0;
   }
   function today() {
@@ -73,9 +77,14 @@ const opcTeamsBreak = (() => {
     while (checked.length < SLOTS) checked.push(false);
     const known = readJSON(KEYS.known).filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
     for (const name of slots) if (name && !known.includes(name)) known.push(name);  // a slot always shows its name
-    let date = null, last = -1;
-    try { date = localStorage.getItem(KEYS.date); last = parseInt(localStorage.getItem(KEYS.last) || '-1', 10); } catch (_) {}
-    return {slots, checked, known, date: date || today(), last: Number.isInteger(last) ? last : -1};
+    let date = null, last = -1, defaultSlot = -1;
+    try {
+      date = localStorage.getItem(KEYS.date);
+      last = parseInt(localStorage.getItem(KEYS.last) || '-1', 10);
+      defaultSlot = parseInt(localStorage.getItem(KEYS.defaultSlot) || '-1', 10);
+    } catch (_) {}
+    const validDefault = Number.isInteger(defaultSlot) && defaultSlot >= 0 && defaultSlot < SLOTS ? defaultSlot : -1;
+    return {slots, checked, known, date: date || today(), last: Number.isInteger(last) ? last : -1, defaultSlot: validDefault};
   }
   function store(pairs) {
     try { for (const [key, value] of pairs) localStorage.setItem(key, value); return true; }
@@ -83,7 +92,7 @@ const opcTeamsBreak = (() => {
   }
   function saveSettings() {
     store([[KEYS.speakers, JSON.stringify(settings.slots)], [KEYS.active, JSON.stringify(settings.checked)],
-      [KEYS.known, JSON.stringify(settings.known)]]);
+      [KEYS.known, JSON.stringify(settings.known)], [KEYS.defaultSlot, String(settings.defaultSlot)]]);
   }
 
   // ---------------------------------------------------------------- the popover
@@ -144,7 +153,15 @@ const opcTeamsBreak = (() => {
         saveSettings(); renderSlots(); renderKnown(); renderRadios();
         ui.slots.querySelectorAll('select')[i].focus();
       });
-      ui.slots.append(el('div', {class: 'tb-slot'}, check, pick));
+      const isDefault = settings.defaultSlot === i;
+      const star = el('button', {type: 'button', class: 'tb-default', text: isDefault ? '★' : '☆',
+        'aria-pressed': String(isDefault), title: 'Default speaker when 3 or more are active',
+        'aria-label': 'Default speaker for slot ' + (i + 1) + ' when 3 or more are active'});
+      star.addEventListener('click', () => {
+        settings.defaultSlot = settings.defaultSlot === i ? -1 : i;
+        saveSettings(); renderSlots(); renderRadios(true);
+      });
+      ui.slots.append(el('div', {class: 'tb-slot'}, check, pick, star));
     }
   }
   function renderKnown() {
@@ -154,6 +171,7 @@ const opcTeamsBreak = (() => {
         if (!confirm('Delete "' + name + '" from saved names?')) return;
         settings.known = settings.known.filter(n => n !== name);
         settings.slots = settings.slots.map(n => n === name ? '' : n);
+        if (settings.defaultSlot >= 0 && !settings.slots[settings.defaultSlot]) settings.defaultSlot = -1;
         saveSettings(); renderSlots(); renderKnown(); renderRadios();
       });
       return el('span', {class: 'tb-chip'}, name, forget);
@@ -162,7 +180,7 @@ const opcTeamsBreak = (() => {
   function renderRadios(repick = false) {
     active = activeSpeakers(settings.slots, settings.checked);
     const kept = active.findIndex(s => s.index === chosenSlot);
-    const start = repick || kept === -1 ? pickSpeaker(active, settings.last) : kept;
+    const start = repick || kept === -1 ? pickSpeaker(active, settings.last, settings.defaultSlot) : kept;
     ui.radios.replaceChildren(...active.map((speaker, at) => {
       const radio = el('button', {type: 'button', class: 'tb-radio', role: 'radio'},
         ...(at < 9 ? [el('span', {class: 'tb-key', text: String(at + 1), 'aria-hidden': 'true'})] : []), speaker.name);

@@ -354,11 +354,16 @@ def test_claude_unknown_scoped_shares_are_not_invented():
 
 def test_normalize_claude_auth_rate_refresh_and_expired_window():
     account = make_account("claude", "missing")
-    raw = {"ok": False, "needs_login": True, "local_auth_error": True,
-           "error": "no usable enrolled native login", "account": {"label": "missing"}}
+    raw = {"ok": False, "needs_login": True, "local_auth_error": True, "not_enrolled": True,
+           "error": "reworded missing-login detail", "account": {"label": "missing"}}
     result = subs.normalize_claude(account, raw, subs.Context(now=NOW))
     assert result["status"] == "auth_needed"
     assert "claude_accounts enroll missing" in result["error"]
+    # Without typed not_enrolled/enrollment_status, old wording alone stays ordinary login guidance.
+    ordinary = subs.normalize_claude(account, {"ok": False, "needs_login": True, "local_auth_error": True,
+                                               "error": "no usable enrolled native login",
+                                               "account": {"label": "missing"}}, subs.Context(now=NOW))
+    assert "claude_accounts login missing" in ordinary["error"]
     limited = subs.normalize_claude(account, {"ok": False, "rate_limited": True, "retry_at": NOW + 30}, subs.Context(now=NOW))
     assert limited["status"] == "rate_limited" and limited["retry_at"] == NOW + 30
     refreshing = subs.normalize_claude(account, {"ok": False, "refresh_triggered": True}, subs.Context(now=NOW))
@@ -631,3 +636,9 @@ def test_no_secret_in_any_cli_output(tmp_path, monkeypatch, capsys):
     assert secret not in output
     assert "Bearer <redacted>" in output
     assert "/api/credential" not in output
+
+
+def test_quota_state_uses_typed_error_kind_not_registry_words():
+    assert subs._quota_state({"error_kind": "registry_invalid", "error": "completely reworded"}) == "invalid"
+    assert subs._quota_state({"quota_state": "invalid", "error": "reworded"}) == "invalid"
+    assert subs._quota_state({"error": "invalid malformed registry json unknown field"}) == "unknown"

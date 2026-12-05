@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -671,6 +672,16 @@ def _is_known_refusal_code(code: str | None, *, provider: str | None = None) -> 
         if entry and (entry.get("log") or entry.get("proxy")):
             return True
     return False
+
+
+REFUSAL_RULES_VERSION = 1
+
+
+def refusal_rules_fingerprint() -> str:
+    """Stable digest of the unified refusal table and error-part admission version."""
+    canonical = json.dumps(load_provider_data()["refusals"], sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"{REFUSAL_RULES_VERSION}:{digest}"
 
 
 # @beacon[

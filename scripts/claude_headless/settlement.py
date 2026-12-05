@@ -25,11 +25,64 @@ def native_turn_over(record):
             and not record.get('native_queued_turns') and not record.get('pending_native_requests'))
 
 
+_MARKER_HOLDS = (
+    ('setting_control_pending', 'settings control pending (native applied readback unfinished)', True),
+    ('settings_mismatch', 'effective settings unverified or mismatched', True),
+    ('native_retry_active', 'native retry active', False),
+    ('background_unsettled', 'background tasks unsettled', False),
+    ('background_tasks', 'registered background task(s) present', False),
+    ('native_wake_pending', 'a background task ended; its wake-up turn is due', True),
+    ('pending_recovery', 'a scheduled recovery is pending', False),
+    ('protocol_attention', 'protocol attention; work evidence is incomplete', True),
+    ('pending_native_requests', 'native permission/dialog request awaiting delivery', False),
+    ('native_queued_turns', 'native queued turn(s) pending', False),
+    ('financial_route_attention', 'native financial route attention', True),
+    ('stdout_eof', 'native reply channel EOF', False),
+)
+
+
+def _settlement_holds(record, *, require_native=None, ignore_control=None, automatic=True):
+    """Typed ``(code, explanation, advisory)`` holds for a process close/collection/restart check."""
+    holds = []
+    pending = record.get('pending_message_uuids') or []
+    if pending:
+        holds.append(('pending_message_uuids', f'accepted input awaiting a result ({len(pending)} message UUID(s))', False))
+    for key, explanation, advisory in _MARKER_HOLDS:
+        if record.get(key) and (automatic or not advisory):
+            holds.append((key, explanation, advisory))
+    controls = [rid for rid in record.get('pending_control_requests', []) if rid != ignore_control]
+    if controls and automatic:
+        holds.append(('pending_control_requests', 'native control reply pending', True))
+    if record.get('infrastructure_error'):
+        holds.append(('infrastructure_error',
+                      f"host-reported durability failure: {record['infrastructure_error']} (once storage works "
+                      "again, the host's clear_infrastructure_error releases it)", False))
+    if record.get('owner') in ('unknown', 'draining') or record.get('state') == 'ownership_unknown':
+        holds.append(('ownership_uncertainty', 'native ownership uncertainty', False))
+    if record.get('native_session_state') in ('running', 'requires_action'):
+        holds.append(('native_turn_active', 'native turn or required action in progress', False))
+    # Pre-state-push generations retain their explicit operator-close compatibility. They are
+    # NEVER collector eligible. New generations and all collector decisions require native proof.
+    if require_native is None:
+        require_native = record.get('native_state_required', False)
+    if require_native:
+        if record.get('native_session_state') != 'idle':
+            holds.append(('native_not_idle', 'native session state is not verified idle', False))
+        if record.get('background_level_known') is not True and (automatic or not never_tasked(record)):
+            holds.append(('background_level_unknown', 'native background task level is unknown', False))
+        # An operator may also close a process the host blocked for auth/financial reasons:
+        # closing it is the safe direction, and a blocked state is never cleared otherwise.
+        closable = ('ready',) if automatic else ('ready', 'launch_blocked')
+        if record.get('state') not in closable or record.get('owner') != 'host':
+            holds.append(('transport_not_ready', 'native transport is not a ready owned process', False))
+    return holds
+
+
 # @beacon[
 #   id=opc@process_settlement_blockers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared close/collector/restart holds; durable escalations are review-only and survive collection. Automatic collection retains the other marker holds; operator close/restart reports non-work markers. Silence is never settlement.,
+#   comment=Shared close/collector/restart holds via typed hold codes and advisory flags; durable escalations are review-only and survive collection. Automatic collection retains the other marker holds; operator close/restart reports advisory markers by their typed flag. Silence is never settlement.,
 # ]
 def settlement_blockers(record, *, require_native=None, ignore_control=None, automatic=True):
     """Reasons a process must not be closed now.
@@ -42,51 +95,8 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
     they never block collection or reset its settled age, and remain pending after EOF. The
     automatic collector retains every other hold below.
     """
-    reasons = []
-    pending = record.get('pending_message_uuids') or []
-    if pending:
-        reasons.append(f'accepted input awaiting a result ({len(pending)} message UUID(s))')
-    for key, explanation, advisory in (
-        ('setting_control_pending', 'settings control pending (native applied readback unfinished)', True),
-        ('settings_mismatch', 'effective settings unverified or mismatched', True),
-        ('native_retry_active', 'native retry active', False),
-        ('background_unsettled', 'background tasks unsettled', False),
-        ('background_tasks', 'registered background task(s) present', False),
-        ('native_wake_pending', 'a background task ended; its wake-up turn is due', True),
-        ('pending_recovery', 'a scheduled recovery is pending', False),
-        ('protocol_attention', 'protocol attention; work evidence is incomplete', True),
-        ('pending_native_requests', 'native permission/dialog request awaiting delivery', False),
-        ('native_queued_turns', 'native queued turn(s) pending', False),
-        ('financial_route_attention', 'native financial route attention', True),
-        ('stdout_eof', 'native reply channel EOF', False),
-    ):
-        if record.get(key) and (automatic or not advisory):
-            reasons.append(explanation)
-    controls = [rid for rid in record.get('pending_control_requests', []) if rid != ignore_control]
-    if controls and automatic:
-        reasons.append('native control reply pending')
-    if record.get('infrastructure_error'):
-        reasons.append(f"host-reported durability failure: {record['infrastructure_error']} (once storage works "
-                       "again, the host's clear_infrastructure_error releases it)")
-    if record.get('owner') in ('unknown', 'draining') or record.get('state') == 'ownership_unknown':
-        reasons.append('native ownership uncertainty')
-    if record.get('native_session_state') in ('running', 'requires_action'):
-        reasons.append('native turn or required action in progress')
-    # Pre-state-push generations retain their explicit operator-close compatibility. They are
-    # NEVER collector eligible. New generations and all collector decisions require native proof.
-    if require_native is None:
-        require_native = record.get('native_state_required', False)
-    if require_native:
-        if record.get('native_session_state') != 'idle':
-            reasons.append('native session state is not verified idle')
-        if record.get('background_level_known') is not True and (automatic or not never_tasked(record)):
-            reasons.append('native background task level is unknown')
-        # An operator may also close a process the host blocked for auth/financial reasons:
-        # closing it is the safe direction, and a blocked state is never cleared otherwise.
-        closable = ('ready',) if automatic else ('ready', 'launch_blocked')
-        if record.get('state') not in closable or record.get('owner') != 'host':
-            reasons.append('native transport is not a ready owned process')
-    return reasons
+    return [explanation for _code, explanation, _advisory in _settlement_holds(
+        record, require_native=require_native, ignore_control=ignore_control, automatic=automatic)]
 
 
 def never_tasked(record):
@@ -105,10 +115,9 @@ def never_tasked(record):
 
 
 def settlement_advisories(record, *, ignore_control=None):
-    """What an operator close/restart reports without blocking; escalations never block collection either."""
-    full = settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=True)
-    held = set(settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=False))
-    advisories = [reason for reason in full if reason not in held]
+    """What an operator close/restart reports without blocking; selected by each hold's typed advisory flag."""
+    advisories = [explanation for _code, explanation, advisory in _settlement_holds(
+        record, ignore_control=ignore_control, require_native=False, automatic=True) if advisory]
     if record.get('pending_escalations'):
         advisories.append('pending escalation(s) awaiting operator disposition')
     return advisories

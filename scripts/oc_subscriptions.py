@@ -963,8 +963,9 @@ def _claude_balances(raw: dict) -> list[dict]:
 def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
     """Normalize account-bound quota and sign-in facts without joining their different clocks."""
     transformed = dict(raw)
-    error_text = str(raw.get("error") or "").lower()
-    not_enrolled = "not enrolled" in error_text or "no usable enrolled native login" in error_text
+    not_enrolled = (raw.get("not_enrolled") is True
+                    or raw.get("enrollment_status") == "not_enrolled"
+                    or raw.get("status") == "not_enrolled")
     annual_fallback = isinstance(raw.get("monthly"), dict)
     if raw.get("status") == "disabled":
         status = "disabled"
@@ -984,10 +985,11 @@ def normalize_claude(account: Account, raw: dict, ctx: Context) -> dict:
     else:
         status = "unavailable"
     error = raw.get("error")
-    if status == "auth_needed" and error and "claude_accounts enroll" not in str(error):
+    if status == "auth_needed" and error and not raw.get("login_hint_added"):
         command = (f"enroll {account.label} --email EMAIL" if not_enrolled and "login" not in raw
                    else f"login {account.label}")
-        error = f"{error}; run oc.sh claude_accounts {command}"
+        if f"oc.sh claude_accounts {command}" not in str(error):
+            error = f"{error}; run oc.sh claude_accounts {command}"
     stamp = raw.get("account") if isinstance(raw.get("account"), dict) else {}
     extra = raw.get("extra_usage") if isinstance(raw.get("extra_usage"), dict) else {}
     transformed.update({
@@ -1041,6 +1043,11 @@ def _chatgpt_window(row: Any) -> dict | None:
 
 def _quota_state(raw: dict) -> str:
     stamp = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+    explicit = stamp.get("quota_state") or raw.get("quota_state")
+    if explicit in ("mapped", "unmapped", "unverified", "invalid", "unknown"):
+        return explicit
+    if raw.get("error_kind") == "registry_invalid" or stamp.get("error_kind") == "registry_invalid":
+        return "invalid"
     binding = str(stamp.get("binding") or "")
     if "UNVERIFIED" in binding.upper():
         return "unverified"
@@ -1048,8 +1055,7 @@ def _quota_state(raw: dict) -> str:
         return "mapped"
     if stamp.get("label"):
         return "unmapped"
-    detail = str(stamp.get("detail") or raw.get("error") or "").lower()
-    return "invalid" if "registry" in detail and any(w in detail for w in ("invalid", "malformed", "json", "unknown field")) else "unknown"
+    return "unknown"
 
 
 # @beacon[

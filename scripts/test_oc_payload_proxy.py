@@ -119,27 +119,67 @@ def test_manager_sessions_get_the_1h_ttl_everything_else_keeps_cache_ttl():
                                                                      "cache_control": {"type": "ephemeral"}}]}]}).encode()
     saved = dict(proxy.FEATURES)
     try:
-        proxy.FEATURES.update({"cache_ttl": "5m", "manager_cache_ttl": "1h"})
-        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"))
-        assert summary["manager"] is True and summary["ttl_rewritten"] == "1h"
+        proxy.FEATURES.update({"cache_ttl": "5m", "manager_cache_ttl": "1h", "conductor_cache_ttl": "1h"})
+        new, summary = proxy.transform_messages_body(body("Arbitrary reworded prompt"), {"x-oc-agent": "manager"})
+        assert summary["manager"] is True and summary["conductor"] is False and summary["agent"] == "manager"
+        assert summary["ttl_rewritten"] == "1h"
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
         assert all(b["cache_control"]["ttl"] == "1h" for b in json.loads(new)["system"])
-        new, summary = proxy.transform_messages_body(body("You are a dispatched worker"))
-        assert summary["manager"] is False and {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        proxy.FEATURES["manager_cache_ttl"] = "off"
-        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"))
+        # System text alone never grants manager/conductor 1h TTL without the typed agent header.
+        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"), {"x-oc-agent": "quick-opus55-high"})
+        assert summary["manager"] is False and summary["conductor"] is False
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        # Conductors wait on workers for many minutes: their own 1h exception, keyed on conductor.md's opening.
-        conductor = (proxy.HERE.parent / "agents" / "agent" / "conductor.md").read_text(encoding="utf-8")
-        assert proxy.FEATURES["conductor_marker"] in conductor
-        new, summary = proxy.transform_messages_body(body(proxy.FEATURES["conductor_marker"] + " (rest of prompt)"))
-        assert summary["conductor"] is True and summary["manager"] is False
+        proxy.FEATURES["manager_cache_ttl"] = "off"
+        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-agent": "manager"})
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
+        # Conductors wait on workers for many minutes: their own 1h exception, keyed on typed agent identity.
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
+        assert summary["conductor"] is True and summary["manager"] is False and summary["agent"] == "conductor"
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
         proxy.FEATURES["conductor_cache_ttl"] = "off"
-        new, summary = proxy.transform_messages_body(body(proxy.FEATURES["conductor_marker"]))
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
     finally:
         proxy.FEATURES.clear(); proxy.FEATURES.update(saved)
+
+
+def test_private_agent_header_drives_ttl_and_is_stripped_before_upstream(run_proxy):
+    seen = []
+
+    class Capture(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a):
+            pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen.append({"headers": list(self.headers.items()), "body": self.rfile.read(n)})
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Capture)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = run_proxy(f"http://127.0.0.1:{srv.server_address[1]}")
+        payload = json.dumps({"model": "claude-opus-5-5", "max_tokens": 10,
+                              "system": [{"type": "text", "text": "prompt", "cache_control": {"type": "ephemeral"}}],
+                              "messages": [{"role": "user", "content": "hi"}]}).encode()
+        req = urllib.request.Request(
+            base + "/v1/messages", data=payload, method="POST",
+            headers={"Content-Type": "application/json", "x-oc-agent": "manager"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 200
+        assert len(seen) == 1
+        assert "x-oc-agent" not in {k.lower() for k, _ in seen[0]["headers"]}
+        sent = json.loads(seen[0]["body"])
+        assert sent["system"][0]["cache_control"]["ttl"] == "1h"
+    finally:
+        srv.shutdown()
 
 
 def test_route_mapping():

@@ -73,7 +73,6 @@ LOG_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/cla
 SCHEMA_VERSION = 1
 BACKEND = 'claude-accounts'
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
-ATTEMPT = re.compile(r'^=== attempt [0-9]+ [^\n]* exit (-?[0-9]+)\s*$', re.M)
 PHASES = ('waiting', 'switching', 'starting', 'recovering', 'active', 'restored', 'recovery_required',
           'refused', 'failed', 'unknown', 'cancelled')
 TERMINAL = ('active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled')
@@ -571,21 +570,6 @@ class AccountSwitch:
         except OSError:
             return ''
 
-    @staticmethod
-    def _last_attempt(text):
-        matches = ATTEMPT.findall(text)
-        return int(matches[-1]) if matches else None
-
-    @staticmethod
-    def _last_output(text):
-        """The wrapper's last line after the final attempt header: its own refusal/failure reason."""
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        for line in reversed(lines):
-            if line.startswith('=== attempt'):
-                break
-            return line  # retain exact owner/task/reason; a task may be after a long session label
-        return None
-
     def _public_operation(self, record):
         """Query-only receipt + worker/gate projection; no PID/log/exit/selector-only success."""
         with self.lock:
@@ -627,28 +611,23 @@ class AccountSwitch:
             exit_code = self._exit_code(record)
             if exit_code is not None:
                 record['exitCode'] = exit_code
-            tail = self._tail()
-            attempt = self._last_attempt(tail)
             running = self.alive(record.get('pid'), record.get('procStart')) if record.get('pid') else False
-            code = exit_code if exit_code is not None else attempt
             target = record['account']
             detail = ''
             if running:
                 phase = 'switching' if gate_phase == 'stopping' else 'waiting'
-            elif code == 3:
+            elif exit_code == 3:
                 phase = 'refused'
                 detail = 'the helper reported refusal; exact effect evidence unavailable — query this operation ID'
-            elif code == 2:
+            elif exit_code == 2:
                 phase = 'refused'
                 detail = ('the restart command rejected the request (usage); nothing was signalled')
             else:
                 phase = 'unknown'
                 detail = 'operation evidence is pending/unknown; query this same ID, never submit another switch to recover a reply'
             if not detail:
-                reason = self._last_output(tail) if phase == 'waiting' else None
-                detail = {'waiting': (f'waiting to switch to {target}: {reason}' if reason else
-                                      f'inspecting Claude owners and observation waits before switching to {target}'),
-                           'switching': f'stopping admission won for {target}; host exit/service/Manager readiness not yet proved'}.get(phase, '')
+                detail = {'waiting': f'inspecting Claude owners and observation waits before switching to {target}',
+                          'switching': f'stopping admission won for {target}; host exit/service/Manager readiness not yet proved'}.get(phase, '')
             if phase in TERMINAL:
                 record.update(phase=phase, detail=detail, finishedAt=self.clock(), updatedAt=self.clock())
                 self._save(record, select=False)

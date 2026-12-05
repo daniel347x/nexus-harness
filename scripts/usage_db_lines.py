@@ -51,8 +51,6 @@ ONE_LINE_KINDS = {"job": "job: one line", "manager": "Manager conversation: one 
 
 _PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*")            # the launch title's `[ap:PROG]-NNN ` prefix
 _HANDLES = re.compile(r"\[ap:[A-Za-z0-9]+\]|\b[0-9a-f]{8}\b")    # socket handles and commit or UUID segments
-_REMEDIATION = re.compile(r"·\s*REMEDIATION\s*·")
-_QUICK_REST = re.compile(r"·\s*QUICK\s*·\s*(.*)$")
 _PIECES = (   # (pattern, name) — the leftmost match names the component
     (re.compile(r"\bChain\s+(\d+)(?:[\s·,]*(?:r|round\s*)(\d+)\b)?", re.I),
      lambda m: f"Chain {int(m[1])}" + (f" · r{int(m[2])}" if m[2] else "")),
@@ -117,10 +115,9 @@ def component_named(title, kind) -> str | None:
     return None
 
 
-def kind_of(row_code, seat_role, title) -> tuple[str, str]:
-    """(kind, basis) of a session's own work: its row's family, else its seat role, else a role-less title's Toolkit
-    words (`Findings`, `Audit N` → audit; `stage 0`, `Leg N` → implementation); the REMEDIATION marker the launcher
-    puts in a title whose socket sits in a Chain turns building and auditing into remediation."""
+def kind_of(row_code, seat_role, title=None) -> tuple[str, str]:
+    """(kind, basis) of a session's own work from typed metadata only: its launch-stamp row family (``ROW_KINDS``,
+    with ``IMPL.repair_chain`` as remediation), else its seat role (``SEAT_KINDS``); role-less titles stay unknown."""
     kind, basis = None, None
     if isinstance(row_code, str) and row_code:
         family = row_code.split(".", 1)[0].upper()
@@ -130,16 +127,7 @@ def kind_of(row_code, seat_role, title) -> tuple[str, str]:
             kind, basis = ROW_KINDS[family], "row"
     if kind is None and seat_role in SEAT_KINDS:
         kind, basis = SEAT_KINDS[seat_role], "seat role"
-    if kind is None:
-        detail = _detail(title)
-        rest = (m[1] if (m := _QUICK_REST.search(detail)) else "") if seat_role == "quick worker" else ""
-        if re.match(r"\s*(?:Findings|Audit|Verdict)\b", rest) or re.search(r"\bAudit\s+\d+\b", rest):
-            kind, basis = "audit", "title words"
-        elif re.search(r"\bstage\s+0\b|\bLeg\s*\d+\b", rest, re.I):
-            kind, basis = "implementation", "title words"
-    if kind in ("implementation", "audit") and _REMEDIATION.search(title or ""):
-        kind, basis = "remediation", f"{basis} + REMEDIATION marker"
-    return (kind, basis) if kind else ("unknown", "no row, seat role or title words")
+    return (kind, basis) if kind else ("unknown", "no row or seat role")
 
 
 def program_shape(program_kind, rows) -> tuple[str, int]:
@@ -164,7 +152,7 @@ def _is_helper(row) -> bool:
 #   id=usage-db-lines@label,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (row, else seat role, else Toolkit title words; REMEDIATION marker) and component, each with its basis; unplaced stays NULL.,
+#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words) and component, each with its basis; unplaced stays NULL.,
 # ]
 def label(sessions, lines=None) -> list[dict]:
     """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,

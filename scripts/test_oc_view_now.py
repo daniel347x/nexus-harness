@@ -517,3 +517,13 @@ def test_a_job_is_a_forklift_only_when_a_conductor_names_it_launched_by(monkeypa
     assert N.job_kind({"id": "ses_fork", "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Sol"}, launched) == "forklift"
     assert N.job_kind({"id": "cc-hint", "title": "Manager-Session-300 ▸ 🚜 forklift · Nothing"}, launched) == "quick worker"
     assert N.job_kind(None, launched) == "quick worker"
+
+
+def test_handoff_turn_distinguishes_typed_error_from_assistant_text_starting_with_unknown():
+    import oc_view_reports as R
+    msgs = [{"type": "assistant", "finish": "stop", "time": {"created": NOW - 10, "completed": NOW},
+             "content": [{"type": "text", "text": "UNKNOWN: this is literal assistant prose"}]}]
+    turn = R.handoff_turn(msgs, NOW)
+    assert turn.error is None and turn.final == "UNKNOWN: this is literal assistant prose"
+    turn_err = R.handoff_turn([], NOW)
+    assert turn_err.error == "UNKNOWN: no turn evidence at successor creation" and turn_err.final is None

@@ -64,24 +64,30 @@ def rounds(messages):
     return groups
 
 
-def final_of_handoff_turn(messages, successor_created):
-    """Close the turn spanning successor creation, not the later incoming return/steer turn.
+from dataclasses import dataclass
 
-    Idle records are lifecycle markers, NOT incoming messages. A known idle state at creation
-    means no turn spans it: use the last pre-creation assistant text instead. Tool-only assistant
-    messages belong to the ongoing turn; they neither close it nor start a wake-up.
-    """
+
+@dataclass(frozen=True)
+class HandoffTurn:
+    """Typed result of resolving a previous Conductor's closing turn: ``final`` text when known, else ``error``."""
+    final: str | None
+    wakes: int
+    error: str | None = None
+
+
+def handoff_turn(messages, successor_created) -> HandoffTurn:
+    """Close the turn spanning successor creation, returning a typed :class:`HandoffTurn`."""
     if isinstance(successor_created, bool) or not isinstance(successor_created, (int, float)) or successor_created <= 0:
-        return "UNKNOWN: successor creation time unavailable; final message not guessed", 0
+        return HandoffTurn(None, 0, "UNKNOWN: successor creation time unavailable; final message not guessed")
     try:
         ordered = sorted(((msg_created(m), m) for m in messages), key=lambda item: item[0])
     except (TypeError, ValueError, AttributeError):
-        return "UNKNOWN: message creation time unavailable; handoff turn not guessed", 0
+        return HandoffTurn(None, 0, "UNKNOWN: message creation time unavailable; handoff turn not guessed")
     if any(created <= 0 for created, _ in ordered):
-        return "UNKNOWN: message creation time unavailable; handoff turn not guessed", 0
+        return HandoffTurn(None, 0, "UNKNOWN: message creation time unavailable; handoff turn not guessed")
     before = [(created, m) for created, m in ordered if created <= successor_created]
     if not before:
-        return "UNKNOWN: no turn evidence at successor creation", 0
+        return HandoffTurn(None, 0, "UNKNOWN: no turn evidence at successor creation")
     incoming_index = next((i for i, (created, m) in enumerate(ordered)
                            if created > successor_created and msg_type(m) not in ("assistant", "idle")), len(ordered))
     last_at_creation = before[-1][1]
@@ -91,13 +97,26 @@ def final_of_handoff_turn(messages, successor_created):
         try:
             completed = int((last_at_creation.get("time") or {}).get("completed") or 0)
         except (TypeError, ValueError):
-            return "UNKNOWN: turn completion time unavailable; handoff turn not guessed", 0
+            return HandoffTurn(None, 0, "UNKNOWN: turn completion time unavailable; handoff turn not guessed")
         idle = idle or 0 < completed <= successor_created
     closing = [m for created, m in ordered[:incoming_index]
                if msg_type(m) == "assistant" and msg_text(m).strip()
                and (not idle or created < successor_created)]
     wakes = sum(msg_type(m) == "assistant" and bool(msg_text(m).strip()) for _, m in ordered[incoming_index:])
-    return (msg_text(closing[-1]) if closing else "UNKNOWN: no assistant text in handoff turn"), wakes
+    if closing:
+        return HandoffTurn(msg_text(closing[-1]), wakes, None)
+    return HandoffTurn(None, wakes, "UNKNOWN: no assistant text in handoff turn")
+
+
+def final_of_handoff_turn(messages, successor_created):
+    """Close the turn spanning successor creation, not the later incoming return/steer turn.
+
+    Idle records are lifecycle markers, NOT incoming messages. A known idle state at creation
+    means no turn spans it: use the last pre-creation assistant text instead. Tool-only assistant
+    messages belong to the ongoing turn; they neither close it nor start a wake-up.
+    """
+    turn = handoff_turn(messages, successor_created)
+    return (turn.final if turn.error is None else turn.error), turn.wakes
 
 
 def first_prompt(session, messages) -> str | None:

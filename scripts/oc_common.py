@@ -1118,13 +1118,30 @@ def context_profiles() -> list[dict]:
     return json.loads(m.group(1))
 
 
-def context_profile(model_id: str) -> dict:
-    """The first profile whose `match` (a case-insensitive regex) hits the model id; the last row is the fallback."""
-    rows = context_profiles()
+def match_context_profile(rows: list[dict], model_id: str, provider: str | None = None) -> dict | None:
+    """Match a model against CONTEXT_PROFILE_DATA: exact `ids` first, then case-insensitive `match` fallback."""
+    model = (model_id or "").strip()
+    full = f"{provider}/{model}" if provider and model else model
+    candidates = {c.lower() for c in (full, model) if c}
+    if candidates:
+        for p in rows:
+            if p.get("fallback"):
+                continue
+            exact = {str(item).lower() for item in (p.get("ids") or ())}
+            if exact and candidates & exact:
+                return p
+    target = full or model
     for p in rows:
-        if re.search(p["match"], model_id or "", re.I):
+        pattern = p.get("match")
+        if pattern and re.search(pattern, target, re.I):
             return p
-    return rows[-1]
+    return None
+
+
+def context_profile(model_id: str) -> dict:
+    """The matching profile (exact `ids` first, then `match` regex); the last row is the fallback."""
+    rows = context_profiles()
+    return match_context_profile(rows, model_id or "") or rows[-1]
 
 
 def catalog_window(provider_id: str | None, model_id: str | None) -> int:

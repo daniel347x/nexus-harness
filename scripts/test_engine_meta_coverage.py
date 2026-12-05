@@ -252,3 +252,23 @@ def test_oc_sh_meta_backfill_fills_the_live_stores_history_beside_the_keeper(mon
     with meta.store.write("meta") as tx:
         assert index.put_sessions(tx, [{**row, "title": "stale"}], replace=False) == 0
     assert index.session(meta.store, "ses_0003")["title"] == row["title"]
+
+
+def test_typed_coverage_states_drive_silent_checks_not_display_strings():
+    from engine.meta import views
+    view = views.ProgramView(
+        handle="[ap:TEST01]", name="Test", kind="full", promoted=None, status="running",
+        launched_by=None, conductor=None,
+        coverage={"records": "friendly custom wording", "claude": "silent: ignored"},
+        coverage_states={"records": "silent", "claude": "ok"},
+    )
+    assert views.source_silent(view, "records") is True
+    assert views.source_silent(view, "claude") is False
+    assert views.any_silent(view) is True
+    assert oc_meta._silent(view) is True
+    healthy = views.ProgramView(
+        handle="[ap:TEST01]", name="Test", kind="full", promoted=None, status="running",
+        launched_by=None, conductor=None,
+        coverage={"records": "silent wording"}, coverage_states={"records": "ok"},
+    )
+    assert views.any_silent(healthy) is False and oc_meta._silent(healthy) is False

@@ -151,6 +151,9 @@ class Parsing(unittest.TestCase):
         self.assertEqual(V.program_records("```yaml\nprogram_interface: null\n```"), V.RECORDS_UNKNOWN)
         self.assertEqual(V.program_records("An old program with no interface at all."), V.RECORDS_NO_INTERFACE)
         self.assertEqual(V.program_records(""), V.RECORDS_NO_INTERFACE)
+        self.assertEqual(V.extract_yaml_block_status("```yaml\nprogram_interface: [broken\n```", "program_interface")[0], "unparseable")
+        self.assertEqual(V.extract_yaml_block_status("Just prose mentioning program_interface: foo", "program_interface")[0], "absent")
+        self.assertEqual(V.program_records("Just prose mentioning program_interface: foo"), V.RECORDS_NO_INTERFACE)
 
     def test_single_string_briefs_and_the_shown_brief_budget(self):
         one = ('```yaml\nprogram_interface:\n  seed: {state: accepted}\n  sessions:\n    - number: 1\n'

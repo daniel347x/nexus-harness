@@ -395,7 +395,8 @@ def _liveness(session):
     elif isinstance(session.get("claude"), dict):
         from oc_claude_view import status_token
         info = session["claude"]
-        state = status_token(info.get("phase"), list(info.get("reasons") or [])) or "idle"
+        state = status_token(info.get("turn_phase") or info.get("phase"), list(info.get("reasons") or []),
+                             busy_kinds=info.get("busy_kinds")) or "idle"
     else:
         return "live"
     if state in (None, "unknown", "UNKNOWN"):
@@ -583,23 +584,65 @@ def _failure(text):
 
 
 def parse_render(text, symbols):
-    """{symbol: {"short", "ap", "title", "marked"}} for each symbol a headings-only render_nodes reply resolved; an
-    unresolved or ambiguous symbol is absent. "marked": the title begins with the archive's 📦 (or a live 📦)."""
-    headings, unresolved, tail = [], set(), False
-    for line in (text or "").splitlines():
-        if line.startswith("## ⚠️"):
-            tail = True
-            continue
-        if tail:
-            if match := re.match(r"^\s*-\s+`([^`]+)`", line):
-                unresolved.add(match[1].strip())
-            continue
-        if match := HEADING.match(line):
-            rest = METRICS.sub("", match[2])
-            ap = re.match(r"\[ap:([A-Za-z0-9]+)\]\s*", rest)
-            title = TAGS.sub("", rest[ap.end():] if ap else rest).strip()
-            headings.append({"short": match[1].lower(), "ap": ap[1].upper() if ap else None, "title": title,
-                             "marked": bool(ARCHIVE_MARK.match(title))})
+    """{symbol: {"short", "ap", "title", "marked"}} for each symbol a render_nodes reply resolved; an unresolved or
+    ambiguous symbol is absent. "marked": the title begins with the archive's 📦 (or a live 📦).
+
+    Typed-first: if ``text`` is a structured dict (or JSON object string) carrying ``unresolved``/``ambiguous`` lists
+    or ``headings``/``nodes`` records, read those typed fields directly. Flagged external-runtime fallback: NEXUS v1
+    ``lightning_rod.render_nodes`` is Markdown-only (refuses ``as_markdown=False``), so this single reader parses
+    its headings and ``## ⚠️`` unresolved tail.
+    """
+    payload = text if isinstance(text, dict) else None
+    if payload is None and isinstance(text, str) and text.lstrip().startswith("{"):
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, dict):
+                payload = decoded
+        except ValueError:
+            payload = None
+    headings, unresolved = [], set()
+    if isinstance(payload, dict):
+        for key in ("unresolved", "ambiguous", "unresolved_symbols"):
+            for item in payload.get(key) or ():
+                if isinstance(item, str) and item.strip():
+                    unresolved.add(item.strip())
+                elif isinstance(item, dict) and item.get("symbol"):
+                    unresolved.add(str(item["symbol"]).strip())
+        for row in payload.get("headings") or payload.get("nodes") or ():
+            if not isinstance(row, dict):
+                continue
+            short = str(row.get("short") or row.get("uuid") or row.get("id") or "").lower()
+            if not short:
+                continue
+            ap_raw = row.get("ap") or row.get("ap_id")
+            if isinstance(ap_raw, str):
+                m_ap = re.fullmatch(r"(?:\[ap:)?([A-Za-z0-9]+)\]?", ap_raw.strip(), re.I)
+                ap_val = m_ap[1].upper() if m_ap else None
+            else:
+                ap_val = None
+            raw_title = str(row.get("title") or row.get("name") or "")
+            if ap_val and raw_title.upper().startswith(f"[AP:{ap_val}]"):
+                raw_title = raw_title[len(f"[ap:{ap_val}]"):].lstrip()
+            title = TAGS.sub("", raw_title).strip()
+            marked = bool(row.get("marked") or row.get("archived") or ARCHIVE_MARK.match(title))
+            headings.append({"short": short, "ap": ap_val, "title": title, "marked": marked})
+    else:
+        # Flagged Markdown-only fallback for NEXUS v1 lightning_rod.render_nodes replies.
+        tail = False
+        for line in (text or "").splitlines():
+            if line.startswith("## ⚠️"):
+                tail = True
+                continue
+            if tail:
+                if match := re.match(r"^\s*-\s+`([^`]+)`", line):
+                    unresolved.add(match[1].strip())
+                continue
+            if match := HEADING.match(line):
+                rest = METRICS.sub("", match[2])
+                ap = re.match(r"\[ap:([A-Za-z0-9]+)\]\s*", rest)
+                title = TAGS.sub("", rest[ap.end():] if ap else rest).strip()
+                headings.append({"short": match[1].lower(), "ap": ap[1].upper() if ap else None, "title": title,
+                                 "marked": bool(ARCHIVE_MARK.match(title))})
     by_ap = {heading["ap"]: heading for heading in headings if heading["ap"]}
     out = {}
     for symbol in symbols:

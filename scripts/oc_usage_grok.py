@@ -248,17 +248,17 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
 
 
 def wake_due(reading: dict, now: float) -> str | None:
-    """Why this reading needs a wake, or None: the subscription OAuth has lapsed, was rejected, or lapses inside
-    OpenCode's own refresh margin. Only the ACTIVE xAI credential is renewed by a call, so an inactive subscription
-    (the metered key active) or an unreadable OpenCode is never woken: it stays STALE with its reason."""
+    """Why this reading needs a wake, or None: the subscription OAuth has lapsed, was rejected (status ``auth_needed``),
+    or lapses inside OpenCode's own refresh margin. Only the ACTIVE xAI credential is renewed by a call, so an inactive
+    subscription (the metered key active) or an unreadable OpenCode is never woken: it stays STALE with its reason."""
     account = reading.get("account") if isinstance(reading.get("account"), dict) else {}
     if account.get("active") is not True or reading.get("status") == "rate_limited":
         return None
-    if REJECTED in str(reading.get("error") or ""):
-        return "Grok OAuth token rejected"
     expires = (reading.get("provider_data") or {}).get("token_expires_at")
     if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= now + RENEW_MARGIN:
         return "Grok OAuth token expired" if expires <= now else "Grok OAuth token expires within 5 minutes"
+    if reading.get("status") == "auth_needed":
+        return "Grok OAuth token rejected"
     return None
 
 

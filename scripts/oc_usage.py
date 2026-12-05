@@ -1108,7 +1108,7 @@ def account_usage(label: str | None, fetch: Fetch = http_json, now: float | None
     except oc_backend.SeatError as e:
         from claude_headless.errors import NATIVE_LOGIN_MISSING
         if e.code == NATIVE_LOGIN_MISSING:
-            reading = {'ok': False, 'needs_login': True, 'local_auth_error': True,
+            reading = {'ok': False, 'needs_login': True, 'local_auth_error': True, 'not_enrolled': True,
                        'error': f'Claude account {label} needs login: no usable enrolled native login'}
         else:
             reading = {"ok": False, "error": str(e)}
@@ -1600,7 +1600,8 @@ def chatgpt_account_usage(label: str | None = None, fetch: Fetch = http_json, no
     try:
         registry = chatgpt_accounts.load_registry()
     except chatgpt_accounts.RegistryError as e:
-        return {"ok": False, "error": str(e), "account": chatgpt_accounts.account_stamp(detail=str(e))}
+        return {"ok": False, "error": str(e), "error_kind": "registry_invalid",
+                "account": chatgpt_accounts.account_stamp(detail=str(e), quota_state="invalid")}
     if label is not None:
         try:
             account = chatgpt_accounts.lookup_account(registry, label)
@@ -1617,7 +1618,8 @@ def chatgpt_account_usage(label: str | None = None, fetch: Fetch = http_json, no
                   "is NOT verified")
         reading = chatgpt_usage(fetch=fetch, auth_path=CODEX_AUTH, now=now, cache_path=CHATGPT_CACHE,
                                 force_refresh=force_refresh, refresh=refresh)
-        reading["account"] = chatgpt_accounts.account_stamp(detail=detail, binding="default Codex login; UNVERIFIED")
+        reading["account"] = chatgpt_accounts.account_stamp(detail=detail, binding="default Codex login; UNVERIFIED",
+                                                            quota_state="unverified")
         return reading
     active = chatgpt_accounts.opencode_active(get)
     bound = chatgpt_accounts.active_binding(registry, active)

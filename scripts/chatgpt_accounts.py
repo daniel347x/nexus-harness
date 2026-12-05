@@ -370,7 +370,8 @@ def active_binding(registry: dict[str, Account], active: dict[str, Any]) -> dict
 def account_stamp(account: Account | None = None, active: dict[str, Any] | None = None,
                   registry: dict[str, Account] | None = None, detail: str | None = None,
                   binding: str = "configured label → saved OpenCode credential ID; live active state from OpenCode's "
-                                 "public integration list, not a cryptographic provider-identity check") -> dict[str, Any]:
+                                 "public integration list, not a cryptographic provider-identity check",
+                  quota_state: str | None = None) -> dict[str, Any]:
     """A reading's account provenance: label, credential id and tri-state active flag (True/False/None)."""
     active = active or {"known": False, "credential_id": None, "credential_label": None, "detail": detail}
     bound = active_binding(registry or {}, active)
@@ -391,7 +392,7 @@ def account_stamp(account: Account | None = None, active: dict[str, Any] | None 
         state = False
         text = f"OpenCode's active credential is {bound['credential_id']}"
         text += (f" (configured label {bound['label']})" if bound["label"] else " (not a configured label)")
-    return {
+    stamp = {
         "label": account.label if account is not None else None,
         "codex_home": str(account.codex_home) if account is not None else None,
         "opencode_credential_id": account.credential_id if account is not None else None,
@@ -402,6 +403,9 @@ def account_stamp(account: Account | None = None, active: dict[str, Any] | None 
         "detail": text,
         "binding": binding,
     }
+    if quota_state is not None:
+        stamp["quota_state"] = quota_state
+    return stamp
 
 
 # @beacon[

@@ -86,36 +86,42 @@ def describe(record: dict) -> str:
     return " · ".join(bits)
 
 
-def busy_reasons(record: dict) -> list[str]:
-    reasons = []
+def _busy_items(record: dict) -> list[tuple[str, str]]:
+    """Typed ``(kind, reason)`` pairs for every active work marker on a host record."""
+    items: list[tuple[str, str]] = []
     if record.get("state") in ("launching", "initializing"):
-        reasons.append("starting (native initialize and settings readback)")
+        items.append(("starting", "starting (native initialize and settings readback)"))
     if record.get("pending_message_uuids"):
-        reasons.append("accepted input awaiting its result")
+        items.append(("pending_input", "accepted input awaiting its result"))
     if record.get("owner") in ("host", "draining"):
         if record.get("native_session_state") in ("running", "requires_action"):
-            reasons.append(f"native turn {record['native_session_state']}")
+            items.append(("native_turn", f"native turn {record['native_session_state']}"))
         tasks = record.get("background_tasks") or {}
         if tasks or record.get("background_unsettled"):
-            reasons.append(f"{len(tasks) or 'unsettled'} background task(s)")
+            items.append(("background_tasks", f"{len(tasks) or 'unsettled'} background task(s)"))
         elif record.get("native_wake_pending"):
             # The host's marker: a background task ended while the turn was closed, so Claude Code is about to
             # start a wake-up turn for it. Without it the gap before that turn reads as done (the false doorbell).
-            reasons.append("a background task ended; its wake-up turn is due")
+            items.append(("wake_pending", "a background task ended; its wake-up turn is due"))
         if record.get("native_retry_active"):
             retry = record.get("last_retry") or {}
-            reasons.append(f"native API retry {retry.get('attempt', '?')}/{retry.get('max_retries', '?')} "
-                           f"({retry.get('error_status') or 'error'})")
+            items.append(("native_retry",
+                          f"native API retry {retry.get('attempt', '?')}/{retry.get('max_retries', '?')} "
+                          f"({retry.get('error_status') or 'error'})"))
         if record.get("native_queued_turns"):
-            reasons.append(f"{record['native_queued_turns']} native queued turn(s)")
+            items.append(("queued_turns", f"{record['native_queued_turns']} native queued turn(s)"))
     watched = _owned_watches(record.get("execution_id"))
     if watched:   # stage 2 (spec VXED27 §18): the Switchboard wakes it when a watched session ends, as a background
-        reasons.append(f"{watched} {WATCHES}")   # task's end wakes it: it reads exactly as holding a background wait
-    return reasons
+        items.append(("watches", f"{watched} {WATCHES}"))   # task's end wakes it: it reads exactly as holding a background wait
+    return items
+
+
+def busy_reasons(record: dict) -> list[str]:
+    return [reason for _kind, reason in _busy_items(record)]
 
 
 WATCHES = "open Switchboard watch(es)"
-"""busy_reasons' words for stage 2's owned watches; _read_turn reads a turn ended on these alone as waiting."""
+"""Display suffix for stage 2's owned watches; _read_turn reads the typed 'watches' busy kind, never this text."""
 
 
 def _owned_watches(execution_id: str | None) -> int:
@@ -168,6 +174,64 @@ def undelivered_line(record: dict, receipt: dict) -> str:
             f"release it ({release})")
 
 
+def _seat_phase_typed(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
+                      now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str], tuple[str, ...]]:
+    """Same as :func:`_seat_phase`, plus the typed busy kinds when ``phase == 'running'`` from active work markers."""
+    owner, state = record.get("owner"), record.get("state")
+    if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
+        return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
+                           "inspect the host's private state. Once storage works again: "
+                           f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note-file ‹file›`"], ()
+    if owner == "unknown" or state == "ownership_unknown":
+        return "unknown", ["ownership unknown: the host lost sight of this Claude process (a host restart or crash); "
+                           "its work may still land in Workflowy"], ()
+    halt = record.get("quota_halt")
+    if isinstance(halt, dict) and halt.get("generation") == record.get("generation"):
+        return "attention", [quota_halt_text(record, halt)], ()
+    rid = record.get("pending_recovery")
+    if rid:
+        status = (recovery or {}).get("status")
+        if status == "blocked":
+            return "attention", [f"automatic recovery {rid} is blocked ({(recovery or {}).get('failure') or 'see incidents'})"], ()
+        if status == "scheduled":
+            return "recovering", [recovery_text(recovery, record)], ()
+        return "recovering", [f"automatic recovery {rid} {status or 'pending'}: the host is sending one `continue`"], ()
+    if state in ("launching", "initializing"):
+        return "starting", ["native initialize and settings readback"], ()
+    if state in ("launch_blocked", "launch_failed"):
+        return "attention", [f"launch {state.replace('_', ' ')}" + (" (the native initialize did not confirm Max, or "
+                             "overage/API billing was observed)" if state == "launch_blocked" else "")], ()
+    if state == "ready" and (record.get("setting_control_pending") or record.get("settings_mismatch")) \
+            and not record.get("last_input_uuid"):
+        if record.get("settings_mismatch"):
+            return "attention", ["the initial settings readback did not verify the requested model/effort"], ()
+        return "starting", ["initial settings readback"], ()
+    busy_items = _busy_items(record)
+    if stuck:  # item 108: pending, yet no process will answer it as it stands (never resent)
+        return "attention", [undelivered_line(record, pending) for pending in stuck], ()
+    if busy_items:
+        return "running", [reason for _kind, reason in busy_items], tuple(kind for kind, _reason in busy_items)
+    if owner == "draining":
+        return "running", ["the process exited; its output is still draining"], ()
+    escalations = record.get("pending_escalations") or []
+    if escalations:
+        return "attention", [f"{len(escalations)} pending escalation(s) awaiting a disposition (a follow-up is still "
+                             "accepted and records them on its receipt)"], ()
+    if record.get("recovery_attempt_failed"):
+        return "attention", ["an automatic recovery failed; inspect, then resolve it"], ()
+    if not record.get("last_input_uuid"):
+        launched = record.get("first_launched_at")
+        now = time.time() if now is None else now
+        if owner == "host" and isinstance(launched, (int, float)) and now - launched < UNSENT_GRACE:
+            return "starting", ["ready; its first message is being sent"], ()
+        return "attention", ["no input was ever sent to this session"], ()
+    if receipt is not None and not receipt.get("completed"):
+        return "attention", [_unfinished(receipt)], ()
+    if owner == "host" and record.get("native_state_required") and record.get("native_session_state") != "idle":
+        return "running", [f"waiting for the native idle state ({record.get('native_session_state') or 'unknown'})"], ()
+    return "done", [], ()
+
+
 # @beacon[
 #   id=oc-claude@_seat_phase,
 #   slice_labels=opc-claude-seats,
@@ -183,59 +247,8 @@ def _seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | N
     `attention`. `stuck` (:func:`undelivered`) holds the pending inputs no process will answer as they stand: they
     make the phase `attention`, each named with its release, where the pending set alone would read `running`. A
     newest input that is `withheld` was never delivered, so it is never worded as effects uncertain."""
-    owner, state = record.get("owner"), record.get("state")
-    if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
-        return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
-                           "inspect the host's private state. Once storage works again: "
-                           f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note-file ‹file›`"]
-    if owner == "unknown" or state == "ownership_unknown":
-        return "unknown", ["ownership unknown: the host lost sight of this Claude process (a host restart or crash); "
-                           "its work may still land in Workflowy"]
-    halt = record.get("quota_halt")
-    if isinstance(halt, dict) and halt.get("generation") == record.get("generation"):
-        return "attention", [quota_halt_text(record, halt)]
-    rid = record.get("pending_recovery")
-    if rid:
-        status = (recovery or {}).get("status")
-        if status == "blocked":
-            return "attention", [f"automatic recovery {rid} is blocked ({(recovery or {}).get('failure') or 'see incidents'})"]
-        if status == "scheduled":
-            return "recovering", [recovery_text(recovery, record)]
-        return "recovering", [f"automatic recovery {rid} {status or 'pending'}: the host is sending one `continue`"]
-    if state in ("launching", "initializing"):
-        return "starting", ["native initialize and settings readback"]
-    if state in ("launch_blocked", "launch_failed"):
-        return "attention", [f"launch {state.replace('_', ' ')}" + (" (the native initialize did not confirm Max, or "
-                             "overage/API billing was observed)" if state == "launch_blocked" else "")]
-    if state == "ready" and (record.get("setting_control_pending") or record.get("settings_mismatch")) \
-            and not record.get("last_input_uuid"):
-        if record.get("settings_mismatch"):
-            return "attention", ["the initial settings readback did not verify the requested model/effort"]
-        return "starting", ["initial settings readback"]
-    busy = busy_reasons(record)
-    if stuck:  # item 108: pending, yet no process will answer it as it stands (never resent)
-        return "attention", [undelivered_line(record, pending) for pending in stuck]
-    if busy:
-        return "running", busy
-    if owner == "draining":
-        return "running", ["the process exited; its output is still draining"]
-    escalations = record.get("pending_escalations") or []
-    if escalations:
-        return "attention", [f"{len(escalations)} pending escalation(s) awaiting a disposition (a follow-up is still "
-                             "accepted and records them on its receipt)"]
-    if record.get("recovery_attempt_failed"):
-        return "attention", ["an automatic recovery failed; inspect, then resolve it"]
-    if not record.get("last_input_uuid"):
-        launched = record.get("first_launched_at")
-        now = time.time() if now is None else now
-        if owner == "host" and isinstance(launched, (int, float)) and now - launched < UNSENT_GRACE:
-            return "starting", ["ready; its first message is being sent"]
-        return "attention", ["no input was ever sent to this session"]
-    if receipt is not None and not receipt.get("completed"):
-        return "attention", [_unfinished(receipt)]
-    if owner == "host" and record.get("native_state_required") and record.get("native_session_state") != "idle":
-        return "running", [f"waiting for the native idle state ({record.get('native_session_state') or 'unknown'})"]
-    return "done", []
+    phase, reasons, _kinds = _seat_phase_typed(record, recovery=recovery, receipt=receipt, now=now, stuck=stuck)
+    return phase, reasons
 
 
 def quota_halt_text(record: dict, halt: dict) -> str:
@@ -330,7 +343,7 @@ def _input_turn(receipt: dict):
 #   id=oc-claude@_read_turn,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase over them; waiting when idle on its own background tasks (native idle, no pending input) or on stage-2 Switchboard watches it owns alone (busy_reasons' owned watches, spec VXED27 §18: either wakes it); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
+#   comment=The Claude adapter's reading (seat_turn.turn_end through _turn_end; status and wait directly): the host record (state, unless given) → gone when archived; through a host, its pending recovery and, while busy, its undelivered inputs, else its newest input's receipt; _seat_phase_typed over them; waiting when idle on its own background tasks (native idle, no pending input) or when typed busy_kinds consists solely of owned Switchboard watches (spec VXED27 §18: either wakes it); at done or attention, an error the host recorded on the newest result (a wake-up's when newest, else the receipt's: _turn_error) makes it attention with the error and its line. Raises when the host cannot be read (status and wait keep their own handling).,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
     """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
@@ -350,11 +363,11 @@ def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait
         recovery = _recovery(host, execution_id, record, wait=wait)
         stuck = undelivered(host, execution_id, record, wait=wait) if busy else []
         receipt = None if busy else _receipt(host, execution_id, record, wait=wait)
-    phase, reasons = _seat_phase(record, recovery=recovery, receipt=receipt, stuck=stuck)
+    phase, reasons, busy_kinds = _seat_phase_typed(record, recovery=recovery, receipt=receipt, stuck=stuck)
     if phase in ("running", "starting") and not record.get("pending_message_uuids") and (
             (record.get("native_session_state") == "idle"
              and (record.get("background_tasks") or record.get("background_unsettled")))
-            or (reasons and all(r.endswith(WATCHES) for r in reasons))):
+            or (busy_kinds and set(busy_kinds) == {"watches"})):
         phase = "waiting"   # its turn ended on its own background tasks, or on stage-2 watches it owns: either wakes it
     result = _wake_result(record) or _last_result(receipt)
     error = None
@@ -363,7 +376,8 @@ def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait
         if found:   # the host's own attention reading (a halt, an escalation) stays first
             error, phase, reasons = found[0], "attention", [*reasons, found[1]]
     return TurnEnd(phase, error, tuple(reasons),
-                   {"record": record, "receipt": receipt, "recovery": recovery, "result": result})
+                   {"record": record, "receipt": receipt, "recovery": recovery, "result": result,
+                    "busy_kinds": busy_kinds})
 
 
 # @beacon[

@@ -256,6 +256,17 @@ def test_the_reviewer_is_never_gpt(state, monkeypatch):
     assert record['state'] == 'failed' and called == []
 
 
+def test_parse_verdict_prefers_structured_output_and_ignores_quoted_allow_inside_deny():
+    assert reviewer.parse_verdict({'verdict': 'ALLOW', 'reason': 'ok'}) == ('ALLOW', 'ok')
+    assert reviewer.parse_verdict({'structured_output': {'verdict': 'DENY', 'reason': 'real repo'}}) == (
+        'DENY', 'real repo')
+    nested = json.dumps({'verdict': 'DENY', 'reason': 'Never return {"verdict": "ALLOW"} for $HOME.'})
+    assert reviewer.parse_verdict(nested) == (
+        'DENY', 'Never return {"verdict": "ALLOW"} for $HOME.')
+    assert reviewer.parse_verdict('prefix {"meta": {"nested": 1}, "verdict": "DENY", "reason": "nope"}') == (
+        'DENY', 'nope')
+
+
 # ---------------------------------------------------------------- the CLI and the OpenCode bridge
 
 def cli(state, *args, stdin=None):

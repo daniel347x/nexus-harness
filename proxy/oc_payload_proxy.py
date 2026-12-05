@@ -73,15 +73,14 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       Legacy key `cache_ttl_1h: true|false` is still honoured (= "1h" | "5m"). The package scripts read
                       the same file (oc_pack.proxy_cache_ttl) to price cache writes.
   manager_cache_ttl   "1h" (default) | "5m" | "off": the exception to cache_ttl for MANAGER SESSIONS. A request whose
-                      system prompt contains `manager_marker` (default "# CONVERSATION CONTINUITY AGENT", the first line
-                      of agents/agent/manager.md) gets this TTL instead. Dan steps away from a Manager Session for
-                      minutes or an hour; five minutes would make every break a full cache miss. Programs call
-                      constantly, so they keep cache_ttl. "off" = no exception (the Manager gets cache_ttl too).
+                      private `x-oc-agent` header (stamped by plugins/anthropic-cache-role.ts and stripped before
+                      forwarding) names an agent in `manager_agents` (default ["manager"]) gets this TTL instead. Dan
+                      steps away from a Manager Session for minutes or an hour; five minutes would make every break a
+                      full cache miss. Programs call constantly, so they keep cache_ttl. "off" = no exception.
   conductor_cache_ttl "1h" (default) | "5m" | "off": the same exception for CONDUCTORS on Anthropic models. A request
-                      whose system prompt contains `conductor_marker` (default: the opening sentence of
-                      agents/agent/conductor.md) gets this TTL. A conductor waits 10-60 minutes for each worker, so
-                      at 5 minutes every worker return would rewrite its whole cache; workers and seats, which call
-                      constantly, keep cache_ttl. A Manager request takes manager_cache_ttl first.
+                      whose `x-oc-agent` header names an agent in `conductor_agents` (default ["conductor"]) gets this
+                      TTL. A conductor waits 10-60 minutes for each worker, so at 5 minutes every worker return would
+                      rewrite its whole cache; workers and seats keep cache_ttl. Manager takes manager_cache_ttl first.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent,
@@ -140,9 +139,8 @@ RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor"
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
                   "route_max_retries": {"kimi": 5, "zai": 5, "go": 6, "ollama": 6, "cmdcode": 6, "opendesign": 6},
                   "route_retry_budget_s": {"go": 150.0, "ollama": 150.0, "cmdcode": 150.0, "opendesign": 150.0}}
-FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
-            "conductor_cache_ttl": "1h",
-            "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
+FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_agents": ["manager"],
+            "conductor_cache_ttl": "1h", "conductor_agents": ["conductor"],
             "log_summary": True, "dump_bodies": False, "raw_arguments": False,
             "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
 try:
@@ -169,6 +167,7 @@ if FEATURES.get("conductor_cache_ttl") not in ("5m", "1h", "off"):
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
+PRIVATE_REQUEST_HEADERS = {"x-oc-agent"}
 
 # Path prefix → upstream origin. A request to /<prefix>/rest is forwarded to <origin>/rest; any other path goes to
 # DEFAULT_UPSTREAM (Anthropic, the original unprefixed wiring). Keep in step with the baseURLs in config/opencode.json.
@@ -437,13 +436,26 @@ def _walk_cache_control(obj, path: str, found: list[dict], rewrite) -> None:
         for i, v in enumerate(obj):
             _walk_cache_control(v, f"{path}[{i}]", found, rewrite)
 
+def _request_agent(headers) -> str | None:
+    """Read the typed OpenCode agent name sent to the local proxy (stripped before forwarding)."""
+    if not headers:
+        return None
+    items = headers.items() if hasattr(headers, "items") else headers
+    lower = {str(k).lower(): str(v).strip() for k, v in items if v is not None}
+    for name in ("x-oc-agent", "x-oc-observe-agent"):
+        if lower.get(name):
+            return lower[name]
+    return None
+
+
 # @beacon[
 #   id=auto-beacon@transform_messages_body-zd5o,
 #   role=transform_messages_body,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Rewrites Anthropic /v1/messages cache_control TTLs using the typed x-oc-agent request header (manager_agents/conductor_agents) rather than scanning prompt text; records request summary metadata.,
 # ]
-def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
+def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
     """Returns (new_body, summary). Only for /v1/messages JSON. Never raises to the caller."""
     summary: dict = {}
     try:
@@ -454,14 +466,14 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         return body, {"parse": "not-object"}
     rewrite = FEATURES.get("cache_ttl") if FEATURES.get("cache_ttl") in ("5m", "1h") else None
     sysv = j.get("system")
-    system_text = ("\n".join(b.get("text", "") for b in sysv if isinstance(b, dict)) if isinstance(sysv, list)
-                   else (sysv if isinstance(sysv, str) else ""))
-    marker = FEATURES.get("manager_marker") or ""
-    is_manager = bool(marker) and marker in system_text
+    agent = _request_agent(headers)
+    agent_key = agent.lower() if agent else ""
+    manager_agents = {str(a).strip().lower() for a in (FEATURES.get("manager_agents") or ()) if str(a).strip()}
+    conductor_agents = {str(a).strip().lower() for a in (FEATURES.get("conductor_agents") or ()) if str(a).strip()}
+    is_manager = bool(agent_key) and agent_key in manager_agents
     if is_manager and FEATURES.get("manager_cache_ttl") in ("5m", "1h"):
         rewrite = FEATURES["manager_cache_ttl"]
-    cmarker = FEATURES.get("conductor_marker") or ""
-    is_conductor = not is_manager and bool(cmarker) and cmarker in system_text
+    is_conductor = not is_manager and bool(agent_key) and agent_key in conductor_agents
     if is_conductor and FEATURES.get("conductor_cache_ttl") in ("5m", "1h"):
         rewrite = FEATURES["conductor_cache_ttl"]
     breakpoints: list[dict] = []
@@ -485,7 +497,8 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         "system_blocks": (len(sysv) if isinstance(sysv, list) else (1 if sysv else 0)),
         "system_chars": (sum(len(b.get("text", "")) for b in sysv if isinstance(b, dict)) if isinstance(sysv, list) else len(sysv or "")),
         "tools": len(j.get("tools") or []), "messages": len(msgs),
-        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False, "manager": is_manager, "conductor": is_conductor,
+        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False,
+        "agent": agent, "manager": is_manager, "conductor": is_conductor,
         "last_user_blocks": block_sizes(last_user) if last_user else [],
         "top_level_keys": list(j.keys()),
     }
@@ -615,7 +628,7 @@ class Relay(BaseHTTPRequestHandler):
         summary: dict = {"route": name}
         if name == "anthropic" and self.command == "POST" and up_path.startswith("/v1/messages") and body:
             dump_body(ts, body)
-            body, more = transform_messages_body(body)
+            body, more = transform_messages_body(body, self.headers)
             summary.update(more)
         elif (name == "openai" and self.command == "POST" and up_path.startswith("/v1/responses") and body
               and FEATURES.get("fold_effort_updates") and not self.headers.get("Content-Encoding")):
@@ -632,7 +645,8 @@ class Relay(BaseHTTPRequestHandler):
                         summary["thinking"] = j.get("thinking")
             except Exception:  # noqa: BLE001
                 pass
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and not observation_header(k)}
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in HOP_BY_HOP and k.lower() not in PRIVATE_REQUEST_HEADERS and not observation_header(k)}
         headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))

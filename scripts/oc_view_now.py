@@ -752,22 +752,30 @@ def balloon(sid: str, n=CURRENT_TEXTS):
     return [msgs[position] for position in texts if position in whole or position in texts[-n:]], tool
 
 
-def handoff_texts(sid: str, successor_created, n=3) -> tuple[list[dict], str, int]:
-    """The previous Conductor's closing turn ending with its final message (the last text of the turn spanning its
-    successor's creation, oc_view_reports.final_of_handoff_turn): every assistant text of that round, and at least
-    its last n texts, oldest first; (messages, the final's text or its UNKNOWN reason, later wake-up texts). A
-    handoff final alone is often just "state saved"."""
-    from oc_view_reports import final_of_handoff_turn
+def _handoff_turn_texts(sid: str, successor_created, n=3) -> tuple[list[dict], str, int, str | None]:
+    """Same as :func:`handoff_texts`, plus the typed ``error`` when the closing turn could not be resolved."""
+    from oc_view_reports import handoff_turn
     msgs = list(reversed(newest_messages(sid, types=None)))
-    final, wakes = final_of_handoff_turn(msgs, successor_created)
+    turn = handoff_turn(msgs, successor_created)
+    final = turn.final if turn.error is None else turn.error
     texts = [position for position, m in enumerate(msgs) if msg_type(m) == "assistant" and msg_text(m).strip()]
-    end = next((i for i in range(len(texts) - 1, -1, -1) if msg_text(msgs[texts[i]]) == final), None)
+    end = (next((i for i in range(len(texts) - 1, -1, -1) if msg_text(msgs[texts[i]]) == turn.final), None)
+           if turn.error is None else None)
     if end is None:
         before = [msgs[position] for position in texts if msg_created(msgs[position]) <= (successor_created or 0)]
-        return before[-n:], final, wakes
+        return before[-n:], final, turn.wakes, turn.error
     whole = _round_of(msgs, texts[end])
     start = min([i for i in range(end + 1) if texts[i] in whole] + [max(0, end - n + 1)])
-    return [msgs[position] for position in texts[start:end + 1]], final, wakes
+    return [msgs[position] for position in texts[start:end + 1]], final, turn.wakes, None
+
+
+def handoff_texts(sid: str, successor_created, n=3) -> tuple[list[dict], str, int]:
+    """The previous Conductor's closing turn ending with its final message (the last text of the turn spanning its
+    successor's creation, oc_view_reports.handoff_turn): every assistant text of that round, and at least
+    its last n texts, oldest first; (messages, the final's text or its UNKNOWN reason, later wake-up texts). A
+    handoff final alone is often just "state saved"."""
+    msgs, final, wakes, _error = _handoff_turn_texts(sid, successor_created, n=n)
+    return msgs, final, wakes
 
 
 def first_line(text: str, width=140) -> str:
@@ -876,11 +884,12 @@ def program_detail(row: Row, window: Window, *, records=None, summary=None) -> P
                                "previous" if previous else "current", session_status(window, lead["id"]))
         try:
             if previous:
-                texts, item.final, item.wake_texts = handoff_texts(lead["id"], (current.get("time") or {}).get("created"))
+                texts, item.final, item.wake_texts, handoff_error = _handoff_turn_texts(
+                    lead["id"], (current.get("time") or {}).get("created"))
                 item.messages = [_message_data(m, FINAL_CROP if i == len(texts) - 1 else TEXT_CROP)
                                  for i, m in enumerate(texts)]
-                if (item.final or "").startswith("UNKNOWN:"):
-                    item.error = item.final
+                if handoff_error:
+                    item.error = handoff_error
             else:
                 texts, tool = balloon(lead["id"])
                 item.messages = [_message_data(m, TEXT_CROP) for m in texts]

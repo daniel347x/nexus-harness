@@ -169,8 +169,13 @@ def test_chatgpt_adapter_does_not_pass_fixture_clock(monkeypatch):
 
 def test_not_enrolled_and_unknown_extra_usage_are_honest():
     account = subs.Account("claude", "missing", "claude:missing", True, None, ({"kind": "enrolled"},), {}, "file")
-    result = subs.normalize_claude(account, {"ok": False, "error": "missing is not enrolled"}, subs.Context(now=NOW))
+    result = subs.normalize_claude(
+        account, {"ok": False, "needs_login": True, "not_enrolled": True, "error": "missing is not enrolled"},
+        subs.Context(now=NOW))
     assert result["status"] == "auth_needed" and "claude_accounts enroll missing" in result["error"]
+    # Plain wording without typed needs_login / local_auth_error / not_enrolled stays unavailable.
+    untyped = subs.normalize_claude(account, {"ok": False, "error": "missing is not enrolled"}, subs.Context(now=NOW))
+    assert untyped["status"] == "unavailable"
     raw = ok_raw("claude", "home")
     raw["extra_usage"] = {"is_enabled": None, "monthly_limit": None, "used_credits": None}
     result = subs.normalize_claude(account, raw, subs.Context(now=NOW))

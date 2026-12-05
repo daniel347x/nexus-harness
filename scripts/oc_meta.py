@@ -226,15 +226,12 @@ def _ask(handles, meta, question: str) -> tuple[set, list]:
     return found, unread
 
 
-def _silent(coverage: dict, backend: str | None = None) -> bool:
-    """A source the answer needed was silent: the index's feeds when the index answered, else the sources it read. The
-    Antigravity feed not offered (a host that predates antigravity_feed) counts only for an Antigravity session's own
-    answer (``backend``); for every other answer it changes nothing."""
-    cov = coverage or {}
-    fresh = "now" in str(cov.get("index") or "")
-    native = ("silent", "stale") + (("not offered",) if backend == "antigravity" else ())
-    return any(str(v).startswith(native if k == "antigravity" else ("silent", "stale")) for k, v in cov.items()
-               if k != "index" and (not fresh or "never read" not in str(v)))
+def _silent(view_or_coverage, backend: str | None = None) -> bool:
+    """A source the answer needed was silent: reads typed Meta ``coverage_states`` via ``engine.meta.views.any_silent``."""
+    from engine.meta.views import any_silent
+    if backend is None:
+        backend = getattr(view_or_coverage, "backend", None)
+    return any_silent(view_or_coverage, backend=backend)
 
 
 def _cov(coverage: dict) -> str:
@@ -1262,11 +1259,11 @@ def main(argv=None) -> int:
         if verb in ("me", "session"):
             v = meta.session(None if verb == "me" else args.id)
             print(json.dumps(as_json(v), default=str) if args.json else show_session(v))
-            return 3 if _silent(v.coverage, v.backend) else 0
+            return 3 if _silent(v, v.backend) else 0
         if verb == "socket":
             v = meta.socket(args.handle)
             print(json.dumps(as_json(v), default=str) if args.json else show_socket(v))
-            return 3 if _silent(v.coverage) else 0
+            return 3 if _silent(v) else 0
         if verb == "program":
             v = meta.program(args.handle, shape=args.shape or args.svg or args.mermaid, fresh=args.fresh)
             if args.svg or args.mermaid:
@@ -1274,10 +1271,10 @@ def main(argv=None) -> int:
                 print(render.svg(v.shape) if args.svg else render.mermaid(v.shape))
             else:
                 print(json.dumps(as_json(v), default=str) if args.json else show_program(v, now=args.now))
-            return 3 if _silent(v.coverage) else 0
+            return 3 if _silent(v) else 0
         v = meta.overview()
         print(json.dumps(as_json(v), default=str) if args.json else show_overview(v))
-        return 3 if _silent(v.coverage) else 0
+        return 3 if _silent(v) else 0
     except (NoSuchProgram, NoSuchSession, NoSuchSocket) as error:
         print(f"oc.sh meta: {error}", file=sys.stderr)
         return 4

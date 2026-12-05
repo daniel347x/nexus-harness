@@ -207,8 +207,9 @@ def test_fork_boom_is_the_one_call_titled_boom():
 
 
 @pytest.mark.parametrize('added', [
-    "Use OpenCode's own tools.", 'This is an OpenCode gotcha.',
-    'Call the `subagent` tool.', 'Start manager-quick.', 'Use --fork-from to launch.',
+    '<!-- opencode-only: native-tools -->Use OpenCode tools.<!-- /opencode-only -->',
+    '<!-- opencode-only: gotcha -->This is an OpenCode gotcha.<!-- /opencode-only -->',
+    '<!-- opencode-only -->Unlabelled OpenCode section.<!-- /opencode-only -->',
 ])
 def test_new_opencode_only_doctrine_warns_and_strict_refuses(tmp_path, monkeypatch, added):
     source = tmp_path / 'manager.md'
@@ -222,9 +223,18 @@ def test_new_opencode_only_doctrine_warns_and_strict_refuses(tmp_path, monkeypat
         manager.compose_manager_prompt(strict=True)
 
 
+def test_unmarked_prose_does_not_trigger_residual_opencode_warning(tmp_path, monkeypatch):
+    source = tmp_path / 'manager.md'
+    source.write_text(SOURCE.read_text(encoding='utf-8') + "\nNote: OpenCode's own legacy flag --fork-from.\n",
+                      encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    result = manager.compose_manager_prompt(strict=True)
+    assert result['warnings'] == []
+
+
 def test_prepare_prints_warnings_and_writes_stable_exact_prompt(tmp_path, monkeypatch, capsys):
     source = tmp_path / 'manager.md'
-    source.write_text(SOURCE.read_text(encoding='utf-8') + '\nCall `subagent`.\n', encoding='utf-8')
+    source.write_text(SOURCE.read_text(encoding='utf-8') + '\n<!-- opencode-only: subagent -->Call `subagent`.<!-- /opencode-only -->\n', encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     assert launcher.main(['prepare']) == 0
     captured = capsys.readouterr()

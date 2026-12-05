@@ -682,7 +682,8 @@ def test_restart_publishes_and_prints_residual_warning_before_host_contact(
         tmp_path, monkeypatch, capsys):
     from claude_headless import manager
     source = tmp_path / 'manager.md'
-    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8') + '\nUse --fork-from.\n',
+    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8')
+                      + '\n<!-- opencode-only: fork-from -->Use --fork-from.<!-- /opencode-only -->\n',
                       encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     h = Harness([])
@@ -701,7 +702,8 @@ def test_restart_publishes_and_prints_residual_warning_before_host_contact(
 def test_strict_restart_residual_warning_refuses_without_host_contact(tmp_path, monkeypatch, capsys):
     from claude_headless import manager
     source = tmp_path / 'manager.md'
-    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8') + '\nCall manager-quick.\n',
+    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8')
+                      + '\n<!-- opencode-only: manager-quick -->Call manager-quick.<!-- /opencode-only -->\n',
                       encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     def forbidden(args):
@@ -833,3 +835,17 @@ def test_without_close_idle_nothing_is_settled_and_the_refusal_names_the_way_out
     with pytest.raises(restart.RestartRefused, match="With --close-idle the host first settles"):
         h.restart()
     assert "settle_for_restart" not in h.client.methods and h.kills == []
+
+
+def test_settlement_advisories_and_blockers_partition_by_typed_flag():
+    from claude_headless import settlement
+    record = rec(HOST_PID, state="ready", owner="host", native_session_state="idle",
+                 native_input_open=True, settings_mismatch=True,
+                 background_tasks={"t": {"task_id": "t"}}, background_unsettled=True)
+    blockers = settlement.settlement_blockers(record, automatic=False)
+    advisories = settlement.settlement_advisories(record)
+    assert blockers and advisories
+    assert not (set(blockers) & set(advisories))
+    holds = settlement._settlement_holds(record, automatic=True)
+    assert [text for _, text, adv in holds if not adv] == blockers
+    assert [text for _, text, adv in holds if adv] == advisories

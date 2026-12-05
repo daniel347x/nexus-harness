@@ -166,12 +166,19 @@ def wait_ready(probe=readiness, *, seconds=90, clock=time.monotonic, sleep=time.
 #   id=oc-standing@ensure,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing ensure: one pass of the keeper's recovery step by hand (engine.seats.recover.step): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab.,
+#   comment=oc.sh standing ensure: one pass of the keeper's recovery step by hand (engine.seats.recover.step_result): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. ensure_result returns the typed StepResult; ensure returns its lines.,
 # ]
+def ensure_result(dry_run: bool):
+    """One recovery pass (§14.2) as a typed ``recover.StepResult``."""
+    from engine.seats import Seats, recover
+    result = recover.step_result(Seats.open(), dry_run=dry_run)
+    lines = result.lines or ["every held role's holder is alive: nothing to recover"]
+    return recover.StepResult(lines=lines, failed=result.failed, outcomes=result.outcomes)
+
+
 def ensure(dry_run: bool) -> list[str]:
     """One recovery pass (§14.2), the keeper's step by hand → what it did or would do."""
-    from engine.seats import Seats, recover
-    return recover.step(Seats.open(), dry_run=dry_run) or ["every held role's holder is alive: nothing to recover"]
+    return ensure_result(dry_run).lines
 
 
 def reading_json(r) -> dict:
@@ -472,7 +479,8 @@ def main(argv=None) -> int:
         said, failed = [f"recovery waits: {pending}; run oc.sh standing ensure when ready"], True
     else:
         try:
-            said, failed = ensure(args.dry_run), False
+            result = ensure_result(args.dry_run)
+            said, failed = result.lines, result.failed
         except Exception as exc:  # noqa: BLE001
             said, failed = [f"recovery could not run: {one_line(exc)}"], True
     if args.json:
@@ -480,7 +488,7 @@ def main(argv=None) -> int:
     else:
         for line_ in said:
             print(line_)
-    return 2 if failed or any("start failed" in x or "could not" in x for x in said) else 0
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":

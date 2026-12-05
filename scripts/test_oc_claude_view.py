@@ -457,5 +457,13 @@ def test_only_a_delivered_attachment_can_settle_a_forklift_receipt(tmp_path, mon
     assert delivered["verdict"] == "received" and delivered["evidence"]["uuid"] == "report"
 
 
+def test_status_token_uses_typed_phase_and_busy_kinds_not_reason_words():
+    assert C.status_token("running", ["completely reworded text"], busy_kinds=["background_tasks"]) == "bg-wait"
+    assert C.status_token("running", ["completely reworded text"], busy_kinds=["watches"]) == "bg-wait"
+    assert C.status_token("waiting", ["anything"]) == "bg-wait"
+    assert C.status_token("running", ["claude: background task"], busy_kinds=["turn"]) == "busy"
+    assert C.status_token("running", ["claude: background task"], busy_kinds=[]) == "busy"
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -213,6 +213,18 @@ def probe_routes(problem, allocation):
     return results
 
 
+def _whole_look_fallback(answer, native=()):
+    """True when the chosen allocation fell back from the native solver."""
+    if answer.get("decider") == "solver":
+        return False
+    solver = answer.get("solver")
+    if isinstance(solver, dict) and isinstance(solver.get("fallback"), bool):
+        return solver["fallback"]
+    if native:
+        return any(not item.get("allocation") for item in native)
+    return answer.get("decider") in {"greedy", "last"}
+
+
 def execute(task):
     """One original or independent fork, using only pinned pure allocator owners."""
     loop, plan = _LOOP, _PLAN
@@ -331,8 +343,7 @@ def execute(task):
                 "changed_programs": sorted(k for k in before.keys() | after.keys()
                                            if canonical(before.get(k)) != canonical(after.get(k))),
             }
-        fallback = (answer.get("decider") != "solver" and
-                    any(str(n).startswith("solver:") for n in answer.get("notes", [])))
+        fallback = _whole_look_fallback(answer, native)
         result.update(
             status="completed", now=problem["now"], delta=delta,
             source_problem_hash=digest(source["problem"]), problem_hash=digest(problem),

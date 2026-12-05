@@ -876,14 +876,30 @@ def _collect_native_usage(sid: str) -> dict:
 
 
 def _pagination(text: str, metadata=None) -> dict:
-    obj = metadata if isinstance(metadata, dict) else {}
+    """Typed-first pagination reader: reads structured ``metadata['pagination']`` or JSON reply fields first.
+
+    Flagged external-runtime fallback: NEXUS ``node.search`` / ``slice_group.sift`` return plain-text grep reports
+    carrying ``has_more: true|false`` / ``PAGINATION ACTIVE`` without a JSON envelope; when no structured pagination
+    object is present, this single reader parses those report markers.
+    """
+    obj = metadata if isinstance(metadata, dict) else None
+    if obj is None and isinstance(text, str) and text.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            obj = parsed
+    obj = obj or {}
     page = obj.get("pagination") if isinstance(obj.get("pagination"), dict) else obj
-    if "has_more" in page or "hasMore" in page:
-        return {key: page[key] for key in ("has_more", "hasMore", "next_offset", "nextOffset", "offset", "pages") if key in page}
-    flags = re.findall(r'["\']?has_more["\']?\s*[:=]\s*(true|false)', text, re.I)
+    if "has_more" in page or "hasMore" in page or page.get("status") == "unknown":
+        return {key: page[key] for key in ("has_more", "hasMore", "next_offset", "nextOffset", "offset", "pages",
+                                           "status", "reason") if key in page}
+    # Flagged text-only fallback for plain-text NEXUS search/sift replies without structured pagination metadata.
+    flags = re.findall(r'["\']?has_more["\']?\s*[:=]\s*(true|false)', text or "", re.I)
     if flags:
         return {"has_more": flags[-1].lower() == "true"}
-    if "PAGINATION ACTIVE" in text:
+    if "PAGINATION ACTIVE" in (text or ""):
         return {"status": "unknown", "reason": "Saved report indicates pagination; completion was not recorded."}
     return {}
 

@@ -246,3 +246,18 @@ def test_snapshot_outputs_must_stay_in_private_scratch(args):
         args.out_dir = str(out_dir)
         with pytest.raises(ValueError, match='private scratch'):
             proof.live_read_only(args)
+
+
+def test_unnamed_exclusion_uses_typed_kind_not_reason_prefix(args, copy_store, monkeypatch):
+    real_dump = proof.write_dump
+
+    def custom_reason(reader, live, store, sids, source, out, unreadable=None):
+        result = real_dump(reader, live, store, sids, source, out, unreadable)
+        if source == 'rows' and unreadable is not None:
+            unreadable[OTHER] = 'reworded-custom-error:RuntimeError'
+        return result
+
+    monkeypatch.setattr(proof, 'write_dump', custom_reason)
+    assert proof.live_read_only(args) == 3
+    report = json.loads((Path(args.out_dir) / 'snapshot-report.json').read_text())
+    assert report['excluded'] == [{'sid': OTHER, 'reason': 'reworded-custom-error:RuntimeError'}]

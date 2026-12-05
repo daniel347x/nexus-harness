@@ -573,3 +573,16 @@ def test_tool_mode_gathered_lands_after_the_card_and_the_packet_before_the_newes
     assert prompt.replace(part + "\n\n", "") == plain
     assert hashlib.sha256(S.build_prompt(evidence(), card=card, hint=None, now=1).encode()).hexdigest() == hashlib.sha256(
         S.build_prompt(evidence(), card=card, hint=None, now=1, gathered=None).encode()).hexdigest()
+
+
+def test_combine_questions_prefers_structured_output_and_strict_json_decoding():
+    rows = [{"key": f"k{n}", "hint": f"Question {n}?", "at": 1.8e9 + n, "entry": stored("x", 0, f"Answer {n}.")}
+            for n in (1, 2)]
+    assert S.combine_questions(
+        "Follow-up?", rows, "m",
+        write=lambda *a, **k: {"structured_output": {"base": 1, "related": [2]}, "text": "ignored"},
+    ) == {"base": "k1", "related": ["k2"]}
+    assert S.combine_questions(
+        "Follow-up?", rows, "m",
+        write=lambda *a, **k: {"text": 'Note: {"unrelated": true}\n{"base": null, "related": [2]} trailing }'},
+    ) == {"base": None, "related": ["k2"]}

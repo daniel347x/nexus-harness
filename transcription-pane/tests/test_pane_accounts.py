@@ -680,6 +680,28 @@ class OperationTests(SwitchFixture):
         self.assertEqual(today['operation']['id'], newer['id'])
         self.assertEqual(len(self.machine.spawns), 2)  # GET/reload never advances, recovers or spawns
 
+    def test_log_attempt_lines_without_receipt_or_exit_code_stay_unknown_and_receipt_retry_reason_wins(self):
+        switch = self.switch()
+        switch.switch('work', 'op-00000001')
+        self.attempt(switch, 3)
+        with open(switch.log_path, 'a', encoding='utf-8') as log:
+            log.write('prose line after attempt header\n')
+        # Waiting with a receipt surfaces retry.reason from the typed claude-restart/1 receipt.
+        record = switch._read_record()
+        self.machine.receipts[record['id']] = self.machine.receipt(
+            record, 3,
+            retry={'safe_pre_stop_retry': True, 'classification': 'settlement', 'reason': 'busy seat running'},
+        )
+        waiting = switch.operation()['operation']
+        self.assertEqual(waiting['phase'], 'waiting')
+        self.assertIn('busy seat running', waiting['detail'])
+        self.assertNotIn('prose line after attempt header', waiting['detail'])
+        # Without a receipt or child exit code (e.g. after pane reload), log attempt lines never invent refusal.
+        self.machine.receipts.clear()
+        self.machine.alive = False
+        reloaded = self.switch()
+        self.assertEqual(reloaded.operation()['operation']['phase'], 'unknown')
+
 
 class IntegrationContractTests(SwitchFixture):
     """The exact commands this pane hands the lead's scripts, pinned offline."""

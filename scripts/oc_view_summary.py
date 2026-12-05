@@ -352,20 +352,50 @@ def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", wr
             if isinstance(error, getattr(native, "WriterError", ())):
                 raise
             raise RuntimeError("The question combiner could not complete its sealed call") from None
-    match = re.search(r"\{.*\}", str((reply or {}).get("text") or ""), re.S)
-    try:
-        chosen = json.loads(match.group(0)) if match else None
-    except ValueError:
-        chosen = None
+    chosen = _decode_combiner_reply(reply)
     keys = {number: row["key"] for number, row in enumerate(candidates, 1)}
     usable = lambda n: isinstance(n, int) and not isinstance(n, bool) and n in keys  # noqa: E731
-    chosen = chosen if isinstance(chosen, dict) else {}
     base, related = chosen.get("base"), chosen.get("related")
     base = base if usable(base) else None
     if base is None and not isinstance(related, list):
         raise ValueError("the selector's reply named neither a base nor a related list")
     picked = {n for n in related if usable(n)} - {base} if isinstance(related, list) else set()
     return {"base": keys[base] if base is not None else None, "related": [keys[n] for n in sorted(picked)]}
+
+
+def _decode_combiner_reply(reply) -> dict:
+    """Typed-first JSON object reader for the question combiner reply (replaces greedy ``\\{.*\\}`` regex).
+
+    Reads ``reply['structured_output']`` directly when present; otherwise parses the JSON reply string strictly with
+    ``json.loads`` / ``JSONDecoder.raw_decode`` (flagged fallback until the sealed writer exposes structured output).
+    """
+    if isinstance(reply, dict) and isinstance(reply.get("structured_output"), dict):
+        return reply["structured_output"]
+    text = str((reply or {}).get("text") or "").strip() if isinstance(reply, dict) else str(reply or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    decoder = json.JSONDecoder()
+    found: dict | None = None
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict) and ("base" in obj or "related" in obj):
+            found = obj
+        pos = end
+    return found or {}
 
 
 def _earlier_section(number, question, at, text, *, label="verbatim", asker=None) -> str:

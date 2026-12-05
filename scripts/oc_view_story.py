@@ -1268,15 +1268,49 @@ def _archive_rows(node, served=False):
             _archive_rows(child, served)
 
 
+def _typed_root_earlier_records(root_note: str) -> list[str]:
+    """Structured ``program_interface.earlier_records`` handles declared in the program root note, if any."""
+    from oc_view import extract_yaml_block
+    block = extract_yaml_block(root_note or "", "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else None
+    raw = interface.get("earlier_records") if isinstance(interface, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        handle = item.get("dock") or item.get("handle") if isinstance(item, dict) else item
+        if isinstance(handle, str) and handle.strip() and handle.strip() not in out:
+            out.append(handle.strip())
+    return out
+
+
+def _legacy_root_note_earlier_handles(root_note: str) -> list[str]:
+    """Flagged pre-ledger fallback: extract ``Earlier record …: [ap:X]`` handles from legacy root notes."""
+    found: list[str] = []
+    for line in (root_note or "").splitlines():
+        if re.match(r"^\W*earlier record\b", line, re.I):
+            for handle in _references(line):
+                if handle not in found:
+                    found.append(handle)
+    return found
+
+
+def _legacy_sibling_matches_earlier(row: dict, base: str) -> bool:
+    """Flagged pre-ledger fallback: match legacy sibling Dock titles ``<base> · earlier record, cut at -…``."""
+    return _plain_title(row.get("title") or row.get("name")).startswith(base + EARLIER)
+
+
 async def _earlier_records(wf, root, known=()):
     """The program's earlier-record Docks, each scried whole, archive-inclusive: (rows, records, notes, missing).
 
-    The cut ledger first (each `cut` receipt names the root and its Dock, wherever the root stood then); then the
-    root note's own `Earlier record …: [ap:X]` lines (hand-made and older cuts); then the root's siblings, archive-inclusive, whose title is the root's title plus ` · earlier record, cut at -` and whose
-    note names the root (a cut the ledger does not hold). Rows are the program's own (in_program); an archive-served
-    Dock's rows are marked archived. A Dock the program's own scry already holds (`known`) is not read twice."""
+    Typed-first: reads the cut ledger first (each `cut` receipt names the root and its Dock), then any structured
+    `program_interface.earlier_records` handles. Flagged pre-ledger fallbacks handle older hand-made/pre-ledger cuts
+    (root-note `Earlier record …` lines and sibling Docks titled `<base> · earlier record, cut at -` whose note names
+    the root). Rows are the program's own (in_program); an archive-served Dock's rows are marked archived. A Dock the
+    program's own scry already holds (`known`) is not read twice."""
     from oc_archive_cut import ledger_read
     docks, notes, missing = [], [], []
+    seen = lambda handle: any(d == handle for d, _ in docks)
     try:
         events = ledger_read()
     except (OSError, UnicodeError) as error:
@@ -1285,13 +1319,15 @@ async def _earlier_records(wf, root, known=()):
     for event in events:
         if (isinstance(event, dict) and event.get("event") == "cut" and event.get("dock")
                 and (event.get("root") == root["id"] or root.get("ap_id") and event.get("program") == root["ap_id"])
-                and event["dock"] not in [dock for dock, _ in docks]):
+                and not seen(event["dock"])):
             docks.append((event["dock"], "the cut ledger"))
-    # A hand-made or older cut is named by the root note's own line ("Earlier record, cut at -036 …: [ap:X]"), as
-    # the DECISION audit counted them ([ap:PZKKRS]); its Dock's title must say "earlier record".
-    for line in (root.get("note") or "").splitlines():
-        if re.match(r"^\W*earlier record\b", line, re.I):
-            docks.extend((handle, "the root note") for handle in _references(line) if handle not in [dock for dock, _ in docks])
+    for handle in _typed_root_earlier_records(root.get("note") or ""):
+        if not seen(handle):
+            docks.append((handle, "program_interface"))
+    # Flagged pre-ledger fallback for hand-made / older cuts recorded only as prose lines in the root note.
+    for handle in _legacy_root_note_earlier_handles(root.get("note") or ""):
+        if not seen(handle):
+            docks.append((handle, "the root note"))
     base = _plain_title(root.get("title") or root.get("name")).split(" — ", 1)[0]
     if root.get("parent_id") and base:
         try:
@@ -1299,8 +1335,8 @@ async def _earlier_records(wf, root, known=()):
                                                                        "include_archives": True, "include_completed": True}))
             for row in reply.get("rows") or [] if isinstance(reply, dict) else []:
                 identifier = row.get("uuid") or row.get("id")
-                if (identifier and identifier != root["id"] and identifier not in [dock for dock, _ in docks]
-                        and _plain_title(row.get("title") or row.get("name")).startswith(base + EARLIER)):
+                if (identifier and identifier != root["id"] and not seen(identifier)
+                        and _legacy_sibling_matches_earlier(row, base)):
                     docks.append((identifier, "a sibling of the root"))
         except Exception as error:  # noqa: BLE001 — the ledger's Docks still stand
             notes.append(f"Earlier records: the root's siblings could not be listed ({error}).")

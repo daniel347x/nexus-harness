@@ -708,8 +708,10 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     if meta_status.startswith("unavailable"):
         raise SystemExit(f"{program}: Meta {meta_status} — give --sid")
     if view is None or not view.tenures:
+        from engine.meta.views import source_silent
         unread = str(((view.coverage if view else {}) or {}).get("workflowy") or "")
-        raise SystemExit(f"{program}: " + (f"its root could not be read ({unread})" if unread.startswith("silent")
+        wf_silent = view is not None and source_silent(view, "workflowy")
+        raise SystemExit(f"{program}: " + (f"its root could not be read ({unread})" if wf_silent
                                            else "no `sessions` registry rows in the root note") + " — give --sid")
     from engine.meta.rules import acting_conductor
     current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of its backends (R9)

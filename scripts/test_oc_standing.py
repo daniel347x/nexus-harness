@@ -196,3 +196,14 @@ def test_boot_wait_retries_until_the_tab_answers_or_the_short_budget_expires():
     assert standing.wait_ready(lambda: "no Workflowy tab is connected", seconds=2,
                                clock=lambda: clock[0], sleep=sleep) == "no Workflowy tab is connected"
     assert clock == [17]
+
+
+def test_ensure_exit_code_uses_typed_step_result_not_line_wording(monkeypatch, capsys):
+    from engine.seats.recover import StepResult
+    monkeypatch.setattr(standing, "ensure_result",
+                        lambda dry_run: StepResult(lines=("allocator: custom non-matching failure message",), failed=True))
+    assert standing.main(["ensure"]) == 2
+    assert "custom non-matching failure message" in capsys.readouterr().out
+    monkeypatch.setattr(standing, "ensure_result",
+                        lambda dry_run: StepResult(lines=("allocator: start failed text but typed ok",), failed=False))
+    assert standing.main(["ensure"]) == 0

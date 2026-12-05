@@ -609,3 +609,17 @@ def test_pace_cli_uses_the_shared_default_and_keeps_explicit_overrides(tmp_path,
     assert oc_usage_db.main(argv) == 0
     assert seen == [expected]
     assert capsys.readouterr().out.strip() == "[]"
+
+
+def test_calibration_rows_use_typed_precision_and_synthetic_reset_not_provenance_words():
+    points = [
+        {"observed_at": "2026-10-08T12:00:00Z", "percent": 0, "label": "plain wording",
+         "precision": 600, "synthetic_reset": True},
+        {"observed_at": "2026-10-08T13:00:00Z", "percent": 10, "label": "approximate reset wording",
+         "precision": 60, "synthetic_reset": False},
+    ]
+    rows = quota._rows_from_calibration(points, "calibration:test")
+    assert rows[0]["raw"]["clock"]["precision_seconds"] == 600
+    assert "Synthetic zero" in (rows[0]["raw"]["note"] or "")
+    assert rows[1]["raw"]["clock"]["precision_seconds"] == 60
+    assert "Synthetic zero" not in (rows[1]["raw"]["note"] or "")

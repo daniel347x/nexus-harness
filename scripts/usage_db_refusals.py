@@ -216,14 +216,16 @@ def _consume_proxy_log(db, path, cursor, size, since, diagnostics, counter="line
 #   id=usage-db-refusals@ingest_error_parts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Scans OpenCode's stored error parts over the creation-time window with the shared overlap cursor, keeps only provider refusals (429/401/402/403 or a known body marker; transport, aborts and plain 5xx are not refusals), reads the provider's own code from the stored body, and folds into the proxy's row when it saw the same event first.,
+#   comment=Scans OpenCode's stored error parts over the creation-time window with the shared overlap cursor (resetting coverage when refusal rules change), keeps only provider refusals (429/401/402/403 or a known typed refusal code or marker; transport, aborts and plain 5xx are not refusals), reads the provider's own code from the stored body, and folds idempotently into the proxy's row when it saw the same event first.,
 # ]
 def ingest_error_parts(db, source_path, since, until):
     from usage_db_sources import open_source
     if not Path(source_path).exists():
         return {"status": "The OpenCode source database is unavailable"}
     key = "refusals-errors:" + str(source_path)
-    previous = state_get(db, key, {})
+    rules = provider_table.refusal_rules_fingerprint()
+    raw_previous = state_get(db, key, {})
+    previous = raw_previous if raw_previous.get("rules") == rules else {}
     low = max(since, previous.get("until", since) - 300) if previous.get("since", since + 1) <= since else since
     diagnostics = Counter()
     source = open_source(source_path)
@@ -257,16 +259,22 @@ def ingest_error_parts(db, source_path, since, until):
         match = _match_row(db, fields["session_id"], provider, at, "proxy%") if fields["session_id"] else None
         if match is not None:
             # The proxy logged this event first (its retries are the evidence): fold in, keep its row.
+            if not match["detail"]:
+                detail = fields["detail"]
+            elif fields["detail"] and fields["detail"] not in match["detail"]:
+                detail = (match["detail"] + " · " + fields["detail"])[:300]
+            else:
+                detail = match["detail"]
             _fold_into(db, match["id"], {"provider_code": code, "kind": kind, "http_status": status,
-                                         "model": fields["model"],
-                                         "detail": (fields["detail"] if not match["detail"]
-                                                    else match["detail"] + " · " + fields["detail"])[:300]},
+                                         "model": fields["model"], "detail": detail},
                        "opencode")
             diagnostics["folded_into_proxy"] += 1
             continue
         upsert_refusal(db, fields)
         diagnostics["events"] += 1
-    state_put(db, key, {"since": min(since, previous.get("since", since)), "until": max(until, previous.get("until", until))})
+    state_put(db, key, {"since": min(since, previous.get("since", since)),
+                        "until": max(until, previous.get("until", until)),
+                        "rules": rules})
     return dict(diagnostics)
 
 

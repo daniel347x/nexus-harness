@@ -236,23 +236,29 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
 BODY_OVERRIDES = (
     (
         "native-workflowy-tools",
-        "**The Workflowy tools (`glimpse`, `node`, `anchor`, …) must be in your tool list.**",
+        "<!-- opencode-only: native-workflowy-tools -->"
+        "**The Workflowy tools (`glimpse`, `node`, `anchor`, …) must be in your tool list.**"
+        "<!-- /opencode-only -->",
         "**The native Workflowy tools (`mcp__workflowy__glimpse`, `mcp__workflowy__node`, "
         "`mcp__workflowy__anchor`, …) must be in your tool list.**",
     ),
     (
         "native-mcp-discovery",
+        "<!-- opencode-only: native-mcp-discovery -->"
         "(A known OpenCode gotcha: the first turn in a folder OpenCode hasn't used since its last "
-        "restart can arrive without its MCP tools. Say so, and Dan will retry.)",
+        "restart can arrive without its MCP tools. Say so, and Dan will retry.)"
+        "<!-- /opencode-only -->",
         "(A native session can come up without its Workflowy MCP tools or discovery: report the "
         "missing native connection in one line and stop — never substitute an OpenCode MCP receipt "
         "or fabricate a tool result.)",
     ),
     (
         "native-context",
+        "<!-- opencode-only: native-context -->"
         "**Context:** Dan watches the session's context himself; during a long operation you can "
         "check your own with the `context_status` tool, which reports how full you are and "
-        "recommends when to wrap up.",
+        "recommends when to wrap up."
+        "<!-- /opencode-only -->",
         "**Context:** Dan watches the session's context himself. Call the launch-bound native "
         "`mcp__context__context_status` with no arguments for measured input as of your previous "
         "completed model call, with its timestamp/age. This is not exact tool-time occupancy. "
@@ -262,12 +268,14 @@ BODY_OVERRIDES = (
     ),
     (
         "native-oversized-output",
+        "<!-- opencode-only: native-oversized-output -->"
         "**Oversized tool output.** Workflowy results reach you whole (all but `node scry` / "
         "`export`). Any other tool's result over about 50 KB arrives as a compact stub: the total "
         "size, the `outputPath` of the full output on disk, a small sample, and the line to "
         "continue from. When you need the full data, read that path from the given offset; don't "
         "re-run the command. OpenCode's `read` tool returns at most 2,000 lines per call and ends a "
-        "longer file with `[Output truncated. Continue reading with offset: N]`.",
+        "longer file with `[Output truncated. Continue reading with offset: N]`."
+        "<!-- /opencode-only -->",
         "**Oversized tool output.** Inspect what was actually delivered; Workflowy whole-result "
         "delivery requires the deployed catalog metadata and its live qualification. Native "
         "500K-character/transport caps remain; use honest note windows or saved artifacts beyond "
@@ -277,6 +285,7 @@ BODY_OVERRIDES = (
     ),
     (
         "native-grep-glob",
+        "<!-- opencode-only: native-grep-glob -->"
         "When searching files, prefer OpenCode's own `grep` and `glob` tools over `rg` / `grep` / "
         "`find` in the shell:\n"
         "\n"
@@ -292,7 +301,8 @@ BODY_OVERRIDES = (
         "files the map doesn't cover and for what it can't answer (call sites, string occurrences, "
         "tests). One known weakness of `grep`: it cuts a very long line at 2,000 characters from "
         "the start, so a hit far into a long line (a one-line beacon comment or docstring) may not "
-        "show; `rg --column` in the shell finds it.",
+        "show; `rg --column` in the shell finds it."
+        "<!-- /opencode-only -->",
         "When searching files, prefer Claude Code's own **Grep** tool over `rg` / `grep` / `find` "
         "in the shell, and **Glob** for file names:\n"
         "\n"
@@ -344,24 +354,18 @@ def _apply_overrides(body: str, path: Path) -> tuple[str, list[str], list[str], 
     return body, applied, skipped, drift
 
 
-RESIDUAL_OPENCODE_MARKERS = (
-    ('OpenCode-owned tool guidance', re.compile(r"OpenCode['’]s own", re.IGNORECASE)),
-    ('OpenCode connection gotcha', re.compile(r'OpenCode gotcha', re.IGNORECASE)),
-    ('OpenCode subagent tool', re.compile(r'`subagent`|\bsubagent tool\b', re.IGNORECASE)),
-    ('OpenCode Manager quick agent', re.compile(r'\bmanager-quick\b', re.IGNORECASE)),
-    ('OpenCode fork-from route (a Claude Manager forks itself with --fork-self)', re.compile(r'--fork-from\b')),
-)
-"""Deliberately short watchlist, not a ban on legitimate OpenCode bridge documentation."""
+OPENCODE_ONLY_MARKER = re.compile(r'<!--\s*opencode-only(?::\s*([^>\n]*?))?\s*-->')
+"""Explicit doctrine marker (`<!-- opencode-only: <label> -->`) flagging OpenCode-only sections."""
 
 
 def residual_opencode_warnings(body: str) -> list[str]:
-    """Scan adapted doctrine/context only; native runtime mentions these markers on purpose."""
+    """Warn on any explicit OpenCode-only doctrine marker that survived native overrides."""
     warnings = []
-    for label, pattern in RESIDUAL_OPENCODE_MARKERS:
-        for match in pattern.finditer(body):
-            line = body.count('\n', 0, match.start()) + 1
-            warnings.append(f'Residual OpenCode-only text: {label} at adapted line {line}: '
-                            f'{match.group(0)!r}; review the native replacement')
+    for match in OPENCODE_ONLY_MARKER.finditer(body):
+        label = (match.group(1) or 'opencode-only').strip() or 'opencode-only'
+        line = body.count('\n', 0, match.start()) + 1
+        warnings.append(f'Residual OpenCode-only text: {label} at adapted line {line}: '
+                        f'{match.group(0)!r}; review the native replacement')
     return warnings
 
 
@@ -397,7 +401,7 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Composes native Manager doctrine; a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), residual OpenCode text warns; strict mode rejects both.,
+#   comment=Composes native Manager doctrine; a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), surviving explicit opencode-only doctrine markers warn; strict mode rejects both.,
 # ]
 def compose_manager_prompt(*, strict: bool = False) -> dict:
     """Compose the body-only native Manager prompt; doctrine drift warns loudly, never refuses.

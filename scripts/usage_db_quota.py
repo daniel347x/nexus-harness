@@ -336,14 +336,14 @@ MANUAL_POINTS = (
 # (ISO clock, percent point, provenance label). They belong to the 2026-11-06
 # weekly segment, whose reset is CHATGPT_PERSONAL_OLD_RESET.
 WOQB45_POINTS = (
-    ("2026-11-06T09:10:00+00:00", 0, "Approximate reset"),
-    ("2026-11-06T10:36:00+00:00", 12, "Manager log, approximate"),
-    ("2026-11-06T16:19:00+00:00", 36, "Manager log, approximate"),
-    ("2026-11-06T19:13:00+00:00", 46, "Manager log, approximate"),
-    ("2026-11-06T19:52:00+00:00", 49, "Manager log, approximate"),
-    ("2026-11-06T20:05:00+00:00", 50, "Manager log, approximate"),
-    ("2026-11-06T20:11:04+00:00", 50, "Own usage tool"),
-    ("2026-11-06T20:26:52.052320+00:00", 51, "Own usage tool"),
+    {"observed_at": "2026-11-06T09:10:00+00:00", "percent": 0, "label": "Approximate reset", "precision": 300, "synthetic_reset": True},
+    {"observed_at": "2026-11-06T10:36:00+00:00", "percent": 12, "label": "Manager log, approximate", "precision": 300, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T16:19:00+00:00", "percent": 36, "label": "Manager log, approximate", "precision": 300, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T19:13:00+00:00", "percent": 46, "label": "Manager log, approximate", "precision": 300, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T19:52:00+00:00", "percent": 49, "label": "Manager log, approximate", "precision": 300, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T20:05:00+00:00", "percent": 50, "label": "Manager log, approximate", "precision": 300, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T20:11:04+00:00", "percent": 50, "label": "Own usage tool", "precision": 1, "synthetic_reset": False},
+    {"observed_at": "2026-11-06T20:26:52.052320+00:00", "percent": 51, "label": "Own usage tool", "precision": 1, "synthetic_reset": False},
 )
 
 
@@ -749,16 +749,24 @@ def _rows_from_manual(point: dict) -> list[dict]:
 def _rows_from_calibration(points: list, source: str) -> list[dict]:
     rows = []
     for index, entry in enumerate(points, 1):
-        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+        if isinstance(entry, dict):
+            stated, percent = entry.get("observed_at"), _num(entry.get("percent"))
+            label = str(entry.get("label") or "")
+            raw_prec = _num(entry.get("precision"))
+            precision = int(raw_prec) if raw_prec is not None else 60
+            synthetic_reset = bool(entry.get("synthetic_reset"))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            stated, percent = entry[0], _num(entry[1])
+            label = str(entry[2]) if len(entry) > 2 else ""
+            raw_prec = _num(entry[3]) if len(entry) > 3 else None
+            precision = int(raw_prec) if raw_prec is not None else 60
+            synthetic_reset = bool(entry[4]) if len(entry) > 4 else False
+        else:
             continue
-        stated, percent = entry[0], _num(entry[1])
-        label = str(entry[2]) if len(entry) > 2 else ""
         if percent is None:
             continue
-        lower = label.lower()
-        precision = 300 if "approximate" in lower or "reset" in lower else 1
         note = ("Synthetic zero at the approximate weekly reset; not an observed meter reading."
-                if "reset" in lower and percent == 0 else "ChatGPT personal weekly point, " + label + ".")
+                if synthetic_reset and percent == 0 else "ChatGPT personal weekly point, " + label + ".")
         observed_at = _epoch(stated)
         point = dict(provider="chatgpt", account="personal", window="weekly", unit="percent",
                      used=percent, resets_at=CHATGPT_PERSONAL_OLD_RESET, observed_at=stated,

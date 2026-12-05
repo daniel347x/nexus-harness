@@ -27,7 +27,8 @@ test('the delimiter is the widget text exactly: no surrounding newlines, comment
 
 test('the widget key names are kept, so its saved speakers and date mean the same here', () => {
   assert.deepEqual({...load().KEYS}, {speakers: 'teams_message_speakers', active: 'teams_message_active_speakers',
-    date: 'teams_message_date', last: 'teams_message_last_speaker_index', known: 'teams_message_known_speakers'});
+    date: 'teams_message_date', last: 'teams_message_last_speaker_index', known: 'teams_message_known_speakers',
+    defaultSlot: 'teams_message_default_speaker_index'});
 });
 
 test('active speakers: checked slots with a name, in slot order, a repeated name once', () => {
@@ -38,15 +39,17 @@ test('active speakers: checked slots with a name, in slot order, a repeated name
   assert.equal(tb.activeSpeakers(slots, checked.map(() => false)).length, 0);
 });
 
-test('auto-toggle: two speakers alternate from the last one used; three or more prefer Dan; one is itself', () => {
+test('auto-toggle: two speakers alternate from the last one used; three or more prefer the stored default slot; one is itself', () => {
   const tb = load();
   const two = [{index: 0, name: 'Dan'}, {index: 3, name: 'Pat'}];
   assert.equal(tb.pickSpeaker(two, -1), 0);   // never used: the first
   assert.equal(tb.pickSpeaker(two, 0), 1);    // Dan last → Pat
   assert.equal(tb.pickSpeaker(two, 3), 0);    // Pat last → Dan
   assert.equal(tb.pickSpeaker(two, 7), 0);    // last speaker no longer active: the first
-  assert.equal(tb.pickSpeaker([{index: 1, name: 'Pat'}, {index: 2, name: 'Lee'}, {index: 4, name: 'Daniel'}], 1), 2);
-  assert.equal(tb.pickSpeaker([{index: 1, name: 'Pat'}, {index: 2, name: 'Lee'}, {index: 4, name: 'Kim'}], 1), 0);
+  const three = [{index: 1, name: 'Pat'}, {index: 2, name: 'Lee'}, {index: 4, name: 'Author'}];
+  assert.equal(tb.pickSpeaker(three, 1, 4), 2);   // stored default slot wins regardless of name spelling
+  assert.equal(tb.pickSpeaker(three, 1, 9), 0);   // inactive default slot falls back to first
+  assert.equal(tb.pickSpeaker([{index: 1, name: 'Pat'}, {index: 2, name: 'Lee'}, {index: 4, name: 'Daniel'}], 1), 0);
   assert.equal(tb.pickSpeaker([{index: 5, name: 'Pat'}], 5), 0);
   assert.equal(tb.pickSpeaker([], 0), -1);
 });

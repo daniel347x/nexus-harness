@@ -29,6 +29,48 @@ def unread(coverage: dict | None) -> tuple:
                  if str(cov.get(b, "")).startswith("silent") or INCOMPLETE in str(cov.get(b, "")))
 
 
+def _states_of(view_or_coverage, states: dict | None = None) -> tuple[dict | None, dict]:
+    """Return ``(typed_states_or_None, legacy_coverage_dict)`` from a Meta view or bare coverage dict."""
+    if isinstance(states, dict) and states:
+        cov = getattr(view_or_coverage, "coverage", view_or_coverage)
+        return states, cov if isinstance(cov, dict) else {}
+    view_states = getattr(view_or_coverage, "coverage_states", None)
+    if isinstance(view_states, dict) and view_states:
+        cov = getattr(view_or_coverage, "coverage", {})
+        return view_states, cov if isinstance(cov, dict) else {}
+    cov = getattr(view_or_coverage, "coverage", view_or_coverage)
+    return None, cov if isinstance(cov, dict) else {}
+
+
+def source_silent(view_or_coverage, source: str, *, states: dict | None = None) -> bool:
+    """Whether one named Meta coverage source was silent (typed ``coverage_states`` first; legacy string fallback)."""
+    st_map, cov = _states_of(view_or_coverage, states)
+    if st_map is not None:
+        return st_map.get(source) in ("silent", "never_read")
+    return str(cov.get(source) or "").startswith("silent")
+
+
+def any_silent(view_or_coverage, *, states: dict | None = None, backend: str | None = None) -> bool:
+    """Whether any coverage source needed by a Meta view was silent or stale (typed ``coverage_states`` first).
+
+    An Antigravity feed marked ``not_offered`` counts only for an Antigravity session's own answer (``backend``).
+    """
+    st_map, cov = _states_of(view_or_coverage, states)
+    if st_map is not None:
+        fresh = st_map.get("index") == "fresh"
+        for k, st in st_map.items():
+            if k == "index":
+                continue
+            bad = ("silent", "stale", "not_offered") if (k == "antigravity" and backend == "antigravity") else ("silent", "stale")
+            if st in bad or (st == "never_read" and not fresh):
+                return True
+        return False
+    fresh = "now" in str(cov.get("index") or "")
+    native = ("silent", "stale") + (("not offered",) if backend == "antigravity" else ())
+    return any(str(v).startswith(native if k == "antigravity" else ("silent", "stale")) for k, v in cov.items()
+               if k != "index" and (not fresh or "never read" not in str(v)))
+
+
 @dataclass(frozen=True)
 class Reading:
     """A state read from a backend at a time: busy · waiting · idle · ended · UNKNOWN."""
@@ -65,6 +107,7 @@ class SessionView:
     coverage: dict = field(default_factory=dict)
     # the registry number of its Conductor (its own for a program's Conductor), ``rules.conductor_number``; None unknown
     conductor_n: int | None = None
+    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -85,6 +128,7 @@ class SocketView:
     coverage: dict = field(default_factory=dict)
     marker: str | None = None     # its newest marker line as ‹line›:‹heading› (a second landing on one socket moves it)
     human: str | None = None      # the landed Result section's own `For the human →` pointer, [ap:…]
+    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -136,6 +180,7 @@ class ProgramView:
     # at}}, times in epoch seconds; while in force status reads paused and it adds underlying, the status the same
     # facts give unpaused (a halted one keeps its question in view). Read, never stored
     pause: dict | None = None
+    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -154,6 +199,7 @@ class Overview:
     programs: tuple = ()
     outside: dict = field(default_factory=dict)   # {managers, standing, jobs, unplaced}: session ids
     coverage: dict = field(default_factory=dict)
+    coverage_states: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

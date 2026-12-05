@@ -1682,3 +1682,12 @@ def test_trim_research_skips_trim_socket_when_backend_lacks_resume_capability(tm
         asyncio.run(research.trim_research(run, {"text": "S" * 1_000, "items": []}, target_characters=500, wf=wf))
     assert wf.captures == [] and resumed == []
     assert run["seats"]["gatherer"][-1]["trim"]["resumeCapability"] == {"backend": "antigravity", "supported": False}
+
+
+def test_pagination_prefers_structured_metadata_and_json_over_text_banner():
+    assert research._pagination("PAGINATION ACTIVE\nhas_more: true",
+                                {"pagination": {"has_more": False, "pages": [0, 1]}}) == {
+        "has_more": False, "pages": [0, 1]}
+    assert research._pagination(json.dumps({"pagination": {"has_more": True, "next_offset": 50}})) == {
+        "has_more": True, "next_offset": 50}
+    assert research._pagination("plain grep\nhas_more: true", None)["has_more"] is True

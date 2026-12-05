@@ -42,33 +42,34 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  * or a guarantee of readable output. Other primary/worker targets remain 0.60 / 0.65.
  * Conductors target 0.70 unless the row's handoff is higher. xAI caps
  * Grok 4.x at 500K where it is still reliable, so Grok runs close to its window.
- * First match wins (regex on the model id, case-insensitive); the last row is the fallback
- * for a model with no row of its own.
+ * Exact `ids` lookup runs first (full `provider/model` or bare model id), then `match` regex fallback
+ * (case-insensitive); the last row is the fallback for a model with no row of its own.
  * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6.2 Sol and Astra", "match": "gpt-6\\.2-(sol|astra)", "window": 872000, "conductor": 0.70, "handoff": 0.65, "land_by": 0.70, "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof." },
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "conductor": 0.70, "handoff": 0.65, "land_by": 0.70 },
-  { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "conductor": 0.9, "handoff": 0.9, "land_by": 0.9 },
-  { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.2", "match": "claude-fable-5[-.]2", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Haiku 5.5", "match": "claude-haiku-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Gemini 3.8", "match": "gemini-3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "GLM-5.4", "match": "glm-5\\.4$", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "GLM-5.3", "match": "glm-5\\.3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3", "match": "kimi-k3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "match": "k3\\.1-pro", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GPT-6.2 Sol and Astra", "ids": ["gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-fast", "openai/gpt-6.2-astra"], "match": "gpt-6\\.2-(sol|astra)", "window": 872000, "conductor": 0.70, "handoff": 0.65, "land_by": 0.70, "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof." },
+  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "ids": ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-sol-fast", "openai/gpt-6-astra", "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-fast"], "match": "gpt-(6|5\\.6)", "conductor": 0.70, "handoff": 0.65, "land_by": 0.70 },
+  { "name": "grok-4.x (window already cut at the reliable point)", "ids": ["grok-4.6", "grok-4.7", "x-ai/grok-4.6", "x-ai/grok-4.7"], "match": "grok-4", "window": 500000, "conductor": 0.9, "handoff": 0.9, "land_by": 0.9 },
+  { "name": "Claude Opus 5.5", "ids": ["claude-opus-5-5", "claude-opus-5.5", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5.5"], "match": "claude-opus-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Opus 5", "ids": ["claude-opus-5", "anthropic/claude-opus-5"], "match": "claude-opus-5(?![-.]5)", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.1", "ids": ["claude-fable-5-1", "claude-fable-5.1", "anthropic/claude-fable-5-1", "anthropic/claude-fable-5.1"], "match": "claude-fable-5[-.]1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.2", "ids": ["claude-fable-5-2", "claude-fable-5.2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5.2"], "match": "claude-fable-5[-.]2", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Haiku 5.5", "ids": ["claude-haiku-5-5", "claude-haiku-5.5", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5.5"], "match": "claude-haiku-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "DeepSeek V4.1", "ids": ["deepseek-v4.1", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1017"], "match": "deepseek-v4\\.1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Gemini 3.8", "ids": ["gemini-3.8", "gemini-3.8-flash", "google/gemini-3.8-flash"], "match": "gemini-3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GLM-5.4", "ids": ["glm-5.4", "zai-coding-plan/glm-5.4"], "match": "glm-5\\.4$", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GLM-5.3", "ids": ["glm-5.3", "glm-5.3-flash", "z-ai/glm-5.3-flashx", "z-ai/glm-5.3-prime"], "match": "glm-5\\.3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3", "ids": ["kimi-k3", "moonshotai/kimi-k3"], "match": "kimi-k3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "ids": ["k3.1-pro", "kimi-code-plan-global/k3.1-pro"], "match": "k3\\.1-pro", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Qwen 3.8 Max", "ids": ["qwen3.8", "qwen/qwen3.8-max-0902"], "match": "qwen3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
   { "name": "fallback (a model with no row of its own)", "match": ".*", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65, "fallback": true }
 ]
 // </context-profiles>
 
 interface ContextProfile {
   name: string
+  ids?: string[]
   match: string
   conductor?: number
   handoff?: number
@@ -91,15 +92,26 @@ function targetFractions(p: ContextProfile, window: number): { conductor: number
   }
 }
 
-const CONTEXT_PROFILES = (CONTEXT_PROFILE_DATA as ContextProfile[]).map((p) => ({ ...p, re: new RegExp(p.match, "i") }))
+const CONTEXT_PROFILES = (CONTEXT_PROFILE_DATA as ContextProfile[]).map((p) => ({
+  ...p,
+  idSet: new Set((p.ids ?? []).map((id) => id.toLowerCase())),
+  re: new RegExp(p.match, "i"),
+}))
 
 // @beacon[
 //   id=auto-beacon@resolveProfile-uyqa,
 //   role=resolveProfile,
 //   slice_labels=opc-basic,
 //   kind=ast,
+//   comment=Resolves a model to its context profile by exact table ids first (provider/model or model id), then pattern fallback.,
 // ]
-function resolveProfile(modelID: string) {
+function resolveProfile(modelID: string, providerID?: string) {
+  const model = (modelID || "").toLowerCase()
+  const full = providerID ? `${providerID.toLowerCase()}/${model}` : ""
+  if (model) {
+    const exact = CONTEXT_PROFILES.find((p) => !p.fallback && ((full && p.idSet.has(full)) || p.idSet.has(model)))
+    if (exact) return exact
+  }
   return CONTEXT_PROFILES.find((p) => p.re.test(modelID)) ?? CONTEXT_PROFILES[CONTEXT_PROFILES.length - 1]
 }
 
@@ -207,7 +219,7 @@ const ContextStatusPlugin = {
            const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
            const isConductor = !isWorker && (seatKind === "conductor" || context.agent === "conductor" || session?.agent === "conductor")
            const role = isWorker ? "worker" : isConductor ? "conductor" : "primary"
-           const profile = resolveProfile(modelID)
+           const profile = resolveProfile(modelID, providerID)
            if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback role targets`)
 
           // 3. Window: override > profile window > catalog (input budget, else context window) > regime default

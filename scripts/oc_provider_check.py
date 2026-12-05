@@ -221,17 +221,17 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     catalog_models = source.get("models") or {}
     config_models = (entry or {}).get("models") or {}
     profiles = profiles if profiles is not None else _profiles()
+    from oc_common import match_context_profile, profile_target
     from usage_db_prices import LIST_PRICES
     for model, names in by_model.items():
         who = f"{model} ({', '.join(names)})"
         if catalog_models and model not in catalog_models and model not in config_models:
             add("warn", "model", f"{who}: not in the local catalog copy; `opencode models | grep {model}` on the "
                                  "live service decides, and restart_oc_server.sh --check fails an unusable agent")
-        hit = next((p for p in profiles if re.search(p["match"], f"{provider}/{model}", re.I)), None)
-        if profiles and (hit is None or hit is profiles[-1]):
+        hit = match_context_profile(profiles, model, provider=provider)
+        if profiles and (hit is None or hit.get("fallback") or hit is profiles[-1]):
             add("fail", "profile", f"{who}: falls to the fallback context profile; add a CONTEXT_PROFILES row")
         elif hit:
-            from oc_common import profile_target
             conductor = profile_target(hit, int(hit.get("window") or 1_000_000), role="conductor")
             add("ok", "profile", f"{who}: {hit['name']} (conductor {conductor} · "
                                 f"primary {hit['handoff']} · worker {hit['land_by']})")

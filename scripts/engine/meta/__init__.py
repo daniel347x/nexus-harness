@@ -1078,7 +1078,7 @@ class Meta:
             raise NoSuchSession("no session id given, and this process names none (CC_CONTEXT_EXECUTION_ID, "
                                 "OPENCODE_SESSION_ID)")
         row = index.session(self.store, sid)
-        coverage = self._coverage()
+        coverage, states = self._coverage_with_states()
         if row is None:
             backend = rules.backend_of(sid)
             try:
@@ -1088,14 +1088,16 @@ class Meta:
             except Exception as error:  # noqa: BLE001 — its backend unread: an answer with its coverage (§3)
                 coverage = {**coverage, backend: f"silent: {type(error).__name__}",
                             "index": "not indexed: its backend could not be read now"}
+                states = {**states, backend: "silent", "index": "fresh"}
                 return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
-                                          self._holds().get(sid), coverage)
+                                          self._holds().get(sid), coverage, coverage_states=states)
             coverage = {**coverage, row["backend"]: "ok: read now", "index": "not indexed: read from its backend now"}
+            states = {**states, row["backend"]: "ok", "index": "fresh"}
             row["line"] = vocab.line_of(row.get("facts"))
             stamp = oc_stamp.read_launch_stamp(row.get("facts")) or {}
             if row.get("leg") is None and isinstance(stamp.get("leg"), int):
                 row["leg"] = stamp["leg"]
-        return self._session_view(row, self._holds().get(sid), coverage)
+        return self._session_view(row, self._holds().get(sid), coverage, coverage_states=states)
 
     # @beacon[
     #   id=engine-meta@sessions,
@@ -1111,25 +1113,32 @@ class Meta:
         Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended when no backend has it), the
         coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
-        coverage, holds, rows = self._coverage(), self._holds(), {}
+        (coverage, states), holds, rows = self._coverage_with_states(), self._holds(), {}
         for at in range(0, len(wanted), BATCH):
             rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
         if fresh:
-            coverage = {**coverage, **self._busy_now(wanted, rows)}
+            busy_read, busy_states = self._busy_now_with_states(wanted, rows)
+            coverage = {**coverage, **busy_read}
+            states = {**states, **busy_states}
         out, tenures = {}, {}
         for sid in wanted:
             row = rows.get(sid)
-            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures) if row else SessionView(
+            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, coverage_states=states) if row else SessionView(
                 sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
-                None, None, _holding(holds.get(sid)), (), {**coverage, "index": NOT_INDEXED})
+                None, None, _holding(holds.get(sid)), (), {**coverage, "index": NOT_INDEXED},
+                coverage_states={**states, "index": "not_indexed"})
         return out
 
     def _busy_now(self, ids, rows: dict) -> dict:
+        read, _states = self._busy_now_with_states(ids, rows)
+        return read
+
+    def _busy_now_with_states(self, ids, rows: dict) -> tuple[dict, dict]:
         """``sessions(fresh=True)``: every asked session read from its backend now, ``rows`` updated in place: an
         indexed one's busy (a Claude session its host no longer knows is gone), one the index lacks read whole by id
         (its place UNKNOWN: no ladder here; gone when no backend has it) → each backend's read, ``ok: read now`` or
-        ``silent: why``."""
-        read = {}
+        ``silent: why``, plus typed states ``ok`` / ``silent`` / ``not_offered``."""
+        read, states = {}, {}
         for backend in ("opencode", "claude", "antigravity"):
             mine = [sid for sid in ids if rules.backend_of(sid) == backend]
             if not mine:
@@ -1162,19 +1171,23 @@ class Meta:
                                         if card else {"busy": 0, "phase": "gone"})
             except _feeds.FeedUnsupported as why:   # not offered: its sessions read UNKNOWN by the index's coverage
                 read[backend] = f"{NOT_OFFERED}: {why}"
+                states[backend] = "not_offered"
                 continue
             except Exception as error:  # noqa: BLE001 — that backend unread now: its sessions read UNKNOWN (§3)
                 read[backend] = f"silent: {type(error).__name__}"
+                states[backend] = "silent"
                 continue
             read[backend] = "ok: read now"
+            states[backend] = "ok"
             for sid, said in now.items():
                 rows[sid] = {**rows.get(sid, {}), **said}
-        return read
+        return read, states
 
     def socket(self, handle: str) -> SocketView:
         socket = rules.program_handle(handle) or str(handle)
         leg = index.leg(self.store, socket)
-        coverage = self._listing(self._coverage())     # its sessions from the index (a read now replaces the backends')
+        base_cov, states = self._coverage_with_states()
+        coverage = self._listing(base_cov)     # its sessions from the index (a read now replaces the backends')
         problems = []
         core = rules.socket_core(socket)     # no [ap:] core: it names no session by socket, never every session
         on = index.sessions(self.store, socket=core) if core else []
@@ -1184,18 +1197,23 @@ class Meta:
             coverage = {**coverage, "legs": f"this open leg is {UNNOTED}: listed on its title alone, it may have "
                                             "landed"}
         if leg is None:
+            read_states: dict[str, str] = {}
             try:
                 found, read = self.feeds["records"].socket(socket), {"workflowy": "ok: read now"}
+                read_states["workflowy"] = "ok"
             except Exception as error:  # noqa: BLE001 — its records unread: coverage, never an exception (§3)
                 found, read = None, {"workflowy": f"silent: {type(error).__name__}"}
+                read_states["workflowy"] = "silent"
             if not on:
-                on, said = self._fresh_on_socket(socket)
+                on, said, said_states = self._fresh_on_socket_with_states(socket)
                 read.update(said)
+                read_states.update(said_states)
             coverage = {**coverage, **read}
-            if found is None and not on and not _any_silent(read):
+            states = {**states, **read_states, "index": "fresh"}
+            if found is None and not on and not any(v == "silent" for v in read_states.values()):
                 raise NoSuchSocket(f"no source has the socket {handle}")
             status, heading = rules.leg_status((found or {}).get("note"), (found or {}).get("name"), started=bool(on))
-            if found is None and _any_silent({"workflowy": read["workflowy"]}):
+            if found is None and read_states.get("workflowy") == "silent":
                 status, heading = UNKNOWN, None        # its note unread: never dispatched or running by default
             marks = rules.socket_marks((found or {}).get("note"))
             line = next((r.get("line") or vocab.line_of(r.get("facts")) for r in on
@@ -1215,7 +1233,7 @@ class Meta:
                           leg.get("line"), leg.get("leg"), leg.get("status") or UNKNOWN, leg.get("heading"),
                           leg.get("result"), leg.get("dispatched_at"), leg.get("started_at"), leg.get("landed_at"),
                           leg.get("worker") or (sessions[-1].id if sessions else None), sessions, tuple(problems),
-                          coverage, leg.get("marker"), leg.get("human"))
+                          coverage, leg.get("marker"), leg.get("human"), coverage_states=states)
 
     # @beacon[
     #   id=engine-meta@program,
@@ -1226,57 +1244,81 @@ class Meta:
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False) -> ProgramView:
         p = rules.program_handle(handle) or str(handle)
         row = None if fresh else index.program(self.store, p)
-        coverage = self._coverage()
+        coverage, states = self._coverage_with_states()
         if row is None:
             snapshot = self._fresh_program(p)
+            linked_text, linked_state = self._linked_with_state(coverage, states)
             coverage = {**coverage, **snapshot["read"], "index": "read fresh from its sources now" if fresh else
-                        "not indexed: read fresh from its sources now", "linked": self._linked(coverage)}
+                        "not indexed: read fresh from its sources now", "linked": linked_text}
+            states = {**states, **(snapshot.get("read_states") or {}), "index": "fresh", "linked": linked_state}
         else:
             snapshot = {"row": row, "legs": index.legs(self.store, p), "tenures": index.tenures(self.store, p),
                         "members": index.sessions(self.store, program=p)}
         # its members come from the index on both paths (a fresh read joins the index's to those stamped now), and the
         # sessions History pruned from their backends (no backend lists them any more)
-        pruned = self._pruned(p, snapshot)
+        pruned, pruned_state = self._pruned_with_state(p, snapshot)
         if pruned is not None:
             coverage = {**coverage, "history": pruned}
-        return self._program_view(p, snapshot, self._listing(coverage), shape=shape)
+            states = {**states, "history": pruned_state}
+        return self._program_view(p, snapshot, self._listing(coverage), shape=shape, coverage_states=states)
 
     def _linked(self, coverage: dict) -> str:
+        text, _state = self._linked_with_state(coverage, None)
+        return text
+
+    def _linked_with_state(self, coverage: dict, states: dict | None) -> tuple[str, str]:
         """A cold read's ``linked`` coverage: the sessions it knows only through the index (a child by its parent link,
         a session a link ties to one it found) are whole only while the index is current: ``ok``; else the index's own
         reading of the backends it links (``stale since T`` or ``silent …``; ``silent: never read …`` with no index)."""
         if not index.present(self.store):
-            return "silent: never read (no index on this store: the keeper's Meta step has not run on it)"
+            return "silent: never read (no index on this store: the keeper's Meta step has not run on it)", "never_read"
+        if states:
+            for want in ("silent", "never_read", "stale"):
+                for b in ("claude", "opencode"):
+                    if states.get(b) == want:
+                        return str(coverage.get(b) or want), want
+            return "ok", "ok"
         said = [str(coverage.get(b) or "") for b in ("claude", "opencode")]
-        return (next((s for s in said if s.startswith("silent")), None)
-                or next((s for s in said if s.startswith("stale")), None) or "ok")
+        silent = next((s for s in said if s.startswith("silent")), None)
+        if silent:
+            return silent, "never_read" if "never read" in silent else "silent"
+        stale = next((s for s in said if s.startswith("stale")), None)
+        if stale:
+            return stale, "stale"
+        return "ok", "ok"
 
     def _pruned(self, handle: str, snapshot: dict) -> str | None:
+        text, _state = self._pruned_with_state(handle, snapshot)
+        return text
+
+    def _pruned_with_state(self, handle: str, snapshot: dict) -> tuple[str | None, str | None]:
         """History's pruned sessions of this program (Meta's History adapter) joined to the snapshot's members, each a
         session no backend holds (ended); a member already listed keeps its own row → the ``history`` coverage (``ok``
-        or ``silent: why``), None with no History adapter (a store's tests without one)."""
+        or ``silent: why``) and typed state, (None, None) with no History adapter (a store's tests without one)."""
         port = self.feeds.get("history")
         if port is None:
-            return None
+            return None, None
         try:
             rows = port.pruned(handle)
         except Exception as error:  # noqa: BLE001 — History unread: coverage, never an exception (§3)
-            return f"silent: {type(error).__name__}"
+            return f"silent: {type(error).__name__}", "silent"
         have = {m["id"] for m in snapshot.get("members") or []}
         snapshot["members"] = [*(snapshot.get("members") or []), *(
             {"id": r["id"], "backend": r.get("backend") or rules.backend_of(r["id"]), "program": handle,
              "kind": r.get("kind"), "title": r.get("title"), "created": r.get("created"), "archived": 1, "busy": 0,
              "phase": "gone", "phase_at": r.get("pruned_at"), "history": "pruned", "facts": {"title": r.get("title")}}
             for r in rows if r.get("id") and r["id"] not in have)]
-        return "ok"
+        return "ok", "ok"
 
     def overview(self) -> Overview:
-        coverage = self._listing(self._coverage())
+        base_cov, states = self._coverage_with_states()
+        coverage = self._listing(base_cov)
         cards = []
         for row in index.programs(self.store):
             view = self._program_view(row["handle"], {"row": row, "legs": index.legs(self.store, row["handle"]),
                                                       "members": index.sessions(self.store, program=row["handle"]),
-                                                      "tenures": index.tenures(self.store, row["handle"])}, coverage)
+                                                      "tenures": index.tenures(self.store, row["handle"])},
+                                      coverage, coverage_states=states)
             cards.append(ProgramCard(view.handle, view.name, view.kind, view.status, view.conductor, view.running,
                                      view.version))
         outside: dict[str, list] = {"managers": [], "standing": [], "jobs": [], "unplaced": []}
@@ -1290,8 +1332,9 @@ class Meta:
                 outside[bucket[place]].append(r["id"])
         if not index.present(self.store):
             coverage = {**coverage, "index": "absent: the keeper's Meta step has not run on this store"}
+            states = {**states, "index": "absent"}
         return Overview(tuple(sorted(cards, key=lambda c: (c.status != "running", c.handle))),
-                        {k: tuple(v) for k, v in outside.items()}, coverage)
+                        {k: tuple(v) for k, v in outside.items()}, coverage, coverage_states=states)
 
     def changes(self, since: int | None = None) -> Changes:
         since = int(since or 0)
@@ -1309,7 +1352,8 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
-    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None) -> SessionView:
+    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None,
+                      *, coverage_states: dict | None = None) -> SessionView:
         """One indexed (or cold-read) row as question 1's answer. ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``)."""
         facts = row.get("facts") or {}
@@ -1330,9 +1374,11 @@ class Meta:
                            _state(row, coverage),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
-                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")))
+                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
+                           coverage_states=dict(coverage_states or {}))
 
-    def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False) -> ProgramView:
+    def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
+                      coverage_states: dict | None = None) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
         # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures
         # and this answer's liveness: a session it read, or the index's, neither archived nor gone; None (UNKNOWN)
@@ -1436,7 +1482,8 @@ class Meta:
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
                            int(row.get("version") or 0), finished, lifecycle,
-                           rules.program_activity(status, conductor, why, busy=busy), pause=pause)
+                           rules.program_activity(status, conductor, why, busy=busy), pause=pause,
+                           coverage_states=dict(coverage_states or {}))
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 
@@ -1465,26 +1512,31 @@ class Meta:
         return found.get("note") or ""
 
     def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
+        rows, read, _states = self._fresh_on_socket_with_states(socket)
+        return rows, read
+
+    def _fresh_on_socket_with_states(self, socket: str) -> tuple[list[dict], dict, dict]:
         """The sessions both backends hold on this socket now, judged by the one ladder → (rows, each backend's read:
-        ``ok: read now`` or ``silent: why``). A handle with no ``[ap:]`` core names none (``rules.socket_core``): no
-        backend is asked, and the coverage says why."""
+        ``ok: read now`` or ``silent: why``, typed states)."""
         if rules.socket_core(socket) is None:
-            return [], {"sessions": NO_SOCKET_CORE}
-        out, read = [], {}
+            return [], {"sessions": NO_SOCKET_CORE}, {}
+        out, read, states = [], {}, {}
         for backend in BACKENDS:
             try:
                 found = self._port(backend).select("socket", socket)
                 read[backend] = "ok: read now"
+                states[backend] = "ok"
             except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
                 continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
+                states[backend] = "silent"
                 continue
             out.extend(_row_of(backend, s) for s in found)
         owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
             _own(r, owners.owner(r["id"]))
-        return out, read
+        return out, read, states
 
     # @beacon[
     #   id=engine-meta@_fresh_program,
@@ -1499,12 +1551,14 @@ class Meta:
         judged by the one ladder (``_owners``, with this registry) as the step judges it. Its row's records, waits,
         milestones and stop included (U04), are ``_program_row``'s over this read's card, the index row's records its
         previous. Nothing is written."""
-        read = {}
+        read, read_states = {}, {}
         try:
             root = self.feeds["records"].root(handle)
             read["workflowy"] = "ok: read now"
+            read_states["workflowy"] = "ok"
         except Exception as error:  # noqa: BLE001 — the records unread: the backends may still know it
             root, read["workflowy"] = None, f"silent: {type(error).__name__}"
+            read_states["workflowy"] = "silent"
         rows: dict[str, dict] = {}
         for backend in BACKENDS:
             try:
@@ -1512,11 +1566,13 @@ class Meta:
                     row = _row_of(backend, s)
                     rows[row["id"]] = row
                 read[backend] = "ok: read now"
+                read_states[backend] = "ok"
             except _feeds.FeedUnsupported:   # not offered: no source this answer could read (the index's coverage says)
                 continue
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = f"silent: {type(error).__name__}"
-        if root is None and not rows and not _any_silent(read):    # every source answered, and none has it (§3)
+                read_states[backend] = "silent"
+        if root is None and not rows and not any(v == "silent" for v in read_states.values()):    # every source answered, and none has it (§3)
             raise NoSuchProgram(f"no source has the program {handle}")
         plan, now = _Plan(), self.clock()
         row = {"handle": handle, "name": None, "kind": UNKNOWN, "registry": [], "version": 0}
@@ -1526,6 +1582,7 @@ class Meta:
                 self._read_children(handle, plan, now, announce=False, every=True)   # every listed leg, indexed or not
             except Exception as error:  # noqa: BLE001 — its records half read: coverage, never an exception (§3)
                 read["workflowy"] = f"silent: {type(error).__name__}"
+                read_states["workflowy"] = "silent"
         rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
         # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
         registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
@@ -1573,32 +1630,42 @@ class Meta:
         # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
         legs = sorted(legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
         return {"row": row, "legs": legs, "tenures": plan.tenures.get(handle) or index.tenures(self.store, handle),
-                "members": list(members.values()), "read": read}
+                "members": list(members.values()), "read": read, "read_states": read_states}
 
     # ------------------------------------------------------------------ coverage
 
     def _coverage(self) -> dict:
-        """Per source: ok · stale since T · silent (since T: why); the keeper's heartbeat stale makes every source
-        stale (D0 §13.2)."""
+        out, _states = self._coverage_with_states()
+        return out
+
+    def _coverage_with_states(self) -> tuple[dict, dict]:
+        """Per source: human coverage text plus typed state (``ok`` · ``stale`` · ``silent`` · ``never_read``);
+        the keeper's heartbeat stale makes every ``ok`` source ``stale`` (D0 §13.2)."""
         out = {name: "silent: never read (the keeper's Meta step has not run on this store)" for name in FEEDS}
+        states = {name: "never_read" for name in FEEDS}
         if index.present(self.store):
             held = index.cursors(self.store)
             if "antigravity" not in held and any(name in held for name in FEEDS):   # its keeper predates the feed
                 out["antigravity"] = f"{NOT_OFFERED}: this store's keeper predates the antigravity feed"
+                states["antigravity"] = "not_offered"
             for name, c in held.items():
                 if name not in FEEDS:      # a feed's own record (HISTORY) is never a source of its own
                     continue
                 if c.get("state") == "silent" and name == "antigravity" and _not_offered(c.get("why")):
                     out[name] = f"{NOT_OFFERED}: {c.get('why')}"
+                    states[name] = "not_offered"
                 elif c.get("state") == "silent":
                     out[name] = f"silent since {_iso(c.get('since'))}: {c.get('why') or '?'}"
+                    states[name] = "silent"
                 elif c.get("at"):
                     out[name] = "ok"
+                    states[name] = "ok"
         beat = self.store.read("SELECT started_at, ended_at FROM engine_heartbeat WHERE id=1")
         last = max(float(beat[0]["started_at"] or 0), float(beat[0]["ended_at"] or 0)) if beat else 0.0
         if last and self.clock() - last > STALE_AFTER:
-            out = {k: (f"stale since {_iso(last)}" if v == "ok" else v) for k, v in out.items()}
-        return out
+            out = {k: (f"stale since {_iso(last)}" if states.get(k) == "ok" else v) for k, v in out.items()}
+            states = {k: ("stale" if st == "ok" else st) for k, st in states.items()}
+        return out, states
 
     def _listing(self, coverage: dict) -> dict:
         """``coverage`` for an answer that lists sessions from the index (§6: the index holds every session, whatever

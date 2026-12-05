@@ -283,8 +283,9 @@ def test_session_lines_carry_row_label_agent_or_model_liveness_and_the_title_fal
     assert lines["ses_title"] == "- ses_title · unknown · gpt-6.1-sol#high · live idle"
     unknown = member("ses_x", created=NOW, title="no role here", status=None)
     assert V.session_lines([unknown], [])["lines"] == ["- ses_x · unknown · gpt-6.1-sol#xhigh · live"]
-    busy = member("cc-1", created=NOW, claude={"phase": "running", "reasons": ["turn open"]})
-    waiting = member("cc-2", created=NOW, claude={"phase": "running", "reasons": ["claude: 2 background task(s)"]})
+    busy = member("cc-1", created=NOW, claude={"phase": "running", "reasons": ["turn open"], "busy_kinds": ["turn"]})
+    waiting = member("cc-2", created=NOW, claude={"phase": "running", "reasons": ["claude: 2 background task(s)"],
+                                                  "busy_kinds": ["background_tasks"]})
     states = {line.split(" · ", 1)[0][2:]: line.rsplit(" · ", 1)[1] for line in V.session_lines([busy, waiting], [])["lines"]}
     assert states == {"cc-1": "live busy", "cc-2": "live idle"}
 
@@ -578,3 +579,12 @@ def test_curated_decisions_keep_only_references_the_packet_neither_carries_nor_n
     text = V._decisions_text(entries, "/p/deterministic-packet.txt", 2)
     assert '- DECISION [ap:DEC001] "⚖️ DECISION · one" → [ap:NEW001], [ap:OMIT01], `/mnt/e/x/y.py`' in text
     assert "with `rg -n` in the packet file, /p/deterministic-packet.txt." in text
+
+
+def test_parse_render_prefers_structured_payload_before_markdown_heading():
+    structured = {"nodes": [{"id": "a909ab00-0000-4000-8000-000000000001", "ap_id": "[ap:PXM001]", "title": "Map"}],
+                  "unresolved": ["[ap:ZZZZZ9]"], "ambiguous": ["deadbeef"]}
+    found = V.parse_render(structured, ["[ap:PXM001]", "[ap:ZZZZZ9]", "deadbeef"])
+    assert list(found) == ["[ap:PXM001]"]
+    assert found["[ap:PXM001]"]["title"] == "Map"
+    assert V.parse_render(json.dumps(structured), ["[ap:PXM001]", "[ap:ZZZZZ9]", "deadbeef"]) == found

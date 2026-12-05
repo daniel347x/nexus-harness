@@ -1016,3 +1016,17 @@ def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, cap
         assert oc_claude.main(["wait", "cc-deadbeef"]) == 1
     finally:
         th.stop()
+
+
+def test_read_turn_uses_typed_busy_kinds_for_waiting_phase(tmp_path, monkeypatch):
+    rec = live(native_session_state="idle", pending_message_uuids=[], last_input_uuid="m-0")
+    host = FakeHost(tmp_path, rec)
+    monkeypatch.setattr(oc_claude, "_owned_watches", lambda eid: 1)
+    monkeypatch.setattr(oc_claude, "WATCHES", "completely reworded watch display")
+    turn = oc_claude._read_turn(rec["execution_id"], host=host)
+    assert turn.phase == "waiting"
+    assert turn.evidence["busy_kinds"] == ("watches",)
+    rec["pending_message_uuids"] = ["m-1"]
+    turn_running = oc_claude._read_turn(rec["execution_id"], host=host)
+    assert turn_running.phase == "running"
+    assert set(turn_running.evidence["busy_kinds"]) == {"pending_input", "watches"}

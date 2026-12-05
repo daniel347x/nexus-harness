@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 PROJECTS = Path.home() / ".claude" / "projects"
 _CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool-calls", "max_tokens": "length"}
-BACKGROUND_REASONS = ("background task", "wake-up turn is due")
+BACKGROUND_BUSY_KINDS = frozenset({"background_tasks", "wake_pending", "watches"})
 STEER_PREFIXES = ('Dan rules: ', 'Dan writes: ', 'Dan asks: ')
 # The current oc_steer sender vocabulary, moved from History without relabelling stored turns.
 STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
@@ -61,23 +61,32 @@ def _ms(epoch) -> int:
 from engine.meta import rules as meta_rules  # noqa: E402
 
 
-def phase_of(record: dict) -> tuple[str, list[str]]:
-    """The session's turn end from its list record alone (seat_turn.turn_end given the record: nothing more is read,
-    so an error only its receipt holds is not seen), in the words `oc.sh seat wait` prints (running for waiting)."""
+def _turn_info(record: dict) -> tuple[str, str, list[str], tuple[str, ...]]:
+    """``(turn.phase, turn.word, reasons, busy_kinds)`` from the list record alone via ``seat_turn.turn_end``."""
     import seat_turn
     try:
         turn = seat_turn.turn_end(record["execution_id"], record=record)
     except Exception as e:  # noqa: BLE001 — one malformed record never hides the others
-        return "unknown", [f"phase unreadable ({type(e).__name__})"]
-    return turn.word, list(turn.reasons)
+        return "unknown", "unknown", [f"phase unreadable ({type(e).__name__})"], ()
+    kinds = tuple((turn.evidence or {}).get("busy_kinds") or ())
+    return turn.phase, turn.word, list(turn.reasons), kinds
 
 
-def status_token(phase: str, reasons: list[str]) -> str | None:
+def phase_of(record: dict) -> tuple[str, list[str]]:
+    """The session's turn end from its list record alone (seat_turn.turn_end given the record: nothing more is read,
+    so an error only its receipt holds is not seen), in the words `oc.sh seat wait` prints (running for waiting)."""
+    _turn_phase, word, reasons, _kinds = _turn_info(record)
+    return word, reasons
+
+
+def status_token(phase: str, reasons: list[str] = (), *, busy_kinds=None) -> str | None:
     """The status-map value for a live phase (None = not live, i.e. idle): busy · bg-wait · starting · recovering ·
-    unknown. bg-wait = running only because of background tasks (a Conductor waiting on its workers)."""
+    unknown. Decided from typed ``phase`` (``waiting``) and typed ``busy_kinds``, never from reason wording."""
+    if phase == "waiting":
+        return "bg-wait"
     if phase == "running":
-        background = reasons and all(any(b in r for b in BACKGROUND_REASONS) for r in reasons)
-        return "bg-wait" if background else "busy"
+        kinds = tuple(busy_kinds or ())
+        return "bg-wait" if (kinds and set(kinds) <= BACKGROUND_BUSY_KINDS) else "busy"
     return phase if phase in ("starting", "recovering", "unknown") else None
 
 
@@ -290,9 +299,10 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
             continue
         _records[record["execution_id"]] = record
         s = meta_rules.session_of(record)
-        phase, reasons = phase_of(record)
-        s["claude"] = {"phase": phase, "reasons": list(reasons)}
-        token = status_token(phase, reasons)
+        turn_phase, phase, reasons, busy_kinds = _turn_info(record)
+        s["claude"] = {"phase": phase, "turn_phase": turn_phase, "reasons": list(reasons),
+                       "busy_kinds": list(busy_kinds)}
+        token = status_token(turn_phase, reasons, busy_kinds=busy_kinds)
         if token:
             status[s["id"]] = token
         sessions.append(s)

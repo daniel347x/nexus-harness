@@ -2,8 +2,9 @@
 
 `plugins/readable-prose.ts` adds a strong writer instruction and a late reminder
 to GPT primary requests on OpenAI, and selects `textVerbosity: "medium"` through
-OpenCode's public `session.context` hook. Scope is provider `openai` with a
-`gpt-` model id: the OpenRouter GPT twins (the `*-or` agents, provider
+OpenCode's public `session.context` hook. Scope is provider `openai` in the
+catalog's GPT text families (falling back to the configured OpenAI GPT ids when
+catalog metadata is absent): the OpenRouter GPT twins (the `*-or` agents, provider
 `openrouter`) are not covered yet. Dan reads the
 technical record too: YAML/JSON prose values, status, evidence and handoffs need
 normal word spacing, not compressed strings of labels. Brevity means fewer words.

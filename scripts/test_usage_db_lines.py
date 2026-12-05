@@ -64,14 +64,15 @@ def test_a_unit_named_only_in_passing_or_by_helpers_is_not_a_line():
     assert not hasattr(L, "units_named")
 
 
-def test_kinds_components_and_the_remediation_marker():
+def test_kinds_and_components_come_from_row_and_seat_role_never_title_words():
     got = by_id([
         conductor(),
         s("rep", "▸ ⚡ quick worker · [ap:L3FQHB] · REMEDIATION · IMPLEMENTER · implementer · U18 Chain 1 r1",
-          role="implementer", parent="cond"),
+          role="implementer", row="IMPL.repair_chain", parent="cond"),
         s("foc", "▸ ⚡ quick worker · [ap:5TMZHB] · REMEDIATION · QUICK · Audit · U18 Chain 2 round 1 focused",
-          parent="cond"),
-        s("adj", "▸ ⚡ quick worker · [ap:TWYD3F] · QUICK · Audit 1 · U18 stage 0 · whole-unit · split", parent="cond"),
+          row="AUDIT_REMED.focused", parent="cond"),
+        s("adj", "▸ ⚡ quick worker · [ap:TWYD3F] · QUICK · Audit 1 · U18 stage 0 · whole-unit · split",
+          row="AUDIT_IMPL.findings", parent="cond"),
         s("fin", "▸ ⚡ quick worker · [ap:5D4CIE] · QUICK · Findings · U18 stage 0 20828b50", parent="cond"),
         s("pa", "▸ fork · [ap:7AE9M4] · PROMPT AUTHOR · implementer · U18 Chain 1 r1 · Y114YW fork",
           role="prompt author", row="PROMPT_AUTHOR", parent="cond", meta={"line": "U18"}),
@@ -79,13 +80,13 @@ def test_kinds_components_and_the_remediation_marker():
           role="consolidation auditor", parent="cond"),
         s("odd", "Quick worker · socket XKICP0", parent="cond"),
     ])
-    assert (got["rep"]["kind"], got["rep"]["component"]) == ("remediation", "Chain 1 · r1")
-    assert (got["foc"]["kind"], got["foc"]["component"]) == ("remediation", "Chain 2 · r1")
-    assert (got["adj"]["kind"], got["adj"]["component"], got["adj"]["kind_basis"]) == ("audit", "Audit 1", "title words")
-    # An audit names its own piece or none: the target it reads (stage 0) is not its component.
-    assert (got["fin"]["kind"], got["fin"]["component"]) == ("audit", None)
+    assert (got["rep"]["kind"], got["rep"]["component"], got["rep"]["kind_basis"]) == ("remediation", "Chain 1 · r1", "row")
+    assert (got["foc"]["kind"], got["foc"]["component"], got["foc"]["kind_basis"]) == ("remediation", "Chain 2 · r1", "row")
+    assert (got["adj"]["kind"], got["adj"]["component"], got["adj"]["kind_basis"]) == ("audit", "Audit 1", "row")
+    # Without a launch row or mapped seat role, title words ("Findings", "REMEDIATION") no longer invent a kind.
+    assert (got["fin"]["kind"], got["fin"]["component"], got["fin"]["kind_basis"]) == ("unknown", None, "no row or seat role")
     assert (got["pa"]["kind"], got["pa"]["component"], got["pa"]["line"]) == ("authoring", "Chain 1 · r1", "U18")
-    assert (got["fid"]["kind"], got["fid"]["component"]) == ("consolidation", "Fidelity audit 1")
+    assert (got["fid"]["kind"], got["fid"]["component"], got["fid"]["kind_basis"]) == ("consolidation", "Fidelity audit 1", "seat role")
     assert got["odd"]["kind"] == "unknown" and got["odd"]["line"] is None
 
 

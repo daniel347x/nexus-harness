@@ -1646,3 +1646,15 @@ def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_bloc
     headings = [line for line in toc["text"].splitlines() if line.startswith("## History · no Conductor named")]
     assert len(headings) == 2 and all("(interleaved with the other origins' blocks)" in line for line in headings)
     assert headings[0].endswith("from [ap:DOCK01] 📦") and headings[1].endswith("from live")
+
+
+def test_earlier_records_accepts_typed_program_interface_list_without_title_wording():
+    rows, _ = earlier_program()
+    rows[0]["note"] = (
+        "```yaml\nprogram_interface:\n  earlier_records:\n    - '[ap:DOCK09]'\n  sessions: []\n```\n"
+    )
+    old = [{**node(960, "DOCK09", "📦 Renamed archive container", "Moved history.", parent=500), "_nexus_archive": True},
+           {**node(961, "OLD009", "⚖️ DECISION · typed earlier", "Kept.", parent=960, tags=["prog-decision"]), "_nexus_archive": True}]
+    result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
+    assert [(r["handle"], r["source"]) for r in result["earlierRecords"]] == [("[ap:DOCK09]", "program_interface")]
+    assert uid(961) in result["cut"]["nodes"]

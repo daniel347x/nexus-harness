@@ -13,7 +13,6 @@ session: it reads the command as text and can do nothing else.
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import time
 
@@ -71,25 +70,70 @@ def prompt(record):
     return '\n'.join(lines)
 
 
-VERDICT_RX = re.compile(r'\{[^{}]*"verdict"\s*:\s*"(ALLOW|DENY)"[^{}]*\}', re.S)
+VERDICT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'verdict': {'type': 'string', 'enum': ['ALLOW', 'DENY']},
+        'reason': {'type': 'string'},
+    },
+    'required': ['verdict', 'reason'],
+    'additionalProperties': False,
+}
 
 
-def parse_verdict(text):
-    """(verdict, reason) from the model's reply, or None when it gave no clear answer (which keeps it refused)."""
-    found = None
-    for match in VERDICT_RX.finditer(text or ''):
-        found = match
-    if not found:
+def _valid_verdict(obj):
+    if not isinstance(obj, dict):
+        return None
+    verdict = obj.get('verdict')
+    if verdict not in ('ALLOW', 'DENY'):
+        return None
+    reason = obj.get('reason')
+    if reason is not None and not isinstance(reason, str):
+        return None
+    return verdict, (reason or '').strip()[:600]
+
+
+def parse_verdict(reply):
+    """(verdict, reason) from typed structured output or top-level JSON, or None when unclear (keeps it refused)."""
+    if isinstance(reply, dict):
+        structured = reply.get('structured_output')
+        if isinstance(structured, dict):
+            return _valid_verdict(structured)
+        return _valid_verdict(reply)
+    if not isinstance(reply, str):
+        return None
+    text = reply.strip()
+    if not text:
         return None
     try:
-        value = json.loads(found.group(0))
-        return value['verdict'], str(value.get('reason') or '').strip()[:600]
-    except (ValueError, KeyError, TypeError):
-        return found.group(1), ''
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return _valid_verdict(parsed)
+    # Single typed-first JSON object decoder for replies carrying leading/trailing text; advances past each
+    # complete JSON object so a quoted verdict string inside another object's reason is never matched.
+    decoder = json.JSONDecoder()
+    found = None
+    pos = 0
+    while True:
+        start = text.find('{', pos)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        verdict = _valid_verdict(obj)
+        if verdict is not None:
+            found = verdict
+        pos = end
+    return found
 
 
 def claude_run(message, model, effort, timeout):
-    """One tool-less `claude -p` turn on the pinned binary and the selected login; returns its reply text."""
+    """One tool-less `claude -p` turn on the pinned binary and the selected login; returns structured output or text."""
     from .launch import CLI, sanitize_environment
     from .accounts import account_environment, selected_account
     env, _removed = sanitize_environment(dict(os.environ))
@@ -106,6 +150,8 @@ def claude_run(message, model, effort, timeout):
         return done.stdout
     if reply.get('is_error'):
         raise RuntimeError('claude reported an error: ' + str(reply.get('result'))[:300])
+    if isinstance(reply.get('structured_output'), dict):
+        return reply['structured_output']
     return str(reply.get('result') or '')
 
 
@@ -113,7 +159,7 @@ def claude_run(message, model, effort, timeout):
 #   id=opc@delete_guard_review.review,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused.,
+#   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p with a typed JSON schema whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused.,
 # ]
 def review(review_id, *, runner=None):
     """Decide one pending review and write the verdict into its record; returns the record."""

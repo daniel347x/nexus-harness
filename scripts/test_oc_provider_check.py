@@ -113,3 +113,14 @@ def test_a_degraded_catalog_is_named_and_the_live_integrations_still_recognize_a
                  routes={"cmdcode": "https://api.commandcode.ai"}, agents=[])
     assert rows[("catalog", "ok")].startswith("a live OpenCode integration")
     assert "legacy v1 catalog" in rows[("catalog-src", "warn")]
+
+
+def test_exact_profile_ids_beat_pattern_fallback(tmp_path):
+    profiles = [
+        {"name": "Renamed Model Profile", "ids": ["opencode-go/custom-renamed-id"], "match": "never-matches",
+         "conductor": 0.70, "handoff": 0.60, "land_by": 0.65},
+        {"name": "fallback", "match": ".*", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65, "fallback": True},
+    ]
+    rows = _rows(tmp_path, agents=[("quick-renamed", "custom-renamed-id")], profiles=profiles)
+    assert ("profile", "ok") in rows
+    assert "Renamed Model Profile" in rows[("profile", "ok")]

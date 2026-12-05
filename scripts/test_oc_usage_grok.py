@@ -402,3 +402,12 @@ def test_api_key_provider_without_custom_reader_still_uses_active_api_key(tmp_pa
                                          "usage": 100, "currentValue": 10, "remaining": 90}]}})
     assert reading["ok"] and reading["windows"][0]["percent_used"] == 10
     assert len(calls) == 1 and calls[0][:2] == ("zai-coding-plan", "cred_zai")
+
+
+def test_wake_due_uses_typed_auth_needed_status_not_rejected_error_words():
+    active = {"active": True}
+    assert grok.wake_due({"account": active, "status": "auth_needed", "error": "completely reworded 401"}, now=NOW) == "Grok OAuth token rejected"
+    assert grok.wake_due({"account": active, "status": "ok", "error": grok.REJECTED,
+                          "provider_data": {"token_expires_at": NOW + grok.RENEW_MARGIN + 60}}, now=NOW) is None
+    assert grok.wake_due({"account": active, "status": "ok",
+                          "provider_data": {"token_expires_at": NOW + 60}}, now=NOW) == "Grok OAuth token expires within 5 minutes"

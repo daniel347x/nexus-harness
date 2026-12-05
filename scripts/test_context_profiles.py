@@ -55,9 +55,12 @@ class ContextProfiles(unittest.TestCase):
     def test_every_cast_model_has_its_own_row(self):
         ids = cast_model_ids()
         self.assertTrue(ids)
+        rows = context_profiles()
+        exact_ids = {item.lower() for r in rows if not r.get("fallback") for item in (r.get("ids") or ())}
         for mid in sorted(ids):
             with self.subTest(model=mid):
                 self.assertFalse(context_profile(mid).get("fallback"), f"{mid} falls into the fallback row")
+                self.assertIn(mid.lower(), exact_ids, f"{mid} should match an explicit exact id, not only regex")
 
     def test_each_model_uses_its_advisory_target_pair(self):
         for r in context_profiles():

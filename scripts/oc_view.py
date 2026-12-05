@@ -660,25 +660,41 @@ class Workflowy:
         return rows
 
 
-def extract_yaml_block(note: str, key: str) -> dict | None:
-    """Find a fenced ```yaml block (or bare block) containing `key:` and parse it."""
+def extract_yaml_block_status(note: str, key: str) -> tuple[str, dict | None]:
+    """Find a fenced ```yaml block (or bare block) containing ``key:`` and parse it.
+
+    Returns ``('ok', parsed_dict)``, ``('unparseable', None)`` when a block declares ``key:`` but cannot be parsed
+    as a mapping containing ``key``, or ``('absent', None)`` when the note carries no such block.
+    """
     import yaml
 
-    fences = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S)
-    candidates = [f for f in fences if re.search(rf"^\s*{re.escape(key)}\s*:", f, flags=re.M)]
+    text = note or ""
+    key_rx = re.compile(rf"^\s*{re.escape(key)}\s*:", flags=re.M)
+    fences = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", text, flags=re.S)
+    candidates = [f for f in fences if key_rx.search(f)]
+    saw_key = bool(candidates)
     if not candidates:
         # bare: take from the key line to the end of the contiguous indented block
-        m = re.search(rf"^{re.escape(key)}\s*:\s*\n((?:[ \t]+.*\n?)+)", note, flags=re.M)
+        m = re.search(rf"^{re.escape(key)}\s*:\s*\n((?:[ \t]+.*\n?)+)", text, flags=re.M)
         if m:
             candidates = [key + ":\n" + m.group(1)]
+            saw_key = True
+        elif key_rx.search(text):
+            saw_key = True
     for c in candidates:
         try:
             d = yaml.safe_load(c)
             if isinstance(d, dict) and key in d:
-                return d
+                return "ok", d
         except Exception:  # noqa: BLE001
             continue
-    return None
+    return ("unparseable", None) if saw_key else ("absent", None)
+
+
+def extract_yaml_block(note: str, key: str) -> dict | None:
+    """Find a fenced ```yaml block (or bare block) containing `key:` and parse it."""
+    _status, parsed = extract_yaml_block_status(note, key)
+    return parsed
 
 
 def summarize_state(note: str, width: int = 160) -> list[str]:
@@ -787,12 +803,12 @@ def program_records(note: str, interface: dict | None = None) -> str:
     pure function never starts a nested history read. Without it the line is the root's own rows, as before."""
     try:
         if interface is None:
-            block = extract_yaml_block(note or "", "program_interface")
+            status, block = extract_yaml_block_status(note or "", "program_interface")
+            if status == "absent":
+                return RECORDS_NO_INTERFACE
             interface = (block or {}).get("program_interface")
-            if not isinstance(interface, dict):
-                # A block that is present but will not parse is unknown; a legacy/hand-led root simply has none.
-                return RECORDS_UNKNOWN if re.search(r"^\s*program_interface\s*:", note or "", flags=re.M) \
-                    else RECORDS_NO_INTERFACE
+            if status != "ok" or not isinstance(interface, dict):
+                return RECORDS_UNKNOWN
         seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
         rows = interface.get("sessions") if isinstance(interface.get("sessions"), list) else []
         newest = max((row for row in rows if isinstance(row, dict)), key=_record_number, default={})

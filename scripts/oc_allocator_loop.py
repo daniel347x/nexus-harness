@@ -4334,6 +4334,7 @@ def _decide_once(problem, last, *, fresh_logins, time_limit, timings=None, pass_
             covered = True
     if covered:
         allocation["decider"] = "last"
+    allocation["solver"] = {"status": answer.get("status", "no_solver"), "fallback": True}
     allocation["notes"].append(f"solver: {answer.get('status', 'no_solver')}; the last allocation and greedy fill carry on")
     return allocation
 

@@ -139,3 +139,41 @@ test("only public primary context hooks are registered, never an HTTP or executi
   assert.match(READABLE_PROSE_RULE, /not a request for extra output, a read-only reply or a shorter note/)
   assert.doesNotMatch(source, /http\.response|http\.request|ReadableStream|TransformStream|fetch\(/)
 })
+
+test("decides GPT membership from providerID plus typed model/catalog family, not id prefix", async () => {
+  await module.default.setup({
+    session: { hook: async () => {} },
+    model: {
+      list: async () => ({
+        data: [
+          { providerID: "openai", id: "sol-renamed-next", family: "gpt-sol" },
+          { providerID: "openai", id: "gpt-image-2", family: "gpt-image" },
+          { providerID: "openai", id: "o3", family: "o" },
+        ],
+      }),
+    },
+  })
+  const renamed = { model: { providerID: "openai", id: "sol-renamed-next" }, system: [], messages: [], options: {} }
+  applyReadableProse(renamed)
+  applyGptVerbosity(renamed)
+  assert.equal(renamed.system.length, 1)
+  assert.equal(renamed.options.textVerbosity, "medium")
+
+  const directFamily = { model: { providerID: "openai", id: "daybreak-blue", family: "gpt" }, system: [], messages: [], options: {} }
+  applyReadableProse(directFamily)
+  applyGptVerbosity(directFamily)
+  assert.equal(directFamily.system.length, 1)
+  assert.equal(directFamily.options.textVerbosity, "medium")
+
+  for (const model of [
+    { providerID: "openai", id: "gpt-image-2" },
+    { providerID: "openai", id: "o3" },
+    { providerID: "openai", id: "gpt-custom-audio", family: "gpt-audio" },
+  ]) {
+    const event = { model, system: [], messages: [], options: {} }
+    applyReadableProse(event)
+    applyGptVerbosity(event)
+    assert.equal(event.system.length, 0)
+    assert.equal(event.options.textVerbosity, undefined)
+  }
+})
