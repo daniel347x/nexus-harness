@@ -109,8 +109,8 @@ def test_the_export_appends_each_event_once_rotates_and_rewrites_the_shape(tmp_p
 # The fixtures are Meta's own step over the in-memory feeds the engine's tests use (test_engine_meta.build:
 # MemoryRecords roots, children and sockets over a memory store): a program first seen, its legs dispatched by the
 # listing, a landing the journal never announced. Journal events are written as the export test above writes them; a
-# leg row no journal announced is planted through Meta's own index writer (test_engine_meta_legs' way of writing the
-# earlier engine's rows), because that is the state §6.0 fact 6 describes: the row says landed, the journal is silent.
+# leg row no journal announced is planted through Meta's own index writer (the way the leg-row tests write an earlier
+# engine's rows), because that is the state §6.0 fact 6 describes: the row says landed, the journal is silent.
 
 T0 = 1_800_000_000.0
 
